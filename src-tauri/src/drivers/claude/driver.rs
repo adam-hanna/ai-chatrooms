@@ -70,7 +70,8 @@ use super::parser::{
     StreamParser, bus_status, models_from_initialize, route_from_account, split_mcp_servers,
 };
 use super::permissions::{
-    NO_TURN_MESSAGE, TOO_LARGE_MESSAGE, UNREADABLE_MESSAGE, answer_payload, deny_payload, match_key,
+    NO_TURN_MESSAGE, TOO_LARGE_MESSAGE, UNREADABLE_MESSAGE, answer_payload, deny_payload,
+    match_key, shell_request,
 };
 use super::protocol::{
     ControlBody, ControlFailure, ControlRequest, MAX_ERROR_BYTES, MAX_LINE_BYTES, ProtocolError,
@@ -1642,6 +1643,7 @@ fn on_permission_request(state: &mut State, request: ControlRequest) {
         return;
     };
     let key = match_key(&tool, &input);
+    let shell = shell_request(&tool, &input);
     tracing::debug!(tool = %plain_name(&tool), "claude: a permission request waits");
     state.requests.push(OpenRequest {
         id: request.request_id.clone(),
@@ -1655,6 +1657,7 @@ fn on_permission_request(state: &mut State, request: ControlRequest) {
             input,
             key,
             note: None,
+            shell,
         },
     )));
 }

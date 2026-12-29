@@ -2141,7 +2141,12 @@ impl Run<'_> {
                     // at once): the rule was not there yet.
                     Verdict::Answer(ApprovalAnswer::AllowOnce, "allow once (second at once)")
                 } else {
-                    Verdict::Answer(ApprovalAnswer::AlwaysAllow, "always allow")
+                    Verdict::Answer(
+                        ApprovalAnswer::AlwaysAllow {
+                            choice: "exact".to_owned(),
+                        },
+                        "always allow",
+                    )
                 }
             } else if claude_bash_is(row, DENIED_COMMAND, &dir) {
                 Verdict::Answer(
@@ -2936,6 +2941,8 @@ fn m3_0_the_helpers_with_no_process() {
         remember: false,
         created_at: 0,
         answered_at: None,
+        choices: Vec::new(),
+        unsandboxed: false,
     };
     let cwd = Path::new("/private/var/x/repo");
     let file = cwd.join(ONCE_FILE);

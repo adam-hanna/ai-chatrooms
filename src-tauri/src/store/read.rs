@@ -2977,12 +2977,14 @@ mod m3_tests {
             input_json: "{}".to_owned(),
             match_key: "{}".to_owned(),
             note: None,
+            shell_line: None,
+            unsandboxed: false,
         };
         let ni = |error: Option<&StoreError>| matches!(error, Some(StoreError::NotImplemented));
         let results = [
             ni(supervisor.open_approval(&new).await.err().as_ref()),
             ni(supervisor
-                .answer_approval(&approval, ApprovalState::Allowed, false, None)
+                .answer_approval(&approval, ApprovalState::Allowed, None, None)
                 .await
                 .err()
                 .as_ref()),

@@ -1989,6 +1989,7 @@ impl Dry {
             }),
             key: json!({ "tool": "Write", "file": APPROVAL_FILE }).to_string(),
             note: None,
+            shell: None,
         };
         let urgent_turn = FakeTurn::new(vec![wait_step("cleo-1"), text_step(URGENT_WORD)]);
         let (mut turns, stop_steer) = if self.case == DryCase::Held {
@@ -2055,6 +2056,7 @@ impl Dry {
                     input: json!({ "command": command }),
                     key: json!({ "tool": tool, "command": command }).to_string(),
                     note: None,
+                    shell: None,
                 });
             }
             task.push(text_step("done"));
@@ -5635,6 +5637,7 @@ fn trust_request(tool: &str) -> FakeStep {
         input: json!({ "command": TRUST_COMMAND }),
         key: json!({ "tool": tool, "command": TRUST_COMMAND }).to_string(),
         note: None,
+        shell: None,
     }
 }
 

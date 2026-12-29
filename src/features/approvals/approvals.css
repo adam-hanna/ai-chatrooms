@@ -189,6 +189,36 @@
   margin-top: var(--space-3);
 }
 
+/*
+ * #499: the choices of Always allow, in the order of the core. Each button
+ * shows the exact words of its rule. The proposal has a stronger border.
+ */
+.approval-rules {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin: var(--space-3) 0 0;
+  padding: 0;
+  border: 0;
+}
+
+.approval-rules legend {
+  width: 100%;
+  margin-bottom: var(--space-1);
+  padding: 0;
+  color: var(--color-muted);
+  font-size: 0.85rem;
+}
+
+.approval-rules code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.approval-proposal {
+  border-width: 2px;
+  border-color: var(--color-accent);
+}
+
 .approval-reason {
   margin-top: var(--space-3);
 }

@@ -235,6 +235,7 @@ fn ask(id: &str, command: &str) -> FakeStep {
         input: json!({ "command": command }),
         key: json!({ "command": command, "tool": "Bash" }).to_string(),
         note: None,
+        shell: None,
     }
 }
 
@@ -1341,9 +1342,15 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
     );
 
     // Always allow: `a` goes on, and the rule is a stored row.
-    answer_approval_with(&core, first.id.clone(), ApprovalAnswer::AlwaysAllow)
-        .await
-        .unwrap();
+    answer_approval_with(
+        &core,
+        first.id.clone(),
+        ApprovalAnswer::AlwaysAllow {
+            choice: "exact".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
     h.wait_done(&core, &main, task, &a).await;
     let rule = core.store().approval(&first.id).await.unwrap().unwrap();
     assert_eq!((rule.state, rule.remember), (ApprovalState::Allowed, true));

@@ -102,7 +102,7 @@ use ai_chatrooms::model::{
     ContextPolicy, ContextRevs, ContextTrigger, DecisionAction, DecisionDraft, Delivery,
     DeliveryState, HUMAN_MEMBER_NAME, Hold, HoldReason, InputId, MemberId, MemberKind, MemberState,
     MemberStatus, Message, MessageDraft, MessageKind, ModeratorSettings, NewAgent, NewApproval,
-    NewMember, NewModerator, NewRoom, PauseReason, PermissionId, PostReceipt, ProviderId,
+    NewMember, NewModerator, NewRoom, NewRule, PauseReason, PermissionId, PostReceipt, ProviderId,
     RestartReason, RoomAction, RoomEventKind, RoomId, RoomPatch, RoomSettings, RoomState, Route,
     RoutingState, Seq, SessionId, SessionOrigin, SessionRowId, TurnId, TurnTrigger, UnixMillis,
     WaitReason,
@@ -9169,6 +9169,8 @@ impl Runner2 {
             input_json: "{}".to_owned(),
             match_key: format!("k{}", key % 3),
             note: None,
+            shell_line: None,
+            unsandboxed: false,
         };
         let row = self
             .h
@@ -9201,10 +9203,10 @@ impl Runner2 {
     async fn answer_row(&mut self, index: usize, answer: u8) {
         let row = self.m3.approvals[index].clone();
         let (state, remember, reason) = match answer % 4 {
-            0 => (ApprovalState::Allowed, false, None),
-            1 => (ApprovalState::Allowed, true, None),
-            2 => (ApprovalState::Denied, false, Some("no")),
-            _ => (ApprovalState::Denied, false, Some(STOP_REASON)),
+            0 => (ApprovalState::Allowed, None, None),
+            1 => (ApprovalState::Allowed, Some(&NewRule::Exact), None),
+            2 => (ApprovalState::Denied, None, Some("no")),
+            _ => (ApprovalState::Denied, None, Some(STOP_REASON)),
         };
         let result = self
             .h
@@ -9226,13 +9228,13 @@ impl Runner2 {
         let answered = result.unwrap();
         assert_eq!(
             (answered.state, answered.remember),
-            (state, remember),
+            (state, remember.is_some()),
             "{}",
             self.step
         );
         let model = &mut self.m3.approvals[index];
         model.state = state;
-        model.remember = remember;
+        model.remember = remember.is_some();
         if answer % 4 == 3 {
             // Deny and stop: the stop of the turn (section 10.2).
             self.stop_turn(row.agent).await;
@@ -9303,7 +9305,7 @@ impl Runner2 {
                 .answer_approval(
                     &ApprovalId::from(row.id.as_str()),
                     ApprovalState::Denied,
-                    false,
+                    None,
                     Some(STOP_REASON),
                 )
                 .await

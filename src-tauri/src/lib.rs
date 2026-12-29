@@ -20,6 +20,7 @@ pub mod logging;
 pub mod model;
 pub mod notify;
 pub mod process;
+pub mod shell_line;
 pub mod state;
 pub mod store;
 pub mod supervisor;

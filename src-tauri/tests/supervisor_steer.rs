@@ -953,6 +953,7 @@ async fn an_urgent_message_waits_for_an_open_request() {
                 input: serde_json::json!({ "command": "make" }),
                 key: "Bash(make)".to_owned(),
                 note: None,
+                shell: None,
             },
             FakeStep::Wait("t1".into()),
         ])],

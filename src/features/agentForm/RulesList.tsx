@@ -1,6 +1,7 @@
 // The "Always allow" rules of one agent in the Edit dialog (PRD F6, 11.7;
-// docs/design-m3.md, sections 7.2 and 13.5). The core keeps each rule. The
-// list reads them again after each Remove.
+// docs/design-m3.md, sections 7.2 and 13.5; docs/design-always-allow.md,
+// section 11). The core keeps each rule. The list reads them again after
+// each Remove. Each rule shows its kind and its words (#499).
 
 import { type JSX, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { ApprovalRuleView } from "../../bindings/ApprovalRuleView";
@@ -18,6 +19,17 @@ type Rules =
   | { state: "loading" }
   | { state: "loaded"; rules: ApprovalRuleView[] }
   | { state: "failed"; error: CoreError };
+
+/** #499: the kind and the words of a rule, as one line of text. */
+export function ruleSummary(rule: ApprovalRuleView): string {
+  if (rule.kind === "exact") {
+    return "Exact input only";
+  }
+  const starts = rule.starts.map((start) => start.join(" ")).join(", ");
+  return rule.starts.length === 1
+    ? `Each command that starts with: ${starts}`
+    : `Each command that starts with one of: ${starts}`;
+}
 
 export function RulesList(props: { memberId: string; rules: RulesApi }): JSX.Element {
   const { memberId } = props;
@@ -82,8 +94,9 @@ export function RulesList(props: { memberId: string; rules: RulesApi }): JSX.Ele
     <section className="agent-form-rules" aria-labelledby={`${id}-title`}>
       <h3 id={`${id}-title`}>Always allow rules</h3>
       <p className="hint">
-        A rule allows the same tool with the same input with no request. Remove a rule to make the
-        agent ask again.
+        An exact rule allows the same tool with the same input with no request. A rule for the start
+        of a command allows each command that starts with its words, in any folder. Remove a rule to
+        make the agent ask again.
       </p>
       {rules.state === "loading" && <p className="hint">Reading the rules…</p>}
       {rules.state === "failed" && (
@@ -111,6 +124,12 @@ export function RulesList(props: { memberId: string; rules: RulesApi }): JSX.Ele
             <li key={rule.id} className="agent-form-rule">
               <div className="agent-form-rule-text">
                 <code className="agent-form-untrusted">{rule.tool}</code>
+                <span className="agent-form-rule-kind agent-form-untrusted">
+                  {ruleSummary(rule)}
+                </span>
+                {rule.kind === "prefix" && rule.unsandboxed && (
+                  <span className="field-error">These commands run with no sandbox.</span>
+                )}
                 <pre className="agent-form-rule-input agent-form-untrusted">{rule.input}</pre>
                 <span className="muted">Added {new Date(rule.createdAt).toLocaleString()}</span>
               </div>
@@ -121,7 +140,7 @@ export function RulesList(props: { memberId: string; rules: RulesApi }): JSX.Ele
                   else buttons.current.set(rule.id, element);
                 }}
                 disabled={removing !== null || asking === rule.id}
-                aria-label={`Remove the rule for ${rule.tool}`}
+                aria-label={`Remove the rule for ${rule.tool}: ${ruleSummary(rule)}`}
                 onClick={() => setAsking(rule.id)}
               >
                 {removing === rule.id ? "Removing…" : "Remove"}

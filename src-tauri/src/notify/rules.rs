@@ -1397,6 +1397,8 @@ mod tests {
             remember: false,
             created_at: 0,
             answered_at: None,
+            choices: Vec::new(),
+            unsandboxed: false,
         });
         let signal = Signal::from_event(&approval).unwrap();
         assert!(!format!("{signal:?}").contains(marker));

@@ -97,6 +97,9 @@ const RULE: ApprovalRuleView = {
   tool: "Bash",
   input: '{"command":"cargo test"}',
   createdAt: 1,
+  kind: "exact",
+  starts: [],
+  unsandboxed: false,
 };
 
 type Options = {
@@ -388,7 +391,9 @@ describe("edit mode", () => {
     expect(rules.listRules).toHaveBeenCalledWith("m-1");
     const section = screen.getByRole("region", { name: "Always allow rules" });
     expect(within(section).getByText(RULE.input)).toBeTruthy();
-    fireEvent.click(within(section).getByRole("button", { name: "Remove the rule for Bash" }));
+    fireEvent.click(
+      within(section).getByRole("button", { name: "Remove the rule for Bash: Exact input only" }),
+    );
     await settle();
     // The confirmation takes the focus on Cancel; Cancel removes nothing.
     const cancel = within(section).getByRole("button", { name: "Cancel" });
@@ -398,15 +403,59 @@ describe("edit mode", () => {
     expect(rules.revokeRule).not.toHaveBeenCalled();
     // The focus goes back to Remove.
     expect(document.activeElement).toBe(
-      within(section).getByRole("button", { name: "Remove the rule for Bash" }),
+      within(section).getByRole("button", { name: "Remove the rule for Bash: Exact input only" }),
     );
-    fireEvent.click(within(section).getByRole("button", { name: "Remove the rule for Bash" }));
+    fireEvent.click(
+      within(section).getByRole("button", { name: "Remove the rule for Bash: Exact input only" }),
+    );
     await settle(() =>
       fireEvent.click(within(section).getByRole("button", { name: "Remove rule" })),
     );
     expect(rules.revokeRule).toHaveBeenCalledWith("r-1");
     expect(rules.listRules).toHaveBeenCalledTimes(2);
     expect(within(section).getByText("This agent has no Always allow rule.")).toBeTruthy();
+  });
+
+  // #499 (docs/design-always-allow.md, section 11): each rule shows its kind
+  // and its words.
+  test("the rules list shows the kind and the words of each rule", async () => {
+    const prefix: ApprovalRuleView = {
+      ...RULE,
+      id: "r-2",
+      tool: "commandExecution",
+      input: '{"command":"/bin/zsh -lc \'git commit -m x\'"}',
+      kind: "prefix",
+      starts: [["git", "commit"]],
+      unsandboxed: true,
+    };
+    const chain: ApprovalRuleView = {
+      ...RULE,
+      id: "r-3",
+      kind: "prefix",
+      starts: [["git", "add"], ["ls"]],
+    };
+    renderForm({
+      mode: "edit",
+      value: edited,
+      memberId: "m-1",
+      rules: {
+        listRules: () => Promise.resolve([RULE, prefix, chain]),
+        revokeRule: () => Promise.resolve(),
+      },
+    });
+    await settle();
+    const section = screen.getByRole("region", { name: "Always allow rules" });
+    const items = within(section).getAllByRole("listitem");
+    expect(items[0]?.textContent).toContain("Exact input only");
+    expect(items[1]?.textContent).toContain("Each command that starts with: git commit");
+    expect(items[1]?.textContent).toContain("These commands run with no sandbox.");
+    expect(items[2]?.textContent).toContain("Each command that starts with one of: git add, ls");
+    expect(items[2]?.textContent).not.toContain("no sandbox");
+    expect(
+      within(section).getByRole("button", {
+        name: "Remove the rule for commandExecution: Each command that starts with: git commit",
+      }),
+    ).toBeTruthy();
   });
 
   test("a failed read and a failed Remove show the error of the core", async () => {
@@ -425,7 +474,9 @@ describe("edit mode", () => {
     expect(screen.getByText("The rules could not be read: store busy")).toBeTruthy();
     fail = false;
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Read again" })));
-    fireEvent.click(screen.getByRole("button", { name: "Remove the rule for Bash" }));
+    fireEvent.click(
+      screen.getByRole("button", { name: "Remove the rule for Bash: Exact input only" }),
+    );
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Remove rule" })));
     expect(screen.getByText("The rule was not removed: no rule r-1")).toBeTruthy();
   });

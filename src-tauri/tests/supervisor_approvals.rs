@@ -28,13 +28,15 @@ use ai_chatrooms::commands::{
 use ai_chatrooms::drivers::fake::{
     FakeCall, FakeControl, FakeProvider, FakeScript, FakeStep, FakeTurn,
 };
-use ai_chatrooms::drivers::{Decision, DriverEvent, DriverFactory, PermissionRequest};
+use ai_chatrooms::drivers::{
+    Decision, DriverEvent, DriverFactory, PermissionRequest, ShellRequest,
+};
 use ai_chatrooms::error::ErrorKind;
 use ai_chatrooms::events::{EventSink, UiEvent};
 use ai_chatrooms::model::{
     ApprovalAnswer, ApprovalId, ApprovalState, ApprovalView, DeliveryState, MemberId, MemberState,
     MessageDraft, NewAgent, NewRoom, PermissionId, PermissionPreset, ProviderId, RoomAction,
-    RoomId, RoomSettings, TurnEventKind,
+    RoomId, RoomSettings, RuleKind, TurnEventKind,
 };
 use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig};
 use common::{Sink, WAIT, eventually};
@@ -334,6 +336,10 @@ fn request(id: &str, command: &str) -> PermissionRequest {
         input: json!({ "command": command }),
         key: json!({ "command": command, "tool": "Bash" }).to_string(),
         note: None,
+        shell: Some(ShellRequest {
+            line: Some(command.to_owned()),
+            unsandboxed: false,
+        }),
     }
 }
 
@@ -345,6 +351,7 @@ fn ask(id: &str, command: &str) -> FakeStep {
         input,
         key,
         note,
+        shell,
     } = request(id, command);
     FakeStep::PermissionRequest {
         id,
@@ -352,6 +359,7 @@ fn ask(id: &str, command: &str) -> FakeStep {
         input,
         key,
         note,
+        shell,
     }
 }
 
@@ -597,9 +605,15 @@ async fn a_rule_answers_with_no_row_until_a_revoke() {
 
     let first = post(&core, &room, "a", "Run the tests.").await;
     let open = wait_open(&h.sink, &core, 1).await;
-    answer_approval_with(&core, open[0].id.clone(), ApprovalAnswer::AlwaysAllow)
-        .await
-        .unwrap();
+    answer_approval_with(
+        &core,
+        open[0].id.clone(),
+        ApprovalAnswer::AlwaysAllow {
+            choice: "exact".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
     wait_done(&h.sink, &core, &room, first, a).await;
     let rules = list_approval_rules_with(&core, a.clone()).await.unwrap();
     assert_eq!(rules.len(), 1);
@@ -652,6 +666,223 @@ async fn a_rule_answers_with_no_row_until_a_revoke() {
         .await
         .unwrap();
     wait_done(&h.sink, &core, &room, third, a).await;
+    h.shut_down(&core).await;
+}
+
+// ---------------------------------------------------------------------------
+// #499: "Always allow" for the start of a command
+// ---------------------------------------------------------------------------
+
+/// #499: a request of a shell command in the shape of a driver: the tool
+/// name, the input and the shell facts. The key is the exact input, as each
+/// driver makes it.
+fn shell_request(id: &str, shape: Shape, line: &str) -> PermissionRequest {
+    let (tool, input, unsandboxed) = match shape {
+        // The shape of the Claude Code driver: the `Bash` tool, and the
+        // line is the `command` of its input.
+        Shape::Bash => ("Bash", json!({ "command": line }), false),
+        // The shape of the Codex driver: the line is the script of the
+        // shell wrapper, and each command runs with no sandbox.
+        Shape::Wrapper => (
+            "commandExecution",
+            json!({ "command": format!("/bin/zsh -lc '{line}'") }),
+            true,
+        ),
+    };
+    PermissionRequest {
+        id: PermissionId::from(id),
+        tool: tool.to_owned(),
+        key: json!({ "input": input, "tool": tool }).to_string(),
+        input,
+        note: None,
+        shell: Some(ShellRequest {
+            line: Some(line.to_owned()),
+            unsandboxed,
+        }),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    Bash,
+    Wrapper,
+}
+
+fn shell_ask(id: &str, shape: Shape, line: &str) -> FakeStep {
+    let PermissionRequest {
+        id,
+        tool,
+        input,
+        key,
+        note,
+        shell,
+    } = shell_request(id, shape, line);
+    FakeStep::PermissionRequest {
+        id,
+        tool,
+        input,
+        key,
+        note,
+        shell,
+    }
+}
+
+/// #499: "Always allow" on one `git commit` allows the next `git commit`
+/// with another message, with no request. A chain with one command with no
+/// rule asks. Both shapes of the drivers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn always_allow_of_the_first_words_allows_the_next_command_with_other_arguments() {
+    for shape in [Shape::Bash, Shape::Wrapper] {
+        let h = Harness::new();
+        h.script(
+            "a",
+            vec![
+                turn(vec![shell_ask("p1", shape, "git commit -m \"foo commit\"")]),
+                turn(vec![shell_ask(
+                    "p2",
+                    shape,
+                    "git commit -m 'another message'",
+                )]),
+                turn(vec![shell_ask("p3", shape, "git commit -m x && git push")]),
+            ],
+        );
+        let core = h.start().await;
+        let (room, ids) = h.room(&core, &["a"]).await;
+        let a = &ids["a"];
+
+        let first = post(&core, &room, "a", "Commit.").await;
+        let open = wait_open(&h.sink, &core, 1).await;
+        // The core offers the choices in order, with the proposal first.
+        let choices: Vec<_> = open[0]
+            .choices
+            .iter()
+            .map(|choice| (choice.id.as_str(), choice.proposal, choice.starts.clone()))
+            .collect();
+        assert_eq!(
+            choices,
+            [
+                (
+                    "first-words",
+                    true,
+                    vec![vec!["git".to_owned(), "commit".to_owned()]]
+                ),
+                ("first-word", false, vec![vec!["git".to_owned()]]),
+                ("exact", false, Vec::new()),
+            ],
+            "{shape:?}"
+        );
+        assert_eq!(
+            open[0].unsandboxed,
+            matches!(shape, Shape::Wrapper),
+            "{shape:?}"
+        );
+        answer_approval_with(
+            &core,
+            open[0].id.clone(),
+            ApprovalAnswer::AlwaysAllow {
+                choice: "first-words".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        wait_done(&h.sink, &core, &room, first, a).await;
+        let rules = list_approval_rules_with(&core, a.clone()).await.unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].kind, RuleKind::Prefix);
+        assert_eq!(
+            rules[0].starts,
+            vec![vec!["git".to_owned(), "commit".to_owned()]]
+        );
+        assert_eq!(rules[0].unsandboxed, matches!(shape, Shape::Wrapper));
+
+        // Another message: the rule allows it with no row.
+        let second = post(&core, &room, "a", "Commit again.").await;
+        wait_done(&h.sink, &core, &room, second, a).await;
+        assert!(core.store().open_approvals().await.unwrap().is_empty());
+
+        // A chain with `git push`, which has no rule: it asks.
+        let third = post(&core, &room, "a", "Commit and push.").await;
+        let open = wait_open(&h.sink, &core, 1).await;
+        wait_state(&h.sink, &core, &room, "a", MemberState::NeedsApproval).await;
+        answer_approval_with(&core, open[0].id.clone(), ApprovalAnswer::AllowOnce)
+            .await
+            .unwrap();
+        wait_done(&h.sink, &core, &room, third, a).await;
+        assert_eq!(
+            answers(&h.fake, a),
+            vec![
+                (PermissionId::from("p1"), Decision::Allow),
+                (PermissionId::from("p2"), Decision::Allow),
+                (PermissionId::from("p3"), Decision::Allow),
+            ],
+            "{shape:?}"
+        );
+        let rows = permission_rows(&core, a).await;
+        assert_eq!(
+            rows.iter()
+                .filter(|row| *row == &("allowed".to_owned(), "rule".to_owned()))
+                .count(),
+            1,
+            "{shape:?}: {rows:?}"
+        );
+        h.shut_down(&core).await;
+    }
+}
+
+/// #499: an answer with a choice that the core did not offer gets
+/// `invalid`. No rule, no answer to the driver, and the request stays open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_choice_that_the_core_did_not_offer_is_refused() {
+    let h = Harness::new();
+    h.script(
+        "a",
+        vec![turn(vec![shell_ask(
+            "p1",
+            Shape::Bash,
+            "git commit -m \"$(rm -rf x)\"",
+        )])],
+    );
+    let core = h.start().await;
+    let (room, ids) = h.room(&core, &["a"]).await;
+    let a = &ids["a"];
+    let first = post(&core, &room, "a", "Commit.").await;
+    let open = wait_open(&h.sink, &core, 1).await;
+    // A line that is not certain: only the exact rule.
+    let offered: Vec<_> = open[0].choices.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(offered, ["exact"]);
+    for choice in ["first-words", "first-word", "git commit", ""] {
+        let error = answer_approval_with(
+            &core,
+            open[0].id.clone(),
+            ApprovalAnswer::AlwaysAllow {
+                choice: choice.to_owned(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{choice:?}");
+    }
+    assert!(answers(&h.fake, a).is_empty());
+    assert!(
+        list_approval_rules_with(&core, a.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(list_approvals_with(&core).await.unwrap().len(), 1);
+    answer_approval_with(
+        &core,
+        open[0].id.clone(),
+        ApprovalAnswer::AlwaysAllow {
+            choice: "exact".to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+    wait_done(&h.sink, &core, &room, first, a).await;
+    let rules = list_approval_rules_with(&core, a.clone()).await.unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].kind, RuleKind::Exact);
     h.shut_down(&core).await;
 }
 

@@ -1946,6 +1946,7 @@ mod tests {
                     input: serde_json::json!({}),
                     key: "k".to_owned(),
                     note: None,
+                    shell: None,
                 },
             ))),
         ));
@@ -2246,6 +2247,7 @@ mod tests {
                     input: serde_json::json!({}),
                     key: "k".to_owned(),
                     note: None,
+                    shell: None,
                 },
             ))),
         ));

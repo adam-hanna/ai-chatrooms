@@ -712,7 +712,7 @@ The limit: the biometric plugin gives only success or failure. So the proof is a
 
 Owner decision of 29 December 2026: a rule is the first word or the first two words of a command, and the app has no list of dangerous commands. The phone has no rule engine. The core decides everything:
 
-- The core splits the line, finds the choices and puts them into the approval: for example each `git commit` command (the proposal), each `git` command, or only this exact command. Each choice has an ID and its words. #499 owns the type. This design needs one thing from it: **the choices are data of the approval, made by the core, and not made in the UI.**
+- The core splits the line, finds the choices and puts them into the approval: for example each `git commit` command (the proposal), each `git` command, or only this exact command. Each choice has an ID and its words. #499 owns the type. This design needs one thing from it: **the choices are data of the approval, made by the core, and not made in the UI.** `docs/design-always-allow.md` (sections 6 and 8) gives the types: `ApprovalView.choices` (a list of `RuleChoice`), `ApprovalView.unsandboxed`, and the answer `always_allow` with the `choice` ID.
 - The phone shows the same choices in the same order, with the same words and the same proposal as the tray of the desktop, because both use the same component. For Codex, it also shows the sentence that an allowed command runs with no sandbox.
 - The phone sends the ID of the choice, never the text of a rule. The core takes only a choice that it offered for this approval, and makes the rule from its own data.
 - When the core offers no wide choice (for example a line that it cannot split), the phone shows only what the approval has.
@@ -961,7 +961,7 @@ Not verified:
 - The speed limit of the public relays. The vendor gives no number.
 - If a direct install of the `.apk` works today in the four countries of section 20.2.
 - The version 0.1.8 of `num_threads` on iOS (section 20.1).
-- The names of the update commands, and the types of #499 and #500: their designs were not written yet. Section 16 says what this design needs from the last two.
+- The names of the update commands, and the types of #500: their designs were not written yet. Section 16 says what this design needs from #500. The types of #499 are in `docs/design-always-allow.md`, section 8.
 - The times of section 20.3 for this repository: they come from `vibe-code`.
 
 Open, with no block for the first version: mDNS, an Android service for notifications, an export on the phone, a tablet layout, compression, a key on the phone that needs the proof of the user for each use, so that the core checks a signature and not only a confirmation (section 16.1).

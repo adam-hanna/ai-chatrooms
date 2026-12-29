@@ -865,6 +865,7 @@ async fn a_request_in_the_handoff_turn_is_denied_and_deliveries_wait() {
                 input: json!({ "command": "ls" }),
                 key: "ls".to_owned(),
                 note: None,
+                shell: None,
             },
             FakeStep::Wait("handoff".to_owned()),
             FakeStep::Text("the note".to_owned()),

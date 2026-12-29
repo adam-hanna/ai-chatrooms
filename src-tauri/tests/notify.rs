@@ -321,6 +321,8 @@ fn approval(room: &Room, member: &MemberId, id: &str, state: ApprovalState) -> A
         remember: false,
         created_at: 0,
         answered_at: None,
+        choices: Vec::new(),
+        unsandboxed: false,
     }
 }
 
@@ -774,6 +776,7 @@ async fn a_real_core_sends_one_approval_notice_and_its_shutdown_ends_in_time() {
                     input: serde_json::json!({ "command": format!("cat /home/{MARKER}") }),
                     key: "k".to_owned(),
                     note: None,
+                    shell: None,
                 },
                 FakeStep::Text("done".into()),
             ])],

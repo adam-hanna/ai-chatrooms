@@ -146,8 +146,8 @@ use tokio::task::AbortHandle;
 use super::{
     AgentDriver, BusUrl, Capabilities, CompactionCause, CredentialState, Decision, DriverContext,
     DriverError, DriverEvent, DriverFactory, DriverResult, ErrorKind, LaunchConfig, ModelInfo,
-    ModelList, PermissionRequest, PlanStep, ProviderDescriptor, SessionSummary, StartCheck,
-    StopReason, TurnInput,
+    ModelList, PermissionRequest, PlanStep, ProviderDescriptor, SessionSummary, ShellRequest,
+    StartCheck, StopReason, TurnInput,
 };
 use crate::bus_mcp::{SERVER_NAME, ToolOutcome};
 use crate::catalog::ProviderEntry;
@@ -417,6 +417,8 @@ pub enum FakeStep {
         input: serde_json::Value,
         key: String,
         note: Option<String>,
+        /// #499: the shell facts of a command request.
+        shell: Option<ShellRequest>,
     },
     /// M3. Sends `PermissionClosed`: the request ends with no answer (for
     /// example its tool call ended, or the CLI cancelled it).
@@ -2703,6 +2705,7 @@ async fn run_turn_steps(
                 input,
                 key,
                 note,
+                shell,
             } => {
                 let (answer, answered) = oneshot::channel();
                 let request = DriverEvent::PermissionRequest(Box::new(PermissionRequest {
@@ -2711,6 +2714,7 @@ async fn run_turn_steps(
                     input,
                     key,
                     note,
+                    shell,
                 }));
                 let sent = live
                     .send_with(|state| {

@@ -1022,7 +1022,14 @@ mod tests {
             );
         }
         assert!(table_exists(&store, "approvals").await);
-        assert_eq!(columns(&store, "approvals").await, M3_APPROVALS);
+        // #499 adds `shell_line`, `unsandboxed` and `rule_starts` after the
+        // M3 columns.
+        let approvals = columns(&store, "approvals").await;
+        assert_eq!(&approvals[..M3_APPROVALS.len()], M3_APPROVALS);
+        assert_eq!(
+            &approvals[M3_APPROVALS.len()..],
+            ["shell_line", "unsandboxed", "rule_starts"]
+        );
         let indexes: Vec<String> = sqlx::query_scalar(
             "SELECT name FROM sqlite_schema WHERE type = 'index' AND name IN \
              ('one_adopter', 'approvals_open', 'approval_rules', 'sessions_by_vendor') \

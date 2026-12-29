@@ -2,9 +2,11 @@
 //! sections 3.3, 3.5 and 7; PRD 4 F6, 10, 11.7).
 //!
 //! A request of a CLI is one row of `approvals`. A rule is a row with
-//! `remember = 1`, `state = allowed` and no `revoked_at`. The `Debug` of each
-//! type here prints no tool input, no note and no reason: they can hold text
-//! of the agent or of the human.
+//! `remember = 1`, `state = allowed` and no `revoked_at`. #499
+//! (`docs/design-always-allow.md`): a rule is exact (`rule_starts` `NULL`,
+//! each rule of `v0.1.0`) or a prefix rule (the starts of commands). The
+//! `Debug` of each type here prints no tool input, no note, no reason and no
+//! word of a rule: they can hold text of the agent or of the human.
 
 use std::fmt;
 use std::str::FromStr;
@@ -76,9 +78,12 @@ pub struct PermissionLog {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ApprovalAnswer {
     AllowOnce,
-    /// Allow, and keep a rule for this member (decision 5: an exact match of
-    /// the key).
-    AlwaysAllow,
+    /// Allow, and keep a rule for this member. #499: `choice` is the ID of
+    /// one [`RuleChoice`] of the request. The core takes only a choice that
+    /// it offered for this request, and makes the rule from its own data.
+    AlwaysAllow {
+        choice: String,
+    },
     Deny {
         reason: Option<String>,
     },
@@ -88,10 +93,84 @@ impl fmt::Debug for ApprovalAnswer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AllowOnce => f.write_str("AllowOnce"),
-            Self::AlwaysAllow => f.write_str("AlwaysAllow"),
+            // The ID of a choice is a word of the core, not text of a person.
+            Self::AlwaysAllow { choice } => f
+                .debug_struct("AlwaysAllow")
+                .field("choice", choice)
+                .finish(),
             Self::Deny { reason } => f
                 .debug_struct("Deny")
                 .field("reason", &reason.as_ref().map(|text| text.len()))
+                .finish(),
+        }
+    }
+}
+
+/// The kind of an "Always allow" rule (#499).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum RuleKind {
+    /// The exact input: the key of the driver (the rule of `v0.1.0`).
+    Exact,
+    /// The start of each command: its first word or its first two words.
+    Prefix,
+}
+
+/// One choice of "Always allow" for one request (#499;
+/// `docs/design-always-allow.md`, section 6). The core makes the choices
+/// from its own data (`shell_line::choices`), and the UI shows them in
+/// their order with their words. The UI sends back only `id`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct RuleChoice {
+    /// A stable ID: `first-words`, `first-word` or `exact`.
+    pub id: String,
+    pub kind: RuleKind,
+    /// The words of a prefix rule: one start for each command of the line,
+    /// with no repeat. Empty for the exact rule.
+    pub starts: Vec<Vec<String>>,
+    /// The choice that the app proposes: the first one.
+    pub proposal: bool,
+}
+
+impl fmt::Debug for RuleChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RuleChoice")
+            .field("id", &self.id)
+            .field("kind", &self.kind)
+            .field("starts", &self.starts.len())
+            .finish()
+    }
+}
+
+/// The rule that an "Always allow" answer writes (#499).
+#[derive(Clone, PartialEq, Eq)]
+pub enum NewRule {
+    /// The exact key of the request.
+    Exact,
+    /// The starts of commands.
+    Prefix(Vec<Vec<String>>),
+}
+
+impl NewRule {
+    /// The words of a prefix rule, else `None`.
+    pub fn starts(&self) -> Option<&Vec<Vec<String>>> {
+        match self {
+            Self::Exact => None,
+            Self::Prefix(starts) => Some(starts),
+        }
+    }
+}
+
+impl fmt::Debug for NewRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exact => f.write_str("Exact"),
+            Self::Prefix(starts) => f
+                .debug_struct("Prefix")
+                .field("starts", &starts.len())
                 .finish(),
         }
     }
@@ -112,6 +191,12 @@ pub struct NewApproval {
     pub match_key: String,
     /// A warning of the driver for the tray.
     pub note: Option<String>,
+    /// #499: the shell line of a command request that a prefix rule can
+    /// match, as the driver read it with certainty. `None`: only the exact
+    /// rule.
+    pub shell_line: Option<String>,
+    /// #499: after Allow, the command runs with no sandbox.
+    pub unsandboxed: bool,
 }
 
 impl fmt::Debug for NewApproval {
@@ -125,12 +210,16 @@ impl fmt::Debug for NewApproval {
 }
 
 /// An "Always allow" rule in the machine of a member (section 7.2): a request
-/// with the same key gets `Allow` with no row in the tray.
+/// with the same key gets `Allow` with no row in the tray. #499: a prefix
+/// rule (`starts`) allows a shell line of the same tool when each command
+/// of the line starts with one of its starts, or of another prefix rule.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ApprovalRule {
     pub id: ApprovalId,
     pub tool: String,
     pub match_key: String,
+    /// `None`: an exact rule.
+    pub starts: Option<Vec<Vec<String>>>,
 }
 
 impl fmt::Debug for ApprovalRule {
@@ -149,6 +238,7 @@ impl ApprovalRule {
             id: approval.id.clone(),
             tool: approval.tool.clone(),
             match_key: approval.match_key.clone(),
+            starts: approval.rule_starts.clone(),
         }
     }
 }
@@ -177,6 +267,13 @@ pub struct ApprovalView {
     pub remember: bool,
     pub created_at: UnixMillis,
     pub answered_at: Option<UnixMillis>,
+    /// #499: the choices of "Always allow", in their order, the proposal
+    /// first. The core made them from the row (`shell_line::choices`).
+    pub choices: Vec<RuleChoice>,
+    /// #499: after Allow, the command runs with no sandbox. The tray says so
+    /// for a prefix rule: each command that the rule allows runs with no
+    /// sandbox.
+    pub unsandboxed: bool,
 }
 
 /// The facts of the member of a request that the tray shows with it:
@@ -221,6 +318,8 @@ impl ApprovalView {
             remember: approval.remember,
             created_at: approval.created_at,
             answered_at: approval.answered_at,
+            choices: crate::shell_line::choices(approval.shell_line.as_deref()),
+            unsandboxed: approval.unsandboxed,
         }
     }
 }
@@ -236,6 +335,12 @@ pub struct ApprovalRuleView {
     /// The exact input of the request of the rule, as JSON text.
     pub input: String,
     pub created_at: UnixMillis,
+    /// #499: `exact` (each rule of `v0.1.0`) or `prefix`.
+    pub kind: RuleKind,
+    /// #499: the starts of a prefix rule. Empty for an exact rule.
+    pub starts: Vec<Vec<String>>,
+    /// #499: each command that the rule allows runs with no sandbox.
+    pub unsandboxed: bool,
 }
 
 impl fmt::Debug for ApprovalRuleView {
@@ -256,6 +361,13 @@ impl ApprovalRuleView {
             tool: approval.tool.clone(),
             input: approval.input_json.clone(),
             created_at: approval.created_at,
+            kind: if approval.rule_starts.is_some() {
+                RuleKind::Prefix
+            } else {
+                RuleKind::Exact
+            },
+            starts: approval.rule_starts.clone().unwrap_or_default(),
+            unsandboxed: approval.unsandboxed,
         }
     }
 }
@@ -280,8 +392,17 @@ mod tests {
             json!({ "kind": "deny", "reason": "no" })
         );
         let back: ApprovalAnswer =
-            serde_json::from_value(json!({ "kind": "always_allow" })).unwrap();
-        assert_eq!(back, ApprovalAnswer::AlwaysAllow);
+            serde_json::from_value(json!({ "kind": "always_allow", "choice": "exact" })).unwrap();
+        assert_eq!(
+            back,
+            ApprovalAnswer::AlwaysAllow {
+                choice: "exact".into()
+            }
+        );
+        // #499: an answer with no choice is not valid.
+        assert!(
+            serde_json::from_value::<ApprovalAnswer>(json!({ "kind": "always_allow" })).is_err()
+        );
     }
 
     #[test]
@@ -299,7 +420,11 @@ mod tests {
             input_json: r#"{"command":"cat secret"}"#.into(),
             match_key: r#"{"tool":"Bash","input":{"command":"cat secret"}}"#.into(),
             note: Some("secret note".into()),
+            shell_line: Some("cat secret".into()),
+            unsandboxed: false,
         };
         assert!(!format!("{new:?}").contains("secret"));
+        let rule = NewRule::Prefix(vec![vec!["secret".into()]]);
+        assert!(!format!("{rule:?}").contains("secret"));
     }
 }

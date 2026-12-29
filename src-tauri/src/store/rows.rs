@@ -50,7 +50,8 @@ macro_rules! member_columns {
 macro_rules! approval_columns {
     () => {
         "id, member_id, room_id, turn_id, permission_id, tool, input_json, match_key, note, \
-         state, remember, reason, created_at, answered_at, revoked_at"
+         state, remember, reason, created_at, answered_at, revoked_at, shell_line, unsandboxed, \
+         rule_starts"
     };
 }
 
@@ -378,6 +379,11 @@ pub(super) fn approval_from_row(row: &SqliteRow) -> StoreResult<Approval> {
         created_at: get_i64(row, "created_at")?,
         answered_at: get_opt_i64(row, "answered_at")?,
         revoked_at: get_opt_i64(row, "revoked_at")?,
+        shell_line: get_opt_text(row, "shell_line")?,
+        unsandboxed: get::<bool>(row, "unsandboxed")?,
+        rule_starts: get_opt_text(row, "rule_starts")?
+            .map(|text| parse_json(&text, "rule_starts"))
+            .transpose()?,
     })
 }
 

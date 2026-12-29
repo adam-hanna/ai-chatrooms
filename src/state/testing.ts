@@ -202,6 +202,9 @@ export function approval(id: string, change: Partial<ApprovalView> = {}): Approv
     remember: false,
     createdAt: 100,
     answeredAt: null,
+    // #499: the core offers at least the exact rule.
+    choices: [{ id: "exact", kind: "exact", starts: [], proposal: true }],
+    unsandboxed: false,
     ...change,
   };
 }
