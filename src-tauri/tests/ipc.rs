@@ -205,7 +205,8 @@ enum TsType {
     Null,
     Literal(String),
     Array(Box<TsType>),
-    Object(Vec<(String, TsType)>),
+    /// The fields: the name, the type, and if the field is optional (`name?:`).
+    Object(Vec<(String, TsType, bool)>),
     /// M4: a mapped type `{ [key in K]?: V }`, the binding of a map
     /// (`ProviderTexts.presetHelp`, `ProviderSettings.apiKeyFallback`).
     Map(Box<TsType>, Box<TsType>),
@@ -325,8 +326,9 @@ impl<'a> TsParser<'a> {
             } else {
                 self.ident()
             };
+            let optional = self.eat("?");
             self.expect(":");
-            fields.push((key, self.union()));
+            fields.push((key, self.union(), optional));
             self.eat(",");
         }
         TsType::Object(fields)
@@ -430,15 +432,22 @@ fn check_ts(value: &Value, ty: &TsType, path: &str) -> Result<(), String> {
             let Some(object) = value.as_object() else {
                 return fail("an object");
             };
-            let expected: BTreeSet<&str> = fields.iter().map(|(key, _)| key.as_str()).collect();
+            let expected: BTreeSet<&str> = fields.iter().map(|(key, ..)| key.as_str()).collect();
+            let required: BTreeSet<&str> = fields
+                .iter()
+                .filter(|(.., optional)| !optional)
+                .map(|(key, ..)| key.as_str())
+                .collect();
             let actual: BTreeSet<&str> = object.keys().map(String::as_str).collect();
-            if expected != actual {
+            if !required.is_subset(&actual) || !actual.is_subset(&expected) {
                 return Err(format!(
-                    "{path}: the fields are {actual:?}, the type has {expected:?}"
+                    "{path}: the fields are {actual:?}, the type has {expected:?} (required {required:?})"
                 ));
             }
-            for (key, field) in fields {
-                check_ts(&object[key], field, &format!("{path}.{key}"))?;
+            for (key, field, _) in fields {
+                if let Some(item) = object.get(key) {
+                    check_ts(item, field, &format!("{path}.{key}"))?;
+                }
             }
             Ok(())
         }
@@ -1034,6 +1043,8 @@ fn valid_args(command: &str) -> Value {
         "read_turn" => json!({ "memberId": REVIEWER, "turnId": "t1", "afterIdx": null }),
         // #490 (`docs/design-agent-view.md`, section 4.6).
         "read_turn_row" => json!({ "memberId": REVIEWER, "turnId": "t1", "idx": 0 }),
+        // #493 (`docs/design-agent-view.md`, section 4.1).
+        "send_open_part" => json!({ "memberId": REVIEWER }),
         other => panic!("give the arguments of the new command {other} in valid_args"),
     }
 }
@@ -2297,6 +2308,8 @@ fn sample_activity(seq: usize) -> ActivityEvent {
         tool: None,
         ok: None,
         stop: Some(StopReason::Completed),
+        whole: false,
+        skipped: None,
     }
 }
 
@@ -2876,6 +2889,8 @@ fn activity_of(room: &str, text: &str) -> UiEvent {
         tool: None,
         ok: None,
         stop: None,
+        whole: false,
+        skipped: None,
     })
 }
 

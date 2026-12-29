@@ -103,6 +103,7 @@ export const COMMANDS = {
   revokeApprovalRule: "revoke_approval_rule",
   roomTemplate: "room_template",
   saveTemplate: "save_template",
+  sendOpenPart: "send_open_part",
   sendTestNotification: "send_test_notification",
   setAgentDefaults: "set_agent_defaults",
   setApiKeyFallback: "set_api_key_fallback",
@@ -422,6 +423,15 @@ export function readTurnRow(
   idx: number,
 ): Promise<TranscriptEvent> {
   return call<TranscriptEvent>(COMMANDS.readTurnRow, { memberId, turnId, idx });
+}
+
+/**
+ * #493: asks the core for the text that the agent writes now, from its start.
+ * It comes as a `member://activity` with `whole`, in the order of the other
+ * activities. With no such text, nothing comes.
+ */
+export async function sendOpenPart(memberId: MemberId): Promise<void> {
+  await call<null>(COMMANDS.sendOpenPart, { memberId });
 }
 
 /** Returns the defaults for new agents. */

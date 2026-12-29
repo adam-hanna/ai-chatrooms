@@ -1,10 +1,11 @@
 //! The history of an agent for the view "Agents" of a room (PRD 11.5;
 //! `docs/design-agent-view.md`, section 4.1; `docs/design-m3.md`, section
-//! 13.1). Each command reads the store.
+//! 13.1). Each command reads the store, but for `send_open_part` (#493): only
+//! the actor of the member has the text that has no row yet.
 
 use tauri::State;
 
-use super::support::{ready, store_error};
+use super::support::{ready, store_error, supervisor_error};
 use crate::error::{CommandError, ErrorKind};
 use crate::model::{
     AgentHeader, Member, MemberId, MemberKind, MemberView, TranscriptEvent, TranscriptTurn,
@@ -12,6 +13,7 @@ use crate::model::{
 };
 use crate::state::{Core, CoreState};
 use crate::store::{StoreError, TurnCursor, TurnEventRow, TurnPage};
+use crate::supervisor::SupervisorError;
 
 /// The most turns of one page.
 pub const TRANSCRIPT_PAGE_LIMIT: u32 = 50;
@@ -278,6 +280,37 @@ pub async fn read_turn(
         after_idx,
     )
     .await
+}
+
+/// #493: the actor of the member sends the text that the agent writes now, from
+/// its start, as one `member://activity` with `whole`. The view "Agents" calls
+/// it when it opens in the middle of a turn (`docs/design-agent-view.md`,
+/// section 4.2).
+///
+/// # Errors
+///
+/// Returns a [`CommandError`].
+#[tauri::command]
+pub async fn send_open_part(
+    core: State<'_, CoreState>,
+    member_id: MemberId,
+) -> Result<(), CommandError> {
+    send_open_part_with(&*ready(&core, "send_open_part").await?, member_id).await
+}
+
+/// The body of [`send_open_part`]. A member with no turn has no open text: the
+/// answer is `Ok`, and no activity comes.
+///
+/// # Errors
+///
+/// Returns a [`CommandError`].
+pub async fn send_open_part_with(core: &Core, member_id: MemberId) -> Result<(), CommandError> {
+    const COMMAND: &str = "send_open_part";
+    tracing::debug!(command = COMMAND, member = %member_id, "command");
+    match core.supervisors().send_open_part(member_id).await {
+        Ok(()) | Err(SupervisorError::UnknownMember(_) | SupervisorError::NotRunning) => Ok(()),
+        Err(error) => Err(supervisor_error(COMMAND, error)),
+    }
 }
 
 /// The error text of a turn that is not a turn of the member, or that the

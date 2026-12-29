@@ -94,14 +94,17 @@ describe("the start", () => {
  * tools. The row of a part is in the store before the next activity goes out.
  * The activities come later, in their order. The answer of a read is the store
  * at any time between the call and the answer.
+ *
+ * `late` (#493): the view opens after the agent wrote for some time, so the
+ * activities before it are lost. The core sends the open part when the view
+ * asks.
  */
-async function streamRun(seed: number): Promise<void> {
+async function streamRun(seed: number, late: boolean): Promise<void> {
   let value = seed;
   const next = () => {
     value = (value * 1_103_515_245 + 12_345) % 2_147_483_648;
     return value / 2_147_483_648;
   };
-  const { core, controller } = await started([turn("t1", { endedAt: null, state: "running" })]);
   const rows: TranscriptEvent[] = [];
   const events: ActivityEvent[] = [];
   let open: { kind: "text" | "thinking"; text: string } | null = null;
@@ -129,6 +132,17 @@ async function streamRun(seed: number): Promise<void> {
     const text = blank ? "\n\n" : `w${words} `;
     open = { kind, text: (open?.text ?? "") + text };
     events.push(activity(MEMBER_ID, kind, { turnId: "t1", text }));
+  };
+  if (late) {
+    for (let count = 0; count < 12; count += 1) write();
+    events.length = 0;
+  }
+  const { core, controller } = await started([
+    turn("t1", { endedAt: null, state: "running", events: [...rows] }),
+  ]);
+  core.onOpenPart = () => {
+    if (open === null) return;
+    events.push(activity(MEMBER_ID, open.kind, { turnId: "t1", text: open.text, whole: true }));
   };
   const shown = () => {
     const state = controller.getState();
@@ -168,7 +182,8 @@ async function streamRun(seed: number): Promise<void> {
     answer = null;
     await flushPromises();
   };
-  await step(true);
+  // Late: live text can come before the view asks for the open part.
+  if (!late) await step(true);
   for (let count = 0; count < 120; count += 1) {
     const r = next();
     if (r < 0.4) write();
@@ -178,16 +193,152 @@ async function streamRun(seed: number): Promise<void> {
   }
   while (events.length > 0) await deliver();
   while (core.waiting.length > 0) await step(true);
+  while (events.length > 0) await deliver();
+  while (core.waiting.length > 0) await step(true);
   check();
+  expect(core.openPartAsks).toEqual([MEMBER_ID]);
 }
 
 describe("the live text and the stored rows", () => {
-  test("no order of the activities and the reads loses a text or shows it two times", async () => {
-    for (let seed = 1; seed <= 150; seed += 1) {
-      await streamRun(seed).catch((reason: unknown) => {
-        throw new Error(`seed ${seed}: ${String(reason)}`);
+  test.each([
+    ["from the start of the turn", false],
+    ["#493: from the middle of the turn", true],
+  ])(
+    "no order of the activities and the reads loses a text or shows it two times, %s",
+    async (_, late) => {
+      for (let seed = 1; seed <= 150; seed += 1) {
+        await streamRun(seed, late).catch((reason: unknown) => {
+          throw new Error(`seed ${seed}: ${String(reason)}`);
+        });
+      }
+    },
+  );
+});
+
+// #493: the view opens while the agent writes a part.
+describe("a view that opens in the middle of a part", () => {
+  const running = (events: TranscriptEvent[] = []) =>
+    turn("t1", { endedAt: null, state: "running", events });
+
+  test.each(["text", "thinking"] as const)("shows the %s from its start", async (kind) => {
+    const { core, controller } = await started([running()]);
+    const emit = (text: string, whole = false) =>
+      core.emit({
+        name: "member://activity",
+        payload: activity(MEMBER_ID, kind, { turnId: "t1", text, whole }),
       });
-    }
+    const texts = () => controller.getState().liveTails.map((tail) => tail.text);
+    // A live text comes before the answer of the core: its start is missing.
+    emit("three ");
+    expect(texts()).toEqual(["three "]);
+    // The view asks after its reads, one time.
+    expect(core.openPartAsks).toEqual([]);
+    core.answer("readTurn", running());
+    await flushPromises();
+    expect(core.openPartAsks).toEqual([MEMBER_ID]);
+    emit("one two three ", true);
+    expect(texts()).toEqual(["one two three "]);
+    emit("four");
+    expect(texts()).toEqual(["one two three four"]);
+    expect(core.openPartAsks).toEqual([MEMBER_ID]);
+  });
+
+  test("a view with no running turn does not ask", async () => {
+    const { core } = await started([turn("t1")]);
+    expect(core.openPartAsks).toEqual([]);
+  });
+
+  test("a resync asks again, because state events can be lost", async () => {
+    const { core } = await started([running()]);
+    core.answer("readTurn", running());
+    await flushPromises();
+    core.emit({ name: "core://resync", payload: { lost: 1 } });
+    await flushPromises();
+    core.answer("getAgent", header());
+    await flushPromises();
+    core.answer("readTranscript", [running()]);
+    await flushPromises();
+    core.answer("readTurn", running());
+    await flushPromises();
+    expect(core.openPartAsks).toEqual([MEMBER_ID, MEMBER_ID]);
+  });
+
+  test.each([
+    ["after a live text", true],
+    ["with no live text", false],
+  ])(
+    "a long part comes with its end, and the view says that its start is missing, %s",
+    async (_, first) => {
+      const { core, controller } = await started([running()]);
+      core.answer("readTurn", running());
+      await flushPromises();
+      // A live text came first: the cut part takes its place, and the next
+      // text adds to it.
+      if (first) {
+        core.emit({
+          name: "member://activity",
+          payload: activity(MEMBER_ID, "text", { turnId: "t1", text: "end " }),
+        });
+      }
+      core.emit({
+        name: "member://activity",
+        payload: activity(MEMBER_ID, "text", {
+          turnId: "t1",
+          text: "end ",
+          whole: true,
+          skipped: 9,
+        }),
+      });
+      core.emit({
+        name: "member://activity",
+        payload: activity(MEMBER_ID, "text", { turnId: "t1", text: "more" }),
+      });
+      expect(controller.getState().liveTails).toEqual([
+        expect.objectContaining({ text: "end more", skipped: 9 }),
+      ]);
+    },
+  );
+
+  test("the cut end of a part whose row came first does not show two times", async () => {
+    const { core, controller } = await started([running()]);
+    core.answer("readTurn", running());
+    await flushPromises();
+    core.emit({
+      name: "member://changed",
+      payload: member(MEMBER_ID, { name: "impl", state: "running" }),
+    });
+    await flushPromises();
+    core.answer("readTurn", running([textRow(0, "start middle end")]));
+    await flushPromises();
+    core.emit({
+      name: "member://activity",
+      payload: activity(MEMBER_ID, "text", {
+        turnId: "t1",
+        text: "middle ",
+        whole: true,
+        skipped: 6,
+      }),
+    });
+    expect(controller.getState().liveTails).toEqual([]);
+  });
+
+  test("a part whose row came first does not show two times", async () => {
+    const { core, controller } = await started([running()]);
+    core.answer("readTurn", running());
+    await flushPromises();
+    // The core sent the part and then wrote its row. A read gives the row first.
+    core.emit({
+      name: "member://changed",
+      payload: member(MEMBER_ID, { name: "impl", state: "running" }),
+    });
+    await flushPromises();
+    core.answer("readTurn", running([textRow(0, "one two")]));
+    await flushPromises();
+    core.emit({
+      name: "member://activity",
+      payload: activity(MEMBER_ID, "text", { turnId: "t1", text: "one ", whole: true }),
+    });
+    expect(controller.getState().liveTails).toEqual([]);
   });
 });
 

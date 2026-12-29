@@ -9,6 +9,7 @@ import {
   readTranscript,
   readTurn,
   readTurnRow,
+  sendOpenPart,
 } from "../../core/commands";
 import {
   type CoreEvent,
@@ -70,4 +71,5 @@ export const agentViewApi: AgentViewApi = {
   readTurn,
   readTurnRow,
   readRoomEvents,
+  sendOpenPart,
 };

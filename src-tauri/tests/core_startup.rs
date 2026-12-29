@@ -31,7 +31,9 @@ use ai_chatrooms::model::{
 use ai_chatrooms::process::platform::{self, IdentityCheck, ProcessIdentity};
 use ai_chatrooms::process::sweep::marker_for;
 use ai_chatrooms::process::{ChildSpec, GracefulSignal, ProcessSpawner};
-use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig, SCRATCH_DIR, SCRATCH_MARKER};
+use ai_chatrooms::state::{
+    CORE_SHUTDOWN_LIMIT, Core, CoreConfig, SCRATCH_DIR, SCRATCH_MARKER, STORE_RESERVE,
+};
 use ai_chatrooms::store::{DATABASE_FILE, Store};
 use async_trait::async_trait;
 use serde_json::json;
@@ -956,7 +958,14 @@ mod slow_driver {
 
 /// P2-4, P3-1: a driver whose `shutdown` never returns, with supervisor
 /// limits above the budget of the core. The core gives the supervisor its
-/// time less the reserve, and the store still closes in the 5 s.
+/// time less the reserve, and the store still closes.
+///
+/// The limit is for the shutdown, not for the last merge of the WAL file: that
+/// depends on the disk, and took up to 0.85 s on a Windows runner (issue
+/// #488), and the store has 0.2 s. A close that is given up goes on, so the
+/// test waits for its end. The report of the shutdown proves that the close
+/// started with its reserve, and a shutdown that never starts the close fails
+/// here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_driver_shutdown_keeps_the_limit_and_the_store_closes() {
     use ai_chatrooms::supervisor::actor::{Limits, TokioClock};
@@ -997,17 +1006,26 @@ async fn a_slow_driver_shutdown_keeps_the_limit_and_the_store_closes() {
     .await;
     drop(store);
     let started = std::time::Instant::now();
-    core.shutdown().await;
+    let report = core.shutdown().await;
     let took = started.elapsed();
+    // Step 1 was given up, and the close of the store still started with its
+    // reserve (`docs/design.md`, section 4.4). The half of the reserve is the
+    // margin for a slow timer.
+    assert!(!report.in_time, "{report:?}");
+    assert!(
+        report.store_time_left >= STORE_RESERVE / 2,
+        "the close of the store started with {:?} left: {report:?}",
+        report.store_time_left
+    );
     assert!(
         took < CORE_SHUTDOWN_LIMIT + Duration::from_millis(300),
         "the shutdown took {took:?}"
     );
     let wal = dir.path().join(format!("{DATABASE_FILE}-wal"));
-    assert!(
-        std::fs::metadata(&wal).map_or(true, |meta| meta.len() == 0),
-        "the store did not close in the limit"
-    );
+    h.eventually("the store is closed", async || {
+        std::fs::metadata(&wal).map_or(true, |meta| meta.len() == 0)
+    })
+    .await;
     tokio::time::timeout(WAIT, core.abort()).await.unwrap();
     drop(core);
     let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
