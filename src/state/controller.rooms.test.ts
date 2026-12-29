@@ -538,7 +538,6 @@ class HB {
       templates: null,
       approvals: null,
       agentDefaults: null,
-      transcript: null,
     });
     expect(this.state.providers).toEqual(this.truth.providers);
     const active = this.state.activeRoomId;
@@ -801,7 +800,6 @@ async function runSwitches(
     getMemberSettings: unused,
     listSessions: unused,
     describeSession: unused,
-    readTranscript: unused,
     getAgentDefaults: () => Promise.resolve(AGENT_DEFAULTS),
     setAgentDefaults: unused,
     // M4: the settings page does not open in this test.

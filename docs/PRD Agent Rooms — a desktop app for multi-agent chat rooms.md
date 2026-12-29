@@ -500,7 +500,7 @@ What the spikes changed, and the rules that each driver and the supervisor must 
 - **A deny reason reaches the agent in a different way on each CLI.** Claude Code: the `message` of the deny answer is the text of the tool result (#7). Codex: the reply has no reason member. The driver sends `decline` and then `turn/steer` with the reason text (#12, tested one time).
 - **`set_model` applies from the next turn.** Claude Code: the control requests `set_model` and `apply_flag_settings` (`effortLevel`). `apply_flag_settings` replies `success` also for a bad value, so the driver reads `get_settings` to confirm (#5). The driver does not use the `/model` and `/effort` prompts. Codex: there is no request. The driver keeps the two values and sends them as `model` and `effort` on the next `turn/start` (#10). Codex does not check the values: a bad value fails the turn and stays on the thread. Thus the driver sends only values from `list_models`.
 - **`set_permission_preset` is new (proposed).** The preset of a running agent can change (section 11.6), and it applies from the next turn. Claude Code: the control request `set_permission_mode` between turns. A change to Full auto is refused unless the process started in that mode, so for that change the driver starts a new process with `--resume` and the new mode (#7). Codex: `approvalPolicy` and `sandboxPolicy` on the next `turn/start` (#12).
-- **`ToolCall` and `ToolResult` are not complete on Codex.** A command that the sandbox blocked gave no item at all (#12). The transcript drawer must not assume one `ToolCall` for each command.
+- **`ToolCall` and `ToolResult` are not complete on Codex.** A command that the sandbox blocked gave no item at all (#12). The view "Agents" (section 11.5) must not assume one `ToolCall` for each command.
 - **`TextDelta` needs `--include-partial-messages` on Claude Code.** With it, the `assistant` event repeats the text of the deltas, and the driver must not send that text again. Claude Code sends one `assistant` event for each content block: the driver removes duplicates by `message.id` (#3).
 - **`Exited` on Codex belongs to all members of the process** (decision D11). Each of them resumes its thread on a new process.
 
@@ -1214,7 +1214,7 @@ Notes:
 
 ## 11. UI
 
-The main window has three columns: rooms on the left, the selected room's timeline in the centre, its members on the right. An agent's transcript opens as a drawer over the right side, and (proposed, #459) in a window of its own (section 11.5). Approvals are global.
+The main window has three columns: rooms on the left, the selected room's timeline in the centre, its members on the right. The centre has a switch with two views (owner decision of 28 December 2026, #489): Chat, with the timeline and the composer, and Agents, with the full output of one agent at a time (section 11.5). The app has one window. Approvals are global.
 
 ### 11.1 Rooms sidebar
 
@@ -1242,18 +1242,25 @@ The main window has three columns: rooms on the left, the selected room's timeli
 
 Each agent is a card showing name, role, provider, model, effort, state, context meter, pending deliveries, branch and commits ahead of base. M5 (owner decision of 2026-12-15; `docs/design-m5.md`, section 15.2): the card shows the basic data only (name, role, provider, model, effort, state, badges, context meter, pending deliveries), and the branch, the commits ahead of base, the route and the working directory are in a folded part "More". The card of the moderator is the first card. It has Replace and no Remove, and it shows the count of messages that wait for its decision. The context meter shows percent and tokens, or "not reported" when the driver cannot supply it. Both drivers report usage after each turn. The meter shows tokens with no percent while the driver has no window, which is the case before the first turn completes (#6). After a compaction of a Codex agent, the meter shows its last value as stale until the next turn (#11).
 
-Card actions: Open transcript, Open in window (proposed, #459), Stop turn, Compact, Restart with handoff, Hold, Edit, Remove. (M5) Edit and Add agent open a dialog (section 11.6). Actions the driver does not support are hidden. Both v1 drivers support each action. The "what to keep" field of Compact shows a note when the driver has `compact_keep: false`: the agent gets the text with its next turn (section 8.4).
+Card actions: Transcript (it shows the view "Agents" with that agent, section 11.5; owner decision of 28 December 2026, #489), Stop turn, Compact, Restart with handoff, Hold, Edit, Remove. (M5) Edit and Add agent open a dialog (section 11.6). Actions the driver does not support are hidden. Both v1 drivers support each action. The "what to keep" field of Compact shows a note when the driver has `compact_keep: false`: the agent gets the text with its next turn (section 8.4).
 
 Panel actions: Add agent, Pause or Resume room, Close room, Room settings, Save as template. M4 adds Export room (with the warning of section 11.8) and, for a closed room, Delete room (section 12; `docs/design-m4.md`, sections 8.2, 8.3 and 14.3).
 
-### 11.5 Agent transcript drawer
+### 11.5 The view "Agents"
 
-- Read-only live view of one agent's turns: the turn input collapsed, streamed text, tool calls with collapsed input and result, and token usage per turn.
-- A tool call can have no result, and on Codex a command that the sandbox blocked has no tool call at all (#12). The drawer does not wait for a result to close a turn.
+Owner decision of 28 December 2026 (#489; `docs/design-agent-view.md`, sections 3 and 4). This view replaces the transcript drawer and the separate window of each agent (#459).
+
+- The switch in the middle of the room shows Chat or Agents. Agents uses the full space of the chat. A list at its top selects the agent: each agent of the room with its state, the moderator first, and at the end each removed agent that has turns, with the mark "removed". The members panel, the approvals tray, the banners and the room controls show in both views.
+- The app keeps the place of the reader in each view, the selected agent and a draft of the composer while the room is open.
+- The history has each turn of each session of the agent that the store holds, the oldest at the top and the newest at the bottom, as the chat. Older turns load when the user scrolls to the top. It follows a running turn live, and it keeps its place when the user scrolls up, with "Jump to newest".
+- The look is the look of the chat. The text of the agent shows as a message. A tool call and its result are blocks in monospace between the texts. Each turn has its token usage.
+- **Each text shows in full, with no click:** the turn input, the text of the agent and of a subagent, each field of a tool input with its real line breaks, the tool result, an urgent message, a plan and an error. No text has a cut or "…". A very long block has a "Collapse" button, and it starts open. When the store holds only a part of a text, the view says so in words, with the size of the missing part when the app knows it.
+- Each text of an agent or a tool shows as text only, never as markup of the app, with its hidden characters visible.
+- A tool call can have no result, and on Codex a command that the sandbox blocked has no tool call at all (#12). The view does not wait for a result to close a turn.
 - Bus tool calls are visually distinct from the agent's other tools.
-- An urgent message that the supervisor steered into a turn is a row of that turn, labelled "Urgent message", shown like the folded input of the turn (`docs/design-m4.md`, section 7.7). A steered message that Claude Code ran as a turn of its own is the input of that turn.
-- A Message this agent button pre-fills the composer with its name.
-- **The agent output window (proposed, #459; `docs/design-agent-view.md`, sections 3 and 4).** "Open in window" on the card and in the drawer opens one window for each agent, or brings it to the front. The window shows each turn of each session of the agent that the store holds, the oldest at the top, in pages of 50 turns, as a terminal: a monospace font, the full text of the agent, each tool call as one line with its input folded under it, and the first lines of its result. It follows a running turn live and keeps its place when the user scrolls up, with "Jump to newest". Its only control is Stop turn, and it reads and stops only its own agent. It cannot show what the app does not store: the thinking of the model, command output while it runs, a tool result past the limit of the driver (4096 bytes; 16 KiB proposed), and the outputs of section 12 that are never stored (`docs/design-agent-view.md`, section 4.5). The app exits when the main window closes.
+- An urgent message that the supervisor steered into a turn is a row of that turn, labelled "Urgent message" (`docs/design-m4.md`, section 7.7). A steered message that Claude Code ran as a turn of its own is the input of that turn.
+- "Message this agent" shows the chat and puts the name of the agent into the composer. "Stop turn" shows while a turn runs.
+- The view cannot show what the app does not store: the thinking of the model, command output while it runs, the part of a tool result past the limit of the driver (16 KiB), and the outputs of section 12 that are never stored (`docs/design-agent-view.md`, section 4.5).
 
 ### 11.6 Agent form
 

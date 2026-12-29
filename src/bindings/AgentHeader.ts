@@ -4,7 +4,7 @@ import type { RoomId } from "./RoomId";
 import type { RoomState } from "./RoomState";
 
 /**
- * #459 (`docs/design-agent-view.md`, section 4.1): the header of the agent
- * window.
+ * The answer of `get_agent`: an agent and its room
+ * (`docs/design-agent-view.md`, section 4.1).
  */
 export type AgentHeader = { member: MemberView, roomId: RoomId, roomName: string, roomState: RoomState, };

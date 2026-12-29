@@ -21,6 +21,8 @@ import { afterEach, describe, expect, test } from "vitest";
 import { App } from "./App";
 import type { MemberView } from "./bindings/MemberView";
 import type { RoomSummary } from "./bindings/RoomSummary";
+import type { AgentViewApi } from "./features/agentView/controller";
+import { header, row } from "./features/agentView/testing";
 import { AGENT_DEFAULTS, type CommandName, FakeCore, INFO } from "./state/fakeCore";
 import {
   flushPromises,
@@ -30,6 +32,7 @@ import {
   provider,
   snapshot,
   summary,
+  turn,
 } from "./state/testing";
 import { failOnConsoleErrors, settle, settledScreen } from "./state/testingDom";
 
@@ -155,10 +158,24 @@ async function waitForCall(core: FakeCore, name: CommandName): Promise<void> {
   expect(core.calls(name).length).toBeGreaterThan(0);
 }
 
+/** The core of the view "Agents": the agent has one turn with a plan. */
+const AGENT_API: AgentViewApi = {
+  onCoreEvent: () => Promise.resolve(() => undefined),
+  getAgent: () => Promise.resolve(header({ member: MOD })),
+  readTranscript: () =>
+    Promise.resolve([
+      turn("t1", {
+        events: [row(0, "plan", { explanation: null, steps: [{ step: "a", status: "pending" }] })],
+      }),
+    ]),
+  readTurn: () => Promise.resolve(turn("t1")),
+  readRoomEvents: () => Promise.resolve([]),
+};
+
 /** Starts the app on a fake core, and shows the room `ROOM_ID`. */
 async function startRoom(room: RoomSummary, members: MemberView[]) {
   const core = new FakeCore();
-  const view = render(<App api={core.api} />);
+  const view = render(<App api={core.api} agentApi={AGENT_API} />);
   await settle(() => core.listen());
   await waitForCall(core, "listRooms");
   await settle(() => {
@@ -215,6 +232,20 @@ describe("the room view (issue #440)", () => {
     }
     expect(escapes(container)).toEqual([]);
   });
+
+  test("the view Agents (#489): its hidden text stays in its own boxes that scroll", async () => {
+    const room = summary({ hasModerator: true, waiting: 2 });
+    const { container, screen } = await startRoom(room, [HUMAN, MOD, IMPL, REV]);
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Agents" })));
+    for (const selector of [
+      ".room-switch .room-sr-only",
+      ".agent-history .agent-sr-only",
+      ".agent-history-scroll .agent-turn",
+    ]) {
+      expect(container.querySelector(selector), selector).not.toBeNull();
+    }
+    expect(escapes(container)).toEqual([]);
+  });
 });
 
 /** Starts the app with no room, with Full auto as the default preset of new agents. */
@@ -264,6 +295,23 @@ describe("the pages with no positioned box of their own (issue #440, review P1-1
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Settings" })));
     expect(container.querySelector(".app-main .member-warning-name")).not.toBeNull();
     expect(escapes(container)).toEqual([]);
+  });
+});
+
+describe("the switch in the app (#489)", () => {
+  test("a draft of the composer and its text box stay while Agents shows", async () => {
+    const { screen } = await startRoom(summary({ hasModerator: true }), [HUMAN, MOD, IMPL, REV]);
+    const box = screen.getByLabelText<HTMLTextAreaElement>("Message");
+    await settle(() => fireEvent.change(box, { target: { value: "a draft" } }));
+    await settle(() =>
+      fireEvent.click(screen.getByRole("button", { name: "Open the transcript of reviewer" })),
+    );
+    const select = screen.getByRole<HTMLSelectElement>("combobox", { name: "Agent" });
+    expect(select.value).toBe(REV.id);
+    expect(document.activeElement).toBe(select);
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: /^Chat/ })));
+    expect(screen.getByLabelText("Message")).toBe(box);
+    expect(box.value).toBe("a draft");
   });
 });
 

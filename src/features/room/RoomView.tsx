@@ -22,17 +22,19 @@ import type { WorktreeStatus } from "../../bindings/WorktreeStatus";
 import { errorText } from "../../core/coreText";
 import type { CoreError } from "../../core/errors";
 import { isRemoved } from "../../state/members";
-import { eventsMissing, type RoomCache, type TranscriptCache } from "../../state/reducer";
+import { eventsMissing, type RoomCache } from "../../state/reducer";
 import type { RulesApi, SessionsApi } from "../agentForm/AgentForm";
+import { AgentView } from "../agentView/AgentView";
+import { agentViewApi } from "../agentView/api";
+import type { AgentViewApi } from "../agentView/controller";
 import { Composer } from "../composer/Composer";
 import { MembersPanel, type ModeratorDialogProps } from "../members/MembersPanel";
 import { PresetWarningBadge } from "../members/PresetWarningBadge";
 import { roomWarnings } from "../members/presetWarning";
 import { RoomActions } from "../roomSettings/RoomActions";
 import { RoomSettings } from "../roomSettings/RoomSettings";
-import { activeModerator } from "../timeline/describe";
+import { activeModerator, waitingCount, waitingCountText } from "../timeline/describe";
 import { Timeline } from "../timeline/Timeline";
-import { TranscriptDrawer } from "../transcript/TranscriptDrawer";
 import {
   NOT_TRUSTED_EXPLAINED,
   NOT_TRUSTED_INDICATOR,
@@ -100,7 +102,8 @@ export type MembersM3Props = {
   onEdit: (memberId: string, settings: AgentSettings) => Promise<void>;
   /** The Edit dialog: the current settings of an agent, with its prompt (`get_member_settings`). */
   readSettings: (memberId: string) => Promise<AgentSettings>;
-  onOpenTranscript: (memberId: string) => void;
+  /** Shows the view "Agents" with this agent. */
+  onOpenAgent: (memberId: string) => void;
   /** The defaults for new agents, or `undefined` before the first read (as `AgentForm` takes them). */
   defaults: AgentDefaults | undefined;
   /** The last read of the defaults failed: Add agent says that it uses the built-in defaults. */
@@ -112,8 +115,8 @@ export type MembersM3Props = {
 };
 
 /**
- * A request of the transcript drawer to put `@name` into the composer
- * ("Message this agent", docs/design-m3.md, section 13.4), passed to
+ * A request of the view "Agents" to put `@name` into the composer
+ * ("Message this agent", docs/design-agent-view.md, section 3.1), passed to
  * `Composer` with a spread. `key` changes at each request. A `Composer` that
  * does not declare it yet ignores it.
  */
@@ -148,16 +151,6 @@ export type RoomCalls = {
   describeSession: (provider: string, sessionId: string) => Promise<SessionOption>;
   listRules: (memberId: string) => Promise<ApprovalRuleView[]>;
   revokeRule: (ruleId: string) => Promise<void>;
-  /** Opens the transcript drawer of a member. It never rejects. */
-  openTranscript: (memberId: string) => void;
-  /** Reads the turns before the first one of the drawer. */
-  loadOlderTurns: () => Promise<void>;
-  closeTranscript: () => void;
-  /**
-   * #459 (docs/design-agent-view.md, A2): opens the agent window of a member.
-   * `undefined`: the card and the drawer offer no "Open in window".
-   */
-  openAgentWindow?: ((memberId: string) => Promise<void>) | undefined;
   // M4 (docs/design-m4.md, sections 8.2, 8.3 and 14.3): the room actions.
   /** Exports the room. The core opens the save panel. `null`: the user cancelled. */
   exportRoom: (format: ExportFormat) => Promise<ExportReceipt | null>;
@@ -194,21 +187,28 @@ export type RoomViewProps = {
   /** The names of the templates that exist (`list_templates`). None when it is not given. */
   templateNames?: readonly string[];
   // M3 (docs/design-m3.md, section 13.3).
-  /** The transcript drawer, or `null` (the default) when it is closed. */
-  transcript?: TranscriptCache | null;
-  /** The error of the last read of the transcript, or `null`. */
-  transcriptError?: CoreError | null;
   /** The defaults for new agents, or `null` (the default) before the first read. */
   agentDefaults?: AgentDefaults | null;
   /** The last read of the defaults failed. */
   agentDefaultsFailed?: boolean;
+  /** The calls of the core that the view "Agents" makes. A test gives a fake. */
+  agentApi?: AgentViewApi;
 };
+
+/** The two views in the middle of the room (docs/design-agent-view.md, section 3.1). */
+type MiddleView = "chat" | "agents";
 
 const NO_NAMES: readonly string[] = [];
 
 /**
- * One room (PRD 11): the timeline in the centre with the composer below it,
- * and the members on the right.
+ * One room (PRD 11): the chat (the timeline with the composer below it) or
+ * the output of one agent in the centre, and the members on the right.
+ *
+ * The switch "Chat" and "Agents" is above the two views
+ * (docs/design-agent-view.md, section 3.1). The views lie in the same place.
+ * The one that does not show keeps its layout (`room.css`), so that it keeps
+ * its scroll position, its filters and an unsent draft. The view "Agents"
+ * starts when the human opens it the first time.
  *
  * The seams of `Timeline`, `Composer` and `MembersPanel` (design 8.4). This
  * component owns the layout, and each part fills its slot:
@@ -340,6 +340,22 @@ export function RoomView(props: RoomViewProps): JSX.Element {
     () => ({ listRules: calls.listRules, revokeRule: calls.revokeRule }),
     [calls],
   );
+  const [middle, setMiddle] = useState<MiddleView>("chat");
+  const [agentsOpened, setAgentsOpened] = useState(false);
+  const [agentId, setAgentId] = useState<string | null>(null);
+  const [agentFocus, setAgentFocus] = useState(0);
+  const showAgents = useCallback(() => {
+    setMiddle("agents");
+    setAgentsOpened(true);
+  }, []);
+  const onOpenAgent = useCallback(
+    (memberId: string) => {
+      setAgentId(memberId);
+      showAgents();
+      setAgentFocus((key) => key + 1);
+    },
+    [showAgents],
+  );
   const membersM3: MembersM3Props = {
     onCompact: calls.compactMember,
     onRestart: calls.restartMember,
@@ -347,23 +363,20 @@ export function RoomView(props: RoomViewProps): JSX.Element {
     onStartFresh: calls.startFresh,
     onEdit: calls.editMember,
     readSettings: calls.memberSettings,
-    onOpenTranscript: calls.openTranscript,
+    onOpenAgent,
     defaults: props.agentDefaults ?? undefined,
     defaultsFailed: props.agentDefaultsFailed === true,
     sessions,
     rules,
   };
-  // "Message this agent" in the drawer: the composer gets `@name`.
+  // "Message this agent": the chat shows, and the composer gets `@name`.
   const [mention, setMention] = useState<ComposerM3Props["mention"]>(null);
   const composerM3: ComposerM3Props = { mention };
   const onMessage = useCallback((name: string) => {
+    setMiddle("chat");
     setMention((current) => ({ name, key: (current?.key ?? 0) + 1 }));
   }, []);
-  // The drawer shows a member of this room only.
-  const transcript = props.transcript ?? null;
-  const drawerMember = transcript === null ? null : (room.members[transcript.memberId] ?? null);
-  const drawerOpen = transcript !== null && drawerMember !== null;
-  const drawerActivity = drawerMember === null ? null : (room.activity[drawerMember.id] ?? null);
+  const waiting = waitingCount(summary);
   const pauseReason = summary.state === "paused" ? pauseReasonText(summary.pauseReason) : null;
   // A closed room has no settings: `update_room` needs `running` or `paused`.
   const showSettings = settingsOpen && summary.state !== "closed";
@@ -455,7 +468,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
           </section>
         )}
       </header>
-      <section className="room-timeline" aria-label="Timeline">
+      <section className="room-timeline" aria-label={middle === "chat" ? "Timeline" : "Agents"}>
         {props.roomError !== null && (
           <div className="notice notice-error" role="alert">
             <span>
@@ -494,23 +507,60 @@ export function RoomView(props: RoomViewProps): JSX.Element {
             onRetry={props.onRetry}
           />
         )}
-        <div className="room-timeline-slot">
-          <Timeline messages={room.messages} members={room.members} {...paging} {...timelineRoom} />
+        {/* biome-ignore lint/a11y/useSemanticElements: two buttons of one switch, not fields of a form. */}
+        <div className="room-switch" role="group" aria-label="View">
+          <button type="button" aria-pressed={middle === "chat"} onClick={() => setMiddle("chat")}>
+            Chat
+            {/* The timeline shows this count itself. */}
+            {middle === "agents" && waiting > 0 && (
+              <span className="room-switch-waiting" title={waitingCountText(waiting)}>
+                <span aria-hidden="true"> · {waiting} waiting</span>
+                <span className="room-sr-only">, {waitingCountText(waiting)}</span>
+              </span>
+            )}
+          </button>
+          <button type="button" aria-pressed={middle === "agents"} onClick={showAgents}>
+            Agents
+          </button>
         </div>
-        <div className="room-composer">
-          {/* PRD F7: a paused room keeps the messages queued, so only a closed room refuses a post. */}
-          <Composer
-            members={activeMembers}
-            disabled={summary.state === "closed"}
-            roomRunning={summary.state === "running"}
-            onSend={send}
-            {...composerM3}
-          />
+        <div className="room-views">
+          <div className="room-view" hidden={middle !== "chat"}>
+            <div className="room-timeline-slot">
+              <Timeline
+                messages={room.messages}
+                members={room.members}
+                {...paging}
+                {...timelineRoom}
+              />
+            </div>
+            <div className="room-composer">
+              {/* PRD F7: a paused room keeps the messages queued, so only a closed room refuses a post. */}
+              <Composer
+                members={activeMembers}
+                disabled={summary.state === "closed"}
+                roomRunning={summary.state === "running"}
+                onSend={send}
+                {...composerM3}
+              />
+            </div>
+          </div>
+          {agentsOpened && (
+            <div className="room-view" hidden={middle !== "agents"}>
+              <AgentView
+                members={members}
+                active={middle === "agents"}
+                selected={agentId}
+                onSelect={setAgentId}
+                focusKey={agentFocus}
+                api={props.agentApi ?? agentViewApi}
+                onMessage={onMessage}
+                onStopTurn={calls.stopTurn}
+              />
+            </div>
+          )}
         </div>
       </section>
-      {/* The drawer lies over the members panel: its covered controls leave
-          the tab order while the drawer is open. */}
-      <aside className="room-members" aria-label="Members" inert={drawerOpen}>
+      <aside className="room-members" aria-label="Members">
         {props.providersError !== null && (
           <div className="notice notice-error" role="alert">
             <span>The providers could not be read: {errorText(props.providersError)}</span>{" "}
@@ -527,35 +577,8 @@ export function RoomView(props: RoomViewProps): JSX.Element {
           {...membersRoom}
           {...membersM3}
           {...membersM5}
-          onOpenWindow={calls.openAgentWindow}
         />
       </aside>
-      {transcript !== null && drawerMember !== null && (
-        <div className="room-drawer">
-          {props.transcriptError !== undefined && props.transcriptError !== null && (
-            <div className="notice notice-error" role="alert">
-              <span>The transcript could not be read: {errorText(props.transcriptError)}</span>{" "}
-              <button type="button" onClick={() => void props.onReload()}>
-                Read again
-              </button>
-            </div>
-          )}
-          <TranscriptDrawer
-            member={drawerMember}
-            turns={transcript.turns}
-            fromStart={transcript.fromStart}
-            activity={drawerActivity}
-            onLoadOlder={calls.loadOlderTurns}
-            onMessage={onMessage}
-            onClose={calls.closeTranscript}
-            onOpenWindow={
-              calls.openAgentWindow === undefined
-                ? undefined
-                : () => calls.openAgentWindow?.(drawerMember.id) ?? Promise.resolve()
-            }
-          />
-        </div>
-      )}
     </div>
   );
 }

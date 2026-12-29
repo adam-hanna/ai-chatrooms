@@ -55,10 +55,6 @@
 //   the list. An answer that fails reads the list again, so that the tray
 //   shows what the store says: an answer can fail while the request is
 //   still open.
-// - The transcript drawer holds the turns of one member. The controller
-//   reads its last page when the drawer opens, at each resync, and when the
-//   member leaves a turn (`member://changed` from `running`,
-//   `needs_approval` or `compacting` to another state).
 // - The defaults for new agents are read at the start, at each resync and
 //   when the settings page opens.
 // - M4 (docs/design-m4.md, section 14.3): the provider settings, the room
@@ -76,7 +72,6 @@ import type { DataInfo } from "../bindings/DataInfo";
 import type { DecisionDraft } from "../bindings/DecisionDraft";
 import type { ExportFormat } from "../bindings/ExportFormat";
 import type { ExportReceipt } from "../bindings/ExportReceipt";
-import type { MemberState } from "../bindings/MemberState";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageDraft } from "../bindings/MessageDraft";
 import type { MessageView } from "../bindings/MessageView";
@@ -99,7 +94,6 @@ import type { RoomSummary } from "../bindings/RoomSummary";
 import type { RoomTemplate } from "../bindings/RoomTemplate";
 import type { SessionOption } from "../bindings/SessionOption";
 import type { TemplateSummary } from "../bindings/TemplateSummary";
-import type { TranscriptTurn } from "../bindings/TranscriptTurn";
 import type { WorktreeStatus } from "../bindings/WorktreeStatus";
 import { CoreError, toCoreError } from "../core/errors";
 import type { CoreEvent } from "../core/events";
@@ -174,17 +168,6 @@ export type CoreApi = {
   getMemberSettings(memberId: string): Promise<AgentSettings>;
   listSessions(roomId: string, provider: string): Promise<SessionOption[]>;
   describeSession(provider: string, sessionId: string): Promise<SessionOption>;
-  readTranscript(
-    memberId: string,
-    beforeTurnId: string | null,
-    limit: number | null,
-  ): Promise<TranscriptTurn[]>;
-  /**
-   * #459 (docs/design-agent-view.md, section 3.1): makes or focuses the agent
-   * window of a member. Optional: a fake of a test that does not give it
-   * rejects the action.
-   */
-  openAgentWindow?: ((memberId: string) => Promise<void>) | undefined;
   getAgentDefaults(): Promise<AgentDefaults>;
   setAgentDefaults(defaults: AgentDefaults): Promise<AgentDefaults>;
   // M4 (docs/design-m4.md, section 14.1).
@@ -275,16 +258,6 @@ export type CoreActions = {
   getMemberSettings(memberId: string): Promise<AgentSettings>;
   listSessions(roomId: string, provider: string): Promise<SessionOption[]>;
   describeSession(provider: string, sessionId: string): Promise<SessionOption>;
-  /** Opens the transcript drawer of a member and reads its last page. It never rejects. */
-  openTranscript(memberId: string): void;
-  /** Reads the page of turns before the first cached turn. Rejects with a `CoreError`. */
-  loadOlderTurns(): Promise<void>;
-  closeTranscript(): void;
-  /**
-   * #459: opens the agent window of a member, or focuses it when it is open.
-   * The core makes the window. Rejects with a `CoreError`.
-   */
-  openAgentWindow(memberId: string): Promise<void>;
   /** Shows the settings page and reads the defaults again. */
   openSettings(): void;
   /** Shows the active room again. */
@@ -396,19 +369,6 @@ function documentVisible(): boolean {
 
 /** The default of `keepOlderPages`. */
 export const KEEP_OLDER_PAGES = 2;
-
-/**
- * The most turns that one `read_transcript` call returns (docs/design-m3.md,
- * section 13.1). A page with fewer turns holds the first turn of the member.
- */
-export const TRANSCRIPT_LIMIT = 50;
-
-/** The states of a member in a turn. The drawer reads the last page again when a member leaves them. */
-const TURN_STATES: ReadonlySet<MemberState> = new Set<MemberState>([
-  "running",
-  "needs_approval",
-  "compacting",
-]);
 
 /** The part of the state that an event changes. */
 type Domain = "providers" | "rooms" | "room" | "approvals";
@@ -527,12 +487,6 @@ export function createCoreController(
   /** The defaults read and save: a later call wins. */
   let defaultsTicket = 0;
   let defaultsApplied = 0;
-  /**
-   * Each read of the last transcript page takes a ticket. A page of an older
-   * ticket is dropped, and so is its error. Closing the drawer also moves it.
-   */
-  let transcriptTicket = 0;
-  let readingOlderTurns: Promise<void> | null = null;
   /** Each M4 settings read and save takes a ticket of its part: a later call wins. */
   const settingsTickets: Record<SettingsRead, { next: number; applied: number }> = {
     providerSettings: { next: 0, applied: 0 },
@@ -565,27 +519,8 @@ export function createCoreController(
       void readAgentDefaults();
       void readSettings();
     }
-    if (turnEnded(previous, state)) {
-      void readTranscriptLast();
-    }
     followUp();
     markRead();
-  }
-
-  /** `true` when the member of the open drawer left a turn between the two states. */
-  function turnEnded(previous: UiState, next: UiState): boolean {
-    const memberId = next.transcript?.memberId;
-    if (memberId === undefined || previous.room === next.room || live === null) {
-      return false;
-    }
-    const before = previous.room?.members[memberId]?.state;
-    const after = next.room?.members[memberId]?.state;
-    return (
-      before !== undefined &&
-      after !== undefined &&
-      TURN_STATES.has(before) &&
-      !TURN_STATES.has(after)
-    );
   }
 
   /** Reads the defaults for new agents. A later read or save wins. */
@@ -680,67 +615,6 @@ export function createCoreController(
    */
   async function readSettings(): Promise<void> {
     await Promise.all(SETTINGS_READS.map((read) => readSettingsPart(read)));
-  }
-
-  /**
-   * Reads the last page of the transcript of the open drawer. A newer read,
-   * or a close of the drawer, drops its page and its error.
-   */
-  async function readTranscriptLast(): Promise<void> {
-    const memberId = state.transcript?.memberId;
-    if (memberId === undefined || live === null) {
-      return;
-    }
-    const ticket = ++transcriptTicket;
-    dispatch({ type: "reading", read: "transcript" });
-    try {
-      const turns = await api.readTranscript(memberId, null, TRANSCRIPT_LIMIT);
-      if (ticket === transcriptTicket && state.transcript?.memberId === memberId) {
-        dispatch({
-          type: "transcript",
-          memberId,
-          turns,
-          fromStart: turns.length < TRANSCRIPT_LIMIT,
-          older: false,
-        });
-      }
-    } catch (reason: unknown) {
-      if (ticket === transcriptTicket && state.transcript?.memberId === memberId) {
-        dispatch({ type: "readFailed", read: "transcript", error: toCoreError(reason) });
-      }
-    }
-  }
-
-  /** Reads the page of turns before the first cached turn of the drawer. */
-  function loadOlderTurns(): Promise<void> {
-    if (readingOlderTurns !== null) {
-      return readingOlderTurns;
-    }
-    const run = call(async () => {
-      const transcript = state.transcript;
-      const first = transcript?.turns[0];
-      if (transcript === null || first === undefined || transcript.fromStart) {
-        return;
-      }
-      const memberId = transcript.memberId;
-      const turns = await api.readTranscript(memberId, first.id, TRANSCRIPT_LIMIT);
-      // The drawer changed, or a read of the last page replaced the cache
-      // meanwhile: this page does not join it. The user can ask again.
-      if (state.transcript?.memberId !== memberId || state.transcript.turns[0]?.id !== first.id) {
-        return;
-      }
-      dispatch({
-        type: "transcript",
-        memberId,
-        turns,
-        fromStart: turns.length < TRANSCRIPT_LIMIT,
-        older: true,
-      });
-    }).finally(() => {
-      readingOlderTurns = null;
-    });
-    readingOlderTurns = run;
-    return run;
   }
 
   /**
@@ -1271,9 +1145,6 @@ export function createCoreController(
     if (state.activeRoomId !== null) {
       all.push(readPart("room"));
     }
-    if (state.transcript !== null) {
-      all.push(readTranscriptLast());
-    }
     if (creating > 0) {
       // `create_room` gives a snapshot, so it is a read of the room that was
       // in flight when the resync came. It does not count (design 8.2).
@@ -1483,21 +1354,6 @@ export function createCoreController(
     getMemberSettings: (memberId) => call(() => api.getMemberSettings(memberId)),
     listSessions: (roomId, provider) => call(() => api.listSessions(roomId, provider)),
     describeSession: (provider, sessionId) => call(() => api.describeSession(provider, sessionId)),
-    openTranscript(memberId) {
-      dispatch({ type: "openTranscript", memberId });
-      void readTranscriptLast();
-    },
-    loadOlderTurns,
-    closeTranscript() {
-      transcriptTicket += 1;
-      dispatch({ type: "closeTranscript" });
-    },
-    openAgentWindow: (memberId) =>
-      act(() =>
-        api.openAgentWindow === undefined
-          ? Promise.reject(new CoreError("unavailable", "the app cannot open a window here"))
-          : api.openAgentWindow(memberId),
-      ),
     openSettings: () => dispatch({ type: "view", view: "settings" }),
     closeSettings: () => dispatch({ type: "view", view: "room" }),
     async saveAgentDefaults(defaults) {
@@ -1626,9 +1482,6 @@ export function createCoreController(
       }
       if (state.readErrors.agentDefaults !== null) {
         all.push(readAgentDefaults());
-      }
-      if (state.readErrors.transcript !== null) {
-        all.push(readTranscriptLast());
       }
       for (const read of SETTINGS_READS) {
         if (state.settingsErrors[read] !== null) {

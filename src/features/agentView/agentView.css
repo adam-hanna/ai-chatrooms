@@ -1,0 +1,405 @@
+/*
+ * The view "Agents" of a room (docs/design-agent-view.md, sections 3 and 4.3).
+ *
+ * It has the look of the chat: the tokens of src/styles.css, and the card and
+ * the inset body of a message (timeline.css). A tool call and each other row
+ * is a block between the cards, with its text in monospace. Each class here
+ * starts with "agent-", and no class of the agent dialogs has the same name.
+ *
+ * A text from an agent or a tool cannot leave its box: it wraps, and the
+ * labels of the app are outside of it. No rule here hides or clips a text.
+ */
+
+.agent-view {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.agent-view-none {
+  margin: var(--space-6) var(--space-4);
+  text-align: center;
+}
+
+.agent-view-head {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-3);
+  padding: var(--space-2) var(--space-4);
+  border-bottom: 1px solid var(--color-border);
+  font-size: 0.87rem;
+}
+
+.agent-view-select {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.agent-view-select select {
+  min-width: 0;
+  max-width: 40ch;
+}
+
+.agent-view-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-inline-start: auto;
+}
+
+/* The smallest window (800 px) leaves about 240 px for the view: the two buttons stay on one line. */
+@media (max-width: 1000px) {
+  .agent-view-actions {
+    gap: var(--space-1);
+  }
+
+  .agent-view-actions button {
+    padding-inline: var(--space-2);
+    font-size: 0.8rem;
+  }
+}
+
+.agent-untrusted {
+  unicode-bidi: isolate;
+  overflow-wrap: anywhere;
+}
+
+.agent-history {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.agent-history-notice {
+  flex: none;
+  margin-bottom: var(--space-2);
+}
+
+.agent-history-scroll {
+  /* It scrolls: the containing block of a hidden text in it (issue #440, src/styles.css). */
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  /* The component keeps the position itself (scroll anchoring is not in each webview). */
+  overflow-anchor: none;
+  padding: var(--space-3) var(--space-4);
+}
+
+.agent-history-scroll:focus-visible {
+  outline: 2px solid var(--color-focus);
+  outline-offset: -2px;
+}
+
+.agent-history-older {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin-bottom: var(--space-3);
+}
+
+.agent-history-empty {
+  margin: var(--space-6) 0;
+  text-align: center;
+}
+
+.agent-history-start {
+  margin: 0 0 var(--space-3);
+  text-align: center;
+}
+
+.agent-history-jump {
+  position: absolute;
+  bottom: var(--space-3);
+  left: 50%;
+  /* Else the button has at most half of the width of the view. */
+  width: max-content;
+  max-width: calc(100% - 2 * var(--space-3));
+  transform: translateX(-50%);
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+  color: var(--color-accent-text);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.25);
+}
+
+.agent-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* The turns. */
+
+.agent-turns,
+.agent-rows,
+.agent-plan-steps {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.agent-rows > li {
+  margin-top: var(--space-2);
+}
+
+.agent-turns > li + li {
+  margin-top: var(--space-6);
+}
+
+.agent-turn-title {
+  margin: 0 0 var(--space-2);
+  padding-bottom: var(--space-1);
+  border-bottom: 1px solid var(--color-border);
+  font-size: 0.93rem;
+}
+
+.agent-turn-facts {
+  color: var(--color-muted);
+  font-weight: 400;
+}
+
+.agent-turn-failed {
+  color: var(--color-error);
+}
+
+.agent-turn-part {
+  margin: 0 0 var(--space-2);
+  font-size: 0.87rem;
+}
+
+.agent-session,
+.agent-mark {
+  margin: 0 0 var(--space-3);
+  color: var(--color-muted);
+  font-size: 0.87rem;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.agent-mark {
+  margin: var(--space-3) 0 0;
+}
+
+.agent-mark-failed {
+  color: var(--color-error);
+}
+
+.agent-mark-moderator {
+  color: var(--color-warning);
+}
+
+/* A text of the agent: the card of a message (.timeline-message). */
+
+.agent-message {
+  min-width: 0;
+  padding: var(--space-2) var(--space-3);
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+}
+
+.agent-turn > .agent-message {
+  margin-top: var(--space-2);
+}
+
+.agent-message-header {
+  margin: 0 0 var(--space-1);
+  font-size: 0.87rem;
+}
+
+.agent-message-sender {
+  font-weight: 700;
+}
+
+.agent-message-body {
+  min-width: 0;
+  padding: var(--space-1) var(--space-2);
+  background: var(--color-bg);
+  border-inline-start: 3px solid var(--color-border);
+  border-radius: 0 var(--radius) var(--radius) 0;
+  overflow: auto;
+}
+
+.agent-message-subagent {
+  margin: var(--space-2) 0;
+  border-style: dashed;
+}
+
+/* The live text has no Markdown yet, but it is the same message: the same font and no box of its own. */
+.agent-message-live .md-plain {
+  padding: 0;
+  background: none;
+  border: 0;
+  font: inherit;
+}
+
+/* The blocks between the cards. */
+
+.agent-block {
+  min-width: 0;
+  padding: var(--space-2) var(--space-3);
+  background: var(--color-surface-muted);
+  border-radius: var(--radius);
+  font-size: 0.87rem;
+}
+
+.agent-block-bus {
+  border-inline-start: 3px solid var(--color-accent);
+}
+
+.agent-block-steered {
+  border-inline-start: 3px solid var(--color-warning-border);
+}
+
+.agent-block-error {
+  background: var(--color-error-bg);
+  border-inline-start: 3px solid var(--color-error);
+}
+
+.agent-block-input {
+  background: transparent;
+  border: 1px solid var(--color-border);
+}
+
+.agent-block-title,
+.agent-block-label,
+.agent-field-short,
+.agent-line,
+.agent-empty,
+.agent-plan-text {
+  margin: 0;
+}
+
+.agent-line {
+  padding: 0 var(--space-3);
+  font-size: 0.87rem;
+  overflow-wrap: anywhere;
+}
+
+.agent-row-label {
+  font-weight: 600;
+}
+
+.agent-tool-name,
+.agent-field-name,
+.agent-field-value {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.agent-field-name {
+  color: var(--color-muted);
+}
+
+.agent-text-block,
+.agent-field-short,
+.agent-result {
+  margin-top: var(--space-1);
+}
+
+.agent-block > .agent-text-block:first-child {
+  margin-top: 0;
+}
+
+.agent-block-label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  overflow-wrap: anywhere;
+}
+
+/* The label of a long text stays in view, so that "Collapse" is always near. */
+.agent-block-label-long {
+  position: sticky;
+  /* The scroll box has a padding at the top. */
+  top: calc(-1 * var(--space-3));
+  z-index: 1;
+  padding: var(--space-1) 0;
+  background: var(--color-surface-muted);
+}
+
+.agent-block-input .agent-block-label-long {
+  background: var(--color-bg);
+}
+
+.agent-block-error .agent-block-label-long {
+  background: var(--color-error-bg);
+}
+
+.agent-collapse {
+  padding: 0 var(--space-2);
+  font-size: 0.8rem;
+}
+
+/* The text itself: monospace, with its line breaks, and long lines wrap. */
+.agent-box {
+  margin: var(--space-1) 0 0;
+  padding: var(--space-1) var(--space-2);
+  background: var(--color-bg);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.8rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.agent-block-input .agent-box,
+.agent-block-error .agent-box {
+  padding: 0;
+  background: none;
+  border: 0;
+}
+
+.agent-result-failed .agent-block-label {
+  color: var(--color-error);
+}
+
+.agent-result-failed .agent-box {
+  border-color: var(--color-error);
+}
+
+/* The words about a part of a text that is not in the store. */
+.agent-missing {
+  margin: var(--space-1) 0 0;
+  color: var(--color-warning);
+  font-size: 0.87rem;
+}
+
+.agent-plan-step {
+  display: flex;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
+}
+
+.agent-plan-mark {
+  flex: none;
+}
+
+.agent-plan-words {
+  color: var(--color-muted);
+}
+
+.agent-plan-completed .agent-plan-mark {
+  color: var(--color-accent);
+}
+
+.agent-plan-in_progress {
+  font-weight: 600;
+}

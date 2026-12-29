@@ -211,11 +211,11 @@
 }
 
 /*
- * A low and narrow window (issue #414): each label goes next to its select,
+ * A narrow window (issues #414 and #489): each label goes next to its select,
  * so that the filters take two lines and not four. In a window of 1101 px
  * or more in width, the four parts are on one line, as before.
  */
-@media (max-height: 760px) and (max-width: 1100px) {
+@media (max-width: 1100px) {
   .timeline-filters {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr);
@@ -355,6 +355,18 @@
   background: var(--color-warning-bg);
   font-weight: 600;
   overflow-wrap: anywhere;
+}
+
+/* The smallest window (issue #489): the button stays on one line, so that the switch of the room takes no height from the messages. */
+@media (max-width: 900px) {
+  .timeline-head {
+    padding-top: var(--space-1);
+  }
+
+  .timeline-waiting {
+    padding-inline: var(--space-1);
+    font-size: 0.8rem;
+  }
 }
 
 .timeline-allowed {

@@ -2,19 +2,19 @@
 // shell and of `RoomView` replace the real parts with these doubles
 // (`vi.mock`), so that they check only the props that the parts get (design
 // 8.4, docs/design-m2.md 11.5). The issues that own `Timeline`, `Composer`,
-// `MembersPanel`, `RoomSettings`, `RoomActions`, `Wizard`, `TranscriptDrawer`
+// `MembersPanel`, `RoomSettings`, `RoomActions`, `Wizard`, `AgentView`
 // and `SettingsPage` can then change them with no
 // change to a test of this directory or of `src/App.test.tsx`. The app does
 // not import this file.
 
 import type { JSX } from "react";
+import type { AgentView } from "../agentView/AgentView";
 import type { Composer } from "../composer/Composer";
 import type { MembersPanel } from "../members/MembersPanel";
 import type { RoomActions } from "../roomSettings/RoomActions";
 import type { RoomSettings } from "../roomSettings/RoomSettings";
 import type { SettingsPage } from "../settings/SettingsPage";
 import type { Timeline } from "../timeline/Timeline";
-import type { TranscriptDrawer } from "../transcript/TranscriptDrawer";
 import type { Wizard } from "../wizard/Wizard";
 import type {
   ComposerM3Props,
@@ -36,7 +36,7 @@ export type MembersPanelProps = Parameters<typeof MembersPanel>[0] &
 export type RoomSettingsProps = Parameters<typeof RoomSettings>[0];
 export type RoomActionsProps = Parameters<typeof RoomActions>[0];
 export type WizardProps = Parameters<typeof Wizard>[0];
-export type TranscriptDrawerProps = Parameters<typeof TranscriptDrawer>[0];
+export type AgentViewProps = Parameters<typeof AgentView>[0];
 export type SettingsPageProps = Parameters<typeof SettingsPage>[0];
 
 /** The last props that each double got. */
@@ -47,7 +47,7 @@ export const seen: {
   roomSettings: RoomSettingsProps | null;
   roomActions: RoomActionsProps | null;
   wizard: WizardProps | null;
-  transcript: TranscriptDrawerProps | null;
+  agents: AgentViewProps | null;
   settings: SettingsPageProps | null;
 } = {
   timeline: null,
@@ -56,7 +56,7 @@ export const seen: {
   roomSettings: null,
   roomActions: null,
   wizard: null,
-  transcript: null,
+  agents: null,
   settings: null,
 };
 
@@ -67,13 +67,13 @@ export function resetSeen(): void {
   seen.roomSettings = null;
   seen.roomActions = null;
   seen.wizard = null;
-  seen.transcript = null;
+  seen.agents = null;
   seen.settings = null;
 }
 
-export function TranscriptDrawerDouble(props: TranscriptDrawerProps): JSX.Element {
-  seen.transcript = props;
-  return <div data-testid="transcript-double" />;
+export function AgentViewDouble(props: AgentViewProps): JSX.Element {
+  seen.agents = props;
+  return <div data-testid="agents-double" />;
 }
 
 export function SettingsPageDouble(props: SettingsPageProps): JSX.Element {
@@ -141,9 +141,6 @@ export function fakeRoomCalls(change: Partial<RoomCalls> = {}): RoomCalls {
     describeSession: () => Promise.reject(new Error("no session in this test")),
     listRules: () => Promise.resolve([]),
     revokeRule: () => Promise.resolve(),
-    openTranscript: () => undefined,
-    loadOlderTurns: () => Promise.resolve(),
-    closeTranscript: () => undefined,
     exportRoom: () => Promise.resolve(null),
     deleteRoom: () => Promise.resolve(),
     ...change,
