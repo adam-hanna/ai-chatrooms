@@ -297,9 +297,6 @@ export function ThinkingText(props: { text: string; live?: boolean }): JSX.Eleme
   );
 }
 
-/** Says who wrote the thinking text: it is not the full thinking. */
-export const THINKING_SOURCE = "by a model of the vendor";
-
 /** A text of an agent or a subagent, as Markdown, as the chat shows a message. */
 function MessageCard(props: {
   header: ReactNode;
@@ -346,12 +343,7 @@ function RowBody(props: RowProps): JSX.Element {
       return (
         <div className="agent-block agent-thinking">
           <TextBlock
-            label={
-              <>
-                <span className="agent-row-label">Thinking (summary)</span>{" "}
-                <span className="agent-thinking-source">{THINKING_SOURCE}</span>
-              </>
-            }
+            label={<span className="agent-row-label">Thinking (summary)</span>}
             name="the thinking summary"
             value={row.text}
             body={ThinkingText}

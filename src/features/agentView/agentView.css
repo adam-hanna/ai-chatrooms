@@ -383,10 +383,6 @@
   background: var(--color-bg);
 }
 
-.agent-thinking-source {
-  font-weight: 400;
-}
-
 .agent-thinking-text {
   margin: var(--space-1) 0 0;
 }

@@ -5773,6 +5773,21 @@ mod tests {
         );
     }
 
+    /// #490: the parse can cut a result in the middle of a token, and the
+    /// redaction does not find that part. The end of the text is dropped and
+    /// counts as missing, also when the text is below the limit of a result
+    /// (the redaction made it shorter).
+    #[test]
+    fn a_result_that_the_parse_cut_in_a_token_shows_no_part_of_it() {
+        let part = format!("/mcp/{}", "ab".repeat(20));
+        let text = format!("{}{part}", "x".repeat(200));
+        let kept = text.len() - REDACT_ROOM;
+        assert_eq!(
+            cut_summary(CutText { text, missing: 10 }),
+            format!("{}\n[{} more bytes]", "x".repeat(kept), 10 + REDACT_ROOM)
+        );
+    }
+
     #[test]
     fn text_and_tool_calls_with_no_running_turn_are_ignored() {
         let mut parser = StreamParser::new();

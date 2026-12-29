@@ -57,14 +57,7 @@ import { clockTime, ERROR_TEXT_LIMIT, firstChars } from "../members/memberText";
 import type { Part } from "../timeline/describe";
 import { type AgentViewApi, createHistoryController } from "./controller";
 import { headKey, isLargeWindow, rowKey, stepBefore, unitsOf, windowStart } from "./historyWindow";
-import {
-  BlockToggle,
-  RowItem,
-  TextBlock,
-  THINKING_SOURCE,
-  ThinkingText,
-  WholeResults,
-} from "./RowItem";
+import { BlockToggle, RowItem, TextBlock, ThinkingText, WholeResults } from "./RowItem";
 import { type HistoryState, type LiveTail, markLook, markParts, placeMarks } from "./state";
 import { type Row, rowsOf, triggerLabel, turnStateLabel, usageText } from "./turnRows";
 import { createWholeRows, type RowId } from "./wholeRows";
@@ -626,15 +619,9 @@ function LivePart(props: { name: string; tail: LiveTail }): JSX.Element | null {
         <p className="agent-block-label">
           <span>
             {live ? (
-              <>
-                {name} is thinking{" "}
-                <span className="agent-thinking-source">(summary, {THINKING_SOURCE})</span>
-              </>
+              <>{name} is thinking</>
             ) : (
-              <>
-                <span className="agent-row-label">Thinking (summary)</span>{" "}
-                <span className="agent-thinking-source">{THINKING_SOURCE}</span>
-              </>
+              <span className="agent-row-label">Thinking (summary)</span>
             )}
           </span>
         </p>

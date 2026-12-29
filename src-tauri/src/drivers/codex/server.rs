@@ -4750,6 +4750,16 @@ mod tests {
         };
         assert!(message.ends_with(CUT_MARK));
         assert!(message.len() <= MAX_TEXT_BYTES + CUT_MARK.len());
+        // #490: one text of the thinking summary has the limit of a text.
+        let event = bound_event(DriverEvent::ThinkingDelta {
+            text: "x".repeat(MAX_TOOL_INPUT_BYTES + 1),
+            new_part: true,
+        });
+        let DriverEvent::ThinkingDelta { text, new_part } = &event else {
+            panic!()
+        };
+        assert!(*new_part && text.ends_with(CUT_MARK));
+        assert!(text.len() <= MAX_TOOL_INPUT_BYTES + CUT_MARK.len());
         // #490: a tool result that the parser cut, with its mark, stays whole.
         let summary =
             crate::drivers::cut_tool_result("x".repeat(MAX_TOOL_RESULT_BYTES), 9_000_000_000);

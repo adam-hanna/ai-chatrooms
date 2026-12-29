@@ -231,11 +231,13 @@ Both CLIs give a **summary** of the thinking of the model, and only when the app
 
 - **Claude Code.** `--thinking-display` accepts `summarized`, `omitted` and `highlights`. Another value is an error. `claude --help` does not show the option. The API documentation says that `display` does not change the cost. The `assistant` line with the `thinking` block comes before the `content_block_stop` of the block. A `system/thinking_tokens` line comes before each delta. The text can end with a blank line. The driver passes the option on each start and resume, and starts the CLI one more time with no option when the CLI refuses it (`docs/design-agent-view.md`, section 4.6).
 - **Codex.** The summary has parts. A delta names its item (`itemId`) and its part (`summaryIndex`). `item/reasoning/summaryPartAdded` comes before the part 1 and not before the part 0, so the parser does not use it. The completed item has each part in `summary`. A summary has one short title for each part, for example `**Checking composites in Euler polynomial range**`.
-- **Not tested:** the forwarded thinking of a subagent (it gives no event), and `summary` with a model that has no reasoning.
+- **Not tested:** the forwarded thinking of a subagent (it gives no event), `summary` with a model that has no reasoning, and a Codex service that refuses `summary: "detailed"` (for example on the API-key route). The driver has no second try for that.
 
-**The limit of a tool result is 256 KiB** (`MAX_TOOL_RESULT_BYTES`; it was 16 KiB, "History gaps (#466)", (a)). The pruned parse of a Claude line keeps the first 288 KiB of each result text (`MAX_KEPT_RESULT_BYTES`) and the count of the other bytes. The text blocks of an `assistant` line keep their 32 KiB. For Codex, the limit of an event was a second limit: `bound_event` cut each result to 8 KiB, also after #466. It now lets a result with its mark through. The byte budget of the event queue of a Codex member stays 8 MiB, so 32 results of 256 KiB that the supervisor did not read yet use it up, and the driver then interrupts the turn (the rule for each flood of events).
+**The limit of a tool result is 256 KiB** (`MAX_TOOL_RESULT_BYTES`; it was 16 KiB, "History gaps (#466)", (a)). The pruned parse of a Claude line keeps the first 288 KiB of each result text (`MAX_KEPT_RESULT_BYTES`) and the count of the other bytes. The text blocks of an `assistant` line keep their 32 KiB. For Codex, the limit of an event was a second limit: `bound_event` cut each result to 8 KiB, also after #466. It now lets a result with its mark through.
 
-Measured with `claude_line_memory.rs` (a line has at most 32 MiB, so the kept bytes are never more than that):
+**The events that wait for the supervisor** (by calculation, not measured). The channel of one member holds 256 events, for both CLIs. 256 results of 256 KiB are 64 MiB. Before #490 they were 4 MiB for Claude Code (16 KiB each) and 2 MiB for Codex (8 KiB each). The highest bound of the channel does not change: a tool input can have 1 MiB, so it is 256 MiB. A Codex member also has its event queue before the channel. Its budget stays 8 MiB, which is 31 results of 256 KiB. The channel fills first. Thus the driver interrupts the turn (the rule for each flood of events) only when about 288 results of 256 KiB wait, not 32.
+
+Measured with `claude_line_memory.rs`, for the parse of **one** line, without the events that wait (a line has at most 32 MiB, so the kept bytes are never more than that):
 
 | Line | Peak | Kept |
 | --- | --- | --- |
@@ -245,7 +247,7 @@ Measured with `claude_line_memory.rs` (a line has at most 32 MiB, so the kept by
 | One result with 2 700 parts of 8 KB | 22.4 MiB | 0.25 MiB (0.02 MiB before) |
 | A thinking delta of 32 MiB | 32.0 MiB | 32.0 MiB (as a text delta) |
 
-The bounds of `codex_line_memory.rs` and `codex_queue_memory.rs` do not change.
+The bounds of `codex_line_memory.rs` and `codex_queue_memory.rs` do not change. `codex_queue_memory.rs` measures tool inputs, not results of 256 KiB.
 
 **The live test.** `src-tauri/tests/live_thinking.rs` runs one room with one agent of each CLI. Each agent answers one question. The test checks that the store has a `thinking` row with text, before a `text` row. It takes 4 real turns (each agent took 2):
 

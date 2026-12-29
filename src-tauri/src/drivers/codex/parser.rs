@@ -46,7 +46,7 @@
 //! [`ThreadParser::fail_active_turn`]. The parser logs only method names and
 //! item types, at debug level.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde_json::{Map, Value, json};
 
@@ -281,6 +281,9 @@ struct Turn {
     /// #490: the item ID and the `summaryIndex` of the last delta of a
     /// thinking summary in this turn.
     reasoning: Option<(String, u64)>,
+    /// #490: the open `reasoning` items that had a delta: the end of such an
+    /// item repeats its text.
+    reasoned: HashSet<String>,
 }
 
 impl Turn {
@@ -294,6 +297,7 @@ impl Turn {
             unknown_items: 0,
             other_items: 0,
             reasoning: None,
+            reasoned: HashSet::new(),
         }
     }
 
@@ -1053,6 +1057,7 @@ impl ThreadParser {
             .is_some_and(|(open, index)| open == item && *index == part);
         if new_part {
             active.reasoning = Some((item.to_owned(), part));
+            active.reasoned.insert(item.to_owned());
         }
         vec![DriverEvent::ThinkingDelta {
             text: text.to_owned(),
@@ -1061,23 +1066,21 @@ impl ThreadParser {
     }
 
     /// #490: the end of a `reasoning` item. Its `summary` repeats the deltas,
-    /// so it gives events only when no delta of the item came. Codex
-    /// completes a reasoning item before the next item starts.
+    /// so it gives events only when no delta of the item came. Codex 0.177.4
+    /// completes a reasoning item before the next item starts. The rule also
+    /// holds for an end that comes later.
     fn reasoning_completed(&mut self, params: &Value, item: &Value) -> Vec<DriverEvent> {
         let turn = params.get("turnId").and_then(Value::as_str);
+        let in_compaction = self.in_compaction;
         let Some(active) = self
             .active
-            .as_ref()
-            .filter(|active| !self.in_compaction && turn == Some(active.vendor.as_str()))
+            .as_mut()
+            .filter(|active| !in_compaction && turn == Some(active.vendor.as_str()))
         else {
             return Vec::new();
         };
         let id = item.get("id").and_then(Value::as_str);
-        if active
-            .reasoning
-            .as_ref()
-            .is_some_and(|(open, _)| Some(open.as_str()) == id)
-        {
+        if id.is_some_and(|id| active.reasoned.remove(id)) {
             return Vec::new();
         }
         item.get("summary")
@@ -4754,6 +4757,82 @@ mod tests {
         assert_eq!(
             got,
             expected.map(|(text, new_part)| (text.to_owned(), new_part))
+        );
+    }
+
+    /// The thinking texts of `events`. Another event fails the test.
+    fn thinking(parser: &mut ThreadParser, method: &str, params: &Value) -> Vec<String> {
+        let events = parser.on_notification(method, params).unwrap();
+        let text = |event| match event {
+            DriverEvent::ThinkingDelta { text, .. } => text,
+            other => panic!("{other:?}"),
+        };
+        events.into_iter().map(text).collect()
+    }
+
+    fn reasoning_delta(item: &str, text: &str) -> Value {
+        json!({ "threadId": "t", "turnId": "v1", "itemId": item, "delta": text,
+            "summaryIndex": 0 })
+    }
+
+    fn reasoning_item(item: &str, text: &str) -> Value {
+        json!({ "threadId": "t", "turnId": "v1",
+            "item": { "type": "reasoning", "id": item, "summary": [text], "content": [] } })
+    }
+
+    /// #490: the end of an item after the start of the next one does not
+    /// repeat its text. Codex 0.177.4 does not send this order.
+    #[test]
+    fn a_reasoning_item_that_ends_late_gives_its_text_once() {
+        let mut parser = running();
+        let mut got = Vec::new();
+        for (method, params) in [
+            (
+                "item/reasoning/summaryTextDelta",
+                reasoning_delta("r1", "a"),
+            ),
+            (
+                "item/reasoning/summaryTextDelta",
+                reasoning_delta("r2", "b"),
+            ),
+            ("item/completed", reasoning_item("r1", "a")),
+            ("item/completed", reasoning_item("r3", "c")),
+            ("item/completed", reasoning_item("r2", "b")),
+        ] {
+            got.extend(thinking(&mut parser, method, &params));
+        }
+        assert_eq!(got, ["a", "b", "c"]);
+    }
+
+    /// #490: the thinking about a compaction summary is not work of the
+    /// agent. It gives no event, from the deltas and from the end of an item.
+    #[test]
+    fn the_thinking_of_a_compaction_gives_no_event() {
+        let mut parser = running();
+        let compaction =
+            json!({ "turnId": "v1", "item": { "type": "contextCompaction", "id": "c" } });
+        let delta = "item/reasoning/summaryTextDelta";
+        let none: [&str; 0] = [];
+        assert_eq!(
+            thinking(&mut parser, delta, &reasoning_delta("r1", "a")),
+            ["a"]
+        );
+        let started = parser.on_notification("item/started", &compaction);
+        assert_eq!(started, Ok(vec![]));
+        assert_eq!(
+            thinking(&mut parser, delta, &reasoning_delta("r2", "b")),
+            none
+        );
+        for item in ["r2", "r3"] {
+            let item = reasoning_item(item, "b");
+            assert_eq!(thinking(&mut parser, "item/completed", &item), none);
+        }
+        parser
+            .on_notification("item/completed", &compaction)
+            .unwrap();
+        assert_eq!(
+            thinking(&mut parser, delta, &reasoning_delta("r4", "d")),
+            ["d"]
         );
     }
 

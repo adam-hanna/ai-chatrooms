@@ -9,7 +9,7 @@ import { CoreError } from "../../core/errors";
 import { activity, member, turn } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { AgentHistory, TEXTS } from "./AgentHistory";
-import { LONG_LINES, THINKING_SOURCE } from "./RowItem";
+import { LONG_LINES } from "./RowItem";
 import { LIVE_LIMIT, PAGE_LIMIT } from "./state";
 import {
   cutResult,
@@ -319,8 +319,8 @@ describe("the thinking summary", () => {
       "Check the range\n",
     ]);
     expect(box().querySelector("b, a, h1")).toBeNull();
-    // It says that it is a summary of the vendor, and it is no message.
-    expect(rows[0]?.textContent).toContain(`Thinking (summary) ${THINKING_SOURCE}`);
+    // It says that it is a summary, and it is no message.
+    expect(rows[0]?.textContent).toBe(`Thinking (summary)${SHOWN}`);
     expect(rows[0]?.querySelector(".agent-message")).toBeNull();
     expect(rows[0]?.textContent).not.toContain("impl");
   });
@@ -329,14 +329,14 @@ describe("the thinking summary", () => {
     const { core } = await open([running([call(0)])]);
     await thinks(core, "**Check the");
     const live = () => box().querySelector(".agent-thinking-live");
-    expect(live()?.textContent).toBe(`impl is thinking (summary, ${THINKING_SOURCE})Check the`);
+    expect(live()?.textContent).toBe("impl is thinkingCheck the");
     expect(live()?.textContent).not.toContain("…");
     expect(live()?.getAttribute("aria-live")).toBe("off");
     await thinks(core, SUMMARY.slice(11));
     expect(live()?.querySelector(".agent-thinking-text")?.textContent).toBe(SHOWN);
     await writes(core, "I start.");
     // The thinking ended, and its row did not come yet.
-    expect(live()?.textContent).toBe(`Thinking (summary) ${THINKING_SOURCE}${SHOWN}`);
+    expect(live()?.textContent).toBe(`Thinking (summary)${SHOWN}`);
     expect(box().querySelector(".agent-message-live")?.textContent).toContain("I start.");
     await settle(() => core.answer("readTurn", running([thinkingRow(1, SUMMARY)])));
     expect(live()).toBeNull();
@@ -773,6 +773,22 @@ describe("a long tool result", () => {
     await settle(() => fireEvent.scroll(box()));
     expect(topOf("t1/16")).toBe(before);
     expect(jump()).not.toBeNull();
+  });
+
+  test("the text that grows after a move with no scroll event yet keeps the new place", async () => {
+    const rows = Array.from({ length: 30 }, (_, index) =>
+      index === 3 ? cut(3) : row(index, "steered", { text: `row ${index}` }),
+    );
+    const { core } = await open([running(rows)]);
+    layout((key) => (key === "t1/3" && textOf(3) === output(3) ? 9000 : 100));
+    await writes(core, "Now ");
+    await scrollTo(1500);
+    // A browser moves the view first and sends the event later.
+    box().scrollTop = 1800;
+    const before = topOf("t1/19");
+    expect(await answer(core)).toBe(3);
+    expect(topOf("t1/3")).toBeLessThan(-9000);
+    expect(topOf("t1/19")).toBe(before);
   });
 
   test("a result above the limit of the driver has the true size of its missing part, in words", async () => {
