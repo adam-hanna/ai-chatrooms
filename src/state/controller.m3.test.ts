@@ -1,12 +1,11 @@
 // @vitest-environment node
 // The M3 parts of the controller (docs/design-m3.md, sections 7 and 13): the
 // approvals with the hold of events, the resync after a missed event, an
-// answer that the core refuses, the transcript reads, the defaults and the
-// new calls.
+// answer that the core refuses, the defaults and the new calls.
 
 import { afterEach, describe, expect, test } from "vitest";
 import { CoreError } from "../core/errors";
-import { createCoreController, TRANSCRIPT_LIMIT } from "./controller";
+import { createCoreController } from "./controller";
 import { AGENT_DEFAULTS, FakeCore, INFO } from "./fakeCore";
 import {
   approval,
@@ -14,12 +13,10 @@ import {
   flushPromises,
   HUMAN,
   member,
-  memberChanged,
   provider,
   ROOM_ID,
   snapshot,
   summary,
-  turns,
 } from "./testing";
 
 const flush = flushPromises;
@@ -148,56 +145,6 @@ describe("approvals", () => {
     core.resolve("listApprovals", [approval("b", { createdAt: 101 })]);
     await expect(answered).rejects.toBeInstanceOf(CoreError);
     expect(ids(controller)).toEqual(["b"]);
-  });
-});
-
-describe("the transcript", () => {
-  test("opens, reads the last page, and reads it again when the member leaves its turn", async () => {
-    const { core, controller } = await started();
-    controller.openTranscript("impl");
-    expect(core.calls("readTranscript")).toEqual([["impl", null, TRANSCRIPT_LIMIT]]);
-    core.resolve("readTranscript", turns(1, 2));
-    await flush();
-    expect(controller.getState().transcript?.turns.map((item) => item.id)).toEqual(["t1", "t2"]);
-    // needs_approval is still in the turn: no read.
-    core.emit(memberChanged(member("impl", { state: "needs_approval" })));
-    await flush();
-    expect(core.calls("readTranscript")).toEqual([]);
-    core.emit(memberChanged(member("impl", { state: "idle" })));
-    await flush();
-    expect(core.calls("readTranscript")).toEqual([["impl", null, TRANSCRIPT_LIMIT]]);
-    core.resolve("readTranscript", turns(1, 3));
-    await flush();
-    expect(controller.getState().transcript?.turns.map((item) => item.id)).toEqual([
-      "t1",
-      "t2",
-      "t3",
-    ]);
-  });
-
-  test("Load older reads the page before the first turn", async () => {
-    const { core, controller } = await started();
-    controller.openTranscript("impl");
-    core.resolve("readTranscript", turns(51, 100));
-    await flush();
-    expect(controller.getState().transcript?.fromStart).toBe(false);
-    const older = controller.loadOlderTurns();
-    expect(core.calls("readTranscript")).toEqual([["impl", "t51", TRANSCRIPT_LIMIT]]);
-    core.resolve("readTranscript", turns(40, 50));
-    await older;
-    const transcript = controller.getState().transcript;
-    expect(transcript?.turns[0]?.id).toBe("t40");
-    expect(transcript?.fromStart).toBe(true);
-  });
-
-  test("a page that comes after the drawer closed is dropped, and so is its error", async () => {
-    const { core, controller } = await started();
-    controller.openTranscript("impl");
-    controller.closeTranscript();
-    core.reject("readTranscript", { kind: "internal", message: "late" });
-    await flush();
-    expect(controller.getState().transcript).toBeNull();
-    expect(controller.getState().readErrors.transcript).toBeNull();
   });
 });
 

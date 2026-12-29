@@ -42,3 +42,17 @@ export function pauseReasonText(reason: PauseReason | null): string | null {
 export function unreadCount(room: Pick<RoomSummary, "lastSeq" | "readSeq">): number {
   return Math.max(0, room.lastSeq - room.readSeq);
 }
+
+/** The full words of a count of new messages, on the button Chat. */
+export function newMessagesText(count: number): string {
+  return count === 1 ? "1 new message" : `${count} new messages`;
+}
+
+/** The sign of an open close proposal on the button Chat, short and in full. */
+export const CLOSE_PROPOSED_SIGN = "close proposed";
+export const CLOSE_PROPOSED_TEXT = "the moderator proposes to close the room";
+
+/** A close proposal waits for the answer of the human (the timeline shows its two buttons). */
+export function hasOpenProposal(room: Pick<RoomSummary, "closeProposal" | "state">): boolean {
+  return room.closeProposal !== null && room.state !== "closed";
+}

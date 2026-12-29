@@ -42,33 +42,96 @@
 }
 
 /*
- * The transcript drawer (docs/design-m3.md, section 13.4) lies over the
- * right part of the room. The slot has a fixed height and scrolls, so that
- * `TranscriptDrawer` needs no scroll code.
+ * The switch "Chat" and "Agents" and the two views below it
+ * (docs/design-agent-view.md, section 3.1). The views lie in one grid cell.
+ * The view that does not show keeps its size: a box with `display: none`
+ * loses its scroll position. With `visibility: hidden`, no pointer, no key
+ * and no screen reader reaches it.
  */
 .room {
   position: relative;
 }
 
-.room-drawer {
-  position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  z-index: 10;
-  box-sizing: border-box;
+.room-switch {
   display: flex;
-  flex-direction: column;
-  width: min(520px, 100%);
-  overflow-y: auto;
-  padding: var(--space-3) var(--space-4);
-  border-left: 1px solid var(--color-border);
-  background: var(--color-surface);
-  box-shadow: -8px 0 24px rgb(0 0 0 / 12%);
+  flex: none;
+  padding: var(--space-2) var(--space-4) 0;
 }
 
-.room-drawer > .notice {
-  margin: 0 0 var(--space-2);
+.room-switch button {
+  border-radius: 0;
+}
+
+/* The signs of the button Chat can take a second line in a narrow window. A sign itself does not break. */
+.room-switch button:first-child {
+  text-align: start;
+}
+
+.room-switch-sign {
+  display: inline-block;
+  white-space: pre;
+}
+
+.room-switch button:first-child {
+  border-start-start-radius: var(--radius);
+  border-end-start-radius: var(--radius);
+}
+
+.room-switch button:last-child {
+  border-inline-start: 0;
+  border-start-end-radius: var(--radius);
+  border-end-end-radius: var(--radius);
+}
+
+.room-switch button[aria-pressed="true"] {
+  background: var(--color-accent);
+  border-color: var(--color-accent);
+  color: var(--color-accent-text);
+  font-weight: 600;
+}
+
+.room-switch button:focus-visible {
+  /* Above the other button, so that the outline shows in full. */
+  position: relative;
+  z-index: 1;
+}
+
+.room-switch-sign {
+  color: var(--color-warning);
+  font-weight: 600;
+}
+
+/* A small window: the switch takes one short line. */
+@media (max-width: 900px), (max-height: 760px) {
+  .room-switch {
+    padding-top: var(--space-1);
+  }
+
+  .room-switch button {
+    padding-block: 0;
+    font-size: 0.87rem;
+  }
+}
+
+.room-views {
+  display: grid;
+  flex: 1 1 auto;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  min-height: 0;
+}
+
+.room-view {
+  display: flex;
+  grid-area: 1 / 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.room-view[hidden] {
+  display: flex;
+  visibility: hidden;
 }
 
 /* M5 (docs/design-m5.md, sections 15.3 and 15.5): the banners of the gate

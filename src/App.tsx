@@ -5,6 +5,7 @@ import type { NewRoom } from "./bindings/NewRoom";
 import type { RoomSettings } from "./bindings/RoomSettings";
 import { errorText } from "./core/coreText";
 import type { CoreError } from "./core/errors";
+import type { AgentViewApi } from "./features/agentView/controller";
 import { ApprovalsTray } from "./features/approvals/ApprovalsTray";
 import { type RoomCalls, RoomView } from "./features/room/RoomView";
 import { SettingsPage, type SettingsPageProps } from "./features/settings/SettingsPage";
@@ -23,7 +24,7 @@ import "./App.css";
  * M3 (docs/design-m3.md, section 13.4): the header holds the approvals tray
  * (the open requests of each room) and the Settings button.
  */
-export function App(props: { api?: CoreApi }): JSX.Element {
+export function App(props: { api?: CoreApi; agentApi?: AgentViewApi }): JSX.Element {
   const { state, actions } = useCore(props.api);
   const appName = state.core.state === "ready" ? state.core.info.name : null;
   const roomId = state.activeRoomId;
@@ -202,15 +203,15 @@ export function App(props: { api?: CoreApi }): JSX.Element {
         providersError={state.readErrors.providers}
         roomError={state.readErrors.room ?? state.readErrors.rooms}
         onLoadOlder={actions.loadOlder}
+        onChatShown={actions.setChatShown}
         onSend={actions.postMessage}
         onRetry={actions.retryMember}
         onReload={actions.reload}
         calls={calls}
         templateNames={templateNames}
-        transcript={state.transcript}
-        transcriptError={state.readErrors.transcript}
         agentDefaults={state.agentDefaults}
         agentDefaultsFailed={state.readErrors.agentDefaults !== null}
+        {...(props.agentApi === undefined ? {} : { agentApi: props.agentApi })}
       />
     );
   }
@@ -343,11 +344,6 @@ function roomCalls(actions: CoreActions, roomId: string): RoomCalls {
     describeSession: (provider, sessionId) => actions.describeSession(provider, sessionId),
     listRules: (memberId) => actions.listApprovalRules(memberId),
     revokeRule: (ruleId) => actions.revokeApprovalRule(ruleId),
-    openTranscript: (memberId) => actions.openTranscript(memberId),
-    loadOlderTurns: () => actions.loadOlderTurns(),
-    closeTranscript: () => actions.closeTranscript(),
-    // #459 (docs/design-agent-view.md, section 3.1).
-    openAgentWindow: (memberId) => actions.openAgentWindow(memberId),
     // M4 (docs/design-m4.md, sections 8.2 and 8.3).
     exportRoom: (format) => actions.exportRoom(roomId, format),
     deleteRoom: () => actions.deleteRoom(roomId),

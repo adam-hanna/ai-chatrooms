@@ -1,7 +1,7 @@
-// The state of the agent output window (#459, docs/design-agent-view.md,
-// sections 3.3 and 4.2). The window has its own small store: the two
-// webviews share no state, and each one reads the core. The UI holds no
-// source of truth: each turn and each row comes from the store of the core
+// The state of the history of one agent (docs/design-agent-view.md, sections
+// 3.3 and 4.2). It is not in the store of the app (`src/state/`): it exists
+// only while the view "Agents" shows that agent. The UI holds no source of
+// truth: each turn and each row comes from the store of the core
 // (`read_transcript`, `read_turn`); the live tail is the text of the
 // `member://activity` events that the supervisor did not write as a row yet.
 //
@@ -24,7 +24,7 @@
 //   it. The supervisor writes a `plan` row with the activity `plan`, which
 //   seals the tail as each other kind does (review of PR #475, P2-1).
 //
-// #459, issue 5 (d): the marks. The window keeps the room events of its
+// #459, issue 5 (d): the marks. The view keeps the room events of its
 // member that change its session or its turn (`MARK_KINDS`) and shows each
 // one as a line between the turns (`placeMarks`). An event can come again
 // with new facts (the hub writes `afterTokens` of a compaction later into
@@ -36,15 +36,14 @@ import type { ActivityEvent } from "../../bindings/ActivityEvent";
 import type { AgentHeader } from "../../bindings/AgentHeader";
 import type { MemberView } from "../../bindings/MemberView";
 import type { RoomEventView } from "../../bindings/RoomEventView";
-import type { RoomSummary } from "../../bindings/RoomSummary";
 import type { TranscriptEvent } from "../../bindings/TranscriptEvent";
 import type { TranscriptTurn } from "../../bindings/TranscriptTurn";
 import type { CoreError } from "../../core/errors";
 import { clockTime } from "../members/memberText";
 import { eventParts, type Part } from "../timeline/describe";
-import { isSubagentText } from "../transcript/transcriptView";
+import { isSubagentText } from "./turnRows";
 
-export type AgentWindowState = {
+export type HistoryState = {
   memberId: string;
   header: AgentHeader | null;
   /** Oldest first, no duplicate `id`. */
@@ -64,13 +63,12 @@ export type AgentWindowState = {
   follow: boolean;
   /** The rows that came while `follow` was false. */
   unseen: number;
-  gone: "removed" | "roomDeleted" | null;
   readError: CoreError | null;
   /** #459, issue 5 (d): the room events of the member that show as marks, by `id`, oldest first. */
   marks: RoomEventView[];
 };
 
-/** #459, issue 5 (d): the kinds of the room events that show as marks in the window. */
+/** #459, issue 5 (d): the kinds of the room events that show as marks in the view. */
 export const MARK_KINDS: ReadonlySet<RoomEventView["kind"]["type"]> = new Set([
   "compacted",
   "compaction_failed",
@@ -126,12 +124,12 @@ export function placeMarks(
   return { before, after };
 }
 
-/** The text for the moderator in a mark: the window knows only its own member. */
+/** The text for the moderator in a mark: the view knows only its own member. */
 export const MODERATOR_TEXT = "The moderator";
 
 /**
  * The text of a mark: the timeline text of the event (`eventParts`), with
- * the member of the window as the only known member. A control of the
+ * the member of the view as the only known member. A control of the
  * moderator starts with "The moderator".
  */
 export function markParts(mark: RoomEventView, member: MemberView): Part[] {
@@ -206,7 +204,7 @@ export const FOLLOW_PAGE = 5;
 /** The most turns of one `read_transcript` call (`TRANSCRIPT_PAGE_LIMIT` of the core). */
 export const PAGE_LIMIT = 50;
 
-export function initialAgentWindowState(memberId: string): AgentWindowState {
+export function initialHistoryState(memberId: string): HistoryState {
   return {
     memberId,
     header: null,
@@ -217,25 +215,20 @@ export function initialAgentWindowState(memberId: string): AgentWindowState {
     textStored: null,
     follow: true,
     unseen: 0,
-    gone: null,
     readError: null,
     marks: [],
   };
 }
 
-export type AgentWindowAction =
+export type HistoryAction =
   /** The answer of `get_agent`. */
   | { type: "header"; header: AgentHeader }
   /** `member://changed` of the member. */
   | { type: "member"; member: MemberView }
-  /** `room://changed` of the room of the member. */
-  | { type: "room"; room: RoomSummary }
-  /** `room://deleted` of the room of the member. */
-  | { type: "roomDeleted" }
   /**
    * A page of the newest turns. `replace`: the page is the new list (the
    * first read, or a follow read that does not join the turns that the
-   * window has). Else the page is merged by turn ID.
+   * view has). Else the page is merged by turn ID.
    */
   | {
       type: "page";
@@ -309,14 +302,21 @@ export function sameTurn(a: TranscriptTurn, b: TranscriptTurn): boolean {
   );
 }
 
-/** The rows of `older` and `newer` together, in `idx` order, one row for each `idx` (the newer wins). */
+/**
+ * The rows of `older` and `newer` together, in `idx` order, one row for each
+ * `idx` (the newer wins). A row that does not change keeps its object, so that
+ * the view renders only the rows that change (`rowsOf`).
+ */
 function mergeEvents(
   older: readonly TranscriptEvent[],
   newer: readonly TranscriptEvent[],
 ): TranscriptEvent[] {
   const byIdx = new Map<number, TranscriptEvent>();
   for (const event of older) byIdx.set(event.idx, event);
-  for (const event of newer) byIdx.set(event.idx, event);
+  for (const event of newer) {
+    const old = byIdx.get(event.idx);
+    if (old === undefined || !sameEvent(old, event)) byIdx.set(event.idx, event);
+  }
   return [...byIdx.values()].sort((a, b) => a.idx - b.idx);
 }
 
@@ -391,7 +391,7 @@ function mergeTurns(list: TranscriptTurn[], incoming: readonly TranscriptTurn[])
  * tail (the rules at the top of this file). `quiet`: no activity of another
  * kind came during the read.
  */
-function afterMerge(state: AgentWindowState, merged: Merged, quiet: boolean): AgentWindowState {
+function afterMerge(state: HistoryState, merged: Merged, quiet: boolean): HistoryState {
   const tail = state.liveTail;
   let liveTail = tail;
   if (tail !== null) {
@@ -419,37 +419,17 @@ function afterMerge(state: AgentWindowState, merged: Merged, quiet: boolean): Ag
   return { ...state, turns: merged.turns, liveTail, textStored, unseen };
 }
 
-function goneOf(state: AgentWindowState, member: MemberView): AgentWindowState["gone"] {
-  if (state.gone === "roomDeleted") return "roomDeleted";
-  return member.removed ? "removed" : null;
-}
-
-export function reduceAgentWindow(
-  state: AgentWindowState,
-  action: AgentWindowAction,
-): AgentWindowState {
+export function reduceHistory(state: HistoryState, action: HistoryAction): HistoryState {
   switch (action.type) {
     case "header":
       if (action.header.member.id !== state.memberId) return state;
-      return { ...state, header: action.header, gone: goneOf(state, action.header.member) };
+      return { ...state, header: action.header };
     case "member":
       if (state.header === null || action.member.id !== state.memberId) return state;
-      return {
-        ...state,
-        header: { ...state.header, member: action.member },
-        gone: goneOf(state, action.member),
-      };
-    case "room":
-      if (state.header === null || action.room.id !== state.header.roomId) return state;
-      return {
-        ...state,
-        header: { ...state.header, roomName: action.room.name, roomState: action.room.state },
-      };
-    case "roomDeleted":
-      return { ...state, gone: "roomDeleted", liveTail: null };
+      return { ...state, header: { ...state.header, member: action.member } };
     case "page": {
       const quiet = action.seq === state.activitySeq;
-      let next: AgentWindowState;
+      let next: HistoryState;
       if (action.replace) {
         const fresh = mergeTurns([], action.turns);
         const same =
@@ -483,7 +463,7 @@ export function reduceAgentWindow(
     }
     case "activity": {
       const event = action.activity;
-      if (event.memberId !== state.memberId || state.gone === "roomDeleted") return state;
+      if (event.memberId !== state.memberId) return state;
       if (event.kind !== "text") {
         // The text before this activity is in the store.
         const tail = state.liveTail;

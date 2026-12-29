@@ -1,4 +1,4 @@
-// A fake core for the tests of the agent window (#459). The app does not
+// A fake core for the tests of the agent view. The app does not
 // import this file.
 //
 // Each call waits until the test answers it, so that a test decides the
@@ -10,7 +10,7 @@ import type { RoomEventView } from "../../bindings/RoomEventView";
 import type { TranscriptEvent } from "../../bindings/TranscriptEvent";
 import type { CoreEvent } from "../../core/events";
 import { member, ROOM_ID } from "../../state/testing";
-import type { AgentWindowApi } from "./controller";
+import type { AgentViewApi } from "./controller";
 
 export const MEMBER_ID = "m1";
 
@@ -40,8 +40,7 @@ export function roomEvent(id: number, createdAt: number, kind: RoomEventKind): R
 export type Call =
   | { name: "getAgent"; args: [string] }
   | { name: "readTranscript"; args: [string, string | null, number | null] }
-  | { name: "readTurn"; args: [string, string, number | null] }
-  | { name: "stopTurn"; args: [string] };
+  | { name: "readTurn"; args: [string, string, number | null] };
 
 type Waiting = { call: Call; resolve: (value: unknown) => void; reject: (reason: unknown) => void };
 
@@ -62,7 +61,7 @@ export class FakeAgentCore {
   /** When set, `read_room_events` rejects with this reason. */
   eventsFailure: unknown = null;
 
-  readonly api: AgentWindowApi = {
+  readonly api: AgentViewApi = {
     onCoreEvent: (handler) => {
       this.log.push("listen");
       this.handler = handler;
@@ -73,7 +72,6 @@ export class FakeAgentCore {
     getAgent: (...args) => this.wait({ name: "getAgent", args }),
     readTranscript: (...args) => this.wait({ name: "readTranscript", args }),
     readTurn: (...args) => this.wait({ name: "readTurn", args }),
-    stopTurn: (...args) => this.wait({ name: "stopTurn", args }),
     readRoomEvents: async (roomId, afterId, beforeId, limit) => {
       this.eventReads.push([roomId, afterId, beforeId, limit]);
       if (this.eventsFailure !== null) throw this.eventsFailure;

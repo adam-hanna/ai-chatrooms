@@ -1,6 +1,6 @@
-// The controller of the agent output window (#459, docs/design-agent-view.md,
+// The controller of the history of one agent (docs/design-agent-view.md,
 // sections 3.3 and 4.2). It listens to the events of the core first, then
-// reads the header and the newest page, and keeps the window up to date.
+// reads the member and the newest page, and keeps the history up to date.
 //
 // The signals (section 4.2). `member://activity` is lossy: the core drops
 // its oldest activity event when the lane is full. A permission row comes
@@ -8,19 +8,19 @@
 // Thus:
 //
 // - `tool_call`, `tool_result`, `error` and `turn_completed` of a turn that
-//   the window has: read the rows of that turn after its last row
+//   the view has: read the rows of that turn after its last row
 //   (`read_turn`).
-// - `turn_started`, `core://resync`, an activity of a turn that the window
+// - `turn_started`, `core://resync`, an activity of a turn that the view
 //   does not have, and a focus of the window: read the newest page
 //   (`read_transcript` of `FOLLOW_PAGE` turns), merge it by turn ID, then
 //   read the newest turn when it has not ended. A page that does not join
-//   the turns of the window (more than `FOLLOW_PAGE` new turns) is read
+//   the turns of the view (more than `FOLLOW_PAGE` new turns) is read
 //   again with `PAGE_LIMIT` turns, and when that also does not join, it
-//   replaces the list. So the window never misses a turn.
+//   replaces the list. So the view never misses a turn.
 // - `member://changed` of the member (`readsAtChange`) comes at each change
 //   of the state and of the pending count, so it uses the cheapest read
 //   that cannot miss a turn:
-//   - The newest turn of the window has not ended: read only its rows after
+//   - The newest turn of the view has not ended: read only its rows after
 //     its last row (`read_turn`). This also gets a steered row and a
 //     permission row. When that read shows that the turn ended while the
 //     member is in a state of a turn, read the newest page: the next turn
@@ -28,7 +28,7 @@
 //   - Else, the state changed, or the member is in a state of a turn: read
 //     the newest page. A new turn always comes with a change of the state
 //     to `running` (and a lost `member://changed` gives a `core://resync`),
-//     so the window cannot miss it.
+//     so the view cannot miss it.
 //   - Else (only the pending count or the context changed, and no turn
 //     runs): read nothing. No row can have come.
 // - At most one read runs at a time. A signal during a read asks for one
@@ -41,7 +41,7 @@
 // ends each read.
 //
 // #459, issue 5 (d): the marks. After the header and the first page, the
-// window reads the room events of its room (`read_room_events`, the newest
+// view reads the room events of its room (`read_room_events`, the newest
 // `EVENT_PAGE`), then the pages before them until the oldest event is older
 // than the first loaded turn (at most `EVENT_PAGES` pages). It keeps only the
 // marks of its member (`isMark`). `room://event` adds each new one. A resync
@@ -58,21 +58,21 @@ import { toCoreError } from "../../core/errors";
 import type { CoreEvent } from "../../core/events";
 import { EventGate } from "../../state/gate";
 import {
-  type AgentWindowAction,
-  type AgentWindowState,
   FOLLOW_PAGE,
-  initialAgentWindowState,
+  type HistoryAction,
+  type HistoryState,
+  initialHistoryState,
   isMark,
   joins,
   lastIdx,
   PAGE_LIMIT,
-  reduceAgentWindow,
+  reduceHistory,
 } from "./state";
 
-/** The calls of the core that the agent window makes. */
-export type AgentWindowApi = {
+/** The calls of the core that the agent view makes. */
+export type AgentViewApi = {
   /**
-   * Listens to the events of section 3.3 (`AGENT_WINDOW_EVENTS` of
+   * Listens to the events of section 3.3 (`AGENT_VIEW_EVENTS` of
    * `api.ts`). Resolves when each listener exists.
    */
   onCoreEvent(handler: (event: CoreEvent) => void): Promise<() => void>;
@@ -83,7 +83,6 @@ export type AgentWindowApi = {
     limit: number | null,
   ): Promise<TranscriptTurn[]>;
   readTurn(memberId: string, turnId: string, afterIdx: number | null): Promise<TranscriptTurn>;
-  stopTurn(memberId: string): Promise<void>;
   /** #459, issue 5 (d): the room events of the room of the member (`read_room_events`). */
   readRoomEvents(
     roomId: string,
@@ -99,17 +98,15 @@ export const EVENT_PAGE = 200;
 /** The most pages of room events of one read of the marks. */
 export const EVENT_PAGES = 5;
 
-export type AgentWindowController = {
+export type HistoryController = {
   subscribe(listener: () => void): () => void;
-  getState(): AgentWindowState;
+  getState(): HistoryState;
   /** Listens, then reads. Returns the function that stops the controller. */
   start(): () => void;
   /** Reads the header and the newest page again (a resync, "Read again", a focus of the window). */
   refresh(): void;
   /** Reads the page before the first turn. Rejects with a `CoreError`. */
   loadOlder(): Promise<void>;
-  /** The Stop turn of the human. Rejects with a `CoreError`. */
-  stopTurn(): Promise<void>;
   setFollow(follow: boolean): void;
 };
 
@@ -129,11 +126,8 @@ function inTurn(member: MemberView | undefined): boolean {
   return member !== undefined && TURN_STATES.has(member.state);
 }
 
-export function createAgentWindowController(
-  memberId: string,
-  api: AgentWindowApi,
-): AgentWindowController {
-  let state = initialAgentWindowState(memberId);
+export function createHistoryController(memberId: string, api: AgentViewApi): HistoryController {
+  let state = initialHistoryState(memberId);
   const listeners = new Set<() => void>();
   const gate = new EventGate<CoreEvent>();
   /** The first page is in the state. */
@@ -151,7 +145,7 @@ export function createAgentWindowController(
   const wantTurns = new Set<string>();
   /** The turns whose read comes from `member://changed`: see `readsAtChange`. */
   const checkNext = new Set<string>();
-  // The room events that the window read (issue 5 (d)): the IDs and the time
+  // The room events that the view read (issue 5 (d)): the IDs and the time
   // of the oldest one, and whether it has the first event of the room.
   let wantMarks = false;
   let wantOlderMarks = false;
@@ -159,8 +153,8 @@ export function createAgentWindowController(
   let oldestEvent: { id: number; at: number } | null = null;
   let eventsFromStart = false;
 
-  function dispatch(action: AgentWindowAction): void {
-    const next = reduceAgentWindow(state, action);
+  function dispatch(action: HistoryAction): void {
+    const next = reduceHistory(state, action);
     if (next !== state) {
       state = next;
       for (const listener of listeners) listener();
@@ -248,7 +242,7 @@ export function createAgentWindowController(
 
   /**
    * Reads the room events (the rules at the top of this file). `older`: only
-   * the pages before the oldest event that the window read.
+   * the pages before the oldest event that the view read.
    */
   async function readMarks(older: boolean): Promise<void> {
     const roomId = state.header?.roomId;
@@ -366,8 +360,6 @@ export function createAgentWindowController(
         return event.payload.memberId === memberId;
       case "member://changed":
         return event.payload.id === memberId;
-      case "room://changed":
-        return roomId === null || event.payload.id === roomId;
       case "room://deleted":
         return roomId === null || event.payload.roomId === roomId;
       // Issue 5 (d): before the header, the room is not known; the read of
@@ -403,14 +395,10 @@ export function createAgentWindowController(
         readsAtChange(before, event.payload);
         return;
       }
-      case "room://changed":
-        dispatch({ type: "room", room: event.payload });
-        return;
       case "room://deleted":
         if (state.header === null || event.payload.roomId !== state.header.roomId) return;
         deleted = true;
         wantTurns.clear();
-        dispatch({ type: "roomDeleted" });
         return;
       case "room://event":
         dispatch({ type: "marks", events: [event.payload] });
@@ -493,13 +481,6 @@ export function createAgentWindowController(
         // The marks of the older turns.
         wantOlderMarks = true;
         void pump();
-      } catch (reason: unknown) {
-        throw toCoreError(reason);
-      }
-    },
-    async stopTurn() {
-      try {
-        await api.stopTurn(memberId);
       } catch (reason: unknown) {
         throw toCoreError(reason);
       }

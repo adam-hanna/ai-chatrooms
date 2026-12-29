@@ -1,24 +1,14 @@
 // @vitest-environment node
 // The M3 parts of the reducer (docs/design-m3.md, section 13.3): the open
 // approvals, the room event that replaces one with the same `id`, the
-// transcript of one member, the defaults for new agents and the settings
-// view.
+// defaults for new agents and the settings view.
 
 import { describe, expect, test } from "vitest";
 import type { RoomEventView } from "../bindings/RoomEventView";
 import { CoreError } from "../core/errors";
 import { AGENT_DEFAULTS } from "./fakeCore";
 import { type Action, initialState, reduce, type UiState } from "./reducer";
-import {
-  approval,
-  approvalChanged,
-  messages,
-  ROOM_ID,
-  snapshot,
-  summary,
-  turn,
-  turns,
-} from "./testing";
+import { approval, approvalChanged, messages, ROOM_ID, snapshot, summary } from "./testing";
 
 function run(state: UiState, ...actions: Action[]): UiState {
   return actions.reduce(reduce, state);
@@ -153,105 +143,6 @@ describe("room events", () => {
       [1, 99],
       [2, 20],
     ]);
-  });
-});
-
-describe("the transcript", () => {
-  function open(): UiState {
-    return reduce(oneRoom(), { type: "openTranscript", memberId: "impl" });
-  }
-
-  function page(state: UiState, list = turns(1, 3), older = false, fromStart = true): UiState {
-    return reduce(state, {
-      type: "transcript",
-      memberId: "impl",
-      turns: list,
-      fromStart,
-      older,
-    });
-  }
-
-  function turnIds(state: UiState): string[] {
-    return state.transcript?.turns.map((item) => item.id) ?? [];
-  }
-
-  test("opens empty, then the last page fills it", () => {
-    const opened = open();
-    expect(opened.transcript).toEqual({ memberId: "impl", turns: [], fromStart: false });
-    const state = page(opened);
-    expect(turnIds(state)).toEqual(["t1", "t2", "t3"]);
-    expect(state.transcript?.fromStart).toBe(true);
-  });
-
-  test("a page of another member is dropped", () => {
-    const state = open();
-    const after = reduce(state, {
-      type: "transcript",
-      memberId: "rev",
-      turns: turns(1, 2),
-      fromStart: true,
-      older: false,
-    });
-    expect(after).toBe(state);
-  });
-
-  test("an older page goes before the first turn, with no duplicate", () => {
-    const last = page(open(), turns(5, 7), false, false);
-    const state = page(last, turns(2, 5), true, false);
-    expect(turnIds(state)).toEqual(["t2", "t3", "t4", "t5", "t6", "t7"]);
-    expect(state.transcript?.fromStart).toBe(false);
-    const first = page(state, turns(1, 1), true, true);
-    expect(turnIds(first)).toEqual(["t1", "t2", "t3", "t4", "t5", "t6", "t7"]);
-    expect(first.transcript?.fromStart).toBe(true);
-  });
-
-  test("the last page again replaces its turns, adds the new ones and keeps the older pages", () => {
-    const loaded = page(page(open(), turns(5, 7), false, false), turns(2, 4), true, false);
-    const done = turn("t7", { startedAt: 7, state: "completed", outputTokens: 12 });
-    const state = page(loaded, [...turns(5, 6), done, ...turns(8, 8)], false, false);
-    expect(turnIds(state)).toEqual(["t2", "t3", "t4", "t5", "t6", "t7", "t8"]);
-    expect(state.transcript?.turns.find((item) => item.id === "t7")?.outputTokens).toBe(12);
-    expect(state.transcript?.fromStart).toBe(false);
-  });
-
-  test("a last page that does not join the cache replaces it", () => {
-    const loaded = page(open(), turns(1, 3), false, true);
-    const state = page(loaded, turns(60, 62), false, false);
-    expect(turnIds(state)).toEqual(["t60", "t61", "t62"]);
-    expect(state.transcript?.fromStart).toBe(false);
-  });
-
-  test("an empty last page: the member has no turn", () => {
-    const state = page(open(), [], false, true);
-    expect(state.transcript).toEqual({ memberId: "impl", turns: [], fromStart: true });
-  });
-
-  test("a read error is kept, and a page clears it", () => {
-    const failed = reduce(open(), {
-      type: "readFailed",
-      read: "transcript",
-      error: new CoreError("internal", "no"),
-    });
-    expect(failed.readErrors.transcript).not.toBeNull();
-    expect(page(failed).readErrors.transcript).toBeNull();
-  });
-
-  test("close and a switch of the room drop the drawer", () => {
-    const state = page(open());
-    expect(reduce(state, { type: "closeTranscript" }).transcript).toBeNull();
-    expect(reduce(state, { type: "select", roomId: "room-2" }).transcript).toBeNull();
-  });
-
-  test("a snapshot of the same room keeps the drawer, one of another room drops it", () => {
-    const state = page(open());
-    const same = reduce(state, { type: "snapshot", snapshot: snapshot(), messages: [] });
-    expect(turnIds(same)).toEqual(["t1", "t2", "t3"]);
-    const other = reduce(state, {
-      type: "snapshot",
-      snapshot: { room: summary({ id: "room-2" }), members: [] },
-      messages: [],
-    });
-    expect(other.transcript).toBeNull();
   });
 });
 

@@ -928,7 +928,7 @@ Rules:
 - **The names.** The events hold IDs (`ApprovalChanged` holds an approval and a member ID). The notifier gets a clone of the read `Store` at its start. Before it sends a notice, after the merge window of 10 s, it reads the room name and the member name with one read (`Store::room` and the member row). A room or member that is gone (a delete) gives no notice. The read runs in a task of the notifier, never inside `EventSink::emit`, so the event path never waits for the store.
 - **The path from a command.** `notify::Notices` (issue 0.1b: `notify/mod.rs`) is the trait of the notices that a command sends itself: `send_test`. `Core::notices()` gives it; `CoreParts::with_notices` sets it, and the default is `NoNotices` (it answers `NotifyError::NotBuilt`, which the command maps to `NotImplemented`). Issue 4.2 builds the notifier in `state::start` and gives it to the core with `with_notices`.
 - `desktop.rs` sends the notice with the Rust side of `tauri-plugin-notification`. It asks for the permission of the OS one time, at the first notice or at "Send a test notification".
-- A notice goes out only when the main window is not focused. When it is focused, the badges of the UI show the same facts.
+- A notice goes out only when the main window is not focused. When it is focused, the UI shows the same facts: the approvals tray, the member cards, the room head and the timeline. While the view "Agents" hides the timeline, the button Chat shows the new messages, the messages that wait and an open close proposal (`docs/design-agent-view.md`, section 3.1).
 
 | Kind | Trigger | Text |
 | --- | --- | --- |

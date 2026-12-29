@@ -1,6 +1,7 @@
-//! #459, issue 2 (`docs/design-agent-view.md`, sections 3 and 4): the
-//! commands of the agent output window through the Tauri IPC layer, with the
-//! mock runtime, the real `tauri.conf.json` and the real capabilities.
+//! The commands of the view "Agents" of a room (`docs/design-agent-view.md`,
+//! section 4.1) through the Tauri IPC layer, with the mock runtime, the real
+//! `tauri.conf.json` and the real capabilities; and the close of the main
+//! window, the only window of the app.
 //!
 //! The core has the real store on a temporary database, a hub and a
 //! supervisor handle with no task behind them, and the provider service
@@ -8,15 +9,14 @@
 //! window.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use ai_chatrooms::MAIN_WINDOW;
 use ai_chatrooms::cli_env::{ProviderOptions, ProviderService};
-use ai_chatrooms::commands::{
-    self, AGENT_WINDOW_COMMAND_NAMES, NO_SUCH_TURN, NOT_AN_AGENT, OTHER_MEMBER, OTHER_ROOM,
-    OpeningWindows, UNKNOWN_WINDOW,
-};
+use ai_chatrooms::commands::{self, NO_SUCH_TURN, NOT_AN_AGENT};
 use ai_chatrooms::drivers::DriverFactory;
 use ai_chatrooms::drivers::fake::FakeProvider;
 use ai_chatrooms::events::{EventSink, RecordingSink};
@@ -30,7 +30,6 @@ use ai_chatrooms::process::ProcessManager;
 use ai_chatrooms::state::{Core, CoreParts, CoreState};
 use ai_chatrooms::store::{self, NewTurn, Store};
 use ai_chatrooms::supervisor::supervisor_channel;
-use ai_chatrooms::{MAIN_WINDOW, RunAction, on_run_event};
 use serde_json::{Value, json};
 use tauri::ipc::InvokeBody;
 use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder};
@@ -60,10 +59,10 @@ fn app() -> App<MockRuntime> {
         .unwrap()
 }
 
-fn window<M: Manager<MockRuntime>>(app: &M, label: &str) -> WebviewWindow<MockRuntime> {
-    match app.get_webview_window(label) {
+fn main_window(app: &App<MockRuntime>) -> WebviewWindow<MockRuntime> {
+    match app.get_webview_window(MAIN_WINDOW) {
         Some(window) => window,
-        None => WebviewWindowBuilder::new(app, label, Default::default())
+        None => WebviewWindowBuilder::new(app, MAIN_WINDOW, Default::default())
             .build()
             .unwrap(),
     }
@@ -219,7 +218,7 @@ async fn turn(store: &Store, member: &str, session: &str, id: &str, rows: u32, e
 
 /// The app, its main window, the core and the folder of its database.
 struct Harness {
-    app: App<MockRuntime>,
+    _app: App<MockRuntime>,
     main: WebviewWindow<MockRuntime>,
     _core: Arc<Core>,
     _dir: TempDir,
@@ -228,7 +227,7 @@ struct Harness {
 impl Harness {
     fn new() -> Self {
         let app = app();
-        let main = window(&app, MAIN_WINDOW);
+        let main = main_window(&app);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(store::DATABASE_FILE);
         let core = tauri::async_runtime::block_on(async move {
@@ -281,158 +280,10 @@ impl Harness {
         });
         app.state::<CoreState>().set_ready(Arc::clone(&core));
         Self {
-            app,
+            _app: app,
             main,
             _core: core,
             _dir: dir,
-        }
-    }
-
-    fn window(&self, label: &str) -> WebviewWindow<MockRuntime> {
-        window(&self.app, label)
-    }
-}
-
-/// The arguments of each command of the agent list for the member `member`.
-fn args(command: &str, member: &str) -> Value {
-    let turn = if member == REVIEWER { TURN_R } else { TURN_1 };
-    match command {
-        "get_agent" | "stop_turn" => json!({ "memberId": member }),
-        "read_transcript" => json!({ "memberId": member, "beforeTurnId": null, "limit": null }),
-        "read_turn" => json!({ "memberId": member, "turnId": turn, "afterIdx": null }),
-        // #459, issue 5 (d): the room of `member` (`impl`), else another room.
-        "read_room_events" => {
-            let room = if member == IMPL { ROOM } else { "room-other" };
-            json!({ "roomId": room, "afterId": null, "beforeId": null, "limit": null })
-        }
-        other => panic!("give the arguments of the agent window command {other}"),
-    }
-}
-
-/// Tells if the error is a refusal of the window check.
-fn is_window_refusal(error: &Value) -> bool {
-    kind(error) == "invalid" && [OTHER_MEMBER, OTHER_ROOM, UNKNOWN_WINDOW].contains(&message(error))
-}
-
-#[test]
-fn the_agent_list_has_the_commands_of_the_design() {
-    let mut list: Vec<&str> = AGENT_WINDOW_COMMAND_NAMES.to_vec();
-    list.sort_unstable();
-    // #459, issue 5 (d): `read_room_events`.
-    assert_eq!(
-        list,
-        [
-            "get_agent",
-            "read_room_events",
-            "read_transcript",
-            "read_turn",
-            "stop_turn"
-        ]
-    );
-}
-
-/// Section 3.2: the window `agent-<X>` reads and stops only the member X.
-#[test]
-fn an_agent_window_refuses_each_command_for_another_member() {
-    let harness = Harness::new();
-    let own = harness.window(&format!("agent-{IMPL}"));
-    for name in AGENT_WINDOW_COMMAND_NAMES {
-        for other in [REVIEWER, HUMAN, "m-unknown"] {
-            let error = invoke(&own, name, args(name, other)).unwrap_err();
-            assert_eq!(kind(&error), "invalid", "{name} for {other}: {error}");
-            // `read_room_events` names a room: the room of another member.
-            let text = if *name == "read_room_events" {
-                OTHER_ROOM
-            } else {
-                OTHER_MEMBER
-            };
-            assert_eq!(message(&error), text, "{name} for {other}: {error}");
-        }
-    }
-}
-
-/// The check lets the own member through: each read answers, and the stop
-/// reaches the supervisor (no supervisor task runs, so it is
-/// `unavailable`).
-#[test]
-fn an_agent_window_runs_each_command_for_its_own_member() {
-    let harness = Harness::new();
-    let own = harness.window(&format!("agent-{IMPL}"));
-    let header = invoke(&own, "get_agent", args("get_agent", IMPL)).unwrap();
-    assert_eq!(header["member"]["id"], IMPL);
-    let turns = invoke(&own, "read_transcript", args("read_transcript", IMPL)).unwrap();
-    assert_eq!(turns.as_array().unwrap().len(), 3);
-    let turn = invoke(&own, "read_turn", args("read_turn", IMPL)).unwrap();
-    assert_eq!(turn["id"], TURN_1);
-    let events = invoke(&own, "read_room_events", args("read_room_events", IMPL)).unwrap();
-    assert!(events.is_array(), "{events}");
-    let error = invoke(&own, "stop_turn", args("stop_turn", IMPL)).unwrap_err();
-    assert!(!is_window_refusal(&error), "stop_turn: {error}");
-    assert_eq!(kind(&error), "unavailable", "stop_turn: {error}");
-}
-
-/// Review P3-7 of PR #475: the window of a removed agent reads the room
-/// events of its room (design 3.4: the history of a removed agent stays),
-/// and no other room. A window whose member row does not exist (a deleted
-/// room) reads no room.
-#[test]
-fn the_window_of_a_removed_agent_reads_only_the_events_of_its_room() {
-    let harness = Harness::new();
-    let gone = harness.window(&format!("agent-{GONE}"));
-    let events = invoke(&gone, "read_room_events", args("read_room_events", IMPL)).unwrap();
-    assert!(events.is_array(), "{events}");
-    let error = invoke(
-        &gone,
-        "read_room_events",
-        args("read_room_events", REVIEWER),
-    )
-    .unwrap_err();
-    assert_eq!(kind(&error), "invalid", "{error}");
-    assert_eq!(message(&error), OTHER_ROOM, "{error}");
-    let missing = harness.window("agent-m-missing");
-    for member in [IMPL, REVIEWER] {
-        let error = invoke(
-            &missing,
-            "read_room_events",
-            args("read_room_events", member),
-        )
-        .unwrap_err();
-        assert_eq!(kind(&error), "invalid", "{member}: {error}");
-        assert_eq!(message(&error), OTHER_ROOM, "{member}: {error}");
-    }
-}
-
-/// The main window has no limit: it names each member.
-#[test]
-fn the_main_window_runs_each_command_for_each_member() {
-    let harness = Harness::new();
-    for member in [IMPL, REVIEWER] {
-        for name in AGENT_WINDOW_COMMAND_NAMES {
-            if let Err(error) = invoke(&harness.main, name, args(name, member)) {
-                assert!(!is_window_refusal(&error), "{name} for {member}: {error}");
-                assert_eq!(*name, "stop_turn", "{name} for {member}: {error}");
-            }
-        }
-    }
-}
-
-/// A label that passes the glob `agent-*` of the capability but names no
-/// valid member ID gets no command, also for a member whose ID is the text
-/// after the prefix.
-#[test]
-fn a_label_that_is_not_a_valid_member_id_gets_no_command() {
-    let harness = Harness::new();
-    for (label, member) in [
-        ("agent-", IMPL),
-        ("agent-a:b", "a:b"),
-        ("agent-a/b", IMPL),
-        ("agent-m_impl", "m_impl"),
-    ] {
-        let window = harness.window(label);
-        for name in AGENT_WINDOW_COMMAND_NAMES {
-            let error = invoke(&window, name, args(name, member)).unwrap_err();
-            assert_eq!(kind(&error), "invalid", "{label}, {name}: {error}");
-            assert_eq!(message(&error), UNKNOWN_WINDOW, "{label}, {name}: {error}");
         }
     }
 }
@@ -447,101 +298,19 @@ fn get_agent_gives_the_member_and_its_room() {
     assert_eq!(header["member"]["name"], "impl");
     assert_eq!(header["member"]["removed"], false);
     assert_eq!(header["member"]["pendingDeliveries"], 0);
-    // A removed agent keeps its window: its history stays.
+    // The history of a removed agent stays.
     let header = invoke(&harness.main, "get_agent", json!({ "memberId": GONE })).unwrap();
     assert_eq!(header["member"]["removed"], true);
 }
 
 #[test]
-fn get_agent_and_open_refuse_a_member_that_is_not_an_agent() {
+fn get_agent_refuses_a_member_that_is_not_an_agent() {
     let harness = Harness::new();
     for member in [HUMAN, "m-unknown"] {
-        for name in ["get_agent", "open_agent_window"] {
-            let error = invoke(&harness.main, name, json!({ "memberId": member })).unwrap_err();
-            assert_eq!(kind(&error), "invalid", "{name} for {member}: {error}");
-            assert_eq!(
-                message(&error),
-                NOT_AN_AGENT,
-                "{name} for {member}: {error}"
-            );
-        }
+        let error = invoke(&harness.main, "get_agent", json!({ "memberId": member })).unwrap_err();
+        assert_eq!(kind(&error), "invalid", "{member}: {error}");
+        assert_eq!(message(&error), NOT_AN_AGENT, "{member}: {error}");
     }
-    assert!(
-        harness
-            .app
-            .webview_windows()
-            .keys()
-            .all(|label| !label.starts_with("agent-")),
-        "a refused open makes no window"
-    );
-}
-
-/// Section 3.1: one window for each member. A second open focuses the
-/// window that exists.
-#[test]
-fn open_agent_window_twice_makes_one_window() {
-    let harness = Harness::new();
-    for _ in 0..2 {
-        let answer = invoke(
-            &harness.main,
-            "open_agent_window",
-            json!({ "memberId": IMPL }),
-        );
-        assert_eq!(answer, Ok(Value::Null));
-    }
-    invoke(
-        &harness.main,
-        "open_agent_window",
-        json!({ "memberId": GONE }),
-    )
-    .unwrap();
-    let mut agents: Vec<String> = harness
-        .app
-        .webview_windows()
-        .into_keys()
-        .filter(|label| label.starts_with("agent-"))
-        .collect();
-    agents.sort();
-    assert_eq!(agents, [format!("agent-{GONE}"), format!("agent-{IMPL}")]);
-}
-
-/// Review P3-1 of PR #470: a call that comes while another call builds the
-/// same window makes no second window. Tauri adds a window to its map only
-/// after the main thread made it; the mock runtime makes windows at once,
-/// so this test holds the claim of the first call itself.
-#[test]
-fn an_open_while_the_same_window_opens_makes_no_second_window() {
-    let harness = Harness::new();
-    harness.app.manage(OpeningWindows::default());
-    let opening = harness.app.state::<OpeningWindows>();
-    let label = format!("agent-{IMPL}");
-    let claim = opening.claim(&label).unwrap();
-    let answer = invoke(
-        &harness.main,
-        "open_agent_window",
-        json!({ "memberId": IMPL }),
-    );
-    assert_eq!(answer, Ok(Value::Null));
-    assert!(harness.app.get_webview_window(&label).is_none());
-    // After the build, an open makes or focuses the window.
-    drop(claim);
-    invoke(
-        &harness.main,
-        "open_agent_window",
-        json!({ "memberId": IMPL }),
-    )
-    .unwrap();
-    assert!(harness.app.get_webview_window(&label).is_some());
-}
-
-/// The ACL gives `open_agent_window` to the main window only.
-#[test]
-fn an_agent_window_cannot_open_a_window() {
-    let harness = Harness::new();
-    let own = harness.window(&format!("agent-{IMPL}"));
-    let error = invoke(&own, "open_agent_window", json!({ "memberId": IMPL })).unwrap_err();
-    let text = error.as_str().unwrap_or_default();
-    assert!(text.contains("not allowed"), "{error}");
 }
 
 #[test]
@@ -624,46 +393,43 @@ fn read_transcript_fills_session_start() {
     assert_eq!(starts, [(TURN_1, true), (TURN_2, false), (TURN_3, true)]);
 }
 
-/// Section 3.4: a close of the main window asks for the exit of the app.
-/// The mock runtime sends the real `CloseRequested` event; the handler of
-/// the run loop is [`on_run_event`], the handler of `run`. A close of an
-/// agent window changes nothing.
+/// A close of the main window ends the app, so that the core stops and no
+/// agent runs on with no UI (`docs/design-agent-view.md`, section 3.3). Tauri
+/// asks for the exit when the last window closes, and the main window is the
+/// only window of `tauri.conf.json`. `run` stops the core at each event that
+/// `ends_core` names, so the test asks it for each event of the close.
 ///
-/// The mock runtime has no exit, so the `exit` function of this test closes
-/// the last window, as the exit of the app does. When the exit rule breaks,
-/// that window stays and `app.run` does not return: a watchdog thread then
-/// closes each window after a time limit, and the test fails.
+/// When the app does not end, `app.run` does not return: a watchdog thread
+/// then asks each window that is left to close, and the test fails.
 #[test]
-fn a_close_of_the_main_window_asks_for_the_exit_and_an_agent_close_does_not() {
+fn a_close_of_the_main_window_ends_the_app() {
     const LIMIT: Duration = Duration::from_secs(5);
     let app = app();
-    let seen: Arc<Mutex<Vec<(String, RunAction)>>> = Arc::default();
+    let seen: Arc<Mutex<Vec<(String, bool)>>> = Arc::default();
     let record = Arc::clone(&seen);
-    let exits = Arc::new(Mutex::new(Vec::<&str>::new()));
-    let exits_seen = Arc::clone(&exits);
-    let timed_out = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let timed_out = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&timed_out);
     let (done_tx, done_rx) = mpsc::channel::<()>();
-    let watchdog_handle = app.handle().clone();
+    let handle = app.handle().clone();
     let watchdog = std::thread::spawn(move || {
         if done_rx.recv_timeout(LIMIT).is_err() {
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            for window in watchdog_handle.webview_windows().into_values() {
+            flag.store(true, Ordering::SeqCst);
+            for window in handle.webview_windows().into_values() {
                 let _ = window.close();
             }
         }
     });
     app.run(move |handle, event| {
-        if matches!(event, tauri::RunEvent::Ready) {
-            // The setup made the main window of `tauri.conf.json`. An agent
-            // window closes first, then the main window.
-            let agent = window(handle, "agent-m1");
-            window(handle, "agent-m2");
-            agent.close().unwrap();
-            window(handle, MAIN_WINDOW).close().unwrap();
-            return;
-        }
-        let name = match &event {
+        let ends_core = ai_chatrooms::ends_core(&event);
+        let name = match event {
+            tauri::RunEvent::Ready => {
+                assert!(!ends_core, "the core must run after the start");
+                // The setup made each window of `tauri.conf.json`.
+                let windows = handle.webview_windows();
+                assert_eq!(windows.keys().collect::<Vec<_>>(), [MAIN_WINDOW]);
+                windows[MAIN_WINDOW].close().unwrap();
+                return;
+            }
             tauri::RunEvent::WindowEvent {
                 label,
                 event: tauri::WindowEvent::CloseRequested { .. },
@@ -671,38 +437,27 @@ fn a_close_of_the_main_window_asks_for_the_exit_and_an_agent_close_does_not() {
             } => format!("close {label}"),
             tauri::RunEvent::ExitRequested { .. } => "exit requested".to_owned(),
             tauri::RunEvent::Exit => "exit".to_owned(),
+            _ if ends_core => "another event".to_owned(),
             _ => return,
         };
-        let action = on_run_event(
-            &event,
-            || {
-                exits_seen.lock().unwrap().push("exit");
-                if let Some(window) = handle.get_webview_window("agent-m2") {
-                    window.close().unwrap();
-                }
-            },
-            || exits_seen.lock().unwrap().push("shutdown"),
-        );
-        record.lock().unwrap().push((name, action));
-        if matches!(event, tauri::RunEvent::Exit) {
+        let ended = name == "exit";
+        record.lock().unwrap().push((name, ends_core));
+        if ended {
             let _ = done_tx.send(());
         }
     });
     watchdog.join().unwrap();
     assert!(
-        !timed_out.load(std::sync::atomic::Ordering::SeqCst),
-        "the close of the main window did not end the app within {LIMIT:?}: {:?}",
-        seen.lock().unwrap()
+        !timed_out.load(Ordering::SeqCst),
+        "the close of the main window did not end the app within {LIMIT:?}"
     );
     assert_eq!(
         *seen.lock().unwrap(),
         [
-            ("close agent-m1".to_owned(), RunAction::Nothing),
-            ("close main".to_owned(), RunAction::ExitApp),
-            ("close agent-m2".to_owned(), RunAction::Nothing),
-            ("exit requested".to_owned(), RunAction::Shutdown),
-            ("exit".to_owned(), RunAction::Shutdown),
-        ]
+            ("close main".to_owned(), false),
+            ("exit requested".to_owned(), true),
+            ("exit".to_owned(), true),
+        ],
+        "the events of the close, and if the core stops at each one"
     );
-    assert_eq!(*exits.lock().unwrap(), ["exit", "shutdown", "shutdown"]);
 }

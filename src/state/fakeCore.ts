@@ -42,7 +42,6 @@ import type { RoomSummary } from "../bindings/RoomSummary";
 import type { RoomTemplate } from "../bindings/RoomTemplate";
 import type { SessionOption } from "../bindings/SessionOption";
 import type { TemplateSummary } from "../bindings/TemplateSummary";
-import type { TranscriptTurn } from "../bindings/TranscriptTurn";
 import type { WorktreeStatus } from "../bindings/WorktreeStatus";
 import type { CoreEvent } from "../core/events";
 import { DEFAULT_ROOM_SETTINGS } from "../features/roomSettings/limits";
@@ -123,7 +122,6 @@ type Calls = {
   getMemberSettings: [memberId: string];
   listSessions: [roomId: string, provider: string];
   describeSession: [provider: string, sessionId: string];
-  readTranscript: [memberId: string, beforeTurnId: string | null, limit: number | null];
   getAgentDefaults: [];
   setAgentDefaults: [defaults: AgentDefaults];
   chooseCliPath: [provider: string];
@@ -183,7 +181,6 @@ type Results = {
   getMemberSettings: AgentSettings;
   listSessions: SessionOption[];
   describeSession: SessionOption;
-  readTranscript: TranscriptTurn[];
   getAgentDefaults: AgentDefaults;
   setAgentDefaults: AgentDefaults;
   chooseCliPath: string | null;
@@ -270,7 +267,6 @@ export class FakeCore {
     getMemberSettings: [],
     listSessions: [],
     describeSession: [],
-    readTranscript: [],
     getAgentDefaults: [],
     setAgentDefaults: [],
     chooseCliPath: [],
@@ -340,8 +336,6 @@ export class FakeCore {
     getMemberSettings: (memberId) => this.call("getMemberSettings", memberId),
     listSessions: (roomId, provider) => this.call("listSessions", roomId, provider),
     describeSession: (provider, sessionId) => this.call("describeSession", provider, sessionId),
-    readTranscript: (memberId, beforeTurnId, limit) =>
-      this.call("readTranscript", memberId, beforeTurnId, limit),
     getAgentDefaults: () => this.call("getAgentDefaults"),
     setAgentDefaults: (defaults) => this.call("setAgentDefaults", defaults),
     chooseCliPath: (provider) => this.call("chooseCliPath", provider),

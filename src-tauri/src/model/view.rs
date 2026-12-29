@@ -498,7 +498,7 @@ pub struct SessionOption {
     pub last_active: UnixMillis,
 }
 
-/// One turn of the transcript drawer (PRD 11.5), with its rows.
+/// One turn of an agent, with its rows (the view "Agents", PRD 11.5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
@@ -520,8 +520,8 @@ pub struct TranscriptTurn {
     pub session_start: bool,
 }
 
-/// #459 (`docs/design-agent-view.md`, section 4.1): the header of the agent
-/// window.
+/// The answer of `get_agent`: an agent and its room
+/// (`docs/design-agent-view.md`, section 4.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
 #[serde(rename_all = "camelCase")]
@@ -686,7 +686,7 @@ pub enum ActivityKind {
     TurnCompleted,
     Error,
     /// #459, issue 5 (b): the supervisor wrote a `plan` row. It has no text.
-    /// It seals the live tail of the agent window, as each kind that is not
+    /// It seals the live tail of the agent view, as each kind that is not
     /// `Text` does (`docs/design-agent-view.md`, section 4.2).
     Plan,
 }

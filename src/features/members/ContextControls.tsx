@@ -26,7 +26,8 @@ export type MemberM3Calls = {
   onRestart?: ((memberId: string) => Promise<void>) | undefined;
   onStopTurn?: ((memberId: string) => Promise<void>) | undefined;
   onStartFresh?: ((memberId: string) => Promise<void>) | undefined;
-  onOpenTranscript?: ((memberId: string) => void) | undefined;
+  /** Transcript: shows the view "Agents" of the room with this agent. */
+  onOpenAgent?: ((memberId: string) => void) | undefined;
   /** Opens the Edit dialog of the member (the panel shows it). */
   onOpenEdit?: ((memberId: string) => void) | undefined;
 };
@@ -89,7 +90,7 @@ type Open = "none" | "compact" | "restart" | "startFresh";
 /**
  * The M3 actions of an agent card: Stop turn, Compact (a dialog with the keep
  * text), Restart with handoff and Start fresh (each with a confirmation),
- * Edit and Open transcript. `contextActions` decides which ones show.
+ * Edit and Transcript. `contextActions` decides which ones show.
  *
  * A reply with no error changes nothing here: the core sends the new state
  * of the member (`member://changed`). A refusal shows its text below the
@@ -153,13 +154,13 @@ export function ContextActionsPart(
     setOpen("none");
   }
 
-  const { onCompact, onRestart, onStopTurn, onStartFresh, onOpenTranscript, onOpenEdit } = props;
+  const { onCompact, onRestart, onStopTurn, onStartFresh, onOpenAgent, onOpenEdit } = props;
   const showCompact = allowed.compact && onCompact !== undefined;
   const showRestart = allowed.restart && onRestart !== undefined;
   const showStop = allowed.stopTurn && onStopTurn !== undefined;
   const showFresh = allowed.startFresh && onStartFresh !== undefined;
   const showEdit = allowed.edit && onOpenEdit !== undefined;
-  const showTranscript = onOpenTranscript !== undefined && member.kind === "agent";
+  const showTranscript = onOpenAgent !== undefined && member.kind === "agent";
   if (
     !showCompact &&
     !showRestart &&
@@ -241,7 +242,7 @@ export function ContextActionsPart(
           <button
             type="button"
             aria-label={`Open the transcript of ${member.name}`}
-            onClick={() => onOpenTranscript(member.id)}
+            onClick={() => onOpenAgent(member.id)}
           >
             Transcript
           </button>

@@ -172,7 +172,7 @@ const CONTEXT_STATES = new Set<string>(["idle", "running", "needs_approval", "he
  * - Start fresh: in `error` (section 9.4).
  * - Edit: an active agent of a room that is not closed (section 10.1).
  *
- * A closed room has no running member: only Open transcript stays.
+ * A closed room has no running member: only Transcript stays.
  */
 export function contextActions(
   member: MemberView,

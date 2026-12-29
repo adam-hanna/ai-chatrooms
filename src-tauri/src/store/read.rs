@@ -711,7 +711,7 @@ impl Store {
         Ok(seq)
     }
 
-    /// The transcript drawer: the last `limit` turns of the member before
+    /// The history of an agent: the last `limit` turns of the member before
     /// the turn `before` (`None`: the newest turns), newest last, each with
     /// its rows in `idx` order. The order is the order of `turns_of`, so the
     /// first turn of a page is the `before` of the page before it, and pages
