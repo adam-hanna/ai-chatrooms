@@ -93,11 +93,23 @@ impl fmt::Debug for ApprovalAnswer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::AllowOnce => f.write_str("AllowOnce"),
-            // The ID of a choice is a word of the core, not text of a person.
-            Self::AlwaysAllow { choice } => f
-                .debug_struct("AlwaysAllow")
-                .field("choice", choice)
-                .finish(),
+            // The UI sends the ID: only an ID of the core shows, else its
+            // length.
+            Self::AlwaysAllow { choice } => {
+                let known = [
+                    crate::shell_line::CHOICE_EXACT,
+                    crate::shell_line::CHOICE_FIRST_WORDS,
+                    crate::shell_line::CHOICE_FIRST_WORD,
+                ]
+                .contains(&choice.as_str());
+                let mut out = f.debug_struct("AlwaysAllow");
+                if known {
+                    out.field("choice", choice);
+                } else {
+                    out.field("other_choice_bytes", &choice.len());
+                }
+                out.finish()
+            }
             Self::Deny { reason } => f
                 .debug_struct("Deny")
                 .field("reason", &reason.as_ref().map(|text| text.len()))
@@ -426,5 +438,14 @@ mod tests {
         assert!(!format!("{new:?}").contains("secret"));
         let rule = NewRule::Prefix(vec![vec!["secret".into()]]);
         assert!(!format!("{rule:?}").contains("secret"));
+        // #499: a choice ID of the core shows; another text does not.
+        let known = ApprovalAnswer::AlwaysAllow {
+            choice: "first-words".into(),
+        };
+        assert!(format!("{known:?}").contains("first-words"));
+        let other = ApprovalAnswer::AlwaysAllow {
+            choice: "my secret".into(),
+        };
+        assert!(!format!("{other:?}").contains("secret"));
     }
 }
