@@ -4,6 +4,8 @@
 //   node spikes/updater/run.mjs cases [name]  the cases that need no person
 //   node spikes/updater/run.mjs manual [<protected folder>]
 //                                             serves a DMG with 0.0.1 for a person
+//   node spikes/updater/run.mjs cert          one self-made certificate and a keychain of
+//                                             its own (section 2.5); run after build
 //
 // Each file stays in `spikes/updater/run/` and `target/` (git ignores both).
 // `manual` runs until Control-C. The keys are throwaway keys. The app
@@ -78,7 +80,7 @@ function sign(file, key, version) {
 
 function manifest(name, version, file) {
   const platform = { url: `${base}/${file}`, signature: readFileSync(join(www, `${file}.sig`), "utf8").trim() };
-  const body = { version, notes: "spike", pub_date: "2026-12-29T00:00:00Z", platforms: { "darwin-aarch64": platform } };
+  const body = { version, notes: "spike", pub_date: "2026-12-29T00:00:00Z", platforms: { "darwin-aarch64-app": platform } };
   writeFileSync(join(www, `${name}.json`), JSON.stringify(body, null, 2));
 }
 
@@ -170,6 +172,66 @@ async function runCase(name, options) {
   if (mounted) sh("hdiutil", ["detach", "-quiet", mounted], { mayFail: true });
 }
 
+// The fixed self-made certificate (docs/design-updater.md, section 6.5). It
+// makes a keychain of its own in run/cert (never the login keychain), signs
+// 0.0.1 and 0.0.2 with one self-made certificate, and runs the update with a
+// keychain item. An ad-hoc pair runs the same steps for comparison. At the end
+// it deletes the keychain and checks that the search list is as before.
+async function cert() {
+  const dir = join(run, "cert");
+  rmSync(dir, { recursive: true, force: true });
+  mkdirSync(dir, { recursive: true });
+  const kc = join(dir, "spike.keychain-db");
+  const pw = "spike-throwaway";
+  const name = "Updater Spike 485 Test Signing";
+  const listBefore = sh("security", ["list-keychains", "-d", "user"]);
+  const openssl = (args) => sh("openssl", args, { cwd: dir });
+  openssl(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "key.pem", "-out", "cert.pem", "-days", "7300",
+    "-subj", `/CN=${name}`, "-addext", "keyUsage=critical,digitalSignature", "-addext", "extendedKeyUsage=critical,codeSigning",
+    "-addext", "basicConstraints=critical,CA:false"]);
+  openssl(["pkcs12", "-export", "-inkey", "key.pem", "-in", "cert.pem", "-out", "id.p12", "-passout", `pass:${pw}`,
+    "-keypbe", "PBE-SHA1-3DES", "-certpbe", "PBE-SHA1-3DES", "-macalg", "sha1"]);
+  sh("security", ["create-keychain", "-p", pw, kc]);
+  const server = await serve();
+  try {
+    console.log(`search list changed by create-keychain: ${sh("security", ["list-keychains", "-d", "user"]) !== listBefore}`);
+    sh("security", ["set-keychain-settings", kc]);
+    sh("security", ["unlock-keychain", "-p", pw, kc]);
+    sh("security", ["import", join(dir, "id.p12"), "-k", kc, "-P", pw, "-T", "/usr/bin/codesign"]);
+    sh("security", ["set-key-partition-list", "-S", "apple-tool:,apple:,codesign:", "-s", "-k", pw, kc]);
+    for (const kind of ["cert", "adhoc"]) {
+      for (const version of ["0.0.1", "0.0.2"]) {
+        const out = join(dir, kind, version);
+        mkdirSync(out, { recursive: true });
+        sh("ditto", [join(run, version, APP), join(out, APP)]);
+        if (kind === "cert") {
+          sh("codesign", ["--force", "--options", "runtime", "--keychain", kc, "-s", name, join(out, APP)]);
+        }
+        console.log(`${kind} ${version}: ${JSON.stringify(describe(join(out, APP)))}`);
+      }
+      const file = join(www, `${kind}_0.0.2.app.tar.gz`);
+      sh("tar", ["--no-mac-metadata", "-czf", file, "-C", join(dir, kind, "0.0.2"), APP], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
+      sign(file, "spike", "0.0.2");
+      manifest(`${kind}-good`, "0.0.2", `${kind}_0.0.2.app.tar.gz`);
+      const folder = join(dir, `case-${kind}`);
+      mkdirSync(folder);
+      sh("ditto", [join(dir, kind, "0.0.1", APP), join(folder, APP)]);
+      const log = join(folder, "log.jsonl");
+      const config = { log, endpoint: `${base}/${kind}-good.json`, update: true, liveSeconds: 3,
+        keychain: { path: kc, password: pw, service: `spike-485-${kind}` } };
+      writeFileSync(join(folder, "spike.json"), JSON.stringify(config));
+      sh("open", ["-n", "-g", "--env", `SPIKE_CONFIG=${join(folder, "spike.json")}`, join(folder, APP)]);
+      console.log(`\n== ${kind}: ended by itself: ${await waitFor(log, 1)}`);
+      console.log(`after: ${JSON.stringify(describe(join(folder, APP)))}`);
+      for (const step of steps(log)) console.log(JSON.stringify(step).replaceAll(folder, "<case>").replaceAll(dir, "<cert>"));
+    }
+  } finally {
+    server.close();
+    sh("security", ["delete-keychain", kc], { mayFail: true });
+    console.log(`search list as before: ${sh("security", ["list-keychains", "-d", "user"]) === listBefore}`);
+  }
+}
+
 const [command, ...rest] = process.argv.slice(2);
 if (command === "build") {
   build();
@@ -192,7 +254,9 @@ if (command === "build") {
   sh("hdiutil", ["create", "-quiet", "-volname", "Updater Spike 485", "-srcfolder", join(run, "0.0.1"), image]);
   await serve();
   console.log(`Open ${base}/spike.dmg in your browser. The log is ${log}. Press Control-C at the end.`);
+} else if (command === "cert") {
+  await cert();
 } else {
-  console.error("run.mjs build | cases [name ...] | manual [<protected folder>]");
+  console.error("run.mjs build | cases [name ...] | manual [<protected folder>] | cert");
   process.exitCode = 2;
 }

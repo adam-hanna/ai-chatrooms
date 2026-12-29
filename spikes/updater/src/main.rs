@@ -121,6 +121,29 @@ async fn update(app: AppHandle, config: Value) -> Result<(), String> {
     app.restart();
 }
 
+/// The certificate case of `run.mjs cert`: 0.0.1 adds an item to a keychain
+/// that the script made for this run (never the login keychain), and 0.0.2
+/// reads it. User interaction is off, so the system shows no dialog: a read
+/// that needs a person fails with errSecInteractionNotAllowed (-25308).
+fn keychain(config: &Value, version: &str) {
+    use security_framework::os::macos::keychain::SecKeychain;
+    use security_framework::os::macos::passwords::find_generic_password;
+    let settings = &config["keychain"];
+    let service = settings["service"].as_str().expect("service");
+    let shown = |e: security_framework::base::Error| format!("{e} ({})", e.code());
+    let result = (|| {
+        let _lock = SecKeychain::disable_user_interaction().map_err(shown)?;
+        let mut chain = SecKeychain::open(settings["path"].as_str().expect("path")).map_err(shown)?;
+        chain.unlock(settings["password"].as_str()).map_err(shown)?;
+        if version == "0.0.1" {
+            chain.add_generic_password(service, "spike", b"secret").map_err(shown)?;
+        }
+        let (password, _) = find_generic_password(Some(&[chain]), service, "spike").map_err(shown)?;
+        Ok::<_, String>(format!("read {} bytes", password.len()))
+    })();
+    log(config, "keychain", json!({ "result": result.unwrap_or_else(|e| e) }));
+}
+
 fn main() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -138,6 +161,9 @@ fn main() {
             }));
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                if config["keychain"].is_object() {
+                    keychain(&config, version);
+                }
                 // Optional: read one folder that macOS protects. Only a person
                 // turns this on (`run.mjs manual`), because macOS can show a
                 // dialog. A read that waits for a person takes seconds.

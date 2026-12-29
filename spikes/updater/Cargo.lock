@@ -2897,6 +2897,7 @@ name = "spike-updater"
 version = "0.0.1"
 dependencies = [
  "libc",
+ "security-framework",
  "serde_json",
  "tauri",
  "tauri-build",

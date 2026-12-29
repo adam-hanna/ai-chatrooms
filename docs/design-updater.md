@@ -10,11 +10,13 @@ Status: a proposal. Nothing of sections 3 to 13 is built. Section 15 has the dec
 
 - `tauri-plugin-updater` does the check, the download, the signature check and the install. Only the core calls it. The webview gets no permission of it.
 - The app sends one request at launch and one each 6 hours. A switch stops all of them.
-- The download runs while the agents work. The question comes after the download, and only when an agent works.
-- From the answer to the restart, no new turn starts. Messages are still stored.
-- The new version makes a copy of the database before it changes the database.
+- The download runs while the agents work. After the download, the app always asks before it restarts. It names each agent that works.
+- From the answer to the restart, no new turn starts, and the user and the moderator cannot start new CLI work. Messages are still stored.
+- The new version makes a copy of the database at its first start, before it changes the database.
 - macOS, Windows and the AppImage update themselves. The `.deb` opens the release page.
-- The signing key is in one job of the release workflow. That job runs no code of the repository or of its dependencies.
+- Only a package with a signature of the owner's key, for a newer version, is installed. The key is a secret of a protected GitHub environment (owner decision of 29 December 2026). Only a release from a tag `v*` gets a signature, in one job with no checkout.
+- When remote access is on, the app restarts only after a click at the computer.
+- Proposed (D10): one self-made certificate signs each macOS release, so that macOS keeps the folder permissions and the keychain access of the app after an update. A second spike shows that it keeps the keychain access (section 2.5).
 
 ## 2. The macOS spike (29 December 2026)
 
@@ -22,13 +24,15 @@ Status: a proposal. Nothing of sections 3 to 13 is built. Section 15 has the dec
 
 ### 2.1 The set-up
 
-The code is in `spikes/updater/`. It is an app with its own name (`Updater Spike 485`) and its own identifier (`dev.aichatrooms.spike-updater`), with no window. It uses `tauri` 2.13.0, the Tauri CLI 2.13.0 and `tauri-plugin-updater` 2.14.1. Both versions (0.0.1 and 0.0.2) have an ad-hoc signature and the hardened runtime, as our release has. The update comes from a server on `127.0.0.1`. The key is a throwaway key.
+The code is in `spikes/updater/`. It is an app with its own name (`Updater Spike 485`) and its own identifier (`dev.aichatrooms.spike-updater`), with no window. Its `Cargo.lock` has `tauri` 2.13.1, `tauri-build` 2.8.1 and `tauri-plugin-updater` 2.14.1. The product locks `tauri` 2.13.0. The CLI was 2.13.0. Both versions of the spike (0.0.1 and 0.0.2) have an ad-hoc signature and the hardened runtime, as our release has. The update comes from a server on `127.0.0.1`. The key is a throwaway key that the script makes at each build.
 
-The build step had no signing key. A later step made the archive with `tar` and signed it with `tauri signer sign --app-version`. So the spike also proves the split of the release workflow (section 10).
+The build step had no signing key. A later step made the archive with `tar` and signed it with `tauri signer sign --app-version`. So the spike also proves that the signature can come after the build and from another place (section 10).
 
 The host: macOS 27.2.1, Apple silicon, APFS, System Integrity Protection on, Gatekeeper on. The app was in a folder of the user, not in `/Applications`.
 
 ### 2.2 The results
+
+`run.mjs` prints the facts of each case and the log of the app. It asserts nothing. The agent read the logs of each run and wrote this table. The logs are not in the repository: run the spike again to get them. All eight cases ran three times; the last run used the manifest key `darwin-aarch64-app`, the key of section 6.
 
 | Case | Update installs | App starts again | Later start with `open` | Evidence |
 | --- | --- | --- | --- | --- |
@@ -44,7 +48,7 @@ The host: macOS 27.2.1, Apple silicon, APFS, System Integrity Protection on, Gat
 More facts from the runs:
 
 - `spctl --assess` says "rejected" for each version, before and after. This is normal for an ad-hoc signature. macOS applies it only to an app with a quarantine attribute.
-- Tauri 2.13 starts the app again with `/usr/bin/open -n -g` (`tauri/src/process.rs`). The new process belongs to launchd and is its own responsible process. It got the environment of the old process, so `AICHATROOMS_DATA_DIR` stays. The new window opens behind other windows (`-g`).
+- The spike calls `AppHandle::restart`. Tauri 2.13 then starts the app again with `/usr/bin/open -n -g` (`tauri/src/process.rs`). The new process belongs to launchd and is its own responsible process. It had a variable that the old process got from `open --env`, so `AICHATROOMS_DATA_DIR` stays. The new window opens behind other windows (`-g`).
 - The new process starts while the old one is still in its exit handler (section 7.3).
 - `access(W_OK)` on the bundle and on its folder is false in both read-only places. So the app can know this before a download.
 - The designated requirement of an ad-hoc signature is the hash of the code (`cdhash H"…"`), and it is different in 0.0.1 and 0.0.2. macOS ties a folder permission to this requirement. So we expect that macOS asks again after each update. No run has shown it.
@@ -57,9 +61,14 @@ The quarantine values were written with `xattr`. They have the bits that macOS s
 | --- | --- | --- |
 | The folder permission dialogs (Documents, Desktop, Downloads) before and after an update | Only a person can see and answer them | Owner step S1 |
 | An app in `/Applications` | The limits of the spike forbid it | Owner step S1 |
-| "App Management" of macOS 13 and later: macOS can refuse a change of an app by a program with another Team ID. An ad-hoc signature has no Team ID. An Apple document that covers this case was not found | As above | Owner step S1. The log line `preflight` shows it: `trialSwap` is then `PermissionDenied` |
+| "App Management" of macOS 13 and later: macOS can refuse a change of an app by a program with another Team ID. An ad-hoc signature has no Team ID. An Apple document that covers this case was not found | As above | Owner step S1. The log line `preflight` shows it (section 2.4) |
 | A true browser download, the first Gatekeeper dialog and "Open Anyway" | Only a person can answer them | Owner step S1 |
-| The notification permission after an update | Only a person can see it | The proof before the release (section 12.4) |
+| The restart through the exit path of the core (`request_restart`, section 7.3). The spike used `restart` | The spike has no core | The update smoke test (section 12.3) |
+| A second process of the bundle during the swap (the watchdog of the product is the same program) | The spike has no watchdog | The core ends the watchdog before the install (section 7.2). The smoke test |
+| The read of the Claude Code login in the Keychain by a CLI child after an update (PRD 5 (f) was tested with one signature only) | No real CLI in the spike | The proof before the release (section 12.4) |
+| The notification permission after an update | Only a person can see it | Section 12.4 |
+| Windows: the installer, SmartScreen, Smart App Control, the environment of the new app | No Windows machine | Sections 12.3 and 12.4 |
+| Linux: the AppImage install and its restart (section 6.3), and the target override of the `.deb` (section 6) | No Linux run of the updater | Sections 12.2, 12.3 and 12.4 |
 | macOS 15 and 26, and an app that another account of the Mac installed | One host only | macOS 15: the update smoke test on the runner (section 12.3) |
 
 ### 2.4 Owner step S1 (about 10 minutes, no turn)
@@ -77,11 +86,51 @@ Do this before issue U3 starts. `<worktree>` is the absolute path of a worktree 
 9. Send the text of the dialogs and the file `<worktree>/spikes/updater/run/manual.jsonl`. It holds your home folder path: the agent removes it before it publishes a line.
 10. Clean up: press Control-C in Terminal. Delete the app from Applications, the DMG, and the folder `~/Documents/updater-spike-test`. Then run `tccutil reset SystemPolicyDocumentsFolder dev.aichatrooms.spike-updater`.
 
+The spike never lets the plugin reach its administrator dialog: it stops when its own check fails. The line `preflight` has three checks: `openInfoPlistForWrite` (an open for writing that changes nothing), `trialSwap` (a swap of two test folders beside the bundle) and the two `access` results.
+
 | Result | Meaning |
 | --- | --- |
 | The log has `installed`, then `start` with version `0.0.2`, and step 8 opens the app | The macOS path is proven. Build section 6.1 as written |
-| `trialSwap` is `PermissionDenied` | macOS refuses the update in `/Applications`. macOS then gets `OpenPage`, as the `.deb` does, until the app has a Developer ID |
+| `trialSwap` or `openInfoPlistForWrite` is `PermissionDenied` | macOS refuses the update in `/Applications`. macOS then gets `OpenPage`, as the `.deb` does, until the app has a Developer ID |
+| `trialSwap` is `PermissionDenied` and `openInfoPlistForWrite` is `ok` | The product check of section 6.1 must use a folder beside the bundle, not the open |
 | macOS asks a second time for Documents | As expected. The UI says it before the update (section 9.2) |
+
+### 2.5 The second spike: one self-made certificate (29 December 2026)
+
+The question (from the phone design, PR #502): with an ad-hoc signature, the designated requirement is the hash of the code, so it changes with each version. macOS ties the folder permissions and the access to keychain items to it. Does one self-made code-signing certificate for each release keep the designated requirement, and with it the access? No Apple account is needed.
+
+**What ran** (`node spikes/updater/run.mjs cert`, no person, no dialog):
+
+- The script made a certificate with `openssl` (RSA 2048, 20 years, extended key usage `codeSigning`, not trusted by the system) and a keychain of its own in `spikes/updater/run/cert/`. It never used the login keychain and changed no trust setting. The search list of keychains was the same before and after, and the script deleted its keychain at the end.
+- It signed 0.0.1 and 0.0.2 with `codesign --options runtime --keychain <its keychain>`. Then 0.0.1 added an item to that keychain, updated itself to 0.0.2, and 0.0.2 read the item. User interaction was off (`SecKeychainSetUserInteractionAllowed(false)`), so a read that needs a person fails and shows nothing.
+- The same steps ran with the ad-hoc pair for comparison.
+
+| | Certificate | Ad-hoc |
+| --- | --- | --- |
+| Designated requirement of 0.0.1 | `identifier "dev.aichatrooms.spike-updater" and certificate leaf = H"93bc00d3…"` | `cdhash H"3ea89ba5…"` |
+| Designated requirement of 0.0.2 | **The same** | `cdhash H"47c3b444…"` (another one) |
+| `codesign --verify --deep --strict` | Valid | Valid |
+| The update installs and the app starts again | Yes | Yes |
+| 0.0.2 reads the item of 0.0.1 | **Yes, with no question** | **No**: `-25293` (the access control of the item refuses the new code). With user interaction on, macOS would ask a person. Not observed |
+| `spctl --assess` | Rejected | Rejected |
+
+**Not tested:** the folder permissions (only a person sees them: owner step S5), the login keychain and the items of a CLI (the spike used a keychain of its own), a start with a quarantine attribute, the change from an ad-hoc version to a certificate version (expected: one more round of questions, one time), and a renewal of the certificate (a new certificate is a new requirement: one more round of questions).
+
+**What the certificate does not do:** Gatekeeper still blocks the first start of a downloaded copy, as today ("Open Anyway"). The certificate is not trusted by macOS and the app is not notarized. Only a Developer ID changes that.
+
+### 2.6 Owner step S5 (about 10 minutes, no turn)
+
+Do this before issue U10. It needs a certificate in a keychain that the owner chooses, so only the owner runs it.
+
+1. Make the throwaway certificate and the two signed versions: `node <worktree>/spikes/updater/run.mjs cert`. The bundles are in `<worktree>/spikes/updater/run/cert/cert/0.0.1/` and `…/0.0.2/`.
+2. Run owner step S1 with these two bundles in place of the ad-hoc ones: `node <worktree>/spikes/updater/run.mjs manual ~/Documents/updater-spike-test --cert`. (Issue U10 adds `--cert`. Until then, the agent of U10 runs this step with the owner.)
+3. Write down if macOS asks for Documents a second time after the update.
+4. Clean up as in S1, step 10.
+
+| Result | Meaning |
+| --- | --- |
+| No second question for Documents | The certificate keeps the folder permissions. D10 can be "yes" |
+| A second question | The certificate keeps only the keychain access. D10 still helps the phone, not the folders |
 
 ## 3. Versions and configuration
 
@@ -89,28 +138,30 @@ Do this before issue U3 starts. `<worktree>` is the absolute path of a worktree 
 | --- | --- | --- |
 | `tauri-plugin-updater` | `~2.14.1` | The newest stable version. It needs `tauri ^2.12` and `tauri-plugin ^2.7.1`; we have 2.13.0 and 2.8.1. The 3.0 versions are alpha: do not use them |
 | `tauri`, `@tauri-apps/cli` | 2.13.0, no change | 2.13.1 exists. An update is a separate PR |
-| Rust | 1.100.1, no change | The page of the plugin names 1.94, its crate 1.90 |
+| Rust | 1.100.1, no change | The crate of the plugin needs 1.90 |
 
 Do not go below 2.14.0. Version 2.13.2 made the macOS install safe (one atomic swap, and the old app comes back after a failure). Version 2.14.0 checks the signature again in `install`.
 
-`src-tauri/tauri.conf.json`:
+`src-tauri/tauri.conf.json`, from the commit with the owner's public key (section 13, U6):
 
 ```json
 "plugins": {
   "updater": {
     "pubkey": "<the public key of the owner>",
     "endpoints": ["https://github.com/adam-hanna/ai-chatrooms/releases/latest/download/latest.json"],
-    "requireSignedVersion": true
+    "requireSignedVersion": true,
+    "windows": { "installMode": "passive" }
   }
 }
 ```
 
+- **No other key goes in this section before that commit.** Until then, the core does not register the plugin, the status says "Updates are not set up in this build", and the app sends no request. A public key whose private key is lost must never ship: an app with it can never update.
 - `requireSignedVersion` stops an old release that is announced as a new one. We can set it from the first release, because no older signature exists.
 - Do not set `allowDowngrades` or a `dangerous…` key. A test checks this.
 - Do not set `bundle.createUpdaterArtifacts`. With it, `tauri build` needs the signing key in the build job.
 - `releases/latest` never gives a draft or a pre-release.
 
-**The test endpoint.** `AICHATROOMS_UPDATE_ENDPOINT` replaces the endpoint. A release build accepts only `https`. A debug build also accepts `http` on a loopback address. A value that is not valid is ignored, with a warning. The log names the host and the path at each start with the variable. The signature check stays, so the variable can lead only to a package that the owner signed.
+**The test endpoint.** `AICHATROOMS_UPDATE_ENDPOINT` replaces the endpoint. A release build accepts only a URL that starts with `https://github.com/adam-hanna/ai-chatrooms/releases/`. A debug build also accepts `http` on a loopback address. A value that is not valid is ignored, with a warning. The log names the URL at each start with the variable. The signature check stays, so the variable can lead only to a package that the owner signed.
 
 A debug build with no `AICHATROOMS_UPDATE_ENDPOINT` never checks.
 
@@ -131,9 +182,12 @@ src-tauri/src/
 /// The plugin behind a trait, so that the tests need no network and no install.
 #[async_trait]
 pub trait UpdateSource: Send + Sync {
-    /// `None`: no newer version. At most 30 s.
+    /// `None`: no newer version. At most 30 s (the timeout of the builder).
     async fn check(&self) -> Result<Option<Release>, UpdateError>;
-    /// Downloads and checks the signature. At most 30 minutes and 500 MB.
+    /// Downloads and checks the signature. The source sets `Update::timeout` to
+    /// 30 minutes (the plugin sets none after `check`), counts the bytes in the
+    /// progress callback, and stops the task at 500 MB. The plugin keeps the whole
+    /// body in memory.
     async fn download(&self, release: &Release, progress: ProgressFn) -> Result<Package, UpdateError>;
     /// Replaces the app. It blocks. On Windows it does not return after a success.
     fn install(&self, release: &Release, package: Package) -> Result<(), UpdateError>;
@@ -142,7 +196,7 @@ pub trait UpdateSource: Send + Sync {
 /// Stops the core and starts the app again. The app gives the real one.
 #[async_trait]
 pub trait AppLife: Send + Sync {
-    async fn stop_core(&self);
+    async fn stop_core(&self) -> Result<(), StopError>;   // section 7.2, step 4
     fn restart(&self);
 }
 ```
@@ -154,6 +208,7 @@ pub trait AppLife: Send + Sync {
 ```rust
 pub struct UpdateStatus {
     pub current_version: String,
+    pub configured: bool,                      // false: no public key in this build (section 3)
     pub auto_check: bool,
     /// The time and the result of the last check of this run of the app.
     pub last_check: Option<UpdateCheck>,       // { at: UnixMillis, ok: bool }
@@ -178,7 +233,7 @@ pub enum UpdateAction { Install, OpenPage { reason: OpenPageReason } }
 pub enum OpenPageReason {
     DebPackage,        // a .deb updates by download
     ReadOnlyPlace,     // a DMG or a translocated app: move it to Applications
-    NoWriteAccess,     // the user cannot write the app or its folder
+    NoWriteAccess,     // the user, or macOS, does not let the app change its files
     AppImageMissing,   // the file of $APPIMAGE is not there
     UnknownPackage,    // a build that the app cannot identify
 }
@@ -187,8 +242,8 @@ pub enum UpdatePhase {
     Idle,
     Checking,
     Downloading { done: u64, total: Option<u64> },
-    Confirm { working: Vec<WorkingMember> },   // downloaded; the user must answer
-    Waiting { working: Vec<WorkingMember> },   // the hold is on; the turns end
+    Confirm { working: Vec<WorkingMember> },   // downloaded; the user must answer. The list can be empty
+    Waiting { working: Vec<WorkingMember> },   // the hold is on; the agents finish their work
     Installing,                                // the core stops; no way back
     Broken { text: String },                   // the app could not be put back (section 7.2)
 }
@@ -196,12 +251,25 @@ pub enum UpdatePhase {
 pub struct WorkingMember { pub room: String, pub member: String, pub state: MemberState }
 ```
 
+`DataInfo` (`model/view.rs`, section 8.3) gets one field:
+
+```rust
+pub struct DataInfo {
+    pub database_path: String,
+    pub log_dir: String,
+    pub database_bytes: u64,
+    pub copies: Vec<DatabaseCopy>,             // new: the database copies, newest first
+}
+
+pub struct DatabaseCopy { pub target_version: String, pub made_at: UnixMillis, pub bytes: u64 }
+```
+
 ### 4.2 Commands and events
 
 | Command | What it does |
 | --- | --- |
 | `get_update_status() -> UpdateStatus` | Reads the state. Does not wait for the core |
-| `check_for_update()` | A check now. Refused with `unavailable` when the switch is off |
+| `check_for_update()` | A check now. Refused with `unavailable` when the switch is off or the build is not configured |
 | `start_update()` | Starts the download of the offer. Refused when the action is `OpenPage` or another step runs |
 | `confirm_update(when: "now" \| "when_idle")` | Only in `Confirm` or `Waiting` |
 | `cancel_update()` | In `Downloading`, `Confirm` and `Waiting`: back to `Idle`. The offer stays |
@@ -209,8 +277,13 @@ pub struct WorkingMember { pub room: String, pub member: String, pub state: Memb
 | `dismiss_update_result()` | Removes `last_install` and `error` |
 | `open_release_page()` | Opens a constant URL with the opener plugin. No URL comes from the UI or from `latest.json` |
 | `set_update_settings(auto_check: bool)` | The switch (section 5.2) |
+| `delete_database_copies()` | Deletes each database copy (section 8.3). It takes no name and no path |
 
-Event: `update://changed` with the full `UpdateStatus`, sent with `AppHandle::emit` and not through `EventSink`: it must also work while the core stops. At most 4 progress events in a second.
+`get_data_info` keeps its name and gives the new field.
+
+Event: `update://changed` with the full `UpdateStatus`. It is a new state event `UiEvent::UpdateChanged(UpdateStatus)` and goes through the same `Arc<dyn EventSink>` as each other event of the core (`events.rs`, `Core::events()`). So a sink that wraps the sink of the app, as the `FanoutSink` of the phone design does, gets it too. The service takes a clone of that `Arc` at `core://ready`. The sink and its thread live as long as one clone lives, so the event also goes out while the core stops and after `Core::shutdown`. A lost state event gives `core://resync`, and the UI then calls `get_update_status`. At most 4 progress events in a second.
+
+The phone can show the update state. It cannot start a download, confirm or cancel (section 7.6).
 
 No bus tool gives an agent access to the updater.
 
@@ -226,7 +299,7 @@ No bus tool gives an agent access to the updater.
 
 ### 5.2 The switch
 
-"Check for updates", on by default (decision D6). It is in `app_meta`, key `settings.updates`: `{ "autoCheck": true, "skippedVersion": null }`.
+"Check for updates", on by default (decision D7). It is in `app_meta`, key `settings.updates`: `{ "autoCheck": true, "skippedVersion": null }`.
 
 Off means that the app sends no request at all: the schedule stops, a running check or download ends, and `check_for_update` and `start_update` are refused. The button "Release page" still works: it opens the browser. The service reads the switch before each request, not only at the start. When the switch cannot be read, the app sends no request.
 
@@ -240,9 +313,9 @@ A `GET` of a public file. It has the header `User-Agent: tauri-plugin-updater/<v
 
 | Package | Condition | Action |
 | --- | --- | --- |
-| macOS app | The path has no `/AppTranslocation/`, and the user can write the bundle and its folder | `Install` |
+| macOS app | The path has no `/AppTranslocation/`, and the checks of section 6.1 pass | `Install` |
 | macOS app | A read-only or translocated place | `OpenPage(ReadOnlyPlace)` |
-| macOS app | No write access | `OpenPage(NoWriteAccess)` |
+| macOS app | A check of section 6.1 fails | `OpenPage(NoWriteAccess)` |
 | Windows, NSIS | - | `Install` |
 | AppImage | `$APPIMAGE` names a regular file, and the user can write its folder | `Install` |
 | AppImage | Else | `OpenPage(AppImageMissing)` or `OpenPage(NoWriteAccess)` |
@@ -251,29 +324,79 @@ A `GET` of a public file. It has the header `User-Agent: tauri-plugin-updater/<v
 
 The check for write access is `access(W_OK)`. It is `unsafe`, so it is `platform::can_write` in `process/platform/unix.rs`, with an equal function in `windows.rs`.
 
-`latest.json` has only the exact keys `darwin-aarch64-app`, `windows-x86_64-nsis` and `linux-x86_64-appimage`. It has no key `linux-x86_64`: the plugin of a `.deb` falls back to that key and would get the AppImage. A `.deb` build sets the target `linux-x86_64-appimage` for the check only, so that it sees the new version. If a fault still calls `install` there, the plugin refuses the file, because it is not a Debian package.
+`latest.json` has only the exact keys `darwin-aarch64-app`, `windows-x86_64-nsis` and `linux-x86_64-appimage`. It has no key `linux-x86_64`: the plugin of a `.deb` falls back to that key and would get the AppImage. A `.deb` build sets the target `linux-x86_64-appimage` for the check only, so that it sees the new version. If a fault still calls `install` there, the plugin refuses the file, because it is not a Debian package. No run has tested the `.deb` path.
 
 ### 6.1 macOS
 
-The plugin unpacks the new bundle in a temporary folder on the same volume and swaps the two bundles in one step (`renamex_np`). When macOS answers "permission denied", the plugin asks for an administrator password through AppleScript. We do not want this dialog. The write check above prevents it for a normal lack of rights. "App Management" can still cause it (S1 shows if it does). A cancel of the dialog is a failed install.
+The plugin unpacks the new bundle in a temporary folder beside the bundle and swaps the two bundles in one step (`renamex_np`). When macOS answers "permission denied", the plugin asks for an administrator password through AppleScript. The app cannot turn this off. **The app must find each refusal before the download, so that this dialog never shows.**
+
+The checks, before the download and again before the stop of the core. None of them can damage the app:
+
+1. `access(W_OK)` on the bundle and on its folder.
+2. Make an empty folder beside the bundle, then remove it. The plugin does the same as its first step.
+3. Open `Contents/Info.plist` for writing, with no truncation, write nothing, and close it.
+
+When a check fails, the action is `OpenPage(NoWriteAccess)`. The dialog of section 9.2 says that macOS does not let the app change itself in this place. Owner step S1 shows which check "App Management" refuses (section 2.4). If S1 shows a refusal of the swap that no check finds, macOS gets `OpenPage` for each place.
+
+Do not copy the swap of two test folders of the spike into the product: a stop between its two steps can leave a damaged bundle.
+
+If the swap is still refused after the checks passed, the plugin shows its dialog. A cancel is a failed install (section 7.2).
 
 macOS does not check the origin of the new version: the app has no Developer ID. The check of our signature is the only one.
 
 ### 6.2 Windows
 
-The plugin writes the installer in a temporary folder, starts it with `/P /UPDATE /R`, and ends the process with `exit(0)`. The installer shows a progress window and starts the new app. It needs no administrator rights (`installMode: currentUser`).
+The plugin writes the installer in a temporary folder, starts it with `ShellExecuteW` and the arguments `/P /UPDATE /R /ARGS <args>`, and ends the process with `exit(0)`. Two settings apply:
 
-- The watchdog is the same `.exe`. The installer cannot replace a file that runs. So the core ends the watchdog and waits for its end before the install (`ProcessManager::end_watchdog`, at most 2 s). Do this on each system.
-- `RunEvent::Exit` does not come. The core is already stopped at that time.
+- The updater setting `plugins.updater.windows.installMode` is `passive`: the installer shows a progress window and needs no click.
+- The NSIS setting of the bundle `bundle.windows.nsis.installMode` stays `currentUser`: the installer writes to the folder of the user and needs no administrator rights.
+
+More rules:
+
+- The watchdog is the same `.exe`. The installer cannot replace a file that runs. So the core ends the watchdog and waits for its end before the install (section 7.2, step 4).
+- `RunEvent::Exit` does not come. The core is already stopped at that time. The core flushes the log file before `install`.
+- When `ShellExecuteW` fails, `install` returns the error, and the app starts again in the old version (section 7.3).
 - Not tested: SmartScreen and Smart App Control for the downloaded installer, and if the new app gets the environment of the old one.
 
 ### 6.3 AppImage
+
+Not tested: no run on Linux.
 
 The plugin moves the old file to a temporary folder and writes the new file at the path of `$APPIMAGE`.
 
 `AppHandle::restart` is not correct for an AppImage: the new process would get the variables of the old image and the open descriptors of its runtime (`docs/design-m4.md`, section 11.5). The old image would then stay mounted for the whole run of the new app. So the app starts the file itself: `platform::start_app_image(path)` uses `environment_for_programs()` and sets close-on-exec on each descriptor from 3 up. The handler of `RunEvent::Exit` calls it as its last step.
 
 If the computer stops while the plugin writes the file, the AppImage can be damaged. The old file is then in a `tauri_current_app…` folder. The user downloads the AppImage again. The data is not affected.
+
+### 6.4 The process that starts the app again
+
+One process must outlive the core: the one that starts the new version.
+
+| System | Process | Who starts it |
+| --- | --- | --- |
+| macOS | `/usr/bin/open -n -g <bundle>` | Tauri (`request_restart`) |
+| Windows, success | The installer, which then starts the app | The plugin (`ShellExecuteW`) |
+| Windows, failed install | The `.exe` of the app | Tauri (`request_restart`) |
+| AppImage | The new file | `platform::start_app_image` |
+
+This is against two rules of `AGENTS.md`: "Child processes die with the core" and "Each child process starts and stops through `process/`". **The owner approved this exception on 29 December 2026 (D9).** It is narrow: only the restart process of the updater. The rules of the exception:
+
+- The process starts only after `Core::shutdown` and after the end of the watchdog (section 7.2).
+- It has no `child_processes` row, no watchdog entry and no `AICHATROOMS_CHILD_MARKER`. The watchdog has already ended, and the startup sweep of the new version acts only on recorded rows, so neither stops it.
+- It gets no variable of the package of the app, by the rule of PRD 5, "Linux". On macOS and Windows the environment of the app has no such variable.
+- Only the four starts of the table above are permitted. Where the app starts the process itself, the code is in `process/platform*`.
+
+U5 tests it: after a fake install, `child_processes` has no row for the restart process, and a startup sweep leaves a stand-in process alive.
+
+### 6.5 The fixed macOS certificate (proposed, D10)
+
+One self-made code-signing certificate signs the app of each macOS release, in place of the ad-hoc signature. The designated requirement then stays the same from version to version (section 2.5). macOS keeps the keychain access of the app, and probably its folder permissions (owner step S5).
+
+- **The certificate:** RSA, made one time by the owner, valid for 20 years, extended key usage `codeSigning`. Its common name is "AI Chatrooms Release Signing". A new certificate gives a new requirement, so the owner keeps the same one. It is not trusted by macOS, and the owner adds no trust to it.
+- **The key** is a second secret of the environment `release-signing` (`MACOS_CERT_P12`, base64, and `MACOS_CERT_PASSWORD`). It has the same rules as the update signing key (section 10.2). The reason: with this key a person can make a program that macOS takes for AI Chatrooms, with its folder permissions and its keychain items.
+- **The job** `macos-sign` (section 10.2) signs the app on a macOS runner. The build job stays without a secret.
+- **The first version:** best `v0.2.0`, because each user installs it by hand. Each later change between ad-hoc and the certificate costs one more round of questions.
+- **What it does not do:** Gatekeeper still blocks the first start of a downloaded copy. The app is not notarized. The certificate gives no protection against a changed package: the update signature does that.
 
 ## 7. The state machine
 
@@ -285,21 +408,22 @@ If the computer stops while the plugin writes the file, the AppImage can be dama
 | 4 | `Downloading` | Failure, a bad signature, or the switch goes off | `Idle` with `error`. The core did not change |
 | 5 | `Downloading` | `cancel_update` | `Idle` |
 | 6 | `Downloading` | Done. The place is not good any more | `Idle` with the new action and its reason |
-| 7 | `Downloading` | Done. Hold on; no agent works | `Installing` |
-| 8 | `Downloading` | Done. Hold on; an agent works | Hold off, then `Confirm` |
-| 9 | `Confirm` | `confirm_update(now)` | Hold on, then `Installing` |
-| 10 | `Confirm` | `confirm_update(when_idle)` | Hold on, then `Waiting`. `Installing` at once when no agent works |
-| 11 | `Confirm`, `Waiting` | `cancel_update` | Hold off, then `Idle`. The package is dropped |
-| 12 | `Waiting` | The last agent ends its work | `Installing` |
-| 13 | `Waiting` | `confirm_update(now)` | `Installing` |
-| 14 | `Installing` | Success | The app starts again in the new version |
-| 15 | `Installing` | Failure | The app starts again in the old version and shows the error |
+| 7 | `Downloading` | Done | `Confirm`, with the agents that work now (the list can be empty) |
+| 8 | `Confirm` | `confirm_update(now)` | Hold on, then `Installing` |
+| 9 | `Confirm` | `confirm_update(when_idle)` (refused when remote access is on, section 7.6) | Hold on, then `Waiting`. `Installing` at once when no agent works |
+| 10 | `Confirm`, `Waiting` | `cancel_update` | Hold off, then `Idle`. The package is dropped |
+| 11 | `Waiting` | The answer of the hub is empty | Remote access off: `Installing`. Remote access on: hold off, then `Confirm` with an empty list (section 7.6) |
+| 12 | `Waiting` | `confirm_update(now)` | `Installing` |
+| 13 | `Installing` | Success | The app starts again in the new version |
+| 14 | `Installing` | Failure | The app starts again in the old version and shows the error. Not for `PreviousAppNotRestored` (section 7.2) |
+
+The app never restarts with no click after the download. A text in the composer or an open dialog would be lost.
 
 Only one step runs at a time: one lock holds the state and the package. Each step runs in a task, and a second task waits for its end. When a step panics, the second task removes the hold and sets `Idle` with an error.
 
-`Waiting` has no time limit: a permission request can wait for the user. The UI names the agents that still work and what they wait for.
+`Waiting` asks the hub for the list each 2 s (`SetUpdateHold { on: true }` again; it changes nothing the second time). `Waiting` has no time limit: a permission request can wait for the user. The UI names the agents that still work and what they wait for.
 
-### 7.1 The hold on new turns
+### 7.1 The hold on new work
 
 A new flag in the hub, in memory only. The hub handles its commands one after the other, so the answer and the flag agree.
 
@@ -308,26 +432,51 @@ A new flag in the hub, in memory only. The hub handles its commands one after th
 HubCommand::SetUpdateHold { on: bool, reply: Reply<Vec<WorkingMember>> }
 // model/enums.rs
 HoldReason::AppUpdate    // "app_update"
+// state.rs: one value that the commands and the bus tools read
+pub struct UpdateHold(Arc<AtomicBool>);
 ```
 
-- **On:** `ClaimDeliveries` answers `Held(AppUpdate)` for a member with a `pending` delivery. `ClaimUrgent` answers `Nothing`. The rule is the first one of `guardrails::claim_gate` after "no pending delivery", so that the hold does not pause a room for its budget.
-- **The answer** is each active member with the state `running`, `needs_approval` or `compacting`, in each room.
-- **Off:** the hub wakes each active agent of each running room.
-- Messages, gate decisions and approvals work on. A post is stored, and its delivery stays `pending`.
-- The hold does not change a room and writes nothing to the database. After a restart it is gone.
+The service sets `UpdateHold` before it sends `SetUpdateHold { on: true }`, and clears it after `SetUpdateHold { on: false }`.
 
-A compaction or a restart with handoff does not go through the claim. One that starts after the hold shows as `compacting`, and `Waiting` waits for it. In the moment between the end of a turn and the start of its compaction, no agent works, and the install can start. The compaction is then lost and comes again later, as after a normal quit.
+**The claims.**
+
+- `ClaimDeliveries` answers `Held(AppUpdate)` for a member with a `pending` delivery. `ClaimUrgent` answers `Nothing`. The rule is the first one of `guardrails::claim_gate` after "no pending delivery", so that the hold does not pause a room for its budget.
+- The supervisor then sets the member status `held` with the reason `app_update`, and the hub writes it to `members.status_json`, as for each other hold reason. **So the hold writes the status of the members that it holds.** It writes no message, no delivery and no room.
+- At the next start, `recover` gives such a member its start status. A stored `app_update` reason never stays after a restart. U4 tests it.
+
+**The answer** is each active agent, also the moderator, that has an `in_turn` delivery or the state `starting`, `running`, `needs_approval` or `compacting`. The `in_turn` rows find a turn that the hub gave out and whose `running` status the supervisor did not write yet. `guardrails::is_quiet` uses the same states.
+
+**Work that starts with no claim.**
+
+| Path | During the hold |
+| --- | --- |
+| The commands `compact_member`, `restart_member`, `edit_member` and `retry_member` | Refused: "The app is about to update. Try again after the restart." |
+| Start room, Resume room, Add agent, Replace moderator | Refused with the same text |
+| The moderator tools `compact` and `restart` | Refused with a tool error of the same text |
+| `stop_turn` (command and moderator tool), `read_turns`, approvals, Pause | Permitted: they stop work or read |
+| An automatic compaction or an automatic restart with handoff after a turn | Permitted. It ends the work of that turn. The member shows `compacting`, and `Waiting` waits for it. "Restart now" stops it, and it comes again after the restart, as after a quit |
+
+A command that read `UpdateHold` just before it was set can still start its work. The member then shows a working state, and `Waiting` waits for it as for the automatic paths.
+
+**The time limit of the gate.** While the hold is on, the hub does not escalate a gate item at its time limit (`docs/design-m5.md`, section 4.3): the moderator is held, not slow. At "off", each gate item whose limit passed gets a new limit that starts at "off". U4 tests it.
+
+**Off:** the hub wakes each active agent of each running room.
+
+Messages, gate decisions and approvals work on. A post is stored, and its delivery stays `pending`. After a restart the hold is gone.
 
 ### 7.2 The install
 
 After `Installing` starts, the user cannot cancel.
 
-1. Check the place again. Not good: hold off, `Idle`, with the reason.
+1. Check the place again (section 6). Not good: hold off, `Idle`, with the reason.
 2. Write `update.json` with `step: "installing"`. A failure: hold off, `Idle` with the error.
-3. Run `Core::shutdown` (at most 5 s), then end the watchdog.
-4. Run `UpdateSource::install` in a blocking task.
-5. Success: write `step: "installed"` and restart.
-6. Failure: write `step: "failed"` with the error and restart. The files of the old version are still there.
+3. Run `Core::shutdown` (at most 5 s).
+4. End the watchdog (`ProcessManager::end_watchdog`): close its pipe and wait for its exit, at most 3 s. At the end of its input the watchdog stops each recorded child that still lives (`process/watchdog.rs`, `stop_open`). Then read the process list: when a recorded child still lives, write `step: "failed"` with the error and restart in the old version.
+5. Run `UpdateSource::install` in a blocking task.
+6. Success: write `step: "installed"` and restart.
+7. Failure: write `step: "failed"` with the error and restart. The files of the old version are still there.
+
+The limit of `docs/design.md`, section 4.5 (#454) applies: a tool command in a new session in its first 2 s can have no record. Steps 3 and 4 then do not stop it.
 
 **What happens to a turn that runs at step 3.** The rules of a normal quit apply (`docs/design.md`, section 4.4):
 
@@ -335,13 +484,12 @@ After `Installing` starts, the user cannot cancel.
 - The deliveries of the turn go back to `pending`, with no counted attempt. After the restart the agent gets them again in its session.
 - Changes in the worktree stay. The agent can thus do a part of the work two times.
 - An open permission request closes. The agent asks again.
-- Each child process ends. When one does not end in time, the watchdog or the startup sweep of the new version ends it.
 
 **The one failure with no restart.** `Error::PreviousAppNotRestored` (macOS): the plugin could neither install the new app nor put the old one back. A restart would find no app. The window stays open in the state `Broken` and shows the path of the old app and the release page.
 
 ### 7.3 The restart
 
-- macOS: `AppHandle::request_restart`. AppImage: section 6.3. Windows: the installer starts the app.
+- macOS: `AppHandle::request_restart`. AppImage: section 6.3. Windows: the installer starts the app. Windows after a failed install: `request_restart`. Section 6.4 has the rules of these processes.
 - `Core::shutdown` releases the lock of the data directory before the new process starts. When a step of the shutdown was late, the old process holds the lock until its end. So a start that finds `update.json` with `installing` or `installed` tries the lock again for at most 15 s before it shows "another copy".
 - After an update the main window comes to the front one time, because macOS opens it behind other windows.
 - The rooms go on by themselves, as after each start.
@@ -369,31 +517,51 @@ The core deletes the file when the start is complete, and keeps the result in me
 
 The app does not go back by itself. The README gives the steps: quit the app, install the earlier release, and put the database copy back (section 8.4). The next release can repair the fault only for a user who installs it by hand.
 
+A newer version can write stored values that an earlier version does not know, also with no migration: an enum text, a JSON key. `HoldReason::AppUpdate` in `members.status_json` is one. So the copy comes at each change of the version, not only before a migration (section 8.1).
+
+### 7.6 Remote access
+
+A restart can bring a macOS question at the computer: a folder permission, or a keychain question when D10 is "no". While nobody answers it, a phone that uses remote access waits. So the updater never restarts the app with nobody at the computer when remote access is on:
+
+- The updater reads one value of the phone design: is remote access on now. The phone design names the function.
+- When remote access is on, `confirm_update(when_idle)` is refused, and the dialog has no button "Restart when they finish" (section 9.2). When remote access goes on during `Waiting`, the end of the work gives `Confirm`, not `Installing` (row 11).
+- Only a click in the window of the computer starts `Installing`. A request from a phone cannot call `start_update`, `confirm_update` or `cancel_update`. The phone design names how the core knows the origin of a request. The phone gets the event `update://changed` and can show the state.
+- `Installing` with remote access on is still possible: the person at the computer clicks "Restart now". The dialog says what the phone will see.
+
 ## 8. The database copy
 
-A migration goes one way: an older version refuses the database (`VersionMissing`).
+A migration goes one way: an older version refuses the database (`VersionMissing`). A stored value that the older version does not know can also stop it (section 7.5).
 
 ### 8.1 When
 
-**The new version makes the copy, at its start, before its first migration.** Only the new version knows if it has a migration. This also covers an update by hand (DMG, `.deb`).
+**The new version makes the copy at its start, before its first migration.** This also covers an update by hand (DMG, `.deb`).
 
-`Store::open` does this: when the database has the table `_sqlx_migrations`, and the binary has a migration that is not in it, make the copy, then migrate. A new database and an update with no migration get no copy.
+The core writes the key `app.lastStartedVersion` to `app_meta` when a start is complete (`core://ready`). `Store::open` reads it before the migrator. A copy is needed when the database exists and one of these is true:
+
+- the binary has a migration that the database does not have;
+- `app.lastStartedVersion` is not the version of the binary, or it is missing (each start after `v0.1.0`).
+
+A new database gets no copy.
+
+**A copy belongs to its target version**, the version of the binary that made it. When a copy for the same target exists, the start makes no second copy and keeps that one. Example: a release with two migrations. Start 1 makes the copy, migration 1 passes, and migration 2 fails. Start 2 finds the copy for this target, keeps it, and runs the migrations again. The copy still holds the state before migration 1.
 
 ### 8.2 How
 
-1. Make the folder `<data directory>/backups/` (mode 0700) and an empty file `before-<new version>-<UTC time>.db.partial` (mode 0600), both with the private functions of `platform`.
+1. Make the folder `<data directory>/backups/` (mode 0700) and an empty file `before-<target version>-<UTC time>.db.partial` (mode 0600), both with the private functions of `platform`.
 2. `VACUUM INTO` this file, on the write connection. It includes the WAL file and leaves out the free pages. SQLite permits an empty target file.
 3. `PRAGMA quick_check` on the copy, sync the file, and rename it to its name without `.partial`.
-4. Delete each older copy. Delete each `.partial` file of an earlier start.
+4. Delete each `.partial` file of an earlier start.
 
 A test on this Mac: a WAL file of 303 MB with 100 MB of deleted rows gave a copy of 201 MB in 0.2 s, with mode 0600.
 
 ### 8.3 Size, failure and removal
 
-- **Size:** at most the size of the database. Only one copy exists.
+- **Size:** at most the size of the database for each copy. Usually one copy exists. Two exist only after a start of a version that did not complete.
 - **Failure** (for example a full disk): the app deletes the partial file, runs no migration and shows a startup error: "The app needs a copy of your database before it updates it, and there is not enough space. It needs about N MB in <folder>. Your data did not change." The user makes space and starts the app again. The earlier version can still open the database.
-- **Removal:** at the first start after 30 days, or with "Delete" in the settings group "Data".
-- **Delete room** also deletes the copy. The copy holds the text of the room, and the app promises that the text of a deleted room does not stay (`docs/design-m4.md`, section 8.3). The confirmation says it.
+- **Removal of older copies:** only after a complete start of the new version (`core://ready`). Then the core deletes each copy of another target version.
+- **Removal after 30 days:** the copy of the running version, at the first complete start after 30 days.
+- **Delete:** "Delete" in the settings group "Data" (`delete_database_copies`).
+- **Delete room** deletes each copy first, then asks the hub to delete the room. The copy holds the text of the room, and the app promises that the text of a deleted room does not stay (`docs/design-m4.md`, section 8.3). The order keeps that promise after a crash between the two steps. The confirmation says it.
 
 ### 8.4 Going back
 
@@ -403,9 +571,9 @@ Only by hand, with the steps in the README: quit the app; install the earlier ve
 
 ### 9.1 The places
 
-- **Sidebar, at the bottom:** one line "Version 0.3.0 is available" for an offer that is not skipped. It is a button. During a download it shows the progress. The app opens no dialog by itself.
+- **Sidebar, at the bottom:** one line "Version 0.3.0 is available" for an offer that is not skipped. It is a button. During a download it shows the progress. The app opens no dialog by itself, except at the end of a download that the user started.
 - **The dialog "Update":** the version, the date, the first lines of the notes, and the buttons of the state.
-- **Settings, group "Updates":** the version of the app, the switch, "Check now" with the time and the result of the last check, and the offer, also a skipped one.
+- **Settings, group "Updates":** the version of the app, the switch, "Check now" with the time and the result of the last check, and the offer, also a skipped one. A build with no public key shows "Updates are not set up in this build".
 - **After a restart:** one line "Updated to 0.3.0", or "The update to 0.3.0 failed" with the error and "Try again".
 
 ### 9.2 The texts of the dialog
@@ -415,10 +583,13 @@ Only by hand, with the steps in the README: quit the app; install the earlier ve
 | Offer, `Install` | "Version 0.3.0" and the notes. On macOS also: "After the update, macOS can ask again for access to your folders." | **Update and restart**, Release page, Skip this version |
 | Offer, `DebPackage` | "Download the new package and install it with apt." | **Open release page**, Skip this version |
 | Offer, `ReadOnlyPlace` | "The app runs from a place that it cannot change. Quit it, move AI Chatrooms to the Applications folder, and start it there." | **Open release page** |
-| Offer, `NoWriteAccess` or `AppImageMissing` | The path, and "Download the new version and replace this file." | **Open release page** |
+| Offer, `NoWriteAccess` | "The app cannot change its own files in this place." The path. On macOS also: "macOS does not let the app update itself here." | **Open release page** |
+| Offer, `AppImageMissing` | The path, and "Download the new version and replace this file." | **Open release page** |
 | `Downloading` | "Downloading 12 of 90 MB". With no total: the count only | Cancel |
-| `Confirm` | "The update is ready. These agents work now:" with the room and the name of each. "If you restart now, their replies in progress are lost. The agents start this work again after the restart, and can do a part of it two times." | **Restart when they finish**, Restart now, Cancel |
-| `Waiting` | "New turns wait. The app restarts when these agents finish:" with "waits for your approval" where it is true | Restart now, Cancel |
+| `Confirm`, no agent works | "The update is ready. The app restarts to install it." | **Restart now**, Later |
+| `Confirm`, agents work | "The update is ready. These agents work now:" with the room and the name of each. "If you restart now, their replies in progress are lost. The agents start this work again after the restart, and can do a part of it two times." | **Restart when they finish**, Restart now, Cancel |
+| `Confirm`, remote access on | The text of the row above or the row "no agent works", and: "Remote access is on. After the restart, macOS can ask a question here, and the phone waits until someone answers it." | **Restart now**, Later |
+| `Waiting` | "New turns wait. The app restarts when these agents finish:" with "waits for your approval" where it is true. "Messages between agents wait for the moderator until the restart." | Restart now, Cancel |
 | `Installing` | "Installing. The app restarts by itself." The page covers the window and has no button | - |
 | `Broken` | "The update failed, and the app could not be put back. Your data is safe. The earlier app is at <path>." | Open release page |
 | Error | "The update failed: <text>. The app did not change." | **Try again**, Release page |
@@ -428,40 +599,64 @@ Only by hand, with the steps in the README: quit the app; install the earlier ve
 - The logic (which text, which button, the progress text) is in a file with no React, with its own tests. The styles are our CSS. No new npm package.
 - No system notification in this version.
 
-## 10. The release workflow
+## 10. The release
 
-### 10.1 The jobs
+### 10.1 What each release holds
 
-```
-macos ─┐
-windows ├─> sign (the key) ─> verify ─> attest ─> release (draft)
-linux ─┘
-```
+The build jobs (`macos`, `windows`, `linux`) stay as they are: `contents: read` and no secret. They also make:
 
-| Job | Permission | Secret | Runs repository or dependency code | New work |
-| --- | --- | --- | --- | --- |
-| `macos`, `windows`, `linux` | `contents: read` | None (as today) | Yes | `macos` also makes `AI-Chatrooms_<version>_aarch64.app.tar.gz` |
-| **`sign`** | None (`permissions: {}`) | **The signing key**, in one step | **No**: no checkout, no npm, no cargo | Signs the three update files, writes `latest.json` |
-| **`verify`** | `contents: read` | None | Yes | Checks the signatures with the public key of the commit |
-| `attest` | As today | None | No | Attests nine files |
-| `release` | `contents: write` | None | No | Uploads ten files |
+- **The macOS update file.** After the signature check of the app: `COPYFILE_DISABLE=1 tar --no-mac-metadata -czf AI-Chatrooms_<version>_aarch64.app.tar.gz -C <folder> "AI Chatrooms.app"` (as the spike did). Then unpack it, run `codesign --verify --deep --strict` on the result, and give its name and SHA-256 as job outputs.
+- Windows and Linux use the files of a first install: the NSIS installer and the AppImage.
+- **The notes:** `docs/releases/<version>.md`, plain text, at most 600 characters. A run for a tag with no such file fails.
 
-The update files are the `.app.tar.gz`, the Windows installer and the AppImage. Windows and Linux use the same file as a first install.
+`attest` attests the update file of macOS too, and `SHA256SUMS` has it.
 
-**The macOS archive.** After the signature check of the app: `COPYFILE_DISABLE=1 tar --no-mac-metadata -czf <file> -C <folder> "AI Chatrooms.app"` (as the spike did). Then unpack it, run `codesign --verify --deep --strict` on the result, and give its name and SHA-256 as job outputs.
+Then the three update files get a signature, `latest.json` is written, and both are added to the draft (section 10.2). **Only a release from a tag `v*` gets update signatures.** A draft run from `develop` or `main` has the update files and no signature. The reason: a signed package stays valid for its version for ever, also after its draft is deleted (section 11, T2). With D10, the same rule applies to the certificate signature of the app.
 
-### 10.2 The job `sign`
+`scripts/write-latest-json.mjs` writes `latest.json` from the version, the notes file and the three `.sig` files. It uses no key. `scripts/verify-update-files.mjs` checks the result (section 10.5).
 
-- `environment: release-signing`. The two secrets are secrets of this environment, not of the repository. GitHub gives them only to a job that names the environment, only from `develop`, `main` or a tag `v*`, and only after the owner approves the run (decision D3).
-- It has the same `if` as the job `release`. In a run from another ref, `sign` and `verify` do not run, and `attest` attests the build files only. GitHub skips a job when a job in its `needs` was skipped, so `attest` needs an explicit condition: the three build jobs passed, and `sign` and `verify` passed or were skipped. A failure of `sign` or `verify` must stop `attest` and `release`.
-- Steps:
-  1. Download the three artifacts. Compare the names and the hashes with the outputs of the build jobs (the check of `attest` today).
-  2. Download `cargo-tauri-x86_64-unknown-linux-gnu.tgz` of the release `tauri-cli-v2.13.0` and check its SHA-256 (`b1c20ce3911604d27a61b7c7db67bf621e316c6e9d75f52c4b77d78c7069d42a`, from the GitHub API on 29 December 2026). Not tested: this file on `ubuntu-24.04`.
-  3. **The only step with the key:** `cargo-tauri signer sign --app-version <version> <file>` for each update file. The key comes from `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. The step fails with a clear text when one is empty.
-  4. With no key: write `latest.json` with `jq`. Give the name and the SHA-256 of each `.sig` and of `latest.json` as job outputs, and upload them as the artifact `release-signatures`.
-- The step prints no variable. It writes no key to a file.
+Before each release from a tag, the release workflow also checks that `plugins.updater.pubkey` in `tauri.conf.json` equals the repository variable `UPDATER_PUBKEY` that the owner sets in S3. A missing `plugins.updater` fails a release from version 0.2.0 on. So no release ships a public key that the owner does not hold (section 3).
 
-### 10.3 `latest.json`
+### 10.2 The protected jobs
+
+The owner decided on 29 December 2026 that the key is a GitHub secret. The alternative that the owner did not choose: the owner signs the three files on the owner's computer after each draft, and the key never goes to GitHub.
+
+**The access rules.**
+
+- The update signing key (`TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) and, with D10, the certificate (`MACOS_CERT_P12`, `MACOS_CERT_PASSWORD`) are secrets of the GitHub environment `release-signing`, not of the repository.
+- The environment permits only tags `v*`. A ruleset on the tags `v*` lets only the owner create, change or delete them.
+- Decision D4: the environment has the owner as the required reviewer, so each release needs one click.
+- **What the approval does:** it stops a run that the owner did not expect, for example a tag that was pushed by mistake. **What it does not do:** it does not stop a tool that acts with the owner's GitHub login. Such a tool can also push a tag and approve the deployment. Agents of this app run as the owner's user, so a login that they can use gives them this access. Then the tool can also change a workflow file and use or copy the key.
+- Before each approval, the owner compares the workflow files with the last signed release (`<last tag>` is the tag of that release):
+
+  ```sh
+  git fetch origin --tags && git diff <last tag> <new tag> -- .github/workflows/ scripts/write-latest-json.mjs scripts/verify-update-files.mjs
+  ```
+
+  Each change must be one that the owner knows. With no change, approve.
+
+**The job `macos-sign`** (only with D10). `needs: [macos]`, `runs-on: macos-15`, `permissions: {}`, `environment: release-signing`, only for a tag `v*`. It downloads the app of the job `macos` (an archive that keeps the bundle), creates a keychain of its own with a random password, imports the certificate, signs the app with `/usr/bin/codesign --force --options runtime` and the entitlements of the commit, deletes the keychain, checks the signature and the designated requirement, makes the DMG with `/usr/bin/hdiutil` and the macOS update file with `tar`, and gives their names and SHA-256 as outputs. It has the rules 1 to 6 of the job `sign` below. Its key step runs `/usr/bin/security` and `/usr/bin/codesign` by absolute path. A job `macos-verify` with no secret then starts the signed app with the smoke test of today. The job `sign` takes the macOS update file of `macos-sign`.
+
+**The job `sign`.** `needs: [macos, windows, linux]` (and `macos-sign` with D10), `permissions: {}`, `environment: release-signing`, and the `if` of the job `release` plus `startsWith(github.ref, 'refs/tags/v')`. It has no checkout, no npm and no cargo. It runs three pinned third-party programs: the action that downloads artifacts and the action that uploads them, each pinned by its commit hash, and the checked `cargo-tauri` binary. It has these rules:
+
+1. Each value from another job (the file names, the hashes, the version) goes into a step only through `env:`. No `${{ needs.*.outputs.* }}` is in a `run:` script of this job. Each step checks each value against a strict pattern before use: a file name of the form of the three update files, 64 lowercase hex characters, a version of the form `MAJOR.MINOR.PATCH` with an optional `-rc.N`.
+2. The notes come as a file in an artifact, with a size limit, not as a job output.
+3. The job downloads the three artifacts and compares the names and the SHA-256 of each file with the outputs of the jobs that made them.
+4. The job downloads `cargo-tauri-x86_64-unknown-linux-gnu.tgz` of the release `tauri-cli-v2.13.0` and checks its SHA-256 (`b1c20ce3911604d27a61b7c7db67bf621e316c6e9d75f52c4b77d78c7069d42a`, from the GitHub API on 29 December 2026). Not tested: this file on `ubuntu-24.04`.
+5. **The one step with the key** runs the checked binary by its absolute path, with an environment that holds only the two key variables (`env -i TAURI_SIGNING_PRIVATE_KEY=… TAURI_SIGNING_PRIVATE_KEY_PASSWORD=… /abs/path/cargo-tauri signer sign --app-version <version> <file>`). A change of `PATH` or of other variables by an earlier step thus has no effect. The step fails with a clear text when a key variable is empty. It prints no variable and writes no key to a file.
+6. No step before the key step writes to `GITHUB_PATH` or `GITHUB_ENV`.
+7. After the key step, the job uploads the three `.sig` files as the artifact `release-signatures` and gives their names and SHA-256 as outputs.
+
+**The job `verify`** (`contents: read`, no secret, a checkout) writes `latest.json` with `scripts/write-latest-json.mjs`, runs `scripts/verify-update-files.mjs`, and gives the SHA-256 of `latest.json` as an output. `attest` then also attests the `.sig` files and `latest.json`, `SHA256SUMS` has them, and `release` uploads them.
+
+GitHub skips a job when a job in its `needs` was skipped, so `attest` and `release` need an explicit condition: the build jobs passed, and `macos-sign`, `sign` and `verify` passed or were skipped. A failure of one of them must stop `attest` and `release`.
+
+### 10.3 What the jobs cost and risk
+
+- **Cost for the owner:** one click for each release (D4), and the review of the workflow changes.
+- **Risk:** the keys are in GitHub. A person or a tool with the owner's GitHub login can use them or copy them. The tag rule, the ruleset and the strict job rules stop mistakes and limit what the code of a build job can reach. They do not stop the owner's login.
+
+### 10.4 `latest.json`
 
 ```json
 {
@@ -476,29 +671,25 @@ The update files are the `.app.tar.gz`, the Windows installer and the AppImage. 
 }
 ```
 
-The notes come from `docs/releases/<version>.md` in the commit. The job `macos` reads the file and gives it as an output. A release run with no such file fails.
-
 `latest.json` itself has no signature. Section 11 has the effect.
 
-### 10.4 The job `verify`
+### 10.5 The verify script
 
-`scripts/verify-update-files.mjs`, with `node:crypto` only. It takes the public key from `src-tauri/tauri.conf.json` and checks:
+`scripts/verify-update-files.mjs`, with `node:crypto` only. It takes the public key from `src-tauri/tauri.conf.json` of the checkout, or from `--pubkey <file>`, and checks:
 
 - each signature against its file and the key;
 - the signed version (`version:<version>` in the trusted comment);
 - `latest.json`: exactly the three keys, each URL has this repository, this tag and the right file name, and each signature equals its `.sig` file.
 
-It finds a wrong key in the environment before a release exists. The owner uses the same script to test a backup (section 13).
+It finds a wrong key before a release is public. A change of `pubkey` in `tauri.conf.json` makes it fail for files of the true key. The owner uses the same script to test a backup (section 13).
 
-### 10.5 Attestation, checksums and the draft
+### 10.6 The draft and the publish
 
-- `attest` takes the four files of today, the `.app.tar.gz`, the three `.sig` files and `latest.json`. It checks each hash against the output of the job that made the file.
-- `SHA256SUMS` holds the same nine files.
 - `release` adds `--prerelease` when the version has a `-` (section 12.4).
 - The text of the draft gets one line on the update from the app. For `v0.2.0` it also says: "Version 0.1.0 has no updater. Install 0.2.0 by hand one time."
 - An installed app sees a release only after the owner publishes it. Publish it with "Set as the latest release" on. **Never delete `latest.json` from the latest release**, except to stop a bad update.
 
-**To stop a bad update:** delete `latest.json` from the release. The apps then see no update. Then publish a higher version with the repair.
+**To stop a bad update:** delete `latest.json` from the release. The apps then see no update. Then publish a higher version with the repair. This does not stop a person who can change the releases (section 11, T2).
 
 ## 11. Threat model
 
@@ -507,51 +698,56 @@ The updater replaces the program of the user, so a fault here affects each user.
 | # | Case | Protection | What stays |
 | --- | --- | --- | --- |
 | T1 | A download is changed or damaged | The signature is checked after the download and again at the install | None known |
-| T2 | Someone can change `latest.json` or the files of a release, but does not have the key | The signature. No package without it is installed | The person can hide an update, show a false version and notes, or stop the download. Notes are plain text, with no link |
-| T3 | An old release with a known fault is announced as a new one | `requireSignedVersion`, and only a newer version is an offer | None known |
-| T4 | Someone has the signing key and can change a release | The key is only in one environment, with an approval, and in the backup of the owner | **Such a person can install a program on each computer that updates.** The key cannot be revoked. The answer: delete `latest.json`, tell the users, and publish a version with a new key for an install by hand |
-| T5 | The owner loses the key | A backup in two places, tested one time (section 13) | No installed app can update again. Each user installs one version by hand |
-| T6 | A dependency or a tool of a build job changes the program before the signature | Lockfiles, pinned actions, checked tools, no secret in the job. The dependency cannot read the key | The signature proves who released the file, not that its code is good. This is also true for a download by hand |
-| T7 | The tool that signs is changed | Pinned by SHA-256; the job runs no other code | A fault in the pinned version itself |
-| T8 | The webview runs text of an agent as code | The webview has no permission of the plugin and gives no URL, path or version to install | It can start a true update, which stops the agents |
+| T2 | Someone can change `latest.json` or the files of a release, but does not have the key | The signature. No package without it is installed | The person can hide an update, show a false version and notes, or stop the download. The person can also offer **each package that was ever signed for a version newer than the installed one**: a withdrawn version, or a pre-release of a later version. A delete of `latest.json` does not stop this. So only releases from tags get a signature (section 10.1), no test build gets the real key, and a pre-release of a later version is signed only for the proof before its release (section 12.4). Notes are plain text, with no link |
+| T3 | An old release with a known fault is announced as a new one | `requireSignedVersion`, and only a newer version is an offer. The pre-releases `0.2.0-rc.N` are older than `0.2.0` | A signed package of a version newer than the installed one: T2 |
+| T4 | Someone gets the signing key and can change a release | A secret of one environment, only for tags `v*`, used by one step of one job (section 10.2); the backup of the owner | **Such a person can install a program on each computer that updates.** The key cannot be revoked. The approval catches a mistake; it does not stop a tool that acts with the owner's GitHub login. The answer: delete `latest.json`, tell the users, and publish a version with a new public key. While the owner still holds the old key, that version can carry the signature of the old key, and the apps update to the new key by themselves. After a theft, the person can do the same: so each user must install the next version by hand |
+| T5 | The owner loses the key | A backup in two places, tested one time (section 13) | No installed app can update again. Each user installs one version by hand. A planned change of the key before a loss needs no step of the users (T4) |
+| T6 | A dependency or a tool of a build job changes the program before the signature | Lockfiles, pinned actions, checked tools, no secret in the build jobs. The dependency cannot read the key | The signature proves who released the file, not that its code is good. This is also true for a download by hand |
+| T7 | The tool that signs is changed | Pinned by SHA-256, started by its absolute path with only the key variables | A fault in the pinned version itself |
+| T8 | The webview runs text of an agent as code | The webview has no permission of the plugin and gives no URL, path or version to install | It can start a true update, which stops the agents after a click |
 | T9 | An agent wants to start or stop an update | No bus tool for it | An agent with Full auto runs as the user and can change the files of the app without the updater |
-| T10 | `AICHATROOMS_UPDATE_ENDPOINT` is set by another program | The signature and `https`; a log line | As T2. A program that can set it already runs as the user |
+| T10 | `AICHATROOMS_UPDATE_ENDPOINT` is set by another program | A release build accepts only the releases of this repository; the signature; a log line | As T2. A program that can set it already runs as the user |
 | T11 | On Windows, another program changes the installer between the check and its start | A new temporary folder of the user | A program of the same user can do it. It can also change the installed app |
-| T12 | The database copy shows the text of the rooms | The modes of the database (0700 and 0600); one copy; 30 days; Delete room deletes it | As for the database itself |
+| T12 | The database copy shows the text of the rooms | The modes of the database (0700 and 0600); usually one copy; 30 days; Delete room deletes it first | As for the database itself |
 | T13 | GitHub learns who uses the app | No identifier; the switch | The IP address and the time of a check |
+| T14 | Someone gets the certificate key of D10 | The rules of T4 | The person can make a program that macOS takes for AI Chatrooms: it gets the folder permissions and the keychain items of the app, also the items of the phone design. It still needs the update signature to reach a user through the updater. The answer: a new certificate in the next release (one more round of questions for each user) |
 
 ## 12. Tests
 
 ### 12.1 Unit and core tests (each PR, each system)
 
 - `place.rs`: each row of section 6, and an unknown build never gives `Install`.
-- `UpdateService` with a fake `UpdateSource`, a fake `AppLife` and a manual clock: each row of section 7; the switch off gives zero calls of the source, also at the start and during a download; a second `start_update` is refused; a panic in a step removes the hold.
-- The hold, with the real hub and `FakeDriver`: no turn starts between "on" and "off"; a post in this time is stored; "off" wakes each member; a claim that comes first is in the answer. `tests/hub_property.rs` gets the hold as a new input, and no delivery is lost.
-- The install order: `update.json`, the end of the core, no live child, the end of the watchdog, `install`, the restart. Also with a turn that runs: its delivery is `pending` with no counted attempt.
+- `UpdateService` with a fake `UpdateSource`, a fake `AppLife` and a manual clock: each row of section 7; the switch off gives zero calls of the source, also at the start and during a download; a build with no public key gives zero calls; a second `start_update` is refused; a panic in a step removes the hold; the end of a download always gives `Confirm`.
+- The hold, with the real hub and `FakeDriver`: no turn starts between "on" and "off"; a post in this time is stored; "off" wakes each member; a batch that the hub gave out just before "on" is in the answer, also before the supervisor wrote `running`; each refused path of section 7.1 is refused, and each permitted path works; the gate escalates no item during the hold, and an item whose limit passed gets a new limit at "off"; `recover` clears a stored `app_update` reason. `tests/hub_property.rs` gets the hold as a new input, and no delivery is lost.
+- The install order: `update.json`, the end of the core, the end of the watchdog, no live recorded child, `install`, the restart. Also with a turn that runs: its delivery is `pending` with no counted attempt. Also a recorded child that does not end: no install, and a restart in the old version.
+- The restart process (section 6.4): no `child_processes` row, no watchdog entry, and a startup sweep leaves a stand-in process alive.
+- Remote access (section 7.6): with remote access on, `confirm_update(when_idle)` is refused, the end of the work in `Waiting` gives `Confirm`, and an update command from a phone is refused.
+- The event: `update://changed` goes through the `EventSink` of the core, also after `Core::shutdown`.
 - `record.rs`: each row of section 7.4, a damaged file, and the wait for the lock.
-- `store/copy.rs`: no copy for a new database or with no new migration; the content and the mode; a failure leaves the database at its old version; one copy stays; 30 days; Delete room.
-- The configuration: `requireSignedVersion` is true, no `dangerous…` key, no `allowDowngrades`, one `https` endpoint, no updater permission in `capabilities/`. `tests/architecture.rs`: only `update/source.rs` names the plugin.
+- `store/copy.rs`: no copy for a new database; a copy at a change of the version with no migration; a copy before a migration; the content and the mode; a failure leaves the database at its old version; **a failure after migration 1 of 2, then a second start: no second copy, and the first copy still opens with the migrator of the earlier version**; older copies stay until a complete start; 30 days; Delete room deletes the copy before the room.
+- The configuration: when `plugins.updater` exists, `requireSignedVersion` is true, it has no `dangerous…` key and no `allowDowngrades`, and it has one `https` endpoint. No updater permission is in `capabilities/`. `tests/architecture.rs`: only `update/source.rs` names the plugin.
 - The UI: each text and button of section 9.2 from an `UpdateStatus`.
 
 ### 12.2 The fake update server (`src-tauri/tests/update_server.rs`)
 
 The real plugin against an `axum` server on loopback. The test makes a new key at each run (the crate `minisign`, a dev-dependency) and gives the public key to the builder. No key is in the repository. A test build is a debug build, so the plugin permits `http`.
 
-Cases: 404; 500; not JSON; no key for this package; the same version; an older version; a good package; one changed byte; another key; a signature with no version; an old package announced as a new one; the connection stops in the middle; no `Content-Length`; a body over the limit; a server that never answers; a redirect, as GitHub makes one. On macOS and Linux also a real install in a temporary folder (`executable_path`).
+Cases: 404; 500; not JSON; no key for this package; the same version; an older version; a good package; one changed byte; another key; a signature with no version; an old package announced as a new one; the connection stops in the middle; no `Content-Length`; a body over the limit; a server that never answers; a redirect, as GitHub makes one; a `.deb` build with the target override sees the version and does not install. On macOS and Linux also a real install in a temporary folder (`executable_path`).
 
 ### 12.3 The update smoke test (`.github/workflows/update-smoke.yml`, started by hand)
 
-On `macos-15`, `windows-2025` and `ubuntu-22.04`: build the app as 0.0.1 and 0.0.2 with a throwaway key (debug builds, `--config`), install 0.0.1, start it with a temporary data directory and the local server, and start the update. A debug build starts it with `AICHATROOMS_UPDATE_NOW=1`, because the test has no click. Check: the log has "the core is ready" with version 0.0.2, the old process and its watchdog are gone, and the data directory is the same. The workflow has no secret.
+On `macos-15`, `windows-2025` and `ubuntu-22.04`: build the app as 0.0.1 and 0.0.2 with a throwaway key made in the job (debug builds, `--config`), install 0.0.1, start it with a temporary data directory and the local server, and start the update. A debug build starts it with `AICHATROOMS_UPDATE_NOW=1`, because the test has no click. Check: the log has "the core is ready" with version 0.0.2, the old process and its watchdog are gone, and the data directory is the same. The workflow has no secret. The real key and the drafts are not used, so the smoke test does not depend on the tag rule.
 
 Run it before each release that changes the updater, Tauri or the plugin.
 
 ### 12.4 The proof before the release (a person)
 
-`v0.2.0` is the first version with the updater. If its updater does not work, each user must install by hand again. So prove it before `v0.2.0` is public, with two pre-releases (decision D4):
+`v0.2.0` is the first version with the updater. If its updater does not work, each user must install by hand again. So prove it before `v0.2.0` is public, with two pre-releases (decision D5):
 
-1. Make `0.2.0-rc.1` and `0.2.0-rc.2` with the release workflow and the real key. Publish both as pre-releases. `releases/latest` does not give them, so no user sees them.
-2. Install rc.1 from the browser, as a user does.
-3. Start it with a throwaway data directory and the endpoint of rc.2. On macOS:
+1. Push the tags `v0.2.0-rc.1` and `v0.2.0-rc.2`. The release workflow makes a draft for each. A draft run from `develop` has no signature, so the proof uses these tags.
+2. Approve the job `sign` for both (section 10.2), and publish both as pre-releases. `releases/latest` does not give them, so no user sees them. Their versions are older than `0.2.0`, so no app takes them after `0.2.0` is out (T3).
+3. Install rc.1 from the browser, as a user does.
+4. Start it with a throwaway data directory and the endpoint of rc.2. On macOS:
 
    ```sh
    open --env AICHATROOMS_DATA_DIR="$HOME/aichatrooms-update-test" \
@@ -560,82 +756,98 @@ Run it before each release that changes the updater, Tauri or the plugin.
    ```
 
    Windows (PowerShell) and Linux: set the two variables in the terminal, and start the app from it.
-4. Make a room with one agent, and give it a task that takes some minutes. Click **Update and restart**.
-5. Check: the question names the agent; "Restart when they finish" waits; the app starts again as rc.2; the room goes on; the settings show rc.2; no process of rc.1 is left; the database copy exists only when rc.2 has a new migration.
-6. Do it one time with "Restart now", and one time with the network off during the download.
-7. Do steps 2 to 5 on macOS, on Windows and with the AppImage. The `.deb` must open the release page.
-8. Write the result in `docs/drivers.md`. Then make and publish `v0.2.0`. Delete the pre-releases.
+5. Make a room with one agent, and give it a task that takes some minutes. Click **Update and restart**.
+6. Check: the question names the agent; "Restart when they finish" waits; the app starts again as rc.2; before you use the room, the log line "data directory" of the new start names the throwaway folder; the room goes on; the settings show rc.2; no process of rc.1 is left; the agent can still read its CLI login; a database copy for rc.2 exists.
+7. Do it one time with "Restart now", and one time with the network off during the download.
+8. Do steps 3 to 6 on macOS, on Windows and with the AppImage. The `.deb` must open the release page.
+9. Write the result in `docs/drivers.md`. Then make and publish `v0.2.0`. Delete the pre-releases.
+
+The run from rc.1 to rc.2 is a true update between two published releases, with the real key and the real files of GitHub. So it gives the last line of "Done when" of #485, if the owner accepts it. Only the endpoint differs from a user's update.
 
 Not tested: the version text `0.2.0-rc.1` in the NSIS installer and in the `.deb` (`dpkg` sorts it after `0.2.0`).
 
-The last line of "Done when" in #485 (a true update from one release to the next) comes with the first release after `v0.2.0`.
+## 13. The signing keys: steps for the owner
 
-## 13. The signing key: steps for the owner
+Do this in your own terminal, with AI Chatrooms and each other tool that runs agents closed. No agent makes, reads or stores a key. Do not use the key of `vibe-code`.
 
-Do this in your own terminal, not in an agent session. No agent makes, reads or stores the key. Do not use the key of `vibe-code`.
+**The update signing key (S3)**
 
-**Make it**
-
-1. `mkdir -m 700 ~/aichatrooms-signing`
-2. `pnpm --dir <worktree> tauri signer generate -w ~/aichatrooms-signing/updater.key`. Type a long new password from your password manager. The command makes `updater.key` (private) and `updater.key.pub` (public).
-
-**Back it up**
-
-3. Put `updater.key` and the password in your password manager.
-4. Put a second copy of `updater.key` on a medium that is not on this computer, for example a USB drive in another place. Keep the password in another place than this copy.
-5. Test the backup. Copy the file back from the password manager to `~/aichatrooms-signing/restored.key`. Then sign a test file with it:
+1. Download `cargo-tauri-aarch64-apple-darwin.zip` of the release `tauri-cli-v2.13.0` from `https://github.com/tauri-apps/tauri/releases`. `shasum -a 256` of the file must give `222e3bf173cb79d80075dcabdc8df6c4def0776bdcd9229893cb410c64b635f4` (GitHub API, 29 December 2026). Unpack it to `~/aichatrooms-tools/cargo-tauri`. Do not use the CLI of a worktree.
+2. Make a long new password in your password manager.
+3. `mkdir -m 700 ~/aichatrooms-keys && ~/aichatrooms-tools/cargo-tauri signer generate -w ~/aichatrooms-keys/updater.key`. Type the password at the prompt.
+4. Back up `updater.key` in two places that are not this computer, for example two USB drives in two places. Keep the password only in your password manager. **Never keep the key file and its password in the same place.**
+5. On GitHub: **Settings**, **Environments**, **New environment**, `release-signing`. **Required reviewers:** add yourself (D4). **Deployment branches and tags:** "Selected branches and tags", and add only the tag rule `v*`.
+6. **Settings**, **Rules**, **Rulesets**, **New tag ruleset**, target `v*`: restrict creations, updates and deletions, with only yourself in the bypass list.
+7. Set the secrets and the variable. The second command asks for the password:
 
    ```sh
-   echo test > ~/aichatrooms-signing/test.txt
-   pnpm --dir <worktree> tauri signer sign -f ~/aichatrooms-signing/restored.key --app-version 0.0.0 ~/aichatrooms-signing/test.txt
-   node <worktree>/scripts/verify-update-files.mjs --file ~/aichatrooms-signing/test.txt --version 0.0.0 --pubkey ~/aichatrooms-signing/updater.key.pub
-   ```
-
-   The last command must say that the signature is good. (Issue U6 adds this script.)
-
-**Store it**
-
-6. On GitHub: **Settings**, **Environments**, **New environment**, `release-signing`.
-7. **Required reviewers:** add yourself. Leave "Prevent self-review" off.
-8. **Deployment branches and tags:** "Selected branches and tags". Add the branches `develop` and `main` and the tag `v*`.
-9. Set the two secrets of the environment. The second command asks for the value:
-
-   ```sh
-   gh secret set TAURI_SIGNING_PRIVATE_KEY --env release-signing --repo adam-hanna/ai-chatrooms < ~/aichatrooms-signing/updater.key
+   gh secret set TAURI_SIGNING_PRIVATE_KEY --env release-signing --repo adam-hanna/ai-chatrooms < ~/aichatrooms-keys/updater.key
    gh secret set TAURI_SIGNING_PRIVATE_KEY_PASSWORD --env release-signing --repo adam-hanna/ai-chatrooms
+   gh variable set UPDATER_PUBKEY --repo adam-hanna/ai-chatrooms < ~/aichatrooms-keys/updater.key.pub
    ```
 
-10. Check that `gh secret list --repo adam-hanna/ai-chatrooms` (the secrets of the repository) does **not** show them.
-11. Send the text of `updater.key.pub` to the agent of issue U6. This text is public.
-12. When a release run with the key passed, delete `~/aichatrooms-signing`.
+8. Check that `gh secret list --repo adam-hanna/ai-chatrooms` (the secrets of the repository) does **not** show them.
+9. Send the text of `updater.key.pub` to the agent of issue U6. This text is public.
+10. Test one backup: copy it to `~/aichatrooms-keys/restored.key`, then sign and check a test file (U6 adds the script):
 
-**At each release:** the run stops at the job `sign`. Open the run, check the commit, and click **Review deployments**, **Approve**.
+    ```sh
+    echo test > ~/aichatrooms-keys/test.txt
+    ( read -rs 'pw?Key password: '; echo
+      TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$pw" ~/aichatrooms-tools/cargo-tauri signer sign \
+        -f ~/aichatrooms-keys/restored.key --app-version 0.0.0 ~/aichatrooms-keys/test.txt )
+    node <a checkout>/scripts/verify-update-files.mjs --file ~/aichatrooms-keys/test.txt --version 0.0.0 --pubkey ~/aichatrooms-keys/updater.key.pub
+    ```
+
+    The last command must say that the signature is good. (The Tauri CLI does not ask for the password itself, so the subshell asks for it. A password on a command line is visible to each process of the computer.)
+11. Delete `~/aichatrooms-keys`. The backups and the secrets stay.
+
+**The certificate of D10 (S6, only with D10)**
+
+1. `mkdir -m 700 ~/aichatrooms-keys` and, in it:
+
+   ```sh
+   openssl req -x509 -newkey rsa:3072 -nodes -keyout cert.key -out cert.pem -days 7300 \
+     -subj "/CN=AI Chatrooms Release Signing" -addext "keyUsage=critical,digitalSignature" \
+     -addext "extendedKeyUsage=critical,codeSigning" -addext "basicConstraints=critical,CA:false"
+   openssl pkcs12 -export -inkey cert.key -in cert.pem -out cert.p12 \
+     -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1
+   ```
+
+   The second command asks for a new password: make it in your password manager.
+2. Back up `cert.p12` as in step 4 above, apart from its password.
+3. `base64 -i cert.p12 | gh secret set MACOS_CERT_P12 --env release-signing --repo adam-hanna/ai-chatrooms`, then `gh secret set MACOS_CERT_PASSWORD --env release-signing --repo adam-hanna/ai-chatrooms`.
+4. Send `cert.pem` (public) to the agent of U10. Delete `~/aichatrooms-keys`.
+
+**At each release:** compare the workflow files (section 10.2), then open the run and click **Review deployments**, **Approve**.
 
 ## 14. Differences from vibe-code
 
 | Subject | vibe-code | Here |
 | --- | --- | --- |
-| The question | Before the download. A turn that starts later is stopped | After the download. The hold is short |
+| The question | Before the download. A turn that starts later is stopped | After the download, always. The hold is short |
 | A turn in progress | Stop it | Stop it, or wait for its end |
 | A failed install | Start the host again in the same process | Restart the app in the old version: the core cannot start two times in one process |
 | The state | In the UI | In the core. The UI shows `UpdateStatus` |
 | An old release announced as new | Not covered | `requireSignedVersion` |
 | `linux-x86_64` in `latest.json` | The AppImage | No such key |
-| The signing key | In the build jobs | In a job of its own |
+| The signing key | In the build jobs | In a job of its own with no checkout; only for tags |
 | The restart of an AppImage | `restart()` | Our own start with a clean environment |
-| The database | No copy | A copy before a migration |
+| The database | No copy | A copy at each change of the version |
 
 ## 15. Decisions for the owner
 
-| # | Decision | Recommendation | Why |
+| # | Decision | Recommendation or answer | Why |
 | --- | --- | --- | --- |
-| D1 | macOS updates itself with the ad-hoc signature? | **Yes, if S1 passes.** Else macOS opens the release page | The spike works. `/Applications` and the folder dialogs are not tested. The cost for the user: macOS probably asks for each folder again after each update. Only a Developer ID removes this |
-| D2 | What does the app offer when an agent works? | **Both "Restart when they finish" (the first button) and "Restart now"** | A stopped turn runs again and can do work two times |
-| D3 | Must you approve each use of the signing key? | **Yes.** One click for each release | Without it, each push of a tag `v*`, also by an agent, signs a release |
-| D4 | Two public pre-releases (`v0.2.0-rc.1`, `-rc.2`) for the proof? | **Yes.** Delete them after it | It tests the true files, the true key and GitHub. The other way, a local server, does not test GitHub |
-| D5 | The database copy: one copy, 30 days, deleted with Delete room, and no start when the copy fails? | **Yes** | It is the only way back after a migration. The cost: disk space of at most one more database for 30 days |
-| D6 | The check is on by default, with no question at the first start? | **Yes.** The README and the settings say what it sends | It is one request with no identifier. The other way is a question at the first start |
-| D7 | Where do the two backups of the key and the password go, and who else can get them? | **Your password manager, and one offline copy** | A lost key ends the updates of each installed app. Only you can choose the places |
+| D1 | macOS updates itself with the ad-hoc signature? | **Yes, if S1 passes**, with the checks of section 6.1. Else macOS opens the release page | The spike works. `/Applications` and the folder dialogs are not tested. With the ad-hoc signature, macOS probably asks for each folder and each keychain item again after each update. D10 removes the keychain questions |
+| D2 | What does the app offer after the download? | **Always a question. When agents work: "Restart when they finish" (the first button) and "Restart now". With remote access on: only "Restart now" and "Later"** (section 7.6) | A stopped turn runs again and can do work two times. A restart with no click loses a text that the user types, and with remote access on it can leave a macOS question that blocks the phone |
+| D3 | Where does the update signing key sign? | **Decided by the owner on 29 December 2026: a secret of a protected GitHub environment.** The jobs of section 10.2, only for tags `v*` | The owner's words: the key may be a GitHub secret. The protections of section 10.2 cost the owner nothing or one click |
+| D4 | Must the owner approve each use of the keys (one click for each release)? | **Yes**, with the comparison of the workflow files (section 10.2) | It stops a run that the owner did not expect. It does not stop a tool that uses the owner's GitHub login |
+| D5 | Two public pre-releases (`v0.2.0-rc.1`, `-rc.2`) for the proof? | **Yes.** Delete them after it | It tests the true files, the true key and GitHub. The other way, a local server, does not test GitHub |
+| D6 | The database copy: at each change of the version, one copy for each target version, older copies only after a complete start, 30 days, deleted with Delete room, and no start when the copy fails? | **Yes.** The owner accepted the rule of the target version (the fix of the review, 29 December 2026) | It is the only way back after an update. The cost: disk space of at most one more database for 30 days, two after a failed start |
+| D7 | The check is on by default, with no question at the first start? | **Yes.** The README and the settings say what it sends | It is one request with no identifier. The other way is a question at the first start |
+| D8 | Where do the backups of the keys and their passwords go? | **Each key file in two places that are not the computer; each password only in your password manager**, never in the same place as a key file | A lost key ends the updates of each installed app. Only you can choose the places |
+| D9 | May the process that starts the app again outlive the core (section 6.4)? | **Decided by the owner on 29 December 2026: yes**, only for the restart process of the updater, with the rules of section 6.4 and the text of U9 in `AGENTS.md` | No restart is possible without it |
+| D10 | One self-made certificate signs each macOS release (section 6.5)? | **Yes, from `v0.2.0`**, if U10 is ready in time. S5 shows if it also keeps the folder permissions | The second spike shows that it keeps the keychain access after an update; the phone design needs that. The cost: a second secret with the same rules, and one more job. Gatekeeper still blocks the first start |
 
 ## 16. The issues
 
@@ -644,78 +856,82 @@ These are drafts. They are not on GitHub. Common rules for each issue:
 - The common rules of `docs/design-m4-issues.md` apply, with this document in the place of `docs/design-m4.md`.
 - Edit only the files in "Owns". List each other file at the top of the PR description.
 - No test uses the real key, the real endpoint or the real data directory. No agent makes the real key.
+- At most three coding issues run at the same time.
 - The PR says "Part of #485". Only the last one closes it.
 
 | Wave | Issue | Size | Depends on | Risk |
 | --- | --- | --- | --- | --- |
 | 0 | S1 owner step: the macOS spike by hand | - | - | - |
-| 0 | S2 owner step: the decisions of section 15 | - | - | - |
+| 0 | S2 owner step: the open decisions of section 15 | - | - | - |
+| 0 | S5 owner step: the certificate and the folder permissions (section 2.6) | - | - | - |
 | 1 | U1 contracts, settings, stubs | M | S2 | |
 | 2 | U2 the database copy | M | U1 | High: user data |
 | 2 | U3 the plugin, the place, the fake server | M | U1, S1 | High |
 | 2 | U4 the hold | M | U1 | High: the hub |
-| 2 | U6 the release workflow | M | U1 | High: the key |
 | 3 | U5 the state machine and the install | L | U2, U3, U4 | High |
+| 3 | U6 the release workflow and the scripts | M | U1 | High: the key |
 | 3 | U7 the UI | M | U1 | |
+| 4 | S3 owner step: the key (section 13), then the key commit of U6 | - | U6 | - |
 | 4 | U8 the update smoke test | M | U5, U6 | |
-| 4 | S3 owner step: the key (section 13) | - | U6 | - |
+| 4 | U10 the fixed macOS certificate (only with D10) | M | U6, S5 | High: a second key |
+| 4 | S6 owner step: the certificate (section 13) | - | U10 | - |
 | 5 | U9 the documents | S | U5, U7 | |
 | 5 | S4 owner step: the proof (section 12.4) | - | all | - |
 
 ### U1 Contracts, settings and stubs
 
 - **Goal.** The types, commands and events of section 4, with stubs, so that the other issues own separate files.
-- **Read first.** Sections 3, 4, 5.2, 7.1 and 7.4; `AGENTS.md`, "Parallel work".
-- **Contract.** Each type of 4.1 with its binding; the traits of 4; `HubCommand::SetUpdateHold` and `HoldReason::AppUpdate`; the signatures `ProcessManager::end_watchdog`, `platform::can_write` and `platform::start_app_image`; `store::copy`. A stub returns `NotImplemented`.
-- **Build.** The key `settings.updates` for real. The dependency `tauri-plugin-updater ~2.14.1`, registered with no permission for the webview. The configuration of section 3 with a throwaway public key (its private key is deleted at once), and the configuration test of 12.1. The commands and the event.
-- **Owns.** `src-tauri/Cargo.toml`, `Cargo.lock`, `tauri.conf.json`, `lib.rs`, `update/mod.rs` (the types), `model/**`, `src/bindings/**`, `command_list.rs`, `commands.rs`, `commands/update.rs`, `events.rs`, `store/settings.rs`, `store/mod.rs` (the module line), the signatures in `hub/mod.rs`, `hub/actor.rs`, `process/manager.rs` and `process/platform*`, `src/core/**`, `src/state/**`, `src/features/members/memberText.ts` (the text of the hold).
+- **Read first.** Sections 3, 4, 5.2, 7.1, 7.4 and 8.3; `AGENTS.md`, "Parallel work".
+- **Contract.** Each type of 4.1 with its binding, also `DataInfo.copies` and `DatabaseCopy`; the traits of 4; `HubCommand::SetUpdateHold`, `HoldReason::AppUpdate` and `UpdateHold`; the signatures `ProcessManager::end_watchdog`, `platform::can_write` and `platform::start_app_image`; `store::copy`. A stub returns `NotImplemented`.
+- **Build.** The key `settings.updates` for real. The dependency `tauri-plugin-updater ~2.14.1`, with no permission for the webview. **No `plugins.updater` in `tauri.conf.json`** (section 3): the plugin is not registered, and the status says that the build is not configured. Each command of 4.2 and the event.
+- **Owns.** `src-tauri/Cargo.toml`, `Cargo.lock`, `lib.rs`, `update/mod.rs` (the types), `model/**`, `src/bindings/**`, `command_list.rs`, `commands.rs`, `commands/update.rs`, `commands/data.rs` (the stub of `delete_database_copies`), `events.rs`, `state.rs` (`UpdateHold`), `store/settings.rs`, `store/mod.rs` (the module line), the signatures in `hub/mod.rs`, `hub/actor.rs`, `process/manager.rs` and `process/platform*`, `src/core/**`, `src/state/**`, `src/features/members/memberText.ts` (the text of the hold).
 - **Acceptance.** `pnpm check` and `pnpm bundle` pass, and CI on each system. The app sends no request. A test proves that `capabilities/` has no updater permission.
 - **Wave 1, size M. Live: no.**
 
 ### U2 The database copy
 
 - **Goal.** Section 8.
-- **Read first.** Section 8; `docs/design-m4.md`, sections 8.3 and 9; the module documentation of `store/mod.rs`.
-- **Build.** `store/copy.rs`, its call in `Store::open_with_clock` before the migrator, the startup error, the removal after 30 days, "Delete" and the size in the group "Data", and the change of Delete room.
-- **Owns.** `store/copy.rs`, `store/mod.rs`, `error.rs`, `commands/data.rs`, `model/view.rs` (`DataInfo`), `src/features/settings/DataGroup.tsx` and its test, the text of the Delete room dialog.
-- **Acceptance.** The tests of `store/copy.rs` in 12.1. A test with the database of the migrations of `v0.1.0` and one added test migration. A full disk is simulated with an error of the copy step. The file is private on Windows too.
+- **Read first.** Sections 7.5 and 8; `docs/design-m4.md`, sections 8.3 and 9; the module documentation of `store/mod.rs`.
+- **Build.** `store/copy.rs` and its call in `Store::open_with_clock` before the migrator; the key `app.lastStartedVersion` at `core://ready`; the startup error; the removal rules of 8.3; `delete_database_copies`; `DataInfo.copies` in `get_data_info`; the list, the size and "Delete" in the group "Data"; the order in Delete room.
+- **Owns.** `store/copy.rs`, `store/mod.rs`, `error.rs`, `commands/data.rs`, `state.rs` (the key at ready), `src/features/settings/DataGroup.tsx` and its test, the text of the Delete room dialog.
+- **Acceptance.** The tests of `store/copy.rs` in 12.1, with the case of migration 1 of 2. A test with the database of the migrations of `v0.1.0` and one added test migration. A full disk is simulated with an error of the copy step. The file is private on Windows too.
 - **Wave 2, size M, high risk. Live: no.**
 
 ### U3 The plugin, the place and the fake update server
 
 - **Goal.** Sections 3, 5.3 and 6, and the test server.
-- **Read first.** Sections 2, 3, 6 and 12.2; the source of `tauri-plugin-updater` 2.14.1 (`updater.rs`); `update.rs` of `vibe-code`.
-- **Build.** `update/source.rs` with the time and size limits and the endpoint variable; `update/place.rs`; `platform::can_write` and `platform::start_app_image`; `tests/update_server.rs`.
-- **Owns.** `update/source.rs`, `update/place.rs`, `process/platform.rs`, `process/platform/unix.rs`, `process/platform/windows.rs` (the two functions), `tests/update_server.rs`, `tests/architecture.rs`, `Cargo.toml` and `Cargo.lock` (the dev-dependency `minisign`).
-- **Acceptance.** Each case of 12.2 and each row of section 6. A test of `start_app_image` with a stand-in program: no variable of the image and no descriptor from 3 up reaches it. `unsafe` only in `process/platform*`. If S1 failed, the macOS rows give `OpenPage`.
+- **Read first.** Sections 2, 3, 6 and 12.2; the source of `tauri-plugin-updater` 2.14.1 (`updater.rs`); `update.rs` of `vibe-code`; the result of S1.
+- **Build.** `update/source.rs` with the time and size limits and the endpoint variable; `update/place.rs` with the checks of section 6.1 as S1 chose them; `platform::can_write` and `platform::start_app_image`; `tests/update_server.rs`.
+- **Owns.** `update/source.rs`, `update/place.rs`, `process/platform.rs`, `process/platform/unix.rs`, `process/platform/windows.rs` (the functions of this issue), `tests/update_server.rs`, `tests/architecture.rs`, `Cargo.toml` and `Cargo.lock` (the dev-dependency `minisign`).
+- **Acceptance.** Each case of 12.2 and each row of section 6. A test of `start_app_image` with a stand-in program: no variable of the image and no descriptor from 3 up reaches it. A test that the checks of section 6.1 change no file of a bundle. `unsafe` only in `process/platform*`. If S1 failed, the macOS rows give `OpenPage`.
 - **Wave 2, size M, high risk. Live: no.**
 
-### U4 The hold on new turns
+### U4 The hold on new work
 
 - **Goal.** Section 7.1.
-- **Read first.** Section 7.1; `docs/design-m2.md`, sections 5.5, 5.6 and 6.2; `docs/design-m4.md`, section 7.4; `docs/design-m5.md`, section 16.
-- **Build.** The flag, the answer, the rule in `claim_gate`, the claim of urgent messages, the wake at "off", and the supervisor side of the new reason.
-- **Owns.** `hub/actor.rs`, `hub/guardrails.rs`, `hub/members.rs` (`claim_urgent`), `hub/mod.rs`, `supervisor/machine/**` (only where a match on `HoldReason` needs it), `tests/hub_property.rs`.
-- **Acceptance.** The hold tests of 12.1. A moderator with a gate item is held too, and its time limit still works. The hold writes no row. The state machine tests with 200 000 cases pass one time locally.
+- **Read first.** Section 7.1; `docs/design-m2.md`, sections 5.5, 5.6 and 6.2; `docs/design-m4.md`, section 7.4; `docs/design-m5.md`, sections 4.3 and 16.
+- **Build.** The flag, the answer with the `in_turn` rows, the rule in `claim_gate`, the claim of urgent messages, the refusals of the paths of 7.1, the gate time limit during the hold, the wake at "off", `recover` for the new reason, and the supervisor side of the new reason.
+- **Owns.** `hub/actor.rs`, `hub/guardrails.rs`, `hub/members.rs`, `hub/lifecycle.rs`, `hub/control.rs`, `hub/moderation.rs` (the time limit), `hub/mod.rs`, `commands/context.rs` and `commands/members.rs` (the refusals), `bus_mcp/**` (the refusal of the two moderator tools), `supervisor/machine/**` (only where a match on `HoldReason` needs it), `tests/hub_property.rs`.
+- **Acceptance.** The hold tests of 12.1. A moderator with a gate item is held too. The state machine tests with 200 000 cases pass one time locally.
 - **Wave 2, size M, high risk. Live: no.**
 
 ### U5 The state machine and the install
 
-- **Goal.** Sections 5.1, 5.2, 7.2, 7.3 and 7.4.
-- **Read first.** Sections 4 to 7; `docs/design.md`, sections 4.4 and 4.5; `instance.rs`; `lib.rs`.
-- **Build.** `UpdateService`, `record.rs`, the real `AppLife`, `end_watchdog`, the wait for the lock, the restart of each package, the window to the front, `AICHATROOMS_UPDATE_NOW` in debug builds only.
+- **Goal.** Sections 5.1, 5.2, 6.4, 7.2, 7.3 and 7.4.
+- **Read first.** Sections 4 to 7; `docs/design.md`, sections 4.4 and 4.5; `instance.rs`; `lib.rs`; `process/watchdog.rs`.
+- **Build.** `UpdateService`, `record.rs`, the real `AppLife`, `end_watchdog` and the check for live recorded children, the wait for the lock, the restart of each package by the rules of 6.4, the window to the front, the flush of the log on Windows, `AICHATROOMS_UPDATE_NOW` in debug builds only.
 - **Owns.** `update/mod.rs`, `update/record.rs`, `commands/update.rs`, `lib.rs`, `state.rs`, `instance.rs`, `process/manager.rs`, `process/watchdog.rs` (`end_watchdog`), `tests/update_service.rs`.
-- **Acceptance.** The service, order and record tests of 12.1. With the switch off, a test counts zero requests at the server of U3. A cancel works in each state that permits it. No path leaves the hold on without an install.
-- **Wave 3, size L, high risk. Live: no.** For a smaller first version, "Restart when they finish" (rows 10, 12 and 13) can be a PR of its own.
+- **Acceptance.** The service, order, restart-process and record tests of 12.1. With the switch off, a test counts zero requests at the server of U3. A cancel works in each state that permits it. No path leaves the hold on without an install.
+- **Wave 3, size L, high risk. Live: no.** For a smaller first version, "Restart when they finish" (rows 9, 11 and 12) can be a PR of its own.
 
-### U6 The release workflow
+### U6 The release workflow and the scripts
 
 - **Goal.** Section 10.
 - **Read first.** Sections 10, 11 and 13; the head of `release.yml`; `scripts/release-linux.mjs` (the checked downloads).
-- **Build.** The archive of macOS; the jobs `sign` and `verify`; the changes of `attest` and `release`; `scripts/verify-update-files.mjs` with its tests; `docs/releases/0.2.0.md`; the pre-release rule. Later, in one small commit: the public key of the owner in `tauri.conf.json`.
-- **Owns.** `.github/workflows/release.yml`, `scripts/verify-update-files.mjs` and its test, `docs/releases/**`, `tauri.conf.json` (`pubkey` only).
-- **Acceptance.** A run from the branch with `draft_release` off passes, and `sign` does not run. No step but one names a secret of the key. A review of each expression with `secrets.`. The verify script refuses: a changed file, another key, no version, a wrong version, a fourth platform key, a URL of another repository. The first run of `sign` is with the owner, after S3.
-- **Wave 2, size M, high risk. Live: no.**
+- **Build.** The update file of macOS; the notes file; the check of `UPDATER_PUBKEY`; `scripts/write-latest-json.mjs` and `scripts/verify-update-files.mjs` with their tests; the pre-release rule; the jobs `sign` and `verify` and the conditions of `attest` and `release`. After S3, in one small commit: `plugins.updater` with the public key of the owner in `tauri.conf.json`, and the configuration test of 12.1 on it.
+- **Owns.** `.github/workflows/release.yml`, `scripts/write-latest-json.mjs`, `scripts/verify-update-files.mjs` and their tests, `docs/releases/**`, `tauri.conf.json` (`plugins.updater` only).
+- **Acceptance.** **Before the merge, one run on the branch signs the three update files with a throwaway key made in the job, with no environment, and runs `write-latest-json` and `verify` on them.** This run uses the steps of `sign` with the throwaway key in place of the secrets. A run from the branch with `draft_release` off passes, and no signature is made. The verify script refuses: a changed file, another key, no version, a wrong version, a fourth platform key, a URL of another repository, a changed `pubkey`. No step but one names a secret of the key, no `run:` script of `sign` has `${{ needs.`, and each action of `sign` is pinned by its commit hash.
+- **Wave 3, size M, high risk. Live: no.**
 
 ### U7 The UI
 
@@ -731,12 +947,21 @@ These are drafts. They are not on GitHub. Common rules for each issue:
 - **Goal.** Section 12.3.
 - **Read first.** Section 12.3; `spikes/updater/run.mjs`; the three `scripts/release-smoke*.mjs`.
 - **Owns.** `.github/workflows/update-smoke.yml`, `scripts/update-smoke.mjs`, `package.json` (one script line).
-- **Acceptance.** One passing run on each system. The PR gives the links. The script stops only processes that it started. The workflow has no secret. After it passes, delete `spikes/updater/` (section 2 keeps the results).
+- **Acceptance.** One passing run on each system. The PR gives the links. The script stops only processes that it started. The workflow has no secret. Do not delete `spikes/updater/`: U10 and S5 use it.
 - **Wave 4, size M. Live: no.**
 
 ### U9 The documents
 
-- **Goal.** The README ("Updates", with the ways back of 7.5 and 8.4, and what a check sends), the PRD marks "not built yet", `AGENTS.md` (the layout, the test variables, the release steps, the rule "only `update/source.rs` sends a request"), `docs/windows.md`, and `docs/design-m4.md`, section 11.4.
-- **Owns.** These files.
+- **Goal.** The README ("Updates", with the ways back of 7.5 and 8.4, and what a check sends), the PRD marks "not built yet", `docs/windows.md`, `docs/design-m4.md`, section 11.4, and `AGENTS.md`: the layout, the test variables, the release steps, the rule "only `update/source.rs` sends a request", and this sentence after the rule "Child processes die with the core": "Exception (owner decision D9 of `docs/design-updater.md`, section 6.4): the process that starts the app again after an update (macOS `open`, the Windows installer, the app after a failed Windows install, the new AppImage) outlives the core. It starts only after `Core::shutdown` and the end of the watchdog, it has no record, and the startup sweep does not stop it."
+- **Owns.** These files, and the removal of `spikes/updater/` after S5 and U10 (section 2 keeps the results).
 - **Acceptance.** No document says that the app has no updater. The README says that `v0.1.0` must be replaced by hand one time.
 - **Wave 5, size S. Live: no.**
+
+### U10 The fixed macOS certificate (only with D10)
+
+- **Goal.** Section 6.5 and the job `macos-sign` of section 10.2.
+- **Read first.** Sections 2.5, 2.6, 6.5, 10.2 and 11 (T14); `spikes/updater/run.mjs` (`cert`).
+- **Build.** `--cert` for `run.mjs manual` (for S5); the jobs `macos-sign` and `macos-verify`; the change of `sign` to take the macOS update file of `macos-sign`; a check in `verify` that the designated requirement of the app names the certificate of the commit (`src-tauri/macos-release-cert.pem`, public).
+- **Owns.** `.github/workflows/release.yml`, `src-tauri/macos-release-cert.pem`, `spikes/updater/run.mjs`, `scripts/release-smoke*.mjs` (only to start the signed app).
+- **Acceptance.** Before the merge, one run on the branch signs with a throwaway certificate made in the job, with no environment, and shows the same designated requirement for two builds. The rules 1 to 6 of the job `sign` hold for `macos-sign`. The keychain of the job is deleted in each case, also after a failure.
+- **Wave 4, size M, high risk. Live: no.** It changes `release.yml` after U6, so it waits for U6.
