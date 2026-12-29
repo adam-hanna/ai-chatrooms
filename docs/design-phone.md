@@ -8,7 +8,7 @@ Rules for a reader who builds from this document:
 
 - The code blocks are the contract. An issue changes a contract only with a change to this document in the same PR, and it edits only the files that it owns.
 - Each answer with the mark "(proposed)" is a recommendation of this design. The owner can change it. Build it as written, and tell the owner before you change it. Section 23 has the decisions that only the owner can make.
-- The code facts of this repository were read at `develop`, commit `68c3055`. The facts of the owner's earlier app `vibe-code` were read in its code at commit `1cf7236` and in its `docs/agents/phone.md`. The vendor facts were read on 29 December 2026 (section 25). Nothing here was run on a phone, and no relay was contacted. Section 24 lists what is not verified.
+- The code facts of this repository were read at `develop`, commit `68c3055`. The facts of the owner's earlier app `vibe-code` were read in its code at commit `1cf7236` and in its `docs/agents/phone.md`. The vendor facts were read on 29 December 2026 (section 26). Nothing here was run on a phone, and no relay was contacted. Section 24 lists what is not verified.
 
 ## 1. Scope
 
@@ -17,7 +17,7 @@ Rules for a reader who builds from this document:
 | P1 | The user reads and controls the rooms from a phone: chat, the view "Agents", approvals, decisions, the members | 4, 5, 14 |
 | P2 | The first version includes the settings and the New room wizard (owner, 29 December 2026) | 5, 14, 15 |
 | P3 | The phone connects from any network, with no account and no server of this project | 7, 10, 18 |
-| P4 | Only a phone that the user paired at the computer gets in. An agent can never pair a phone or turn on remote access | 8, 9, 19 |
+| P4 | Only a phone that the user paired at the computer gets in. No path in the app lets an agent pair a phone or turn on remote access. On macOS the OS also stops the programs of an agent. On Windows and Linux it does not (section 9.6) | 8, 9, 19 |
 | P5 | The desktop app can stay on with no open window while remote access is on | 13 |
 | P6 | No paid Apple account. Android gets an `.apk`. An iPhone user signs the `.ipa` with their own Apple ID; with a free one it lasts 7 days (owner, 29 December 2026) | 20 |
 
@@ -48,12 +48,12 @@ A phone is not a member, and it is not an external member (PRD 6.5). It is a sec
 | R6 | A change at a broken connection | Each change has a request ID. The computer never runs the same ID twice and never stops a change in the middle | A message that the user sends once must not arrive twice |
 | R7 | What a phone can do | All that the desktop UI does, except pairing, remote settings, updates and what opens a panel on the computer (section 5) | The owner wants the settings and the wizard on the phone |
 | R8 | Risky actions | The phone asks for Face ID, fingerprint or PIN. The table of section 16 is in one place in Rust | A lost, open phone must not start an agent on Full auto |
-| R9 | Pairing | Only at the computer. The core shows the question itself in a panel of the OS, not in the webview, and no command can answer it | No text in the webview and no agent has a path to the answer |
-| R10 | The key of the computer | In the keychain of the OS. This is the one exception to "the app stores no credentials" (section 9.3) | A connection to a key needs a key that stays the same |
+| R9 | Pairing | Only at the computer. The core shows the question itself in a panel of the OS, not in the webview, and no command can answer it. A paired phone can only take rights away: turn remote access off, remove another phone, remove itself (section 8.4) | No text in the webview and no command has a path to the answer. Section 9.6 names what the OS does not stop |
+| R10 | The key of the computer | In the key store of the OS. This is the one exception to "the app stores no credentials" (section 9.3, owner decision 4) | A connection to a key needs a key that stays the same |
 | R11 | Close of the window | While remote access is on, the app stays in the tray. While it is off, a close ends the app as today | A phone needs a running core. A user without remote access sees no change |
 | R12 | Notifications | Only while the phone app is alive. No push server | A push needs a server and a paid Apple account |
 | R13 | Local discovery (mDNS) | Not in `v0.2.0` | `iroh` uses raw multicast for it. An iPhone app needs a special permission from Apple for that, and it announces the computer on each network |
-| R14 | Protocol version | One number. The computer accepts a range | The desktop app updates itself (#485) and the phone app does not, so two different versions are normal |
+| R14 | Versions | A protocol number with a range for the transport, and the same minor version of the app on both sides for the UI (section 7.5) | The desktop app updates itself (#485) and the phone app does not, and the phone runs its own copy of the UI types |
 
 ## 3. What comes from `vibe-code`, and what is new
 
@@ -86,7 +86,7 @@ Faults and limits of `vibe-code` that this design must not repeat:
 | V9 | A slow first connection showed a blank screen | A screen "Connecting" with "Choose another computer" from the first frame |
 | V10 | The mobile build broke at the release, because nothing built it earlier | The build runs before a tag (section 20.3) |
 | V11 | `sign-apk.sh` read the text of `apksigner`, which changed in version 37 | Use the exit code only |
-| V12 | The guide says that nobody learns the IP address of the computer. This is not complete: a device that dials the computer through a relay can receive its direct addresses before the app refuses it | An early filter (section 8.5) and an honest text (section 19.3) |
+| V12 | The guide says that nobody learns the IP address of the computer. This is not complete: a device that dials the computer through a relay can receive its direct addresses before the app refuses it | An early filter if a spike proves it (section 8.5), and an honest text in each case (section 19.3) |
 | V13 | The policy of the webview permits inline styles | Our strict policy on the phone too |
 | V14 | Only one Android phone was used by hand. No person installed the `.ipa` on an iPhone. A change of the network, a restart and mobile data have no record | Section 21.4 makes them steps with a record |
 
@@ -101,7 +101,7 @@ src-tauri/
     src/wire.rs       frames, limits, close codes, the version range
     src/surface.rs    the rule of each command and each event (section 5)
     src/pairing.rs    the QR text and the six digits
-    src/identity.rs   the rule of a key store (load, make, never replace)
+    src/identity.rs   the trait and the rule of a key store (load, make, never replace)
     src/client.rs     dial, retry, call, events: the phone side
     src/paired.rs     the list of computers of a phone
     src/view.rs       the types that the UI sees (ts-rs)
@@ -109,7 +109,7 @@ src-tauri/
     mod.rs            RemoteService: start, stop, the state for the UI
     settings.rs       remote.json and its check
     identity.rs       the key store of the OS
-    endpoint.rs       the iroh endpoint, the early filter
+    endpoint.rs       the iroh endpoint, the filter or the check after the handshake (section 8.5)
     pairing.rs        the live code, the question to the user
     bridge.rs         calls, the ledger
     phones.rs         the event lanes of each phone
@@ -188,7 +188,7 @@ The tests that force a decision (`src-tauri/tests/remote_surface.rs`):
 2. The names in `EVENTS` equal the constants of `events.rs`, in both directions.
 3. Each `Change` names an event, or says why no other screen needs it.
 4. The bridge has an arm for each `Phone` command, and for no `DesktopOnly` command. The arms come from one macro list, so a missing arm does not compile.
-5. A fixed list in the test names each command that a phone must never get (section 5.4). A change of the list is thus a change on purpose, in a review.
+5. A fixed list in the test names each command that a phone must never get. It must equal the set of `DesktopOnly` commands exactly, so a new desktop-only command (for example each command of the updater, #485) also changes the list. A change of the list is thus a change on purpose, in a review.
 
 ### 5.2 The commands of today (61)
 
@@ -201,7 +201,7 @@ The tests that force a decision (`src-tauri/tests/remote_surface.rs`):
 | Command | Tells | Asks again on the phone (section 16) |
 | --- | --- | --- |
 | `add_member` | `member://changed`, `room://changed` | When the preset is Full auto |
-| `answer_approval` | `approval://changed` | When the answer is "Always allow", with each choice of #499 |
+| `answer_approval` | `approval://changed`; for "Always allow" also Data (`approval_rules`) | When the answer is "Always allow", with each choice of #499 |
 | `answer_close` | `room://changed` | No |
 | `compact_member` | `member://changed` | No |
 | `continue_message` | `message://appended`, `room://changed` | No |
@@ -210,7 +210,7 @@ The tests that force a decision (`src-tauri/tests/remote_surface.rs`):
 | `delete_room` | `room://deleted` | Always |
 | `delete_template` | Data (`templates`) | No (the dialog of today) |
 | `delete_worktree` | Data (`worktrees`) | Always |
-| `edit_member` | `member://changed` | When the preset is Full auto |
+| `edit_member` | `member://changed` | When the preset is Full auto. It carries the preset that the form loaded (section 11.2) |
 | `mark_room_read` | `room://changed` | No |
 | `post_message` | `message://appended` | No |
 | `remove_member` | `member://changed`, `room://changed` | No (the dialog of today) |
@@ -218,7 +218,7 @@ The tests that force a decision (`src-tauri/tests/remote_surface.rs`):
 | `retry_member` | `member://changed` | No |
 | `revoke_approval_rule` | Data (`approval_rules`) | No: it takes a right away |
 | `save_template` | Data (`templates`) | No: `create_room` asks |
-| `set_agent_defaults` | Data (`agent_defaults`) | When a preset is Full auto |
+| `set_agent_defaults` | Data (`agent_defaults`) | When a preset is Full auto. It carries the preset that the form loaded (section 11.2) |
 | `set_api_key_fallback` | `providers://changed`, Data (`providers`) | When it turns the key on |
 | `set_moderator` | `member://changed`, `room://changed` | No: a moderator is always on Ask |
 | `set_notification_settings` | Data (`notifications`) | No |
@@ -251,14 +251,15 @@ The issue that writes the table checks the column "Tells" against the code of ea
 | `core://ready` | Not sent: a phone gets its Welcome only after the core is ready |
 | `data://changed` (new, section 11.1) | Forward |
 | `remote://changed` (new) | Only at the computer: it holds the live pairing code |
+| `update://changed` (#485) | Only at the computer. It does not pass `FanoutSink` (section 6.2). Before a restart for an update, the bridge closes each phone connection with the reason "update" (section 7.3) |
 
 ### 5.4 New commands
 
 | Command | Rule |
 | --- | --- |
-| `get_remote_access`, `set_remote_access`, `begin_pairing`, `cancel_pairing`, `revoke_phone` | Only at the computer. A phone cannot let in another phone, remove one, or change the remote settings. It can remove only itself (the frame `Unpair`) |
+| `get_remote_access`, `set_remote_access`, `begin_pairing`, `cancel_pairing`, `revoke_phone` | Only at the computer. A phone cannot let in another phone, turn remote access on or change its settings. It can only take rights away, with control frames and the proof of section 16: remove itself (`Unpair`), remove another phone (`RemovePhone`), turn remote access off (`TurnOff`) (section 8.4) |
 | `list_folders` | Allowed, a read (section 15) |
-| The commands of the in-app update (#485) | Only at the computer: a check, an install and a restart. After an update, the OS can ask a question at the computer (section 9.5), and nobody is there to answer. The design of #485 names the commands; the test of section 5.1 forces the entries in the PR that merges second |
+| The commands of the in-app update (#485) | Only at the computer: a check, an install and a restart. After an update, the OS can ask a question at the computer (section 9.5), and nobody is there to answer. The design of #485 names the commands; the test of section 5.1 forces the entries in the PR that merges second (updater issue U1 or issue 0.2 here) |
 | The wide rule of #499 | No new command is expected: the choice is a part of the answer in `answer_approval` (section 16.2) |
 | The switch of #500 | Allowed. The phone asks again when it turns the switch on, not when it turns it off (section 16.3). The issue #500 chooses the command |
 
@@ -272,11 +273,11 @@ A call of a phone runs these steps, in this order:
 
 1. The connection is of a paired phone, and that phone is still in the list.
 2. The surface permits the command. Else: `invalid`, "This action works only at the computer."
-3. `Confirm` is satisfied: the call has `confirmed: true`, or the rule does not ask. Arguments that the rule cannot read count as risky.
-4. For a change: the ledger (section 6.4).
+3. `Confirm` is satisfied: the core computes the rule from the arguments itself, and a risky call must carry a confirmation that names this request ID, this command and the hash of these arguments (section 16.1). Arguments that the rule cannot read count as risky.
+4. For a change: the ledger (section 6.4). A change with no `request_id` is `invalid`.
 5. `CoreState::ready`, then the body of the command. The answer or the `CommandError` goes back unchanged.
 
-A read ends when the connection ends. At most 32 calls of one phone run at the same time. More calls wait in the phone.
+A read ends when the connection ends. At most 32 calls of one phone run at the same time. The computer enforces it: the connection permits at most 33 bidirectional streams from the phone (the control stream and 32 calls). More calls wait in the phone.
 
 ### 6.2 One order of events for all screens
 
@@ -284,9 +285,11 @@ A read ends when the connection ends. At most 32 calls of one phone run at the s
 
 A phone that is slow, or that does not answer, never delays the window, the hub or another phone.
 
+Two events do not pass `FanoutSink`: `core://ready` (sent before the core exists) and `update://changed` of the updater (sent with `AppHandle::emit`, because it must work while the core stops). Both are desktop only (section 5.3). A new event that does not use `EventSink` needs a `DesktopOnly` entry: the test of section 5.1 compares the constants of `events.rs`, not the path of the send.
+
 ### 6.3 The lanes of a phone
 
-Each phone has the two lanes of `Lanes` in `events.rs` (state: 1024 entries; activity: 256 entries), with the same rules: a full state lane becomes one `core://resync`, a full activity lane drops the oldest entry. Changes for a slow link:
+Each phone has the two lanes of `Lanes` in `events.rs` (state: 1024 entries; activity: 256 entries), with the same rules: a full state lane becomes one `core://resync`, a full activity lane drops the oldest entry. The lanes of one phone also have a limit of 8 MiB together. When the bytes pass it, the lanes are emptied and the phone gets one `core://resync`. So 8 phones hold at most 64 MiB, and a phone that never sends an `Ack` cannot hold more. Changes for a slow link:
 
 - **Credit.** At most 256 KiB of events are on the way. The phone sends `Ack { seq }` after it gave an event to its UI. With no credit left, events wait in the lanes. An event that is larger than 256 KiB goes out alone.
 - **Join.** Two live texts of the same turn that are next to each other in the activity lane become one before the send.
@@ -296,7 +299,7 @@ Each phone has the two lanes of `Lanes` in `events.rs` (state: 1024 entries; act
 ### 6.4 A change runs one time
 
 - The phone makes a random `requestId` for each change.
-- The computer keeps a ledger for each phone in memory: request ID, a hash of the command and the arguments, and `Running` or the answer. An entry stays for 10 minutes after its end, at most 256 for each phone. An answer over 64 KiB is kept as "done, read again".
+- The computer keeps a ledger for each phone in memory: request ID, a hash of the command and the arguments, and `Running` or the answer. An entry stays for 10 minutes after its end, at most 64 for each phone; the oldest ended entry goes first. An answer over 16 KiB is kept as "done, read again". So the ledger of one phone holds at most about 1 MiB, and of 8 phones about 8 MiB. When 64 entries run at the same time, a new change waits in the phone.
 - A change runs in its own task. A lost connection does not stop it, and a revoke does not stop it either.
 - After a new connection with the same `bootId`, the phone sends each open change again with its old ID. The computer gives the kept answer, or waits for the running task. The same ID with other content is `invalid`.
 - A new `bootId` means that the app restarted: the ledger is gone. The phone then never sends the change again. It says "It is not known if this action was done. Look before you try again." and the composer keeps the text. The same rule applies after 5 minutes with no connection.
@@ -341,10 +344,17 @@ One frame is a length (4 bytes, big endian) and JSON. The reader checks the leng
 ```rust
 // src-tauri/remote/src/wire.rs. Each enum has serde(tag = "type", rename_all = "camelCase").
 pub enum FromPhone {
-    Hello { protocol: u32, app_version: String, phone_name: String },
+    Hello { protocol: u32, app_version: String }, // the name of the phone comes from the pairing only
     Interest { room: Option<String>, front: bool },
     Ack { seq: u64 },
     Unpair,
+    RemovePhone { phone: String, confirmation: Confirmation }, // the short key of another phone
+    TurnOff { confirmation: Confirmation },
+}
+pub struct Confirmation {         // made by the phone Rust after the proof (section 16.1)
+    pub request_id: String,
+    pub command: String,
+    pub args_hash: String,        // SHA-256 of the canonical JSON of the arguments
 }
 pub enum FromComputer {
     Welcome { protocol: u32, app_version: String, computer_name: String, boot_id: String },
@@ -354,7 +364,7 @@ pub struct Call {
     pub command: String,
     pub args: serde_json::Value,
     pub request_id: Option<String>, // each change has one
-    pub confirmed: bool,
+    pub confirmation: Option<Confirmation>,
 }
 pub enum Reply { Done { value: serde_json::Value }, Failed { kind: String, message: String } }
 pub enum Push {
@@ -373,7 +383,7 @@ A reader ignores a field that it does not know. A frame `type` that it does not 
 | 2 | `Version` | Stops. Section 7.5 |
 | 3 | `RemoteOff` | Stops. "Remote access is off on the computer." |
 | 4 | `Replaced` | Stops. A newer connection of the same phone is open |
-| 5 | `Stopping` | Tries again. "The app on the computer closed." |
+| 5 | `Stopping` | Tries again. "The app on the computer closed." With the reason "update": "The app on the computer restarts for an update." (section 9.5) |
 | 6 | `BadFrame` | Stops, with a line in the log |
 
 "Stops" means that the phone tries again only when the user asks, or when the app comes to the front.
@@ -396,17 +406,19 @@ A reader ignores a field that it does not know. A frame `type` that it does not 
 - A change that removes, renames or changes something raises `PROTOCOL`. The author then says in the PR how long the old one works.
 - A test keeps this true: `src-tauri/remote/surface.snapshot.json` holds the rules and a hash of each binding type that a phone command or event uses. When the code differs, the test fails until the author runs `pnpm remote:snapshot -- --compatible` or raises the number.
 - When the numbers do not fit, the sentence names the side to update: "Update the phone app" or "Update AI Chatrooms on the computer". The button opens the release page, a constant of the app.
-- When the computer has a newer app version than the phone, but the protocol fits, the settings of the phone show one line: "A newer phone app exists.".
+- **The UI types.** The phone runs its own copy of the React UI and of the binding types. So the Welcome also compares the app versions: the phone and the computer must have the same major and minor version (for example 0.2.1 and 0.2.4). Else the phone stops with the sentence of the side to update, as above. The release check refuses a patch release whose snapshot differs from the snapshot of the first release of its minor version. So a patch release never changes a type that the phone uses, and the person does not decide it.
+- The update notice of the desktop (#485) says "Update the phone app too" when the minor version changes (section 22.1).
+- When the computer has a newer patch version than the phone, the settings of the phone show one line: "A newer phone app exists.".
 
 ## 8. Pairing
 
 ### 8.1 The steps
 
 1. At the computer, the user opens Settings, "Remote access", turns it on, and selects "Pair a phone".
-2. The core makes a random secret of 32 bytes. The page shows it as a QR code and as text to copy. It is good for 5 minutes and for one try. Only one code is alive. A close of the page, or "Cancel", ends it.
-3. The phone scans the code, or the user pastes the text. The phone connects on `aichatrooms/pair/1`, sends the secret and its name, and shows six digits.
+2. The core makes a random secret of 32 bytes. The page shows it as a QR code. It is good for 5 minutes and for one try. Only one code is alive. A close of the page, or "Cancel", ends it. For a phone with no camera, "Show as text" shows the same text. The app never puts it on the clipboard and has no Copy button, because other programs, also agents, can read the clipboard, and some systems send it to other devices. The page says: "This text is like a password for 5 minutes."
+3. The phone scans the code, or the user types or pastes the text. The phone connects on `aichatrooms/pair/1`, sends the secret and its name, and shows six digits. When the computer says that the code was already used, the phone says: "Another device used this code. Choose 'Do not allow' at the computer."
 4. The computer compares the secret in constant time. Each try, right or wrong, ends the code.
-5. The core shows a panel of the OS: the name that the phone gave (as quoted text, at most 40 characters, no control characters) and the same six digits. "Allow only when your phone shows the same number."
+5. The core shows a panel of the OS: the name that the phone gave and the same six digits. "Allow only when your phone shows the same number. If your phone shows an error or no number, choose Do not allow." The name is quoted text of at most 40 characters. The core removes each control character, each format character (Unicode classes Cc and Cf, also the marks that change the direction of text) and each line or paragraph separator. After the pairing, the app uses only this stored name. The `Hello` frame has no name.
 6. "Allow" writes the phone to the list, and the phone writes the computer to its list.
 
 ```
@@ -428,16 +440,25 @@ The core opens the question with the dialog plugin, from Rust, as it opens the s
 
 ### 8.4 Revoke
 
-"Remove" next to a phone in the settings of the computer, with a dialog. The core removes the entry, writes the file, then closes the connection with `NotPaired`. No new call of the phone starts after the write. A change that already runs ends. The file keeps the keys of removed phones for 30 days, only so that the phone gets the right sentence. The user can also remove the computer in the phone: it sends `Unpair` when it has a connection. With no connection, the entry in the computer stays, and the phone says so.
+"Remove" next to a phone in the settings of the computer, with a dialog. The core removes the entry, writes the file, then closes the connection with `NotPaired`. No new call of the phone starts after the write. A change that already runs ends. The user can also remove the computer in the phone: it sends `Unpair` when it has a connection. With no connection, the entry in the computer stays, and the phone says so.
 
-### 8.5 The early filter
+A paired phone can also take rights away (owner decision 5), each with the proof of section 16:
 
-`iroh` starts to look for a direct path before the app sees the connection, so a device that the app refuses can already have learned the direct IP addresses of the computer. The filter of the router runs before the handshake. For a connection through a relay it drops, with no answer:
+- "Remove another phone" (`RemovePhone`): for example a lost phone, from a second phone of the user.
+- "Turn off remote access" (`TurnOff`): the computer closes each connection and stops the endpoint. Only a person at the computer can turn it on again.
 
-- a key that is not in the list (also not in the list of removed phones), when the protocol is `aichatrooms/remote/1`,
-- each connection for `aichatrooms/pair/1` while no code is alive.
+**A lost phone while the user is away.** Only the computer can let a phone in. A user with one phone, who loses it while away, can do nothing until they are at the computer: the lost phone keeps its access, behind the lock of the phone and the app lock. The README says this, and tells the user to remove the phone at the computer as soon as possible.
 
-A device that connects directly already knows the address. The filter also limits the count: 4 open handshakes and 20 tries in a minute from devices that are not paired.
+### 8.5 Who can learn the IP addresses of the computer
+
+`iroh` starts to look for a direct path between two devices during the connection. The `iroh` 1.7.0 documentation of `EndpointHooks::after_handshake` says: "NAT traversal starts before this hook runs, so a remote that a hook rejects may already have received this endpoint's direct addresses." So a check of the key after the handshake does not hide the IP addresses of the computer.
+
+The source of `iroh` 1.7.0 also has `RouterBuilder::incoming_filter` (`src/protocol.rs`). It is called with the raw `Incoming` "before the TLS handshake completes", and for a connection through a relay `Incoming::remote_addr()` gives the relay and the endpoint ID that the relay saw. Its outcomes are accept, retry, refuse and ignore. The documentation does not say if the address exchange starts before this filter. **A spike (issue S0) decides this before issue 1.1**, with two endpoints and a local relay in one test process, and no public relay:
+
+- **The spike passes** when a device that the filter ignores, on a relay path, gets no direct address of the computer. Then the filter ignores, with no answer: a connection through a relay for `aichatrooms/remote/1` from a key that is not in the list (a removed phone too: it then says "The computer does not answer. If it removed this phone, pair it again."), and each connection for `aichatrooms/pair/1` while no code is alive. It also counts: at most 4 open handshakes and 20 tries in a minute from devices that are not paired.
+- **The spike fails**: there is no filter before the handshake. The computer refuses and counts in `after_handshake`, with the same counts.
+
+In both cases the user text says the true limit (section 19.3): while remote access is on, a device that knows the public key of the computer can learn its IP addresses. The QR code holds the key, and the lookup service gives the relay under the key. So such a device can be a removed phone, a person who saw the QR code, and the companies that run the relay and the lookup service. If the spike passes, the filter makes this smaller for the first group; it does not change the text. A device that connects directly already knows the address.
 
 ## 9. Settings, the key, and who can turn it on
 
@@ -458,51 +479,92 @@ They are not in the database, because remote access must know them with no core,
 
 ### 9.2 The check of the file
 
-Each program of the same OS user can write to the data directory. So a changed file must not turn on remote access or add a phone:
+Each program of the same OS user can write to the data directory. So a changed file must not turn on remote access or add a phone. The check holds only while the key of the check stays secret; on Windows and Linux it does not stay secret from a program of the same user (section 9.6):
 
-- The file has a counter and an HMAC-SHA-256 over all of its content. The key of the HMAC is in the keychain, next to the counter.
-- A write puts counter + 1 in the file, then in the keychain. A read accepts the counter of the keychain or one more (a write that was stopped between the two steps). An older counter is a copy of an old file, and the core refuses it.
+- The file has a counter and an HMAC-SHA-256 over all of its content. The key of the HMAC is in the key store of the OS, next to the counter.
+- A write puts counter + 1 in the file, then in the key store. A read accepts the counter of the key store or one more (a write that was stopped between the two steps). An older counter is a copy of an old file, and the core refuses it.
+- Fields that change often are not in this file: "last seen" and "connected now" are in memory and in `remote-seen.json`, with no check. So a connection does not write the signed file or the counter. The mark "confirmed" is in the signed file: it changes one time for each phone.
 - A missing file means "off". A file that the core cannot read, or that fails the check, also means off, with the reason "The settings of remote access changed outside the app.". The core does not replace the file by itself. "Reset remote access" (with a panel of the OS) makes a new file and a new key, and each phone must pair again.
 
 ### 9.3 The exception to "the app stores no credentials"
 
-The text for `AGENTS.md` and for PRD D3 and 12:
+This changes a rule of `AGENTS.md`, so the owner decides it (decision 4). Until then, issue 0.1 does not start. The text for `AGENTS.md` and for PRD D3 and 12:
 
-> The app stores no credentials, with one exception (#486): the keys of remote access. The desktop app stores its own device key and the key that checks `remote.json`. The phone app stores its own device key. They are only in the key store of the OS (the macOS Keychain, the Windows Credential Manager, the Secret Service on Linux, the Android Keystore, the iOS Keychain). The app never logs, shows or exports them and never gives them to a child process. The app never stores a login, an API key or a token of a provider.
+> The app stores no credentials, with one exception (#486, owner decision 4): the keys of remote access. The desktop app stores its own device key and the key that checks `remote.json`. The phone app stores its own device key. They are only in the key store of the OS (the macOS Keychain, the Windows Credential Manager, the Secret Service on Linux, the Android Keystore, the iOS Keychain). The app never logs, shows or exports them and never gives them to a child process. The app never stores a login, an API key or a token of a provider.
 
 ### 9.4 The key store
 
-- One entry for each data directory holds the device key, the HMAC key and the counter. The core makes it when the user turns on remote access for the first time, and only when the store says that no entry exists. A store that is locked or not there gives an error, never a new key.
-- The read runs in a blocking task with no lock held. The state stays `Starting`, and the page says "Your computer can ask for your permission to use the key.".
+- Two entries for each data directory: the device key, and the file key with the counter. A write of the counter never rewrites the device key. The core makes them when the user turns on remote access for the first time, and only when the store says that no entry exists. A store that is locked or not there gives an error, never a new key.
+- The crates: `keyring` 4 with its native store for each system: the macOS Keychain, the Windows Credential Manager, and the Secret Service on Linux (not the kernel key store, which does not keep a key after a restart). The phone app: on iOS the Keychain with "this device only"; on Android a key that the Android Keystore wraps, as in `vibe-code` (`keyring` 4 has an Android store; it is not verified that it uses the Keystore in this way, section 24).
+- The read runs in a blocking task with no lock held. The state stays `Starting`, and the page says "Your computer can ask for your permission to use the key.". The shutdown of the app does not wait for this task: it drops its result. A blocking task cannot be stopped, and the task holds no lock.
 - A failure that can pass (the service does not answer) is tried again up to 5 times. A refusal of the user is final until "Try again".
 - Each start writes one log line with the result and no key data.
-- **A debug build never uses the keychain.** It keeps the key in `.dev-data/remote-dev-key` (mode 0600). A dev build has a new signature at each build, so macOS would ask each time, and no agent of this project may touch the keychain. The release build does not contain this code. Tests use a store in memory. Only `state::start` makes the real store, and a test checks this.
+- **A debug build never uses the key store of the OS.** It keeps the key in `.dev-data/remote-dev-key` (mode 0600). A dev build has a new signature at each build, so macOS would ask each time, and no agent of this project may touch the key store of the machine. The release build does not contain this code. Tests use a store in memory. Only `state::start` makes the real store, and a test checks this.
 - Linux with no Secret Service: remote access cannot turn on, and the page says why.
 
 ### 9.5 macOS asks again after an update
 
-The release has an ad hoc signature, which changes with each build. macOS then treats the new version as another program: it can ask for the password at the computer before the new version reads the key. Nobody is at the computer when the user is away, and the phone cannot connect until somebody answers. The same signature problem can ask again for the access to the folders Documents or Desktop.
+The release has an ad hoc signature, which changes with each build. macOS then treats the new version as another program: it can ask for the password at the computer before the new version reads the key. The phone cannot connect until a person answers. The same signature problem can ask again for the access to the folders Documents or Desktop.
 
-So an update is only possible at the computer (section 5.4), and the update page says: "After the update, your computer can ask for your password one time." A fixed certificate that the owner makes himself, with no Apple account, probably removes the question. This is not verified, and it is owner decision 4 (section 23). It belongs to the release work of #485 too.
+**A fixed certificate.** A certificate that the owner makes himself, with no Apple account, can perhaps remove the question. The updater design (#485, PR #501) owns its spike, its issue and its owner decision. This design does what follows in each outcome:
 
-### 9.6 What an agent can and cannot do
+- **It works**: an update does not ask for the key. The phone connects again after the restart, as after each restart.
+- **It does not work**: after each update the question blocks the phone until a person answers at the computer. The update dialog says so (below), and the README says it under the limits of remote access.
+
+**Who restarts.** An update starts only at the computer (section 5.4). But the updater can wait: "Restart when they finish" restarts the app when the agents end their turns, and the person can be gone at that time. The phone then shows:
+
+1. Before the restart: the close code `Stopping` with the reason "update", and the sentence "The app on the computer restarts for an update."
+2. After it: the normal tries. After 2 minutes with no answer, on a macOS computer with the ad hoc signature: "The computer does not answer. After an update, macOS can wait for a person to type the password at the computer."
+
+What this design needs from the updater is in section 22.1.
+
+### 9.6 What an agent and other programs can do
+
+The app gives an agent no path to pair a phone or to turn on remote access:
 
 | Path | Answer |
 | --- | --- |
 | Bus tools | No tool for remote access exists. An architecture test keeps `bus_mcp/` away from `crate::remote` |
 | Text in a message, a tool result, a file | The webview shows it as text. The question of a pairing is not in the webview |
 | Environment, arguments, a file of the repository, a link | Not read for remote access |
-| `remote.json` | Section 9.2 |
-| The keychain, macOS | macOS asks the user before another program reads the entry |
-| The keychain, Windows and Linux | **A limit.** Each program of the same OS user can read the entry with no question. An agent on Full auto, and a program that it starts, is such a program |
-| The mouse and the keyboard of the user | **A limit.** A program that the OS permits to control the screen can do what the user does. This is so for each app |
+| `remote.json` | Refused when the check of section 9.2 fails |
 
-The rule for an agent on Ask or Edit in worktree holds as far as its sandbox and the approvals hold (PRD 6.4 and 12). Issue #431 is done before the release and makes the data directory more private for the agents; this design does not depend on it.
+The OS is a different matter. It decides what a program of the same OS user can do:
+
+| A program of the same OS user can | macOS | Windows and Linux |
+| --- | --- | --- |
+| Read the two key store entries | Only after the user allows it in a question of the OS | **Yes**, with no question |
+| So: write a `remote.json` that passes the check, with remote access on and a device of its choice. The next start of the app accepts it | No | **Yes** |
+| So: act as the computer toward the paired phones, with the device key | No | **Yes** |
+| Press "Allow" in the panel of a pairing | Only with the Accessibility permission, which the user gives in the settings of the OS | **Yes** on Windows and on Linux with X11. Usually not on Linux with Wayland |
+
+Which programs these are: each program that runs as the OS user of the app with no sandbox. For an agent this is each command that runs with no sandbox:
+
+- each command of an agent on Full auto,
+- a command after "Allow once" or after an "Always allow" rule, also a wide rule of #499,
+- each allowed command of a Codex agent, which runs with no sandbox (PRD 6.4 and 12),
+- each program that such a command starts.
+
+It is not known if a command in the sandbox of Ask or Edit in worktree can reach the key store (D-Bus on Linux, the Credential Manager on Windows). Section 24 lists it.
+
+So on Windows and Linux the promise is weaker: the app gives an agent no path, but the OS does not stop the programs of the agent. Such a program can already read the database and the files of the user, and can open its own way in from the internet (PRD 12). Remote access gives it a way in that is ready to use. Section 9.7 makes such a change visible, section 19.3 tells the user, and owner decision 7 asks if remote access ships on these two systems in `v0.2.0`.
+
+Issue #431 is done before the release and makes the data directory more private for the agents. This design does not depend on it.
+
+### 9.7 Signals for the user
+
+These do not stop a program, but they make a change visible:
+
+- **At each start of the app with remote access on**, a desktop notification: "Remote access is on. Paired phones: 2. The newest: <name>, paired on <date>." The notification switches of the settings do not turn it off.
+- **At the first connection of each phone**, a desktop notification: "<name> connected for the first time."
+- **To each connected phone**, a `Notice` when another phone connects for the first time: "A new phone connected to <computer>: <name>." The user then can remove it from the phone (section 8.4).
+- The list of phones shows "paired on" and "last seen". The log has one line at the level info for each change of the list and each first connection, with the short key of the phone and no other data.
+- Two key store entries (section 9.4), so a write of the counter never rewrites the device key.
 
 ## 10. The network
 
 - `iroh` 1.7 (1.7.0 is of 10 December 2026; it needs Rust 1.91, we have 1.100.1). Default features off; turn on the TLS feature with the post-quantum key exchange (`tls-ring-ml-kem`) and leave out the port mapper, so that the app does not change the router of the user.
-- The computer publishes its relay, and not its IP addresses, in the lookup service of `iroh`, under its public key. The phone finds the relay there when its stored one does not work.
+- The computer publishes its relay, and not its IP addresses, in the lookup service of `iroh`, under its public key. The phone finds the relay there when its stored one does not work. The phone publishes nothing: its endpoint has no publisher.
 - The computer has at most one connection for each phone. A new one replaces the old one.
 - Off means off: no endpoint, no socket, no lookup, no relay. A test checks it.
 - Only the settings page and the log say the relay URL. No log has a full public key above debug level: it shows the first 8 characters.
@@ -527,11 +589,12 @@ The command sends it after its write. It holds no value: a screen that shows the
 
 ### 11.2 The rules
 
-- The last write wins, as today with one window. The core has no version check for a setting.
+- The last write wins, as today with one window, with one exception: the permission preset.
+- **The preset is compared before the write.** `edit_member` and `set_agent_defaults` write the whole `AgentSettings` and `AgentDefaults`, the preset too. So a form that was open while another screen changed the preset could write the old preset back, also Full auto. Thus each of these two commands gets an argument with the preset that the form loaded (`expectedPreset`, for `set_agent_defaults` also for each role). The core compares it with the stored preset in the same write. When they differ, the core writes nothing and gives the new error kind `conflict` with "This changed on another device. Look at the new values and save again." The switch of #500 has the same rule (section 16.3). This also holds for two forms on the desktop alone: for example the switch of #500 turns off while the edit form of an agent is open. Issue 1.3 owns this rule, in the core and in the UI.
 - A page that shows a value reads it again at its event and at `core://resync`.
 - A form that the user changed keeps the text of the user. It shows "This changed on another device." with "Use the new values". A save writes only what the form writes today.
 - An approval, a decision and a question of a closed room are decided one time by the core. The second screen gets the error of today and shows the result.
-- `mark_room_read` is one state for all screens. A screen marks a room as read only while it is in front and unlocked.
+- `mark_room_read` is one state for all screens. A screen marks a room as read only while a person can see it: on the desktop when the window has the focus and had an input of the user in the last 2 minutes (today it is enough that the window is visible, `src/state/controller.ts`); on the phone when the app is in front and not locked.
 - The draft in the composer, the selected room and the filters belong to each screen.
 - A room that another screen deletes while it is open shows "This room was deleted." and goes back to the list.
 
@@ -551,6 +614,7 @@ The phone shows the last state in memory with a line at the top: "No connection.
 | On | Hides the window. The core, the agents and the phones go on. The first time, a panel says so and names the way to quit | Ends the app: the menu, the tray, Cmd+Q |
 
 - While remote access is on, the app has a tray icon with "Open AI Chatrooms", the count of connected phones, and "Quit". When it turns off with a hidden window, the window opens again.
+- "Quit" while agents work asks first, in a panel of the OS: "Agents work in 2 rooms. If you quit, their turns stop."
 - macOS: a click on the icon in the Dock shows the window again.
 - Linux: some desktops show no tray. A second start of the app shows the window of the first one (`FocusServer`, today). When the tray cannot be made, a close only minimizes the window. The packages need the library `libayatana-appindicator3`: check the dependency of the `.deb` and the content of the AppImage.
 - A shutdown of the OS ends the app as today. `ends_core` stays the one place for the rule, with a test for each row of the table.
@@ -558,7 +622,7 @@ The phone shows the last state in memory with a line at the top: "No connection.
 
 ### 13.2 Start at login
 
-Off by default. The switch shows only while remote access is on, and it turns off with it. The app then starts with the argument `--hidden` and shows no window. The argument does nothing else: with remote access off, the window shows. Use `tauri-plugin-autostart`, with its calls from Rust only. The page shows what the OS says, not what the app wrote. For an AppImage the entry must name the AppImage file, not the mounted program.
+Off by default. The switch shows only while remote access is on, and it turns off with it. The app then starts with the argument `--hidden` and shows no window. The argument does nothing else: with remote access off, the window shows. When the start of the core or of remote access fails, the window shows too. Use `tauri-plugin-autostart`, with its calls from Rust only. The page shows what the OS says, not what the app wrote. For an AppImage the entry must name the AppImage file, not the mounted program.
 
 ### 13.3 Stay awake
 
@@ -628,11 +692,21 @@ The phone asks for Face ID, fingerprint or the PIN of the phone before it sends 
 - "Always allow", with the exact words of the rule (section 16.2),
 - trust for a repository,
 - "Use my API key",
-- the delete of a room or of a worktree.
+- the delete of a room or of a worktree,
+- "Remove another phone" and "Turn off remote access" (section 8.4).
 
-The Rust of the phone enforces it from the surface table, not the webview. The call has `confirmed: true`, and the computer refuses the call without it. This protects a phone that somebody else holds while it is open. It does not protect against a changed phone app: a paired phone has the rights of the user. A phone with no lock at all cannot do these actions, and the sentence tells why.
+**The phone Rust, not the webview, asks.** The webview renders agent text, so it never writes the text of the question:
 
-**App lock.** On by default: after 5 minutes in the background the app asks for the same proof. While it is locked, the Rust of the phone refuses each command and sends no content to the webview. The user can turn it off in "This phone".
+- The phone Rust reads the rule from the surface table and computes from the arguments if the call is risky.
+- It writes the text of the prompt of the OS from the call: the action, the room name and the agent name. For "Always allow" it reads the approval and the choice from the core by their IDs, and shows the words of the core.
+- After the proof, it makes the `Confirmation`: the request ID, the command and the hash of the arguments (section 7.2).
+- The webview of the phone gets no permission of the biometric plugin and of the notification plugin. Only the phone Rust calls them.
+
+**What the core checks.** The core computes the rule itself from the arguments. A risky call must carry a confirmation with its own request ID, its own command and the hash of its own arguments. A confirmation for one action thus cannot be used for another, and a call that the webview changed after the proof fails. For `answer_approval`, the core also takes only a choice that it offered (section 16.2).
+
+The limit: the biometric plugin gives only success or failure. So the proof is as good as the phone app that asks. It protects a phone that somebody else holds while it is open. It does not protect against a changed phone app: a paired phone has the rights of the user. A later version can use a key on the phone that needs the proof of the user for each use, and the core can then check a signature (section 24, "open"). A phone with no lock at all cannot do these actions, and the sentence tells why.
+
+**App lock.** On by default: after 5 minutes in the background the app asks for the same proof. While it is locked, the Rust of the phone refuses each command and sends no content to the webview. The user can turn it off in "This phone", and this also needs the proof.
 
 ### 16.2 "Always allow" (#499)
 
@@ -642,7 +716,7 @@ Owner decision of 29 December 2026: a rule is the first word or the first two wo
 - The phone shows the same choices in the same order, with the same words and the same proposal as the tray of the desktop, because both use the same component. For Codex, it also shows the sentence that an allowed command runs with no sandbox.
 - The phone sends the ID of the choice, never the text of a rule. The core takes only a choice that it offered for this approval, and makes the rule from its own data.
 - When the core offers no wide choice (for example a line that it cannot split), the phone shows only what the approval has.
-- After the tap, a sheet repeats the words of the rule and the name of the agent. Then comes Face ID, fingerprint or PIN. This is so for each choice, also for the exact one.
+- After the tap, the prompt of the OS shows the words of the rule and the name of the agent. The phone Rust writes it from the data of the core (section 16.1). This is so for each choice, also for the exact one.
 - For a chain or a pipe, the core decides which rules it needs and if the line asks. The phone shows the whole line.
 - The phone shows the rules of an agent and can remove each one, with no second question.
 
@@ -670,6 +744,7 @@ An agent that the user adds from the phone to such a room needs no proof of its 
 **What this design needs from #500:**
 
 - The arguments of the command show by themselves that the switch goes on. So use a command of its own, or a field that the UI sends only when the switch changes. Else each other change of the room settings would ask for a proof.
+- The command carries the state of the switch that the form loaded, and the core refuses it with `conflict` when the stored state differs (section 11.2). So a stale form cannot turn Full auto on again.
 - `RoomSummary` says that the switch is on, so that `room://changed` brings it to the list of rooms and to the second screen.
 - No bus tool can change it, also not one of the moderator.
 - A template can hold the switch. The proof comes at `create_room`, not at the save of the template.
@@ -678,14 +753,16 @@ An agent that the user adds from the phone to such a room needs no proof of its 
 
 - The computer decides about a notice with the rules of `notify/` that exist (approval needed, agent error, guardrail, API key in use, room quiet), and sends the frame `Notice` to each connected phone. The rule "no notice while the main window is in front" applies only to the computer. So the rules exist one time.
 - A notice holds the room name, the agent name and the kind, as on the desktop. Never a message body, a tool input or a path.
+- **On the lock screen.** By default the phone shows only the kind, for example "An approval waits", with no room and no agent name, because other people can see a locked phone. The switch "Show room and agent names" in "This phone" is off by default.
+- The phone Rust shows the notices. The webview has no notification permission.
 - The phone has its own switch for each kind, with the defaults of the desktop. It shows no notice for the room that is open in front.
 - **The limit, which the app says in plain words:** "You get notifications only while the app runs. iPhone stops the app a short time after you leave it. Android can stop it too." There is no push server: it needs a server of this project and, for iPhone, a paid account. A permanent service on Android is a later issue.
 
 ## 18. The relays and their terms
 
-What the current vendor pages say (29 December 2026, section 25):
+What the current vendor pages say (29 December 2026, section 26):
 
-- The free public relays of the company behind `iroh` are for "development and hobby use only". They have a speed limit with no published number, no promise of service, and no separate terms. Only the newest stable release of `iroh` has official support, and the company "reserves the right to remove support for older iroh versions at any time".
+- The free public relays of the company behind `iroh` are for "development and hobby use only". They have a speed limit with no published number, no promise of service, and no separate terms. The page also says: "We recommend against using public relays for sensitive or confidential data." The content of our connections is encrypted from end to end, so the relay cannot read it. But the relay sees the IP addresses, the times and the amounts of data (section 19.2). Only the newest stable release of `iroh` has official support, and the company "reserves the right to remove support for older iroh versions at any time".
 - The general terms of the company allow lawful use, "as is", with no promise of an uninterrupted service.
 - A paid shared relay costs 19 USD each month (100 GB, then 0.09 USD for each GB) and needs an API key. The pages do not say if such a key may be in a public app. A dedicated relay costs 199 USD more each month for each region.
 - The relay program is open source, so a user can run their own.
@@ -708,24 +785,28 @@ The control of the agents, which run with the rights of the user. The content of
 | Party | What it can do | What stops more |
 | --- | --- | --- |
 | The user at the computer | All | |
-| A paired phone | All that section 5 allows. In effect it has the rights of the user of the computer, because it can create an agent on Full auto | The app lock, the second question (section 16), "Remove" at the computer |
-| A person with a lost phone | The same, after the lock of the phone and the lock of the app | Remove the phone at the computer |
-| A person who sees the QR code | One try to pair, for 5 minutes | The panel at the computer with the six digits. An unexpected question gets "Do not allow" |
+| A paired phone | All that section 5 allows. In effect it has the rights of the user of the computer, because it can create an agent on Full auto | The app lock, the second question (section 16), "Remove" at the computer or from another paired phone |
+| A person with a lost phone | The same, after the lock of the phone and the lock of the app. A user with no second phone cannot stop it until they are at the computer | Remove the phone at the computer, or from a second paired phone (section 8.4) |
+| A person who sees the QR code | One try to pair, for 5 minutes. Also the public key of the computer, and so its IP addresses while remote access is on (section 8.5) | The panel at the computer with the six digits. An unexpected question gets "Do not allow" |
 | A relay, or the lookup service | It sees the public keys, the IP addresses, the times and the amounts of data, and the protocol name, so also that this is AI Chatrooms. It can stop the connection | The content is encrypted from end to end. It cannot read or change it, or act as the phone |
-| A device on the internet that knows the public key | Nothing in the app. It can cost some work | The filter, the counts (section 8.5) |
-| An agent | It has no path in the app: not to a pairing, not to remote access, not to the switch of #500 (section 9.6) | Section 9.6 names the two limits |
-| Another program of the same OS user | On Windows and Linux it can read the key. On each OS it can read the database, as today | Not a boundary of this app (PRD 12) |
+| A device on the internet that knows the public key | Nothing in the app. It can learn the IP addresses of the computer, and it can cost some work | The counts, and the filter if the spike passes (section 8.5) |
+| An agent | It has no path in the app: not to a pairing, not to remote access, not to the switch of #500. Each command that it runs with no sandbox is a program of the row below (section 9.6) | macOS: the questions of the OS. Windows and Linux: only the signals of section 9.7 |
+| Another program of the same OS user | On Windows and Linux: turn on remote access and let in a device of its choice, act as the computer toward the paired phones, and press "Allow" in the panel (on Linux with X11, not usually with Wayland). On macOS: only after a question of the OS. On each OS it can read the database, as today | Not a boundary of this app (PRD 12). The signals of section 9.7 |
+| The tool that signs the iPhone app (AltStore, Sideloadly or another) | It gets the Apple ID login of the user and the app file, and installs what it signed | The user chooses it. The README names the risk (section 20.2) |
 
 ### 19.3 What we say in the UI and in the README
 
 - "A paired phone can do almost all that you can do at this computer. Pair only your own phone."
 - "The company that runs the relay can see your IP address and when you use the app, but not what you write."
-- "On Windows and Linux, an agent on Full auto could read the key of remote access." This stands next to the switch on these systems.
+- "While remote access is on, a device that knows the address of this computer in the app can find its IP addresses. A removed phone and a person who saw the QR code know this address."
+- On Windows and Linux, next to the switch and in the question "Turn on remote access?": "On this system, a program that runs as your user can turn on remote access and let in a device of its choice. An agent is such a program when it runs a command with no sandbox: on Full auto, after 'Allow once' or an 'Always allow' rule, and each allowed command of a Codex agent. The app tells you at each start which phones are paired."
+- "If you lose your phone, remove it at the computer as soon as you can. From the phone app you cannot let a phone in, only remove one."
+- The README also says the limits of section 9.5 (a question of macOS after an update) and of section 17 (notifications only while the app runs).
 
 ### 19.4 Other rules
 
-- The phone webview has the strict policy of the desktop, no plugin permission except what the phone screens use, and no remote address. It renders the text of agents with the same safe renderer.
-- Logs on both sides hold no message, no arguments, no secret and no QR text, also at debug level for the last two. The phone log stays on the phone; "Copy the log" is an action of the user.
+- The phone webview has the strict policy of the desktop, no remote address, and no permission of a plugin: not the camera of the barcode plugin, not biometric, not notification. The phone Rust calls the plugins. It renders the text of agents with the same safe renderer.
+- The phone never logs a message body, the arguments of a call, a secret or a QR text, at any level. The desktop keeps its rule (bodies only at debug level), and never logs a secret or a QR text, at any level. The phone log stays on the phone; "Copy the log" is an action of the user.
 - A call from a phone writes a log line with the command name and the short key of the phone at info level for each change.
 - The remote part gives the core no new `unsafe`.
 - An agent for a security review reads the whole diff of the epic before the release (issue 5.1).
@@ -737,12 +818,19 @@ The control of the agents, which run with the rights of the user. The content of
 - Name "AI Chatrooms", identifier `dev.aichatrooms.phone`, in `mobile/src-tauri/tauri.conf.json`. The version is that of the desktop app; the version check of the release covers it.
 - Android: one `.apk` for arm64, about 60 MB in `vibe-code`. Needs JDK 21 (the Gradle version there does not run on JDK 25). The key of the phone is wrapped by the Android Keystore.
 - iPhone: an `.ipa` with no signature, about 7 MB in `vibe-code`. Needs the framework `SystemConfiguration`, or the link fails. The key is in the iOS Keychain, for this device only.
+- **Backups.** The key of the phone and its list of computers are not in a backup: on Android `allowBackup="false"` and data extraction rules that leave out the app files; on iOS the Keychain entry "this device only" and the files marked as excluded from the backup. A restored key that the new phone cannot read would leave the app stuck. If the phone still finds a key that it cannot read, "Start again on this phone" makes a new key and empties the list, and the user pairs each computer again. The rule of the computer ("never replace a key that cannot be read") stays.
 - `vibe-code` had to hold the crate `libc` below 0.2.190 for iOS, because of `num_threads` 0.1.7. Version 0.1.8 is there now: try without the limit first.
 
 ### 20.2 Signing
 
 - **Android.** A new key, made by the owner on his own machine with a backup in two places (owner step P0). Do not use the key of `vibe-code`. Android refuses an update that another key signed, so a lost key means that each user must remove the app and pair again. The key goes into the secrets of the environment for releases, and only the signing step gets it. The step checks the fingerprint of the certificate against a value in the repository.
-- **iPhone.** No signature. The user signs with a tool like AltStore or Sideloadly. With a free Apple ID, the app works for 7 days, then the user signs it again; an account can have 3 such apps on a device and 10 app identifiers in 7 days. The README says that the pairing should stay when the same Apple ID signs again, after the owner step proved it.
+- **iPhone.** No signature. The user signs the `.ipa` with a tool like AltStore or Sideloadly, on a Mac or a Windows computer, with their Apple ID. The README says:
+  - With a free Apple ID, a signature lasts 7 days. Then the user signs the app again with the computer. AltStore can do it from the phone only while its helper program (AltServer) runs on a computer on the same Wi-Fi. So a trip of more than 7 days ends the use of the app until the user is back.
+  - A free Apple ID can have 3 such apps on a device (AltStore counts as one) and 10 app identifiers in 7 days.
+  - iOS 16 and later need Developer Mode on the phone (Settings, Privacy & Security) for such an app. This is from general knowledge; the Apple text was not found (section 24).
+  - The signing tool gets the Apple ID login and the app (section 19.2). Use a tool that you trust.
+  - At the first start the phone asks for "Local Network" access. Without it, a direct path on Wi-Fi does not work, and the relay works.
+  - The pairing should stay when the same Apple ID signs again; the owner step proves it (section 21.4, step 13).
 - **Android from 2027.** Google starts to require a registered developer for each app on certified phones. It started on 30 September 2026 in Brazil, Indonesia, Singapore and Thailand, and comes "in 2027 and beyond" for all countries. The vendor pages do not agree on these four countries: the FAQ says that only some stores are affected now, and the guide for small accounts says that an app that is not registered cannot be installed there. Then an app that is not registered needs a long way with a wait of 24 hours, one time for each phone. Owner decision 3.
 
 ### 20.3 Where the jobs run
@@ -751,12 +839,15 @@ A PR runs three jobs in parallel today: Linux 16 to 22 minutes, macOS 22 to 28, 
 
 | When | What | Time |
 | --- | --- | --- |
-| Each PR, in `check:ci` | The shared crate, the remote tests of the desktop, the UI tests of the phone layout, the phone bundle with Vite | About 2 to 4 minutes more in each job (estimate) |
+| Each PR, in `check:ci` | The shared crate and the remote tests of the desktop (in `test:rust`), the UI tests of the phone layout (in `test`) | Less than 1 minute more in each job (estimate) |
+| Each PR, in the Linux job after `check:ci` | The phone bundle with Vite (`build:phone`), as `build` runs there today | About 1 minute, in the job that ends first |
 | Each PR that changes `mobile/`, `src-tauri/remote/`, `src/phone/` or the lock files | One more Linux job in parallel: format, clippy and tests of the phone crate on the host | 5 to 15 minutes, below Windows |
 | PRs into `main`, tags `v*`, by hand | `mobile.yml`: the build and one start on an emulator (Android) and a simulator (iPhone) with a mock computer, with a screenshot | 10 to 25 minutes in `vibe-code` |
 | `release.yml` | The signed `.apk`, the unsigned `.ipa`, their hashes and the attestation, by the same path as the desktop files | About 12 minutes in parallel to the other builds |
 
-A nightly run is not needed. Run `mobile.yml` by hand on `develop` after each issue of waves 3 and 4. The mock computer has recorded answers in the phone app, only in a debug build with a feature. So a start in CI contacts no relay.
+| Each week, on `develop` | `mobile.yml`, so that a break of the phone build shows between releases | As above, in no PR |
+
+Also run `mobile.yml` by hand on `develop` after each issue of waves 3 and 4. The mobile jobs add the Android and iOS targets to the toolchain of `rust-toolchain.toml` with `rustup target add`. The file does not list them, so the desktop jobs do not download them. The mock computer has recorded answers in the phone app, only in a debug build with a feature. So a start in CI contacts no relay.
 
 ## 21. Tests
 
@@ -768,11 +859,12 @@ A nightly run is not needed. Run `mobile.yml` by hand on `develop` after each is
 | `remote_loopback.rs` | The real client and the real bridge in one process over 127.0.0.1, with no relay and no lookup, a core with `FakeDriver`: pair, connect, post, read, an approval, a revoke |
 | `remote_order.rs` | Two phones and the window see the same order of state events under load. A property test |
 | `remote_slow.rs` | A link with a delay and a limit (a small proxy in the test): the lanes stay bounded, a large answer does not hold up an event, the window and the hub do not wait. It prints the bytes of the open of a room |
-| `remote_ledger.rs` | A break at each point of a change: it runs one time. A new `bootId`: it is not sent again |
-| `remote_pairing.rs` | Each step, each wrong order, each time limit, two phones at the same time, the lost last answer |
-| `remote_settings.rs` | A changed file, an old copy, a stop between the two writes, a locked store: remote access stays off, and the file stays |
+| `remote_ledger.rs` | A break at each point of a change: it runs one time. A new `bootId`: it is not sent again. A confirmation for other arguments is refused. The ledger and the lanes stay inside their byte limits |
+| `remote_pairing.rs` | Each step, each wrong order, each time limit, two phones at the same time, the lost last answer, the device that loses the race, a name with format and direction characters |
+| `remote_settings.rs` | A changed file, an old copy, a stop between the two writes, a locked store: remote access stays off, and the file stays. A connection does not write the signed file. The start notification of section 9.7 names the phones of the file |
 | `remote_off.rs` | Off: no endpoint and no socket. No variable, no argument and no file of a repository turns it on |
-| `architecture.rs`, `tauri_hardening.rs` | Section 4.2; no new permission of the main window; the policy of the phone |
+| `architecture.rs`, `tauri_hardening.rs` | Section 4.2; no new permission of the main window; the policy of the phone, and no plugin permission for the webview of the phone |
+| Two forms (issue 1.3) | A stale edit form and a stale defaults form cannot write the old preset back; the switch of #500 the same |
 | Frontend | The approval shows the choices of the core with the same words in both forms, and sends only an ID; a room with the switch of #500 shows "Full auto" at each place of section 16.3. Each screen of section 14.2 with the fake core in the phone form; no text only on hover; two screens (section 11.2) |
 
 No test in CI contacts a relay or the lookup service. The endpoint of a test has no relay and no lookup, and a test checks that the default of tests is so.
@@ -799,8 +891,8 @@ One session with an Android phone and an iPhone before the release (owner step P
 8. The camera, the keyboard, the back gesture, the safe areas, the phone on its side.
 9. A notification with the app behind another app. See when it stops.
 10. Remove the phone at the computer while it is connected.
-11. Update the desktop app on macOS: see which questions macOS asks.
-12. The question of the Windows firewall, and the question of macOS for the local network.
+11. Update the desktop app on macOS: see which questions macOS asks. Also with "Restart when they finish" and the phone connected.
+12. The question of the Windows firewall, the question of macOS for the local network, and the question "Local Network" of the iPhone. Developer Mode on the iPhone.
 13. After 7 days: sign the `.ipa` again. The pairing must stay.
 
 Step 13 needs a week, so start with the iPhone. The release does not wait for step 13; the README says "not verified" until it is done.
@@ -818,18 +910,32 @@ Step 13 needs a week, so start with the iPhone. The release does not wait for st
 | "The view shows each text in full, with no click" (`docs/design-agent-view.md`, section 4.6) | Only on the phone: a tap for a tool result over 2 KiB |
 | "Each worktree has its own data" (`AGENTS.md`) | A debug build also has its own remote key there, in a file |
 
+| `ErrorKind` has 7 kinds | A new kind `conflict` (section 11.2) |
+
 The PR of this design changes the PRD (sections 1, 2, 5, 11, 12, 13 and 14). `AGENTS.md` changes with the first code issue, because it describes the state of the code.
+
+### 22.1 What this design needs from other issues
+
+| Issue | Needs |
+| --- | --- |
+| #485, the updater (PR #501) | Each command and event of the updater is desktop only, in the surface (section 5). `update://changed` stays outside `FanoutSink` (section 6.2). Before a restart, the shutdown stops remote access with the reason "update" (section 7.3). When remote access is on and the app has the ad hoc signature on macOS, the dialog says: "After the restart, the phone cannot connect until somebody types the password at this computer." This matters most for "Restart when they finish". The update notice says "Update the phone app too" when the minor version changes (section 7.5). The updater design owns the fixed certificate for macOS (section 9.5). Its issue U1 and issue 0.2 here edit the same glue files: the orchestrator orders the two waves 0 |
+| #499, wide "Always allow" | The choices are data of the approval, made by the core, each with an ID; the core takes only a choice that it offered (section 16.2) |
+| #500, the Full auto switch | A command or field that changes only the switch, with the state that the form loaded; the state in `RoomSummary`; no bus tool (section 16.3) |
+| #431, private bus identity | Nothing. This design does not depend on it |
 
 ## 23. Decisions that only the owner can make
 
 | # | Question | Recommendation |
 | --- | --- | --- |
 | 1 | While remote access is on, does a close of the window keep the app running in the tray? | **Yes.** Else the phone loses the computer with each close. With remote access off, nothing changes |
-| 2 | Which relay do we use? Free public ones (hobby use, no promise), a paid one for 19 USD each month, or one of your own | **The free ones for `v0.2.0`**, called a preview in the README, with a setting for an own relay. Look again when more people use it |
+| 2 | Which relay do we use? The free public ones ("development and hobby use only", no promise, and the vendor recommends against them for "sensitive or confidential data"), a paid one for 19 USD each month, or one of your own | **The free ones for `v0.2.0`**, called a preview in the README, with a setting for an own relay and the vendor sentence in the README. Our content is encrypted from end to end. Look again when more people use it |
 | 3 | Do you register the Android app with Google? Full account: 25 USD one time and an identity check. Free account: at most 50 phones | **Not for `v0.2.0`. Decide in the first half of 2027**, before it applies everywhere. Until then the `.apk` installs as today, perhaps not in the four countries of section 20.2 |
-| 4 | Do you make one fixed certificate for the macOS app, with no Apple account, and use it for each release? | **Yes, when a small test shows that it stops the question after each update.** The test and the certificate belong to the update work (#485). Make the certificate before the first release with remote access |
-| 5 | Pair, remove and change remote access only at the computer? | **Yes.** It makes the promise about agents simple, and it removes much code |
+| 4 | May the app store its own keys for remote access in the key store of the OS? This is an exception to the rule "The app stores no credentials" of `AGENTS.md` (section 9.3) | **Yes.** A connection to a fixed public key needs a secret key that stays. It is not a login and not a key of a provider. Issue 0.1 waits for this answer |
+| 5 | Pairing and turning remote access on only at the computer? And may a paired phone take rights away: remove another phone, and turn remote access off? | **Yes to both.** Only the computer lets a phone in. A second phone can then remove a lost one. The cost: a user with one phone, who loses it while away, can do nothing until they are at the computer (section 8.4) |
 | 6 | On the phone, a tap to load a long tool result, in place of the automatic load of the desktop? | **Yes**, because of mobile data |
+| 7 | Does remote access ship on the Windows and Linux previews of `v0.2.0`? There, a program of the same OS user, also an agent command with no sandbox, can turn it on and let in a device of its choice (section 9.6). Options: (a) yes, with the warning of section 19.3 and the signals of section 9.7; (b) macOS only in `v0.2.0`, the two others later; (c) yes, but only after the user turns on a second switch "I understand the limit" | **(a).** Such a program can already read the data of the user and open its own way in from the internet. Remote access is off by default, the question "Turn on remote access?" says the limit on these systems, and each start names the paired phones. The two systems are previews already |
+
+Not a decision of this design: the fixed certificate for macOS. The updater design owns it (section 9.5).
 
 You also make the Android signing key and keep two backups (owner step P0).
 
@@ -837,9 +943,13 @@ You also make the Android signing key and keep two backups (owner step P0).
 
 Not verified:
 
+- If `RouterBuilder::incoming_filter` of `iroh` 1.7 runs before a refused device gets the direct addresses of the computer. Issue S0 decides it (section 8.5).
+- If a command in the sandbox of Ask or Edit in worktree can reach the key store on Linux (D-Bus) or Windows (the Credential Manager) (section 9.6).
+- The Android store of `keyring` 4: if it uses the Android Keystore to wrap the key (section 9.4).
+- The Apple text on Developer Mode for an app with a development profile (section 20.2).
 - Each behaviour on a real phone, on mobile data and through a relay. No relay was contacted for this design.
 - The build of `iroh` 1.7 with Tauri 2.13 for Android and iOS. `vibe-code` used `iroh` 1.3.
-- The questions of the macOS keychain after an update, and that a certificate made by the owner removes them.
+- The questions of the macOS keychain after an update, and that a certificate made by the owner removes them (the updater design tests it).
 - That the default button of the dialog plugin can be "Do not allow" on each OS, and how the panel looks with a hidden window.
 - That the tray works in the AppImage and on desktops with no tray area.
 - The web worker of the Markdown renderer in the Android webview under the strict policy.
@@ -850,11 +960,26 @@ Not verified:
 - The names of the update commands, and the types of #499 and #500: their designs were not written yet. Section 16 says what this design needs from the last two.
 - The times of section 20.3 for this repository: they come from `vibe-code`.
 
-Open, with no block for the first version: mDNS, an Android service for notifications, an export on the phone, a tablet layout, compression.
+Open, with no block for the first version: mDNS, an Android service for notifications, an export on the phone, a tablet layout, compression, a key on the phone that needs the proof of the user for each use, so that the core checks a signature and not only a confirmation (section 16.1).
 
-## 25. Sources (read on 29 December 2026)
+## 25. What to cut first if the release must be smaller
 
-- `iroh` 1.7.0: its source on crates.io, its changelog and its `SECURITY.md`. A relay sees the endpoint IDs, the IP addresses, the traffic flow and the ALPN.
+The owner decides. Each cut is a part that a later release can add with no change of the protocol. The order is mine, from the smallest loss:
+
+| Cut | What the user loses | What it saves | My view |
+| --- | --- | --- | --- |
+| The start on an emulator and a simulator in CI (keep a build only) | A break that shows only at a start (a missing permission, the worker under the strict policy) comes later, at the real-phone session | Most of `mobile.yml`, and its flaky runs | **Cut first.** The person tests a real start in P1 anyway |
+| Stay awake and start at login (13.2, 13.3; keep the tray) | The user must keep the computer awake and start the app after a restart by hand | Two OS paths for three systems, and their tests | **Cut.** The tray is the part that matters |
+| Notifications on the iPhone | Nothing that works well: iOS stops the app a short time after the user leaves it | One plugin path and a test on the iPhone | **Cut on the iPhone**, keep them on Android |
+| The credit and the join of 6.3 (keep the bounded lanes, the resync and the interest) | On a slow link, live text can arrive in bursts, and a slow phone gets more resyncs | The `Ack` frame, the credit counter and the join, with their tests | **Cut if needed.** The byte limit of the lanes keeps the memory safe without them. Measure with `remote_slow.rs` first |
+| The folder browser (offer the folders of existing rooms and a text field) | A new repository must be typed on the phone | `list_folders`, its limits and tests, one UI part | **Keep if possible.** The owner asked for the wizard on the phone, and nobody types a path on a phone. Cut only after the four above |
+
+Do not cut: the surface test, the ledger, the bounded lanes, the panel of the OS for the pairing, the check of `remote.json`, the second question, the signals of section 9.7.
+
+
+## 26. Sources (read on 29 December 2026)
+
+- `iroh` 1.7.0: its source on crates.io (`src/endpoint/hooks.rs`, `src/protocol.rs`, `src/endpoint/connection.rs`), its changelog and its `SECURITY.md`. A relay sees the endpoint IDs, the IP addresses, the traffic flow and the ALPN.
 - Relays: `docs.iroh.computer/iroh-services/relays/public`, `docs.iroh.computer/iroh-services/relays/shared`, `docs.iroh.computer/relays/rate-limiting`, `www.iroh.computer/pricing`, `www.iroh.computer/legal`.
 - Multicast on iOS: `developer.apple.com/news/?id=0oi77447`.
 - The free Apple account: `developer.apple.com/support/compare-memberships`.
