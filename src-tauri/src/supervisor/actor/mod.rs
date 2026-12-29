@@ -154,8 +154,8 @@ use crate::hub::{Claim, HubHandle, ItemRouting, RosterEntry, TurnItem};
 use crate::model::{
     ActivityEvent, ActivityKind, CatchUpKind, ContextRevs, FirstTurnKind, HoldReason, InputId,
     Member, MemberError, MemberErrorKind, MemberId, MemberKind, MemberState, MemberStatus,
-    PermissionPreset, ProviderId, RepoTrust, Room, RoomId, Route, SessionId, SessionOrigin,
-    SessionRowId, StopReason, TurnEventKind, TurnId, TurnTrigger, UnixMillis,
+    OPEN_PART_MAX_BYTES, PermissionPreset, ProviderId, RepoTrust, Room, RoomId, Route, SessionId,
+    SessionOrigin, SessionRowId, StopReason, TurnEventKind, TurnId, TurnTrigger, UnixMillis,
 };
 use crate::process::{ProcessError, ProcessSpawner};
 use crate::state::CoreToken;
@@ -2812,6 +2812,7 @@ impl Actor {
             ok: activity.ok,
             stop: activity.stop,
             whole: activity.whole,
+            skipped: activity.skipped,
         }));
     }
 
@@ -2839,9 +2840,20 @@ impl Actor {
         if sent.is_empty() {
             return;
         }
+        // At most the last `OPEN_PART_MAX_BYTES`, cut at a character. The
+        // redaction comes first, so that the cut cannot split a token.
+        let sent = self.ctx.bus.redact(sent);
+        let mut start = sent.len().saturating_sub(OPEN_PART_MAX_BYTES);
+        while !sent.is_char_boundary(start) {
+            start += 1;
+        }
+        let (cut, kept) = sent.split_at(start);
+        let skipped = (!cut.is_empty())
+            .then(|| u32::try_from(cut.encode_utf16().count()).unwrap_or(u32::MAX));
         let activity = Activity {
-            text: Some(sent.to_owned()),
+            text: Some(kept.to_owned()),
             whole: true,
+            skipped,
             ..Activity::default()
         };
         self.send_activity(Some(turn.clone()), kind, activity);
@@ -2882,6 +2894,8 @@ struct Activity {
     ok: Option<bool>,
     stop: Option<StopReason>,
     whole: bool,
+    /// #493: with `whole`, the count of the first characters that are cut.
+    skipped: Option<u32>,
 }
 
 /// The work of a launch before `start` or `resume`.

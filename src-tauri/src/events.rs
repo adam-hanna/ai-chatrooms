@@ -693,6 +693,7 @@ mod tests {
             ok: None,
             stop: None,
             whole: false,
+            skipped: None,
         })
     }
 

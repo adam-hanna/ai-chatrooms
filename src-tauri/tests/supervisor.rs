@@ -3689,6 +3689,48 @@ async fn the_open_part_comes_whole_and_repeats_no_text_that_waits() {
     h.finish().await;
 }
 
+/// #493 (review of PR #503, P2-1): a part over `OPEN_PART_MAX_BYTES` comes
+/// with its last bytes only, cut at a character, and with the count of the
+/// characters that are cut.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_long_open_part_comes_with_its_end_and_the_count_of_the_cut() {
+    use ai_chatrooms::model::OPEN_PART_MAX_BYTES;
+    const JOIN: Duration = Duration::from_millis(50);
+    // 3 bytes for each character: the byte limit falls in a character.
+    let long = "\u{20ac}".repeat(100_000);
+    assert_ne!((long.len() - OPEN_PART_MAX_BYTES) % 3, 0);
+    let steps = vec![FakeStep::Text(long.clone()), wait("g1")];
+    let h = Harness::start(config_for("a", script(vec![turn(steps)]))).await;
+    let (room, ids) = h.room(&["a"]).await;
+    let a = &ids["a"];
+    h.wait_state(a, MemberState::Idle).await;
+    let seq = h.post(&room.id, "a", "x").await;
+    h.wait_sleep(|left| left == JOIN).await;
+    h.clock.advance(JOIN);
+    h.eventually("the text", async || !h.sink.activity(a).is_empty())
+        .await;
+    h.supervisor.send_open_part(a.clone()).await.unwrap();
+    h.eventually("the whole part", async || {
+        h.sink.activity(a).iter().any(|event| event.whole)
+    })
+    .await;
+    let whole = h
+        .sink
+        .activity(a)
+        .into_iter()
+        .find(|event| event.whole)
+        .unwrap();
+    let text = whole.text.unwrap();
+    assert!(text.len() <= OPEN_PART_MAX_BYTES, "{}", text.len());
+    assert!(text.len() > OPEN_PART_MAX_BYTES - 3, "{}", text.len());
+    assert!(long.ends_with(&text));
+    let skipped = whole.skipped.unwrap() as usize;
+    assert_eq!(skipped + text.chars().count(), 100_000);
+    h.fake.release("g1");
+    h.wait_delivery(&room.id, seq, a, DeliveryState::Done).await;
+    h.finish().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_slow_store_loses_no_driver_event() {
     let mut steps = vec![wait("g")];

@@ -1381,6 +1381,7 @@ mod tests {
             ok: None,
             stop: None,
             whole: false,
+            skipped: None,
         });
         assert_eq!(Signal::from_event(&activity), None);
         let approval = UiEvent::ApprovalChanged(ApprovalView {

@@ -248,7 +248,7 @@ describe("a view that opens in the middle of a part", () => {
     expect(core.openPartAsks).toEqual([]);
   });
 
-  test("a resync asks again, because activities can be lost", async () => {
+  test("a resync asks again, because state events can be lost", async () => {
     const { core } = await started([running()]);
     core.answer("readTurn", running());
     await flushPromises();
@@ -261,6 +261,65 @@ describe("a view that opens in the middle of a part", () => {
     core.answer("readTurn", running());
     await flushPromises();
     expect(core.openPartAsks).toEqual([MEMBER_ID, MEMBER_ID]);
+  });
+
+  test.each([
+    ["after a live text", true],
+    ["with no live text", false],
+  ])(
+    "a long part comes with its end, and the view says that its start is missing, %s",
+    async (_, first) => {
+      const { core, controller } = await started([running()]);
+      core.answer("readTurn", running());
+      await flushPromises();
+      // A live text came first: the cut part takes its place, and the next
+      // text adds to it.
+      if (first) {
+        core.emit({
+          name: "member://activity",
+          payload: activity(MEMBER_ID, "text", { turnId: "t1", text: "end " }),
+        });
+      }
+      core.emit({
+        name: "member://activity",
+        payload: activity(MEMBER_ID, "text", {
+          turnId: "t1",
+          text: "end ",
+          whole: true,
+          skipped: 9,
+        }),
+      });
+      core.emit({
+        name: "member://activity",
+        payload: activity(MEMBER_ID, "text", { turnId: "t1", text: "more" }),
+      });
+      expect(controller.getState().liveTails).toEqual([
+        expect.objectContaining({ text: "end more", skipped: 9 }),
+      ]);
+    },
+  );
+
+  test("the cut end of a part whose row came first does not show two times", async () => {
+    const { core, controller } = await started([running()]);
+    core.answer("readTurn", running());
+    await flushPromises();
+    core.emit({
+      name: "member://changed",
+      payload: member(MEMBER_ID, { name: "impl", state: "running" }),
+    });
+    await flushPromises();
+    core.answer("readTurn", running([textRow(0, "start middle end")]));
+    await flushPromises();
+    core.emit({
+      name: "member://activity",
+      payload: activity(MEMBER_ID, "text", {
+        turnId: "t1",
+        text: "middle ",
+        whole: true,
+        skipped: 6,
+      }),
+    });
+    expect(controller.getState().liveTails).toEqual([]);
   });
 
   test("a part whose row came first does not show two times", async () => {

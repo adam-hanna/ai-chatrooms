@@ -504,20 +504,33 @@ function afterMerge(state: HistoryState, merged: Merged, seq: number): HistorySt
   return { ...state, turns: merged.turns, liveTails, storedPart, unseen };
 }
 
-/** #493: tells if the last row of the turn is the part that starts with `text`. */
-function isStored(turn: TranscriptTurn | undefined, kind: PartKind, text: string): boolean {
+/**
+ * #493: tells if the last row of the turn is the part of a `whole` activity:
+ * the row starts with `text`, or holds it when the core cut the start
+ * (`cut`).
+ */
+function isStored(
+  turn: TranscriptTurn | undefined,
+  kind: PartKind,
+  text: string,
+  cut: boolean,
+): boolean {
   const last = turn?.events.filter((event) => !isSubagentText(event)).at(-1);
   const part = last === undefined ? null : partOf(last);
-  return part?.kind === kind && part.text.startsWith(text);
+  if (part?.kind !== kind) return false;
+  return cut ? part.text.includes(text) : part.text.startsWith(text);
 }
 
 /** The state after the `text` or the `thinking` activity `event`. */
 function afterPart(state: HistoryState, kind: PartKind, event: ActivityEvent): HistoryState {
   const { turnId, text, whole } = event;
   if (turnId === null || text === null || text.length === 0) return state;
+  // The core sends at most the end of a long part: the count of the
+  // characters before it shows in words, as above `LIVE_LIMIT`.
+  const cut = whole ? (event.skipped ?? 0) : 0;
   const turn = state.turns.find((item) => item.id === turnId);
   if (turn !== undefined && turn.endedAt !== null) return state;
-  if (whole && isStored(turn, kind, text)) return state;
+  if (whole && isStored(turn, kind, text, cut > 0)) return state;
   let { activitySeq, storedPart } = state;
   // The core has this part open: it is not the part of a stored row.
   if (whole) storedPart = null;
@@ -535,10 +548,10 @@ function afterPart(state: HistoryState, kind: PartKind, event: ActivityEvent): H
   }
   tails =
     open === undefined
-      ? [...tails, { turnId, kind, text, sealedAt: null, skipped: 0 }]
+      ? [...tails, { turnId, kind, text, sealedAt: null, skipped: cut }]
       : [
           ...tails.slice(0, -1),
-          whole ? { ...open, text, skipped: 0 } : { ...open, text: open.text + text },
+          whole ? { ...open, text, skipped: cut } : { ...open, text: open.text + text },
         ];
   return { ...state, activitySeq, storedPart, liveTails: boundTails(tails) };
 }

@@ -21,7 +21,9 @@ name: Release
 # Only a run from `develop`, `main` or a tag `v*` makes the draft release, and
 # only with `draft_release` on. A run from another ref, or with
 # `draft_release` off, builds, checks and attests only. The first job stops a
-# run that would make a draft for a version that has a release or a tag.
+# run that would make a draft for a version that has a published release, or
+# that has a tag, unless the run is from that tag. The job `release` repeats
+# the check just before it makes the draft.
 #
 # Six jobs:
 # - `version` (contents: read) reads the version, and checks the tag and the
@@ -120,19 +122,19 @@ jobs:
             echo "::error::No version in src-tauri/Cargo.toml"
             exit 1
           fi
-          tag="v$version"
+          TAG="v$version"
           releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
             --jq '.[] | select(.draft | not) | .tag_name')
-          if grep -Fxq -- "$tag" <<< "$releases"; then
-            echo "::error::The release $tag is published. Raise the version in src-tauri/Cargo.toml, or start the run with draft_release off."
+          if grep -Fxq -- "$TAG" <<< "$releases"; then
+            echo "::error::The release $TAG is published. Raise the version in src-tauri/Cargo.toml, or start the run with draft_release off."
             exit 1
           fi
-          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq '.[].ref')
-          if [ "$REF" != "refs/tags/$tag" ] && grep -Fxq -- "refs/tags/$tag" <<< "$tags"; then
-            echo "::error::The tag $tag exists. Raise the version in src-tauri/Cargo.toml, or start the run from the tag (--ref $tag)."
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if [ "$REF" != "refs/tags/$TAG" ] && grep -Fxq -- "refs/tags/$TAG" <<< "$tags"; then
+            echo "::error::The tag $TAG exists. Raise the version in src-tauri/Cargo.toml, or start the run from the tag (--ref $TAG)."
             exit 1
           fi
-          echo "$tag has no published release and no other tag"
+          echo "$TAG has no published release and no other tag"
 
   macos:
     name: Build and check (macOS, Apple silicon)
@@ -911,6 +913,29 @@ jobs:
           cp macos/"$DMG_NAME" windows/"$INSTALLER_NAME" linux/"$DEB_NAME" linux/"$APPIMAGE_NAME" .
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
+
+      # Issue #497: the same check as the job `version`, again. The builds take
+      # 1 to 2 hours: in that time a publish, or a second run of the same
+      # version, can make the tag. Keep the two scripts the same.
+      - name: Check again that the version is new
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.macos.outputs.tag }}
+          REF: ${{ github.ref }}
+        run: |
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft | not) | .tag_name')
+          if grep -Fxq -- "$TAG" <<< "$releases"; then
+            echo "::error::The release $TAG is published. Raise the version in src-tauri/Cargo.toml, or start the run with draft_release off."
+            exit 1
+          fi
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if [ "$REF" != "refs/tags/$TAG" ] && grep -Fxq -- "refs/tags/$TAG" <<< "$tags"; then
+            echo "::error::The tag $TAG exists. Raise the version in src-tauri/Cargo.toml, or start the run from the tag (--ref $TAG)."
+            exit 1
+          fi
+          echo "$TAG has no published release and no other tag"
 
       - name: Make the draft release
         shell: bash

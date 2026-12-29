@@ -32,4 +32,11 @@ stop: StopReason | null,
  * in the place of the live text that it has. Only `send_open_part` gives
  * it (`docs/design-agent-view.md`, section 4.2).
  */
-whole: boolean, };
+whole: boolean, 
+/**
+ * #493: with `whole`, the count of the first characters of the part
+ * that are not in `text` (UTF-16 code units, as a string of the UI counts
+ * them). The core sends at most the last [`OPEN_PART_MAX_BYTES`] of a
+ * part. Absent: `text` is the part from its start.
+ */
+skipped?: number, };

@@ -43,10 +43,14 @@
 //
 // #493: the start of a live part. A view that opens in the middle of a part
 // did not get the first activities of that part, and no row has them yet. So
-// after the first page and at each resync (lost activities), when the newest
-// turn runs, the view asks the core for the open part (`send_open_part`). The
-// part comes as an activity with `whole`, in the order of the other
-// activities, and takes the place of the live text (`state.ts`).
+// after the first page and at each `core://resync` (lost state events), when
+// the newest turn runs, the view asks the core for the open part
+// (`send_open_part`). The part comes as an activity with `whole`, in the
+// order of the other activities, and takes the place of the live text
+// (`state.ts`). A part over 256 KiB comes with its end only, and the view says
+// in words that the start is missing. A full activity lane drops its oldest
+// activity with no resync (`events.rs`), so a live tail can still have a gap
+// that no `send_open_part` repairs; the row of the part has the whole text.
 //
 // #459, issue 5 (d): the marks. After the header and the first page, the
 // view reads the room events of its room (`read_room_events`, the newest
