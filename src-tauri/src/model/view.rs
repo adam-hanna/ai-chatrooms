@@ -720,7 +720,24 @@ pub struct ActivityEvent {
     pub ok: Option<bool>,
     /// The stop reason of `TurnCompleted`.
     pub stop: Option<StopReason>,
+    /// #493: `text` is the text of the open part from its start, up to the
+    /// last activity before this one. It repeats that text: a reader puts it
+    /// in the place of the live text that it has. Only `send_open_part` gives
+    /// it (`docs/design-agent-view.md`, section 4.2).
+    #[serde(default)]
+    pub whole: bool,
+    /// #493: with `whole`, the count of the first characters of the part
+    /// that are not in `text` (UTF-16 code units, as a string of the UI counts
+    /// them). The core sends at most the last [`OPEN_PART_MAX_BYTES`] of a
+    /// part. Absent: `text` is the part from its start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional, type = "number"))]
+    pub skipped: Option<u32>,
 }
+
+/// #493: the most bytes of the text of an activity with `whole`. The view
+/// keeps at most this many characters of live text (`LIVE_LIMIT`).
+pub const OPEN_PART_MAX_BYTES: usize = 256 * 1024;
 
 /// Is the CLI of a provider installed?
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -1236,7 +1236,7 @@ async fn a_silent_cli_gives_timeout_and_is_stopped() {
     // Long enough for the `initialize` reply of the fake on a loaded
     // machine, so that `silent_mcp` waits at `mcp_status`.
     let limits = Limits {
-        control: fake_time(Duration::from_secs(2), 4),
+        control: fake_time(Duration::from_secs(4), 2),
         ..Limits::default()
     };
     for scenario in ["silent_init", "silent_mcp"] {
@@ -1315,7 +1315,7 @@ async fn the_deadline_of_start_keeps_the_specific_error() {
     // The deadline is far shorter than the step limits (30 s), and long
     // enough for the first replies of the fake on a loaded machine.
     let limits = Limits {
-        open: fake_time(Duration::from_secs(2), 4),
+        open: fake_time(Duration::from_secs(4), 2),
         bus_poll: Duration::from_millis(50),
         ..Limits::default()
     };
@@ -1824,8 +1824,11 @@ async fn a_long_stderr_line_is_cut() {
 async fn a_silent_turn_gets_one_warning_and_is_not_stopped() {
     // `lost_line` is short too: a timer that stops a turn with no lost line
     // fails this test (review round 2 of PR #125, P1-1).
+    // `lost_result` must print its first lines before the warning, so the
+    // silence is long enough for a loaded machine (issue #496).
+    let silence = fake_time(Duration::from_millis(1500), 2);
     let limits = Limits {
-        silence_warning: fake_time(Duration::from_millis(300), 10),
+        silence_warning: silence,
         lost_line: Duration::from_millis(100),
         ..Limits::default()
     };
@@ -1861,7 +1864,7 @@ async fn a_silent_turn_gets_one_warning_and_is_not_stopped() {
             "{scenario}: {got:?}"
         );
         // One warning only, the turn still runs, and the process lives.
-        let more = tokio::time::timeout(Duration::from_millis(900), events.recv()).await;
+        let more = tokio::time::timeout(silence + Duration::from_millis(600), events.recv()).await;
         assert!(more.is_err(), "{scenario}: {more:?}");
         assert_eq!(platform::check(&child), IdentityCheck::Same, "{scenario}");
         assert!(matches!(
@@ -2252,7 +2255,7 @@ async fn a_broken_stdin_at_a_prompt_gives_exited() {
 
 /// The session ends at the exit of the process, not at the end of stdout: a
 /// process that the CLI started keeps a copy of stdout and stderr (review of
-/// PR #125, P2-1). The orphan sleeps 3 s; the events come well before. The
+/// PR #125, P2-1). The orphan sleeps 8 s; the events come well before. The
 /// fake records the pid of the orphan as the system knows it: on Windows a
 /// pid of the shell of Git for Windows can be the pid of another process
 /// (issue #456).
@@ -2264,7 +2267,7 @@ async fn the_exit_ends_the_session_also_when_an_orphan_holds_stdout() {
     let begin = std::time::Instant::now();
     let got = until(&mut events, is_exited).await;
     assert!(
-        begin.elapsed() < Duration::from_millis(1800),
+        begin.elapsed() < Duration::from_secs(6),
         "{:?}",
         begin.elapsed()
     );
@@ -2694,8 +2697,18 @@ async fn after_a_dropped_call_only_shutdown_is_valid_and_it_stops_the_process() 
     let rig = Rig::new().await;
     let (mut driver, mut events) = rig.driver("silent_init").await;
     let config = cfg(&rig.work());
-    let dropped = tokio::time::timeout(Duration::from_millis(300), driver.start(&config)).await;
-    assert!(dropped.is_err(), "the start must still wait");
+    // Drop the start when the fake got the first request, not after a fixed
+    // time: a loaded machine can need longer for the spawn (issue #496).
+    tokio::select! {
+        result = driver.start(&config) => panic!("the start must still wait: {result:?}"),
+        () = async {
+            let deadline = std::time::Instant::now() + WAIT;
+            while rig.stdin_lines().is_empty() {
+                assert!(std::time::Instant::now() < deadline, "no request");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        } => {}
+    }
     let child = rig.live_child();
     assert!(matches!(
         driver.prompt(input("i1", "hello")).await,

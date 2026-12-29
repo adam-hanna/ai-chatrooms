@@ -66,6 +66,7 @@ import {
   revokeApprovalRule,
   roomTemplate,
   saveTemplate,
+  sendOpenPart,
   sendTestNotification,
   setAgentDefaults,
   setApiKeyFallback,
@@ -278,6 +279,7 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
   await readTurn("m1", "t1", null);
   await readTurn("m1", "t1", 4);
   await readTurnRow("m1", "t1", 2);
+  await sendOpenPart("m1");
   // The updater (docs/design-updater.md, section 4.2).
   await getUpdateStatus();
   await checkForUpdate();
@@ -352,6 +354,7 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
     { cmd: "read_turn", args: { memberId: "m1", turnId: "t1", afterIdx: null } },
     { cmd: "read_turn", args: { memberId: "m1", turnId: "t1", afterIdx: 4 } },
     { cmd: "read_turn_row", args: { memberId: "m1", turnId: "t1", idx: 2 } },
+    { cmd: "send_open_part", args: { memberId: "m1" } },
     { cmd: "get_update_status", args: {} },
     { cmd: "check_for_update", args: {} },
     { cmd: "start_update", args: {} },

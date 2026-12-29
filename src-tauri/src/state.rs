@@ -56,11 +56,21 @@ pub const CORE_SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 
 /// The time of the shutdown that the steps after the supervisor keep: the
 /// stop of the bus, of the hub and of the store.
-const SHUTDOWN_RESERVE: Duration = Duration::from_millis(500);
+pub const SHUTDOWN_RESERVE: Duration = Duration::from_millis(500);
 
 /// The time of the shutdown that the close of the store keeps: the wait for
 /// the tasks of the core ends this early.
-const STORE_RESERVE: Duration = Duration::from_millis(200);
+pub const STORE_RESERVE: Duration = Duration::from_millis(200);
+
+/// What [`Core::shutdown`] did. The app ignores it; a test reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShutdownReport {
+    /// Each step ended in its time.
+    pub in_time: bool,
+    /// The time to the limit of the shutdown when the close of the store
+    /// started: at least about [`STORE_RESERVE`] (issue #488).
+    pub store_time_left: Duration,
+}
 
 /// The limit of the wait for the startup scan of the supervisor manager.
 const SUPERVISOR_SCAN_LIMIT: Duration = Duration::from_secs(10);
@@ -96,7 +106,7 @@ pub struct Core {
     weak: WeakCoreToken,
     /// `true` when [`Core::shutdown`] is done. The lock makes a second call
     /// wait for the first one.
-    shut_down: tokio::sync::Mutex<bool>,
+    shut_down: tokio::sync::Mutex<Option<ShutdownReport>>,
     /// The single-instance lock of the data directory (`instance.rs`).
     /// `abort` releases it, as the end of the process does. `shutdown`
     /// releases it only when each step ended in time.
@@ -775,7 +785,7 @@ impl Core {
                 own: Some(parts.token),
                 liveness: Some(parts.liveness),
             }),
-            shut_down: tokio::sync::Mutex::new(false),
+            shut_down: tokio::sync::Mutex::new(None),
             instance: std::sync::Mutex::new(None),
             focus: std::sync::Mutex::new(None),
             data_dir: parts.data_dir,
@@ -794,8 +804,9 @@ impl Core {
     ///    closes (SQLite merges the WAL file).
     ///
     /// A step that does not end in the time that is left is given up, and the
-    /// next step runs. It is safe to call two times: the second call returns
-    /// when the first one is done.
+    /// next step runs. A close of the store that was given up goes on until the
+    /// process ends (issue #488). It is safe to call two times: the second call returns
+    /// when the first one is done, with the same report.
     ///
     /// Before step 1, the focus server stops and its file goes: a second
     /// start of the app now gets no answer and shows a status. After step 3,
@@ -804,10 +815,10 @@ impl Core {
     /// can still use the data directory, so the lock stays until `abort`, a
     /// drop of the core or the end of the process. The app exits directly after the shutdown,
     /// so this costs nothing (issue #167).
-    pub async fn shutdown(&self) {
+    pub async fn shutdown(&self) -> ShutdownReport {
         let mut done = self.shut_down.lock().await;
-        if *done {
-            return;
+        if let Some(report) = *done {
+            return report;
         }
         let deadline = Instant::now() + CORE_SHUTDOWN_LIMIT;
         let reserve = deadline.checked_sub(SHUTDOWN_RESERVE).unwrap_or(deadline);
@@ -878,14 +889,37 @@ impl Core {
                 }
             }
         }
-        if tokio::time::timeout_at(deadline, self.store.close())
-            .await
-            .is_err()
-        {
-            tracing::warn!("the store did not close in time");
-            in_time = false;
-        } else {
-            tracing::info!("the store is closed");
+        // A task of its own, so that a close that is given up goes on: the
+        // last merge of the WAL file can take longer than the time that is
+        // left on a slow disk (issue #488). No data depends on it. When the
+        // process ends first, the next start reads the WAL file.
+        let store = self.store.clone();
+        let begin = Instant::now();
+        let store_time_left = deadline.saturating_duration_since(begin);
+        let closing = tokio::spawn(async move {
+            store.close().await;
+            if Instant::now() > deadline {
+                // The shutdown gave up the wait: this line tells if the close
+                // ended before the process.
+                tracing::info!(
+                    took_ms = begin.elapsed().as_millis(),
+                    "the store is closed, after the limit of the shutdown"
+                );
+            }
+        });
+        match tokio::time::timeout_at(deadline, closing).await {
+            Ok(Ok(())) => tracing::info!("the store is closed"),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "the close of the store failed");
+                in_time = false;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    left_ms = store_time_left.as_millis(),
+                    "the store did not close in time; the close goes on"
+                );
+                in_time = false;
+            }
         }
         if in_time {
             self.release_instance();
@@ -894,7 +928,12 @@ impl Core {
                 "a shutdown step did not end in time: the data directory stays locked until the core is dropped or the process ends"
             );
         }
-        *done = true;
+        let report = ShutdownReport {
+            in_time,
+            store_time_left,
+        };
+        *done = Some(report);
+        report
     }
 
     /// Stops the focus server and removes its file (`instance.rs`). The lock

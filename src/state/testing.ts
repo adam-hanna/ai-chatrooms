@@ -127,6 +127,7 @@ export function activity(
     tool: null,
     ok: null,
     stop: null,
+    whole: false,
     ...change,
   };
 }
