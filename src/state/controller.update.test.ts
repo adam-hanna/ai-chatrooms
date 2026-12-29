@@ -1,0 +1,101 @@
+// The state of the updater in the UI state (docs/design-updater.md, sections
+// 4.1 and 4.2): the reducer keeps the full `UpdateStatus`, the controller
+// reads it after the start of the core, and `update://changed` replaces it.
+
+import { afterEach, describe, expect, test } from "vitest";
+import type { UpdateStatus } from "../bindings/UpdateStatus";
+import type { CoreEvent } from "../core/events";
+import { createCoreController } from "./controller";
+import { FakeCore, INFO, UPDATE_STATUS } from "./fakeCore";
+import { initialState, reduce } from "./reducer";
+import { flushPromises } from "./testing";
+
+const flush = flushPromises;
+let stops: (() => void)[] = [];
+
+afterEach(() => {
+  for (const stop of stops) {
+    stop();
+  }
+  stops = [];
+});
+
+const DOWNLOADING: UpdateStatus = {
+  ...UPDATE_STATUS,
+  configured: true,
+  offer: {
+    version: "0.3.0",
+    date: null,
+    notes: null,
+    action: { kind: "install" },
+    skipped: false,
+  },
+  phase: { kind: "downloading", done: 12, total: 90 },
+};
+
+function updateChanged(status: UpdateStatus): CoreEvent {
+  return { name: "update://changed", payload: status };
+}
+
+describe("the reducer", () => {
+  test("the state of the updater is null until the first value", () => {
+    expect(initialState.update).toBeNull();
+  });
+
+  test("a read and the event each replace the whole state", () => {
+    const read = reduce(initialState, { type: "update", status: UPDATE_STATUS });
+    expect(read.update).toEqual(UPDATE_STATUS);
+    const event = reduce(read, { type: "event", event: updateChanged(DOWNLOADING) });
+    expect(event.update).toEqual(DOWNLOADING);
+    // Nothing else changes.
+    expect({ ...event, update: null }).toEqual(initialState);
+  });
+});
+
+describe("the controller", () => {
+  test("reads the state after the start of the core, not before", async () => {
+    const core = new FakeCore();
+    const controller = createCoreController(core.api);
+    stops.push(controller.start());
+    core.listen();
+    await flush();
+    expect(core.log).not.toContain("getUpdateStatus");
+    core.resolve("appInfo", INFO);
+    await flush();
+    expect(core.log.filter((step) => step === "getUpdateStatus")).toHaveLength(1);
+    expect(controller.getState().update).toEqual(UPDATE_STATUS);
+  });
+
+  test("an event during the read wins over the result of the read", async () => {
+    const core = new FakeCore();
+    core.manual("getUpdateStatus");
+    const controller = createCoreController(core.api);
+    stops.push(controller.start());
+    core.listen();
+    await flush();
+    core.resolve("appInfo", INFO);
+    await flush();
+    core.emit(updateChanged(DOWNLOADING));
+    core.resolve("getUpdateStatus", UPDATE_STATUS);
+    await flush();
+    expect(controller.getState().update).toEqual(DOWNLOADING);
+  });
+
+  test("a failed read changes nothing, and the next event gives the state", async () => {
+    const core = new FakeCore();
+    core.manual("getUpdateStatus");
+    const controller = createCoreController(core.api);
+    stops.push(controller.start());
+    core.listen();
+    await flush();
+    core.resolve("appInfo", INFO);
+    await flush();
+    core.reject("getUpdateStatus", { kind: "internal", message: "no" });
+    await flush();
+    const state = controller.getState();
+    expect(state.update).toBeNull();
+    expect(Object.values(state.readErrors).every((error) => error === null)).toBe(true);
+    core.emit(updateChanged(UPDATE_STATUS));
+    expect(controller.getState().update).toEqual(UPDATE_STATUS);
+  });
+});

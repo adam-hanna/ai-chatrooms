@@ -33,7 +33,7 @@ use ai_chatrooms::error::ErrorKind;
 use ai_chatrooms::events::{
     APPROVAL_CHANGED, CORE_READY, CORE_RESYNC, EventSink, MEMBER_ACTIVITY, MEMBER_CHANGED,
     MESSAGE_APPENDED, PROVIDERS_CHANGED, ROOM_CHANGED, ROOM_DELETED, ROOM_EVENT, TauriSink,
-    UiEvent,
+    UPDATE_CHANGED, UiEvent,
 };
 use ai_chatrooms::hub::{
     HUB_CHANNEL_CAPACITY, HubCommand, HubError, HubHandle, PostOrigin, SupervisorLink, spawn_hub,
@@ -1034,7 +1034,47 @@ fn valid_args(command: &str) -> Value {
         "read_turn" => json!({ "memberId": REVIEWER, "turnId": "t1", "afterIdx": null }),
         // #490 (`docs/design-agent-view.md`, section 4.6).
         "read_turn_row" => json!({ "memberId": REVIEWER, "turnId": "t1", "idx": 0 }),
+        // The updater (`docs/design-updater.md`, section 4.2).
+        "cancel_update"
+        | "check_for_update"
+        | "delete_database_copies"
+        | "dismiss_update_result"
+        | "get_update_status"
+        | "open_release_page"
+        | "start_update" => json!({}),
+        "confirm_update" => json!({ "when": "now" }),
+        "set_update_settings" => json!({ "autoCheck": true }),
+        "skip_update" => json!({ "version": "0.3.0" }),
         other => panic!("give the arguments of the new command {other} in valid_args"),
+    }
+}
+
+/// The updater (`docs/design-updater.md`, section 4): the commands that do
+/// not wait for the core. The update service is Tauri state of its own and
+/// works also when the core did not start or stopped. Issue U1: each of
+/// them but `get_update_status` is a stub that answers `internal`.
+const UPDATE_COMMANDS_WITHOUT_CORE: &[&str] = &[
+    "cancel_update",
+    "check_for_update",
+    "confirm_update",
+    "dismiss_update_result",
+    "get_update_status",
+    "open_release_page",
+    "skip_update",
+    "start_update",
+];
+
+/// Checks the answer of a command of [`UPDATE_COMMANDS_WITHOUT_CORE`] when
+/// the core did not start: a status, or the error of a stub (issue U1).
+fn assert_update_answer_without_core(name: &str, answer: Result<Value, Value>) {
+    match answer {
+        Ok(status) => {
+            assert_eq!(name, "get_update_status", "{name}: {status}");
+            assert_command_result(name, &status);
+            // The switch cannot be read with no core: no request.
+            assert_eq!(status["autoCheck"], false, "{status}");
+        }
+        Err(error) => assert_eq!(error_kind(&error), "internal", "{name}: {error}"),
     }
 }
 
@@ -1128,6 +1168,74 @@ fn app_info_returns_a_startup_error_when_the_store_does_not_open() {
     let error = invoke(&window, "app_info").unwrap_err();
     assert_eq!(error["kind"], "startup");
     assert!(error["message"].as_str().unwrap().contains("did not start"));
+}
+
+/// The updater, issue U1 (`docs/design-updater.md`, sections 3, 4.2 and
+/// 5.2): the status says that the build is not configured, the switch is
+/// real and sends `update://changed`, and each other command is a stub that
+/// answers `internal` ("not implemented"). No command sends a request.
+#[test]
+fn the_update_commands_give_the_status_the_switch_and_the_stubs() {
+    let early = Unstarted::new();
+    let data_dir = tempfile::tempdir().unwrap();
+    let changed = listen(&early, UPDATE_CHANGED);
+    let (app, window) = early.into_app();
+
+    // Before the start of the core: a status, with the switch off.
+    let before = invoke(&window, "get_update_status").unwrap();
+    assert_update_answer_without_core("get_update_status", Ok(before));
+
+    tauri::async_runtime::block_on(state::start_in(
+        app.handle(),
+        data_dir.path(),
+        ProviderOptions::for_fake_providers(BTreeMap::new(), &[]),
+    ));
+
+    let status = invoke(&window, "get_update_status").unwrap();
+    assert_command_result("get_update_status", &status);
+    assert_eq!(
+        status,
+        json!({
+            "currentVersion": app.package_info().version.to_string(),
+            "configured": false,
+            "autoCheck": ai_chatrooms::model::DEFAULT_UPDATE_AUTO_CHECK,
+            "lastCheck": null,
+            "offer": null,
+            "phase": { "kind": "idle" },
+            "error": null,
+            "lastInstall": null,
+        })
+    );
+
+    for on in [false, true, false] {
+        assert_eq!(
+            invoke_with(&window, "set_update_settings", json!({ "autoCheck": on })),
+            Ok(Value::Null)
+        );
+        let event = changed.recv_timeout(LIMIT).unwrap();
+        assert_ts(&event, &event_payload_types()[UPDATE_CHANGED]);
+        assert_eq!(event["autoCheck"], on, "{event}");
+        let read = invoke(&window, "get_update_status").unwrap();
+        assert_eq!(read, event);
+    }
+
+    for name in UPDATE_COMMANDS_WITHOUT_CORE
+        .iter()
+        .copied()
+        .filter(|name| *name != "get_update_status")
+        .chain(["delete_database_copies"])
+    {
+        let error = invoke_with(&window, name, valid_args(name)).unwrap_err();
+        assert_eq!(error_kind(&error), "internal", "{name}: {error}");
+        assert!(
+            error["message"]
+                .as_str()
+                .unwrap()
+                .contains("not implemented"),
+            "{name}: {error}"
+        );
+    }
+    assert!(changed.try_recv().is_err(), "a stub sent update://changed");
 }
 
 #[test]
@@ -1246,6 +1354,10 @@ fn only_the_main_window_can_call_an_app_command() {
                 "window {}, {name}: {error}",
                 other.label()
             );
+        }
+        if UPDATE_COMMANDS_WITHOUT_CORE.contains(name) {
+            assert_update_answer_without_core(name, invoke_with(&main, name, valid_args(name)));
+            continue;
         }
         let error = invoke_with(&main, name, valid_args(name)).unwrap_err();
         assert_eq!(
@@ -1721,6 +1833,10 @@ fn each_command_rejects_with_startup_when_the_startup_failed() {
     let window = main_window(&app);
     app.state::<CoreState>().set_failed("the disk is full");
     for name in commands::COMMAND_NAMES {
+        if UPDATE_COMMANDS_WITHOUT_CORE.contains(name) {
+            assert_update_answer_without_core(name, invoke_with(&window, name, valid_args(name)));
+            continue;
+        }
         let error = invoke_with(&window, name, valid_args(name)).unwrap_err();
         assert_eq!(error_kind(&error), "startup", "{name}: {error}");
         assert!(

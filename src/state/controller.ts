@@ -94,6 +94,7 @@ import type { RoomSummary } from "../bindings/RoomSummary";
 import type { RoomTemplate } from "../bindings/RoomTemplate";
 import type { SessionOption } from "../bindings/SessionOption";
 import type { TemplateSummary } from "../bindings/TemplateSummary";
+import type { UpdateStatus } from "../bindings/UpdateStatus";
 import type { WorktreeStatus } from "../bindings/WorktreeStatus";
 import { CoreError, toCoreError } from "../core/errors";
 import type { CoreEvent } from "../core/events";
@@ -188,6 +189,8 @@ export type CoreApi = {
   // Issue #370 (docs/design-m4.md, section 20.5).
   getRepoTrust(path: string): Promise<RepoTrustInfo>;
   setRepoTrust(path: string, trusted: boolean): Promise<RepoTrustInfo>;
+  /** The updater (docs/design-updater.md, section 4.2). */
+  getUpdateStatus(): Promise<UpdateStatus>;
 };
 
 /** The actions of the user. Each one rejects with a `CoreError`. */
@@ -384,6 +387,8 @@ function domainOf(event: CoreEvent): Domain | null {
   switch (event.name) {
     case "core://ready":
     case "core://resync":
+    // The full state of the updater: the newest event wins.
+    case "update://changed":
       return null;
     case "approval://changed":
       return "approvals";
@@ -431,6 +436,8 @@ export function createCoreController(
   /** The token of the `start` call whose listeners exist. `null`: no reads start by themselves. */
   let live: object | null = null;
   let readingMessages: string | null = null;
+  /** The count of `update://changed` events. A read of the status drops its result when it changed. */
+  let updateEvents = 0;
   let readingOlder: Promise<void> | null = null;
   /** Goes up at each snapshot of the room. A messages read of an older epoch is dropped. */
   let roomEpoch = 0;
@@ -715,6 +722,9 @@ export function createCoreController(
       void resync();
       return;
     }
+    if (event.name === "update://changed") {
+      updateEvents += 1;
+    }
     const domain = domainOf(event);
     if (domain === null) {
       dispatch({ type: "event", event });
@@ -723,6 +733,25 @@ export function createCoreController(
     const index = gates[domain].mark();
     if (gates[domain].pass(event)) {
       applyEvent(index, event);
+    }
+  }
+
+  /**
+   * Reads the state of the updater (docs/design-updater.md, section 4.2).
+   * An `update://changed` that arrives during the read is newer, so the
+   * result is then dropped. A failed read changes nothing: the next event
+   * gives the state.
+   */
+  async function readUpdateStatus(): Promise<void> {
+    const seen = updateEvents;
+    try {
+      const status = await api.getUpdateStatus();
+      if (updateEvents === seen) {
+        dispatch({ type: "update", status });
+      }
+    } catch {
+      // The status is not a part with a read error: the settings group shows
+      // the state that the next event gives.
     }
   }
 
@@ -1231,7 +1260,14 @@ export function createCoreController(
         }
         live = token;
         api.appInfo().then(
-          (info) => dispatch({ type: "core", core: { state: "ready", info } }),
+          (info) => {
+            dispatch({ type: "core", core: { state: "ready", info } });
+            // After the start of the core, so that the status has the
+            // stored switch.
+            if (!stopped) {
+              void readUpdateStatus();
+            }
+          },
           (reason: unknown) =>
             dispatch({ type: "core", core: { state: "failed", error: toCoreError(reason) } }),
         );

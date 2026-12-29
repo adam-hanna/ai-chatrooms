@@ -25,6 +25,7 @@ import {
   getRoom,
   getRoomDefaults,
   getTemplate,
+  getUpdateStatus,
   inspectRepo,
   listApprovalRules,
   listApprovals,
@@ -124,6 +125,8 @@ export const coreApi: CoreApi = {
   // Issue #370 (docs/design-m4.md, section 20.5).
   getRepoTrust,
   setRepoTrust,
+  // The updater (docs/design-updater.md, section 4.2).
+  getUpdateStatus,
 };
 
 /**

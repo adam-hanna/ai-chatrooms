@@ -846,6 +846,21 @@ pub struct DataInfo {
     pub database_path: String,
     pub log_dir: String,
     pub database_bytes: u64,
+    /// The database copies that the updater made, newest first
+    /// (`docs/design-updater.md`, section 8.3).
+    #[serde(default)]
+    pub copies: Vec<DatabaseCopy>,
+}
+
+/// One database copy (`docs/design-updater.md`, sections 8.2 and 8.3). The
+/// version of the binary that made it is its target version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseCopy {
+    pub target_version: String,
+    pub made_at: UnixMillis,
+    pub bytes: u64,
 }
 
 /// The format of a room export (`docs/design-m4.md`, section 8).

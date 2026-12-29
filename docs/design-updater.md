@@ -2,7 +2,7 @@
 
 The app tells the user when a new release exists. One button downloads it, installs it and starts the app again. The owner chose this on 28 December 2026 (option (B) of `docs/design-m4.md`, section 11.4) for the release `v0.2.0`.
 
-Status: a proposal. Nothing of sections 3 to 13 is built. Section 15 has the decisions that wait for the owner. Section 16 has the issues. The code blocks are the contract between these issues: change one only together with this document.
+Status: a proposal. Issue U1 (#504) put the contracts of section 4 in the code, with stubs, and the switch of section 5.2. Nothing else of sections 3 to 13 is built. Section 15 has the decisions that wait for the owner. Section 16 has the issues. The code blocks are the contract between these issues: change one only together with this document.
 
 `vibe-code` (`app/src-tauri/src/update.rs`, commit `1cf7236`) is the starting point. Section 14 lists what is different here.
 
@@ -174,6 +174,7 @@ src-tauri/src/
     place.rs     The package type, the place of the app, and the action (pure rules).
     source.rs    UpdateSource, and its implementation with the plugin. The only file that names the plugin.
     record.rs    update.json: what the last install did.
+  model/update.rs  The types of the UI boundary (section 4.1). The hub answers with `WorkingMember`, and the hub imports only `model` and `store`.
   store/copy.rs  The database copy (section 8).
   commands/update.rs
 ```
@@ -196,9 +197,32 @@ pub trait UpdateSource: Send + Sync {
 /// Stops the core and starts the app again. The app gives the real one.
 #[async_trait]
 pub trait AppLife: Send + Sync {
-    async fn stop_core(&self) -> Result<(), StopError>;   // section 7.2, step 4
+    async fn stop_core(&self) -> Result<(), StopError>;   // section 7.2, steps 3 and 4
     fn restart(&self);
 }
+
+// The types of the traits (U1, `update/mod.rs`). No Tauri type.
+pub struct Release { pub version: String, pub date: Option<String>, pub notes: Option<String> }
+pub struct Package { /* the bytes; Debug shows the size only */ }   // Package::new, len, into_bytes
+pub type ProgressFn = Box<dyn FnMut(u64, Option<u64>) + Send>;   // (bytes so far, total)
+pub enum UpdateError { NotConfigured, Off, Check(String), Download(String), TooLarge { limit: u64 },
+    Signature(String), Install(String), PreviousAppNotRestored { path: String }, NotImplemented(&'static str) }
+pub enum StopError { ShutdownLate, WatchdogLate, ChildrenAlive { count: usize }, Other(String),
+    NotImplemented(&'static str) }
+```
+
+The other contracts of U1, each a stub until the issue in brackets builds it:
+
+```rust
+// process/manager.rs (U5)
+pub async fn end_watchdog(&self, limit: Duration) -> Result<(), ProcessError>;
+// process/platform/unix.rs and windows.rs (U3); a stub gives `ErrorKind::Unsupported`
+pub fn can_write(path: &Path) -> std::io::Result<bool>;      // Ok(false): the system refuses
+pub fn start_app_image(path: &Path) -> std::io::Result<()>;  // Windows: always Unsupported
+// store/copy.rs (U2); U2 owns this file and `commands/data.rs`, so it can change them
+pub const BACKUPS_DIR: &str = "backups";
+pub fn list_copies(data_dir: &Path) -> StoreResult<Vec<DatabaseCopy>>;
+pub fn delete_copies(data_dir: &Path) -> StoreResult<()>;
 ```
 
 `UpdateService` is Tauri state of its own, next to `CoreState`: it must work after the core stopped. It starts after `core://ready`. When the start of the core failed, it does not start. (An app that cannot open its database can then not offer an update. The README names the release page for this case.)
@@ -248,8 +272,14 @@ pub enum UpdatePhase {
     Broken { text: String },                   // the app could not be put back (section 7.2)
 }
 
-pub struct WorkingMember { pub room: String, pub member: String, pub state: MemberState }
+pub struct WorkingMember { pub room: String, pub member: String, pub state: MemberState }   // the names of the room and the member
+
+pub enum InstallResult { Updated { from: String, to: String }, Failed { from: String, to: String, text: String } }
+pub struct UpdateCheck { pub at: UnixMillis, pub ok: bool }
+pub enum ConfirmWhen { Now, WhenIdle }      // the argument of confirm_update: "now" | "when_idle"
 ```
+
+Each enum with data has `serde(tag = "kind")`: for example `{ "kind": "open_page", "reason": "deb_package" }` and `{ "kind": "downloading", "done": 12, "total": null }`. `UpdateStatus::idle(current_version, configured, auto_check)` gives the status with no check, no offer and no error.
 
 `DataInfo` (`model/view.rs`, section 8.3) gets one field:
 
@@ -276,10 +306,12 @@ pub struct DatabaseCopy { pub target_version: String, pub made_at: UnixMillis, p
 | `skip_update(version)` | Hides the notice for this version |
 | `dismiss_update_result()` | Removes `last_install` and `error` |
 | `open_release_page()` | Opens a constant URL with the opener plugin. No URL comes from the UI or from `latest.json` |
-| `set_update_settings(auto_check: bool)` | The switch (section 5.2) |
+| `set_update_settings(auto_check: bool)` | The switch (section 5.2). It keeps the skipped version and sends `update://changed` |
 | `delete_database_copies()` | Deletes each database copy (section 8.3). It takes no name and no path |
 
 `get_data_info` keeps its name and gives the new field.
+
+U1 builds `get_update_status` and `set_update_settings`. `get_update_status` gives `configured` from `plugins.updater` in `tauri.conf.json`, and `auto_check` from the store; with no core, or when the read fails, `auto_check` is `false` (the switch cannot be read). Each other command answers `internal` with "not implemented" until U5 (U2 for `delete_database_copies`). The commands of this table but `set_update_settings` and `delete_database_copies` do not wait for the core.
 
 Event: `update://changed` with the full `UpdateStatus`, sent with `AppHandle::emit` and not through `EventSink`: it must also work while the core stops. At most 4 progress events in a second.
 
@@ -299,7 +331,7 @@ No bus tool gives an agent access to the updater.
 
 ### 5.2 The switch
 
-"Check for updates", on by default (decision D7). It is in `app_meta`, key `settings.updates`: `{ "autoCheck": true, "skippedVersion": null }`.
+"Check for updates", on by default (decision D7). It is in `app_meta`, key `settings.updates`: `{ "autoCheck": true, "skippedVersion": null }`. The default is in one place, `model::DEFAULT_UPDATE_AUTO_CHECK`. A missing key or field gives the default. A value that does not parse gives `UpdateSettings::OFF` (the switch off), with a warning that names only the key.
 
 Off means that the app sends no request at all: the schedule stops, a running check or download ends, and `check_for_update` and `start_update` are refused. The button "Release page" still works: it opens the browser. The service reads the switch before each request, not only at the start. When the switch cannot be read, the app sends no request.
 
@@ -432,9 +464,11 @@ A new flag in the hub, in memory only. The hub handles its commands one after th
 HubCommand::SetUpdateHold { on: bool, reply: Reply<Vec<WorkingMember>> }
 // model/enums.rs
 HoldReason::AppUpdate    // "app_update"
-// state.rs: one value that the commands and the bus tools read
-pub struct UpdateHold(Arc<AtomicBool>);
+// state.rs: one value; Tauri state of the app (lib.rs), next to CoreState
+pub struct UpdateHold(Arc<AtomicBool>);   // Clone, Default; is_on(), set(on)
 ```
+
+The commands of the table below read `State<'_, UpdateHold>`. The moderator tools `compact` and `restart` go through `HubCommand::ModeratorControl`, so the hub refuses them by its own flag: `bus_mcp` needs no `UpdateHold`.
 
 The service sets `UpdateHold` before it sends `SetUpdateHold { on: true }`, and clears it after `SetUpdateHold { on: false }`.
 

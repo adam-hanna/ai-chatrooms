@@ -824,6 +824,8 @@ async function runSwitches(
     deleteRoom: unused,
     getRepoTrust: unused,
     setRepoTrust: unused,
+    // The updater: a failed read changes nothing.
+    getUpdateStatus: unused,
   };
 
   /** The core sends an event, or loses it (with a resync later) when `lossy`. */

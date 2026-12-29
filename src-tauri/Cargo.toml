@@ -80,6 +80,13 @@ tauri = { version = "~2.13.0", features = [] }
 tauri-plugin-dialog = "~2.9.0"
 tauri-plugin-notification = "~2.8.1"
 tauri-plugin-opener = "~2.7.3"
+# The in-app updater (docs/design-updater.md, section 3). Do not go below
+# 2.14.0: 2.13.2 made the macOS install safe, and 2.14.0 checks the signature
+# again in `install`. The 3.0 versions are alpha. Only `update/source.rs`
+# (issue U3) may name it, and the core registers no plugin of it until then.
+# The webview gets no permission of it (capabilities/main.json). The default
+# features: rustls, the system proxy, and the `.tar.gz` of macOS.
+tauri-plugin-updater = "~2.14.1"
 thiserror = "2.0.17"
 tokio = { version = "1.54.1", features = [
   "fs",
