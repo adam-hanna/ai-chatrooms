@@ -2,7 +2,7 @@
 
 This document fixes the contracts for the epic #486: a phone app for Android and iPhone that controls the desktop app, and the part of the desktop app that lets a phone in ("remote access"). It adds to `docs/design.md`, to the designs of M2 to M5 and to `docs/design-agent-view.md`. They stay valid where this document does not change them. Section 22 names each earlier rule that changes.
 
-The issue drafts are in `docs/design-phone-issues.md`. The app is part of `v0.2.0`.
+The issue drafts are in `docs/design-phone-issues.md`. The app is part of `v0.2.0`. The same release has the wider "Always allow" rule (#499) and the room switch "Full auto for every agent" (#500). Section 16.2 and 16.3 say what they mean for the phone.
 
 Rules for a reader who builds from this document:
 
@@ -201,11 +201,11 @@ The tests that force a decision (`src-tauri/tests/remote_surface.rs`):
 | Command | Tells | Asks again on the phone (section 16) |
 | --- | --- | --- |
 | `add_member` | `member://changed`, `room://changed` | When the preset is Full auto |
-| `answer_approval` | `approval://changed` | When the answer is "Always allow" |
+| `answer_approval` | `approval://changed` | When the answer is "Always allow", with each choice of #499 |
 | `answer_close` | `room://changed` | No |
 | `compact_member` | `member://changed` | No |
 | `continue_message` | `message://appended`, `room://changed` | No |
-| `create_room` | `room://changed` | When an agent has Full auto |
+| `create_room` | `room://changed` | When an agent has Full auto, or the switch of #500 is on |
 | `decide_message` | `message://appended`, `room://changed` | No |
 | `delete_room` | `room://deleted` | Always |
 | `delete_template` | Data (`templates`) | No (the dialog of today) |
@@ -228,7 +228,7 @@ The tests that force a decision (`src-tauri/tests/remote_surface.rs`):
 | `set_room_state` | `room://changed` | No |
 | `start_fresh` | `member://changed` | No (the dialog of today) |
 | `stop_turn` | `member://changed` | No |
-| `update_room` | `room://changed` | No |
+| `update_room` | `room://changed` | No. When #500 puts its switch here: when it turns the switch on |
 
 The issue that writes the table checks the column "Tells" against the code of each command, and corrects this table in its PR where it is wrong.
 
@@ -259,7 +259,8 @@ The issue that writes the table checks the column "Tells" against the code of ea
 | `get_remote_access`, `set_remote_access`, `begin_pairing`, `cancel_pairing`, `revoke_phone` | Only at the computer. A phone cannot let in another phone, remove one, or change the remote settings. It can remove only itself (the frame `Unpair`) |
 | `list_folders` | Allowed, a read (section 15) |
 | The commands of the in-app update (#485) | Only at the computer: a check, an install and a restart. After an update, the OS can ask a question at the computer (section 9.5), and nobody is there to answer. The design of #485 names the commands; the test of section 5.1 forces the entries in the PR that merges second |
-| The wide rule of #499 | No new command is expected: it is an answer of `answer_approval`. The phone asks again for each "Always allow", and shows the words of the rule |
+| The wide rule of #499 | No new command is expected: the choice is a part of the answer in `answer_approval` (section 16.2) |
+| The switch of #500 | Allowed. The phone asks again when it turns the switch on, not when it turns it off (section 16.3). The issue #500 chooses the command |
 
 No command answers a pairing question (section 8.2).
 
@@ -580,7 +581,7 @@ The setting "Keep the computer awake" has three values: "While agents work" (def
 | Screen | On the phone |
 | --- | --- |
 | Sidebar | The first page: the list of rooms, with New room, Templates, Settings, and the approvals of all rooms as a bar at the top |
-| Room | A full page with a back button, the name and the state. The room actions go into a menu |
+| Room | A full page with a back button, the name, the state, and "Full auto" when the switch of #500 is on (section 16.3). The room actions go into a menu |
 | Switch Chat, Agents | Stays under the header. Members becomes a third button, because the right column has no place |
 | Timeline | Full width. The filters open as a sheet. The banners of the gate stay |
 | Composer | At the bottom, up to 6 lines, then it scrolls. The recipients and "urgent" open as a sheet. Enter makes a new line; only the button sends |
@@ -588,7 +589,7 @@ The setting "Keep the computer awake" has three values: "While agents work" (def
 | Members panel | A list. A tap opens the card of the agent as a page, with its actions |
 | Agent form, moderator form, existing session | One column. The help texts are open, not on hover |
 | Wizard | One step for each page, "Back" and "Next" at the bottom, the folder browser (section 15) |
-| Approvals tray | A page. The whole input is there to read before the buttons, and the text "Allow once is wide on Codex" (PRD 12) |
+| Approvals tray | A page. The whole input is there to read before the buttons. "Always allow" opens a sheet with the choices of the core (section 16.2), and the text "Allow once is wide on Codex" (PRD 12) |
 | Room settings, guardrails | One column |
 | Settings | A list of the groups, then one page for each. Actions that work only at the computer do not show |
 | Templates | A list with a menu for each one |
@@ -618,10 +619,13 @@ The limits protect the user from a long or a confusing list. They are not a secu
 
 ## 16. Risky actions on the phone
 
+### 16.1 The second question
+
 The phone asks for Face ID, fingerprint or the PIN of the phone before it sends these, each time:
 
 - a new or changed agent with the preset Full auto, also as a default,
-- "Always allow", with the exact words of the rule,
+- the switch "Full auto for every agent" when it goes on, also in a new room (section 16.3),
+- "Always allow", with the exact words of the rule (section 16.2),
 - trust for a repository,
 - "Use my API key",
 - the delete of a room or of a worktree.
@@ -629,6 +633,46 @@ The phone asks for Face ID, fingerprint or the PIN of the phone before it sends 
 The Rust of the phone enforces it from the surface table, not the webview. The call has `confirmed: true`, and the computer refuses the call without it. This protects a phone that somebody else holds while it is open. It does not protect against a changed phone app: a paired phone has the rights of the user. A phone with no lock at all cannot do these actions, and the sentence tells why.
 
 **App lock.** On by default: after 5 minutes in the background the app asks for the same proof. While it is locked, the Rust of the phone refuses each command and sends no content to the webview. The user can turn it off in "This phone".
+
+### 16.2 "Always allow" (#499)
+
+Owner decision of 29 December 2026: a rule is the first word or the first two words of a command, and the app has no list of dangerous commands. The phone has no rule engine. The core decides everything:
+
+- The core splits the line, finds the choices and puts them into the approval: for example each `git commit` command (the proposal), each `git` command, or only this exact command. Each choice has an ID and its words. #499 owns the type. This design needs one thing from it: **the choices are data of the approval, made by the core, and not made in the UI.**
+- The phone shows the same choices in the same order, with the same words and the same proposal as the tray of the desktop, because both use the same component. For Codex, it also shows the sentence that an allowed command runs with no sandbox.
+- The phone sends the ID of the choice, never the text of a rule. The core takes only a choice that it offered for this approval, and makes the rule from its own data.
+- When the core offers no wide choice (for example a line that it cannot split), the phone shows only what the approval has.
+- After the tap, a sheet repeats the words of the rule and the name of the agent. Then comes Face ID, fingerprint or PIN. This is so for each choice, also for the exact one.
+- For a chain or a pipe, the core decides which rules it needs and if the line asks. The phone shows the whole line.
+- The phone shows the rules of an agent and can remove each one, with no second question.
+
+### 16.3 The switch "Full auto for every agent" (#500)
+
+Owner decision of 29 December 2026: one switch puts each agent of a room on Full auto, also an agent that the user adds later. The user confirms one time. Off gives each agent its earlier preset. The moderator does not change.
+
+**The phone has the switch**, in the room settings and in the wizard, as the desktop. When the user turns it on:
+
+1. The phone shows the same text as the desktop: the names of the agents, and what Full auto means.
+2. It asks for Face ID, fingerprint or PIN, also when the user confirmed on the desktop at an earlier time.
+3. The core does the change. The rules for a running turn and for a waiting approval are those of #500; the phone only follows the events.
+
+Off needs no proof: it takes a right away.
+
+**How the phone shows it.** The words "Full auto", not only a colour or a sign:
+
+- in the list of rooms, next to the name of the room,
+- in the header of the room, on Chat, Agents and Members. A tap opens the text, the names of the agents and "Turn off",
+- on the card of each agent, with the warning badge of today,
+- in the form for a new agent: "This room is on Full auto. The new agent also runs on Full auto."
+
+An agent that the user adds from the phone to such a room needs no proof of its own, when its form does not set Full auto itself. The owner wants one confirmation for the switch. A proof here would also protect nothing: a person with the open phone can already write to the agents that run on Full auto.
+
+**What this design needs from #500:**
+
+- The arguments of the command show by themselves that the switch goes on. So use a command of its own, or a field that the UI sends only when the switch changes. Else each other change of the room settings would ask for a proof.
+- `RoomSummary` says that the switch is on, so that `room://changed` brings it to the list of rooms and to the second screen.
+- No bus tool can change it, also not one of the moderator.
+- A template can hold the switch. The proof comes at `create_room`, not at the save of the template.
 
 ## 17. Notifications on the phone
 
@@ -669,7 +713,7 @@ The control of the agents, which run with the rights of the user. The content of
 | A person who sees the QR code | One try to pair, for 5 minutes | The panel at the computer with the six digits. An unexpected question gets "Do not allow" |
 | A relay, or the lookup service | It sees the public keys, the IP addresses, the times and the amounts of data, and the protocol name, so also that this is AI Chatrooms. It can stop the connection | The content is encrypted from end to end. It cannot read or change it, or act as the phone |
 | A device on the internet that knows the public key | Nothing in the app. It can cost some work | The filter, the counts (section 8.5) |
-| An agent | It has no path in the app (section 9.6) | Section 9.6 names the two limits |
+| An agent | It has no path in the app: not to a pairing, not to remote access, not to the switch of #500 (section 9.6) | Section 9.6 names the two limits |
 | Another program of the same OS user | On Windows and Linux it can read the key. On each OS it can read the database, as today | Not a boundary of this app (PRD 12) |
 
 ### 19.3 What we say in the UI and in the README
@@ -729,7 +773,7 @@ A nightly run is not needed. Run `mobile.yml` by hand on `develop` after each is
 | `remote_settings.rs` | A changed file, an old copy, a stop between the two writes, a locked store: remote access stays off, and the file stays |
 | `remote_off.rs` | Off: no endpoint and no socket. No variable, no argument and no file of a repository turns it on |
 | `architecture.rs`, `tauri_hardening.rs` | Section 4.2; no new permission of the main window; the policy of the phone |
-| Frontend | Each screen of section 14.2 with the fake core in the phone form; no text only on hover; two screens (section 11.2) |
+| Frontend | The approval shows the choices of the core with the same words in both forms, and sends only an ID; a room with the switch of #500 shows "Full auto" at each place of section 16.3. Each screen of section 14.2 with the fake core in the phone form; no text only on hover; two screens (section 11.2) |
 
 No test in CI contacts a relay or the lookup service. The endpoint of a test has no relay and no lookup, and a test checks that the default of tests is so.
 
@@ -751,7 +795,7 @@ One session with an Android phone and an iPhone before the release (owner step P
 4. Go from Wi-Fi to mobile data during a turn. Put the phone away for 10 minutes and come back.
 5. Restart the computer with start at login. Give it a new IP address.
 6. Close the window at the computer: the phone goes on. Let the computer sleep: the phone says so.
-7. Face ID, fingerprint and PIN for a risky action. The app lock.
+7. Face ID, fingerprint and PIN for a risky action: "Always allow" for each `git commit`, and the switch "Full auto for every agent" on and off. Compare the words with those on the computer. The app lock.
 8. The camera, the keyboard, the back gesture, the safe areas, the phone on its side.
 9. A notification with the app behind another app. See when it stops.
 10. Remove the phone at the computer while it is connected.
@@ -803,7 +847,7 @@ Not verified:
 - The speed limit of the public relays. The vendor gives no number.
 - If a direct install of the `.apk` works today in the four countries of section 20.2.
 - The version 0.1.8 of `num_threads` on iOS (section 20.1).
-- The names of the update commands: the design of #485 was not written yet.
+- The names of the update commands, and the types of #499 and #500: their designs were not written yet. Section 16 says what this design needs from the last two.
 - The times of section 20.3 for this repository: they come from `vibe-code`.
 
 Open, with no block for the first version: mDNS, an Android service for notifications, an export on the phone, a tablet layout, compression.

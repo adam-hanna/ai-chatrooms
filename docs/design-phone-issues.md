@@ -29,11 +29,11 @@ Common rules for each issue:
 | 6 | 4.1, 4.2, 4.3 | |
 | 7 | 5.1, 5.2 | P1 (owner) with the build of 4.2 and the fixes of 5.1 |
 
-The longest chain is 0.1, 0.2, 1.1, 2.1, 3.1, 4.1, 5.1. When a place is free early, 3.2 can start in step 4: it needs only 0.3 and 1.3.
+The longest chain is 0.1, 0.2, 1.1, 2.1, 3.1, 4.1, 5.1. When a place is free early, 3.2 can start in step 4: it needs only 0.3, 1.3, #499 and #500.
 
 Two files have two owners at the same time. In step 2, 0.2 edits the types and the lists of `src/core/{commands,events}.ts`, and 0.3 only the import and the call. `src-tauri/Cargo.lock` changes in 1.1 and 1.2, and in 2.3: the PR that merges second makes the file again from its merge.
 
-The update work (#485) edits `lib.rs`, `state.rs`, `release.yml` and the settings page too. #499 edits the approvals tray and `answer_approval`. Merge the contracts of both before step 4, or let the orchestrator order the PRs that touch the same file.
+The update work (#485) edits `lib.rs`, `state.rs`, `release.yml` and the settings page too. #499 edits the approvals tray and `answer_approval`. #500 edits the room settings, the wizard, the agent form and the badges. Merge #499 and #500 before step 5: 3.2 and 3.3 give their UI the narrow layout, and protocol number 1 then has their types from the start. #500 and 1.3 share `src/features/roomSettings/**`, so do not run them at the same time. The orchestrator orders the other PRs that touch the same file. Design section 16.2 and 16.3 say what the phone needs from the two issues: tell it to their agents.
 
 ---
 
@@ -46,7 +46,7 @@ The update work (#485) edits `lib.rs`, `state.rs`, `release.yml` and the setting
 - **Contract.**
   - `src-tauri/Cargo.toml`: the workspace with the member `remote`. The scripts `test:rust`, `lint:rust`, `fmt:rust`, `fmt:rust:check`, `bindings` and `build:rust` include it. Check that `pnpm test:rust --test <name>` and the feature `no-login-shell` still work.
   - `remote/src/wire.rs`: each type of design 7.2, the close codes, the limits of 6.5 and 7.1, the framing, the version range, `Debug` with no content. All **for real**, with tests for a length that is too large, a cut frame and an unknown type.
-  - `remote/src/surface.rs`: each type and each entry of design 5, with the functions of `Confirm`. Check the column "Tells" against the code and correct the table of the design. The entries of the new commands come with 0.2.
+  - `remote/src/surface.rs`: each type and each entry of design 5, with the functions of `Confirm` (a PR of #499 or #500 that merges later changes its own entry). Check the column "Tells" against the code and correct the table of the design. The entries of the new commands come with 0.2.
   - `remote/src/pairing.rs`: the QR text (write, read) and the six digits, with fixed test values.
   - `remote/src/view.rs`: the types for the UI (`RemoteAccessView`, `PairedPhone`, `LivePairing`, `StayAwake`, `RemoteState`, `LinkState`, `Reason`, the surface as a list for the UI), with ts-rs.
   - `src-tauri/tests/remote_surface.rs`: the five tests of 5.1 and the snapshot of 7.5; the script `remote:snapshot`.
@@ -159,20 +159,20 @@ The update work (#485) edits `lib.rs`, `state.rs`, `release.yml` and the setting
 ### 3.2 The narrow layout A: rooms, chat, agents, approvals
 
 - **Goal.** The daily work on a phone.
-- **Read first.** design-phone 6.5, 14; `docs/design-agent-view.md` 3 and 4.
-- **Build.** The app shell with one page at a time and the back stack, the list of rooms, the room page with Chat, Agents and Members, the timeline, the composer, the view "Agents" with 5 turns and "Show all", the approvals page. A tap form for each hover text in these features.
+- **Read first.** design-phone 6.5, 14, 16; `docs/design-agent-view.md` 3 and 4.
+- **Build.** The app shell with one page at a time and the back stack, the list of rooms, the room page with Chat, Agents and Members, the timeline, the composer, the view "Agents" with 5 turns and "Show all", the approvals page with the choices of the core for "Always allow" (design 16.2; no rule logic in the UI). "Full auto" in the list of rooms and in the header of the room (design 16.3). A tap form for each hover text in these features.
 - **Owns.** `src/App.tsx`, `src/App.phone.css`, `src/phone/nav.ts`, `src/features/{sidebar,room,timeline,composer,agentView,approvals,markdown}/**`.
 - **Acceptance.** A test for each screen of 14.2 in the phone form. The desktop tests pass with no change. Screenshots from `pnpm dev:phone` at 360 × 740 and 430 × 930, upright and on the side, in the PR.
-- **Depends on.** 0.3, 1.3. **Size L. Live: no.**
+- **Depends on.** 0.3, 1.3, #499, and #500 for the sign in the header. **Size L. Live: no.**
 
 ### 3.3 The narrow layout B: wizard with folder browser, forms, members, settings
 
 - **Goal.** Create a room, change an agent and change the settings on a phone.
-- **Read first.** design-phone 14, 15, 5.4.
-- **Build.** The body of `list_folders` with its tests (a link out of a root, a hidden name, 501 folders, a read that hangs). The browser in the wizard. The wizard, the agent forms, the members list and the card, the room settings, the templates, the trust dialog, the dialogs as sheets, the settings pages. Actions that work only at the computer do not show.
+- **Read first.** design-phone 14, 15, 16.3, 5.4.
+- **Build.** The body of `list_folders` with its tests (a link out of a root, a hidden name, 501 folders, a read that hangs). The browser in the wizard. The wizard, the agent forms, the members list and the card, the room settings, the templates, the trust dialog, the dialogs as sheets, the settings pages. The switch "Full auto for every agent" in the room settings and in the wizard, and the line in the form for a new agent (design 16.3). Actions that work only at the computer do not show.
 - **Owns.** `src-tauri/src/commands/folders.rs`, `src-tauri/tests/folders.rs`, `src/features/{wizard,agentForm,members,roomSettings,templates,trust,settings}/**`.
 - **Acceptance.** As 3.2, for its screens. Each step of the wizard works with the keyboard of the phone open (a test of the scroll into view, and P1).
-- **Depends on.** 0.3, 1.3, 2.2 (the settings page). **Size L. Live: no.**
+- **Depends on.** 0.3, 1.3, 2.2 (the settings page), #500. **Size L. Live: no.**
 
 ---
 
@@ -200,7 +200,7 @@ The update work (#485) edits `lib.rs`, `state.rs`, `release.yml` and the setting
 
 - **Goal.** One test that does what the user does, with no phone and no network.
 - **Read first.** design-phone 6, 11, 21.1; `src-tauri/tests/m5_scenario.rs`.
-- **Build.** `src-tauri/tests/remote_scenario.rs`: the client of 1.2 pairs with a full core with `FakeDriver`, creates a room as the wizard does, posts, answers an approval, decides a message, changes a setting that a second client sees, loses the connection in a change, comes back, gets removed. A second part uses a slow link. Fix small faults that it finds; report large ones.
+- **Build.** `src-tauri/tests/remote_scenario.rs`: the client of 1.2 pairs with a full core with `FakeDriver`, creates a room as the wizard does, posts, answers an approval with a wide rule by its ID, turns the switch of #500 on (without `confirmed` the core refuses it) and off, decides a message, changes a setting that a second client sees, loses the connection in a change, comes back, gets removed. A second part uses a slow link. Fix small faults that it finds; report large ones.
 - **Owns.** `src-tauri/tests/remote_scenario.rs`, `src-tauri/tests/common/**` (helpers for the remote tests), `src-tauri/src/remote/**` (small fixes, listed in the PR).
 - **Acceptance.** 50 runs in a row pass on the machine of the agent, and CI passes on the three systems.
 - **Depends on.** 2.1, 3.3 (for `list_folders`). **Size M. Live: no.**
