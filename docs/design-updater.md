@@ -206,9 +206,8 @@ pub struct Release { pub version: String, pub date: Option<String>, pub notes: O
 pub struct Package { /* the bytes; Debug shows the size only */ }   // Package::new, len, into_bytes
 pub type ProgressFn = Box<dyn FnMut(u64, Option<u64>) + Send>;   // (bytes so far, total)
 pub enum UpdateError { NotConfigured, Off, Check(String), Download(String), TooLarge { limit: u64 },
-    Signature(String), Install(String), PreviousAppNotRestored { path: String }, NotImplemented(&'static str) }
-pub enum StopError { ShutdownLate, WatchdogLate, ChildrenAlive { count: usize }, Other(String),
-    NotImplemented(&'static str) }
+    Signature(String), Install(String), PreviousAppNotRestored { path: String } }
+pub enum StopError { ShutdownLate, WatchdogLate, ChildrenAlive { count: usize }, Other(String) }
 ```
 
 The other contracts of U1, each a stub until the issue in brackets builds it:

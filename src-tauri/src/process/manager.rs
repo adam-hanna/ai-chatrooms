@@ -489,7 +489,7 @@ impl ProcessManager {
     /// # Errors
     ///
     /// Returns a [`ProcessError`] when the watchdog did not end in time.
-    /// Until issue U5: [`ProcessError::NotImplemented`].
+    /// Until issue U5: a stub that returns an error.
     pub async fn end_watchdog(&self, limit: Duration) -> Result<(), ProcessError> {
         let _ = limit;
         Err(ProcessError::NotImplemented("end_watchdog"))

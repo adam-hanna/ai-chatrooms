@@ -126,9 +126,6 @@ pub enum UpdateError {
     /// one back (section 7.2). The app does not restart.
     #[error("the update failed, and the app could not be put back; the earlier app is at {path}")]
     PreviousAppNotRestored { path: String },
-    /// A part that a later issue builds.
-    #[error("not implemented: {0}")]
-    NotImplemented(&'static str),
 }
 
 /// A failed stop of the core before the install (section 7.2, steps 3 and
@@ -147,9 +144,6 @@ pub enum StopError {
     /// Another failure, with its text.
     #[error("{0}")]
     Other(String),
-    /// A part that a later issue builds.
-    #[error("not implemented: {0}")]
-    NotImplemented(&'static str),
 }
 
 /// The plugin behind a trait, so that the tests need no network and no
