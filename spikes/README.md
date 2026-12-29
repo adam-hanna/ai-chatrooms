@@ -16,6 +16,8 @@ Each spike writes its result in `docs/drivers.md`.
 | `finder` | Spike for issue #33: the app bundle `SpikeFinder.app` and its binary `spike-finder`. It shows what a child of a GUI-launched app gets. See "Run the Finder launch spike (#33)" below. |
 | `cleanup` | Spike binary `spike-cleanup` for issue #18. It tests how the child processes of the core die when the core exits or crashes, and it shows the startup sweep. See "Run the process cleanup spike (#18)" below. |
 
+`updater/` is not a crate of this workspace. It is the spike for issue #485: an app with an ad-hoc signature that updates itself on macOS. `docs/design-updater.md`, section 2, has the results and the owner step. Run it with `node spikes/updater/run.mjs`. It writes only into `spikes/updater/run/`, `target/` and `gen/`, and git ignores them.
+
 ## Before you start
 
 1. Install Rust 1.88 or later. With Homebrew: `brew install rustup`, then `rustup default stable`. Homebrew does not put rustup on `PATH`. Add `/opt/homebrew/opt/rustup/bin` to `PATH`.
