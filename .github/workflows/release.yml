@@ -4,21 +4,28 @@ name: Release
 # the preview builds of Windows (docs/windows.md, "The release build") and of
 # Linux (docs/design-m4.md, section 11.5).
 #
-# A tag `v<version>` starts the workflow, and a person can start it by hand
-# (workflow_dispatch). GitHub shows "Run workflow" only for a workflow file on
-# the default branch; `gh workflow run release.yml --ref <branch>` also starts
-# it for a branch. The workflow builds the app for Apple silicon, signs it,
-# checks the DMG and runs the smoke test. It builds the Windows installer for
+# A person starts the workflow by hand (workflow_dispatch). GitHub shows "Run
+# workflow" only for a workflow file on the default branch;
+# `gh workflow run release.yml --ref <branch or tag>` also starts it for a
+# branch or a tag. No tag starts it (issue #497): the publish of the draft makes
+# the tag `v<version>`, so a tag trigger would build a published release again.
+# After a push of a tag by hand, start the workflow with `--ref <tag>`.
+#
+# The workflow builds the app for Apple silicon, signs it, checks the DMG and
+# runs the smoke test. It builds the Windows installer for
 # x64, checks it, installs it and runs the smoke test of Windows. It builds
 # the Debian package and the AppImage for x64, checks them and runs the smoke
 # test of Linux on several distributions. It attests the build provenance of
 # the four files, and makes a DRAFT release with them and SHA256SUMS. A person
 # installs the draft, and then publishes it. The workflow never publishes.
 # Only a run from `develop`, `main` or a tag `v*` makes the draft release, and
-# a run by hand only with `draft_release` on. A run from another ref, or with
-# `draft_release` off, builds, checks and attests only.
+# only with `draft_release` on. A run from another ref, or with
+# `draft_release` off, builds, checks and attests only. The first job stops a
+# run that would make a draft for a version that has a release or a tag.
 #
-# Five jobs:
+# Six jobs:
+# - `version` (contents: read) reads the version, and checks the tag and the
+#   releases before the long builds start.
 # - `macos`, `windows` and `linux` (contents: read) run each step that runs
 #   code of the repository or of a dependency: the checks, the build, the
 #   smoke test. Each one uploads its release files as a workflow artifact of
@@ -62,8 +69,7 @@ name: Release
 # - The jobs use no cache. A release build starts from the lockfiles only.
 
 on:
-  push:
-    tags: ["v*"]
+  # No `push: tags`: see the top of this file (issue #497).
   workflow_dispatch:
     inputs:
       draft_release:
@@ -82,8 +88,55 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  version:
+    name: Check the version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The token stays out of .git/config.
+          persist-credentials: false
+
+      # Issue #497. `gh release create` for a tag that exists ignores
+      # `--target`: the draft would have files of this commit and a tag of
+      # another one. So a run that makes a draft stops when the version has a
+      # published release, or has a tag and the run is not from that tag. The
+      # token reads published releases only: an old draft does not stop the run.
+      - name: Check that the version is new
+        if: >-
+          inputs.draft_release &&
+          (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' ||
+          startsWith(github.ref, 'refs/tags/v'))
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.ref }}
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' src-tauri/Cargo.toml | head -n 1)
+          if [ -z "$version" ]; then
+            echo "::error::No version in src-tauri/Cargo.toml"
+            exit 1
+          fi
+          tag="v$version"
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.draft | not) | .tag_name')
+          if grep -Fxq -- "$tag" <<< "$releases"; then
+            echo "::error::The release $tag is published. Raise the version in src-tauri/Cargo.toml, or start the run with draft_release off."
+            exit 1
+          fi
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq '.[].ref')
+          if [ "$REF" != "refs/tags/$tag" ] && grep -Fxq -- "refs/tags/$tag" <<< "$tags"; then
+            echo "::error::The tag $tag exists. Raise the version in src-tauri/Cargo.toml, or start the run from the tag (--ref $tag)."
+            exit 1
+          fi
+          echo "$tag has no published release and no other tag"
+
   macos:
     name: Build and check (macOS, Apple silicon)
+    needs: version
     runs-on: macos-15
     timeout-minutes: 60
     permissions:
@@ -313,6 +366,7 @@ jobs:
   # steps of the Windows job of ci.yml, with no cache.
   windows:
     name: Build and check (Windows, x64, preview)
+    needs: version
     runs-on: windows-2025
     # The checks and the release build with no cache. The Windows runner
     # builds slower than the macOS runner.
@@ -444,6 +498,7 @@ jobs:
   # some days before (docs/design-m4.md, section 11.5).
   linux:
     name: Build and check (Linux, x64, preview)
+    needs: version
     runs-on: ubuntu-22.04
     timeout-minutes: 100
     permissions:
@@ -722,13 +777,12 @@ jobs:
       - name: Tell if this run makes no draft release
         shell: bash
         env:
-          EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
           DRAFT_RELEASE: ${{ inputs.draft_release }}
         run: |
           case "$REF" in
             refs/heads/develop | refs/heads/main | refs/tags/v*)
-              if [ "$EVENT" != push ] && [ "$DRAFT_RELEASE" != true ]; then
+              if [ "$DRAFT_RELEASE" != true ]; then
                 echo "::notice::draft_release is off: this run builds, checks and attests, and makes no draft release."
               fi
               ;;
@@ -742,11 +796,11 @@ jobs:
     # The draft comes only after the attestation exists, and only with the
     # three builds. Only a run from develop, main or a tag v* makes it (a run from
     # another ref has the version of that ref and could give a second draft
-    # with the name and the tag of the real release), and a run by hand only
-    # with `draft_release` on.
+    # with the name and the tag of the real release), and only with
+    # `draft_release` on.
     needs: [macos, windows, linux, attest]
     if: >-
-      (github.event_name == 'push' || inputs.draft_release) &&
+      inputs.draft_release &&
       (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' ||
       startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-24.04
