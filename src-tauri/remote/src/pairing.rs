@@ -205,11 +205,10 @@ impl PairingText {
     }
 }
 
-/// An `https` URL with a host and no white space or control character.
 /// An `https` URL with a host: a name (letters, digits, `-` and `.`, that
 /// starts with a letter or a digit) or an IPv6 address in brackets, then an
-/// optional port. No user part (`@`), no white space and no control
-/// character.
+/// optional port of 1 to 65535. No user part (`@`), no white space and no
+/// control character.
 fn is_https_url(url: &str) -> bool {
     if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
@@ -221,15 +220,17 @@ fn is_https_url(url: &str) -> bool {
     let (host_ok, port) = if let Some(inner) = authority.strip_prefix('[') {
         match inner.split_once(']') {
             Some((address, after)) => (
-                !address.is_empty()
-                    && address.chars().all(|c| c.is_ascii_hexdigit() || c == ':')
+                address.parse::<std::net::Ipv6Addr>().is_ok()
                     && (after.is_empty() || after.starts_with(':')),
-                after.strip_prefix(':').unwrap_or_default(),
+                after.strip_prefix(':'),
             ),
-            None => (false, ""),
+            None => (false, None),
         }
     } else {
-        let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
+        let (host, port) = match authority.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (authority, None),
+        };
         (
             host.starts_with(|c: char| c.is_ascii_alphanumeric())
                 && host
@@ -238,7 +239,10 @@ fn is_https_url(url: &str) -> bool {
             port,
         )
     };
-    host_ok && port.chars().all(|c| c.is_ascii_digit())
+    let port_ok = port.is_none_or(|port| {
+        port.chars().all(|c| c.is_ascii_digit()) && port.parse::<u16>().is_ok_and(|port| port > 0)
+    });
+    host_ok && port_ok
 }
 
 /// Percent-encodes each byte outside the unreserved set of RFC 3986.
@@ -723,6 +727,7 @@ mod tests {
             "https://relay.example:443/path?q=1",
             "https://10.0.0.1/",
             "https://[::1]:8443",
+            "https://relay.example:65535",
             "https://a-b.example#x",
         ] {
             assert!(is_https_url(good), "{good}");
@@ -740,6 +745,13 @@ mod tests {
             "https://[]",
             "https://[::1",
             "https://[::1]x",
+            "https://[:]",
+            "https://[1:2:3]",
+            "https://relay.example:",
+            "https://relay.example:0",
+            "https://relay.example:65536",
+            "https://relay.example:+443",
+            "https://[::1]:",
             "https://relay example",
         ] {
             assert!(!is_https_url(bad), "{bad}");

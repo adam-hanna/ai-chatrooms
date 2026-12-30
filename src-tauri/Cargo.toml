@@ -101,6 +101,10 @@ tauri-plugin-updater = { version = "~2.14.1", default-features = false, features
   "rustls-tls",
   "system-proxy",
 ] }
+# The redirect rule of the updater (docs/design-updater.md, section 3):
+# `update/source.rs` gives the client of the plugin a redirect policy. The
+# plugin uses this version; this line adds no crate and no feature.
+reqwest = { version = "0.13.5", default-features = false }
 thiserror = "2.0.17"
 tokio = { version = "1.54.1", features = [
   "fs",
@@ -145,6 +149,10 @@ windows-sys = { version = "0.61.2", features = [
 # (issue #139). `tests/no_login_shell.rs` checks that a normal build does not
 # get the feature.
 ai-chatrooms = { path = ".", features = ["no-login-shell", "test-support"] }
+# Test signing keys of the fake update server (tests/update_server.rs,
+# docs/design-updater.md, section 12.2). Each test makes a new key pair in
+# memory; no key is in the repository.
+minisign = { version = "0.11.0", default-features = false }
 # The key store in memory of the shared crate, for the tests of remote access.
 aichatrooms-remote = { path = "remote", features = ["test-support"] }
 proptest = "1.12.0"
@@ -161,6 +169,9 @@ rmcp = { version = "3.12.1", default-features = false, features = [
 ] }
 tauri = { version = "~2.13.0", features = ["test"] }
 tempfile = "3.27.0"
+# The manifest rules of tests/architecture.rs: each form of a TOML key reads
+# the same. The lock file already has this version.
+toml = "1.2.3"
 # `tokio::time::pause` for tests of time limits.
 tokio = { version = "1.54.1", features = ["test-util"] }
 ts-rs = "12.0.1"
