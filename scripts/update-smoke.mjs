@@ -42,8 +42,10 @@
 //   (`%LOCALAPPDATA%\<product name>`, given with `/D=`). The test build
 //   shares the registry keys and the shortcuts of the installer with a real
 //   install (same product name, same publisher). So the script refuses to
-//   run when that folder or one of the two registry keys exists, checks the
-//   keys again after the uninstall, and runs only on a CI runner or with
+//   run when that folder, one of the two registry keys, or a folder of the
+//   test identifier in %APPDATA% or %LOCALAPPDATA% exists. It uninstalls
+//   with `/DELETEAPPDATA` (which removes the keys and those folders) and
+//   checks the keys again. It runs only on a CI runner or with
 //   `--on-this-machine`.
 // - Linux: the AppImage, in a new temporary folder, started with its FUSE
 //   mount on a virtual screen (Xvfb).
@@ -956,11 +958,23 @@ const windows = {
     }
     return join(process.env.LOCALAPPDATA, PRODUCT);
   },
+  // The folders of the test identifier that the uninstall removes.
+  identifierDirs() {
+    return [process.env.APPDATA, process.env.LOCALAPPDATA]
+      .filter((folder) => folder)
+      .map((folder) => join(folder, IDENTIFIER));
+  },
   // Before the first install: no copy of the app may be on this account.
   preflight() {
     const dir = windows.installDir();
     if (existsSync(dir)) {
       fail(`${dir} exists: the test does not install over an app that is there`);
+    }
+    const there = windows.identifierDirs().filter((folder) => existsSync(folder));
+    if (there.length > 0) {
+      fail(
+        `folders of the test identifier are there from an earlier run: ${there.join(", ")}. Remove them, then run again.`,
+      );
     }
     const keys = windowsKeysThere();
     if (keys.length > 0) {
@@ -1035,7 +1049,11 @@ const windows = {
     const dir = ctx.installed;
     // `_?=` makes the uninstaller run in place and wait. It must be the
     // last argument, with no quotes, also with a space in the path.
-    const result = spawnSync(join(dir, "uninstall.exe"), ["/S", `_?=${dir}`], {
+    // `/DELETEAPPDATA` also removes the key `Software\<publisher>\<product>`
+    // (with no such flag the uninstaller keeps it) and the folders of the
+    // test identifier in %APPDATA% and %LOCALAPPDATA% (the data of WebView2).
+    // The identifier is the test identifier, never the one of the real app.
+    const result = spawnSync(join(dir, "uninstall.exe"), ["/S", "/DELETEAPPDATA", `_?=${dir}`], {
       encoding: "utf8",
       timeout: 300_000,
       windowsVerbatimArguments: true,
@@ -1562,7 +1580,13 @@ async function caseQuit(ctx) {
   if (stopsLine === undefined) {
     fail("quit: 0.0.1 did not start the install");
   }
-  const runsAtQuit = stillRuns(old.core);
+  // On Windows the script started the core itself, and node holds its
+  // process handle until node sees its exit: so the pid is still the pid of
+  // 0.0.1, and the check is fast. Elsewhere: the pid and the start time.
+  const runsAtQuit =
+    process.platform === "win32" && old.child
+      ? old.child.exitCode === null && old.child.signalCode === null
+      : stillRuns(old.core);
   let windowsAnswer;
   if (runsAtQuit) {
     if (process.platform === "win32") {
