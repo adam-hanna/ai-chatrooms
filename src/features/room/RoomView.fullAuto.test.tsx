@@ -7,8 +7,13 @@ import type { RoomSummary } from "../../bindings/RoomSummary";
 import type { RoomCache } from "../../state/reducer";
 import { HUMAN, member, messages, provider, summary } from "../../state/testing";
 import { failOnConsoleErrors } from "../../state/testingDom";
-import { FULL_AUTO_NAME, ROOM_FULL_AUTO_NAME } from "../members/PresetWarningBadge";
-import { FULL_AUTO_SWITCH_LABEL } from "../roomSettings/FullAutoSwitch";
+import {
+  FULL_AUTO_ENDING_NAME,
+  FULL_AUTO_ENDING_TEXT,
+  FULL_AUTO_NAME,
+  ROOM_FULL_AUTO_NAME,
+} from "../members/PresetWarningBadge";
+import { FULL_AUTO_OFF_TIMING, FULL_AUTO_SWITCH_LABEL } from "../roomSettings/FullAutoSwitch";
 import { Sidebar } from "../sidebar/Sidebar";
 import { RoomView, type RoomViewProps } from "./RoomView";
 import { fakeRoomCalls, resetSeen } from "./testDoubles";
@@ -53,10 +58,14 @@ function cache(): RoomCache {
   };
 }
 
-function renderRoom(room: Partial<RoomSummary>, change: Partial<RoomViewProps> = {}) {
+function renderRoom(
+  room: Partial<RoomSummary>,
+  change: Partial<RoomViewProps> = {},
+  roomCache: RoomCache = cache(),
+) {
   const props: RoomViewProps = {
     summary: summary(room),
-    room: cache(),
+    room: roomCache,
     providers: [provider("a")],
     messagesError: null,
     providersError: null,
@@ -87,6 +96,17 @@ describe("the room header", () => {
     expect(badge?.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
     // The badge of the switch takes the place of the badge of the agents.
     expect(within(header).queryByText(FULL_AUTO_NAME)).toBeNull();
+  });
+
+  // Review of PR #516: off applies when the running turn ends.
+  test("says Full auto until this turn ends while a process still has Full auto", () => {
+    const running = cache();
+    running.members.impl = member("impl", { permissionPreset: "ask", processPreset: "full_auto" });
+    renderRoom({ fullAuto: false, fullAutoEnding: true }, {}, running);
+    const header = roomHeader();
+    const badge = within(header).getByText(FULL_AUTO_ENDING_NAME).closest(".member-warning");
+    expect(badge?.textContent).toContain(FULL_AUTO_ENDING_TEXT);
+    expect(within(header).queryByText(ROOM_FULL_AUTO_NAME)).toBeNull();
   });
 
   test("has no Full auto badge with the switch off and no agent on Full auto", () => {
@@ -129,6 +149,22 @@ describe("the room settings", () => {
     });
     expect(setRoomFullAuto).toHaveBeenCalledWith(false, true);
   });
+
+  test("with the switch on, says that off waits for a running turn", () => {
+    renderRoom({ fullAuto: true });
+    openSettings();
+    const region = screen.getByRole("region", { name: FULL_AUTO_SWITCH_LABEL });
+    const off = within(region).getByText(FULL_AUTO_OFF_TIMING);
+    const box = within(region).getByRole("checkbox");
+    expect(box.getAttribute("aria-describedby")?.split(" ")).toContain(off.id);
+  });
+
+  test("with the switch off, has no text about off", () => {
+    renderRoom({ fullAuto: false });
+    openSettings();
+    const region = screen.getByRole("region", { name: FULL_AUTO_SWITCH_LABEL });
+    expect(within(region).queryByText(FULL_AUTO_OFF_TIMING)).toBeNull();
+  });
 });
 
 describe("the room list", () => {
@@ -150,5 +186,23 @@ describe("the room list", () => {
     expect(on.textContent).toContain("Full auto");
     const off = screen.getByRole("button", { name: /^Off/ });
     expect(within(off).queryByTestId("full-auto")).toBeNull();
+    expect(within(off).queryByTestId("full-auto-ending")).toBeNull();
+  });
+
+  test("shows Full auto until this turn ends after off, while a turn still runs", () => {
+    render(
+      <Sidebar
+        rooms={[summary({ id: "a", name: "Ending", fullAuto: false, fullAutoEnding: true })]}
+        activeRoomId={null}
+        onSelect={vi.fn()}
+        onNewRoom={vi.fn()}
+        onTemplates={vi.fn()}
+      />,
+    );
+    const room = screen.getByRole("button", { name: /^Ending/ });
+    expect(within(room).getByTestId("full-auto-ending").textContent).toBe(
+      `, ${FULL_AUTO_ENDING_TEXT}`,
+    );
+    expect(within(room).queryByTestId("full-auto")).toBeNull();
   });
 });

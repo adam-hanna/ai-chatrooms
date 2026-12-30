@@ -30,7 +30,12 @@ import { EditAgent } from "./EditAgent";
 import { canDeleteWorktree, DeleteWorktreeControl, FactRows, worktreeFacts } from "./MemberActions";
 import { MemberCard } from "./MemberCard";
 import { stateIsAnnounced, stateLabel } from "./memberText";
-import { FULL_AUTO_WARNING, UNKNOWN_PRESET_NOTE } from "./PresetWarningBadge";
+import {
+  FULL_AUTO_ENDING_NOTE,
+  FULL_AUTO_ENDING_TEXT,
+  FULL_AUTO_WARNING,
+  UNKNOWN_PRESET_NOTE,
+} from "./PresetWarningBadge";
 import { ProviderList } from "./ProviderList";
 import { roomWarnings } from "./presetWarning";
 import { useWorktreeStatus, type WorktreeRead } from "./useWorktreeStatus";
@@ -291,7 +296,7 @@ export function MembersPanel(
             onClose={() => close("template")}
           />
         )}
-        {(warnings.has("full_auto") || warnings.has("unknown")) && (
+        {warnings.size > 0 && (
           <div className="members-warning-note">
             {room.fullAuto && (
               <p>
@@ -302,6 +307,11 @@ export function MembersPanel(
             {warnings.has("full_auto") && (
               <p>
                 <strong>Full auto:</strong> {FULL_AUTO_WARNING}
+              </p>
+            )}
+            {warnings.has("full_auto_ending") && (
+              <p>
+                <strong>{FULL_AUTO_ENDING_TEXT}:</strong> {FULL_AUTO_ENDING_NOTE}
               </p>
             )}
             {warnings.has("unknown") && (

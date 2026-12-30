@@ -114,4 +114,29 @@ describe("the room switch", () => {
       roomWarnings([member("m", { permissionPreset: "ask", isModerator: true })], true),
     ).toEqual([]);
   });
+
+  // Review of PR #516: a change applies when the running turn ends.
+  test("off with a process that still has Full auto gives full_auto_ending", () => {
+    const running = member("a", { permissionPreset: "ask", processPreset: "full_auto" });
+    expect(memberWarning(running, false)).toBe("full_auto_ending");
+    // On: the warning is Full auto, not the ending.
+    expect(memberWarning(running, true)).toBe("full_auto");
+    expect(roomWarnings([running], false)).toEqual(["full_auto_ending"]);
+    // After the turn the process has the new preset: no warning.
+    expect(memberWarning({ ...running, processPreset: "ask" }, false)).toBeNull();
+    // The rule fails closed: a report of Full auto shows the warning, also
+    // for the moderator. A removed member does not run: no warning.
+    const moderator = member("m", {
+      permissionPreset: "ask",
+      isModerator: true,
+      processPreset: "full_auto",
+    });
+    expect(memberWarning(moderator, false)).toBe("full_auto_ending");
+    expect(roomWarnings([{ ...running, removed: true }], false)).toEqual([]);
+  });
+
+  test("an Edit of one agent from Full auto gives full_auto_ending until the turn ends", () => {
+    const edited = member("a", { permissionPreset: "edit_worktree", processPreset: "full_auto" });
+    expect(memberWarning(edited, false)).toBe("full_auto_ending");
+  });
 });

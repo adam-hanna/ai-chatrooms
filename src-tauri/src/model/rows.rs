@@ -162,6 +162,15 @@ pub struct MemberStatus {
     /// M3: a compaction or a restart waits for idle (section 8.2).
     #[serde(default)]
     pub queued: Option<QueuedContext>,
+    /// Issue #500 (`docs/design-m3.md`, section 19.4): the preset that the
+    /// process of the agent has now, as the supervisor knows it. It differs
+    /// from the effective preset of the row between an Edit or a change of
+    /// the room switch and the step that applies it (at the end of the
+    /// running turn, or at the reload of the process). `None` with no
+    /// process that can run a turn (`stopped`, `error`), and in a status of
+    /// an earlier version.
+    #[serde(default)]
+    pub process_preset: Option<PermissionPreset>,
 }
 
 impl Member {
@@ -219,6 +228,7 @@ impl MemberStatus {
             hold: None,
             context: None,
             queued: None,
+            process_preset: None,
         }
     }
 }

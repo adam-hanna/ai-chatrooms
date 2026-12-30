@@ -4,9 +4,9 @@ import "./PresetWarningBadge.css";
 
 // The one safety badge of the app (PRD 6.4, PRD 12 "Full auto is visible"),
 // and its texts. The kind `room` is the badge of the room switch "Full auto
-// for every agent" (#500) in the room header and in the list of rooms. The room header, the member cards, the note of the members
-// panel and the setup form all use them. `presetWarning` decides which badge
-// a member gets.
+// for every agent" (#500) in the room header. The room header, the member
+// cards, the timeline, the note of the members panel and the agent form use
+// them. `memberWarning` decides which badge a member gets.
 
 /** The full warning of the preset Full auto. M1 runs each agent on Full auto (PRD 13). */
 export const FULL_AUTO_WARNING =
@@ -34,11 +34,30 @@ export const ROOM_FULL_AUTO_NAME =
 /** The full warning of the room switch (#500). */
 export const ROOM_FULL_AUTO_WARNING = `Each agent of this room runs on Full auto, also an agent that you add. The moderator stays on Ask. ${FULL_AUTO_WARNING}`;
 
+/** The visible text of the badge of a process that still has Full auto (#500). */
+export const FULL_AUTO_ENDING_TEXT = "Full auto until this turn ends";
+
+/** The text that a screen reader reads for that badge (#500). */
+export const FULL_AUTO_ENDING_NAME =
+  "Full auto until this turn ends: this agent still runs commands without asking";
+
+/** The note of the members panel for that badge (#500). */
+export const FULL_AUTO_ENDING_NOTE =
+  "The preset of an agent changed, but its process still runs on Full auto. The new preset applies when its turn ends.";
+
+/** The full warning of that badge (#500). */
+export const FULL_AUTO_ENDING_WARNING = `The preset of this agent changed, but the process of the agent still runs on Full auto. The new preset applies when its turn ends. Until then: ${FULL_AUTO_WARNING}`;
+
 /** The badges: the warning of a member, and `room` for the room switch (#500). */
 export type BadgeKind = NonNullable<PresetWarning> | "room";
 
 const BADGES = {
   full_auto: { text: "Full auto", name: FULL_AUTO_NAME, title: FULL_AUTO_WARNING },
+  full_auto_ending: {
+    text: FULL_AUTO_ENDING_TEXT,
+    name: FULL_AUTO_ENDING_NAME,
+    title: FULL_AUTO_ENDING_WARNING,
+  },
   unknown: { text: "Safety unknown", name: UNKNOWN_PRESET_NAME, title: UNKNOWN_PRESET_WARNING },
   room: { text: "Full auto", name: ROOM_FULL_AUTO_NAME, title: ROOM_FULL_AUTO_WARNING },
 } satisfies Record<BadgeKind, { text: string; name: string; title: string }>;

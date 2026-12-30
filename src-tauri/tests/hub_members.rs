@@ -380,11 +380,12 @@ async fn an_edit_writes_each_field_with_its_revisions_its_events_and_the_link_ca
 
         let events = h.sink.take();
         assert_eq!(member_changes(&events), 1, "{field}");
-        // `RoomChanged` comes for a new role only: a new prompt changes
-        // `roster_rev` (M5) and no field of the room summary.
+        // `RoomChanged` comes for a new role and a new preset only: a new
+        // prompt changes `roster_rev` (M5) and no field of the room summary.
+        // A new preset can change `full_auto_ending` (#500).
         assert_eq!(
             room_changes(&events),
-            usize::from(field == "role"),
+            usize::from(field == "role" || field == "preset"),
             "{field}"
         );
         let kinds: Vec<RoomEventKind> = room_events_of(&events)

@@ -8,6 +8,7 @@ import { type CoreEvent, EVENTS, onCoreEvent, onMemberChanged, onRoomChanged } f
 
 const ROOM: RoomSummary = {
   fullAuto: false,
+  fullAutoEnding: false,
   id: "r1",
   name: "billing",
   brief: "",
@@ -57,6 +58,7 @@ const MEMBER: MemberView = {
   queued: null,
   adopted: false,
   promptBytes: 0,
+  processPreset: null,
 };
 
 beforeEach(() => {

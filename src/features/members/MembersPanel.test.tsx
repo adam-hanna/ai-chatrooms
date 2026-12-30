@@ -12,6 +12,8 @@ import { RETRY_WAIT_MS } from "./MemberCard";
 import { MembersPanel } from "./MembersPanel";
 import { ERROR_TEXT_LIMIT, MODEL_LIMIT, ROLE_LIMIT } from "./memberText";
 import {
+  FULL_AUTO_ENDING_NAME,
+  FULL_AUTO_ENDING_NOTE,
   FULL_AUTO_NAME,
   FULL_AUTO_WARNING,
   UNKNOWN_PRESET_NAME,
@@ -392,6 +394,22 @@ describe("the safety badge", () => {
       members: [HUMAN, member("ask", { permissionPreset: "ask" })],
     });
     expect(allBadges(card("ask"))).toHaveLength(0);
+    expect(screen.queryByText("This room is on Full auto.")).toBeNull();
+  });
+
+  // Review of PR #516: off applies when the running turn ends.
+  test("after off, a card says Full auto until this turn ends while its process has Full auto", () => {
+    renderPanel({
+      room: { ...ROOM_PROPS.room, fullAuto: false },
+      members: [
+        HUMAN,
+        member("busy", { permissionPreset: "ask", processPreset: "full_auto" }),
+        member("idle", { permissionPreset: "ask", processPreset: "ask" }),
+      ],
+    });
+    expect(badges(card("busy"), FULL_AUTO_ENDING_NAME)).toHaveLength(1);
+    expect(allBadges(card("idle"))).toHaveLength(0);
+    expect(screen.getByText(FULL_AUTO_ENDING_NOTE)).toBeTruthy();
     expect(screen.queryByText("This room is on Full auto.")).toBeNull();
   });
 

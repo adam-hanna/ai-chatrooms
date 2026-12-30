@@ -88,6 +88,12 @@ pub struct RoomSummary {
     /// of rooms.
     #[serde(default)]
     pub full_auto: bool,
+    /// Issue #500 (`docs/design-m3.md`, section 19.4): an active agent
+    /// still runs on a process with Full auto, but its effective preset is
+    /// not Full auto any more (the room switch went off, or an Edit). The
+    /// change applies when its turn ends. The list of rooms says so.
+    #[serde(default)]
+    pub full_auto_ending: bool,
 }
 
 impl RoomSummary {
@@ -119,6 +125,7 @@ impl RoomSummary {
             moderator_turns: room.moderator_turns,
             turns_used: room.turns_used,
             full_auto: room.full_auto,
+            full_auto_ending: full_auto_ending(room, members),
         }
     }
 
@@ -129,6 +136,19 @@ impl RoomSummary {
         self.waiting = waiting;
         self
     }
+}
+
+/// Issue #500 (`docs/design-m3.md`, section 19.4): an active agent whose
+/// process still has Full auto while its effective preset is another one.
+/// The supervisor reports the preset of the process
+/// (`MemberStatus::process_preset`).
+pub fn full_auto_ending(room: &Room, members: &[Member]) -> bool {
+    members.iter().any(|member| {
+        member.kind == MemberKind::Agent
+            && member.removed_at.is_none()
+            && member.status.process_preset == Some(PermissionPreset::FullAuto)
+            && member.effective_preset(room.full_auto) != PermissionPreset::FullAuto
+    })
 }
 
 /// The count of active agents in `needs_approval` (`docs/design-m3.md`,
@@ -204,6 +224,12 @@ pub struct MemberView {
     /// (`docs/design-m5.md`, section 6.3).
     #[serde(default)]
     pub prompt_bytes: u32,
+    /// Issue #500 (`docs/design-m3.md`, section 19.4): the preset of the
+    /// process of the agent now (`MemberStatus::process_preset`). The UI
+    /// shows Full auto while the process still has it, also after the
+    /// effective preset changed. `None`: no process that can run a turn.
+    #[serde(default)]
+    pub process_preset: Option<PermissionPreset>,
 }
 
 impl MemberView {
@@ -237,6 +263,7 @@ impl MemberView {
             queued: member.status.queued,
             adopted: member.adopt_session.is_some(),
             prompt_bytes: u32::try_from(member.prompt.len()).unwrap_or(u32::MAX),
+            process_preset: member.status.process_preset,
         }
     }
 }
@@ -945,6 +972,7 @@ mod tests {
             launch_env: LaunchEnv::Native,
             cwd: Some("/repo".into()),
             status: MemberStatus {
+                process_preset: None,
                 state: MemberState::Error,
                 error: Some(MemberError {
                     kind: MemberErrorKind::LoginNeeded,
@@ -984,7 +1012,8 @@ mod tests {
                 "isModerator": false, "hold": null, "cwd": "/repo",
                 "worktreePath": null, "branch": null, "joinedSeq": 0,
                 "contextPolicy": "compact", "compactThreshold": 75, "context": null,
-                "queued": null, "adopted": false, "promptBytes": 1
+                "queued": null, "adopted": false, "promptBytes": 1,
+                "processPreset": null
             })
         );
     }
@@ -1029,7 +1058,7 @@ mod tests {
                     "pauseReason": null, "quiet": false, "needsRouting": 3,
                     "readSeq": 0, "closeProposal": null, "hasModerator": false,
                     "needsApproval": 0, "waiting": 0, "moderatorTurns": 0, "turnsUsed": 0,
-                    "fullAuto": false })
+                    "fullAuto": false, "fullAutoEnding": false })
         );
     }
 

@@ -166,6 +166,12 @@ impl SessionPart {
         }
     }
 
+    /// The preset of the current process, as far as the machine knows
+    /// (issue #500: `MemberStatus::process_preset`).
+    pub(super) fn process_preset(&self) -> PermissionPreset {
+        self.process.preset
+    }
+
     /// `release_owed` is set (`docs/design-m4.md`, section 6.3). Issue 3.1
     /// reads it for "can steer" (section 7.6).
     #[allow(dead_code, reason = "machine/steer.rs reads it (issue 3.1)")]
@@ -289,7 +295,12 @@ impl Machine {
             Ok(()) => {
                 Self::log(out, "the edited settings are applied");
                 if let Some(applied) = applying {
+                    let preset_changed = applied.preset != self.session.process.preset;
                     self.session.process = applied;
+                    // Issue #500: the UI shows the preset of the process.
+                    if preset_changed {
+                        self.set_status(out);
+                    }
                 }
             }
             Err(DriverError::RestartNeeded(_) | DriverError::Unsupported(_)) => {
@@ -336,10 +347,14 @@ impl Machine {
     /// A `Start` or a `Resume` (`mod.rs`, `launch`): the new process reads
     /// the member row, so it has the settings, and no reload is due. A
     /// Start fresh that waited ends: the launch replaces it.
-    pub(super) fn on_launch(&mut self) {
-        self.session.process = ProcessValues::of(&self.settings);
+    /// Returns `true` when the preset of the process changed (issue #500).
+    pub(super) fn on_launch(&mut self) -> bool {
+        let target = ProcessValues::of(&self.settings);
+        let preset_changed = target.preset != self.session.process.preset;
+        self.session.process = target;
         self.session.reload_due = false;
         self.session.fresh_pending = false;
+        preset_changed
     }
 
     /// The model, the effort or the preset of the settings differ from the

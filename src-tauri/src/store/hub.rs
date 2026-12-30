@@ -675,17 +675,29 @@ impl HubWriter {
     /// # Errors
     ///
     /// Returns [`StoreError::NotFound`] when the room does not exist.
-    pub async fn set_room_full_auto(&mut self, room: &RoomId, on: bool) -> StoreResult<Room> {
+    pub async fn set_room_full_auto(
+        &mut self,
+        room: &RoomId,
+        on: bool,
+        event: &RoomEventKind,
+        at: UnixMillis,
+    ) -> StoreResult<(Room, RoomEvent)> {
+        // One transaction: the switch never changes with no row in the
+        // timeline and the export (review of PR #516).
+        let mut tx = rows::begin_write(&self.writer).await?;
         let row = sqlx::query(concat!(
             "UPDATE rooms SET full_auto = ? WHERE id = ? RETURNING ",
             room_columns!()
         ))
         .bind(on)
         .bind(room.as_str())
-        .fetch_optional(&self.writer)
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or_else(|| StoreError::NotFound(format!("room {room}")))?;
-        rows::room_from_row(&row)
+        let updated = rows::room_from_row(&row)?;
+        let written = insert_room_event(&mut tx, room, event, at).await?;
+        tx.commit().await?;
+        Ok((updated, written))
     }
 
     /// Writes the quiet flag of a room.
@@ -3022,6 +3034,7 @@ mod tests {
         moderator.is_moderator = true;
         moderator.effort = Some(Effort::Max);
         moderator.status = MemberStatus {
+            process_preset: None,
             state: MemberState::Error,
             error: Some(MemberError {
                 kind: MemberErrorKind::ProviderNotFound,
@@ -3634,6 +3647,7 @@ mod tests {
         send(&mut writer, &room, &h, &[&waiting]).await;
 
         let busy = MemberStatus {
+            process_preset: None,
             state: MemberState::Error,
             error: Some(MemberError {
                 kind: MemberErrorKind::ProcessExited,
@@ -3726,6 +3740,7 @@ mod tests {
         let (_dir, store, mut writer, _room, a) = one_agent_with(0).await;
         let statuses = [
             MemberStatus {
+                process_preset: None,
                 state: MemberState::Error,
                 error: Some(MemberError {
                     kind: MemberErrorKind::LoginNeeded,
@@ -3737,6 +3752,7 @@ mod tests {
                 queued: None,
             },
             MemberStatus {
+                process_preset: None,
                 state: MemberState::Idle,
                 error: None,
                 route: Some(Route::ApiKey),

@@ -22,6 +22,7 @@ import { ROOM_PROMPT_LIMIT_BYTES } from "../agentForm/promptSize";
 import { MODERATOR_ABOUT, rolePreset } from "../agentForm/rolePresets";
 import { BUILT_IN_DEFAULTS } from "../members/agentSettings";
 import { FULL_AUTO_WARNING } from "../members/PresetWarningBadge";
+import { FULL_AUTO_NEW_AGENT_NOTE } from "../roomSettings/FullAutoSwitch";
 import { ROUTING_TIMEOUT_LABEL } from "../roomSettings/form";
 import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "../roomSettings/limits";
 import { APPLIES_AT_START, TRUST_LABEL } from "../trust/RepoTrust";
@@ -1806,6 +1807,22 @@ describe("the room switch Full auto for every agent", () => {
     expect(spec.fullAuto).toBe(true);
     // The agent keeps its own preset: off gives it back.
     expect(spec.agents[0]?.permissionPreset).toBe("ask");
+  });
+
+  // Review of PR #516: the agent dialog of the wizard has the note of the switch.
+  test("with the switch on, the agent dialog says that the agent runs on Full auto", async () => {
+    renderWizard();
+    await settle();
+    await fillRoom();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Add agent" })));
+    expect(within(dialog("Add agent")).queryByTestId("room-full-auto-note")).toBeNull();
+    fireEvent.click(within(dialog("Add agent")).getByRole("button", { name: "Cancel" }));
+    fireEvent.click(switchBox());
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Add agent" })));
+    const note = within(dialog("Add agent")).getByTestId("room-full-auto-note");
+    expect(note.textContent).toContain(FULL_AUTO_NEW_AGENT_NOTE);
+    const select = within(dialog("Add agent")).getByLabelText("Permission preset");
+    expect(select.getAttribute("aria-describedby")?.split(" ")).toContain(note.id);
   });
 
   test("Cancel of the confirmation creates no room and keeps the form", async () => {

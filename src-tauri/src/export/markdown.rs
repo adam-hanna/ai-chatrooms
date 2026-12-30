@@ -602,12 +602,14 @@ fn member_row(member: &Member, room_full_auto: bool) -> String {
 
 /// The preset cell of a member row (issue #500; `docs/design-m3.md`,
 /// section 19.2): the own preset of the row, and the preset that the agent
-/// runs with when the room switch changes it. `-` for the human.
+/// runs with when the room switch changes it. `-` for the human. A removed
+/// member does not run, and the switch never applies to the moderator, so
+/// both show their own preset (review of PR #516).
 fn preset_cell(member: &Member, room_full_auto: bool) -> String {
     let Some(own) = member.permission_preset else {
         return "-".to_owned();
     };
-    if member.kind == MemberKind::Human {
+    if member.kind == MemberKind::Human || member.removed_at.is_some() || member.is_moderator {
         return own.as_str().to_owned();
     }
     let effective = member.effective_preset(room_full_auto);

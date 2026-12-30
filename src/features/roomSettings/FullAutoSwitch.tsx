@@ -3,8 +3,8 @@
 //
 // To turn it on, the user confirms one time in a modal dialog. The dialog
 // names the agents and gives the warning of Full auto. Off needs no
-// confirmation: it takes a right away. The moderator never changes: it stays
-// on Ask.
+// confirmation, because it takes a permission away. The moderator never
+// changes: it stays on Ask.
 
 import { type JSX, type RefObject, useId, useRef, useState } from "react";
 import { errorText } from "../../core/coreText";
@@ -28,6 +28,13 @@ export const FULL_AUTO_NEW_AGENT_NOTE =
 export const FULL_AUTO_EDIT_NOTE =
   "This room is on Full auto: the agent runs on Full auto, whatever this preset is. The room switch overrides it. When the room switch goes off, the agent runs on this preset.";
 
+/**
+ * What "off" does to an agent that works now (#500, docs/design-m3.md,
+ * section 19.4). The room settings show it under the switch while it is on.
+ */
+export const FULL_AUTO_OFF_TIMING =
+  'Off: an agent that runs a turn now keeps Full auto until that turn ends. Its badge says "Full auto until this turn ends" until then.';
+
 /** What the change does to an agent that works now (the dialog of the room settings). */
 export const FULL_AUTO_TIMING =
   "An agent that runs a turn now changes when that turn ends. A request that waits in the approvals tray still waits for your answer. The change can restart the process of an agent. Its context stays.";
@@ -39,6 +46,8 @@ export type FullAutoSwitchProps = {
   agentNames: readonly string[];
   /** The text after the names in the dialog, for example `FULL_AUTO_TIMING`. */
   timing?: string | undefined;
+  /** The text under the switch while it is on, for example `FULL_AUTO_OFF_TIMING`. */
+  offTiming?: string | undefined;
   /** The switch is off for input (a closed room, a save in progress). */
   disabled?: boolean | undefined;
   /**
@@ -86,7 +95,9 @@ export function FullAutoSwitch(props: FullAutoSwitchProps): JSX.Element {
           type="checkbox"
           checked={props.on}
           disabled={props.disabled === true || busy}
-          aria-describedby={`${id}-help`}
+          aria-describedby={
+            props.on && props.offTiming !== undefined ? `${id}-help ${id}-off` : `${id}-help`
+          }
           onChange={(event) => {
             if (event.target.checked) {
               setError(null);
@@ -102,6 +113,11 @@ export function FullAutoSwitch(props: FullAutoSwitchProps): JSX.Element {
       <p className="hint" id={`${id}-help`}>
         {FULL_AUTO_SWITCH_HELP}
       </p>
+      {props.on && props.offTiming !== undefined && (
+        <p className="hint" id={`${id}-off`}>
+          {props.offTiming}
+        </p>
+      )}
       {error !== null && (
         <p className="field-error" role="alert">
           The switch did not change:{" "}

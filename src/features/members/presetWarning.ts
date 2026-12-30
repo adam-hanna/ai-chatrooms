@@ -16,6 +16,13 @@
 // not the moderator on Full auto, and the row of the agent keeps its own
 // preset. `effectivePreset` gives the preset that a member runs with. It has
 // the rule of `Member::effective_preset` in the core.
+//
+// #500 (docs/design-m3.md, section 19.4): a change of the preset applies when
+// the running turn ends. Until then the process of the agent keeps its old
+// preset. The supervisor reports that preset (`MemberView.processPreset`).
+// While the process still has Full auto and the effective preset is another
+// one, the member gets the warning `full_auto_ending`: the UI never says
+// "safe" before the process changed.
 
 import type { MemberKind } from "../../bindings/MemberKind";
 import type { MemberView } from "../../bindings/MemberView";
@@ -24,14 +31,17 @@ import { isRemoved } from "../../state/members";
 
 /**
  * `full_auto`: the agent runs with the safety checks of its CLI off.
+ * `full_auto_ending`: the agent gets another preset when its turn ends, and
+ * until then its process still runs with the safety checks off (#500).
  * `unknown`: the app does not know the preset. Treat it as Full auto.
  * `null`: no warning.
  */
-export type PresetWarning = "full_auto" | "unknown" | null;
+export type PresetWarning = "full_auto" | "full_auto_ending" | "unknown" | null;
 
 /** The order in which the header and the panel note show the warnings. */
 const WARNING_ORDER = [
   "full_auto",
+  "full_auto_ending",
   "unknown",
 ] as const satisfies readonly NonNullable<PresetWarning>[];
 
@@ -73,9 +83,20 @@ export function effectivePreset(
   return roomFullAuto ? "full_auto" : member.permissionPreset;
 }
 
-/** The warning of a member that is not removed, with the room switch (#500). */
-export function memberWarning(member: PresetFacts, roomFullAuto: boolean): PresetWarning {
-  return presetWarning(effectivePreset(member, roomFullAuto), member.kind);
+/**
+ * The warning of a member that is not removed, with the room switch and the
+ * preset of its process (#500). `processPreset` is optional for a caller
+ * that has no live member.
+ */
+export function memberWarning(
+  member: PresetFacts & Partial<Pick<MemberView, "processPreset">>,
+  roomFullAuto: boolean,
+): PresetWarning {
+  const warning = presetWarning(effectivePreset(member, roomFullAuto), member.kind);
+  if (warning === null && member.kind === "agent" && member.processPreset === "full_auto") {
+    return "full_auto_ending";
+  }
+  return warning;
 }
 
 /**

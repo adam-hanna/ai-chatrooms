@@ -32,6 +32,7 @@ import { MembersPanel, type ModeratorDialogProps } from "../members/MembersPanel
 import { PresetWarningBadge } from "../members/PresetWarningBadge";
 import { roomWarnings } from "../members/presetWarning";
 import {
+  FULL_AUTO_OFF_TIMING,
   FULL_AUTO_SWITCH_LABEL,
   FULL_AUTO_TIMING,
   FullAutoSwitch,
@@ -516,6 +517,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
                 on={summary.fullAuto}
                 agentNames={switchedAgents}
                 timing={FULL_AUTO_TIMING}
+                offTiming={FULL_AUTO_OFF_TIMING}
                 onChange={calls.setRoomFullAuto}
               />
             </section>

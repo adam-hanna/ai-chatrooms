@@ -159,21 +159,30 @@ impl Hub {
             return Ok((summary, After::default()));
         }
 
-        let updated = self.writer.set_room_full_auto(room, on).await?;
-        tracing::info!(room = %room, on, "the hub changed the room switch Full auto");
-
-        // After the commit: no step that can fail the command.
+        // The active agents that the switch changes: not the moderator.
         let agents: Vec<MemberId> = members
             .iter()
             .filter(|member| is_active_agent(member) && !member.is_moderator)
             .map(|member| member.id.clone())
             .collect();
-        let mut after = After::default();
         let kind = RoomEventKind::FullAutoSwitched {
             on,
             members: agents.clone(),
         };
-        self.logged_room_event(room, kind, &mut after).await;
+        // The switch and its room event are one transaction.
+        let (updated, event) = self
+            .writer
+            .set_room_full_auto(room, on, &kind, self.clock.now())
+            .await?;
+        tracing::info!(room = %room, on, "the hub changed the room switch Full auto");
+
+        // After the commit: no step that can fail the command.
+        let mut after = After::default();
+        after
+            .events
+            .push(UiEvent::RoomEvent(crate::model::RoomEventView::from_event(
+                &event,
+            )));
         let summary = self.summary(&updated, &members, needs_human).await;
         let summary = self.changed(summary, &mut after).await;
         // The events first, then the signals, then the answer (as

@@ -1156,6 +1156,8 @@ export function Wizard(props: WizardProps): JSX.Element {
             providers,
             repo,
             roomHasModerator: true,
+            // #500: the note of the room switch, as in Add agent.
+            roomFullAuto: draft.fullAuto,
             listModels: api.listModels,
             onChange: (value) => changeAgent(dialog, value),
             takenNames: otherNames(draft, dialog.key),

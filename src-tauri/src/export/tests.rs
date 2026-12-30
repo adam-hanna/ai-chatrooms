@@ -1179,6 +1179,16 @@ fn both_formats_give_the_room_switch_and_the_effective_preset() {
     let moderator = &value["members"][2];
     assert_eq!(moderator["effectivePreset"], "ask");
     assert_eq!(value["members"][0]["effectivePreset"], Value::Null);
+    // A removed agent does not run (review of PR #516).
+    assert_eq!(value["members"][3]["name"], "old");
+    assert_eq!(value["members"][3]["effectivePreset"], Value::Null);
+    // The moderator and the removed agent show their own preset in Markdown:
+    // only `impl` has the text of the switch.
+    assert_eq!(
+        markdown.matches("room switch; own preset").count(),
+        1,
+        "{markdown}"
+    );
 
     // Off: the room line says so, and each agent runs on its own preset.
     export.room.full_auto = false;

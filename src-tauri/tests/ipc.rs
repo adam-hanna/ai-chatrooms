@@ -706,6 +706,7 @@ async fn fail_deliveries(writer: &mut HubWriter, member: &str) {
 /// deliveries, and the reviewer one.
 async fn seed(writer: &mut HubWriter) {
     let reviewer_status = MemberStatus {
+        process_preset: None,
         state: MemberState::Error,
         error: Some(MemberError {
             kind: MemberErrorKind::LoginNeeded,
@@ -2837,6 +2838,7 @@ impl Gate {
     /// it. Each later event waits in the queue.
     fn close(&self, sink: &dyn EventSink) {
         let room = RoomSummary {
+            full_auto_ending: false,
             full_auto: false,
             id: RoomId::from(GATE_ROOM),
             name: GATE_ROOM.into(),

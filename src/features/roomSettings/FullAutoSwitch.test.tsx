@@ -94,7 +94,7 @@ describe("turn off", () => {
 
 describe("errors", () => {
   test("a conflict shows the text of the core, and the switch keeps the stored value", async () => {
-    const text = "This changed on another device. Look at the new values and save again.";
+    const text = "This changed in the meantime. Look at the new values and try again.";
     const onChange = vi.fn(() => Promise.reject(new CoreError("conflict", text)));
     renderSwitch({ onChange });
     fireEvent.click(box());

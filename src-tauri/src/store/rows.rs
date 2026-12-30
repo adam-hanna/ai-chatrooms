@@ -124,6 +124,9 @@ struct StatusJson {
     /// M3. An M1 or M2 row has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     queued: Option<QueuedContext>,
+    /// Issue #500. A row of an earlier version has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    process_preset: Option<crate::model::PermissionPreset>,
 }
 
 /// The time now, in milliseconds since the Unix epoch. A clock before the
@@ -279,6 +282,7 @@ pub(super) fn status_json(status: &MemberStatus) -> StoreResult<String> {
             hold: status.hold,
             context: status.context,
             queued: status.queued,
+            process_preset: status.process_preset,
         },
         "status_json",
     )
@@ -345,6 +349,7 @@ pub(super) fn member_from_row(row: &SqliteRow) -> StoreResult<Member> {
             hold: status.hold,
             context: status.context,
             queued: status.queued,
+            process_preset: status.process_preset,
         },
         joined_seq: get_i64(row, "joined_seq")?,
         removed_at: get_opt_i64(row, "removed_at")?,
@@ -504,6 +509,7 @@ mod tests {
     #[test]
     fn status_json_keeps_the_error_and_the_route() {
         let status = MemberStatus {
+            process_preset: None,
             state: MemberState::Error,
             error: Some(MemberError {
                 kind: MemberErrorKind::LoginNeeded,

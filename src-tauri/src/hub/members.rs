@@ -538,7 +538,10 @@ impl Hub {
         let mut after = After::default();
         let view = MemberView::from_member(&edited, pending);
         after.events.push(UiEvent::MemberChanged(view.clone()));
-        if role_changed {
+        // Issue #500: a new preset can change `RoomSummary::full_auto_ending`
+        // while the process still has the old one.
+        let preset_changed = edited.permission_preset != old.permission_preset;
+        if role_changed || preset_changed {
             match self.summary_of(&updated).await {
                 Ok(summary) => after.events.push(UiEvent::RoomChanged(summary)),
                 Err(error) => {

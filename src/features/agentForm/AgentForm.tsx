@@ -959,7 +959,9 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
               <select
                 id={`${id}-preset`}
                 value={value.permissionPreset}
-                aria-describedby={`${id}-preset-hint`}
+                aria-describedby={
+                  roomFullAuto ? `${id}-preset-hint ${id}-room-full-auto` : `${id}-preset-hint`
+                }
                 onChange={(event) => {
                   const preset = PRESETS.find((item) => item === event.target.value);
                   if (preset !== undefined) change({ permissionPreset: preset });
@@ -974,7 +976,11 @@ export function AgentForm(props: AgentFormProps): JSX.Element {
               {value.permissionPreset === "full_auto" && <PresetWarningBadge warning="full_auto" />}
             </div>
             {roomFullAuto && (
-              <p className="agent-form-room-full-auto" data-testid="room-full-auto-note">
+              <p
+                className="agent-form-room-full-auto"
+                id={`${id}-room-full-auto`}
+                data-testid="room-full-auto-note"
+              >
                 <PresetWarningBadge warning="room" />{" "}
                 {editing ? FULL_AUTO_EDIT_NOTE : FULL_AUTO_NEW_AGENT_NOTE}
               </p>

@@ -598,7 +598,7 @@ pub enum HubError {
     /// The stored value differs from the value that the form of the caller
     /// loaded. The hub wrote nothing. The command gives the error kind
     /// `conflict`.
-    #[error("This changed on another device. Look at the new values and save again.")]
+    #[error("This changed in the meantime. Look at the new values and try again.")]
     Changed,
 }
 
@@ -1168,6 +1168,7 @@ mod tests {
         let (hub, mut rx) = HubHandle::channel(8);
         let snapshot = RoomSnapshot {
             room: RoomSummary {
+                full_auto_ending: false,
                 full_auto: false,
                 id: RoomId::from("r"),
                 name: "n".into(),

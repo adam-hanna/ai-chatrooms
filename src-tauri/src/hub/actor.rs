@@ -1614,6 +1614,9 @@ impl Hub {
         let pending = self.pending_of(&row).await?;
         let approval_changed = (row.status.state == MemberState::NeedsApproval)
             != (status.state == MemberState::NeedsApproval);
+        // Issue #500: the preset of the process can change
+        // `RoomSummary::full_auto_ending`.
+        let process_changed = row.status.process_preset != status.process_preset;
         self.writer
             .set_member_status(member, &status)
             .await
@@ -1633,7 +1636,7 @@ impl Hub {
             .events
             .iter()
             .any(|event| matches!(event, UiEvent::RoomChanged(_)));
-        if approval_changed && !room_changed {
+        if (approval_changed || process_changed) && !room_changed {
             // A failure is logged: the count is a view, and the next change
             // sends it again.
             match self.room_summary_now(&row.room_id).await {
@@ -2951,6 +2954,7 @@ mod tests {
         h.sink.take();
 
         let status = MemberStatus {
+            process_preset: None,
             state: MemberState::Error,
             error: Some(MemberError {
                 kind: MemberErrorKind::LoginNeeded,

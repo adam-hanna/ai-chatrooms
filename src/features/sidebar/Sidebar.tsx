@@ -2,7 +2,11 @@
 
 import { type JSX, useMemo } from "react";
 import type { RoomSummary } from "../../bindings/RoomSummary";
-import { ROOM_FULL_AUTO_WARNING } from "../members/PresetWarningBadge";
+import {
+  FULL_AUTO_ENDING_TEXT,
+  FULL_AUTO_ENDING_WARNING,
+  ROOM_FULL_AUTO_WARNING,
+} from "../members/PresetWarningBadge";
 import { roomStateLabel, unreadCount } from "../room/roomText";
 import "./sidebar.css";
 
@@ -30,7 +34,8 @@ export function byCreation(a: RoomSummary, b: RoomSummary): number {
  * human (`needsRouting`, the messages in `needs_human`, design-m5 15.5),
  * the badge "No moderator" (a room of an earlier version), the badge "Full
  * auto" next to the name when the room switch "Full auto for every agent" is
- * on (#500), and a badge with
+ * on (#500), "Full auto until this turn ends" while the process of an agent
+ * still has Full auto after a change (`fullAutoEnding`), and a badge with
  * the count of agents that wait for an approval (`needsApproval`,
  * docs/design-m3.md 13.4). The buttons New room and Templates open the
  * wizard.
@@ -95,6 +100,17 @@ function RoomRow(props: {
             <span className="sidebar-sr-only">, </span>
             Full auto
             <span className="sidebar-sr-only"> for every agent</span>
+          </span>
+        )}
+        {/* #500: off, but a process still runs on Full auto until its turn ends. */}
+        {!room.fullAuto && room.fullAutoEnding && (
+          <span
+            className="badge badge-warning sidebar-full-auto"
+            data-testid="full-auto-ending"
+            title={FULL_AUTO_ENDING_WARNING}
+          >
+            <span className="sidebar-sr-only">, </span>
+            {FULL_AUTO_ENDING_TEXT}
           </span>
         )}
       </span>

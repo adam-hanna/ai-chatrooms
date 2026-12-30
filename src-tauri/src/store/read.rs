@@ -1521,6 +1521,7 @@ mod tests {
             .await
             .unwrap();
         let status = MemberStatus {
+            process_preset: None,
             state: MemberState::Running,
             error: None,
             route: Some(Route::Subscription),

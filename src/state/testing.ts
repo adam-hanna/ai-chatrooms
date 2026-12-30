@@ -16,6 +16,7 @@ export const ROOM_ID = "room-1";
 export function summary(change: Partial<RoomSummary> = {}): RoomSummary {
   return {
     fullAuto: false,
+    fullAutoEnding: false,
     id: ROOM_ID,
     name: "Review loop",
     brief: "Fix the parser.",
@@ -71,6 +72,7 @@ export function member(id: string, change: Partial<MemberView> = {}): MemberView
     adopted: false,
     // M5 (docs/design-m5.md, section 6.3).
     promptBytes: 0,
+    processPreset: null,
     ...change,
   };
 }

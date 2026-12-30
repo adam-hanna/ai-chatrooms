@@ -74,7 +74,8 @@ struct MemberJson<'a> {
     permission_preset: Option<&'static str>,
     /// Issue #500 (`docs/design-m3.md`, section 19.2): the preset that the
     /// agent runs with: Full auto while the room switch is on, ask for the
-    /// moderator; `None` for the human.
+    /// moderator; `None` for the human and for a removed member, which does
+    /// not run.
     effective_preset: Option<&'static str>,
     branch: Option<&'a str>,
     worktree_path: Option<&'a str>,
@@ -328,8 +329,9 @@ impl Writer for JsonWriter {
                     effort: member.effort.map(|effort| effort.as_str()),
                     prompt: (member.kind != MemberKind::Human).then_some(member.prompt.as_str()),
                     permission_preset: member.permission_preset.map(|preset| preset.as_str()),
-                    effective_preset: (member.kind != MemberKind::Human)
-                        .then(|| member.effective_preset(room.full_auto).as_str()),
+                    effective_preset: (member.kind != MemberKind::Human
+                        && member.removed_at.is_none())
+                    .then(|| member.effective_preset(room.full_auto).as_str()),
                     branch: member.branch.as_deref(),
                     worktree_path: member.worktree_path.as_deref(),
                     joined_seq: member.joined_seq,

@@ -49,7 +49,7 @@ const PROVIDER: &str = "fake";
 const MODERATOR: &str = "moderator";
 
 /// The text of the conflict error (`docs/design-phone.md`, section 11.2).
-const CHANGED: &str = "This changed on another device. Look at the new values and save again.";
+const CHANGED: &str = "This changed in the meantime. Look at the new values and try again.";
 
 fn moderator() -> NewModerator {
     NewModerator {
@@ -100,10 +100,23 @@ struct Harness {
     provider: Arc<FakeProvider>,
 }
 
+/// The script of one agent: its name, `live` (the driver changes the
+/// preset of a live session, as Codex does) or not (a change needs a new
+/// process, as Claude Code needs for a change to or from Full auto), and its
+/// turns.
+type AgentScript = (&'static str, bool, Vec<FakeTurn>);
+
 impl Harness {
     /// The agent `claude` needs a new process for a change of the preset,
     /// as the Claude driver does for a change to or from Full auto.
     fn new() -> Self {
+        Self::with(vec![])
+    }
+
+    /// As [`Harness::new`], with a script for each agent of `scripts`. The
+    /// agent `claude` keeps its kind (not live) when `scripts` does not
+    /// name it.
+    fn with(scripts: Vec<AgentScript>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         let repo = dir.path().join("repo");
@@ -118,14 +131,31 @@ impl Harness {
             fake,
             provider,
         };
-        h.script(
-            "claude",
+        let named = scripts.iter().any(|(name, _, _)| *name == "claude");
+        for (name, live, turns) in scripts {
+            h.script_agent(name, live, turns);
+        }
+        if !named {
+            h.script_agent("claude", false, vec![]);
+        }
+        h
+    }
+
+    /// The script of an agent of the kind `live` (see [`AgentScript`]).
+    fn script_agent(&self, name: &str, live: bool, turns: Vec<FakeTurn>) {
+        let calls = if live {
+            vec![]
+        } else {
+            vec![FakeStep::SetPresetResult(Err(FakeFailure::RestartNeeded)); 8]
+        };
+        self.script(
+            name,
             FakeScript {
-                calls: vec![FakeStep::SetPresetResult(Err(FakeFailure::RestartNeeded)); 8],
+                turns,
+                calls,
                 ..FakeScript::default()
             },
         );
-        h
     }
 
     /// The script of the agent `name`. The text is the own prompt after its
@@ -220,6 +250,49 @@ impl Harness {
         .await;
     }
 
+    /// The preset in force at the first prompt of `member` that holds
+    /// `text` (review of PR #516): the last `set_permission_preset` before
+    /// that prompt, else the preset of the last launch (start or resume)
+    /// before it, whichever came later. A driver that is not `live` refuses
+    /// each live change (`RestartNeeded`), so for it only the launches
+    /// count. The fake records one launch for each `Start` and `Resume`
+    /// call, in the same order.
+    fn preset_at_prompt(&self, member: &MemberId, text: &str, live: bool) -> PermissionPreset {
+        let launches = self.launched(member);
+        let mut launch = 0;
+        let mut current = None;
+        for call in self.fake.calls(member) {
+            match call {
+                FakeCall::Start | FakeCall::Resume(_) => {
+                    current = launches.get(launch).copied();
+                    launch += 1;
+                }
+                FakeCall::SetPermissionPreset(preset) if live => current = Some(preset),
+                FakeCall::Prompt(prompt) if prompt.contains(text) => {
+                    return current.unwrap_or_else(|| panic!("no launch before {text:?}"));
+                }
+                _ => {}
+            }
+        }
+        panic!("{member} got no prompt with {text:?}");
+    }
+
+    /// Waits until the new preset of `member` is in force: a live change for
+    /// a `live` driver, else launch `launch` with it.
+    async fn wait_in_force(
+        &self,
+        member: &MemberId,
+        live: bool,
+        launch: usize,
+        preset: PermissionPreset,
+    ) {
+        if live {
+            self.wait_applied(member, preset).await;
+        } else {
+            self.wait_launch(member, launch, preset).await;
+        }
+    }
+
     /// Waits until `member` applied `preset` with `set_permission_preset`.
     async fn wait_applied(&self, member: &MemberId, preset: PermissionPreset) {
         eventually(
@@ -257,6 +330,30 @@ async fn state_of(core: &Core, room: &RoomId, name: &str) -> MemberState {
         .find(|member| member.name == name)
         .unwrap_or_else(|| panic!("no member {name}"))
         .state
+}
+
+/// The preset that the process of the member runs with, as the supervisor
+/// reports it (`MemberView.process_preset`; review of PR #516).
+async fn process_preset_of(core: &Core, room: &RoomId, name: &str) -> Option<PermissionPreset> {
+    get_room_with(core, room.clone())
+        .await
+        .unwrap()
+        .members
+        .into_iter()
+        .find(|member| member.name == name)
+        .unwrap_or_else(|| panic!("no member {name}"))
+        .process_preset
+}
+
+/// `RoomSummary.full_auto_ending` of the room in the list of rooms.
+async fn full_auto_ending(core: &Core, room: &RoomId) -> bool {
+    list_rooms_with(core)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|summary| summary.id == *room)
+        .unwrap()
+        .full_auto_ending
 }
 
 async fn wait_state(sink: &Sink, core: &Core, room: &RoomId, name: &str, state: MemberState) {
@@ -388,19 +485,24 @@ async fn on_gives_each_agent_full_auto_and_off_gives_back_its_own_preset() {
         stored_preset(&core, claude).await,
         Some(PermissionPreset::Ask)
     );
-    // A message after the change runs on Full auto, after the apply.
-    wait_state(&h.sink, &core, &room, "codex", MemberState::Idle).await;
-    let seq = post(&core, &room, "codex", "the task on full auto").await;
-    wait_done(&h.sink, &core, &room, seq, codex).await;
-    let calls = h.fake.calls(codex);
-    let set = index_of(&calls, |call| {
-        *call == FakeCall::SetPermissionPreset(PermissionPreset::FullAuto)
-    });
-    let prompt = index_of(
-        &calls,
-        |call| matches!(call, FakeCall::Prompt(text) if text.contains("the task on full auto")),
+    // A message after the change runs on Full auto, on each kind of driver.
+    for (name, member) in [("codex", codex), ("claude", claude)] {
+        wait_state(&h.sink, &core, &room, name, MemberState::Idle).await;
+        let seq = post(&core, &room, name, "the task on full auto").await;
+        wait_done(&h.sink, &core, &room, seq, member).await;
+        assert_eq!(
+            process_preset_of(&core, &room, name).await,
+            Some(PermissionPreset::FullAuto)
+        );
+    }
+    assert_eq!(
+        h.preset_at_prompt(codex, "the task on full auto", true),
+        PermissionPreset::FullAuto
     );
-    assert!(set < prompt, "{calls:?}");
+    assert_eq!(
+        h.preset_at_prompt(claude, "the task on full auto", false),
+        PermissionPreset::FullAuto
+    );
 
     // Off.
     let summary = set_room_full_auto_with(&core, room.clone(), false, true)
@@ -409,6 +511,20 @@ async fn on_gives_each_agent_full_auto_and_off_gives_back_its_own_preset() {
     assert!(!summary.full_auto);
     h.wait_applied(codex, PermissionPreset::EditWorktree).await;
     h.wait_launch(claude, 3, PermissionPreset::Ask).await;
+    for (name, member) in [("codex", codex), ("claude", claude)] {
+        wait_state(&h.sink, &core, &room, name, MemberState::Idle).await;
+        let seq = post(&core, &room, name, "the task after off").await;
+        wait_done(&h.sink, &core, &room, seq, member).await;
+    }
+    assert_eq!(
+        h.preset_at_prompt(codex, "the task after off", true),
+        PermissionPreset::EditWorktree
+    );
+    assert_eq!(
+        h.preset_at_prompt(claude, "the task after off", false),
+        PermissionPreset::Ask
+    );
+    assert!(!full_auto_ending(&core, &room).await);
 
     // The moderator: no apply, each launch on Ask.
     assert_eq!(h.applied(moderator), []);
@@ -534,10 +650,10 @@ async fn the_switch_survives_a_restart_of_the_app() {
 
 /// A new agent while the switch is on starts on Full auto, and its row has
 /// the preset of its form (the default of the settings). After off it runs
-/// on that preset. A new agent after off starts on its own preset.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_new_agent_while_on_runs_on_full_auto_and_after_off_on_its_own_preset() {
-    let h = Harness::new();
+/// on that preset. A new agent after off starts on its own preset. On each
+/// kind of driver.
+async fn a_new_agent_case(live: bool) {
+    let h = Harness::with(vec![("late", live, vec![])]);
     let core = h.start().await;
     let (room, _) = h
         .room(
@@ -559,12 +675,25 @@ async fn a_new_agent_while_on_runs_on_full_auto_and_after_off_on_its_own_preset(
         stored_preset(&core, &view.id).await,
         Some(PermissionPreset::EditWorktree)
     );
+    let seq = post(&core, &room, "late", "the late task on").await;
+    wait_done(&h.sink, &core, &room, seq, &view.id).await;
+    assert_eq!(
+        h.preset_at_prompt(&view.id, "the late task on", live),
+        PermissionPreset::FullAuto
+    );
 
     set_room_full_auto_with(&core, room.clone(), false, true)
         .await
         .unwrap();
-    h.wait_applied(&view.id, PermissionPreset::EditWorktree)
+    h.wait_in_force(&view.id, live, 2, PermissionPreset::EditWorktree)
         .await;
+    wait_state(&h.sink, &core, &room, "late", MemberState::Idle).await;
+    let seq = post(&core, &room, "late", "the late task off").await;
+    wait_done(&h.sink, &core, &room, seq, &view.id).await;
+    assert_eq!(
+        h.preset_at_prompt(&view.id, "the late task off", live),
+        PermissionPreset::EditWorktree
+    );
 
     let after = NewMember {
         agent: agent("later", PermissionPreset::Ask),
@@ -575,6 +704,16 @@ async fn a_new_agent_while_on_runs_on_full_auto_and_after_off_on_its_own_preset(
     wait_state(&h.sink, &core, &room, "later", MemberState::Idle).await;
     assert_eq!(h.launched(&later.id), [PermissionPreset::Ask]);
     h.shut_down(&core).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_agent_while_on_runs_on_full_auto_and_after_off_on_its_own_preset_live() {
+    a_new_agent_case(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_agent_while_on_runs_on_full_auto_and_after_off_on_its_own_preset_restart() {
+    a_new_agent_case(false).await;
 }
 
 /// A room made with the switch on (the wizard or a template) starts each
@@ -605,101 +744,127 @@ async fn a_room_made_with_the_switch_on_starts_each_agent_on_full_auto() {
 // A running turn and a waiting request (sections 19.4 and 19.5)
 // ---------------------------------------------------------------------------
 
-/// A turn that runs when the switch goes on ends on the preset of its start,
-/// with its delivery done. The new preset applies after it, before the next
-/// prompt. (The fake records a `set_permission_preset` during a turn as a
-/// break of the contract: `shut_down` checks it.)
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_running_turn_ends_on_its_preset_and_the_switch_applies_after_it() {
-    let h = Harness::new();
-    h.script(
-        "codex",
-        FakeScript {
-            turns: vec![FakeTurn::new(vec![
-                FakeStep::Wait("hold".to_owned()),
-                FakeStep::Text("done".to_owned()),
-            ])],
-            ..FakeScript::default()
-        },
-    );
+/// A turn that runs when the switch changes ends on the preset of its
+/// start, with its delivery done. The new preset applies after it, before
+/// the next prompt. (The fake records a `set_permission_preset` during a
+/// turn as a break of the contract: `shut_down` checks it.) Off while the
+/// turn runs: until the turn ends, the member reports the process preset
+/// Full auto, and the list of rooms says "Full auto until the turns end".
+async fn a_running_turn_case(live: bool, turn_off: bool) {
+    let name = if live { "codex" } else { "claude" };
+    let hold = vec![FakeTurn::new(vec![
+        FakeStep::Wait("hold".to_owned()),
+        FakeStep::Text("done".to_owned()),
+    ])];
+    let h = Harness::with(vec![(name, live, hold)]);
     let core = h.start().await;
     let (room, ids) = h
         .room(
             &core,
-            vec![agent("codex", PermissionPreset::EditWorktree)],
-            false,
+            vec![agent(name, PermissionPreset::EditWorktree)],
+            turn_off,
         )
         .await;
-    let codex = &ids["codex"];
-    let task = post(&core, &room, "codex", "the long task").await;
-    wait_state(&h.sink, &core, &room, "codex", MemberState::Running).await;
+    let member = &ids[name];
+    let (old, new) = if turn_off {
+        (PermissionPreset::FullAuto, PermissionPreset::EditWorktree)
+    } else {
+        (PermissionPreset::EditWorktree, PermissionPreset::FullAuto)
+    };
+    let task = post(&core, &room, name, "the long task").await;
+    wait_state(&h.sink, &core, &room, name, MemberState::Running).await;
 
-    set_room_full_auto_with(&core, room.clone(), true, false)
+    set_room_full_auto_with(&core, room.clone(), !turn_off, turn_off)
         .await
         .unwrap();
     assert_eq!(
-        delivery(&core, &room, task, codex).await,
+        delivery(&core, &room, task, member).await,
         Some(DeliveryState::InTurn)
     );
-    assert_eq!(state_of(&core, &room, "codex").await, MemberState::Running);
+    assert_eq!(state_of(&core, &room, name).await, MemberState::Running);
+    // The process keeps the preset of its start until the turn ends.
+    assert_eq!(process_preset_of(&core, &room, name).await, Some(old));
+    assert_eq!(full_auto_ending(&core, &room).await, turn_off);
 
     h.fake.release("hold");
-    wait_done(&h.sink, &core, &room, task, codex).await;
-    h.wait_applied(codex, PermissionPreset::FullAuto).await;
-    let next = post(&core, &room, "codex", "the next task").await;
-    wait_done(&h.sink, &core, &room, next, codex).await;
+    wait_done(&h.sink, &core, &room, task, member).await;
+    h.wait_in_force(member, live, 2, new).await;
+    wait_state(&h.sink, &core, &room, name, MemberState::Idle).await;
+    let next = post(&core, &room, name, "the next task").await;
+    wait_done(&h.sink, &core, &room, next, member).await;
 
-    let calls = h.fake.calls(codex);
+    assert_eq!(h.preset_at_prompt(member, "the long task", live), old);
+    assert_eq!(h.preset_at_prompt(member, "the next task", live), new);
+    let calls = h.fake.calls(member);
     let held = index_of(
         &calls,
         |call| matches!(call, FakeCall::Prompt(text) if text.contains("the long task")),
     );
-    let set = index_of(&calls, |call| {
-        *call == FakeCall::SetPermissionPreset(PermissionPreset::FullAuto)
+    let change = index_of(&calls, |call| {
+        *call == FakeCall::SetPermissionPreset(new)
+            || (!live && matches!(call, FakeCall::Resume(_)))
     });
-    let after = index_of(
-        &calls,
-        |call| matches!(call, FakeCall::Prompt(text) if text.contains("the next task")),
-    );
-    assert!(held < set && set < after, "{calls:?}");
-    // One process: the change needed no restart on this driver.
-    assert_eq!(h.launched(codex), [PermissionPreset::EditWorktree]);
+    assert!(held < change, "{calls:?}");
+    if live {
+        // One process: the change needed no restart on this driver.
+        assert_eq!(h.launched(member), [old]);
+    }
+    eventually(&h.sink, "the process has the new preset", async || {
+        process_preset_of(&core, &room, name).await == Some(new)
+    })
+    .await;
+    assert!(!full_auto_ending(&core, &room).await);
     h.shut_down(&core).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_turn_ends_on_its_preset_and_on_applies_after_it_live() {
+    a_running_turn_case(true, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_turn_ends_on_its_preset_and_on_applies_after_it_restart() {
+    a_running_turn_case(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_turn_keeps_full_auto_until_it_ends_after_off_live() {
+    a_running_turn_case(true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_turn_keeps_full_auto_until_it_ends_after_off_restart() {
+    a_running_turn_case(false, true).await;
 }
 
 /// A request that waits in the tray when the switch goes on stays there:
 /// the switch answers nothing (as an Edit of the preset of one agent). The
 /// human answers it, the turn ends, and then the agent runs on Full auto.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_waiting_request_stays_in_the_tray_when_the_switch_goes_on() {
-    let h = Harness::new();
-    h.script(
-        "codex",
-        FakeScript {
-            turns: vec![FakeTurn::new(vec![
-                FakeStep::PermissionRequest {
-                    id: PermissionId::from("p1"),
-                    tool: "Bash".to_owned(),
-                    input: json!({ "command": "ls" }),
-                    key: json!({ "command": "ls", "tool": "Bash" }).to_string(),
-                    note: None,
-                },
-                FakeStep::Text("done".to_owned()),
-            ])],
-            ..FakeScript::default()
+/// On each kind of driver.
+async fn a_waiting_request_case(live: bool) {
+    let name = if live { "codex" } else { "claude" };
+    let turns = vec![FakeTurn::new(vec![
+        FakeStep::PermissionRequest {
+            id: PermissionId::from("p1"),
+            tool: "Bash".to_owned(),
+            input: json!({ "command": "ls" }),
+            key: json!({ "command": "ls", "tool": "Bash" }).to_string(),
+            note: None,
         },
-    );
+        FakeStep::Text("done".to_owned()),
+    ])];
+    let h = Harness::with(vec![(name, live, turns)]);
     let core = h.start().await;
     let (room, ids) = h
         .room(
             &core,
-            vec![agent("codex", PermissionPreset::EditWorktree)],
+            vec![agent(name, PermissionPreset::EditWorktree)],
             false,
         )
         .await;
-    let codex = &ids["codex"];
-    let task = post(&core, &room, "codex", "List the files.").await;
-    wait_state(&h.sink, &core, &room, "codex", MemberState::NeedsApproval).await;
+    let member = &ids[name];
+    let task = post(&core, &room, name, "List the files.").await;
+    wait_state(&h.sink, &core, &room, name, MemberState::NeedsApproval).await;
 
     set_room_full_auto_with(&core, room.clone(), true, false)
         .await
@@ -708,24 +873,47 @@ async fn a_waiting_request_stays_in_the_tray_when_the_switch_goes_on() {
     assert_eq!(open.len(), 1);
     assert_eq!(open[0].state, ApprovalState::Open);
     assert_eq!(
-        state_of(&core, &room, "codex").await,
+        state_of(&core, &room, name).await,
         MemberState::NeedsApproval
     );
 
     answer_approval_with(&core, open[0].id.clone(), ApprovalAnswer::AllowOnce)
         .await
         .unwrap();
-    wait_done(&h.sink, &core, &room, task, codex).await;
-    h.wait_applied(codex, PermissionPreset::FullAuto).await;
-    let calls = h.fake.calls(codex);
+    wait_done(&h.sink, &core, &room, task, member).await;
+    h.wait_in_force(member, live, 2, PermissionPreset::FullAuto)
+        .await;
+    let calls = h.fake.calls(member);
     let answered = index_of(&calls, |call| {
         *call == FakeCall::AnswerPermission(PermissionId::from("p1"), Decision::Allow)
     });
-    let set = index_of(&calls, |call| {
+    let change = index_of(&calls, |call| {
         *call == FakeCall::SetPermissionPreset(PermissionPreset::FullAuto)
+            || (!live && matches!(call, FakeCall::Resume(_)))
     });
-    assert!(answered < set, "{calls:?}");
+    assert!(answered < change, "{calls:?}");
+    assert_eq!(
+        h.preset_at_prompt(member, "List the files.", live),
+        PermissionPreset::EditWorktree
+    );
+    wait_state(&h.sink, &core, &room, name, MemberState::Idle).await;
+    let next = post(&core, &room, name, "the next task").await;
+    wait_done(&h.sink, &core, &room, next, member).await;
+    assert_eq!(
+        h.preset_at_prompt(member, "the next task", live),
+        PermissionPreset::FullAuto
+    );
     h.shut_down(&core).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_request_stays_in_the_tray_when_the_switch_goes_on_live() {
+    a_waiting_request_case(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_request_stays_in_the_tray_when_the_switch_goes_on_restart() {
+    a_waiting_request_case(false).await;
 }
 
 // ---------------------------------------------------------------------------
