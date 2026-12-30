@@ -400,8 +400,13 @@ impl fmt::Display for PairingKeyError {
 
 impl std::error::Error for PairingKeyError {}
 
-/// The seed of the pairing key: HKDF-SHA256 of the secret of the QR code,
-/// with no salt ([`PAIR_KEY_SALT`]) and the info [`PAIR_KEY_INFO`], 32 bytes.
+/// The seed of the pairing key: HKDF-SHA256 (RFC 5869) of the 32 bytes of
+/// the secret, decoded from the QR text, with no salt ([`PAIR_KEY_SALT`]) and
+/// the info [`PAIR_KEY_INFO`], 32 bytes (section 8.1). The caller makes the
+/// key with `iroh::SecretKey::from_bytes(seed.bytes())`; this crate has no
+/// `iroh`. The type of `secret` takes only 32 bytes, and
+/// [`PairingText::parse`] refuses a secret of another length, so a short
+/// secret never feeds the derivation.
 /// The computer and the phone both derive it. The phone connects for
 /// `aichatrooms/pair/1` with this key, and the filter of the computer accepts
 /// it while the code is alive (section 8.5).
@@ -611,8 +616,18 @@ mod tests {
                 format!("aichatrooms-pair:1?id=xyz&s={s}"),
                 PairingTextError::Malformed("id"),
             ),
+            // A secret that is not exactly 32 bytes never feeds the pairing
+            // key (section 8.1, step 3): 2 bytes, 31 bytes, 33 bytes.
             (
                 format!("aichatrooms-pair:1?id={id}&s=abcd"),
+                PairingTextError::Malformed("s"),
+            ),
+            (
+                format!("aichatrooms-pair:1?id={id}&s={}", "ab".repeat(31)),
+                PairingTextError::Malformed("s"),
+            ),
+            (
+                format!("aichatrooms-pair:1?id={id}&s={}", "ab".repeat(33)),
                 PairingTextError::Malformed("s"),
             ),
             (
@@ -675,7 +690,11 @@ mod tests {
     #[test]
     fn the_pairing_key_has_its_fixed_test_values() {
         // HKDF-SHA256 with no salt, the info "aichatrooms-pair-key/1" and 32
-        // bytes of output (RFC 5869). Computed with an independent HKDF.
+        // bytes of output (RFC 5869). The first value is the test vector of
+        // docs/design-phone.md, section 8.1; its Ed25519 public key is
+        // 5f8ca3678e97347c43e9182e2f80c02e7562f3d67718a27347d4da0f9a3c8776
+        // (issues 1.1 and 1.2 test it with `iroh::SecretKey::from_bytes`).
+        // The second value was computed with an independent HKDF.
         let mut counting = [0u8; SECRET_BYTES];
         for (i, byte) in counting.iter_mut().enumerate() {
             *byte = u8::try_from(i).unwrap();
