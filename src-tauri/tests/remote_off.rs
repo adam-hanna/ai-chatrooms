@@ -1,0 +1,303 @@
+//! Off means off (`docs/design-phone.md`, sections 8.2, 8.4, 9.6, 10 and
+//! 21.1): no endpoint and no socket. No variable, no argument and no file of
+//! a repository turns remote access on: only the user at the computer, after
+//! the question of the OS. A phone can turn it off, with a valid
+//! confirmation, and only a person at the computer turns it on again.
+//!
+//! Each endpoint binds to 127.0.0.1 with no relay and no lookup. The key
+//! store is the store in memory.
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ai_chatrooms::error::ErrorKind;
+use ai_chatrooms::events::{RecordingSink, UiEvent};
+use ai_chatrooms::remote::endpoint::{Limits, NetConfig, loopback_builder};
+use ai_chatrooms::remote::notices::{Answer, OsCall, ScriptedOs};
+use ai_chatrooms::remote::pairing::test_phone;
+use ai_chatrooms::remote::{Parts, RemoteAccess, RemoteService, RemoteSettings, settings_with};
+use aichatrooms_remote::hex;
+use aichatrooms_remote::identity::{Entry, MemoryStore};
+use aichatrooms_remote::pairing::PairFromComputer;
+use aichatrooms_remote::view::{RemoteAccessChange, RemoteState};
+use aichatrooms_remote::wire::{CloseCode, Confirmation, FromPhone, new_request_id};
+use iroh::{Endpoint, SecretKey};
+
+const APP: &str = env!("CARGO_PKG_VERSION");
+const WAIT: Duration = Duration::from_secs(10);
+
+struct Rig {
+    dir: tempfile::TempDir,
+    store: Arc<MemoryStore>,
+    os: Arc<ScriptedOs>,
+    sink: Arc<RecordingSink>,
+}
+
+impl Rig {
+    fn new() -> Self {
+        Self {
+            dir: tempfile::tempdir().unwrap(),
+            store: Arc::new(MemoryStore::new()),
+            os: Arc::new(ScriptedOs::new()),
+            sink: Arc::new(RecordingSink::new()),
+        }
+    }
+
+    async fn start_with_os(&self, os: Option<Arc<ScriptedOs>>) -> Arc<RemoteService> {
+        let settings = settings_with(self.dir.path(), self.store.clone()).await;
+        let service = RemoteService::start_with(
+            Parts {
+                events: self.sink.clone(),
+                net: NetConfig::loopback(),
+                limits: Limits::default(),
+                app_version: APP.to_owned(),
+                computer_name: "Desk".to_owned(),
+                os: os.map(|os| os as Arc<dyn ai_chatrooms::remote::notices::RemoteOs>),
+            },
+            settings,
+        );
+        service.settled(WAIT).await;
+        service
+    }
+
+    async fn start(&self) -> Arc<RemoteService> {
+        self.start_with_os(Some(self.os.clone())).await
+    }
+}
+
+#[tokio::test]
+async fn off_means_no_endpoint_and_no_socket() {
+    let rig = Rig::new();
+    let service = rig.start().await;
+    assert_eq!(service.state(), RemoteState::Off);
+    assert!(!service.has_endpoint());
+    service.change(RemoteAccessChange::TurnOn).await.unwrap();
+    assert!(service.has_endpoint());
+    let addr = service.endpoint_addr().unwrap();
+    let sockets: Vec<_> = addr.ip_addrs().copied().collect();
+    assert!(!sockets.is_empty());
+    assert!(sockets.iter().all(|socket| socket.ip().is_loopback()));
+    service.change(RemoteAccessChange::TurnOff).await.unwrap();
+    assert_eq!(service.state(), RemoteState::Off);
+    assert!(!service.has_endpoint());
+    assert!(service.endpoint_addr().is_none());
+    // The socket is closed: its port binds again.
+    for socket in sockets {
+        std::net::UdpSocket::bind(socket).unwrap();
+    }
+    // The file says off, and a restart stays off.
+    let service = rig.start().await;
+    assert_eq!(service.state(), RemoteState::Off);
+    assert!(!service.has_endpoint());
+}
+
+#[tokio::test]
+async fn the_settings_of_the_stub_and_a_timeout_are_off() {
+    let rig = Rig::new();
+    let service = RemoteService::start_with(
+        Parts {
+            events: rig.sink.clone(),
+            net: NetConfig::loopback(),
+            limits: Limits::default(),
+            app_version: APP.to_owned(),
+            computer_name: "Desk".to_owned(),
+            os: Some(rig.os.clone()),
+        },
+        RemoteSettings::OFF,
+    );
+    assert_eq!(service.state(), RemoteState::Off);
+    assert!(!service.has_endpoint());
+    // With no data folder, "Turn on" is not available.
+    let error = service
+        .change(RemoteAccessChange::TurnOn)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unavailable);
+    assert!(!service.has_endpoint());
+}
+
+#[tokio::test]
+async fn only_an_allow_in_the_question_of_the_os_turns_it_on() {
+    let rig = Rig::new();
+    rig.os.answer_turn_on(Answer::DoNotAllow);
+    let service = rig.start().await;
+    service.change(RemoteAccessChange::TurnOn).await.unwrap();
+    assert_eq!(service.state(), RemoteState::Off);
+    assert!(!service.has_endpoint());
+    assert!(rig.os.calls().contains(&OsCall::AskTurnOn));
+    // No key and no file: the keys are made only at the first turn on.
+    assert_eq!(rig.store.get(Entry::DeviceKey), None);
+    assert!(!rig.dir.path().join("remote.json").exists());
+}
+
+#[tokio::test]
+async fn with_no_os_side_the_question_cannot_show_and_it_stays_off() {
+    let rig = Rig::new();
+    let service = rig.start_with_os(None).await;
+    service.change(RemoteAccessChange::TurnOn).await.unwrap();
+    assert_eq!(service.state(), RemoteState::Off);
+    assert!(!service.has_endpoint());
+}
+
+#[tokio::test]
+async fn the_handle_gives_the_os_side_to_the_service() {
+    let rig = Rig::new();
+    let access = RemoteAccess::default();
+    access.set_os(rig.os.clone());
+    let service = rig.start_with_os(None).await;
+    access.attach(Arc::clone(&service)).unwrap();
+    access.change(RemoteAccessChange::TurnOn).await.unwrap();
+    assert_eq!(access.view().state, RemoteState::On);
+    access.stop().await;
+    assert!(!service.has_endpoint());
+}
+
+#[tokio::test]
+async fn a_file_that_says_on_with_no_valid_check_turns_nothing_on() {
+    // A file that a program or a repository wrote, with "on" and a phone.
+    let rig = Rig::new();
+    let file = serde_json::json!({
+        "settings": {
+            "format": 1, "counter": 1, "on": true, "startAtLogin": true,
+            "stayAwake": "never", "ownRelay": null,
+            "phones": [{"key": "ab".repeat(32), "name": "Intruder", "pairedAt": 1, "confirmed": true}]
+        },
+        "mac": "00".repeat(32)
+    });
+    std::fs::write(rig.dir.path().join("remote.json"), file.to_string()).unwrap();
+    let service = rig.start().await;
+    assert!(matches!(service.state(), RemoteState::Failed { .. }));
+    assert!(!service.has_endpoint());
+    assert!(service.view().phones.is_empty());
+}
+
+#[test]
+fn no_variable_and_no_argument_is_read_for_remote_access() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/remote");
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for needle in ["env::var", "var_os(", "env::args", "args_os("] {
+            assert!(
+                !text.contains(needle),
+                "{} reads `{needle}`: remote access reads no variable and no argument (section 9.6)",
+                path.display()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn start_at_login_works_only_while_remote_access_is_on_and_turns_off_with_it() {
+    let rig = Rig::new();
+    let service = rig.start().await;
+    let error = service
+        .change(RemoteAccessChange::StartAtLogin { on: true })
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Conflict);
+    service.change(RemoteAccessChange::TurnOn).await.unwrap();
+    let view = service
+        .change(RemoteAccessChange::StartAtLogin { on: true })
+        .await
+        .unwrap();
+    assert!(view.start_at_login);
+    let view = service.change(RemoteAccessChange::TurnOff).await.unwrap();
+    assert!(!view.start_at_login);
+    // Each change told the window.
+    assert!(
+        rig.sink
+            .events()
+            .iter()
+            .any(|event| matches!(event, UiEvent::RemoteChanged(_)))
+    );
+}
+
+#[tokio::test]
+async fn a_phone_turns_it_off_only_with_a_valid_confirmation() {
+    let rig = Rig::new();
+    let service = rig.start().await;
+    service.change(RemoteAccessChange::TurnOn).await.unwrap();
+    let device = pair(&service).await;
+    let phone = loopback_builder().secret_key(device).bind().await.unwrap();
+    let mut link = test_phone::connect(&phone, service.endpoint_addr().unwrap(), APP, WAIT)
+        .await
+        .unwrap();
+    // A confirmation of another command does nothing.
+    let id = new_request_id().unwrap();
+    link.send(&FromPhone::TurnOff {
+        confirmation: Confirmation::for_remove_phone(&id, "ffffffff"),
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(service.state(), RemoteState::On);
+    let id = new_request_id().unwrap();
+    link.send(&FromPhone::TurnOff {
+        confirmation: Confirmation::for_turn_off(&id),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        link.closed_code(WAIT).await,
+        Some(u64::from(CloseCode::RemoteOff.code()))
+    );
+    wait_until(|| !service.has_endpoint()).await;
+    assert_eq!(service.state(), RemoteState::Off);
+    // The endpoint stops first, then the file gets "off".
+    wait_until(|| {
+        matches!(
+            ai_chatrooms::remote::settings::read_raw(rig.dir.path()),
+            ai_chatrooms::remote::settings::Raw::File(ref raw)
+                if raw.claimed.as_ref().is_some_and(|settings| !settings.on)
+        )
+    })
+    .await;
+    // The file says off: only a person at the computer turns it on again.
+    let service = rig.start().await;
+    assert_eq!(service.state(), RemoteState::Off);
+    assert!(!service.has_endpoint());
+    // The phone stays in the list of the file. The page shows the list of a
+    // file only after a check (the key store), not at a start with off.
+    assert!(service.view().phones.is_empty());
+    let ai_chatrooms::remote::settings::Raw::File(raw) =
+        ai_chatrooms::remote::settings::read_raw(rig.dir.path())
+    else {
+        panic!("a file");
+    };
+    assert_eq!(raw.claimed.unwrap().phones.len(), 1);
+}
+
+async fn pair(service: &RemoteService) -> SecretKey {
+    let device = SecretKey::generate();
+    let text = service.begin_pairing().await.unwrap().pairing.unwrap().text;
+    let phone: Endpoint = loopback_builder()
+        .secret_key(test_phone::pairing_key(&text).unwrap())
+        .bind()
+        .await
+        .unwrap();
+    let hello = test_phone::hello(
+        &test_phone::secret_hex(&text).unwrap(),
+        "Pixel",
+        &hex::encode(device.public().as_bytes()),
+        APP,
+    );
+    let frames = test_phone::pair(&phone, service.endpoint_addr().unwrap(), &hello, WAIT)
+        .await
+        .unwrap();
+    assert!(
+        matches!(frames.last(), Some(PairFromComputer::Paired { .. })),
+        "{frames:?}"
+    );
+    phone.close().await;
+    device
+}
+
+async fn wait_until(mut check: impl FnMut() -> bool) {
+    let start = tokio::time::Instant::now();
+    while !check() {
+        assert!(start.elapsed() < WAIT, "the condition did not come in time");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
