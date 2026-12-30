@@ -31,7 +31,7 @@ Not in M4:
 
 - **Deferred by the owner, after v1** (PRD 1, 5, 6.5): Windows and WSL, Gemini CLI and the ACP driver, external members and their bus tools (`read`, `ack`, `wait_for_messages`), the stdio proxy `aichatrooms bus-proxy`. Epic #30 still lists them: issue 0.3 updates the epic (section 17, item 15).
 - **Not asked by the PRD:** a login flow that the app starts (`account/login/start` of Codex is not tested), the Test button with a real turn (decision 3), the fallback with one Claude process for each turn and the bus tool `permission_prompt` (decision 2 of `docs/design-m3.md`).
-- **After v1 by decision of the owner:** a Developer ID signature and notarization (decision 2), automatic updates (decision 11; an update notice is an open question, section 11.4).
+- **After v1 by decision of the owner:** a Developer ID signature and notarization (decision 2), automatic updates (decision 11; the owner decided it on 28 December 2026: an updater in the app for `v0.2.0`, section 11.4).
 - **Moved to M4 by `docs/design-m3.md`, and moved after v1 by this design** (the owner can ask for them again): a change of the moderator in a running room (design-m3 decision 6: it needs a restart of two agents and a hand-over of the routing; the user can close the room and make a new one), and an "Always allow" rule that is wider than one exact input (design-m3 decision 5: a wider rule lets an agent run commands that the user did not see; the exact rule works). PRD 13 does not name either one for M4. The change of the moderator came with M5 (Replace moderator). The wider rule comes in `v0.2.0` (#499, `docs/design-always-allow.md`).
 - **The "later" list of #293** (section 13.3).
 
@@ -975,7 +975,7 @@ Rules:
 - Signing (decision 2, the owner: ad-hoc now; Developer ID and notarization after v1): the job signs ad hoc (`signingIdentity: "-"`). The job keeps the code path for a Developer ID: it signs with one and notarizes only when the secrets `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` are set. All six or none: some but not all is an error of the job. An empty secret is not exported: an empty identity would replace `-` (vibe-code `app.md`, section 8). The job sets the secret values only in the environment of the Developer ID build step, and only when all six are set. The step that chooses the signature gets only `true` or `false` for each secret (`secrets.X != ''`). No secret is set in v1. The job checks the result with `codesign --verify --deep --strict`, and on the ad-hoc path it checks `Signature=adhoc`.
 - A cost of the ad-hoc signature: each new build has a new signature, so macOS can ask again for each protected folder (Documents, Desktop, Downloads) after an update (`docs/drivers.md`, "macOS permission prompts"). The README says so.
 - No App Sandbox (PRD 5 (f)). Tauri signs with the hardened runtime by default (`bundle.macOS.hardenedRuntime`), also for the ad-hoc signature: `codesign -dv` gives `flags=0x10002(adhoc,runtime)`. The app needs no entitlement: it starts native CLIs as separate programs and has no JIT runtime of its own. The release build of issue 3.3 started and stopped with it (11.3), so the Developer ID path changes only the identity. The F0 spike bundle had no hardened runtime, so F1 is the first Finder start of a hardened build.
-- No automatic updater in v1 (decision 11; section 11.4 has the proposal for an update notice).
+- No automatic updater in v1 (decision 11). `v0.2.0` has one (section 11.4).
 - Windows and Linux: M4 has no package for them. The first release adds previews: the job `windows` (`docs/windows.md`, "The release build", from 24 December 2026) and the job `linux` (section 11.5, from 28 December 2026). The macOS job is now `macos`. Each of the three build jobs needs the job `version`, and the jobs `attest` and `release` need the three build jobs.
 
 ### 11.2 The Finder launch (#33)
@@ -1006,6 +1006,15 @@ The release job starts the built app as the user would, with no shell environmen
 ### 11.4 Update notices (decision 11)
 
 **Decided on 28 December 2026 (issue #485): option (B), an updater in the app, for the release `v0.2.0`.** `docs/design-updater.md` is the design and replaces the proposal below. The text below is the record of the question.
+
+**What is built.** The app part of the updater: the check and its switch, the offer, the download, the question about the agents that work, the hold on new work, the install, the restart, `update.json` and the database copy (`src-tauri/src/update/`, `src-tauri/src/store/copy.rs`, `src/features/update/`). `docs/design-updater.md`, section 16, gives the state of each issue, also of the release workflow that signs the update files (U6), the update smoke test (U8) and the fixed macOS certificate (U10). A build whose `tauri.conf.json` has no `plugins.updater` (each build before the commit with the public key of the owner, section 3 of that design) shows "Updates are not set up in this build." and sends no request. The site gives the steps for the user (`site/install.md`, "Updates").
+
+**Not verified** (`docs/design-updater.md`, sections 2.3, 12.3 and 12.4). The automated tests use a fake source and a fake update server on loopback (`tests/update_service.rs`, `tests/update_server.rs`). These points need a real release build:
+
+- On each system: a real install from the app and the restart in the new version, a quit during the install, and a restart in the old version after a failed install. The update smoke test (U8) and the proof before the release (an owner step) cover them. Neither ran.
+- macOS: the folder permissions and the keychain access after an update (owner step S5 for the fixed certificate), the read of the Claude Code login by a CLI after an update, and the notification permission after an update.
+- Windows: `docs/windows.md`, "The in-app updater" and "Not verified on Windows".
+- Linux: section 11.5, "Not verified on Linux".
 
 **What the earlier app does.** `docs/reference/vibe-code/app.md`, section 7 ("Updater") and section 8, records it: the updater is `tauri-plugin-updater` (`~2.12`), driven from Rust only through two commands (`update_check`, `update_install`). It fetches `latest.json` from GitHub Releases and checks it with a minisign public key in the configuration. It checks at launch and every 6 hours. Before the install it stops new runs and stops each child process, and it calls `restart()` off the main thread. The release job makes `latest.json` and the signed update files. The updater signing key cannot be replaced. That file says that the macOS update path was "unproven" in the earlier app. It does not say how the UI shows the update, whether the user confirms in a dialog or in a banner, or how the app behaves with an ad-hoc signature after an update. So it confirms the owner's description (the app tells the user, and the user starts the update in the app), but it is not a full specification.
 
@@ -1064,6 +1073,7 @@ An AppImage takes GTK 3, the graphics libraries and some base libraries from the
 - A real desktop: a graphics card, Wayland, a window manager, the start from the menu, the file panel, a notification, "Show in file manager" (one label for each system since #541), and a screen with a high resolution.
 - A real login shell with the files of a user. The probe ran with a stand-in shell in the packages, and with bash and zsh in the tests of CI.
 - An update over an older version, and arm64.
+- The update from the app (`docs/design-updater.md`, sections 6 and 6.3): the AppImage install and its restart by `platform::start_app_image`, and the `.deb` that reads the key of the AppImage and opens the release page. The only run of the updater on Linux is the install case of `tests/update_server.rs` in CI: it writes an AppImage into a temporary folder and starts nothing.
 
 ## 12. Rotating log files (#231, PRD 12)
 

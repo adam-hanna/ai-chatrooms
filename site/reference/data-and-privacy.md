@@ -3,6 +3,7 @@
 ## The privacy facts
 
 - **Local only.** The app keeps its data in a database on your computer. It has no account, no telemetry and no analytics. It sends no data to the authors of the app.
+- **The update check.** From version 0.2.0, the app asks GitHub for one public file to find a new version. The request holds no identifier and no data of your rooms. A switch turns it off: see [The update check](#update-check).
 - **The providers get what the agents read.** Each agent is a Claude Code or Codex CLI. The CLI sends your prompts, the messages of the room and the files that the agent reads to its provider, as it does in a terminal. An agent can read files outside its working folder: see [What can leave your computer](#what-can-leave).
 - **No credential.** The app stores no login, no API key and no token of a provider. Agents run on your subscription login. With [Use my API key](./settings#api-key) on, the key stays in the memory of the app, and the app never stores, logs or shows it. But on the API-key route the key is also in the environment of the agent: a command that the agent runs can read it.
 - **The bus is local.** The agents reach the room through a server of the app on loopback (`127.0.0.1`), on a random port. Each agent has its own token. A request with no valid token gets the error 404.
@@ -11,13 +12,24 @@
 
 ## What can leave your computer {#what-can-leave}
 
-The app itself sends nothing to another computer. Each CLI sends the text of its turns to its provider. That text can hold each file that the agent reads.
+The app itself sends only the requests of the [update check](#update-check) to another computer. Each CLI sends the text of its turns to its provider. That text can hold each file that the agent reads.
 
 - The app sets no read limit for an agent. A Codex agent on Ask or Edit in worktree runs a command that only reads with no request, also for a file outside its working folder, for example in your home folder. For Claude Code such a read on Edit in worktree was not tested. See [What an agent can read](../guide/permissions#reads).
 - On the API-key route, a command of the agent can read the key from its environment.
 - An agent on Full auto can run each command that your user account can run.
 
 Put an agent only on a computer and in a user account where you accept that its provider gets each file that your account can read.
+
+## The update check {#update-check}
+
+From version 0.2.0, the app checks for a new version 10 seconds after it starts, then each 6 hours, and when you click **Check now** ([Updates](./settings#updates)).
+
+- **The request.** One HTTPS `GET` of a public file of the latest release on GitHub: `https://github.com/adam-hanna/ai-chatrooms/releases/latest/download/latest.json`. It has the headers `User-Agent: tauri-plugin-updater/<version>` (the name and the version of the update component, today 2.14.1) and `Accept: application/json`. It holds no identifier, no version of the app, no account and no data of your rooms. GitHub sees the IP address of your computer and the time of the request.
+- **The download.** Only after you click **Update and restart**: one `GET` of the package of your system from the same release, with the same `User-Agent`. GitHub can send the request on to another host of GitHub. The app follows such a redirect only to an `https` address.
+- **The install.** The app installs only a package with a signature of the update key of this repository, for a version newer than the installed one. A changed or damaged package is refused. The notes of a release show as plain text, with no link.
+- **Off.** Settings, group "Updates", switch "Check for updates". When it is off, the app sends no update request at all. **Release page** still opens the release page in your browser.
+
+No agent can start, stop or see an update: no bus tool gives access to it.
 
 ## Where the app keeps its data {#data-folder}
 
@@ -28,6 +40,11 @@ Put an agent only on a computer and in a user account where you accept that its 
 | Linux | `~/.local/share/dev.aichatrooms.app/` (or below `$XDG_DATA_HOME`) |
 
 The data folder holds the database (rooms, messages, transcripts) and the folder `logs/`. The database file and its `-wal` and `-shm` files can be read only by your user account (mode 0600). On Windows the app gives them an access list with access only for your account, the system account and the administrators group. Settings, group "Data", shows the paths.
+
+From version 0.2.0, the data folder also holds:
+
+- The folder `backups/` with the [database copies](../install#database-copy). A copy holds the text of your rooms. The folder and each copy are private to your account, as the database is (mode 0700 and 0600). Delete room deletes each copy first.
+- During and after an update, the file `update.json`: the versions and the result of the last install. The app deletes it when the next start is complete.
 
 The webview of the app keeps its own data:
 

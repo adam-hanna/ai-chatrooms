@@ -199,6 +199,16 @@ All shells and tools of Git for Windows share one memory of their runtime (`msys
 
 This is the probable cause of the failures of issue #480 ("did not exit in 10000 ms", or an empty output), in tests that ran just after a test that ends a shell early. It is not proven: the logs of those failures do not have the text of the fault, and they did not come back in 101 runs of the unit tests. `scripts/test-rust.mjs` now keeps one shell alive during the whole run on Windows, so no test process is the first one. Run the tests through `pnpm test:rust`, not through cargo.
 
+## The in-app updater
+
+The updater of `v0.2.0` (`docs/design-updater.md`; issue #485) also runs on Windows. The update package of Windows is the NSIS installer of the release (the key `windows-x86_64-nsis` of `latest.json`). What is built:
+
+- **The place** (`update/place.rs`, `docs/design-updater.md`, section 6). The action is `Install` only when no other account can change the program, a folder above it, or the temporary folder (`platform::others_can_change` in `process/platform/windows.rs`: no link or junction, a trusted owner, and no allowed entry of the access list that gives another account a right to change the entry). Else the dialog opens the release page (`SharedPlace`). A program path that the app cannot read gives `UnknownPackage`. `platform::can_write` opens the file with the rights to write and append data, and writes nothing. `platform::start_app_image` is always `Unsupported` on Windows.
+- **The install** (`docs/design-updater.md`, sections 6.2 and 7.2). The core stops, then ends the watchdog and waits for its end (the watchdog is the same `.exe`, and the installer cannot replace a file that runs). The log file has no write buffer (`logging.rs`), so each line is in the file before the install. Then `tauri-plugin-updater` writes the installer in a new folder in the temporary folder, starts it with `ShellExecuteW` and the arguments `/P /UPDATE /R`, and ends the app with `exit(0)`. The updater setting `plugins.updater.windows.installMode` is `passive` (in `tauri.conf.json` from the commit with the public key, `docs/design-updater.md`, section 3): the installer shows a progress window and needs no click. The NSIS setting `bundle.windows.nsis.installMode` stays `currentUser`.
+- **The restart** (`docs/design-updater.md`, section 6.4). The installer starts the new app. When `ShellExecuteW` fails, the app starts the old version again (`request_restart`). Both processes outlive the core: the exception D9 of the owner (`AGENTS.md`, "Rules the code must keep").
+
+The tests of the updater run on Windows in CI with a fake source and a fake update server (`tests/update_service.rs`, `tests/update_server.rs`, the table tests of `others_can_change`). No test installs on Windows: the install cases of `tests/update_server.rs` run only on macOS and Linux. "Not verified on Windows" below lists the open points.
+
 ## Known limits and open points
 
 1. **A stopped `git worktree add` gets no time to clean up.** git gets no graceful signal on Windows, so it leaves its half-made worktree with the lock "initializing" and a lock file of the branch. `undo_add` (`src-tauri/src/worktree/git.rs`) removes only what the facts show as its own:
@@ -229,6 +239,7 @@ The run of the owner with the real CLIs ("Status" above) has no record, so it cl
 - The points "Not checked" of "Codex and the trust of a folder".
 - A real console event (Ctrl+C, close, logoff) to the core.
 - An install by hand on a Windows 11 machine: the SmartScreen warning, the block by Smart App Control, the Start menu entry, an update over an older version, and the uninstall with and without "Delete the application data".
+- The update from the app ("The in-app updater" above; `docs/design-updater.md`, sections 2.3, 6.2, 12.3 and 12.4): a real install by the installer that the app downloaded, the start of the new version by the installer, the restart of the old version after a failed start of the installer, SmartScreen and Smart App Control for the downloaded installer, whether the new app gets the environment of the old one, and the rule "Other accounts" on a real install. The update smoke test (issue U8) is not built, and the proof before the release (section 12.4, an owner step) did not run.
 
 ### The live tests on Windows
 

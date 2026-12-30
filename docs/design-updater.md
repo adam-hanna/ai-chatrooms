@@ -1298,6 +1298,7 @@ These are drafts. They are not on GitHub. Common rules for each issue:
 - **Owns.** These files, and the removal of `spikes/updater/` after S5 and U10 (section 2 keeps the results).
 - **Acceptance.** No document and no page of the site says that the app has no updater (for example "No automatic update" in `site/reference/limits-and-troubleshooting.md`). The site says that `v0.1.0` must be replaced by hand one time.
 - **Wave 5, size S. Live: no.**
+- **Built (U9), but the removal of `spikes/updater/`** (it waits for S5 and U10). The site: `site/install.md`, "Updates" (the steps, the packages that update themselves, the switch, the database copy, and the way back of 7.5 and 8.4), `site/reference/settings.md` (the groups "Data" and "Updates"), `site/reference/data-and-privacy.md` ("The update check", `backups/` and `update.json`), `site/reference/limits-and-troubleshooting.md` and one sentence on the copies in `site/guide/templates-export-delete.md`; the README links to the site and says that `v0.1.0` must be replaced by hand. The PRD marks, `docs/windows.md` ("The in-app updater"), `docs/design-m4.md`, sections 11.4 and 11.5, and `AGENTS.md`: the state of #485, the release steps of a release from a tag, the layout, the test variables, the rule of the requests, and both exceptions above. The release steps describe the workflow of PR #575 (U6).
 
 ### U10 The fixed macOS certificate (only with D10)
 

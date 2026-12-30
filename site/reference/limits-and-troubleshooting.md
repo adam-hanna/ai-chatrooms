@@ -55,6 +55,24 @@ The app could not read the trust of the repository of the room. Open **Room sett
 
 The repository uses a content filter, for example Git LFS. The app runs no filter in a worktree after it made it, so it cannot tell whether the filtered files changed. **Delete worktree** then asks before it deletes the changes. See [Git in the worktrees](../guide/rooms-agents-messages#git-in-the-worktrees).
 
+### An agent shows "Held: the app updates"
+
+The app downloaded an update and waits until the agents finish ("Restart when they finish"). No new turn starts until the restart. Click the line at the bottom of the sidebar to open the dialog: **Restart now** restarts at once, and **Cancel** ends the wait. An action that starts new work shows "The app is about to update. Try again after the restart." See [What the app does](../install#update-steps).
+
+### The update failed
+
+The dialog shows "The update failed:" with the error, and "The app did not change." Click **Try again**, or install the new version by hand from **Release page**. After a failed install, the app starts the earlier version again and shows "The update to 0.3.0 failed" (the new version) with the error.
+
+When the dialog shows no **Update and restart**, the app does not update itself in its place, and the dialog says why. See [Which packages update themselves](../install#update-packages).
+
+On macOS, a rare failure can leave no app at the place of the app. The window then shows "The update failed, and the app could not be put back. Your data is safe." and the path of the earlier app. Quit the app. Then install the new version from the release page.
+
+### The app does not start after an update
+
+When the app says "The app needs a copy of your database before it updates it", the disk has not enough free space, or the copy failed. The text names the space and the folder. Make space, then start the app again. Your data did not change. See [The database copy](../install#database-copy).
+
+When the new version does not start for another reason, go back to the earlier version: see [When the new version does not work](../install#update-go-back).
+
 ### The AppImage does not start
 
 It needs GTK 3, the graphics libraries of your system and FUSE. On a small install, add the packages that the start names as missing. With no FUSE, start it with `--appimage-extract-and-run`. See [Linux (preview)](../install#linux).
@@ -75,7 +93,8 @@ See [The log files](./data-and-privacy#logs). A debug log holds private data: re
 - **A rule for a command allows everything that this command can do**, also when the command runs other programs or reads its arguments as code. See [What a rule allows](../guide/permissions#always-allow-limits).
 - **An "Always allow" rule can match in another folder.** A rule for the start of a command matches in each folder, on each CLI. On Codex, each command that such a rule allows runs with no sandbox. On Claude Code, the exact rule also holds no folder: it also allows the same command in another folder.
 - **Full auto** turns off the safety checks of the CLI. Nothing stops a write outside the working directory.
-- **No automatic update.** Download each new release by hand. See [Install](../install).
+- **The update from the app.** Version 0.1.0 has no updater: replace it by hand one time with version 0.2.0 or later. The Debian package, and an app in a place that it cannot change or that another account can change, do not update themselves. The app does not go back to an earlier version by itself. See [Updates](../install#updates).
+- **The update on Windows and with the AppImage is a preview**, as these packages are. The automated tests of the update use a fake update server, not a real install. [Not verified on Windows](https://github.com/adam-hanna/ai-chatrooms/blob/main/docs/windows.md#not-verified-on-windows) and [section 11.5 of the M4 design](https://github.com/adam-hanna/ai-chatrooms/blob/main/docs/design-m4.md#115-the-linux-packages-preview-owner-decision-of-28-december-2026) list what is not verified.
 - **The previews.** The Windows installer and the Linux packages are previews with fewer tests than the macOS release. See [Windows (preview)](../install#windows) and [Linux (preview)](../install#linux).
 
 ### Moderated rooms {#moderated-rooms}
