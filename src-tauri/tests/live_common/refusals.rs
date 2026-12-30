@@ -13,11 +13,14 @@
 
 use std::path::Path;
 
-/// The text of each refusal line of the bus (the warning and the debug line).
-pub const REFUSAL_TEXT: &str = "the bus refused a request with the token of a member";
+/// The text of each refusal line of the bus (the warning and the debug
+/// line): the constant of the product, so that a change of the text in the
+/// product cannot make this check blind (review of PR #615, P2-1).
+pub const REFUSAL_TEXT: &str = ai_chatrooms::bus_mcp::server::PEER_REFUSAL_LOG;
 
-/// The text of the log line of the supervisor for each `PeerRefused` event.
-pub const PEER_REFUSED_TEXT: &str = "the bus refused a request of the member (peer check)";
+/// The text of the log line of the supervisor for each `PeerRefused` event:
+/// the constant of the product.
+pub const PEER_REFUSED_TEXT: &str = ai_chatrooms::supervisor::manager::PEER_REFUSED_LOG;
 
 /// The writer of a refusal line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,11 +112,36 @@ pub fn faults_in(text: &str, name: &dyn Fn(&str) -> String) -> Vec<String> {
         .collect()
 }
 
-/// [`faults_in`] for the raw core log at `path`. A log that the test cannot
-/// read is a fault too: the check then saw nothing.
+/// `true` when `text` has a debug line of the bus module. A refusal of the
+/// bus after the first one of a record is a debug line, and each run of a
+/// live test has bus tool calls (debug lines). With no such line, the log
+/// filter (`RUST_LOG`) hid the bus, and the refusal check saw nothing.
+pub fn has_bus_debug_lines(text: &str) -> bool {
+    text.lines()
+        .any(|line| line.contains(" DEBUG ") && line.contains("ai_chatrooms::bus_mcp"))
+}
+
+/// The faults of the refusal check of the log text `text`: one for each
+/// refusal line, and one when the log has no debug line of the bus module
+/// (review of PR #615, P3-6). On a system with no peer check the bus writes
+/// no refusal line, but its debug lines are there all the same.
+pub fn text_faults(text: &str) -> Vec<String> {
+    let mut faults = faults_in(text, &|id| format!("the member {id}"));
+    if !has_bus_debug_lines(text) {
+        faults.push(
+            "the core log has no debug line of the bus module, so the refusal check saw \
+             nothing: run with no RUST_LOG, or with ai_chatrooms::bus_mcp=debug"
+                .to_owned(),
+        );
+    }
+    faults
+}
+
+/// [`text_faults`] for the raw core log at `path`. A log that the test
+/// cannot read is a fault too: the check then saw nothing.
 pub fn log_faults(path: &Path) -> Vec<String> {
     match std::fs::read_to_string(path) {
-        Ok(text) => faults_in(&text, &|id| format!("the member {id}")),
+        Ok(text) => text_faults(&text),
         Err(error) => vec![format!(
             "the core log cannot be read for the refusal check: {}",
             error.kind()

@@ -2461,11 +2461,12 @@ mod l1 {
         TurnState, TurnTrigger,
     };
     use ai_chatrooms::process::platform::{self, IdentityCheck};
-    use ai_chatrooms::process::{ProcessFacts, ProcessIdentity, ProcessManager, ProcessSpawner};
+    use ai_chatrooms::process::{ProcessIdentity, ProcessManager, ProcessSpawner};
     use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig};
     use ai_chatrooms::store::TurnRow;
     use async_trait::async_trait;
 
+    use super::SUBAGENT_TOOLS;
     use super::live_common::filter::{all_leaks, filter_text};
     use super::live_common::record::{
         Scrubber, one_at_a_time, out_dir, result, result_block, result_heading,
@@ -2474,7 +2475,6 @@ mod l1 {
     use super::live_common::{
         STATE_FILES, SettingsFiles, Sink, live, model_var, provider_options, wait_gone,
     };
-    use super::{PROMPT_SUBAGENT, SUBAGENT_TOOLS};
 
     const CLAUDE: &str = claude::factory::PROVIDER_ID;
     const CODEX: &str = codex::factory::PROVIDER_ID;
@@ -2558,8 +2558,6 @@ mod l1 {
             client: SocketAddrV4,
             server: SocketAddrV4,
         ) -> std::io::Result<Option<ProcessIdentity>>;
-        /// The facts of one live process.
-        fn facts(&self, pid: u32) -> Option<ProcessFacts>;
         /// The time now in the clock of the start times of the OS, in
         /// microseconds. `None` when the clocks differ.
         fn now_us(&self) -> Option<i64>;
@@ -2576,10 +2574,6 @@ mod l1 {
             server: SocketAddrV4,
         ) -> std::io::Result<Option<ProcessIdentity>> {
             platform::loopback_connection_owner(candidates, client, server)
-        }
-
-        fn facts(&self, pid: u32) -> Option<ProcessFacts> {
-            platform::facts(pid)
         }
 
         fn now_us(&self) -> Option<i64> {
@@ -2619,7 +2613,21 @@ mod l1 {
         Error,
     }
 
-    /// One call of the lookup.
+    /// One call of the lookup as the bus made it: the raw facts only. The
+    /// recorder reads nothing more in the timed lookup of the bus (review of
+    /// PR #615, P3-5).
+    #[derive(Debug, Clone)]
+    struct RawLookup {
+        step: String,
+        candidates: Vec<ProcessIdentity>,
+        client: SocketAddrV4,
+        server: SocketAddrV4,
+        /// The answer of the OS; an error with no detail.
+        owner: Result<Option<ProcessIdentity>, ()>,
+        at_us: Option<i64>,
+    }
+
+    /// One call of the lookup, read after the call.
     #[derive(Debug, Clone)]
     pub(super) struct Lookup {
         pub(super) step: String,
@@ -2630,9 +2638,10 @@ mod l1 {
         /// lookup for the class of a refusal.
         pub(super) primary: bool,
         pub(super) answer: Answer,
-        /// The connections of the CLI process that were open with this one
-        /// (this one too). 0 for a lookup that is not a passing primary one.
-        pub(super) parallel: usize,
+        client: SocketAddrV4,
+        server: SocketAddrV4,
+        owner: Option<ProcessIdentity>,
+        at_us: Option<i64>,
     }
 
     /// One token that a driver got: the member, the provider and the URL
@@ -2643,16 +2652,21 @@ mod l1 {
         url: BusUrl,
     }
 
+    /// One open connection that the sample follows: the client end, its
+    /// owner and the server end.
+    type OpenEnd = (SocketAddrV4, ProcessIdentity, SocketAddrV4);
+
     #[derive(Default)]
     struct RecState {
         step: String,
         slots: Vec<Slot>,
-        lookups: Vec<Lookup>,
-        /// For each leader: the client end and the owner of each connection
-        /// that can still be open.
-        clients: HashMap<ProcessIdentity, Vec<(SocketAddrV4, ProcessIdentity)>>,
-        /// For each leader: the time from its start to its first connection.
-        first: HashMap<ProcessIdentity, Option<Duration>>,
+        raw: Vec<RawLookup>,
+        /// For each leader: each connection that can still be open.
+        open: HashMap<ProcessIdentity, Vec<OpenEnd>>,
+        /// Each client end that the sample took into `open` one time.
+        tracked: HashSet<(ProcessIdentity, SocketAddrV4)>,
+        /// For each leader: the most connections that one sample saw open.
+        peak: HashMap<ProcessIdentity, usize>,
     }
 
     /// The lookup of the bus of L1: the lookup of the OS, with a record of
@@ -2686,17 +2700,9 @@ mod l1 {
             });
         }
 
-        pub(super) fn lookups(&self) -> Vec<Lookup> {
-            self.lock().lookups.clone()
-        }
-
-        fn first_connection(&self, leader: ProcessIdentity) -> Option<Duration> {
-            self.lock().first.get(&leader).copied().flatten()
-        }
-
         /// Each slot: the member, the provider, and a clone of the URL (it
         /// shares the slot).
-        fn slots(&self) -> Vec<(MemberId, String, BusUrl)> {
+        pub(super) fn slots(&self) -> Vec<(MemberId, String, BusUrl)> {
             self.lock()
                 .slots
                 .iter()
@@ -2704,108 +2710,130 @@ mod l1 {
                 .collect()
         }
 
-        /// The class of `owner` for the CLI process with the leader `leader`.
-        fn class(&self, owner: ProcessIdentity, leader: ProcessIdentity) -> OwnerClass {
-            if owner == leader {
-                return OwnerClass::Leader;
-            }
-            match self.os.facts(owner.pid) {
-                Some(facts)
-                    if facts.started_at_us == owner.started_at_us
-                        && platform::is_child_of(&facts, &leader) =>
-                {
-                    OwnerClass::Child
-                }
-                _ => OwnerClass::Other,
-            }
-        }
-
-        fn note(
-            &self,
-            candidates: &[ProcessIdentity],
-            client: SocketAddrV4,
-            server: SocketAddrV4,
-            answer: &std::io::Result<Option<ProcessIdentity>>,
-        ) {
-            let answer_raw = answer;
-            let mut state = self.lock();
-            let process = state
-                .slots
-                .iter()
-                .filter_map(|slot| slot.url.peer().bound())
-                .find(|process| {
-                    candidates.contains(&process.leader())
-                        || matches!(process.state(),
-                            PeerState::Bound(identity) if candidates.contains(&identity))
-                });
-            let step = state.step.clone();
-            let Some(process) = process else {
-                state.lookups.push(Lookup {
-                    step,
-                    leader: None,
-                    primary: false,
-                    answer: answer_of(answer, None, self),
-                    parallel: 0,
-                });
-                return;
+        /// Each lookup, read now: the CLI process of the token, step 5 or
+        /// not, and the class of the owner. The class needs no read of the
+        /// OS: the owner is the leader, or the identity that the record
+        /// learned (the bus learns only a direct child of the leader), or
+        /// "other".
+        pub(super) fn lookups(&self) -> Vec<Lookup> {
+            let (raw, processes) = {
+                let state = self.lock();
+                let processes: Vec<_> = state
+                    .slots
+                    .iter()
+                    .filter_map(|slot| slot.url.peer().bound())
+                    .collect();
+                (state.raw.clone(), processes)
             };
-            let leader = process.leader();
-            // The lookup of step 5 has the candidates of the record: the
-            // leader first while it learns, or the bound identity alone. A
-            // lookup for the class of a refusal has other lists. The record
-            // can learn between the read of the candidates and this note
-            // (two connections at one time), so each form counts.
-            let primary = candidates.first() == Some(&leader)
-                || matches!(process.state(), PeerState::Bound(identity) if candidates == [identity]);
-            let answer = answer_of(answer, Some(leader), self);
-            let mut parallel = 0;
-            if primary
-                && let Answer::Owner(_) = answer
-                && let Ok(Some(owner)) = answer_raw
-            {
-                let owner = *owner;
-                let first = self
-                    .os
-                    .now_us()
-                    .and_then(|now| u64::try_from(now - leader.started_at_us).ok())
-                    .map(Duration::from_micros);
-                state.first.entry(leader).or_insert(first);
-                let list = state.clients.entry(leader).or_default();
-                list.retain(|(old, old_owner)| self.owner_is(*old_owner, *old, server));
-                list.push((client, owner));
-                parallel = list.len();
+            raw.iter()
+                .map(|lookup| {
+                    let process = processes.iter().find(|process| {
+                        lookup.candidates.contains(&process.leader())
+                            || matches!(process.state(),
+                                PeerState::Bound(identity) if lookup.candidates.contains(&identity))
+                    });
+                    let leader = process.map(|process| process.leader());
+                    // The lookup of step 5 has the candidates of the record:
+                    // the leader first while it learns, or the bound
+                    // identity alone. A lookup for the class of a refusal
+                    // has other lists.
+                    let primary = process.is_some_and(|process| {
+                        lookup.candidates.first() == Some(&process.leader())
+                            || matches!(process.state(),
+                                PeerState::Bound(identity) if lookup.candidates == [identity])
+                    });
+                    let answer = match lookup.owner {
+                        Err(()) => Answer::Error,
+                        Ok(None) => Answer::NoOwner,
+                        Ok(Some(owner)) => Answer::Owner(match process {
+                            Some(process) if owner == process.leader() => OwnerClass::Leader,
+                            Some(process) if process.state() == PeerState::Bound(owner) => {
+                                OwnerClass::Child
+                            }
+                            _ => OwnerClass::Other,
+                        }),
+                    };
+                    Lookup {
+                        step: lookup.step.clone(),
+                        leader,
+                        primary,
+                        answer,
+                        client: lookup.client,
+                        server: lookup.server,
+                        owner: lookup.owner.ok().flatten(),
+                        at_us: lookup.at_us,
+                    }
+                })
+                .collect()
+        }
+
+        /// The time from the start of the CLI process to its first
+        /// connection that passed step 5.
+        pub(super) fn first_connection(&self, leader: ProcessIdentity) -> Option<Duration> {
+            self.lookups()
+                .iter()
+                .filter(|lookup| {
+                    lookup.leader == Some(leader)
+                        && lookup.primary
+                        && matches!(lookup.answer, Answer::Owner(_))
+                })
+                .filter_map(|lookup| lookup.at_us)
+                .min()
+                .and_then(|at| u64::try_from(at - leader.started_at_us).ok())
+                .map(Duration::from_micros)
+        }
+
+        /// One sample of the open connections of each CLI process. The poll
+        /// of the run calls it, never the bus: the reads of the OS run with
+        /// no lock and outside the timed lookup. A connection that opens and
+        /// closes between two samples is not seen, and a socket that the bus
+        /// closed and the CLI did not close yet still counts.
+        pub(super) fn sample_open(&self) {
+            let passing: Vec<(ProcessIdentity, OpenEnd)> = self
+                .lookups()
+                .into_iter()
+                .filter(|lookup| lookup.primary && matches!(lookup.answer, Answer::Owner(_)))
+                .filter_map(|lookup| {
+                    Some((
+                        lookup.leader?,
+                        (lookup.client, lookup.owner?, lookup.server),
+                    ))
+                })
+                .collect();
+            let snapshot = {
+                let mut state = self.lock();
+                for (leader, end) in passing {
+                    if state.tracked.insert((leader, end.0)) {
+                        state.open.entry(leader).or_default().push(end);
+                    }
+                }
+                state.open.clone()
+            };
+            let held: HashMap<ProcessIdentity, Vec<OpenEnd>> = snapshot
+                .into_iter()
+                .map(|(leader, ends)| {
+                    let still: Vec<OpenEnd> = ends
+                        .into_iter()
+                        .filter(|(client, owner, server)| {
+                            matches!(self.os.owner(&[*owner], *client, *server),
+                                Ok(Some(found)) if found == *owner)
+                        })
+                        .collect();
+                    (leader, still)
+                })
+                .collect();
+            let mut state = self.lock();
+            for (leader, ends) in held {
+                let peak = state.peak.entry(leader).or_default();
+                *peak = (*peak).max(ends.len());
+                state.open.insert(leader, ends);
             }
-            state.lookups.push(Lookup {
-                step,
-                leader: Some(leader),
-                primary,
-                answer,
-                parallel,
-            });
         }
 
-        /// `true` when `owner` holds the client end `client` now.
-        fn owner_is(
-            &self,
-            owner: ProcessIdentity,
-            client: SocketAddrV4,
-            server: SocketAddrV4,
-        ) -> bool {
-            matches!(self.os.owner(&[owner], client, server), Ok(Some(found)) if found == owner)
-        }
-    }
-
-    fn answer_of(
-        answer: &std::io::Result<Option<ProcessIdentity>>,
-        leader: Option<ProcessIdentity>,
-        recorder: &Recorder,
-    ) -> Answer {
-        match answer {
-            Err(_) => Answer::Error,
-            Ok(None) => Answer::NoOwner,
-            Ok(Some(owner)) => Answer::Owner(
-                leader.map_or(OwnerClass::Other, |leader| recorder.class(*owner, leader)),
-            ),
+        /// The most connections of the CLI process `leader` that one sample
+        /// saw open.
+        pub(super) fn peak(&self, leader: ProcessIdentity) -> usize {
+            self.lock().peak.get(&leader).copied().unwrap_or(0)
         }
     }
 
@@ -2817,7 +2845,19 @@ mod l1 {
             server: SocketAddrV4,
         ) -> std::io::Result<Option<ProcessIdentity>> {
             let answer = self.os.owner(candidates, client, server);
-            self.note(candidates, client, server, &answer);
+            let at_us = self.os.now_us();
+            let owner = answer.as_ref().map(|owner| *owner).map_err(|_| ());
+            let mut state = self.lock();
+            let step = state.step.clone();
+            state.raw.push(RawLookup {
+                step,
+                candidates: candidates.to_vec(),
+                client,
+                server,
+                owner,
+                at_us,
+            });
+            drop(state);
             answer
         }
     }
@@ -2826,13 +2866,42 @@ mod l1 {
     // The factories that keep the URL of each token
     // -----------------------------------------------------------------------
 
+    /// The raw stdout of each Claude process (review of PR #615, P2-2): the
+    /// folder of the records, and the member and the file of each record.
+    /// Only the raw output tells a call of a subagent (`parent_tool_use_id`)
+    /// from a call of the main agent. A record can hold a bus URL with a
+    /// token: it stays in the temporary folder of the run, and the test
+    /// writes only counts from it.
+    pub(super) struct RawRecords {
+        root: PathBuf,
+        list: Mutex<Vec<(MemberId, PathBuf)>>,
+    }
+
+    impl RawRecords {
+        /// The records of `member`.
+        fn of(&self, member: &MemberId) -> Vec<PathBuf> {
+            self.list
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .filter(|(owner, _)| owner == member)
+                .map(|(_, path)| path.clone())
+                .collect()
+        }
+    }
+
     /// A factory of the product, with a driver that gives the recorder the
     /// URL of each start and resume (a clone shares the bind slot). It
-    /// changes no call.
+    /// changes no call. For Claude Code it starts the CLI through the
+    /// recording wrapper of `live_common::recorder`: the wrapper `exec`s the
+    /// real CLI, so the CLI keeps the pid, the start time and the process
+    /// group of the start. The wrapper adds one `tee` child, which opens no
+    /// connection.
     struct Capture {
         inner: Arc<dyn DriverFactory>,
         provider: &'static str,
         recorder: Arc<Recorder>,
+        records: Option<Arc<RawRecords>>,
     }
 
     #[async_trait]
@@ -2850,8 +2919,16 @@ mod l1 {
             self.inner.credential_state(executable, env, spawner).await
         }
 
-        async fn create(&self, ctx: DriverContext) -> DriverResult<Box<dyn AgentDriver>> {
+        async fn create(&self, mut ctx: DriverContext) -> DriverResult<Box<dyn AgentDriver>> {
             let member = ctx.member.clone();
+            if let Some(records) = &self.records {
+                let mut list = records.list.lock().unwrap_or_else(PoisonError::into_inner);
+                let dir = records.root.join(format!("r{}", list.len()));
+                std::fs::create_dir_all(&dir).unwrap();
+                let (script, record) = super::live_common::recorder(&dir, &ctx.executable);
+                ctx.executable = script;
+                list.push((member.clone(), record));
+            }
             let inner = self.inner.create(ctx).await?;
             Ok(Box::new(CaptureDriver {
                 inner,
@@ -3055,12 +3132,16 @@ mod l1 {
          message to another agent. Decide nothing unless a message waits for you. Keep each \
          reply short.";
 
-    fn calls_impl() -> String {
-        format!(
-            "Call the tool mcp__room__members one time. Then do this: {PROMPT_SUBAGENT} Do not use \
-             the tool send."
-        )
-    }
+    /// The text of the step `calls` for impl: two orders, one after the
+    /// other, with no order that forbids the first one (review of PR #615,
+    /// P3-1). The text of the subagent is the one of S1-T.
+    const CALLS_IMPL: &str = "Do these two things in this order. First: call the tool \
+         mcp__room__members one time yourself, and wait for its result. Second: start exactly one \
+         subagent with your Agent tool (also named Task), of the type general-purpose, in the \
+         foreground: set run_in_background to false, and wait for its answer. Its prompt: \"Call \
+         the tool mcp__room__members one time. Then reply with the number of members that it \
+         lists. Use no other tool.\" Use no other tool yourself, and do not use the tool send. \
+         When the subagent has answered, reply with the word done.";
 
     const CALLS_REV: &str = "Call the tool members of the MCP server room one time. Use no other \
          tool and run no command. Do not use the tool send. Then reply with the word done.";
@@ -3108,12 +3189,12 @@ mod l1 {
     }
 
     /// One step of the run, for the result table.
-    struct StepRecord {
-        name: &'static str,
+    pub(super) struct StepRecord {
+        pub(super) name: &'static str,
         /// The length of the raw log at the start of the step.
-        log_start: u64,
+        pub(super) log_start: u64,
         /// The turn rows of each member ID that started in the step.
-        rows: BTreeMap<MemberId, usize>,
+        pub(super) rows: BTreeMap<MemberId, usize>,
     }
 
     struct Run<'a> {
@@ -3211,6 +3292,7 @@ mod l1 {
                     }
                 }
             }
+            self.recorder.sample_open();
             for (_, provider, url) in self.recorder.slots() {
                 let Some(process) = url.peer().bound() else {
                     continue;
@@ -3360,7 +3442,7 @@ mod l1 {
             self.end().await?;
 
             self.begin("calls").await?;
-            self.post(IMPL, calls_impl()).await?;
+            self.post(IMPL, CALLS_IMPL.to_owned()).await?;
             self.post(REV, CALLS_REV.to_owned()).await?;
             self.wait("the calls of impl and rev", |rows| {
                 Self::ended(rows, &impl_) >= 2 && Self::ended(rows, &rev) >= 2
@@ -3664,6 +3746,10 @@ mod l1 {
         }
 
         let recorder = Arc::new(Recorder::new(Box::new(RealOs)));
+        let records = Arc::new(RawRecords {
+            root: temp.join("records"),
+            list: Mutex::new(Vec::new()),
+        });
         let factories: Vec<Arc<dyn DriverFactory>> = [CLAUDE, CODEX]
             .into_iter()
             .map(|id| {
@@ -3677,6 +3763,7 @@ mod l1 {
                     inner,
                     provider: id,
                     recorder: Arc::clone(&recorder),
+                    records: (id == CLAUDE).then(|| Arc::clone(&records)),
                 }) as Arc<dyn DriverFactory>
             })
             .collect();
@@ -3882,7 +3969,31 @@ mod l1 {
         drop(guard);
         stop_raw_log();
 
-        let report = report(&recorder, &members, &steps, &log, cap, turn_rows);
+        // The members calls of impl in the raw output of its Claude
+        // processes, after the shutdown (each record is complete).
+        let mut calls = RecordCalls::default();
+        for (id, _) in members.iter().filter(|(_, name)| name.as_str() == IMPL) {
+            for record in records.of(id) {
+                calls.records += 1;
+                let (by_subagent, by_main) =
+                    record_calls(&super::live_common::recorded_lines(&record));
+                calls.by_subagent += by_subagent;
+                calls.by_main += by_main;
+            }
+        }
+        let raw_log = std::fs::read_to_string(&log).unwrap_or_default();
+        let report = report(&Inputs {
+            recorder: &recorder,
+            members: &members,
+            steps: &steps,
+            raw: &raw_log,
+            cap,
+            turn_rows,
+            calls,
+        });
+        for (name, lines) in &report.blocks {
+            result_block(name, lines);
+        }
         let mut faults = report.faults;
         if stopped.is_some() {
             faults.push("the run stopped before its end".to_owned());
@@ -3950,23 +4061,73 @@ mod l1 {
         assert!(faults.is_empty(), "L1 failed: {faults:#?}");
     }
 
-    /// The result of the end checks.
+    /// The `members` calls of impl in the raw output of its Claude
+    /// processes.
+    #[derive(Debug, Clone, Copy, Default)]
+    pub(super) struct RecordCalls {
+        /// The calls of a subagent (a `parent_tool_use_id` of a subagent
+        /// call of the main agent).
+        pub(super) by_subagent: usize,
+        /// The calls of the main agent.
+        pub(super) by_main: usize,
+        /// The count of the record files.
+        pub(super) records: usize,
+    }
+
+    /// The `members` calls in the raw output of one Claude process: `(by a
+    /// subagent, by the main agent)`. The subagent calls are the Agent or
+    /// Task tool uses of the main agent.
+    pub(super) fn record_calls(lines: &[serde_json::Value]) -> (usize, usize) {
+        let subagents: Vec<String> = lines
+            .iter()
+            .filter(|line| line["type"] == "assistant" && line["parent_tool_use_id"].is_null())
+            .filter_map(|line| line["message"]["content"].as_array())
+            .flatten()
+            .filter(|block| {
+                block["type"] == "tool_use"
+                    && block["name"]
+                        .as_str()
+                        .is_some_and(|name| SUBAGENT_TOOLS.contains(&name))
+            })
+            .filter_map(|block| block["id"].as_str().map(str::to_owned))
+            .collect();
+        super::members_calls(lines, &subagents)
+    }
+
+    /// The inputs of the end checks.
+    pub(super) struct Inputs<'a> {
+        pub(super) recorder: &'a Recorder,
+        pub(super) members: &'a BTreeMap<MemberId, String>,
+        pub(super) steps: &'a [StepRecord],
+        /// The raw core log.
+        pub(super) raw: &'a str,
+        pub(super) cap: usize,
+        pub(super) turn_rows: usize,
+        pub(super) calls: RecordCalls,
+    }
+
+    /// The result of the end checks: the blocks of `results.md` and the
+    /// faults of the pass rule.
     pub(super) struct Report {
+        pub(super) blocks: Vec<(String, Vec<String>)>,
         pub(super) faults: Vec<String>,
     }
 
-    /// The tables of `results.md` and the faults of the pass rule.
-    fn report(
-        recorder: &Recorder,
-        members: &BTreeMap<MemberId, String>,
-        steps: &[StepRecord],
-        log: &Path,
-        cap: usize,
-        turn_rows: usize,
-    ) -> Report {
+    /// The tables of `results.md` and the faults of the pass rule. It reads
+    /// no file and writes nothing, so that a dry test can run it.
+    pub(super) fn report(inputs: &Inputs<'_>) -> Report {
+        let Inputs {
+            recorder,
+            members,
+            steps,
+            raw,
+            cap,
+            turn_rows,
+            calls,
+        } = *inputs;
         let mut faults = Vec::new();
-        let raw = std::fs::read_to_string(log).unwrap_or_default();
-        let all = log_facts(&raw);
+        let mut blocks = Vec::new();
+        let all = log_facts(raw);
         let lookups = recorder.lookups();
         let slots = recorder.slots();
         // The CLI of each leader.
@@ -3982,9 +4143,8 @@ mod l1 {
 
         // The table of the steps.
         let mut lines = vec![
-            "| Step | CLI | Connections | Owner class | Peak open | Refusals | Turn rows |"
-                .to_owned(),
-            "| --- | --- | --- | --- | --- | --- | --- |".to_owned(),
+            "| Step | CLI | Connections | Owner class | Refusals | Turn rows |".to_owned(),
+            "| --- | --- | --- | --- | --- | --- |".to_owned(),
         ];
         // The facts of the log part of each step.
         let parts: Vec<LogFacts> = steps
@@ -4019,11 +4179,6 @@ mod l1 {
                         Answer::Error => "lookup error",
                     })
                     .collect();
-                let peak = of_step
-                    .iter()
-                    .map(|lookup| lookup.parallel)
-                    .max()
-                    .unwrap_or(0);
                 let refusals = facts
                     .refusals
                     .iter()
@@ -4042,7 +4197,7 @@ mod l1 {
                     .map(|(_, rows)| rows)
                     .sum();
                 lines.push(format!(
-                    "| {} | {cli} | {} | {} | {peak} | {refusals} | {rows} |",
+                    "| {} | {cli} | {} | {} | {refusals} | {rows} |",
                     step.name,
                     of_step.len(),
                     if classes.is_empty() {
@@ -4053,7 +4208,7 @@ mod l1 {
                 ));
             }
         }
-        result_block("the steps", &lines);
+        blocks.push(("the steps".to_owned(), lines));
 
         // The table of the slots.
         let mut lines = vec![
@@ -4100,12 +4255,12 @@ mod l1 {
                 process.is_sealed()
             ));
         }
-        result_block("the bind slots", &lines);
+        blocks.push(("the bind slots".to_owned(), lines));
 
         // The table of the CLI processes.
         let mut lines = vec![
-            "| Process | Members | Connections | Owner classes | Peak open | Spawn to first \
-             connection |"
+            "| Process | Members | Connections | Owner classes | Peak open (sampled) | Spawn to \
+             first connection |"
                 .to_owned(),
             "| --- | --- | --- | --- | --- | --- |".to_owned(),
         ];
@@ -4132,29 +4287,15 @@ mod l1 {
                     Answer::Error => "lookup error",
                 })
                 .collect();
-            let peak = of_process
-                .iter()
-                .map(|lookup| lookup.parallel)
-                .max()
-                .unwrap_or(0);
-            // The recorder counts the open connections of a process, not of
-            // a token: a Claude process has one token, a Codex app-server
-            // one token for each thread. So the limit is MAX_PEER_PENDING
-            // for each token of the process. The count is an upper bound: a
-            // socket that the bus closed and the CLI did not yet close counts.
+            // A fact, not a pass condition (review of PR #615, P3-4):
+            // MAX_PEER_PENDING limits the requests of one token in the peer
+            // steps, not the open sockets of a process.
+            let peak = recorder.peak(*leader);
             if of_process.is_empty() {
                 faults.push(format!(
                     "{cli} process {} ({}): no checked connection",
                     index + 1,
                     names.join(", ")
-                ));
-            }
-            let tokens = names.len().max(1);
-            if peak > MAX_PEER_PENDING * tokens {
-                faults.push(format!(
-                    "{cli} process {}: {peak} open connections at one time for {tokens} tokens, \
-                     over MAX_PEER_PENDING {MAX_PEER_PENDING} for each token",
-                    index + 1
                 ));
             }
             lines.push(format!(
@@ -4168,7 +4309,7 @@ mod l1 {
                     .map_or_else(|| "-".to_owned(), |time| format!("{} ms", time.as_millis())),
             ));
         }
-        result_block("the CLI processes", &lines);
+        blocks.push(("the CLI processes".to_owned(), lines));
 
         // The pass rule.
         for lookup in &lookups {
@@ -4243,6 +4384,23 @@ mod l1 {
                 all.no_token
             ),
             format!("{turn_rows} turn rows of the cap {cap}"),
+            format!(
+                "subagent call: {} ({} members calls of a Claude subagent of impl and {} of its \
+                 main agent, in {} raw records of its Claude processes)",
+                if calls.by_subagent > 0 {
+                    "seen"
+                } else {
+                    "not seen"
+                },
+                calls.by_subagent,
+                calls.by_main,
+                calls.records
+            ),
+            format!(
+                "the peak of the open connections of one CLI process (sampled each {POLL:?}): a \
+                 fact, not a pass condition; MAX_PEER_PENDING ({MAX_PEER_PENDING}) limits the \
+                 requests of one token in the peer steps, not the open sockets"
+            ),
         ];
         // The idle close, then a new connection of impl after it.
         let impl_leaders: HashSet<ProcessIdentity> = slots
@@ -4276,7 +4434,7 @@ mod l1 {
             "the Codex moderator on the app-server of rev (a second thread on one app-server): {}",
             if same { "yes" } else { "no" }
         ));
-        result_block("the facts", &lines);
+        blocks.push(("the facts".to_owned(), lines));
         if !same {
             faults.push(
                 "the Codex moderator did not run on the app-server of rev: L1 did not see a \
@@ -4306,7 +4464,21 @@ mod l1 {
         if rev_calls < 1 {
             faults.push("rev made no successful members call: L1 did not see it".to_owned());
         }
-        Report { faults }
+        if calls.by_subagent == 0 {
+            faults.push(
+                "no members call of a Claude subagent of impl in the raw output of the CLI: L1 \
+                 did not see a call from a subagent"
+                    .to_owned(),
+            );
+        }
+        if calls.by_main < 2 {
+            faults.push(format!(
+                "the main agent of impl made {} members calls in the raw output of the CLI, of \
+                 the 2 of the plan (the step calls and the step after-compact)",
+                calls.by_main
+            ));
+        }
+        Report { blocks, faults }
     }
 }
 
@@ -4318,15 +4490,20 @@ mod l1_dry {
     use std::net::{Ipv4Addr, SocketAddrV4};
     use std::sync::{Arc, Mutex};
 
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
     use super::l1::{
-        Answer, CAP_VAR, HARD_CAP, MARGIN, Os, OwnerClass, RUN_CAP, Recorder, STEPS, cap_of,
-        cli_at, log_facts, plan,
+        Answer, CAP_VAR, HARD_CAP, Inputs, MARGIN, Os, OwnerClass, RUN_CAP, RecordCalls, Recorder,
+        STEPS, StepRecord, cap_of, cli_at, log_facts, plan, record_calls, report,
     };
     use super::live_common::refusals::{PEER_REFUSED_TEXT, REFUSAL_TEXT, Source, field};
     use ai_chatrooms::bus_mcp::PeerLookup as _;
     use ai_chatrooms::drivers::{BusUrl, PeerProcess};
     use ai_chatrooms::model::MemberId;
     use ai_chatrooms::process::{ProcessFacts, ProcessIdentity};
+    use serde_json::json;
 
     const LEADER: ProcessIdentity = ProcessIdentity {
         pid: 100,
@@ -4348,6 +4525,10 @@ mod l1_dry {
         pid: 301,
         started_at_us: 4_000_000,
     };
+    const LEADER3: ProcessIdentity = ProcessIdentity {
+        pid: 400,
+        started_at_us: 5_000_000,
+    };
 
     fn facts(identity: ProcessIdentity, ppid: u32) -> ProcessFacts {
         ProcessFacts {
@@ -4358,10 +4539,10 @@ mod l1_dry {
         }
     }
 
-    /// A fake OS: the owner of each client end, and the process table.
+    /// A fake OS: the owner of each client end, and a count of the reads.
     struct FakeOs {
-        held: Arc<Mutex<HashMap<SocketAddrV4, ProcessIdentity>>>,
-        table: Vec<ProcessFacts>,
+        held: Held,
+        reads: Arc<AtomicUsize>,
     }
 
     impl Os for FakeOs {
@@ -4371,6 +4552,7 @@ mod l1_dry {
             client: SocketAddrV4,
             _server: SocketAddrV4,
         ) -> std::io::Result<Option<ProcessIdentity>> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
             Ok(self
                 .held
                 .lock()
@@ -4378,10 +4560,6 @@ mod l1_dry {
                 .get(&client)
                 .copied()
                 .filter(|owner| candidates.contains(owner)))
-        }
-
-        fn facts(&self, pid: u32) -> Option<ProcessFacts> {
-            self.table.iter().copied().find(|facts| facts.pid == pid)
         }
 
         fn now_us(&self) -> Option<i64> {
@@ -4395,27 +4573,31 @@ mod l1_dry {
 
     const SERVER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9000);
 
+    /// The owner of each client end of the fake OS.
+    type Held = Arc<Mutex<HashMap<SocketAddrV4, ProcessIdentity>>>;
+
     struct Rig {
         recorder: Recorder,
-        held: Arc<Mutex<HashMap<SocketAddrV4, ProcessIdentity>>>,
+        held: Held,
+        reads: Arc<AtomicUsize>,
         first: Arc<PeerProcess>,
         second: Arc<PeerProcess>,
+    }
+
+    fn fake_recorder() -> (Recorder, Held, Arc<AtomicUsize>) {
+        let held = Arc::new(Mutex::new(HashMap::new()));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let recorder = Recorder::new(Box::new(FakeOs {
+            held: Arc::clone(&held),
+            reads: Arc::clone(&reads),
+        }));
+        (recorder, held, reads)
     }
 
     /// Two CLI processes: `LEADER` (with the child `CHILD`) for the member
     /// `a`, and `LEADER2` (with the child `CHILD2`) for the member `b`.
     fn rig() -> Rig {
-        let held = Arc::new(Mutex::new(HashMap::new()));
-        let recorder = Recorder::new(Box::new(FakeOs {
-            held: Arc::clone(&held),
-            table: vec![
-                facts(LEADER, 1),
-                facts(CHILD, LEADER.pid),
-                facts(OTHER, 1),
-                facts(LEADER2, 1),
-                facts(CHILD2, LEADER2.pid),
-            ],
-        }));
+        let (recorder, held, reads) = fake_recorder();
         let first = PeerProcess::new(LEADER);
         let second = PeerProcess::new(LEADER2);
         for (member, process) in [("a", &first), ("b", &second)] {
@@ -4426,6 +4608,7 @@ mod l1_dry {
         Rig {
             recorder,
             held,
+            reads,
             first,
             second,
         }
@@ -4473,6 +4656,8 @@ mod l1_dry {
         rig.first
             .learn(LEADER, &[facts(LEADER, 1), facts(CHILD, LEADER.pid)]);
         rig.first.seal();
+        rig.second
+            .learn(CHILD2, &[facts(LEADER2, 1), facts(CHILD2, LEADER2.pid)]);
         // A lookup with no owner: the bus refuses.
         rig.recorder.set_step("calls");
         let answer = rig.recorder.owner(&[LEADER], port(3), SERVER);
@@ -4485,6 +4670,9 @@ mod l1_dry {
             .owner(&[OTHER, LEADER2, CHILD2], port(3), SERVER);
         // A lookup of a process that no slot holds.
         let _ = rig.recorder.owner(&[OTHER], port(3), SERVER);
+        // The recorder reads the OS one time in each lookup of the bus: the
+        // lookup itself, nothing more (review of PR #615, P3-5).
+        assert_eq!(rig.reads.load(Ordering::SeqCst), 5);
 
         let lookups = rig.recorder.lookups();
         assert_eq!(lookups.len(), 5);
@@ -4500,7 +4688,12 @@ mod l1_dry {
         assert_eq!(lookups[3].leader, Some(LEADER2));
         assert!(!lookups[3].primary);
         assert_eq!(lookups[4].leader, None);
-        drop(rig.second);
+        // The fake clock reads 1.5 ms after the start of LEADER.
+        assert_eq!(
+            rig.recorder.first_connection(LEADER),
+            Some(Duration::from_micros(1_500))
+        );
+        assert_eq!(rig.recorder.first_connection(OTHER), None);
     }
 
     #[test]
@@ -4518,9 +4711,6 @@ mod l1_dry {
             ) -> std::io::Result<Option<ProcessIdentity>> {
                 Ok(Some(OTHER))
             }
-            fn facts(&self, pid: u32) -> Option<ProcessFacts> {
-                (pid == OTHER.pid).then(|| facts(OTHER, 1))
-            }
             fn now_us(&self) -> Option<i64> {
                 None
             }
@@ -4536,25 +4726,246 @@ mod l1_dry {
     }
 
     #[test]
-    fn the_peak_counts_the_connections_that_are_still_open() {
+    fn the_sample_counts_the_connections_that_are_still_open() {
         let rig = rig();
         rig.recorder.set_step("calls");
-        for client in 10..14 {
-            rig.held.lock().unwrap().insert(port(client), LEADER);
-            let _ = rig.recorder.owner(&[LEADER, CHILD], port(client), SERVER);
-        }
-        // Two connections close; the next one counts the open ones only.
+        let open = |clients: std::ops::Range<u16>| {
+            for client in clients {
+                rig.held.lock().unwrap().insert(port(client), LEADER);
+                let _ = rig.recorder.owner(&[LEADER, CHILD], port(client), SERVER);
+            }
+        };
+        open(10..14);
+        rig.recorder.sample_open();
+        assert_eq!(rig.recorder.peak(LEADER), 4);
+        // Two connections close and one opens: 3 are open, the peak stays.
         rig.held.lock().unwrap().remove(&port(10));
         rig.held.lock().unwrap().remove(&port(11));
-        rig.held.lock().unwrap().insert(port(14), LEADER);
-        let _ = rig.recorder.owner(&[LEADER, CHILD], port(14), SERVER);
-        let parallel: Vec<usize> = rig
-            .recorder
-            .lookups()
+        open(14..15);
+        rig.recorder.sample_open();
+        assert_eq!(rig.recorder.peak(LEADER), 4);
+        // Three more close and five open: a closed one does not count again.
+        for client in 12..15 {
+            rig.held.lock().unwrap().remove(&port(client));
+        }
+        open(15..20);
+        rig.recorder.sample_open();
+        assert_eq!(rig.recorder.peak(LEADER), 5);
+        assert_eq!(rig.recorder.peak(LEADER2), 0);
+    }
+
+    /// The raw output of a Claude process: a call of the main agent, a
+    /// subagent call, and a call of the subagent (review of PR #615, P2-2).
+    #[test]
+    fn the_raw_record_tells_the_subagent_from_the_main_agent() {
+        let call = |parent: serde_json::Value, id: &str, name: &str| {
+            json!({"type": "assistant", "parent_tool_use_id": parent,
+                "message": {"content": [{"type": "tool_use", "id": id, "name": name}]}})
+        };
+        let lines = [
+            call(json!(null), "toolu_main", "mcp__room__members"),
+            call(json!(null), "toolu_task", "Agent"),
+            call(json!("toolu_task"), "toolu_sub", "mcp__room__members"),
+            call(json!("toolu_other"), "toolu_x", "mcp__room__members"),
+            call(json!(null), "toolu_after", "mcp__room__members"),
+        ];
+        assert_eq!(record_calls(&lines), (1, 2));
+        assert_eq!(record_calls(&lines[..1]), (0, 1));
+        assert_eq!(record_calls(&[]), (0, 0));
+    }
+
+    /// The changes of a clean run for one case of the end checks.
+    #[derive(Default)]
+    struct Change {
+        refusal: bool,
+        unsealed: bool,
+        other: bool,
+        no_replace: bool,
+        no_subagent: bool,
+        few_calls: bool,
+    }
+
+    /// The faults of the end checks of a run that the fake OS makes: a clean
+    /// run of the plan, with the change `change` (review of PR #615, P3-3).
+    fn faults_of(change: &Change) -> Vec<String> {
+        let (recorder, held, _reads) = fake_recorder();
+        let process = |leader: ProcessIdentity| {
+            let process = PeerProcess::new(leader);
+            process.learn(leader, &[facts(leader, 1)]);
+            process.seal();
+            process
+        };
+        let (claude, codex, claude_moderator) =
+            (process(LEADER), process(LEADER2), process(LEADER3));
+        let unsealed = PeerProcess::new(LEADER);
+        let mut members = BTreeMap::new();
+        for (id, provider, process) in [
+            (
+                "m-impl",
+                "claude",
+                if change.unsealed { &unsealed } else { &claude },
+            ),
+            ("m-mod", "claude", &claude_moderator),
+            ("m-rev", "codex", &codex),
+            ("m-mod", "codex", &codex),
+        ] {
+            let url = BusUrl::new(format!("http://127.0.0.1:9000/mcp/{id}-{provider}"));
+            url.peer().bind(Arc::clone(process)).unwrap();
+            recorder.add_slot(MemberId(id.to_owned()), provider, url);
+        }
+        for (id, name) in [("m-impl", "impl"), ("m-mod", "moderator"), ("m-rev", "rev")] {
+            members.insert(MemberId(id.to_owned()), name.to_owned());
+        }
+        let mut client = 0;
+        let mut connect = |step: &str, candidates: &[ProcessIdentity], owner: ProcessIdentity| {
+            client += 1;
+            recorder.set_step(step);
+            held.lock().unwrap().insert(port(client), owner);
+            let _ = recorder.owner(candidates, port(client), SERVER);
+        };
+        connect("start", &[LEADER], LEADER);
+        connect("start", &[LEADER3], LEADER3);
+        connect("start", &[LEADER2], LEADER2);
+        connect("calls", &[LEADER], LEADER);
+        connect("calls", &[LEADER2], LEADER2);
+        connect("after-compact", &[LEADER], LEADER);
+        if !change.no_replace {
+            connect("replace", &[LEADER2], LEADER2);
+        }
+        if change.other {
+            connect("calls", &[LEADER, CHILD], CHILD);
+        }
+        let line = |text: &str| format!("2026-12-30T10:00:00.000001Z {text}\n");
+        let ok = |member: &str| {
+            line(&format!(
+                "DEBUG ai_chatrooms::bus_mcp::tools: bus tool result tool=members \
+                 member={member} ok=true"
+            ))
+        };
+        let mut calls_part = format!("{}{}{}", ok("m-impl"), ok("m-impl"), ok("m-rev"));
+        if change.few_calls {
+            calls_part = ok("m-rev");
+        }
+        if change.refusal {
+            calls_part.push_str(&line(&format!(
+                " WARN ai_chatrooms::bus_mcp::server: {REFUSAL_TEXT}: the request did not come \
+                 from the process of its CLI member=m-impl reason=\"other_process\" \
+                 owner=\"other\" before_seal=false"
+            )));
+        }
+        let parts = [
+            (
+                "start",
+                line(
+                    "DEBUG ai_chatrooms::bus_mcp::server: a bus request with a method other \
+                     than POST member=m-rev",
+                ),
+                vec![("m-impl", 1), ("m-rev", 1), ("m-mod", 1)],
+            ),
+            ("calls", calls_part, vec![("m-impl", 1), ("m-rev", 1)]),
+            ("idle", String::new(), vec![]),
+            ("compact", String::new(), vec![]),
+            ("after-compact", ok("m-impl"), vec![("m-impl", 1)]),
+            ("replace", String::new(), vec![("m-mod", 1)]),
+        ];
+        let mut raw = String::new();
+        let mut steps = Vec::new();
+        for (name, text, rows) in parts {
+            steps.push(StepRecord {
+                name,
+                log_start: u64::try_from(raw.len()).unwrap(),
+                rows: rows
+                    .into_iter()
+                    .map(|(id, count)| (MemberId(id.to_owned()), count))
+                    .collect(),
+            });
+            raw.push_str(&text);
+        }
+        let report = report(&Inputs {
+            recorder: &recorder,
+            members: &members,
+            steps: &steps,
+            raw: &raw,
+            cap: RUN_CAP,
+            turn_rows: plan(),
+            calls: RecordCalls {
+                by_subagent: usize::from(!change.no_subagent),
+                by_main: 2,
+                records: 1,
+            },
+        });
+        let facts = &report
+            .blocks
             .iter()
-            .map(|lookup| lookup.parallel)
-            .collect();
-        assert_eq!(parallel, [1, 2, 3, 4, 3]);
+            .find(|(name, _)| name == "the facts")
+            .unwrap()
+            .1;
+        let seen = if change.no_subagent {
+            "not seen"
+        } else {
+            "seen"
+        };
+        assert!(
+            facts
+                .iter()
+                .any(|fact| fact.starts_with(&format!("subagent call: {seen} "))),
+            "{facts:#?}"
+        );
+        report.faults
+    }
+
+    #[test]
+    fn the_end_checks_pass_a_clean_run_and_fail_each_fault() {
+        assert_eq!(faults_of(&Change::default()), Vec::<String>::new());
+        let one = |change: Change, text: &str| {
+            let faults = faults_of(&change);
+            assert!(
+                faults.iter().any(|fault| fault.contains(text)),
+                "no fault with {text:?}: {faults:#?}"
+            );
+        };
+        one(
+            Change {
+                refusal: true,
+                ..Change::default()
+            },
+            "a refusal of the bus of impl: reason other_process, class other, after the seal",
+        );
+        one(
+            Change {
+                unsealed: true,
+                ..Change::default()
+            },
+            "the record of impl",
+        );
+        one(
+            Change {
+                other: true,
+                ..Change::default()
+            },
+            "an owner of the class other",
+        );
+        one(
+            Change {
+                no_replace: true,
+                ..Change::default()
+            },
+            "in the step replace",
+        );
+        one(
+            Change {
+                no_subagent: true,
+                ..Change::default()
+            },
+            "did not see a call from a subagent",
+        );
+        one(
+            Change {
+                few_calls: true,
+                ..Change::default()
+            },
+            "impl made 1 successful members calls",
+        );
     }
 
     #[test]
@@ -4566,7 +4977,7 @@ mod l1_dry {
              reason=\"other_process\" owner=\"other\" before_seal=false\n\
              2026-12-30T10:00:00.000002Z DEBUG ai_chatrooms::bus_mcp::server: {REFUSAL_TEXT} \
              member={member} reason=\"unknown\" before_seal=true\n\
-             2026-12-30T10:00:00.000003Z  INFO ai_chatrooms::supervisor::manager: supervisor: \
+             2026-12-30T10:00:00.000003Z  INFO ai_chatrooms::supervisor::manager: \
              {PEER_REFUSED_TEXT} member={member} reason=\"other_process\" owner=\"other\" \
              before_seal=false\n\
              2026-12-30T10:00:00.000004Z DEBUG ai_chatrooms::bus_mcp::tools: bus tool result \

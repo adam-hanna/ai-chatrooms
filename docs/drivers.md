@@ -5405,7 +5405,7 @@ Some messages are posted by the test with the identity of a member, through the 
 
 The export (XP) and the end checks (C0, P1, P2, P3, J1, M1) spend no turn.
 
-From #565 (L2 of the bus identity), M1 and E1 of the group `control` also read the core log of the run and fail on each refusal line of the bus peer check ("the bus refused a request with the token of a member", the warning or the debug line) and on each `PeerRefused` line of the supervisor. The result names the member, the reason, the class and the phase of each (`live_common/refusals.rs`). On a system with no peer check the bus writes no such line, and the check passes. The check spends no turn and does not change the plan or the cap.
+From #565 (L2 of the bus identity), M1 and E1 of the group `control` also read the core log of the run and fail on each refusal line of the bus peer check ("the bus refused a request with the token of a member", the warning or the debug line) and on each `PeerRefused` line of the supervisor. The result names the member, the reason, the class and the phase of each (`live_common/refusals.rs`). On a system with no peer check the bus writes no such line, and the check passes. The check also fails when the core log has no debug line of the bus module: then it saw nothing (for example a `RUST_LOG` that leaves out `ai_chatrooms::bus_mcp`). Run `live_m5` with no `RUST_LOG`. The check spends no turn and does not change the plan or the cap.
 
 ### The groups, the plan and the cap
 
@@ -6301,14 +6301,15 @@ After the discovery, Codex lists the tools of the server on the same connection 
 
 L1 of design section 11.2: real turns of each CLI on the real bus with the peer check of R1 on. The test is `l1_turns` in `src-tauri/tests/live_identity.rs`. It runs on macOS only: R1 is on only on macOS in v0.2.0 (O9).
 
-**The rig.** The real core (`Core::start_with`) with the product drivers, the subscription login, and no recording wrapper in front of a CLI (a wrapper would start the CLI as a child of a shell and change the learn step). A room with the Claude agent `impl` and the Codex agent `rev` on Edit in worktree, in a throwaway repository, and a real moderator: Claude Code first, Codex after a Replace (as in `live_m5`). Each member uses the model of `moderatorDefault` of `providers.json` at its effort (low); `AICHATROOMS_LIVE_MODEL_CLAUDE` and `AICHATROOMS_LIVE_MODEL_CODEX` choose another model for an agent, at the effort low. The test denies each permission request, but the subagent tool of `impl` in the step `calls`. The prompts tell each agent to use no tool but `members`, and never `send`: a message of an agent to another agent would make a gate item and a turn of the moderator.
+**The rig.** The real core (`Core::start_with`) with the product drivers and the subscription login. Each Claude Code process (of `impl` and of the Claude Code moderator) starts through the recording wrapper of `live_common::recorder`, as in S1-T: only the raw output of the CLI tells a call of a subagent from a call of the main agent (`parent_tool_use_id`). The wrapper `exec`s the real CLI, so the CLI keeps the pid, the start time and the process group of the start, and the leader of the record is the CLI. The wrapper adds one `tee` child, which opens no connection. The records stay in the temporary folder of the run, and the test writes only counts from them. A room with the Claude agent `impl` and the Codex agent `rev` on Edit in worktree, in a throwaway repository, and a real moderator: Claude Code first, Codex after a Replace (as in `live_m5`). Each member uses the model of `moderatorDefault` of `providers.json` at its effort (low); `AICHATROOMS_LIVE_MODEL_CLAUDE` and `AICHATROOMS_LIVE_MODEL_CODEX` choose another model for an agent, at the effort low. The test denies each permission request, but the subagent tool of `impl` in the step `calls`. The prompts tell each agent to use no tool but `members`, and never `send`: a message of an agent to another agent would make a gate item and a turn of the moderator.
 
 **What the test records.** The bus has the lookup of the OS through the test hook `CoreConfig::with_bus_peer_lookup`. The recorder gives the answer of the OS to the bus and changes nothing. For each lookup it records:
 
 - the step, and the CLI process of the token (found by the leader or by the bound identity in the candidates);
-- the class of the owner: "leader" or "child of the leader", else "other". Never a pid, a path or a user name;
-- the connections of the CLI process that are still open, for the peak. The recorder counts for each process, not for each token: a Codex app-server has one token for each thread. It is an upper bound: a socket that the bus closed and the CLI did not close yet still counts;
+- the class of the owner: "leader", or "child of the leader" (the identity that the record learned), else "other". Never a pid, a path or a user name;
 - the time from the start of the CLI process to its first connection.
+
+In the lookup of the bus the recorder keeps only the raw facts (the candidates, the two ends, the answer, the time), under a short lock and with no other read of the OS. It finds the CLI process and the class after the run. So the recorder cannot make a lookup slow, and it cannot cause a refusal "unknown" itself. The poll of the run (each 0.5 s, outside the bus) samples the connections of each CLI process that are still open, for the peak. The peak is a fact, not a pass condition: a connection that opens and closes between two samples is not seen, and a socket that the bus closed and the CLI did not close yet still counts.
 
 At the end it reads the bind slot of each token that a driver got (also the slots of both moderators): bound, the learned class, sealed, and `refused()`.
 
@@ -6319,13 +6320,13 @@ The core of the test logs with the filter `ai_chatrooms=info,ai_chatrooms::bus_m
 | Step | What | Turn rows |
 | --- | --- | --- |
 | `start` | The create. The first turns of `impl`, `rev` and the Claude Code moderator. Each start connection goes through the check, and each driver seals its record after the start check | 3 |
-| `calls` | The human asks `impl` to call `members`, then to start one subagent in the foreground that calls `members` (design steps 1 and 2 in one turn). The human asks `rev` to call `members` (design step 3) | 2 |
+| `calls` | The human asks `impl` for two things in this order: first call `members` itself, then start one subagent in the foreground that calls `members` (design steps 1 and 2 in one turn). The human asks `rev` to call `members` (design step 3) | 2 |
 | `idle` | No turn for `IDLE_LIMIT` (30 s) and 5 s: the bus closes each idle connection | 0 |
 | `compact` | A compaction of `impl` (1 compaction step; the room event `Compacted`) | 0 |
 | `after-compact` | The human asks `impl` to call `members` (design step 4). This is also a new connection after the idle close | 1 |
 | `replace` | Replace of the moderator with a Codex moderator. Its first turn is a second thread on the app-server of `rev`, with the `GET` and the probe connection of `mcpServerStatus/list` | 1 |
 
-**The cap.** The meter reads the turn rows of each member (the moderators too, a compaction not) each 0.5 s, and stops the run at once over the cap. Before each step it checks that the plan of the step fits. The room turn budget is 3: the delivery turns of `calls` and `after-compact`. With no `AICHATROOMS_LIVE_IDENTITY_CAP`, the test starts no process and fails with a message that names the variable. The variable takes a value from 7 to 9; the run of the release uses 8 (the plan and a margin of 1), under the standing approval of the owner for small live runs with a stated cap.
+**The cap.** The meter reads the turn rows of each member (the moderators too, a compaction not) each 0.5 s. It stops the run when it sees a row over the cap, so the run can pass the cap by one turn row (the row that the meter sees). With the cap 8 the worst case is 9 turn rows. Before each step the meter checks that the plan of the step fits. The room turn budget is 3: it bounds the delivery turns (`calls` and `after-compact`). Only a turn that the hub does not count can add a row, for example the first turn of a new session after an automatic restart. With no `AICHATROOMS_LIVE_IDENTITY_CAP`, the test starts no process and fails with a message that names the variable. The variable takes a value from 7 to 9; the run of the release uses 8 (the plan and a margin of 1), under the standing approval of the owner for small live runs with a stated cap.
 
 **The command.**
 
@@ -6341,18 +6342,44 @@ AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_IDENTITY_CAP=8 \
 3. Each lookup of step 5 found an owner of the class "leader" or "child of the leader", and each lookup belongs to a known CLI process.
 4. Each slot is bound, has learned a process, is sealed, and `refused()` is false at the end. This holds for `impl`, `rev`, the Claude Code moderator and the Codex moderator.
 5. Each CLI process has at least one checked connection, and the app-server of `rev` has one in the step `replace` (the check of the Codex moderator).
-6. The peak of open connections of each CLI process is at most `MAX_PEER_PENDING` (4) for each of its tokens.
-7. The bus saw 3 successful `members` calls of `impl` (the call, the subagent, the call after the compaction) and 1 of `rev`.
+6. The bus saw 3 successful `members` calls of `impl` (the call, the subagent, the call after the compaction) and 1 of `rev`.
+7. The raw output of the Claude Code processes of `impl` has at least one `members` call of a subagent (its `parent_tool_use_id` is the ID of an Agent or Task call of the main agent), and 2 of the main agent. `results.md` says "subagent call: seen" or "subagent call: not seen", with the counts.
 8. The Codex moderator ran on the app-server of `rev`.
 9. No process is left, the settings files of the CLIs did not change, and the output folder holds no data to remove.
 
-**What it writes.** `results.md` in `src-tauri/target/tmp/live/live_identity-<unix seconds>/` (or `AICHATROOMS_LIVE_OUT`), with three tables: the steps (step, CLI, connections, owner class, peak, refusals, turn rows), the bind slots, and the CLI processes (members, connections, owner classes, peak, time from the start to the first connection). It also writes the facts (the calls, the idle closes, the `GET` and the metadata requests of Codex, the turn rows), the approval requests, and if the poll saw the helper `codex-code-mode-host` (design section 14). The poll reads the command name of each descendant of a Codex app-server of the test with `ps`, and records only "seen" and the step. The core log is `core-l1_turns.log`, with the record filter and the scrub of the other live tests, and with `<session>` for each session ID. No file holds a home path, a user name, a host name, a session ID, a token or a bus URL.
+The peak of the open connections of each CLI process is a fact in the table of the processes, not a pass condition. `MAX_PEER_PENDING` (4) limits the requests of one token in the peer steps 3 to 5, not the open sockets of a process. The dry tests of `l1_dry` run the end checks on a run that the fake OS makes: a clean run gives no fault, and each fault above gives its fault text.
 
-**What L1 does not cover, and L2 does.** L2 is one run of the default groups of `live_m5` (`allow`, `refuse`, `replace`, `export`) on the product bus with the check on. It adds: messages of agents to agents through the gate, decisions of real moderators of each CLI (tool calls of a moderator), more turns for each CLI process, and the Replace in the middle of a room with traffic. At the end of each run, `live_m5` reads its core log and fails its end check (M1, and E1 of the group `control`) on each line of criteria 1 and 2, with the member, the reason, the class and the phase of each (`live_common/refusals.rs`, the same parse as L1). So no person has to search a log by hand.
+**What it writes.** `results.md` in `src-tauri/target/tmp/live/live_identity-<unix seconds>/` (or `AICHATROOMS_LIVE_OUT`), with three tables: the steps (step, CLI, connections, owner class, refusals, turn rows), the bind slots, and the CLI processes (members, connections, owner classes, sampled peak, time from the start to the first connection). It also writes the facts (the calls, the subagent call, the idle closes, the `GET` and the metadata requests of Codex, the turn rows), the approval requests, and if the poll saw the helper `codex-code-mode-host` (design section 14). The poll reads the command name of each descendant of a Codex app-server of the test with `ps`, and records only "seen" and the step. The core log is `core-l1_turns.log`, with the record filter and the scrub of the other live tests, and with `<session>` for each session ID. No file holds a home path, a user name, a host name, a session ID, a token or a bus URL.
+
+**What L1 does not cover, and L2 does.** L2 is one run of the default groups of `live_m5` (`allow`, `refuse`, `replace`, `export`) on the product bus with the check on. It adds: messages of agents to agents through the gate, decisions of real moderators of each CLI (tool calls of a moderator), more turns for each CLI process, and the Replace in the middle of a room with traffic. At the end of each run, `live_m5` reads its core log and fails its end check (M1, and E1 of the group `control`) on each line of criteria 1 and 2, with the member, the reason, the class and the phase of each (`live_common/refusals.rs`, the same parse as L1). It also fails when the log has no debug line of the bus module, because then the check saw nothing. The text of each refusal line is a constant of the product (`bus_mcp::server::PEER_REFUSAL_LOG`, `supervisor::manager::PEER_REFUSED_LOG`), so a change of the text cannot make the check blind. The dry case `fail` of `m5_dry_cases` makes one real refusal of the bus with a test lookup, and M1 must fail on it. So no person has to search a log by hand.
+
+**Before the run (L1 and L2).**
+
+1. Unset `AICHATROOMS_LIVE_MODEL_CLAUDE`, `AICHATROOMS_LIVE_MODEL_CODEX` and `RUST_LOG` in the shell of the run: `unset AICHATROOMS_LIVE_MODEL_CLAUDE AICHATROOMS_LIVE_MODEL_CODEX RUST_LOG`. Then each member uses the cheap model of `moderatorDefault`, and the core log of L2 has the debug lines of the bus. L1 sets its own log filter.
+2. Use a head with the dry tests green (`live_identity` and `live_m5` with no live variable).
+3. Run L1 first, then L2, one at a time, each with its command.
+
+**After the run (L1).**
+
+1. The models: the line `models` of `results.md` names the model and the effort of each member. Check that each one is the cheap model of `moderatorDefault`.
+2. The turn rows: the last line `LIVE l1_turns: <n> turn rows of the cap 8` gives the count. The plan is 7.
+3. The faults: the block "the faults" of `results.md` is empty, and the last line says PASS.
+4. The owner classes: each connection in the tables of the steps and of the processes has the class "leader" or "child of the leader". Write the classes in the table of the results below.
+5. The subagent call: the facts say "subagent call: seen".
+6. The settings check: the line "processes and files" says 0 processes left, and no fault says that a settings file of a CLI changed.
+7. The leak check: no fault names a token in the core log or data to remove in the output folder.
+
+**After the run (L2).**
+
+1. The models: the line `models` of `results.md` of `live_m5` names the model of each agent. Check that each one is the cheap model of `moderatorDefault`.
+2. The turn rows: the count of the run is at most the cap of the run (16 for the default groups).
+3. The faults: M1 passed, and no line `bus peer check` is in `results.md`.
+4. The settings check and the leak check: M1 passed (no process left, no settings file changed, no bus token in an argument or the core log).
 
 **Not tested by L1.**
 
 - A resume of a session (a restart of the core): L1 starts each session new.
+- A Claude Code process with no wrapper: the wrapper `exec`s the CLI, so the CLI is the leader, but a `tee` child is in its tree. L2 starts each CLI with no wrapper.
 - The learn step of a direct child with a real CLI: both CLIs are native programs on the machine of the owner, so the leader holds each connection.
 - A helper of Codex that connects. The poll sees a helper only when it lives during a poll (each 0.5 s).
 - Windows and Linux (O9).

@@ -764,6 +764,7 @@ Each other process is refused. At the start of an agent, a refusal stops the sta
 **O4. Should two live runs on macOS be a condition of the v0.2.0 release, after R1 is built?**
 L1: about 4 real turns and 1 compaction step. L2: the default groups of `live_m5`, 14 planned turns (cap 16).
 - **Owner, 30 December 2026: yes.**
+- Note (#565, after the decision): the built L1 plans 7 turn rows and 1 compaction step, cap 8, not about 4 turns (section 11.2 gives the reason).
 - Recommendation: yes.
 - Yes builds: issue 6 is a release condition. A refusal in a run means a revert of R1 before the release.
 - No builds: R1 does not ship in v0.2.0. With no switch (O6), R1 must not ship with no proof from real turns; it waits for a release that has the runs.

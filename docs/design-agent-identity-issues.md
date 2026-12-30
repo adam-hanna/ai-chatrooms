@@ -116,7 +116,7 @@ If S1 or S1-T shows two owners for one CLI process, or an owner that is neither 
 - **Owns.** `src-tauri/tests/live_identity.rs` (the group L1 only), `docs/drivers.md` (the same section), `AGENTS.md` (the command of L1 only).
 - **Depends on.** 4. The owner approves the runs (O4 yes makes them a release condition).
 - **Acceptance.** L1 and L2 pass with no `PeerRefused`, and the result names the owner of each connection. If a check refuses a real CLI after issue 4 merged, the release holds R1: revert issue 4 on `develop` before the release PR (there is no switch, O6), and the owner decides the next step. The PR says `Closes #431` when issues 1 to 5 and 8 are merged and this result is in. Issues 7, 8b, 9 and 1b come after v0.2.0 under their own issues.
-- **Size S. Live: yes, about 18 turns and 1 compaction step (cap 21 turns).**
+- **Size S. Live: yes, L1 7 turn rows and 1 compaction step (cap 8) and L2 14 planned real turns (cap 16): 21 planned, cap 8 + 16. The meter of L1 stops the run when it sees a row over the cap, so L1 can pass its cap by one turn row (`docs/drivers.md`, "L1: the real bus with the check on (#565)").**
 
 ## 7. R2: remove the Claude launch file after the start check (after v0.2.0)
 

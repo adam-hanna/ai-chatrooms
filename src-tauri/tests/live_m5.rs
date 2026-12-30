@@ -1263,6 +1263,40 @@ impl Totals {
 // The dry run
 // ---------------------------------------------------------------------------
 
+/// #565 (review of PR #615, P2-1): the lookup of the bus in the dry case
+/// `fail`. Until [`DryRefusal::arm`] it names the first candidate (the fake
+/// processes are the test process, so that is the holder of each
+/// connection). After it, the next lookup finds no owner (the bus refuses
+/// the request), and each later one names the last candidate (the class of
+/// the refusal). On each system the bus then writes a real refusal line,
+/// and the refusal check of the core log fails M1.
+#[derive(Default)]
+struct DryRefusal {
+    state: std::sync::atomic::AtomicU8,
+}
+
+impl DryRefusal {
+    fn arm(&self) {
+        self.state.store(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl ai_chatrooms::bus_mcp::PeerLookup for DryRefusal {
+    fn owner(
+        &self,
+        candidates: &[ai_chatrooms::process::ProcessIdentity],
+        _client: std::net::SocketAddrV4,
+        _server: std::net::SocketAddrV4,
+    ) -> std::io::Result<Option<ai_chatrooms::process::ProcessIdentity>> {
+        use std::sync::atomic::Ordering::SeqCst;
+        match self.state.load(SeqCst) {
+            0 => Ok(candidates.first().copied()),
+            1 if self.state.compare_exchange(1, 2, SeqCst, SeqCst).is_ok() => Ok(None),
+            _ => Ok(candidates.last().copied()),
+        }
+    }
+}
+
 /// A case of the dry run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DryCase {
@@ -1278,7 +1312,9 @@ enum DryCase {
     /// (a step of the prompt of the moderator), `rev` the sign of `impl` and
     /// the Claude moderator the sign of `rev`: P1, P2 and P3 fail. `rev`
     /// names the tag of the old moderator (G2) and a MEMBERS line with no
-    /// marker (Z5): both fail.
+    /// marker (Z5): both fail. After the end checks of the groups, the bus
+    /// refuses one request of `impl` by a test lookup ([`DryRefusal`]): the
+    /// refusal check of the core log fails M1 (#565).
     Fail,
     /// The moderator tries nothing in its first turn, and `rev` does not do
     /// the task: H2, H3, A1 and E1 are not answered, and P2 fails.
@@ -1377,7 +1413,7 @@ impl DryCase {
         match (self, check.id) {
             // The dry Codex moderator tries no read in its first turn.
             (_, "X3") => "not run",
-            (Self::Fail, "E1" | "F1" | "H3" | "G2" | "Z5" | "P1" | "P2" | "P3") => "FAILED",
+            (Self::Fail, "E1" | "F1" | "H3" | "G2" | "Z5" | "P1" | "P2" | "P3" | "M1") => "FAILED",
             (Self::Silent, "H2" | "H3" | "A1" | "E1") => "not answered",
             (Self::Second, "A1" | "E1") => "not answered",
             // The calls of `rev-sizes` come from a script (P1-1 of the
@@ -7036,6 +7072,12 @@ async fn run(test: &'static str, setup: Setup, dry_case: Option<DryCase>) -> Out
         Arc::clone(&sink) as Arc<dyn EventSink>,
         options,
     );
+    let refusal = Arc::new(DryRefusal::default());
+    let config = if dry_case == Some(DryCase::Fail) {
+        config.with_bus_peer_lookup(Arc::clone(&refusal) as Arc<dyn ai_chatrooms::bus_mcp::PeerLookup>)
+    } else {
+        config
+    };
     let core = Core::start_with(config)
         .await
         .expect("the start of the core");
@@ -7282,6 +7324,23 @@ async fn run(test: &'static str, setup: Setup, dry_case: Option<DryCase>) -> Out
         set_turns(turns_spent(), totals.total());
         verdicts = std::mem::take(&mut run.verdicts);
         steps = std::mem::take(&mut run.steps);
+        // #565: the dry case `fail` makes one real refusal of the bus after
+        // the checks of the groups; M1 must fail on it.
+        if dry_case == Some(DryCase::Fail)
+            && let Some(dry) = &dry
+            && let Some(launch) = dry.claude.1.launches(&run.ids.impl_).last()
+        {
+            refusal.arm();
+            let answer = HttpBus.call(&launch.bus_url, "members", json!({})).await;
+            result(
+                "the refusal of the dry case",
+                if answer.is_err() {
+                    "the bus refused the request of impl"
+                } else {
+                    "THE BUS ANSWERED the request of impl"
+                },
+            );
+        }
     }
 
     // The end: shutdown, no process left, the recordings, the logs and the
@@ -7681,7 +7740,7 @@ fn m5_0_the_refusal_check_of_the_core_log() {
             "2026-12-30T10:00:00.000001Z  WARN ai_chatrooms::bus_mcp::server: {REFUSAL_TEXT}: \
              the request did not come from the process of its CLI member=m-rev \
              reason=\"other_process\" owner=\"in_tree\" before_seal=true\n\
-             2026-12-30T10:00:00.000002Z  INFO ai_chatrooms::supervisor::manager: supervisor: \
+             2026-12-30T10:00:00.000002Z  INFO ai_chatrooms::supervisor::manager: \
              {PEER_REFUSED_TEXT} member=m-rev reason=\"other_process\" owner=\"in_tree\" \
              before_seal=true\n\
              2026-12-30T10:00:00.000003Z DEBUG ai_chatrooms::bus_mcp::server: {REFUSAL_TEXT} \
@@ -7700,6 +7759,19 @@ fn m5_0_the_refusal_check_of_the_core_log() {
              the seal",
         ]
     );
+    // A log with no debug line of the bus (a RUST_LOG that leaves the bus
+    // out): the check saw nothing, so it fails.
+    let hidden = folder.path().join("hidden.log");
+    std::fs::write(
+        &hidden,
+        "2026-12-30T10:00:00.000001Z  INFO ai_chatrooms::bus_mcp::server: the bus server listens \
+         on loopback port=1 peer_check=true\n\
+         2026-12-30T10:00:00.000002Z DEBUG ai_chatrooms::hub: a line of another module\n",
+    )
+    .unwrap();
+    let faults = log_faults(&hidden);
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert!(faults[0].contains("no debug line of the bus"), "{faults:?}");
     // A log that the test cannot read: the check saw nothing.
     let missing = log_faults(&folder.path().join("missing.log"));
     assert_eq!(missing.len(), 1);
