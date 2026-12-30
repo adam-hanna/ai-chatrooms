@@ -76,9 +76,11 @@ export const ALWAYS_ALLOW_ANY_FOLDER_HINT =
 /**
  * #541: the hint of Always allow for a command whose input holds its working
  * directory (`cwd`). The match key of the exact rule then holds that folder.
+ * It is the `cwd` of the input (under "Other fields"), which can differ from
+ * the row "Working directory" (the folder of the agent).
  */
 export const ALWAYS_ALLOW_SAME_FOLDER_HINT =
-  "The exact rule compares the working directory of this request: the same command in another folder asks again.";
+  "The exact rule compares the folder in the input of this request (cwd): the same command in another folder asks again.";
 
 /**
  * The extra hint of Always allow for a request: for a command, the hint of
@@ -110,7 +112,7 @@ export function alwaysAllowCommandHint(command: boolean, input: string): string 
  * choice from its own data; the tray only names its words.
  */
 export function prefixRuleHint(agent: string): string {
-  return `A rule for the start of a command lets ${agent} run each command that starts with its words with no request, with any words after them and in any folder. A line with several commands runs with no request only when each of its commands has a rule. A line that the app cannot read with certainty always asks. A rule for a command allows everything that this command can do, also when the command runs other programs or reads its arguments as code.`;
+  return `A rule for the start of a command lets ${agent} run each command that starts with its words with no request, with any words after them and in any folder. A line with several commands runs with no request only when each of its commands has a rule, or when an exact rule has the same input. A line that the app cannot read with certainty asks, unless an exact rule has the same input. A rule for a command allows everything that this command can do, also when the command runs other programs or reads its arguments as code.`;
 }
 
 /**

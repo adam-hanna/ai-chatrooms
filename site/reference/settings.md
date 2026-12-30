@@ -48,7 +48,7 @@ Five toggles:
 
 - an agent needs approval,
 - an agent stops with an error,
-- a guardrail holds a message,
+- a guardrail holds a message, or a message waits for your decision,
 - a room is quiet (off by default),
 - an agent now uses your API key.
 

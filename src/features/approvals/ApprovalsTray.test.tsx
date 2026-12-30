@@ -164,6 +164,8 @@ describe("the button and the fields", () => {
     expect(folder).toContain(ALWAYS_ALLOW_COMMAND_HINT);
     expect(folder).not.toContain(ALWAYS_ALLOW_ANY_FOLDER_HINT);
     expect(folder).toContain(ALWAYS_ALLOW_SAME_FOLDER_HINT);
+    // The key compares the `cwd` of the input, not the row (the folder of the agent).
+    expect(ALWAYS_ALLOW_SAME_FOLDER_HINT).toContain("the folder in the input of this request");
     const files = item("c").textContent ?? "";
     expect(files).toContain("The exact rule lets");
     expect(files).not.toContain(ALWAYS_ALLOW_COMMAND_HINT);

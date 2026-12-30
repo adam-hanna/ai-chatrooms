@@ -102,7 +102,7 @@ For a shell command, the tray can offer two kinds of rule:
 - **Always allow each `git commit` command.** This is a rule for the start of a command. It lets the agent run each command that starts with these words, with any words after them and in any folder. For example, a click on this button for `git commit -m "fix the test"` allows each later `git commit` of this agent, with any message and any option. The words are the first two words of the command when the second word is a plain word, such as a subcommand. Else they are the first word only. When the first word alone is a different rule, the tray also offers it, for example **Always allow each `git` command**: that rule allows each `git` command. When the tray offers several buttons, the first one is the proposal of the app: it has a strong border.
 - **Always allow this exact input.** This is the exact rule. It lets the agent use the same tool again with no request when the input is the same as this one. The rule does not compare the description that the agent writes, the time limit of a Bash command, or the reason that the agent gives for a command. Each other change asks again.
 
-A line can hold several commands. Such a line runs with no request only when each of its commands has a rule. For such a line, the button names the start of each command, and one click keeps one rule with all of them.
+A line can hold several commands. Such a line runs with no request only when each of its commands has a rule, or when an exact rule has the same input. For such a line, the button names the start of each command, and one click keeps one rule with all of them. That rule also allows each of its commands alone, and in other lines.
 
 A file edit, a file change and each other tool that is not a shell command get only the exact rule.
 
@@ -110,7 +110,7 @@ A file edit, a file change and each other tool that is not a shell command get o
 
 For some commands the tray offers only **Always allow this exact input**, and says "The app offers no rule for the start of this command". This occurs when:
 
-- The app cannot read the command line with certainty. The app reads only a small part of the shell language: the part that each common shell reads in the same way. Each other line gets only the exact rule. A later line of this kind always asks, also when a rule exists for its command.
+- The app cannot read the command line with certainty. The app reads only a small part of the shell language: the part that each common shell reads in the same way. Each other line gets only the exact rule. A later line of this kind asks, also when a rule exists for its command, unless an exact rule has the same input.
 - The request asks for more than the command.
 - The CLI sent the command in a form that the app does not know.
 - The command runs on Windows in PowerShell or `cmd`. This is the case for each Codex command on Windows.
@@ -123,12 +123,13 @@ Choose each rule with care. These are the limits:
 - **A rule does not check the files that a command runs.** If the agent changes them later, the same command runs the changed files with no request.
 - **The folder.** A rule for the start of a command matches in each folder. On Claude Code, the exact rule does not compare the folder either: it also allows the same command in another folder, also when the tray shows a working directory for the request. On Codex, the exact rule compares the working directory of the request. The hint under the buttons of a command request says which of these is true for that request.
 - **Your shell.** An alias, a function or the `PATH` of your shell can change what a word runs. A rule for `git` allows the `git` of your shell.
+- **One command can change a later command of the same line.** A command can change what a later command of the same line runs, for example when it sets a variable or an alias. A rule for that command allows this, also when the later command has a rule of its own.
 - **On Codex, a command that a rule allows runs with no sandbox.** See [Allowed commands on Codex](#codex-no-sandbox).
 - A rule does not change the preset of the agent. It only answers a request that the preset makes. No rule applies to the moderator.
 
 #### See and remove the rules {#see-rules}
 
-The **Edit** dialog of an agent has the section **Always allow rules**. It lists each rule of the agent with its tool, its kind ("Exact input only", or "Each command that starts with:" and its words), the input of the request that made it, and the time when you added it. A rule for the start of a Codex command shows "These commands run with no sandbox."
+The **Edit** dialog of an agent has the section **Always allow rules**. It lists each rule of the agent with its tool, its kind ("Exact input only", "Each command that starts with:" and its words, or "Each command that starts with one of:" and the words of each command of a line), the input of the request that made it, and the time when you added it. A rule for the start of a Codex command shows "These commands run with no sandbox."
 
 Click **Remove** next to a rule, then **Remove rule** to confirm. The agent then asks again before this action. A rule for a line with several commands is one rule: **Remove** removes all of its words.
 
