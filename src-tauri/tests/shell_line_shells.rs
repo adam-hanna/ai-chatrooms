@@ -504,6 +504,8 @@ mod unix {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+        // The status is known: this returns at once and reaps the child.
+        let _ = child.wait();
         take(&mut texts);
         Run {
             status,
