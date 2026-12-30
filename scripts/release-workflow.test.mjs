@@ -572,7 +572,7 @@ describe("the notices file in each package", () => {
       'const notices = join(run.image, "usr", "lib", config.productName, NOTICES_FILE);',
     );
     expect(linux).toContain(
-      'checkNoticesFile(notices) ?? checkSystemNotices(readFileSync(notices, "utf8"));',
+      'checkSystemNotices(readFileSync(notices, "utf8"), (path) =>\n        existsSync(join(run.image, path)),',
     );
     // The workflow runs each of them on the files that the user downloads.
     expect(stepsOf(job("macos")).some((s) => s.includes("node scripts/release-smoke.mjs"))).toBe(

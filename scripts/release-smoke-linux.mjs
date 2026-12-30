@@ -731,9 +731,13 @@ async function start(context, options, probe) {
     }
     const config = JSON.parse(readFileSync(join(root, "src-tauri", "tauri.conf.json"), "utf8"));
     const notices = join(run.image, "usr", "lib", config.productName, NOTICES_FILE);
-    // The AppImage also lists the system libraries that it holds (#607).
+    // The AppImage also lists the system packages that it holds, and holds
+    // the copyright file of each one (#607).
     const noticesError =
-      checkNoticesFile(notices) ?? checkSystemNotices(readFileSync(notices, "utf8"));
+      checkNoticesFile(notices) ??
+      checkSystemNotices(readFileSync(notices, "utf8"), (path) =>
+        existsSync(join(run.image, path)),
+      );
     if (noticesError !== undefined) {
       fail(noticesError);
     }

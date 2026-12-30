@@ -1,61 +1,51 @@
-// The licence notices of the system libraries in the AppImage (#607).
+// The notices of the files of other projects in the AppImage (#607).
 //
-// The AppImage holds shared libraries of the build machine (Ubuntu 22.04):
-// linuxdeploy copies each library that the program needs and that is not on
-// the exclude list of AppImage, for example WebKitGTK, GTK and GLib. They are
-// not crates and not npm packages, so scripts/third-party-notices.mjs does not
-// list them. The Debian package, the macOS app and the Windows installer hold
-// no such libraries.
+// The AppImage holds files of the build machine (Ubuntu 22.04): linuxdeploy
+// copies each library that the program needs and that is not on the exclude
+// list of AppImage (WebKitGTK, GTK, GLib and others), and its GTK plugin
+// copies data folders (GObject typelibs, GSettings schemas, the gdk-pixbuf
+// loaders). The tools of the AppImage add their own files (AppRun, a hook, the
+// runtime). These are not crates and not npm packages, so
+// scripts/third-party-notices.mjs does not list them. The Debian package, the
+// macOS app and the Windows installer hold no such files.
 //
 // scripts/release-linux.mjs calls `writeAppImageNotices` on the AppDir before
 // it packs the AppImage again. The function:
 //
-// 1. Finds each ELF file of the AppDir that is not a file of the app itself
-//    (the program in usr/bin and the AppRun program of the bundler).
-// 2. Finds the Ubuntu package of each one (`dpkg -S`), and the version and the
-//    source package of each package (`dpkg-query`).
-// 3. Reads the copyright file of each package (/usr/share/doc/<package>/
-//    copyright) and checks it against the reviewed list
-//    scripts/notices/system.json (the rules are below).
-// 4. Prints the full list: each package, its version, its source, its
-//    libraries and the licences of its copyright file.
-// 5. Adds a section to THIRD-PARTY-NOTICES.txt of the AppDir: one entry for
-//    each package (its libraries, its licence and the URL of the source of the
-//    exact version), and the copyright file of each package. The button
-//    "Third-party notices" of the app thus shows them. The Debian package
-//    keeps the file with no such section: it holds no such library.
-//
-// The rules of scripts/notices/system.json. Each package needs a reviewed
-// entry; a package with no entry fails the run, and the run prints a proposed
-// entry for it.
-//
-// - A copyright file in the machine-readable format of Debian (DEP-5, with a
-//   first line "Format: ..."): the script reads the `License:` field of the
-//   header and of each `Files:` paragraph. The licences of the entry must be
-//   the same set; a new or a removed licence fails the run.
-// - A copyright file in free text: the script cannot read its licences. A
-//   person reads the file and writes its licences in the entry, with the
-//   SHA-256 of the text (`textSha256`). A changed text fails the run.
-// - Each licence of the entry must be on `allowedLicences`. A licence of the
-//   form "A or B" needs a choice (`choices`, for example dbus: AFL-2.1).
-//   `notShipped` names a licence that covers only files that the AppImage does
-//   not hold (with the reason); each one needs the word of the owner. The GPL
-//   without an exception is never on `allowedLicences` without the word of the
-//   owner.
-//
-// A library with no package, a package with no copyright file, a file over
-// the bounds, and a notices file over LIMITS.outputBytes also fail the run.
+// 1. Sorts each file of the AppDir: a file of the app, a file of a tool
+//    (scripts/notices/system.json, `tools`), a file that the build makes (a
+//    cache, `buildFiles`), a copyright file (usr/share/doc/<package>/
+//    copyright), or a file of a system package.
+// 2. Finds the Ubuntu package of each file of a system package (`dpkg -S`,
+//    with links of -dev packages followed to their targets), and the version
+//    and the source package of each package (`dpkg-query`).
+// 3. Checks each package against the reviewed list: each package name needs
+//    an entry with a class (permissive, lgpl, library-not-gpl, gpl-library,
+//    needs-owner) and a reason. A package with no entry fails the run: a
+//    person must read its copyright file. A gpl-library or needs-owner entry
+//    fails the run until the owner accepts it (`ownerAccepted: true`). A new
+//    version or a changed copyright file of a known package is a warning.
+// 4. Checks that the copyright file of each package is in the AppImage
+//    (linuxdeploy copies most of them), and copies a missing one from the
+//    build machine. A package with no copyright file fails the run.
+// 5. Checks the files of the tools against their pinned SHA-256.
+// 6. Prints the full state, and collects each failure: the run reports all of
+//    them, then fails. With no failure, it adds a section to
+//    THIRD-PARTY-NOTICES.txt of the AppDir: one entry for each package (its
+//    class, its files, the URL of the source of the exact version and the
+//    path of its copyright file in the AppImage), the files that the build
+//    makes, and the tools with their licence texts. The copyright files stay
+//    in usr/share/doc of the AppImage; the section does not copy them. The
+//    Debian package keeps the notices file with no such section.
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  closeSync,
   existsSync,
   lstatSync,
-  openSync,
+  mkdirSync,
   readdirSync,
   readFileSync,
-  readSync,
   realpathSync,
   statSync,
   writeFileSync,
@@ -73,8 +63,8 @@ import {
   sizeProblem,
 } from "./third-party-notices.mjs";
 
-/** The title of the section of the system libraries. */
-export const SYSTEM_TITLE = "System libraries in the AppImage";
+/** The title of the section of the system packages. */
+export const SYSTEM_TITLE = "System packages in the AppImage";
 
 /** The libraries that the notices of each AppImage must name (the smoke test checks them). */
 export const REQUIRED_LIBRARIES = [
@@ -83,8 +73,22 @@ export const REQUIRED_LIBRARIES = [
   { name: "GLib", pattern: /^libglib-2\.0\.so/ },
 ];
 
+/** The classes of an entry of scripts/notices/system.json. */
+export const CLASSES = {
+  permissive: "permissive licences (MIT, BSD, X11 and the like)",
+  lgpl: "the library code is under the LGPL",
+  "library-not-gpl":
+    "the GPL covers only packaging, tools, tests, examples, docs or headers with the syscall note; the library is under the LGPL or permissive licences",
+  "gpl-library": "GPL code is compiled into the library",
+  "needs-owner": "a person could not place the licence",
+};
+
+/** The classes that need the word of the owner (`ownerAccepted: true`). */
+export const OWNER_CLASSES = ["gpl-library", "needs-owner"];
+
 const root = fileURLToPath(new URL("..", import.meta.url));
 const DATA = join(root, "scripts", "notices", "system.json");
+const TEXTS = join(root, "scripts", "notices", "system-texts");
 const WRAP = 80;
 // The fields of each package that dpkg-query prints: dpkg-query reads the
 // escapes \t and \n of the format itself.
@@ -153,11 +157,12 @@ export function sourceUrl(source, version) {
 }
 
 /**
- * The licences of a copyright file. A file in the format DEP-5 gives
- * `{ format: "dep5", licences, files }`: `licences` holds the first line of the
- * `License:` field of the header and of each `Files:` paragraph, sorted, and
- * `files` maps each licence to the file patterns of its paragraphs. A file in
- * free text gives `{ format: "free", licences: [], files: {} }`.
+ * The licences of a copyright file, for the report only (not a check). A file
+ * in the format DEP-5 gives `{ format: "dep5", licences, files }`: `licences`
+ * holds the first line of the `License:` field of the header and of each
+ * `Files:` paragraph, sorted, and `files` maps each licence to the file
+ * patterns of its paragraphs. A file in free text gives `{ format: "free",
+ * licences: [], files: {} }`.
  */
 export function parseCopyright(text) {
   const clean = text.replace(/\r\n?/g, "\n");
@@ -190,116 +195,176 @@ export function parseCopyright(text) {
   return { format: "dep5", licences: Object.keys(files).sort(compareText), files };
 }
 
-/** The alternatives of a licence of Debian: "A or B", "A | B". */
-const ALTERNATIVES = /\s(or|\|)\s/i;
-
-/** The parts of a License field of Debian: "A and B", "A, and B or C". */
-export function licenceParts(licence) {
-  return licence
-    .split(/,?\s+and\s+/i)
-    .map((part) => part.trim())
-    .filter(Boolean);
-}
-
-/** True for a licence of the GPL family that is not the LGPL. */
-function strongCopyleft(licence) {
-  return /(^|[^l])gpl/i.test(licence);
+/** The path of the copyright file of a package in the AppImage. */
+export function copyrightPath(name) {
+  return `usr/share/doc/${name}/copyright`;
 }
 
 /**
- * Checks the packages against the reviewed data (scripts/notices/system.json).
- * Each package: `{ package, version, source, sourceVersion, libraries,
- * copyright }` (`copyright` is undefined when the package has no copyright
- * file). Returns `{ entries, problems, notes, report, proposals }`: the
- * entries for the text, the problems (the run fails when there is one), the
- * notes (warnings), the lines of the full list, and a proposed entry for each
- * package with no entry.
+ * The kind of a file of the AppDir (a path in the AppDir): "app" (a file of
+ * the app itself), "tool" (a file of a tool of the AppImage, in
+ * `data.tools`), "build" (a file that the build makes, in
+ * `data.buildFiles`), "copyright" (the copyright file of a package), or
+ * "package" (a file of a system package).
+ */
+export function kindOfFile(path, { exec, productName, data }) {
+  const icon = exec.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (
+    path === `usr/bin/${exec}` ||
+    path.startsWith(`usr/lib/${productName}/`) ||
+    path === ".DirIcon" ||
+    /^[^/]+\.(desktop|png|svg)$/.test(path) ||
+    /^usr\/share\/applications\/[^/]+\.desktop$/.test(path) ||
+    new RegExp(`^usr/share/icons/hicolor/[^/]+/apps/${icon}\\.(png|svg)$`).test(path)
+  ) {
+    return "app";
+  }
+  if ((data.tools ?? []).some((tool) => tool.path === path)) return "tool";
+  if ((data.buildFiles ?? []).some((file) => file.path === path)) return "build";
+  if (/^usr\/share\/doc\/[^/]+\/copyright$/.test(path)) return "copyright";
+  return "package";
+}
+
+/**
+ * The output of `dpkg -S` with each link replaced by the packages of its
+ * target: `links` maps the path of a link to the path of its target, and
+ * `targets` is the output of `dpkg -S` for the targets. A link whose target
+ * has no package keeps its own packages.
+ */
+export function followLinks(matches, links, targets) {
+  const out = new Map();
+  for (const [path, names] of matches) {
+    out.set(path, targets.get(links.get(path)) ?? names);
+  }
+  return out;
+}
+
+/**
+ * The packages of the files (paths in the AppDir), from the output of
+ * `dpkg -S` for each base name. A match whose path ends with the path of the
+ * file below usr/lib or usr/share comes first. A file must come from exactly
+ * one package. Returns `{ packages: Map<package, paths>, problems }`.
+ */
+export function packagesOfFiles(files, search) {
+  const problems = [];
+  const packages = new Map();
+  for (const file of files) {
+    const name = basename(file);
+    const tail = `/${file.replace(/^usr\/(lib|share)\//, "")}`;
+    const matches = [...search].filter(([path]) => basename(path) === name);
+    const exact = matches.filter(([path]) => path.endsWith(tail));
+    const owners = new Set((exact.length > 0 ? exact : matches).flatMap(([, names]) => names));
+    // A package of another architecture (multiarch) does not count.
+    const own = [...owners].filter((each) => !/:(i386|armhf|arm64)$/.test(each));
+    if (own.length === 0) {
+      problems.push(
+        `the AppImage file ${file} comes from no package of the build machine (dpkg -S), and it is not on the list of tools or of build files`,
+      );
+    } else if (own.length > 1) {
+      problems.push(
+        `the AppImage file ${file} comes from more than one package: ${own.sort(compareText).join(", ")}`,
+      );
+    } else {
+      packages.set(own[0], [...(packages.get(own[0]) ?? []), file]);
+    }
+  }
+  return { packages, problems };
+}
+
+/**
+ * Checks the packages against the reviewed list (scripts/notices/system.json).
+ * Each package: `{ package, version, source, sourceVersion, files,
+ * copyrightSha256, copyrightInImage, copyrightOnMachine, licences }`.
+ * Returns `{ entries, failures, warnings, report, copies }`: the entries of
+ * the section, the failures (the run fails when there is one), the warnings,
+ * the lines of the full state, and the packages whose copyright file the run
+ * copies into the AppImage.
  */
 export function checkSystemPackages(packages, data) {
-  const allowed = new Set(data.allowedLicences ?? []);
-  const problems = [];
-  const notes = [];
+  const failures = [];
+  const warnings = [];
   const report = [];
-  const proposals = [];
+  const copies = [];
   const entries = [];
+  const reviewed = new Map((data.packages ?? []).map((entry) => [entry.package, entry]));
   for (const pkg of [...packages].sort((a, b) => compareText(a.package, b.package))) {
     const label = `${pkg.package} ${pkg.version}`;
-    report.push(`${label} (source ${pkg.source} ${pkg.sourceVersion})`);
-    report.push(`  libraries: ${pkg.libraries.join(", ")}`);
-    if (pkg.copyright === undefined) {
-      problems.push(
-        `the package ${label} has no copyright file /usr/share/doc/${pkg.package}/copyright`,
-      );
-      continue;
+    const entry = reviewed.get(pkg.package);
+    const state = [];
+    report.push(`${label} (source ${pkg.source} ${pkg.sourceVersion}): ${pkg.files.length} files`);
+    if (pkg.licences !== undefined)
+      report.push(`    licences of the copyright file: ${pkg.licences}`);
+    if (!pkg.copyrightInImage && !pkg.copyrightOnMachine) {
+      failures.push(`${label}: no copyright file in the AppImage and none on the build machine`);
+      state.push("NO COPYRIGHT FILE");
+    } else if (!pkg.copyrightInImage) {
+      copies.push(pkg.package);
+      state.push("copyright file added");
     }
-    const parsed = parseCopyright(pkg.copyright);
-    const hash = textSha256(pkg.copyright);
-    if (parsed.format === "dep5") {
-      report.push("  copyright file: DEP-5");
-      for (const licence of parsed.licences) {
-        report.push(`  licence ${licence}: ${parsed.files[licence].join(" ")}`);
-      }
-    } else {
-      report.push(`  copyright file: free text, textSha256 ${hash}`);
-    }
-    const entry = (data.packages ?? []).find((each) => each.package === pkg.package);
     if (entry === undefined) {
-      problems.push(`the package ${label} has no reviewed entry in scripts/notices/system.json`);
-      proposals.push(
-        JSON.stringify(
-          parsed.format === "dep5"
-            ? { package: pkg.package, licences: parsed.licences, reason: "" }
-            : { package: pkg.package, licences: [], textSha256: hash, reason: "" },
-        ),
+      failures.push(
+        `${label} is not on the reviewed list scripts/notices/system.json: a person must read its copyright file and add an entry`,
       );
+      report.push(`    NOT ON THE LIST ${state.join(", ")}`);
       continue;
     }
-    const licences = [...(entry.licences ?? [])].sort(compareText);
-    if (parsed.format === "dep5") {
-      const added = parsed.licences.filter((each) => !licences.includes(each));
-      const removed = licences.filter((each) => !parsed.licences.includes(each));
-      if (added.length > 0 || removed.length > 0) {
-        problems.push(
-          `the copyright file of ${label} has other licences than its entry: new ${added.join("; ") || "none"}, gone ${removed.join("; ") || "none"}`,
-        );
-      }
-    } else if (entry.textSha256 !== hash) {
-      problems.push(
-        `the copyright file of ${label} is in free text and changed (textSha256 ${hash}): read it again and update its entry`,
+    if (CLASSES[entry.class] === undefined) {
+      failures.push(`${label}: the entry has the unknown class "${entry.class}"`);
+      continue;
+    }
+    if (OWNER_CLASSES.includes(entry.class) && entry.ownerAccepted !== true) {
+      failures.push(`${label} waits for the owner (class ${entry.class}): ${entry.reason}`);
+      state.push("WAITS FOR THE OWNER");
+    } else {
+      state.push("passes");
+    }
+    if (entry.reviewedVersion !== pkg.version) {
+      warnings.push(
+        `${label}: the review was of version ${entry.reviewedVersion ?? "(none)"}; read the copyright file again`,
       );
     }
-    const shown = [];
-    for (const licence of licences) {
-      if (entry.notShipped?.[licence] !== undefined) {
-        notes.push(
-          `${label}: the licence ${licence} covers only files that the AppImage does not hold: ${entry.notShipped[licence]}`,
-        );
-        continue;
-      }
-      // A field of Debian can join licences: "A and B", "A, and B or C".
-      // Each part must be allowed; a part with alternatives needs a choice.
-      const parts = [];
-      for (const part of licenceParts(licence)) {
-        const chosen = entry.choices?.[part];
-        if (chosen === undefined && ALTERNATIVES.test(part)) {
-          problems.push(
-            `${label} has the licence "${part}": its entry must name the choice (choices)`,
-          );
-          continue;
-        }
-        const effective = chosen ?? part;
-        if (!allowed.has(effective)) {
-          problems.push(
-            `${label} has the licence "${effective}", which is not on allowedLicences of scripts/notices/system.json${strongCopyleft(effective) ? "; a GPL licence needs the word of the owner" : ""}`,
-          );
-        }
-        parts.push(chosen === undefined ? part : `${chosen} (the choice of "${part}")`);
-      }
-      if (parts.length > 0) shown.push(parts.join(" and "));
+    if (entry.copyrightSha256 !== pkg.copyrightSha256) {
+      warnings.push(
+        `${label}: the copyright file changed since the review (SHA-256 ${pkg.copyrightSha256 ?? "(none)"})`,
+      );
     }
-    entries.push({ ...pkg, licences: shown, text: cleanText(pkg.copyright) });
+    report.push(`    class ${entry.class}: ${state.join(", ")}`);
+    entries.push({ ...pkg, class: entry.class, choice: entry.choice });
   }
-  return { entries, problems, notes, report, proposals };
+  for (const name of reviewed.keys()) {
+    if (!packages.some((pkg) => pkg.package === name)) {
+      warnings.push(
+        `the entry ${name} of scripts/notices/system.json has no file in this AppImage`,
+      );
+    }
+  }
+  return { entries, failures, warnings, report, copies };
+}
+
+/**
+ * Checks the files of the tools (`data.tools`) in the AppDir: each file with
+ * a pinned SHA-256 must have it. `hashOf(path)` gives the SHA-256 of a file of
+ * the AppDir, or undefined when it is missing. Returns the failures.
+ */
+export function checkTools(data, hashOf) {
+  const failures = [];
+  for (const tool of data.tools ?? []) {
+    if (tool.path === undefined) continue;
+    const actual = hashOf(tool.path);
+    if (actual === undefined) {
+      failures.push(`the tool file ${tool.path} is not in the AppDir`);
+    } else if (tool.sha256 !== undefined && actual !== tool.sha256) {
+      failures.push(
+        `the tool file ${tool.path} has the SHA-256 ${actual}, not the pinned ${tool.sha256}`,
+      );
+    }
+  }
+  for (const tool of data.tools ?? []) {
+    if (tool.ownerAccepted === false) {
+      failures.push(`the tool ${tool.name} waits for the owner: ${tool.ownerNote}`);
+    }
+  }
+  return failures;
 }
 
 function wrap(prefix, words, indent) {
@@ -317,55 +382,82 @@ function wrap(prefix, words, indent) {
   return lines.join("\n");
 }
 
-/** The section of the system libraries: the entries, then the copyright files. */
-export function renderSystemSection(entries, system) {
-  const ids = new Map();
-  const users = [];
+function list(items) {
+  return items.map((each, index, all) => (index < all.length - 1 ? `${each},` : each));
+}
+
+/**
+ * The section of the AppImage: the system packages, the files that the build
+ * makes, and the tools with their licence texts (`texts` maps the name of a
+ * text file of scripts/notices/system-texts to its text).
+ */
+export function renderSystemSection(entries, data, texts, system) {
   const out = [
     "",
     `== ${SYSTEM_TITLE} ==`,
     "",
     wrap(
       "",
-      `The AppImage also holds libraries of the build system (${system}). Each library keeps its licence. Each entry names the package of the system, its libraries, its licence, and where the source of the exact version is. The second part gives the copyright file of each package.`.split(
-        " ",
-      ),
+      `The AppImage also holds files of ${entries.length} packages of the build system (${system}). Each package keeps its licence. Each entry names the package, the class of its licence after a review, its files in the AppImage, where the source of the exact version is, and the path of its copyright file in the AppImage. The copyright file gives the licences and their texts. The classes: ${Object.entries(
+        CLASSES,
+      )
+        .map(([name, text]) => `${name}: ${text}`)
+        .join("; ")}.`.split(" "),
       "",
     ).trimStart(),
   ];
   for (const entry of entries) {
-    if (!ids.has(entry.text)) {
-      ids.set(entry.text, ids.size + 1);
-      users.push([]);
-    }
-    const id = ids.get(entry.text);
-    users[id - 1].push(`${entry.package} ${entry.version}`);
     out.push(
       "",
       `${entry.package} ${entry.version}`,
-      wrap("  Licence:", entry.licences.join("; ").split(" "), "           "),
       wrap(
-        "  Libraries:",
-        entry.libraries.map((each, index, all) => (index < all.length - 1 ? `${each},` : each)),
-        "             ",
+        "  Class:",
+        `${entry.class}${entry.choice ? ` (${entry.choice})` : ""}`.split(" "),
+        "         ",
       ),
+      wrap("  Files:", list(entry.files), "         "),
       `  Source: ${entry.source} ${entry.sourceVersion}, ${sourceUrl(entry.source, entry.sourceVersion)}`,
-      `  Text: S${id}`,
+      `  Copyright file in the AppImage: ${copyrightPath(entry.package)}`,
     );
   }
-  out.push("", "== Copyright files of the system libraries ==");
-  for (const [text, id] of ids) {
-    out.push(
+  out.push(
+    "",
+    "== Files that the build of the AppImage makes ==",
+    "",
+    wrap(
       "",
-      `---- System text S${id} ----`,
-      wrap(
-        "Used by:",
-        users[id - 1].map((each, index, all) => (index < all.length - 1 ? `${each},` : each)),
-        "  ",
+      "The build makes these files from the files of the packages above. They hold no code of their own.".split(
+        " ",
       ),
       "",
-      text,
+    ).trimStart(),
+  );
+  for (const file of data.buildFiles ?? []) out.push("", file.path, `  Made by: ${file.madeBy}`);
+  out.push(
+    "",
+    "== Tools of the AppImage ==",
+    "",
+    wrap(
+      "",
+      "The tools that make the AppImage add these files. Their licence texts follow.".split(" "),
+      "",
+    ).trimStart(),
+  );
+  const ids = new Map();
+  for (const tool of data.tools ?? []) {
+    if (!ids.has(tool.text)) ids.set(tool.text, ids.size + 1);
+    out.push(
+      "",
+      tool.name,
+      wrap("  File:", (tool.path ?? tool.place).split(" "), "        "),
+      wrap("  Project:", tool.project.split(" "), "           "),
+      wrap("  Pinned:", tool.pin.split(" "), "          "),
+      `  Licence: ${tool.licence}`,
+      `  Text: T${ids.get(tool.text)}`,
     );
+  }
+  for (const [name, id] of ids) {
+    out.push("", `---- Tool text T${id} ----`, "", cleanText(texts[name]));
   }
   return `${out.join("\n")}\n`;
 }
@@ -386,23 +478,37 @@ export function addSystemSection(base, section, count) {
 
 /**
  * Checks the notices file of an AppImage: it has the section of the system
- * libraries, and the section names a library of each of REQUIRED_LIBRARIES.
- * Returns an error text, or undefined when the file passes.
+ * packages, the section names a library of each of REQUIRED_LIBRARIES, and,
+ * when `exists` is given, each copyright file that it names is in the image
+ * (`exists(path)` with a path in the image). Returns an error text, or
+ * undefined when the file passes.
  */
-export function checkSystemNotices(text) {
+export function checkSystemNotices(text, exists) {
   const start = text.indexOf(`\n== ${SYSTEM_TITLE} ==\n`);
   if (start < 0) return `the notices file of the AppImage has no section "${SYSTEM_TITLE}"`;
   const count = Number(new RegExp(`^${SYSTEM_TITLE}: (\\d+)$`, "m").exec(text)?.[1] ?? 0);
   if (!(count > 0))
     return `the notices file of the AppImage counts no ${SYSTEM_TITLE.toLowerCase()}`;
-  const names = [];
   const section = text.slice(start);
-  for (const match of section.matchAll(/^ {2}Libraries: ((?:.*\n)(?: {13}.*\n)*)/gm)) {
+  const names = [];
+  for (const match of section.matchAll(/^ {2}Files: ((?:.*\n)(?: {9}.*\n)*)/gm)) {
     for (const path of match[1].split(/[\s,]+/).filter(Boolean)) names.push(basename(path));
   }
   for (const library of REQUIRED_LIBRARIES) {
     if (!names.some((name) => library.pattern.test(name))) {
       return `the notices file of the AppImage names no library of ${library.name}`;
+    }
+  }
+  const copyrights = [...section.matchAll(/^ {2}Copyright file in the AppImage: (.+)$/gm)].map(
+    (match) => match[1],
+  );
+  if (copyrights.length !== count) {
+    return `the notices file of the AppImage counts ${count} packages, but names ${copyrights.length} copyright files`;
+  }
+  if (exists !== undefined) {
+    const missing = copyrights.filter((path) => !exists(path));
+    if (missing.length > 0) {
+      return `the AppImage does not hold the copyright files ${missing.join(", ")}`;
     }
   }
   return undefined;
@@ -411,8 +517,17 @@ export function checkSystemNotices(text) {
 /** An error text when the notices file of the Debian package has the system section, else undefined. */
 export function checkNoSystemNotices(text) {
   return text.includes(`== ${SYSTEM_TITLE} ==`) || new RegExp(`^${SYSTEM_TITLE}: `, "m").test(text)
-    ? `the notices file of the Debian package has the section "${SYSTEM_TITLE}", but the package holds no system library`
+    ? `the notices file of the Debian package has the section "${SYSTEM_TITLE}", but the package holds no system file`
     : undefined;
+}
+
+/** The licence texts of the tools (scripts/notices/system-texts). */
+export function toolTexts(data) {
+  const texts = {};
+  for (const tool of data.tools ?? []) {
+    texts[tool.text] = readFileSync(join(TEXTS, tool.text), "utf8");
+  }
+  return texts;
 }
 
 // ---- The build machine ----
@@ -437,67 +552,11 @@ function filesOf(folder, limits = LIMITS) {
   return files.sort(compareText);
 }
 
-/**
- * The ELF files of the AppDir that the build machine gave: each ELF file but
- * the files of the app (`own`, paths in the AppDir).
- */
-export function systemFilesOf(appDir, own) {
-  return filesOf(appDir).filter((path) => {
-    if (own.includes(path)) return false;
-    const bytes = Buffer.alloc(4);
-    const handle = openSync(join(appDir, path), "r");
-    try {
-      readSync(handle, bytes, 0, 4, 0);
-    } finally {
-      closeSync(handle);
-    }
-    return isElf(bytes);
-  });
-}
-
-/**
- * The output of `dpkg -S` with each link replaced by the packages of its
- * target: `links` maps the path of a link to the path of its target, and
- * `targets` is the output of `dpkg -S` for the targets. A link whose target
- * has no package keeps its own packages.
- */
-export function followLinks(matches, links, targets) {
-  const out = new Map();
-  for (const [path, names] of matches) {
-    out.set(path, targets.get(links.get(path)) ?? names);
-  }
-  return out;
-}
-
-/**
- * The packages of the files (paths in the AppDir), from the output of
- * `dpkg -S` for each base name. A file must come from exactly one package.
- * Returns `{ packages: Map<package, paths>, problems }`.
- */
-export function packagesOfFiles(files, search) {
-  const problems = [];
-  const packages = new Map();
-  for (const file of files) {
-    const name = basename(file);
-    const owners = new Set();
-    for (const [path, names] of search) {
-      if (basename(path) === name) for (const each of names) owners.add(each);
-    }
-    // A package of another architecture (multiarch) does not count.
-    const own = [...owners].filter((each) => !/:(i386|armhf|arm64)$/.test(each));
-    if (own.length === 0) {
-      problems.push(
-        `the AppImage file ${file} comes from no package of the build machine (dpkg -S)`,
-      );
-    } else if (own.length > 1) {
-      problems.push(
-        `the AppImage file ${file} comes from more than one package: ${own.sort(compareText).join(", ")}`,
-      );
-    } else {
-      packages.set(own[0], [...(packages.get(own[0]) ?? []), file]);
-    }
-  }
-  return { packages, problems };
+/** The files of the AppDir by kind (see `kindOfFile`). */
+export function filesByKind(appDir, options) {
+  const kinds = { app: [], tool: [], build: [], copyright: [], package: [] };
+  for (const path of filesOf(appDir)) kinds[kindOfFile(path, options)].push(path);
+  return kinds;
 }
 
 function run(command, args) {
@@ -509,25 +568,30 @@ function systemName() {
   return /^PRETTY_NAME="?([^"\n]*)"?$/m.exec(text)?.[1] ?? "Linux";
 }
 
+function fileSha256(path) {
+  return createHash("sha256").update(readFileSync(path)).digest("hex");
+}
+
 /**
- * Adds the notices of the system libraries to the notices file of the AppDir.
- * Linux only, on the build machine of the release. `log` prints a line.
- * Throws a NoticesError with each problem; the full list is printed first.
+ * Adds the notices of the files of other projects to the notices file of the
+ * AppDir, and the missing copyright files to the AppDir. Linux only, on the
+ * build machine of the release. `log` prints a line; `warn` prints a warning.
+ * It prints the full state first, then throws a NoticesError with each
+ * failure.
  */
-export function writeAppImageNotices({ appDir, productName, log }) {
+export function writeAppImageNotices({ appDir, productName, log, warn = log }) {
   const desktops = readdirSync(appDir).filter((name) => name.endsWith(".desktop"));
   if (desktops.length !== 1)
     throw new NoticesError(`the AppDir has ${desktops.length} desktop files, not one`);
   const exec = /^Exec=(\S+)/m.exec(readFileSync(join(appDir, desktops[0]), "utf8"))?.[1];
   if (exec === undefined) throw new NoticesError("the desktop file of the AppDir names no program");
-  // The files of the app itself: its program and the AppRun of the bundler.
-  const own = [`usr/bin/${basename(exec)}`, "AppRun"];
-  const files = systemFilesOf(appDir, own);
-  // The other files (data of the system packages, the icons and the resources
-  // of the app) only go to the log, for the review of the list.
-  const others = filesOf(appDir).filter((path) => !files.includes(path) && !own.includes(path));
-  log(`the AppDir holds ${others.length} files that are not ELF files:`);
-  for (const path of others) log(`  ${path}`);
+  const data = JSON.parse(readFileSync(DATA, "utf8"));
+  const kinds = filesByKind(appDir, { exec: basename(exec), productName, data });
+  log(
+    `the AppDir holds ${kinds.app.length} files of the app, ${kinds.tool.length} of tools, ${kinds.build.length} made by the build, ${kinds.copyright.length} copyright files and ${kinds.package.length} files of system packages`,
+  );
+  const failures = [];
+  const files = kinds.package;
   const search = run("dpkg", ["-S", ...files.map((file) => `*/${basename(file)}`)]);
   if (search.error) throw new NoticesError(`dpkg -S failed: ${search.error.message}`);
   // A name that a -dev package holds as a link (libgio-2.0.so) belongs to
@@ -542,6 +606,7 @@ export function writeAppImageNotices({ appDir, productName, log }) {
     files,
     followLinks(matches, links, parseDpkgSearch(targets?.stdout ?? "")),
   );
+  failures.push(...found.problems);
   const names = [...found.packages.keys()].sort(compareText);
   const query =
     names.length === 0
@@ -551,47 +616,82 @@ export function writeAppImageNotices({ appDir, productName, log }) {
     throw new NoticesError(`dpkg-query failed: ${query.error?.message ?? query.stderr.trim()}`);
   }
   const rows = query.stdout.split("\n").filter(Boolean).map(parseDpkgQuery);
-  const packages = names.map((name) => {
+  const copyrightTexts = new Map();
+  const packages = [];
+  for (const name of names) {
     const row = rows.find((each) => each.package === packageName(name));
-    if (row === undefined) throw new NoticesError(`dpkg-query gives no version of ${name}`);
-    const copyright = join("/usr/share/doc", packageName(name), "copyright");
-    let text;
-    if (existsSync(copyright)) {
-      if (statSync(copyright).size > LIMITS.textBytes) {
-        throw new NoticesError(
-          `the copyright file of ${name} has more than ${LIMITS.textBytes} bytes`,
-        );
-      }
-      text = readFileSync(copyright, "utf8");
+    if (row === undefined) {
+      failures.push(`dpkg-query gives no version of ${name}`);
+      continue;
     }
-    return {
+    const pkg = packageName(name);
+    const onMachine = join("/usr/share/doc", pkg, "copyright");
+    const inImage = join(appDir, copyrightPath(pkg));
+    const source = existsSync(inImage) ? inImage : existsSync(onMachine) ? onMachine : undefined;
+    let text;
+    if (source !== undefined) {
+      if (statSync(source).size > LIMITS.textBytes) {
+        failures.push(`the copyright file of ${pkg} has more than ${LIMITS.textBytes} bytes`);
+      } else {
+        text = readFileSync(source, "utf8");
+        copyrightTexts.set(pkg, text);
+      }
+    }
+    const parsed = text === undefined ? undefined : parseCopyright(text);
+    packages.push({
       ...row,
-      package: packageName(name),
-      libraries: found.packages.get(name),
-      copyright: text,
-    };
-  });
-  const data = JSON.parse(readFileSync(DATA, "utf8"));
+      package: pkg,
+      files: found.packages.get(name),
+      copyrightSha256: text === undefined ? undefined : textSha256(text),
+      copyrightInImage: existsSync(inImage),
+      copyrightOnMachine: existsSync(onMachine),
+      licences:
+        parsed === undefined
+          ? undefined
+          : parsed.format === "dep5"
+            ? parsed.licences.join("; ")
+            : "free text",
+    });
+  }
   const result = checkSystemPackages(packages, data);
+  failures.push(...result.failures);
+  failures.push(
+    ...checkTools(data, (path) => {
+      const file = join(appDir, path);
+      return existsSync(file) ? fileSha256(file) : undefined;
+    }),
+  );
   log(
     `${files.length} files of the AppImage come from ${packages.length} packages of the build machine:`,
   );
   for (const line of result.report) log(`  ${line}`);
-  for (const line of result.notes) log(`NOTE: ${line}`);
-  for (const line of result.proposals)
-    log(`proposed entry for scripts/notices/system.json (review it first): ${line}`);
-  const problems = [...found.problems, ...result.problems];
-  if (problems.length > 0) {
+  for (const path of kinds.tool) log(`  tool file: ${path}`);
+  for (const path of kinds.build) log(`  build file: ${path}`);
+  // A copyright file of a package with no file in the image (for example a
+  // library that release-linux.mjs removed) stays; the log names it.
+  for (const path of kinds.copyright) {
+    const name = path.split("/")[3];
+    if (!packages.some((pkg) => pkg.package === name))
+      log(`  copyright file of no listed package: ${path}`);
+  }
+  for (const line of result.warnings) warn(line);
+  if (failures.length > 0) {
     throw new NoticesError(
-      `the notices of the system libraries fail:\n${problems.map((each) => `  - ${each}`).join("\n")}`,
+      `the notices of the AppImage fail (${failures.length}):\n${failures.map((each) => `  - ${each}`).join("\n")}`,
     );
+  }
+  for (const pkg of result.copies) {
+    const target = join(appDir, copyrightPath(pkg));
+    mkdirSync(join(target, ".."), { recursive: true });
+    writeFileSync(target, copyrightTexts.get(pkg));
+    log(`added ${copyrightPath(pkg)} to the AppDir`);
   }
   const file = join(appDir, "usr", "lib", productName, NOTICES_FILE);
   if (!existsSync(file))
     throw new NoticesError(`the AppDir has no ${NOTICES_FILE} at usr/lib/${productName}`);
   const text = addSystemSection(
     readFileSync(file, "utf8"),
-    renderSystemSection(result.entries, systemName()),
+    renderSystemSection(result.entries, data, toolTexts(data), systemName()),
     result.entries.length,
   );
   const tooLarge = sizeProblem(text);

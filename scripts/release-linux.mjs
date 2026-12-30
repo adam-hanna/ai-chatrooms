@@ -15,8 +15,8 @@
 //    the file in the resources of both packages.
 // 3. Removes the libraries in PRUNE from the AppDir that Tauri leaves next to
 //    the AppImage, checks that the AppDir holds the library of the tray
-//    (TRAY_LIBRARY), adds the notices of the system libraries of the AppDir
-//    to its notices file (scripts/appimage-notices.mjs, #607), and packs the
+//    (TRAY_LIBRARY), adds the notices of the files of other projects in the
+//    AppDir to its notices file (scripts/appimage-notices.mjs, #607), and packs the
 //    AppImage again with the checked tool and the checked runtime.
 //
 // The tray of remote access (docs/design-phone.md, section 13.1; phone issue
@@ -262,6 +262,12 @@ async function main() {
       appDir,
       productName: config.productName,
       log: (line) => console.log(`release-linux: ${line}`),
+      warn: (line) => {
+        console.log(`release-linux: WARNING: ${line}`);
+        if (process.env.GITHUB_ACTIONS === "true") {
+          console.log(`::warning title=AppImage notices::${line}`);
+        }
+      },
     });
   } catch (error) {
     fail(error.message);

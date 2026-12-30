@@ -10,12 +10,17 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import {
   addSystemSection,
+  CLASSES,
   checkNoSystemNotices,
   checkSystemNotices,
   checkSystemPackages,
+  checkTools,
+  copyrightPath,
+  filesByKind,
   followLinks,
   isElf,
-  licenceParts,
+  kindOfFile,
+  OWNER_CLASSES,
   packageName,
   packagesOfFiles,
   parseCopyright,
@@ -25,8 +30,7 @@ import {
   renderSystemSection,
   SYSTEM_TITLE,
   sourceUrl,
-  systemFilesOf,
-  textSha256,
+  toolTexts,
 } from "./appimage-notices.mjs";
 import { FIRST_LINE } from "./third-party-notices.mjs";
 
@@ -34,7 +38,6 @@ const root = fileURLToPath(new URL("..", import.meta.url));
 
 const DEP5 = `Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: gtk+
-Source: https://www.gtk.org/
 
 Files: *
 Copyright: 1995-2020 The GTK Authors
@@ -45,43 +48,65 @@ Files: tests/*
 Copyright: 2001 Someone
 License: GPL-2+
 
-Files: gdk/foo.c
-Copyright: 2010 Other
-License: LGPL-2+ or MPL-1.1
-
 License: LGPL-2+
- This library is free software; you can redistribute it and/or
- modify it under the terms of the GNU Library General Public License.
-
-License: GPL-2+
- This program is free software.
+ This library is free software.
 `;
 
 const FREE = `This package was debianized by someone.
 
-Copyright: 2008 The WebKit Authors
-License: the library is under the LGPL 2.1, see /usr/share/common-licenses/LGPL-2.1.
+License: the library is under the LGPL 2.1.
 `;
 
-const DBUS = `Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
-
-Files: *
-Copyright: 2002-2008 Red Hat
-License: AFL-2.1 or GPL-2+
-`;
-
-function pkg(name, copyright, libraries = [`usr/lib/${name}.so.0`]) {
+/** An invented package as writeAppImageNotices gives it to the check. */
+function pkg(name, extra = {}) {
   return {
     package: name,
     version: "1.0-1",
     source: `${name}-src`,
     sourceVersion: "1.0-1",
-    libraries,
-    copyright,
+    files: [`usr/lib/${name}.so.0`],
+    copyrightSha256: "aaa",
+    copyrightInImage: true,
+    copyrightOnMachine: true,
+    ...extra,
+  };
+}
+
+/** An invented entry of the reviewed list. */
+function entry(name, cls, extra = {}) {
+  return {
+    package: name,
+    class: cls,
+    reviewedVersion: "1.0-1",
+    copyrightSha256: "aaa",
+    reason: `the reason of ${name}`,
+    ...extra,
   };
 }
 
 describe("the output of dpkg", () => {
+  test("a match with the same path below usr/lib or usr/share comes first", () => {
+    const search = parseDpkgSearch(
+      [
+        "gir1.2-glib-2.0:amd64: /usr/lib/x86_64-linux-gnu/girepository-1.0/GLib-2.0.typelib",
+        "other-data: /usr/share/other/GLib-2.0.typelib",
+        "gsettings-desktop-schemas: /usr/share/glib-2.0/schemas/org.gnome.a.gschema.xml",
+      ].join("\n"),
+    );
+    const result = packagesOfFiles(
+      [
+        "usr/lib/girepository-1.0/GLib-2.0.typelib",
+        "usr/share/glib-2.0/schemas/org.gnome.a.gschema.xml",
+      ],
+      search,
+    );
+    expect(result.problems).toEqual([]);
+    expect([...result.packages.keys()]).toEqual([
+      "gir1.2-glib-2.0:amd64",
+      "gsettings-desktop-schemas",
+    ]);
+  });
+
   test("dpkg -S: the packages of each path; a diversion line does not count", () => {
     const found = parseDpkgSearch(
       [
@@ -162,236 +187,113 @@ describe("the output of dpkg", () => {
     );
     expect([...result.packages]).toEqual([["libgtk-3-0:amd64", ["usr/lib/libgtk-3.so.0"]]]);
     expect(result.problems).toEqual([
-      "the AppImage file usr/lib/libnone.so.1 comes from no package of the build machine (dpkg -S)",
+      "the AppImage file usr/lib/libnone.so.1 comes from no package of the build machine (dpkg -S), and it is not on the list of tools or of build files",
       "the AppImage file usr/lib/libtwice.so.1 comes from more than one package: liba1, libb1",
     ]);
   });
 });
 
 describe("the copyright files", () => {
-  test("DEP-5: the License field of each Files paragraph; a License paragraph does not count", () => {
+  test("DEP-5: the License field of each Files paragraph, for the report", () => {
     const parsed = parseCopyright(DEP5);
     expect(parsed.format).toBe("dep5");
-    expect(parsed.licences).toEqual(["GPL-2+", "LGPL-2+", "LGPL-2+ or MPL-1.1"]);
+    expect(parsed.licences).toEqual(["GPL-2+", "LGPL-2+"]);
     expect(parsed.files["GPL-2+"]).toEqual(["tests/*", "build/*"]);
-  });
-
-  test("a free text has no licence that the script reads", () => {
     expect(parseCopyright(FREE)).toEqual({ format: "free", licences: [], files: {} });
+    expect(copyrightPath("libgtk-3-0")).toBe("usr/share/doc/libgtk-3-0/copyright");
   });
 });
 
 describe("the check of the packages", () => {
   const data = {
-    allowedLicences: ["AFL-2.1", "LGPL-2+", "LGPL-2.1"],
     packages: [
-      {
-        package: "libgtk-3-0",
-        licences: ["GPL-2+", "LGPL-2+", "LGPL-2+ or MPL-1.1"],
-        choices: { "LGPL-2+ or MPL-1.1": "LGPL-2+" },
-        notShipped: { "GPL-2+": "only the tests and the build scripts" },
-        reason: "test",
-      },
-      {
-        package: "libwebkit",
-        licences: ["LGPL-2.1"],
-        textSha256: textSha256(FREE),
-        reason: "test",
-      },
-      {
-        package: "libdbus-1-3",
-        licences: ["AFL-2.1 or GPL-2+"],
-        choices: { "AFL-2.1 or GPL-2+": "AFL-2.1" },
-        reason: "test",
-      },
+      entry("libok", "lgpl"),
+      entry("libgpl", "gpl-library", { ownerAccepted: false }),
+      entry("libaccepted", "gpl-library", { ownerAccepted: true }),
+      entry("libunsure", "needs-owner"),
+      entry("libunused", "permissive"),
     ],
   };
 
-  test("reviewed packages pass: DEP-5, free text, a choice and a licence that does not ship", () => {
-    const result = checkSystemPackages(
-      [pkg("libwebkit", FREE), pkg("libgtk-3-0", DEP5), pkg("libdbus-1-3", DBUS)],
-      data,
-    );
-    expect(result.problems).toEqual([]);
-    expect(result.entries.map((e) => [e.package, e.licences])).toEqual([
-      ["libdbus-1-3", ['AFL-2.1 (the choice of "AFL-2.1 or GPL-2+")']],
-      ["libgtk-3-0", ["LGPL-2+", 'LGPL-2+ (the choice of "LGPL-2+ or MPL-1.1")']],
-      ["libwebkit", ["LGPL-2.1"]],
+  test("a reviewed package passes; an owner class passes only with ownerAccepted", () => {
+    const result = checkSystemPackages([pkg("libok"), pkg("libaccepted")], data);
+    expect(result.failures).toEqual([]);
+    expect(result.entries.map((e) => [e.package, e.class])).toEqual([
+      ["libaccepted", "gpl-library"],
+      ["libok", "lgpl"],
     ]);
-    expect(result.notes).toEqual([
-      "libgtk-3-0 1.0-1: the licence GPL-2+ covers only files that the AppImage does not hold: only the tests and the build scripts",
+    expect(result.report).toContain("    class lgpl: passes");
+    expect(OWNER_CLASSES).toEqual(["gpl-library", "needs-owner"]);
+    expect(Object.keys(CLASSES)).toEqual([
+      "permissive",
+      "lgpl",
+      "library-not-gpl",
+      "gpl-library",
+      "needs-owner",
     ]);
-    expect(result.report).toContain("  licence GPL-2+: tests/* build/*");
   });
 
-  test("a joined licence of Debian: each part is checked, and a part with alternatives needs a choice", () => {
-    expect(licenceParts("LGPL-2+ and LGPL-2.1+")).toEqual(["LGPL-2+", "LGPL-2.1+"]);
-    expect(licenceParts("Apache-2.0, and Expat or Unlicense, and zlib")).toEqual([
-      "Apache-2.0",
-      "Expat or Unlicense",
-      "zlib",
+  test("each failure is collected: no entry, the owner, no copyright file", () => {
+    const result = checkSystemPackages(
+      [
+        pkg("libnew"),
+        pkg("libgpl"),
+        pkg("libunsure"),
+        pkg("libok", { copyrightInImage: false, copyrightOnMachine: false }),
+      ],
+      data,
+    );
+    expect(result.failures).toEqual([
+      "libgpl 1.0-1 waits for the owner (class gpl-library): the reason of libgpl",
+      "libnew 1.0-1 is not on the reviewed list scripts/notices/system.json: a person must read its copyright file and add an entry",
+      "libok 1.0-1: no copyright file in the AppImage and none on the build machine",
+      "libunsure 1.0-1 waits for the owner (class needs-owner): the reason of libunsure",
     ]);
-    const joined = `Format: x\n\nFiles: *\nCopyright: 1 A\nLicense: LGPL-2+ and Expat or Unlicense\n`;
-    const reviewed = {
-      allowedLicences: ["Expat", "LGPL-2+"],
-      packages: [
+    // The entries that pass still go into the section of a later run.
+    expect(result.entries.map((e) => e.package)).toEqual(["libgpl", "libok", "libunsure"]);
+    expect(
+      checkSystemPackages([pkg("libok")], { packages: [entry("libok", "other")] }).failures,
+    ).toEqual(['libok 1.0-1: the entry has the unknown class "other"']);
+  });
+
+  test("a new version or a changed copyright file is a warning; a missing copyright file in the image is copied", () => {
+    const result = checkSystemPackages(
+      [pkg("libok", { version: "1.0-2", copyrightSha256: "bbb", copyrightInImage: false })],
+      data,
+    );
+    expect(result.failures).toEqual([]);
+    expect(result.copies).toEqual(["libok"]);
+    expect(result.warnings).toEqual([
+      "libok 1.0-2: the review was of version 1.0-1; read the copyright file again",
+      "libok 1.0-2: the copyright file changed since the review (SHA-256 bbb)",
+      "the entry libgpl of scripts/notices/system.json has no file in this AppImage",
+      "the entry libaccepted of scripts/notices/system.json has no file in this AppImage",
+      "the entry libunsure of scripts/notices/system.json has no file in this AppImage",
+      "the entry libunused of scripts/notices/system.json has no file in this AppImage",
+    ]);
+  });
+
+  test("the tools: a pinned SHA-256, a missing file, the word of the owner", () => {
+    const tools = {
+      tools: [
+        { name: "a", path: "AppRun.wrapped", sha256: "111" },
+        { name: "b", path: "AppRun" },
         {
-          package: "libj",
-          licences: ["LGPL-2+ and Expat or Unlicense"],
-          choices: { "Expat or Unlicense": "Expat" },
-          reason: "t",
+          name: "c",
+          place: "the start of the file",
+          ownerAccepted: false,
+          ownerNote: "static LGPL",
         },
       ],
     };
-    const passed = checkSystemPackages([pkg("libj", joined)], reviewed);
-    expect(passed.problems).toEqual([]);
-    expect(passed.entries[0].licences).toEqual([
-      'LGPL-2+ and Expat (the choice of "Expat or Unlicense")',
+    expect(checkTools(tools, (path) => ({ "AppRun.wrapped": "111", AppRun: "x" })[path])).toEqual([
+      "the tool c waits for the owner: static LGPL",
     ]);
-    expect(
-      checkSystemPackages([pkg("libj", joined)], { ...reviewed, allowedLicences: ["Expat"] })
-        .problems,
-    ).toEqual([
-      'libj 1.0-1 has the licence "LGPL-2+", which is not on allowedLicences of scripts/notices/system.json',
+    expect(checkTools(tools, (path) => ({ "AppRun.wrapped": "222" })[path])).toEqual([
+      "the tool file AppRun.wrapped has the SHA-256 222, not the pinned 111",
+      "the tool file AppRun is not in the AppDir",
+      "the tool c waits for the owner: static LGPL",
     ]);
-    const noChoice = { ...reviewed, packages: [{ ...reviewed.packages[0], choices: {} }] };
-    expect(checkSystemPackages([pkg("libj", joined)], noChoice).problems).toEqual([
-      'libj 1.0-1 has the licence "Expat or Unlicense": its entry must name the choice (choices)',
-    ]);
-  });
-
-  test("each case that must fail the run", () => {
-    const fails = (packages, reviewed = data) => checkSystemPackages(packages, reviewed).problems;
-    // No entry: the run fails, and prints a proposed entry.
-    const unknown = checkSystemPackages([pkg("libnew1", DEP5)], data);
-    expect(unknown.problems).toEqual([
-      "the package libnew1 1.0-1 has no reviewed entry in scripts/notices/system.json",
-    ]);
-    expect(JSON.parse(unknown.proposals[0])).toEqual({
-      package: "libnew1",
-      licences: ["GPL-2+", "LGPL-2+", "LGPL-2+ or MPL-1.1"],
-      reason: "",
-    });
-    expect(JSON.parse(checkSystemPackages([pkg("libnew2", FREE)], data).proposals[0])).toEqual({
-      package: "libnew2",
-      licences: [],
-      textSha256: textSha256(FREE),
-      reason: "",
-    });
-    // No copyright file.
-    expect(fails([pkg("libgtk-3-0", undefined)])).toEqual([
-      "the package libgtk-3-0 1.0-1 has no copyright file /usr/share/doc/libgtk-3-0/copyright",
-    ]);
-    // A new licence in a DEP-5 file.
-    expect(fails([pkg("libgtk-3-0", `${DEP5}\nFiles: x/*\nLicense: EPL-1.0\n`)])).toEqual([
-      "the copyright file of libgtk-3-0 1.0-1 has other licences than its entry: new EPL-1.0, gone none",
-    ]);
-    // A licence that is gone from a DEP-5 file.
-    const gone = DEP5.replace(
-      "Files: gdk/foo.c\nCopyright: 2010 Other\nLicense: LGPL-2+ or MPL-1.1\n",
-      "",
-    );
-    expect(fails([pkg("libgtk-3-0", gone)])).toEqual([
-      "the copyright file of libgtk-3-0 1.0-1 has other licences than its entry: new none, gone LGPL-2+ or MPL-1.1",
-    ]);
-    // A changed free text.
-    expect(fails([pkg("libwebkit", `${FREE}\nmore`)])[0]).toMatch(/is in free text and changed/);
-    // A licence of the form "A or B" with no choice.
-    const noChoice = {
-      ...data,
-      packages: [{ package: "libdbus-1-3", licences: ["AFL-2.1 or GPL-2+"], reason: "t" }],
-    };
-    expect(fails([pkg("libdbus-1-3", DBUS)], noChoice)).toEqual([
-      'libdbus-1-3 1.0-1 has the licence "AFL-2.1 or GPL-2+": its entry must name the choice (choices)',
-    ]);
-    // The GPL with no word of the owner.
-    const gpl = { ...data, packages: [{ ...data.packages[0], notShipped: undefined }] };
-    expect(fails([pkg("libgtk-3-0", DEP5)], gpl)).toEqual([
-      'libgtk-3-0 1.0-1 has the licence "GPL-2+", which is not on allowedLicences of scripts/notices/system.json; a GPL licence needs the word of the owner',
-    ]);
-    // A licence that is not on the list.
-    const other = { ...data, allowedLicences: ["LGPL-2+"] };
-    expect(fails([pkg("libwebkit", FREE)], other)).toEqual([
-      'libwebkit 1.0-1 has the licence "LGPL-2.1", which is not on allowedLicences of scripts/notices/system.json',
-    ]);
-  });
-});
-
-describe("the text of the AppImage", () => {
-  const base = `${FIRST_LINE}AI Chatrooms 1.0.0 (Rust target x)\n\nIntro.\n\nRust crates in the program: 1\nnpm packages in the user interface: 1\n\n== Rust crates in the program ==\n\na 1.0\n  Texts: 1\n`;
-  const libraries = (names) => names.map((name) => `usr/lib/${name}`);
-  function sample() {
-    const { entries } = checkSystemPackages(
-      [
-        pkg(
-          "libwebkit2gtk-4.1-0",
-          FREE,
-          libraries(["libwebkit2gtk-4.1.so.0", "libjavascriptcoregtk-4.1.so.0"]),
-        ),
-        pkg("libgtk-3-0", DEP5, libraries(["libgtk-3.so.0", "libgdk-3.so.0"])),
-        pkg("libglib2.0-0", FREE, libraries(["libglib-2.0.so.0"])),
-      ],
-      {
-        allowedLicences: ["LGPL-2+", "LGPL-2.1"],
-        packages: [
-          {
-            package: "libwebkit2gtk-4.1-0",
-            licences: ["LGPL-2.1"],
-            textSha256: textSha256(FREE),
-            reason: "t",
-          },
-          {
-            package: "libglib2.0-0",
-            licences: ["LGPL-2.1"],
-            textSha256: textSha256(FREE),
-            reason: "t",
-          },
-          {
-            package: "libgtk-3-0",
-            licences: ["GPL-2+", "LGPL-2+", "LGPL-2+ or MPL-1.1"],
-            choices: { "LGPL-2+ or MPL-1.1": "LGPL-2+" },
-            notShipped: { "GPL-2+": "t" },
-            reason: "t",
-          },
-        ],
-      },
-    );
-    return addSystemSection(
-      base,
-      renderSystemSection(entries, "Ubuntu 22.04.5 LTS"),
-      entries.length,
-    );
-  }
-
-  test("the count in the first part, an entry for each package with its source, one copy of a text", () => {
-    const text = sample();
-    expect(text).toContain(
-      "npm packages in the user interface: 1\nSystem libraries in the AppImage: 3\n\n== Rust crates in the program ==",
-    );
-    expect(text).toContain(
-      '\nlibgtk-3-0 1.0-1\n  Licence: LGPL-2+; LGPL-2+ (the choice of "LGPL-2+ or MPL-1.1")\n  Libraries: usr/lib/libgtk-3.so.0, usr/lib/libgdk-3.so.0\n  Source: libgtk-3-0-src 1.0-1, https://launchpad.net/ubuntu/+source/libgtk-3-0-src/1.0-1\n  Text: S2\n',
-    );
-    expect(text).toContain("(Ubuntu 22.04.5 LTS)");
-    // The two packages with the same free text share it.
-    expect(text.split(FREE.trim()).length - 1).toBe(1);
-    expect(text).toContain("Used by: libglib2.0-0 1.0-1, libwebkit2gtk-4.1-0 1.0-1\n");
-    expect(sample()).toBe(text);
-  });
-
-  test("the smoke test: the AppImage names WebKitGTK, GTK and GLib; the Debian package has no section", () => {
-    const text = sample();
-    expect(checkSystemNotices(text)).toBeUndefined();
-    expect(checkNoSystemNotices(text)).toMatch(/has the section/);
-    expect(checkNoSystemNotices(base)).toBeUndefined();
-    expect(checkSystemNotices(base)).toBe(
-      `the notices file of the AppImage has no section "${SYSTEM_TITLE}"`,
-    );
-    expect(
-      checkSystemNotices(text.replace("usr/lib/libglib-2.0.so.0", "usr/lib/libother.so.0")),
-    ).toBe("the notices file of the AppImage names no library of GLib");
-    expect(REQUIRED_LIBRARIES.map((each) => each.name)).toEqual(["WebKitGTK", "GTK", "GLib"]);
-    expect(() => addSystemSection(text, "", 1)).toThrow(/system section already/);
-    expect(() => addSystemSection("Other text\n", "", 1)).toThrow(/does not start with/);
   });
 });
 
@@ -403,42 +305,187 @@ describe("the files of the AppDir", () => {
   afterEach(() => {
     rmSync(appDir, { recursive: true, force: true });
   });
-  const elf = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]);
-  function put(path, bytes) {
+  function put(path, text = "x") {
     mkdirSync(join(appDir, path, ".."), { recursive: true });
-    writeFileSync(join(appDir, path), bytes);
+    writeFileSync(join(appDir, path), text);
   }
+  const data = {
+    tools: [{ path: "AppRun" }, { path: "AppRun.wrapped" }, { place: "the start of the file" }],
+    buildFiles: [{ path: "usr/lib/gio/modules/giomodule.cache" }],
+  };
+  const options = { exec: "ai-chatrooms", productName: "AI Chatrooms", data };
 
-  test("each ELF file but the program and AppRun; no data file and no symbolic link", () => {
-    put("AppRun", elf);
-    put("usr/bin/ai-chatrooms", elf);
-    put("usr/lib/libgtk-3.so.0", elf);
-    put("usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitNetworkProcess", elf);
-    put("usr/lib/AI Chatrooms/THIRD-PARTY-NOTICES.txt", "text");
-    put("usr/share/glib-2.0/schemas/gschemas.compiled", "GVariant");
-    put("short", Buffer.from([0x7f]));
-    symlinkSync("libgtk-3.so.0", join(appDir, "usr/lib/libgtk-3.so"));
-    expect(systemFilesOf(appDir, ["usr/bin/ai-chatrooms", "AppRun"])).toEqual([
+  test("each file has one kind: app, tool, build, copyright or package; links do not count", () => {
+    for (const path of [
+      "AppRun",
+      "AppRun.wrapped",
+      "AI Chatrooms.desktop",
+      "AI Chatrooms.png",
+      "usr/bin/ai-chatrooms",
+      "usr/lib/AI Chatrooms/THIRD-PARTY-NOTICES.txt",
+      "usr/share/applications/AI Chatrooms.desktop",
+      "usr/share/icons/hicolor/32x32/apps/ai-chatrooms.png",
+      "usr/lib/gio/modules/giomodule.cache",
+      "usr/share/doc/libgtk-3-0/copyright",
       "usr/lib/libgtk-3.so.0",
-      "usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitNetworkProcess",
-    ]);
-    expect(isElf(elf)).toBe(true);
+      "usr/lib/girepository-1.0/Gtk-3.0.typelib",
+      "usr/share/glib-2.0/schemas/org.gtk.Settings.Debug.gschema.xml",
+      "usr/share/icons/hicolor/32x32/apps/other.png",
+    ]) {
+      put(path);
+    }
+    symlinkSync("libgtk-3.so.0", join(appDir, "usr/lib/libgtk-3.so"));
+    expect(filesByKind(appDir, options)).toEqual({
+      app: [
+        "AI Chatrooms.desktop",
+        "AI Chatrooms.png",
+        "usr/bin/ai-chatrooms",
+        "usr/lib/AI Chatrooms/THIRD-PARTY-NOTICES.txt",
+        "usr/share/applications/AI Chatrooms.desktop",
+        "usr/share/icons/hicolor/32x32/apps/ai-chatrooms.png",
+      ],
+      tool: ["AppRun", "AppRun.wrapped"],
+      build: ["usr/lib/gio/modules/giomodule.cache"],
+      copyright: ["usr/share/doc/libgtk-3-0/copyright"],
+      package: [
+        "usr/lib/girepository-1.0/Gtk-3.0.typelib",
+        "usr/lib/libgtk-3.so.0",
+        "usr/share/glib-2.0/schemas/org.gtk.Settings.Debug.gschema.xml",
+        "usr/share/icons/hicolor/32x32/apps/other.png",
+      ],
+    });
+    expect(kindOfFile("usr/share/doc/a/b/copyright", options)).toBe("package");
+    expect(isElf(Buffer.from([0x7f, 0x45, 0x4c, 0x46]))).toBe(true);
     expect(isElf(Buffer.from("text"))).toBe(false);
   });
 });
 
+describe("the text of the AppImage", () => {
+  const base = `${FIRST_LINE}AI Chatrooms 1.0.0 (Rust target x)\n\nIntro.\n\nRust crates in the program: 1\nnpm packages in the user interface: 1\n\n== Rust crates in the program ==\n\na 1.0\n  Texts: 1\n`;
+  const data = {
+    packages: [
+      entry("libwebkit2gtk-4.1-0", "gpl-library", { ownerAccepted: true }),
+      entry("libgtk-3-0", "lgpl", { choice: "LGPL-2+" }),
+      entry("libglib2.0-0", "library-not-gpl"),
+    ],
+    buildFiles: [{ path: "usr/lib/gio/modules/giomodule.cache", madeBy: "gio-querymodules" }],
+    tools: [
+      {
+        name: "AppRun",
+        path: "AppRun.wrapped",
+        project: "P",
+        pin: "pin",
+        licence: "MIT",
+        text: "a.txt",
+      },
+      {
+        name: "Runtime",
+        place: "the start of the AppImage file",
+        project: "Q",
+        pin: "pin2",
+        licence: "MIT",
+        text: "a.txt",
+      },
+    ],
+  };
+  function sample() {
+    const { entries } = checkSystemPackages(
+      [
+        pkg("libwebkit2gtk-4.1-0", {
+          files: ["usr/lib/libwebkit2gtk-4.1.so.0", "usr/lib/libjavascriptcoregtk-4.1.so.0"],
+        }),
+        pkg("libgtk-3-0", { files: ["usr/lib/libgtk-3.so.0", "usr/lib/libgdk-3.so.0"] }),
+        pkg("libglib2.0-0", { files: ["usr/lib/libglib-2.0.so.0"] }),
+      ],
+      data,
+    );
+    return addSystemSection(
+      base,
+      renderSystemSection(entries, data, { "a.txt": "The MIT text." }, "Ubuntu 22.04.5 LTS"),
+      entries.length,
+    );
+  }
+
+  test("the count, an entry for each package with its class, source and copyright path, the build files and the tools", () => {
+    const text = sample();
+    expect(text).toContain(
+      "npm packages in the user interface: 1\nSystem packages in the AppImage: 3\n\n== Rust crates in the program ==",
+    );
+    expect(text).toContain(
+      "\nlibgtk-3-0 1.0-1\n  Class: lgpl (LGPL-2+)\n  Files: usr/lib/libgtk-3.so.0, usr/lib/libgdk-3.so.0\n  Source: libgtk-3-0-src 1.0-1, https://launchpad.net/ubuntu/+source/libgtk-3-0-src/1.0-1\n  Copyright file in the AppImage: usr/share/doc/libgtk-3-0/copyright\n",
+    );
+    expect(text).toContain("\nusr/lib/gio/modules/giomodule.cache\n  Made by: gio-querymodules\n");
+    expect(text).toContain(
+      "\nRuntime\n  File: the start of the AppImage file\n  Project: Q\n  Pinned: pin2\n  Licence: MIT\n  Text: T1\n",
+    );
+    // Two tools with the same text share one copy.
+    expect(text.split("The MIT text.").length - 1).toBe(1);
+    expect(text).toMatch(/\(Ubuntu 22\.04\.5\s+LTS\)/);
+    expect(sample()).toBe(text);
+  });
+
+  test("the smoke test: WebKitGTK, GTK and GLib, and each copyright file in the image; the Debian package has no section", () => {
+    const text = sample();
+    expect(checkSystemNotices(text)).toBeUndefined();
+    expect(checkSystemNotices(text, () => true)).toBeUndefined();
+    expect(checkSystemNotices(text, (path) => !path.includes("libglib"))).toBe(
+      "the AppImage does not hold the copyright files usr/share/doc/libglib2.0-0/copyright",
+    );
+    expect(checkNoSystemNotices(text)).toMatch(/has the section/);
+    expect(checkNoSystemNotices(base)).toBeUndefined();
+    expect(checkSystemNotices(base)).toBe(
+      `the notices file of the AppImage has no section "${SYSTEM_TITLE}"`,
+    );
+    expect(
+      checkSystemNotices(text.replace("usr/lib/libglib-2.0.so.0", "usr/lib/libother.so.0")),
+    ).toBe("the notices file of the AppImage names no library of GLib");
+    expect(
+      checkSystemNotices(
+        text.replace("System packages in the AppImage: 3", "System packages in the AppImage: 4"),
+      ),
+    ).toBe("the notices file of the AppImage counts 4 packages, but names 3 copyright files");
+    expect(REQUIRED_LIBRARIES.map((each) => each.name)).toEqual(["WebKitGTK", "GTK", "GLib"]);
+    expect(() => addSystemSection(text, "", 1)).toThrow(/system section already/);
+    expect(() => addSystemSection("Other text\n", "", 1)).toThrow(/does not start with/);
+  });
+});
+
 describe("the data of the repository", () => {
-  test("system.json: the allowed licences are sorted; each entry has its licences and its reason", () => {
-    const data = JSON.parse(readFileSync(join(root, "scripts", "notices", "system.json"), "utf8"));
-    expect(data.allowedLicences).toEqual([...data.allowedLicences].sort());
-    for (const entry of data.packages) {
-      expect(typeof entry.package).toBe("string");
-      expect(Array.isArray(entry.licences)).toBe(true);
-      expect(typeof entry.reason).toBe("string");
-      expect(entry.reason).not.toBe("");
+  const data = JSON.parse(readFileSync(join(root, "scripts", "notices", "system.json"), "utf8"));
+
+  test("system.json: one entry for each name, sorted, with a known class and a reason", () => {
+    const names = data.packages.map((e) => e.package);
+    expect(names).toEqual([...names].sort());
+    expect(new Set(names).size).toBe(names.length);
+    for (const e of data.packages) {
+      expect(Object.keys(CLASSES)).toContain(e.class);
+      expect(e.reason.length).toBeGreaterThan(10);
+      // The owner decides each gpl-library and needs-owner entry.
+      if (OWNER_CLASSES.includes(e.class)) expect(e.ownerAccepted).toBe(false);
+      else expect(e.ownerAccepted).toBeUndefined();
     }
-    // A GPL licence without an exception needs the word of the owner first.
-    expect(data.allowedLicences.filter((each) => /(^|[^L])GPL/.test(each))).toEqual([]);
+    // The libraries that the review found with GPL code in them.
+    const gpl = data.packages.filter((e) => e.class === "gpl-library").map((e) => e.package);
+    expect(gpl).toEqual(
+      expect.arrayContaining(["libjbig0", "libayatana-ido3-0.4-0", "libayatana-indicator3-7"]),
+    );
+  });
+
+  test("the tools: each pin is the one of scripts/release-linux.mjs, each text is in the repository", () => {
+    const linux = readFileSync(join(root, "scripts", "release-linux.mjs"), "utf8");
+    for (const tool of data.tools) {
+      for (const hash of tool.pin.match(/[0-9a-f]{64}/g) ?? [])
+        expect(linux).toContain(`"${hash}"`);
+      if (tool.sha256 !== undefined) expect(tool.pin).toContain(tool.sha256);
+    }
+    const texts = toolTexts(data);
+    for (const tool of data.tools) expect(texts[tool.text]).toMatch(/Permission is hereby granted/);
+    const cli = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).devDependencies[
+      "@tauri-apps/cli"
+    ];
+    expect(
+      data.tools.find((t) => t.path === "apprun-hooks/linuxdeploy-plugin-gtk.sh").pin,
+    ).toContain(`@tauri-apps/cli ${cli}`);
   });
 
   test("the release build adds the notices before it packs the AppImage", () => {
