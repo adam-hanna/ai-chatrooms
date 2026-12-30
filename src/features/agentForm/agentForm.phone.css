@@ -1,0 +1,32 @@
+/*
+ * The phone form of the agent form and its dialog (docs/design-phone.md,
+ * section 14.2, "Dialogs"; phone issue 3.3): one column, with each help text
+ * open under its field. Each rule starts with [data-form="phone"] (section
+ * 14.1).
+ */
+
+[data-form="phone"] .agent-form-grid,
+[data-form="phone"] .agent-form-adopt-grid,
+[data-form="phone"] .agent-form-adopt {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+[data-form="phone"] .agent-form-field,
+[data-form="phone"] .agent-form-wide {
+  min-width: 0;
+}
+
+[data-form="phone"] .agent-form-segments,
+[data-form="phone"] .agent-form-row,
+[data-form="phone"] .agent-dialog-buttons {
+  flex-wrap: wrap;
+}
+
+[data-form="phone"] .agent-form-segment {
+  min-height: 44px;
+}
+
+[data-form="phone"] .agent-form-session-prompt,
+[data-form="phone"] .agent-form-untrusted {
+  overflow-wrap: anywhere;
+}

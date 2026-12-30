@@ -14,6 +14,8 @@ import {
 import type { MemberView } from "../../bindings/MemberView";
 import { errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
+import { LateLine } from "../roomSettings/LateLine";
+import { pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
 import { ERROR_TEXT_LIMIT, firstChars } from "./memberText";
 import type { WorktreeRead } from "./useWorktreeStatus";
 
@@ -123,8 +125,15 @@ export function Confirm(props: {
   onConfirm: () => void;
   onCancel: () => void;
   focusCancel?: boolean;
+  /**
+   * The phone: the write passed its time limit (`usePageWrite`). Cancel works
+   * again, and the confirm button stays off: no second write (review of PR
+   * #608, P1-B).
+   */
+  late?: boolean | undefined;
 }): JSX.Element {
   const button = useRef<HTMLButtonElement>(null);
+  const off = props.busy || props.late === true;
   const cancel = useRef<HTMLButtonElement>(null);
   const focusCancel = props.focusCancel === true;
   useEffect(() => {
@@ -137,12 +146,12 @@ export function Confirm(props: {
         type="button"
         ref={button}
         className="member-confirm-yes"
-        aria-disabled={props.busy}
+        aria-disabled={off}
         onClick={() => {
-          if (!props.busy) props.onConfirm();
+          if (!off) props.onConfirm();
         }}
       >
-        {props.busy ? "Working…" : props.confirmLabel}
+        {off ? "Working…" : props.confirmLabel}
       </button>{" "}
       <button type="button" ref={cancel} disabled={props.busy} onClick={props.onCancel}>
         Cancel
@@ -190,6 +199,10 @@ export async function attempt(run: () => Promise<void>): Promise<string | null> 
 /** How long Remove stays busy after a reply, when the removed member value does not come. */
 export const REMOVE_WAIT_MS = 15_000;
 
+/** The phone: why Back waits while an agent is removed or a worktree is deleted. */
+export const REMOVE_REASON = pageWriteReason("Removing the agent.");
+export const DELETE_WORKTREE_REASON = pageWriteReason("Deleting the worktree.");
+
 /**
  * Remove, with a confirmation (PRD F2, docs/design-m2.md 5.7). After a reply
  * with no error, the question stays busy until the card goes away (the core
@@ -205,6 +218,11 @@ export function RemoveControl(props: {
   const [step, setStep] = useState<Step>("idle");
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState(false);
+  const write = usePageWrite(busy, REMOVE_REASON, {
+    key: `member-remove:${member.id}`,
+    what: `The agent ${member.name} was not removed`,
+    roomId: member.roomId,
+  });
   const [failure, setFailure] = useState<string | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const root = useRef<HTMLDivElement>(null);
@@ -237,6 +255,8 @@ export function RemoveControl(props: {
   const refocus = useBackFocus(step === "idle", trigger);
 
   function cancel(): void {
+    // After the time limit: the user leaves the question, and the write goes on.
+    if (write.late) write.leave();
     refocus();
     setStep("idle");
   }
@@ -247,10 +267,15 @@ export function RemoveControl(props: {
     const error = await attempt(() => props.onRemove(member.id));
     setBusy(false);
     if (error !== null) {
+      write.failed(error);
       setFailure(error);
+      // A question that the user opened again after the limit stays, and the
+      // focus stays where the user put it (review of PR #608, P1-C).
+      if (write.gone()) return;
       refocus();
       setStep("idle");
     } else {
+      write.succeeded();
       setDone(true);
     }
   }
@@ -280,11 +305,13 @@ export function RemoveControl(props: {
             </>
           }
           confirmLabel="Remove"
-          busy={busy || done}
+          busy={write.holding || done}
+          late={write.late}
           onConfirm={() => void remove()}
           onCancel={cancel}
         />
       )}
+      <LateLine late={write.late} />
       {failure !== null && (
         <p className="field-error" id={`${id}-error`} role="alert">
           The agent was not removed:{" "}
@@ -313,6 +340,11 @@ export function DeleteWorktreeControl(props: {
   const { member, read } = props;
   const [step, setStep] = useState<Step>("idle");
   const [busy, setBusy] = useState(false);
+  const write = usePageWrite(busy, DELETE_WORKTREE_REASON, {
+    key: `worktree-delete:${member.id}`,
+    what: `The worktree of ${member.name} was not deleted`,
+    roomId: member.roomId,
+  });
   const [failure, setFailure] = useState<string | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const id = useId();
@@ -325,6 +357,8 @@ export function DeleteWorktreeControl(props: {
   const refocus = useBackFocus(step === "idle", trigger);
 
   function cancel(): void {
+    // After the time limit: the user leaves the question, and the write goes on.
+    if (write.late) write.leave();
     refocus();
     setStep("idle");
   }
@@ -334,14 +368,20 @@ export function DeleteWorktreeControl(props: {
     setFailure(null);
     const error = await attempt(() => props.onDeleteWorktree(member.id, force));
     setBusy(false);
-    refocus();
-    setStep("idle");
+    // A question that the user opened again after the limit stays, and the
+    // focus stays where the user put it (review of PR #608, P1-C).
+    if (!write.gone()) {
+      refocus();
+      setStep("idle");
+    }
     if (error !== null) {
+      write.failed(error);
       setFailure(error);
       if (!force) {
         setRefused(true);
       }
     } else {
+      write.succeeded();
       setRefused(false);
     }
     // The status changed, or it was old: read it again.
@@ -374,7 +414,8 @@ export function DeleteWorktreeControl(props: {
             </>
           }
           confirmLabel="Delete"
-          busy={busy}
+          busy={write.holding}
+          late={write.late}
           onConfirm={() => {
             if (dirty || unknown || refused) {
               setStep("confirmDirty");
@@ -396,11 +437,13 @@ export function DeleteWorktreeControl(props: {
               : "The app cannot tell whether the worktree has uncommitted changes. Delete removes any changes for ever. Delete the worktree and its changes?"
           }
           confirmLabel="Delete with the changes"
-          busy={busy}
+          busy={write.holding}
+          late={write.late}
           onConfirm={() => void remove(true)}
           onCancel={cancel}
         />
       )}
+      <LateLine late={write.late} />
       {failure !== null && (
         <p className="field-error" id={`${id}-error`} role="alert">
           The worktree was not deleted:{" "}

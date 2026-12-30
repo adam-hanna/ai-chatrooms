@@ -28,7 +28,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::bus_mcp::BusServer;
+use crate::bus_mcp::{BUS_EVENT_CAPACITY, BusServer};
 use crate::catalog::{self, Catalog, CatalogError, ProviderEntry};
 use crate::cli_env::{ProviderOptions, ProviderService};
 use crate::commands::AppInfo;
@@ -50,7 +50,7 @@ use crate::process::{ProcessManager, ProcessSpawner, QUIT_GRACE, platform};
 use crate::remote::{self, RemoteAccess, RemoteService, RemoteSettings};
 use crate::store::copy::Removed;
 use crate::store::{DATABASE_FILE, Store};
-use crate::supervisor::manager::{SupervisorOptions, spawn_supervisor_with};
+use crate::supervisor::manager::{SupervisorOptions, spawn_supervisor_with_bus_events};
 use crate::supervisor::{SupervisorDeps, SupervisorError, SupervisorHandle, supervisor_channel};
 use crate::update::place::PackageType;
 use crate::update::{
@@ -395,6 +395,11 @@ pub struct CoreConfig {
     /// Phone issue 0.2: the handle of remote access (`docs/design-phone.md`,
     /// section 5.4). `None`: no remote access (the tests).
     pub remote: Option<RemoteAccess>,
+    /// #431, issue #563 (tests only): the bus runs the peer check with this
+    /// lookup on each system (`BusServer::start_with_lookup`). `None`: the
+    /// bus of the product (`BusServer::start`).
+    #[cfg(any(test, feature = "test-support"))]
+    pub bus_peer_lookup: Option<Arc<dyn crate::bus_mcp::PeerLookup>>,
 }
 
 impl fmt::Debug for CoreConfig {
@@ -436,7 +441,18 @@ impl CoreConfig {
             notifier_options: NotifierOptions::default(),
             hub_start: HubStart::default(),
             remote: None,
+            #[cfg(any(test, feature = "test-support"))]
+            bus_peer_lookup: None,
         }
+    }
+
+    /// #431, issue #563 (tests only): the bus runs the peer check with
+    /// `lookup`, also where the product runs no check.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_bus_peer_lookup(mut self, lookup: Arc<dyn crate::bus_mcp::PeerLookup>) -> Self {
+        self.bus_peer_lookup = Some(lookup);
+        self
     }
 
     /// The updater (section 7.5): the facts of the start of the hub, from
@@ -553,7 +569,11 @@ impl Core {
             notifier_options,
             hub_start,
             remote,
+            #[cfg(any(test, feature = "test-support"))]
+            bus_peer_lookup,
         } = config;
+        #[cfg(not(any(test, feature = "test-support")))]
+        let bus_peer_lookup = None;
         // An app that Finder starts runs in `/`: each path is absolute.
         if !data_dir.is_absolute() {
             if let Some(focus) = &focus_server {
@@ -620,6 +640,7 @@ impl Core {
                 supervisor,
                 desktop.map(|desktop| (desktop, notifier_options)),
                 hub_start,
+                bus_peer_lookup,
             )
             .await
             {
@@ -670,6 +691,7 @@ impl Core {
         supervisor: SupervisorOptions,
         notifier: Option<(Arc<dyn Desktop>, NotifierOptions)>,
         hub_start: HubStart,
+        bus_peer_lookup: Option<Arc<dyn crate::bus_mcp::PeerLookup>>,
     ) -> Result<Self> {
         // 2. The process manager and the sweep, before any agent starts.
         let manager = match &processes {
@@ -796,7 +818,18 @@ impl Core {
         }
 
         // 7. The bus, then the supervisor manager with the bus.
-        let bus = match BusServer::start(hub.clone(), store.clone()).await {
+        #[cfg(any(test, feature = "test-support"))]
+        let started = match bus_peer_lookup {
+            Some(lookup) => BusServer::start_with_lookup(hub.clone(), store.clone(), lookup).await,
+            None => BusServer::start(hub.clone(), store.clone()).await,
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let started = {
+            // Only a test gives a lookup.
+            let _: Option<Arc<dyn crate::bus_mcp::PeerLookup>> = bus_peer_lookup;
+            BusServer::start(hub.clone(), store.clone()).await
+        };
+        let bus = match started {
             Ok(bus) => bus,
             Err(error) => {
                 hub.shutdown().await;
@@ -805,6 +838,10 @@ impl Core {
             }
         };
         tracing::info!(port = bus.port(), "the bus listens on loopback");
+        // #431, issue #563: the bus sends each refusal of its peer check to
+        // the supervisor manager, with `try_send` only.
+        let (bus_events, bus_events_rx) = tokio::sync::mpsc::channel(BUS_EVENT_CAPACITY);
+        bus.send_events_to(bus_events);
         let parts = CoreParts::new(
             name,
             version,
@@ -836,7 +873,8 @@ impl Core {
             core_token: parts.token(),
             git,
         };
-        let manager_task = spawn_supervisor_with(supervisor_rx, deps, supervisor);
+        let manager_task =
+            spawn_supervisor_with_bus_events(supervisor_rx, deps, supervisor, bus_events_rx);
         let core = Self::from_parts(parts.with_task(manager_task));
 
         // 8. and 9. The manager reads the rooms and starts the actors before

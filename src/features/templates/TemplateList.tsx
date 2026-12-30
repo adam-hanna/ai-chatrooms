@@ -1,12 +1,24 @@
 // The list of room templates (PRD 11.4; docs/design-m2.md, sections 10 and
 // 11.5): start a room from a template, or delete a template. The New room
 // wizard shows it.
+//
+// The phone form (docs/design-phone.md, section 14.2, "Templates"; phone
+// issue 3.3): a list with a menu for each template. The menu is a sheet with
+// Use and Delete, and the question of Delete. A write keeps its page and its
+// sheet for at most 30 s (`usePageWrite`).
 
 import { type JSX, useEffect, useId, useRef, useState } from "react";
 import type { TemplateSummary } from "../../bindings/TemplateSummary";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
+import { platform } from "../../core/platform";
+import { Modal } from "../roomSettings/Modal";
+import { PAGE_WRITE_LATE_TEXT, pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
 import "./templates.css";
+import "./templates.phone.css";
+
+/** The phone: why Back waits while a template is deleted. Use is a read: it keeps nothing. */
+export const TEMPLATE_DELETE_REASON = pageWriteReason("Deleting the template.");
 
 export type TemplateListProps = {
   templates: readonly TemplateSummary[];
@@ -47,6 +59,20 @@ function TemplateRow(props: {
   const confirmButton = useRef<HTMLButtonElement>(null);
   const deleteButton = useRef<HTMLButtonElement>(null);
   const opened = useRef(false);
+  const phone = platform.form === "phone";
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuButton = useRef<HTMLButtonElement>(null);
+  const useButton = useRef<HTMLButtonElement>(null);
+  const write = usePageWrite(busy === "delete", TEMPLATE_DELETE_REASON, {
+    key: `template-delete:${template.id}`,
+    what: `The template ${template.name} was not deleted`,
+  });
+  const closeMenu = (): void => {
+    // After the time limit of the delete: the user leaves the sheet, and the delete goes on.
+    if (write.late) write.leave();
+    setMenuOpen(false);
+    setConfirming(false);
+  };
 
   useEffect(() => {
     if (confirming) {
@@ -64,15 +90,132 @@ function TemplateRow(props: {
     setError(null);
     try {
       await (action === "use" ? props.onUse(template.id) : props.onDelete(template.id));
+      if (action === "delete") write.succeeded();
+      // A sheet that the user opened again after the limit stays (review of PR #608, P1-C).
+      if (action === "delete" && write.gone()) return;
       setConfirming(false);
+      setMenuOpen(false);
     } catch (reason: unknown) {
       setError({ action, error: toCoreError(reason) });
+      if (action === "delete") write.failed(reason);
     } finally {
       setBusy(null);
     }
   }
 
   const agents = template.agentCount === 1 ? "1 agent" : `${template.agentCount} agents`;
+  const errorLine = error !== null && (
+    <p className="field-error templates-error" role="alert">
+      {error.action === "use"
+        ? "The template could not be read: "
+        : "The template was not deleted: "}
+      {errorText(error.error)}
+    </p>
+  );
+  if (phone) {
+    return (
+      <li className="templates-row" aria-labelledby={`${id}-name`}>
+        <div className="templates-row-main">
+          <span className="templates-name templates-untrusted" id={`${id}-name`}>
+            {template.name}
+          </span>{" "}
+          <span className="muted">({agents})</span>
+          {template.brief.length > 0 && (
+            <p className="templates-brief muted templates-untrusted">{template.brief}</p>
+          )}
+        </div>
+        <button
+          type="button"
+          ref={menuButton}
+          className="templates-menu-button"
+          aria-haspopup="dialog"
+          aria-describedby={`${id}-name`}
+          onClick={() => {
+            setError(null);
+            setConfirming(false);
+            setMenuOpen(true);
+          }}
+        >
+          Menu
+        </button>
+        {!menuOpen && errorLine}
+        {menuOpen && (
+          <Modal
+            titleId={`${id}-menu-title`}
+            initialFocus={useButton}
+            returnFocus={[menuButton]}
+            busy={write.holding}
+            className="templates-menu"
+            onClose={closeMenu}
+          >
+            <h2 id={`${id}-menu-title`} className="templates-untrusted">
+              {template.name}
+            </h2>
+            {confirming ? (
+              <fieldset
+                className="templates-confirm"
+                aria-label={`Delete the template ${template.name}`}
+              >
+                <p>
+                  Delete the template <span className="templates-untrusted">{template.name}</span>?
+                  You cannot undo this.
+                </p>
+                <button
+                  type="button"
+                  ref={confirmButton}
+                  disabled={busy !== null}
+                  onClick={() => void run("delete")}
+                >
+                  {busy === "delete" ? "Deleting…" : "Delete the template"}
+                </button>{" "}
+                {/* After the time limit of the delete, Cancel closes the sheet
+                    (review of PR #608, P1-B: iOS has no back gesture). */}
+                <button
+                  type="button"
+                  disabled={write.holding}
+                  onClick={write.late ? closeMenu : () => setConfirming(false)}
+                >
+                  Cancel
+                </button>
+              </fieldset>
+            ) : (
+              <div className="templates-menu-actions">
+                <button
+                  type="button"
+                  ref={useButton}
+                  disabled={busy !== null}
+                  onClick={() => {
+                    // A read: the sheet closes first, and the row shows a failure.
+                    setMenuOpen(false);
+                    void run("use");
+                  }}
+                >
+                  {busy === "use" ? "Reading…" : "Use"}
+                </button>
+                <button
+                  type="button"
+                  ref={deleteButton}
+                  disabled={busy !== null}
+                  onClick={() => setConfirming(true)}
+                >
+                  Delete
+                </button>
+                <button type="button" disabled={write.holding} onClick={closeMenu}>
+                  Close
+                </button>
+              </div>
+            )}
+            {errorLine}
+            {write.late && (
+              <p className="hint" role="status">
+                {PAGE_WRITE_LATE_TEXT}
+              </p>
+            )}
+          </Modal>
+        )}
+      </li>
+    );
+  }
   return (
     <li className="templates-row" aria-labelledby={`${id}-name`}>
       <div className="templates-row-main">

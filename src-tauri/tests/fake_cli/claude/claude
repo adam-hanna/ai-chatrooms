@@ -49,6 +49,8 @@ case "$1" in
 esac
 
 note "ARGS $*"
+# #431, R3: the loopback names around a proxy.
+note "NO_PROXY ${NO_PROXY-<unset>} ${no_proxy-<unset>}"
 
 # FAKE_CLAUDE_SCENARIOS: a file with one scenario on each line. Each start of
 # a stream process takes the first line as its scenario and removes it from

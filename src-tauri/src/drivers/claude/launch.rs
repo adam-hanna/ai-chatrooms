@@ -49,6 +49,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::bus_mcp::SERVER_NAME;
+use crate::cli_env::AgentEnv;
 use crate::drivers::{DriverError, DriverResult, LaunchConfig};
 use crate::model::{LaunchEnv, PermissionPreset, ProjectFile, RepoTrust, SessionId};
 use crate::process::platform;
@@ -217,6 +218,18 @@ impl Launch {
     pub fn with_thinking_display(mut self) -> Self {
         self.args.push(THINKING_DISPLAY_FLAG.into());
         self.args.push(THINKING_DISPLAY.into());
+        self
+    }
+
+    /// #431, R3 (`docs/design-agent-identity.md`, section 8.2): the same
+    /// launch with `NO_PROXY` and `no_proxy` of
+    /// [`crate::drivers::loopback_no_proxy`] in `extra_env`, so that the CLI
+    /// sends the bus requests to loopback and not to a proxy. Each command
+    /// of the agent inherits them.
+    #[must_use]
+    pub fn with_loopback_no_proxy(mut self, env: &AgentEnv) -> Self {
+        self.extra_env
+            .extend(crate::drivers::loopback_no_proxy(env));
         self
     }
 }

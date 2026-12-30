@@ -162,7 +162,9 @@ impl CodexFactory {
                         // `config` (#205). The default is 60 s.
                         args: UNLOAD_ARGS.iter().map(|arg| (*arg).into()).collect(),
                         env: Arc::clone(&ctx.env),
-                        extra_env: Vec::new(),
+                        // #431, R3 (`docs/design-agent-identity.md`, section
+                        // 8.2): loopback goes around a proxy.
+                        extra_env: crate::drivers::loopback_no_proxy(&ctx.env),
                         cwd: process_dir(&ctx.scratch_dir),
                         // SIGINT is not graceful for `codex app-server` (#18).
                         graceful: GracefulSignal::Term,
