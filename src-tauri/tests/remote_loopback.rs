@@ -544,17 +544,47 @@ async fn a_second_connection_replaces_the_first_and_a_new_phone_is_told_to_the_o
     let notice = guard("the notice of a new phone", async {
         loop {
             if let Push::Notice {
-                kind, member_name, ..
+                kind,
+                room_id,
+                member_name,
+                ..
             } = next_push(&mut events).await
             {
-                return (kind, member_name);
+                return (kind, room_id, member_name);
+            }
+        }
+    })
+    .await;
+    // A notice of the computer has no room ID (issue #599).
+    assert_eq!(
+        notice,
+        (NEW_PHONE_NOTICE.to_owned(), None, Some("Tablet".to_owned()))
+    );
+    // A notice of a room has the ID of the room, so that the phone decides
+    // "this room is in front" by the ID, not by the name.
+    rig.service
+        .phone_notice("approval", "room-7", "Billing", Some("impl"), 1);
+    let notice = guard("the notice of a room", async {
+        loop {
+            if let Push::Notice {
+                kind,
+                room_id,
+                room_name,
+                ..
+            } = next_push(&mut events).await
+            {
+                return (kind, room_id, room_name);
             }
         }
     })
     .await;
     assert_eq!(
         notice,
-        (NEW_PHONE_NOTICE.to_owned(), Some("Tablet".to_owned()))
+        (
+            "approval".to_owned(),
+            Some("room-7".to_owned()),
+            "Billing".to_owned()
+        )
     );
     // The same phone again: the older connection closes with `Replaced`.
     let again = rig.raw(&first).await;

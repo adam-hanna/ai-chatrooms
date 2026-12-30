@@ -2015,6 +2015,7 @@ impl PhoneNotices for PhoneNoticeHook {
         if let Some(service) = self.0.upgrade() {
             service.phone_notice(
                 notice_kind_text(notice.kind),
+                notice.room.as_str(),
                 &notice.room_name,
                 notice.member_name.as_deref(),
                 notice.count,

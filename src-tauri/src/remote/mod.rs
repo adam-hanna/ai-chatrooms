@@ -605,11 +605,19 @@ impl RemoteService {
     /// One notice of the rules of `notify/` for each connected phone
     /// (section 17). `state.rs` gives it to the hook of the notifier. It
     /// never waits.
-    pub fn phone_notice(&self, kind: &str, room_name: &str, member_name: Option<&str>, count: u32) {
+    pub fn phone_notice(
+        &self,
+        kind: &str,
+        room_id: &str,
+        room_name: &str,
+        member_name: Option<&str>,
+        count: u32,
+    ) {
         if let Some(bridge) = &self.inner.bridge {
             bridge.notice(
                 &PhoneNoticeFrame {
                     kind: kind.to_owned(),
+                    room_id: Some(room_id.to_owned()),
                     room_name: room_name.to_owned(),
                     member_name: member_name.map(str::to_owned),
                     count,
@@ -2439,6 +2447,7 @@ impl Service {
             bridge.notice(
                 &PhoneNoticeFrame {
                     kind: NEW_PHONE_NOTICE.to_owned(),
+                    room_id: None,
                     room_name: self.computer_name.clone(),
                     member_name: Some(name),
                     count: 1,
@@ -2779,6 +2788,7 @@ impl Service {
             bridge.notice_to(
                 &PhoneNoticeFrame {
                     kind: kind.to_owned(),
+                    room_id: None,
                     room_name: self.computer_name.clone(),
                     member_name,
                     count: 1,

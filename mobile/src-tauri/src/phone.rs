@@ -1016,14 +1016,15 @@ impl Phone {
         }
     }
 
-    fn open_room_in_front(&self) -> Option<String> {
+    /// The ID and the name of the room that the UI shows, when the app is
+    /// in front and not locked.
+    fn open_room_in_front(&self) -> OpenRoom {
         if !self.lock.is_front() || self.lock.is_locked() {
-            return None;
+            return OpenRoom::default();
         }
         self.open_room
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .name
             .clone()
     }
 
@@ -1477,7 +1478,15 @@ impl Phone {
 
     fn on_notice(&self, notice: &Notice, since: u64) {
         let settings = self.settings.load().settings;
-        let decision = notices::decide(notice, &settings, self.open_room_in_front().as_deref());
+        let open = self.open_room_in_front();
+        let decision = notices::decide(
+            notice,
+            &settings,
+            notices::OpenRoom {
+                id: open.id.as_deref(),
+                name: open.name.as_deref(),
+            },
+        );
         if let Some(body) = decision.notification {
             // The plugin can block: never in the event pump. A notice of a
             // computer of before "Start again" does not show.
@@ -1617,6 +1626,7 @@ async fn pump(
             LinkEvent::Push(Push::Notice {
                 seq,
                 kind,
+                room_id,
                 room_name,
                 member_name,
                 count,
@@ -1624,6 +1634,7 @@ async fn pump(
                 phone.on_notice(
                     &Notice {
                         kind,
+                        room_id,
                         room_name,
                         member_name,
                         count,

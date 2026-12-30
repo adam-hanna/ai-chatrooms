@@ -329,10 +329,10 @@ wire.frame.PairRefusal.wrongCode {"kind":"wrongCode"}
 wire.frame.Push.event {"name":"room://changed","payload":{"id":"r"},"seq":1,"type":"event"}
 wire.frame.Push.event.max {"name":"room://changed","payload":{"id":"r"},"seq":18446744073709551615,"type":"event"}
 wire.frame.Push.event.unknownName {"name":"zz://unknown","payload":{"id":"r"},"seq":1,"type":"event"}
-wire.frame.Push.notice {"count":1,"kind":"approval","memberName":"Agent","roomName":"Room","seq":2,"type":"notice"}
-wire.frame.Push.notice.max {"count":4294967295,"kind":"approval","memberName":"Agent","roomName":"Room","seq":18446744073709551615,"type":"notice"}
-wire.frame.Push.notice.noMember {"count":1,"kind":"approval","memberName":null,"roomName":"Room","seq":2,"type":"notice"}
-wire.frame.Push.notice.unknownKind {"count":1,"kind":"zz_unknown_kind","memberName":"Agent","roomName":"Room","seq":2,"type":"notice"}
+wire.frame.Push.notice {"count":1,"kind":"approval","memberName":"Agent","roomId":"room-1","roomName":"Room","seq":2,"type":"notice"}
+wire.frame.Push.notice.max {"count":4294967295,"kind":"approval","memberName":"Agent","roomId":"room-1","roomName":"Room","seq":18446744073709551615,"type":"notice"}
+wire.frame.Push.notice.noMember {"count":1,"kind":"approval","memberName":null,"roomId":"room-1","roomName":"Room","seq":2,"type":"notice"}
+wire.frame.Push.notice.unknownKind {"count":1,"kind":"zz_unknown_kind","memberName":"Agent","roomId":null,"roomName":"Room","seq":2,"type":"notice"}
 wire.frame.Reply.done {"type":"done","value":{"ok":true}}
 wire.frame.Reply.failed {"kind":"invalid","message":"m","type":"failed"}
 wire.frame.Reply.failed.unknownKind {"kind":"zz_unknown_kind","message":"m","type":"failed"}
@@ -373,7 +373,7 @@ wire.nullable.PairRefusal.tooManyPhones -
 wire.nullable.PairRefusal.version -
 wire.nullable.PairRefusal.wrongCode -
 wire.nullable.Push.event payload
-wire.nullable.Push.notice memberName
+wire.nullable.Push.notice memberName,roomId
 wire.nullable.Reply.done value
 wire.nullable.Reply.failed -
 wire.pair.codeDomain aichatrooms-pair-code/1
