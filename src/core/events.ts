@@ -15,6 +15,7 @@ import type { ProviderStatus } from "../bindings/ProviderStatus";
 import type { RoomDeleted } from "../bindings/RoomDeleted";
 import type { RoomEventView } from "../bindings/RoomEventView";
 import type { RoomSummary } from "../bindings/RoomSummary";
+import type { UpdateStatus } from "../bindings/UpdateStatus";
 
 /** Keep one entry on each line, in alphabetical order. */
 export const EVENTS = {
@@ -28,6 +29,7 @@ export const EVENTS = {
   roomChanged: "room://changed",
   roomDeleted: "room://deleted",
   roomEvent: "room://event",
+  updateChanged: "update://changed",
 } as const;
 
 /** The payload of each event, by its name. */
@@ -46,6 +48,8 @@ export type EventPayloads = {
   [EVENTS.roomDeleted]: RoomDeleted;
   /** A room event: a join, a pause, a guardrail (docs/design-m2.md, section 3.4). */
   [EVENTS.roomEvent]: RoomEventView;
+  /** The state of the updater changed (docs/design-updater.md, section 4.2). */
+  [EVENTS.updateChanged]: UpdateStatus;
 };
 
 export type EventName = keyof EventPayloads;
@@ -109,6 +113,11 @@ export function onProvidersChanged(
   handler: (providers: ProviderStatus[]) => void,
 ): Promise<UnlistenFn> {
   return on(EVENTS.providersChanged, handler);
+}
+
+/** Calls `handler` when the state of the updater changes. */
+export function onUpdateChanged(handler: (status: UpdateStatus) => void): Promise<UnlistenFn> {
+  return on(EVENTS.updateChanged, handler);
 }
 
 /**

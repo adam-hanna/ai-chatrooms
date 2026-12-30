@@ -290,6 +290,43 @@ impl Default for AgentDefaults {
 /// The `app_meta` key of [`AgentDefaults`].
 pub const AGENT_DEFAULTS_KEY: &str = "settings.agent_defaults";
 
+/// The default of the switch "Check for updates" (decision D7 of
+/// `docs/design-updater.md`, section 15: on, with no question at the first
+/// start). The one place of this default: a missing key or field reads it.
+pub const DEFAULT_UPDATE_AUTO_CHECK: bool = true;
+
+/// The settings of the updater (`docs/design-updater.md`, section 5.2): the
+/// `app_meta` key `settings.updates`, as JSON. A missing key or field gives
+/// the default. A value that does not parse gives [`UpdateSettings::OFF`]:
+/// when the switch cannot be read, the app sends no request. The UI reads
+/// the switch in [`UpdateStatus`](super::UpdateStatus), so this type has no
+/// binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct UpdateSettings {
+    /// The switch "Check for updates". Off: the app sends no request.
+    pub auto_check: bool,
+    /// The version of "Skip this version". `None`: no version is skipped.
+    pub skipped_version: Option<String>,
+}
+
+impl UpdateSettings {
+    /// The value of a stored setting that cannot be read: no request.
+    pub const OFF: Self = Self {
+        auto_check: false,
+        skipped_version: None,
+    };
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            auto_check: DEFAULT_UPDATE_AUTO_CHECK,
+            skipped_version: None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

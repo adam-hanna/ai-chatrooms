@@ -28,6 +28,7 @@ use crate::model::{
     MemberId, MemberKind, MemberState, MemberStatus, MemberView, MessageDraft, MessageKind,
     NewMember, NewModerator, NewRoom, PostReceipt, RoomAction, RoomEvent, RoomEventKind, RoomId,
     RoomPatch, RoomSnapshot, RoomState, RoomSummary, RoutingState, Seq, StopBy, TurnId,
+    WorkingMember,
 };
 use crate::store::{DeletedRoom, InputOutcome, StoreError};
 
@@ -203,6 +204,17 @@ pub enum HubCommand {
         target: String,
         action: ControlAction,
         reply: Reply<ControlReceipt>,
+    },
+    // The updater (`docs/design-updater.md`, section 7.1). Issue U1 gives
+    // the contract; issue U4 builds it.
+    /// Turns the hold on new work on or off. The flag is in memory only.
+    /// The answer is each active agent, also the moderator, that still
+    /// works: an `in_turn` delivery, or the state `starting`, `running`,
+    /// `needs_approval` or `compacting`. A second `on` changes nothing and
+    /// gives the list again.
+    SetUpdateHold {
+        on: bool,
+        reply: Reply<Vec<WorkingMember>>,
     },
 }
 
@@ -999,6 +1011,19 @@ impl HubHandle {
         .await
     }
 
+    /// The updater (`docs/design-updater.md`, section 7.1): turns the hold
+    /// on new work on or off (`HubCommand::SetUpdateHold`). Returns the
+    /// agents that still work.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HubError`]. Until issue U4:
+    /// [`HubError::NotImplemented`].
+    pub async fn set_update_hold(&self, on: bool) -> Result<Vec<WorkingMember>, HubError> {
+        self.request(|reply| HubCommand::SetUpdateHold { on, reply })
+            .await
+    }
+
     /// Asks the hub to handle its queue and stop. Returns when it stopped, or
     /// at once when it already stopped.
     pub async fn shutdown(&self) {
@@ -1477,6 +1502,30 @@ mod tests {
         answerer.await.unwrap();
         assert_eq!(ControlAction::StopTurn.kind(), ControlKind::StopTurn);
         assert_eq!(ControlAction::Restart.kind(), ControlKind::Restart);
+    }
+
+    /// The updater (`docs/design-updater.md`, section 7.1):
+    /// `set_update_hold` sends its command, and the caller gets the reply.
+    #[tokio::test]
+    async fn set_update_hold_sends_its_command() {
+        let (hub, mut rx) = HubHandle::channel(4);
+        let answerer = tokio::spawn(async move {
+            let Some(HubCommand::SetUpdateHold { on, reply }) = rx.recv().await else {
+                panic!("the first command is not SetUpdateHold");
+            };
+            assert!(on);
+            reply
+                .send(Ok(vec![WorkingMember {
+                    room: "billing".into(),
+                    member: "impl".into(),
+                    state: MemberState::Running,
+                }]))
+                .unwrap();
+        });
+        let working = hub.set_update_hold(true).await.unwrap();
+        assert_eq!(working.len(), 1);
+        assert_eq!(working[0].state, MemberState::Running);
+        answerer.await.unwrap();
     }
 
     /// Each M2 method sends its command, and the caller gets the reply.

@@ -480,6 +480,21 @@ impl ProcessManager {
         sweep::sweep(&self.inner.log).await
     }
 
+    /// The updater (`docs/design-updater.md`, section 7.2, step 4): closes
+    /// the pipe of the watchdog and waits for its exit, at most `limit`. At
+    /// the end of its input the watchdog stops each recorded child that still
+    /// lives. The install then replaces the program files: on Windows the
+    /// watchdog is the same `.exe`. `Ok` also with no watchdog.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`ProcessError`] when the watchdog did not end in time.
+    /// Until issue U5: a stub that returns an error.
+    pub async fn end_watchdog(&self, limit: Duration) -> Result<(), ProcessError> {
+        let _ = limit;
+        Err(ProcessError::NotImplemented("end_watchdog"))
+    }
+
     /// Normal quit. The stop procedure for each live child, at the same time.
     /// Each child gets the graceful signal of its driver and `grace` to end.
     /// It writes `ended_at` with the reason `stopped` and sends `Ended`.

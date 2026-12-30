@@ -3,4 +3,4 @@
 /**
  * Why a member does not get its deliveries now (PRD 8.1, `held`).
  */
-export type HoldReason = "room_paused" | "room_busy" | "turn_limit" | "rate_limited";
+export type HoldReason = "room_paused" | "room_busy" | "turn_limit" | "rate_limited" | "app_update";

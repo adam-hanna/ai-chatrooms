@@ -84,7 +84,38 @@ pub async fn get_data_info_with(core: &Core) -> Result<DataInfo, CommandError> {
         database_path: database.to_string_lossy().into_owned(),
         log_dir: dir.join(LOG_DIR).to_string_lossy().into_owned(),
         database_bytes: bytes,
+        // The updater: issue U2 lists the copies (`store::copy::list_copies`,
+        // `docs/design-updater.md`, section 8.3).
+        copies: Vec::new(),
     })
+}
+
+/// The updater: deletes each database copy (`docs/design-updater.md`,
+/// section 8.3). It takes no name and no path.
+///
+/// # Errors
+///
+/// Returns a [`CommandError`]. Until issue U2: "not implemented"
+/// (`internal`).
+#[tauri::command]
+pub async fn delete_database_copies(core: State<'_, CoreState>) -> Result<(), CommandError> {
+    delete_database_copies_with(&*ready(&core, "delete_database_copies").await?).await
+}
+
+/// The body of [`delete_database_copies`].
+///
+/// # Errors
+///
+/// Returns a [`CommandError`]: `unavailable` for a core with no data
+/// directory. Until issue U2: "not implemented" (`internal`) from
+/// `store::copy::delete_copies`.
+pub async fn delete_database_copies_with(core: &Core) -> Result<(), CommandError> {
+    const COMMAND: &str = "delete_database_copies";
+    tracing::debug!(command = COMMAND, "command");
+    let dir = core
+        .data_dir()
+        .ok_or_else(|| CommandError::unavailable(NO_DATA_DIR))?;
+    crate::store::copy::delete_copies(dir).map_err(|error| store_error(COMMAND, error))
 }
 
 /// Shows an item in the file manager ("Show in Finder"). The app uses the

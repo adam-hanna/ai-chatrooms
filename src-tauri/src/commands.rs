@@ -62,6 +62,8 @@ mod transcript;
 pub use transcript::*;
 mod trust;
 pub use trust::*;
+mod update;
+pub use update::*;
 mod worktrees;
 pub use worktrees::*;
 

@@ -220,6 +220,10 @@ export function holdText(
       // `until` is the time of the next try (the later of the reset and the
       // backoff, docs/design-m2.md 6.2), not the reset itself.
       return until === null ? "Rate limited" : `Rate limited, next try at ${until}`;
+    case "app_update":
+      // The updater holds new turns until the restart (docs/design-updater.md,
+      // sections 7.1 and 9.2).
+      return "Held: the app updates";
     default:
       return notInBindings(hold.reason, STATE_LABELS.held);
   }

@@ -2,7 +2,7 @@
 
 The app tells the user when a new release exists. One button downloads it, installs it and starts the app again. The owner chose this on 28 December 2026 (option (B) of `docs/design-m4.md`, section 11.4) for the release `v0.2.0`.
 
-Status: a proposal. Nothing of sections 3 to 13 is built. Section 15 has the decisions that wait for the owner. Section 16 has the issues. The code blocks are the contract between these issues: change one only together with this document.
+Status: decided by the owner on 29 December 2026 (section 15). Issue U1 (#504) put the contracts of section 4 in the code, with stubs, and the switch of section 5.2. Nothing else of sections 3 to 13 is built. Section 15 has the decisions of the owner. Section 16 has the issues. The code blocks are the contract between these issues: change one only together with this document.
 
 `vibe-code` (`app/src-tauri/src/update.rs`, commit `1cf7236`) is the starting point. Section 14 lists what is different here.
 
@@ -174,6 +174,7 @@ src-tauri/src/
     place.rs     The package type, the place of the app, and the action (pure rules).
     source.rs    UpdateSource, and its implementation with the plugin. The only file that names the plugin.
     record.rs    update.json: what the last install did.
+  model/update.rs  The types of the UI boundary (section 4.1). The hub answers with `WorkingMember`, and the hub imports only `model` and `store`.
   store/copy.rs  The database copy (section 8).
   commands/update.rs
 ```
@@ -196,9 +197,33 @@ pub trait UpdateSource: Send + Sync {
 /// Stops the core and starts the app again. The app gives the real one.
 #[async_trait]
 pub trait AppLife: Send + Sync {
-    async fn stop_core(&self) -> Result<(), StopError>;   // section 7.2, step 4
+    async fn stop_core(&self) -> Result<(), StopError>;   // section 7.2, steps 3 and 4
     fn restart(&self);
 }
+
+// The types of the traits (U1, `update/mod.rs`). No Tauri type.
+pub struct Release { pub version: String, pub date: Option<String>, pub notes: Option<String> }
+pub struct Package { /* the bytes; Debug shows the size only */ }   // Package::new, len, into_bytes
+pub type ProgressFn = Box<dyn FnMut(u64, Option<u64>) + Send>;   // (bytes so far, total)
+pub enum UpdateError { NotConfigured, Off, Check(String), Download(String), TooLarge { limit: u64 },
+    Signature(String), Install(String), PreviousAppNotRestored { path: String } }
+pub enum StopError { ShutdownLate, WatchdogLate, ChildrenAlive { count: usize }, Other(String) }
+```
+
+**Who registers the plugin.** `update/source.rs` (U3) gives `pub fn plugin<R: Runtime>() -> tauri::plugin::TauriPlugin<R>`, with the limits of section 5.3. `lib.rs` (U5) registers it with one line, and only when `tauri.conf.json` has `plugins.updater` (`update::UPDATER_CONFIG_KEY`). No other file names the plugin crate. `update/mod.rs` declares `pub mod place;` and `pub mod source;` since U1, so U3 does not edit it.
+
+The other contracts of U1, each a stub until the issue in brackets builds it:
+
+```rust
+// process/manager.rs (U5)
+pub async fn end_watchdog(&self, limit: Duration) -> Result<(), ProcessError>;
+// process/platform/unix.rs and windows.rs (U3); a stub gives `ErrorKind::Unsupported`
+pub fn can_write(path: &Path) -> std::io::Result<bool>;      // Ok(false): the system refuses
+pub fn start_app_image(path: &Path) -> std::io::Result<()>;  // Windows: always Unsupported
+// store/copy.rs (U2); U2 owns this file and `commands/data.rs`, so it can change them
+pub const BACKUPS_DIR: &str = "backups";
+pub fn list_copies(data_dir: &Path) -> StoreResult<Vec<DatabaseCopy>>;
+pub fn delete_copies(data_dir: &Path) -> StoreResult<()>;
 ```
 
 `UpdateService` is Tauri state of its own, next to `CoreState`: it must work after the core stopped. It starts after `core://ready`. When the start of the core failed, it does not start. (An app that cannot open its database can then not offer an update. The README names the release page for this case.)
@@ -248,8 +273,14 @@ pub enum UpdatePhase {
     Broken { text: String },                   // the app could not be put back (section 7.2)
 }
 
-pub struct WorkingMember { pub room: String, pub member: String, pub state: MemberState }
+pub struct WorkingMember { pub room: String, pub member: String, pub state: MemberState }   // the names of the room and the member
+
+pub enum InstallResult { Updated { from: String, to: String }, Failed { from: String, to: String, text: String } }
+pub struct UpdateCheck { pub at: UnixMillis, pub ok: bool }
+pub enum ConfirmWhen { Now, WhenIdle }      // the argument of confirm_update: "now" | "when_idle"
 ```
+
+Each enum with data has `serde(tag = "kind")`: for example `{ "kind": "open_page", "reason": "deb_package" }` and `{ "kind": "downloading", "done": 12, "total": null }`. `UpdateStatus::idle(current_version, configured, auto_check)` gives the status with no check, no offer and no error.
 
 `DataInfo` (`model/view.rs`, section 8.3) gets one field:
 
@@ -276,10 +307,12 @@ pub struct DatabaseCopy { pub target_version: String, pub made_at: UnixMillis, p
 | `skip_update(version)` | Hides the notice for this version |
 | `dismiss_update_result()` | Removes `last_install` and `error` |
 | `open_release_page()` | Opens a constant URL with the opener plugin. No URL comes from the UI or from `latest.json` |
-| `set_update_settings(auto_check: bool)` | The switch (section 5.2) |
+| `set_update_settings(auto_check: bool)` | The switch (section 5.2). It keeps the skipped version and sends `update://changed` |
 | `delete_database_copies()` | Deletes each database copy (section 8.3). It takes no name and no path |
 
 `get_data_info` keeps its name and gives the new field.
+
+U1 builds `get_update_status` and `set_update_settings`. `get_update_status` gives `configured` from `plugins.updater` in `tauri.conf.json`, and `auto_check` from the store; with no core, or when the read fails, `auto_check` is `false` (the switch cannot be read). Each other command answers `internal` with "not implemented" until U5 (U2 for `delete_database_copies`). The commands of this table but `set_update_settings` and `delete_database_copies` do not wait for the core.
 
 Event: `update://changed` with the full `UpdateStatus`, sent with `AppHandle::emit` and not through `EventSink`: it must also work while the core stops. At most 4 progress events in a second.
 
@@ -299,7 +332,7 @@ No bus tool gives an agent access to the updater.
 
 ### 5.2 The switch
 
-"Check for updates", on by default (decision D7). It is in `app_meta`, key `settings.updates`: `{ "autoCheck": true, "skippedVersion": null }`.
+"Check for updates", on by default (decision D7). It is in `app_meta`, key `settings.updates`: `{ "autoCheck": true, "skippedVersion": null }`. The default is in one place, `model::DEFAULT_UPDATE_AUTO_CHECK`. A missing key or field gives the default. A value that does not parse gives `UpdateSettings::OFF` (the switch off), with a warning that names only the key.
 
 Off means that the app sends no request at all: the schedule stops, a running check or download ends, and `check_for_update` and `start_update` are refused. The button "Release page" still works: it opens the browser. The service reads the switch before each request, not only at the start. When the switch cannot be read, the app sends no request.
 
@@ -432,9 +465,14 @@ A new flag in the hub, in memory only. The hub handles its commands one after th
 HubCommand::SetUpdateHold { on: bool, reply: Reply<Vec<WorkingMember>> }
 // model/enums.rs
 HoldReason::AppUpdate    // "app_update"
-// state.rs: one value that the commands and the bus tools read
-pub struct UpdateHold(Arc<AtomicBool>);
+// state.rs: one value; Tauri state of the app (lib.rs), next to CoreState
+pub struct UpdateHold(Arc<AtomicBool>);   // Clone, Default; is_on(), set(on)
 ```
+
+Who refuses which path of the table below:
+
+- **The commands that read `State<'_, UpdateHold>`:** `compact_member` and `restart_member` (`commands/context.rs`), `edit_member`, `retry_member` and `set_moderator` (`commands/members.rs`). U4 owns these two files. Each test app that calls them manages an `UpdateHold`, as `lib.rs` does (`tests/ipc.rs` and `tests/agent_view.rs` do it since U1).
+- **The hub, by its own flag:** Start room, Resume room and Add agent (`hub/lifecycle.rs`, `hub/members.rs`), whatever command sends them (`create_room`, `set_room_state` and `add_member`, in `commands/rooms.rs` and `commands/lifecycle.rs`, which do not change), and the moderator tools `compact` and `restart`: they go through `HubCommand::ModeratorControl`, so `bus_mcp` needs no `UpdateHold`.
 
 The service sets `UpdateHold` before it sends `SetUpdateHold { on: true }`, and clears it after `SetUpdateHold { on: false }`.
 
@@ -846,18 +884,20 @@ Do this in your own terminal, with AI Chatrooms and each other tool that runs ag
 
 ## 15. Decisions for the owner
 
+The owner decided each decision on 29 December 2026 (the comments of issue #485). D3, D6 and D9 came first. Then the owner accepted each other recommendation ("all yes"). The owner also ran step S1, and it passed: the macOS path is proven for an app in `/Applications` with the ad-hoc signature.
+
 | # | Decision | Recommendation or answer | Why |
 | --- | --- | --- | --- |
-| D1 | macOS updates itself with the ad-hoc signature? | **Yes, if S1 passes**, with the checks of section 6.1. Else macOS opens the release page | The spike works. `/Applications` and the folder dialogs are not tested. With the ad-hoc signature, macOS probably asks for each folder and each keychain item again after each update. D10 removes the keychain questions |
-| D2 | What does the app offer after the download? | **Always a question. When agents work: "Restart when they finish" (the first button) and "Restart now". With remote access on: only "Restart now" and "Later"** (section 7.6) | A stopped turn runs again and can do work two times. A restart with no click loses a text that the user types, and with remote access on it can leave a macOS question that blocks the phone |
+| D1 | macOS updates itself with the ad-hoc signature? | **Decided by the owner on 29 December 2026: yes** (S1 passed), with the checks of section 6.1. Else macOS opens the release page | The spike works. `/Applications` and the folder dialogs are not tested. With the ad-hoc signature, macOS probably asks for each folder and each keychain item again after each update. D10 removes the keychain questions |
+| D2 | What does the app offer after the download? | **Decided by the owner on 29 December 2026: always a question. When agents work: "Restart when they finish" (the first button) and "Restart now". With remote access on: only "Restart now" and "Later"** (section 7.6) | A stopped turn runs again and can do work two times. A restart with no click loses a text that the user types, and with remote access on it can leave a macOS question that blocks the phone |
 | D3 | Where does the update signing key sign? | **Decided by the owner on 29 December 2026: a secret of a protected GitHub environment.** The jobs of section 10.2, only for tags `v*` | The owner's words: the key may be a GitHub secret. The protections of section 10.2 cost the owner nothing or one click |
-| D4 | Must the owner approve each use of the keys (one click for each release)? | **Yes**, with the comparison of the workflow files (section 10.2) | It stops a run that the owner did not expect. It does not stop a tool that uses the owner's GitHub login |
-| D5 | Two public pre-releases (`v0.2.0-rc.1`, `-rc.2`) for the proof? | **Yes.** Delete them after it | It tests the true files, the true key and GitHub. The other way, a local server, does not test GitHub |
-| D6 | The database copy: at each change of the version, one copy for each target version, older copies only after a complete start, 30 days, deleted with Delete room, and no start when the copy fails? | **Yes.** The owner accepted the rule of the target version (the fix of the review, 29 December 2026) | It is the only way back after an update. The cost: disk space of at most one more database for 30 days, two after a failed start |
-| D7 | The check is on by default, with no question at the first start? | **Yes.** The README and the settings say what it sends | It is one request with no identifier. The other way is a question at the first start |
-| D8 | Where do the backups of the keys and their passwords go? | **Each key file in two places that are not the computer; each password only in your password manager**, never in the same place as a key file | A lost key ends the updates of each installed app. Only you can choose the places |
+| D4 | Must the owner approve each use of the keys (one click for each release)? | **Decided by the owner on 29 December 2026: yes**, with the comparison of the workflow files (section 10.2) | It stops a run that the owner did not expect. It does not stop a tool that uses the owner's GitHub login |
+| D5 | Two public pre-releases (`v0.2.0-rc.1`, `-rc.2`) for the proof? | **Decided by the owner on 29 December 2026: yes.** Delete them after it | It tests the true files, the true key and GitHub. The other way, a local server, does not test GitHub |
+| D6 | The database copy: at each change of the version, one copy for each target version, older copies only after a complete start, 30 days, deleted with Delete room, and no start when the copy fails? | **Decided by the owner on 29 December 2026: yes.** The owner accepted the rule of the target version (the fix of the review) | It is the only way back after an update. The cost: disk space of at most one more database for 30 days, two after a failed start |
+| D7 | The check is on by default, with no question at the first start? | **Decided by the owner on 29 December 2026: yes.** The README and the settings say what it sends | It is one request with no identifier. The other way is a question at the first start |
+| D8 | Where do the backups of the keys and their passwords go? | **Decided by the owner on 29 December 2026: each key file in two places that are not the computer; each password only in your password manager**, never in the same place as a key file | A lost key ends the updates of each installed app. Only you can choose the places |
 | D9 | May the process that starts the app again outlive the core (section 6.4)? | **Decided by the owner on 29 December 2026: yes**, only for the restart process of the updater, with the rules of section 6.4 and the text of U9 in `AGENTS.md` | No restart is possible without it |
-| D10 | One self-made certificate signs each macOS release (section 6.5)? | **Yes, from `v0.2.0`**, if U10 is ready in time. S5 shows if it also keeps the folder permissions | The second spike shows that it keeps the keychain access after an update; the phone design needs that. The cost: a second secret with the same rules, and one more job. Gatekeeper still blocks the first start |
+| D10 | One self-made certificate signs each macOS release (section 6.5)? | **Decided by the owner on 29 December 2026: yes, from `v0.2.0`**, if U10 is ready in time. S5 shows if it also keeps the folder permissions | The second spike shows that it keeps the keychain access after an update; the phone design needs that. The cost: a second secret with the same rules, and one more job. Gatekeeper still blocks the first start |
 
 ## 16. The issues
 
@@ -872,8 +912,8 @@ These are drafts. They are not on GitHub. Common rules for each issue:
 
 | Wave | Issue | Size | Depends on | Risk |
 | --- | --- | --- | --- | --- |
-| 0 | S1 owner step: the macOS spike by hand | - | - | - |
-| 0 | S2 owner step: the open decisions of section 15 | - | - | - |
+| 0 | S1 owner step: the macOS spike by hand (done, passed, 29 December 2026) | - | - | - |
+| 0 | S2 owner step: the open decisions of section 15 (done, 29 December 2026) | - | - | - |
 | 0 | S5 owner step: the certificate and the folder permissions (section 2.6) | - | - | - |
 | 1 | U1 contracts, settings, stubs | M | S2 | |
 | 2 | U2 the database copy | M | U1 | High: user data |
@@ -895,7 +935,7 @@ These are drafts. They are not on GitHub. Common rules for each issue:
 - **Read first.** Sections 3, 4, 5.2, 7.1, 7.4 and 8.3; `AGENTS.md`, "Parallel work".
 - **Contract.** Each type of 4.1 with its binding, also `DataInfo.copies` and `DatabaseCopy`; the traits of 4; `HubCommand::SetUpdateHold`, `HoldReason::AppUpdate` and `UpdateHold`; the signatures `ProcessManager::end_watchdog`, `platform::can_write` and `platform::start_app_image`; `store::copy`. A stub returns `NotImplemented`.
 - **Build.** The key `settings.updates` for real. The dependency `tauri-plugin-updater ~2.14.1`, with no permission for the webview. **No `plugins.updater` in `tauri.conf.json`** (section 3): the plugin is not registered, and the status says that the build is not configured. Each command of 4.2 and the event.
-- **Owns.** `src-tauri/Cargo.toml`, `Cargo.lock`, `lib.rs`, `update/mod.rs` (the types), `model/**`, `src/bindings/**`, `command_list.rs`, `commands.rs`, `commands/update.rs`, `commands/data.rs` (the stub of `delete_database_copies`), `events.rs`, `state.rs` (`UpdateHold`), `store/settings.rs`, `store/mod.rs` (the module line), the signatures in `hub/mod.rs`, `hub/actor.rs`, `process/manager.rs` and `process/platform*`, `src/core/**`, `src/state/**`, `src/features/members/memberText.ts` (the text of the hold).
+- **Owns.** `src-tauri/Cargo.toml`, `Cargo.lock`, `lib.rs`, `update/mod.rs` (the types), `model/**`, `src/bindings/**`, `command_list.rs`, `commands.rs`, `commands/update.rs`, `commands/data.rs` (the stub of `delete_database_copies`), `events.rs`, `state.rs` (`UpdateHold`), `store/settings.rs`, `store/mod.rs` (the module line), the signatures in `hub/mod.rs`, `hub/actor.rs`, `process/manager.rs` and `process/platform*`, `src/core/**`, `src/state/**`, `src/features/members/memberText.ts` (the text of the hold). Built in PR #537, which also made: the module lines and the empty files `update/source.rs` and `update/place.rs`, the stub file `store/copy.rs`, `UpdateHold` in the test apps of `tests/ipc.rs` and `tests/agent_view.rs`, the stub lists of `tests/m1_scenario.rs`, and the action `deleteDatabaseCopies` of the UI state.
 - **Acceptance.** `pnpm check` and `pnpm bundle` pass, and CI on each system. The app sends no request. A test proves that `capabilities/` has no updater permission.
 - **Wave 1, size M. Live: no.**
 
@@ -904,7 +944,9 @@ These are drafts. They are not on GitHub. Common rules for each issue:
 - **Goal.** Section 8.
 - **Read first.** Sections 7.5 and 8; `docs/design-m4.md`, sections 8.3 and 9; the module documentation of `store/mod.rs`.
 - **Build.** `store/copy.rs` and its call in `Store::open_with_clock` before the migrator; the key `app.lastStartedVersion` at `core://ready`; the startup error; the removal rules of 8.3; `delete_database_copies`; `DataInfo.copies` in `get_data_info`; the list, the size and "Delete" in the group "Data"; the order in Delete room.
-- **Owns.** `store/copy.rs`, `store/mod.rs`, `error.rs`, `commands/data.rs`, `state.rs` (the key at ready), `src/features/settings/DataGroup.tsx` and its test, the text of the Delete room dialog.
+- **Owns.** `store/copy.rs`, `store/mod.rs`, `error.rs`, `commands/data.rs`, `state.rs` (the key at ready), `src/features/settings/DataGroup.tsx` and its test, the text of the Delete room dialog, `src/App.tsx` (one line: the prop `onDeleteCopies: actions.deleteDatabaseCopies` of `DataGroup`), and `tests/m1_scenario.rs` (only `STUBS_UPD_U2`: make it `&[]`).
+- **Ready from U1.** `CoreActions.deleteDatabaseCopies` calls the command and then reads `dataInfo` again, also after an error, so U2 does not edit `src/state/**`. The stub test of `delete_database_copies` is only in `store/copy.rs` (`each_function_is_a_stub_until_u2`): replace it with the tests of 12.1. `tests/ipc.rs` expects only `startup` from `delete_database_copies` when the start failed, so U2 does not edit it. `get_data_info` gives `copies: []` until U2 fills it from `list_copies`.
+- **Order.** U7 also owns `src/App.tsx`. U2 merges before U7 starts, or U7 merges `develop` after U2 and keeps the line.
 - **Acceptance.** The tests of `store/copy.rs` in 12.1, with the case of migration 1 of 2. A test with the database of the migrations of `v0.1.0` and one added test migration. A full disk is simulated with an error of the copy step. The file is private on Windows too.
 - **Wave 2, size M, high risk. Live: no.**
 
@@ -913,6 +955,7 @@ These are drafts. They are not on GitHub. Common rules for each issue:
 - **Goal.** Sections 3, 5.3 and 6, and the test server.
 - **Read first.** Sections 2, 3, 6 and 12.2; the source of `tauri-plugin-updater` 2.14.1 (`updater.rs`); `update.rs` of `vibe-code`; the result of S1.
 - **Build.** `update/source.rs` with the time and size limits and the endpoint variable; `update/place.rs` with the checks of section 6.1 as S1 chose them; `platform::can_write` and `platform::start_app_image`; `tests/update_server.rs`.
+- **Ready from U1.** `update/mod.rs` declares `pub mod place;` and `pub mod source;`, so U3 does not edit it (U5 owns it). U3 gives `source::plugin()` (section 4, "Who registers the plugin"); U5 adds the line in `lib.rs`. Copy the rule of the test `update::tests::only_the_source_names_the_updater_plugin` into `tests/architecture.rs`; U5 deletes the test in `update/mod.rs`. The plugin has the features `rustls-tls` and `system-proxy`, not `zip` (section 10.1 ships bare files); change that only with a reason in the PR. By the feature unification, `system-proxy` also applies to the `reqwest` of the tests: a test that sends to a local server sets `no_proxy` on its own client.
 - **Owns.** `update/source.rs`, `update/place.rs`, `process/platform.rs`, `process/platform/unix.rs`, `process/platform/windows.rs` (the functions of this issue), `tests/update_server.rs`, `tests/architecture.rs`, `Cargo.toml` and `Cargo.lock` (the dev-dependency `minisign`).
 - **Acceptance.** Each case of 12.2 and each row of section 6. A test of `start_app_image` with a stand-in program: no variable of the image and no descriptor from 3 up reaches it. A test that the checks of section 6.1 change no file of a bundle. `unsafe` only in `process/platform*`. If S1 failed, the macOS rows give `OpenPage`.
 - **Wave 2, size M, high risk. Live: no.**
@@ -922,7 +965,8 @@ These are drafts. They are not on GitHub. Common rules for each issue:
 - **Goal.** Section 7.1.
 - **Read first.** Section 7.1; `docs/design-m2.md`, sections 5.5, 5.6 and 6.2; `docs/design-m4.md`, section 7.4; `docs/design-m5.md`, sections 4.3 and 16.
 - **Build.** The flag, the answer with the `in_turn` rows, the rule in `claim_gate`, the claim of urgent messages, the refusals of the paths of 7.1, the gate time limit during the hold, the wake at "off", `recover` for the new reason, and the supervisor side of the new reason.
-- **Owns.** `hub/actor.rs`, `hub/guardrails.rs`, `hub/members.rs`, `hub/lifecycle.rs`, `hub/control.rs`, `hub/moderation.rs` (the time limit), `hub/mod.rs`, `commands/context.rs` and `commands/members.rs` (the refusals), `bus_mcp/**` (the refusal of the two moderator tools), `supervisor/machine/**` (only where a match on `HoldReason` needs it), `tests/hub_property.rs`.
+- **Ready from U1.** The arm `SetUpdateHold` in `hub/actor.rs` answers `NotImplemented`, and `hold_claim` has `AppUpdate` with no action. Empty `STUBS_UPD_U4` in `tests/m1_scenario.rs`. The test apps manage an `UpdateHold`, so a command can read `State<'_, UpdateHold>` with no edit of `tests/ipc.rs`. Section 7.1 says which commands read the flag and which paths the hub refuses by its own flag: Start room, Resume room and Add agent are refused in the hub, not in `commands/lifecycle.rs` or `commands/rooms.rs`.
+- **Owns.** `tests/m1_scenario.rs` (only `STUBS_UPD_U4`), `hub/actor.rs`, `hub/guardrails.rs`, `hub/members.rs`, `hub/lifecycle.rs`, `hub/control.rs`, `hub/moderation.rs` (the time limit), `hub/mod.rs`, `commands/context.rs` and `commands/members.rs` (the refusals), `bus_mcp/**` (the refusal of the two moderator tools), `supervisor/machine/**` (only where a match on `HoldReason` needs it), `tests/hub_property.rs`.
 - **Acceptance.** The hold tests of 12.1. A moderator with a gate item is held too. The state machine tests with 200 000 cases pass one time locally.
 - **Wave 2, size M, high risk. Live: no.**
 
@@ -931,7 +975,12 @@ These are drafts. They are not on GitHub. Common rules for each issue:
 - **Goal.** Sections 5.1, 5.2, 6.4, 7.2, 7.3 and 7.4.
 - **Read first.** Sections 4 to 7; `docs/design.md`, sections 4.4 and 4.5; `instance.rs`; `lib.rs`; `process/watchdog.rs`.
 - **Build.** `UpdateService`, `record.rs`, the real `AppLife`, the stop of remote access with the reason "update" before `Core::shutdown` and the remote rule of section 7.6 (the phone issues 1.1 and 2.1 give `RemoteService`; until they merge, a stand-in that is always off), `end_watchdog` and the check for live recorded children, the wait for the lock, the restart of each package by the rules of 6.4, the window to the front, the flush of the log on Windows, `AICHATROOMS_UPDATE_NOW` in debug builds only.
-- **Owns.** `update/mod.rs`, `update/record.rs`, `commands/update.rs`, `lib.rs`, `state.rs`, `instance.rs`, `process/manager.rs`, `process/watchdog.rs` (`end_watchdog`), `tests/update_service.rs`.
+- **Owns.** `update/mod.rs`, `update/record.rs`, `commands/update.rs`, `lib.rs`, `state.rs`, `instance.rs`, `process/manager.rs`, `process/watchdog.rs` (`end_watchdog`), `tests/update_service.rs`, `tests/ipc.rs` (the update tests), `tests/process_cleanup.rs` (remove `UPDATER_STUB_U5`), `tests/m1_scenario.rs` (only `STUBS_UPD_U5`).
+- **Notes from the review of U1 (PR #537).**
+  - The service holds a lock for each write of `settings.updates`: `set_update_settings` and `skip_update`. Read, change and write under that lock, and emit the state of the service, not an `idle` status. Today `set_update_settings` reads and writes in two store calls and emits `UpdateStatus::idle`: two fast clicks can emit in the other order, and after U5 an idle status would clear an offer in the UI.
+  - `skip_update(version)` accepts only the version of the current offer. Refuse each other version.
+  - `get_update_status` gives the status from the memory of the service, and never fails.
+  - The IPC tests `each_command_rejects_with_startup_when_the_startup_failed` and `only_the_main_window_can_call_an_app_command` call each update command with valid arguments (`UPDATE_COMMANDS_WITHOUT_CORE`). When `open_release_page` and `check_for_update` are real, these tests must not open a browser or send a request: give the test app a stand-in, as `Reveal` does for the opener. Then change `assert_update_answer_without_core` and `the_update_commands_give_the_status_the_switch_and_the_stubs`: they expect `internal` from each stub.
 - **Acceptance.** The service, order, restart-process and record tests of 12.1. With the switch off, a test counts zero requests at the server of U3. A cancel works in each state that permits it. No path leaves the hold on without an install.
 - **Wave 3, size L, high risk. Live: no.** For a smaller first version, "Restart when they finish" (rows 9, 11 and 12) can be a PR of its own.
 
@@ -949,7 +998,8 @@ These are drafts. They are not on GitHub. Common rules for each issue:
 - **Goal.** Section 9.
 - **Read first.** Sections 4.1, 4.2, 5.2 and 9; `docs/design-m4.md`, section 14.
 - **Build.** The sidebar line, the dialog with the remote rows and "Update the phone app too", the group "Updates", the result line, and the page of `Installing` and `Broken`.
-- **Owns.** `src/features/update/**`, `src/features/settings/UpdatesGroup.tsx`, `SettingsPage.tsx` (one group), `src/features/sidebar/**` (one line), `src/App.tsx`.
+- **Owns.** `src/features/update/**`, `src/features/settings/UpdatesGroup.tsx`, `SettingsPage.tsx` (one group), `src/features/sidebar/**` (one line), `src/App.tsx` (keep the line of U2), `src/state/controller.ts` (only the reads below).
+- **Ready from U1.** `UiState.update`, `onUpdateChanged` and the wrappers of `src/core/commands.ts`. The controller reads `get_update_status` one time, after `app_info`. **Add the read to `resync` and `reload`** too: after a failed read `state.update` stays `null` until the next event, and a build with no `plugins.updater` sends no event.
 - **Acceptance.** Each row of 9.2 has a test. Keyboard and focus work as in the other dialogs. No inline style, no `window.confirm`. `pnpm bundle` passes.
 - **Wave 3, size M. Live: no.**
 
