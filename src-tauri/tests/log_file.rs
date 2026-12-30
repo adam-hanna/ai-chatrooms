@@ -320,6 +320,10 @@ fn a_second_copy_writes_no_file() {
     // come after the arms of a second copy.
     assert!(at("UpdateAtStart::lock_wait(") < claim);
     assert!(failed < at("UpdateAtStart::under_lock("));
+    // The hub of the start gets the facts of the last install (issue #585):
+    // its "after an update" start comes from the record that `under_lock`
+    // read, not from a fixed value.
+    assert!(at("UpdateAtStart::under_lock(") < at(".with_hub_start(update_start.hub_start())"));
     // Both arms of a second copy end the start.
     for arm in [&body[focused..not_focused], &body[not_focused..failed]] {
         assert!(arm.contains("return"), "{arm}");
