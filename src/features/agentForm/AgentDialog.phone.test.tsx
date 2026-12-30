@@ -224,7 +224,11 @@ test("a save that fails after the dialog went gives a notice that names the agen
   render(
     <BackLayersContext.Provider value={stack}>
       <LateFailureContext.Provider
-        value={{ report: (failure) => reports.push(failure), clear: (key) => cleared.push(key) }}
+        value={{
+          report: (failure) => reports.push(failure),
+          clear: (key) => cleared.push(key),
+          succeeded: () => undefined,
+        }}
       >
         <Harness onSubmit={() => save.promise} />
       </LateFailureContext.Provider>
@@ -252,7 +256,11 @@ test("a save that fails while the dialog shows gives no notice", async () => {
   const save = deferred<void>();
   render(
     <LateFailureContext.Provider
-      value={{ report: (failure) => reports.push(failure), clear: () => undefined }}
+      value={{
+        report: (failure) => reports.push(failure),
+        clear: () => undefined,
+        succeeded: () => undefined,
+      }}
     >
       <Harness onSubmit={() => save.promise} />
     </LateFailureContext.Provider>,

@@ -128,6 +128,7 @@ export function AgentDefaultsGroup(props: AgentDefaultsGroupProps): JSX.Element 
         { ...rest, roles: normalRoles(rest.roles), compactThreshold: threshold },
         base.permissionPreset,
       );
+      write.succeeded();
       setStatus("The defaults are saved. They apply to each new agent.");
       setChecked(false);
     } catch (reason: unknown) {

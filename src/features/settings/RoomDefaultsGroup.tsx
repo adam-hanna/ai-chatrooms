@@ -82,6 +82,7 @@ export function RoomDefaultsGroup(props: RoomDefaultsGroupProps): JSX.Element {
     setBusy(true);
     try {
       await props.onSave(found.settings);
+      write.succeeded();
       setStatus("The defaults are saved. They apply to each new room.");
       setChecked(false);
     } catch (reason: unknown) {

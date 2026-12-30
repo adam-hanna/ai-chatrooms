@@ -57,7 +57,10 @@ function SubPageBody(props: { title: string; roomId: string | null }): JSX.Eleme
           setSaving(true);
           setFailed(false);
           new Promise<void>((resolve, reject) => doubleWrites.push({ resolve, reject })).then(
-            () => setSaving(false),
+            () => {
+              setSaving(false);
+              write.succeeded();
+            },
             (reason: unknown) => {
               setSaving(false);
               setFailed(true);

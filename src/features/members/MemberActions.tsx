@@ -275,6 +275,7 @@ export function RemoveControl(props: {
       refocus();
       setStep("idle");
     } else {
+      write.succeeded();
       setDone(true);
     }
   }
@@ -380,6 +381,7 @@ export function DeleteWorktreeControl(props: {
         setRefused(true);
       }
     } else {
+      write.succeeded();
       setRefused(false);
     }
     // The status changed, or it was old: read it again.

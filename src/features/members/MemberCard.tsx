@@ -389,6 +389,7 @@ function MemberErrorPart(props: {
     setFailure(null);
     try {
       const came = await onRetry(member.id);
+      write.succeeded();
       // When the new value already came (the same error again, before the
       // reply), the result is on the screen: do not wait for another value.
       setWaitingOn(came ? null : latest.current);
@@ -503,6 +504,7 @@ function HoldRetry(props: {
     setFailure(null);
     try {
       const came = await onRetry(member.id);
+      write.succeeded();
       setWaitingOn(came ? null : latest.current);
     } catch (reason: unknown) {
       write.failed(reason);

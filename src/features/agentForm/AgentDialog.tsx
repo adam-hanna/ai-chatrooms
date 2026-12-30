@@ -360,6 +360,7 @@ export function AgentDialog(props: AgentDialogProps): JSX.Element {
       await props.onSubmit(() => {
         if (!write.gone()) props.onClose();
       });
+      write.succeeded();
     } catch (reason: unknown) {
       setFailure(firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT));
       write.failed(reason);

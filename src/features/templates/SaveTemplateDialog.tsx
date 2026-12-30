@@ -87,6 +87,7 @@ export function SaveTemplateDialog(props: SaveTemplateDialogProps): JSX.Element 
     setError(null);
     try {
       await props.onSave(name.trim(), replace);
+      write.succeeded();
       // After the limit the user can close the sheet first (the phone).
       if (!write.gone()) props.onClose();
     } catch (reason: unknown) {

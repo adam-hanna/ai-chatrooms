@@ -347,6 +347,46 @@ describe("a write that fails after its page went (review of PR #608, decision 1)
     expect(opened).toBe(closed);
   });
 
+  test("a later write of the item that succeeded wins over a late failure of an older one", async () => {
+    const { stack } = await startApp();
+    await openCard();
+    await leaveAfterTheLimit(stack);
+    vi.useRealTimers();
+    // The user opens the card again, and a second save succeeds.
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Open impl" })));
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    await settle(() => doubleWrites[1]?.resolve());
+    // The first save fails after that: no notice says the opposite.
+    await settle(() => doubleWrites[0]?.reject({ kind: "io", message: "the disk is full" }));
+    expect(screen.queryByText(/The impl was not saved/)).toBeNull();
+  });
+
+  test("an earlier write of the item that succeeded does not hide a later failure", async () => {
+    const { stack } = await startApp();
+    await openCard();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    await settle(() => doubleWrites[0]?.resolve());
+    await leaveAfterTheLimit(stack);
+    await settle(() => doubleWrites[1]?.reject({ kind: "io", message: "the disk is full" }));
+    expect(screen.getByText(/The impl was not saved/)).toBeTruthy();
+  });
+
+  test("a later write of the item that succeeded takes the older failure notice away", async () => {
+    const { stack } = await startApp();
+    await openCard();
+    await leaveAfterTheLimit(stack);
+    vi.useRealTimers();
+    // The user opens the card again and saves; the first save fails while the second runs.
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Open impl" })));
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    await settle(() => stack.back());
+    await settle(() => doubleWrites[0]?.reject({ kind: "io", message: "the disk is full" }));
+    // The second save runs, so the card page waits; the notice of the first shows.
+    expect(screen.getByText(/The impl was not saved/)).toBeTruthy();
+    await settle(() => doubleWrites[1]?.resolve());
+    expect(screen.queryByText(/The impl was not saved/)).toBeNull();
+  });
+
   test("a failure while the page still shows stays in the page", async () => {
     const { stack } = await startApp();
     await openSettingsGroup();

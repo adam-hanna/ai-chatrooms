@@ -319,6 +319,7 @@ function DeleteDialog(props: {
     setError(null);
     try {
       await props.onDelete();
+      write.succeeded();
       // `room://deleted` removes the room view. Until it comes, say so.
       setPhase("deleted");
     } catch (reason: unknown) {

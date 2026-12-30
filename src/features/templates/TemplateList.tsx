@@ -90,6 +90,7 @@ function TemplateRow(props: {
     setError(null);
     try {
       await (action === "use" ? props.onUse(template.id) : props.onDelete(template.id));
+      if (action === "delete") write.succeeded();
       // A sheet that the user opened again after the limit stays (review of PR #608, P1-C).
       if (action === "delete" && write.gone()) return;
       setConfirming(false);

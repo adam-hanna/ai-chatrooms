@@ -464,6 +464,11 @@ export function Wizard(props: WizardProps): JSX.Element {
   const [confirmFullAuto, setConfirmFullAuto] = useState<NewRoom | null>(null);
   // The phone: the room that waits for the answer to `CREATE_ANOTHER_QUESTION`.
   const [askAnother, setAskAnother] = useState<NewRoom | null>(null);
+  // The earlier create answered while the question shows: the reason of the
+  // question is gone, so it closes, and Start acts as a normal Start.
+  useEffect(() => {
+    if (!waiting) setAskAnother(null);
+  }, [waiting]);
   const startButton = useRef<HTMLButtonElement>(null);
   // #593: the Full auto warning above Start, for Enter in a field.
   const fullAutoWarning = useRef<HTMLElement>(null);

@@ -577,6 +577,54 @@ describe("a create of an earlier wizard that still waits (review of PR #608, P1-
     expect(screen.queryByRole("dialog", { name: CREATE_ANOTHER_QUESTION })).toBeNull();
   });
 
+  test("two taps on Start another room send one create", async () => {
+    const onCreate = vi.fn((_spec: NewRoom) => new Promise<void>(() => undefined));
+    renderWizard({ onCreate, createWaiting: true });
+    await settle();
+    await fillToLastStep();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Start" })));
+    const yes = within(screen.getByRole("dialog", { name: CREATE_ANOTHER_QUESTION })).getByRole(
+      "button",
+      { name: "Start another room" },
+    );
+    // Both taps before React renders again.
+    await settle(() => {
+      yes.click();
+      yes.click();
+    });
+    expect(onCreate).toHaveBeenCalledTimes(1);
+  });
+
+  test("the earlier create answers while the question shows: it closes, and Start starts", async () => {
+    const onCreate = vi.fn((_spec: NewRoom) => Promise.resolve());
+    const view = renderWizard({ onCreate, createWaiting: true });
+    await settle();
+    await fillToLastStep();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Start" })));
+    expect(screen.getByRole("dialog", { name: CREATE_ANOTHER_QUESTION })).toBeTruthy();
+    view.rerender(
+      <PageGuardContext.Provider value={null}>
+        <Wizard
+          providers={[READY]}
+          templates={[]}
+          api={view.api}
+          onCreate={view.onCreate}
+          onCancel={vi.fn()}
+          initialView={undefined}
+          folderApi={view.folders}
+          createWaiting={false}
+        />
+      </PageGuardContext.Provider>,
+    );
+    await settle();
+    expect(screen.queryByRole("dialog", { name: CREATE_ANOTHER_QUESTION })).toBeNull();
+    expect(screen.queryByText(CREATE_WAITING_TEXT)).toBeNull();
+    expect(view.onCreate).not.toHaveBeenCalled();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Start" })));
+    expect(screen.queryByRole("dialog", { name: CREATE_ANOTHER_QUESTION })).toBeNull();
+    expect(view.onCreate).toHaveBeenCalledTimes(1);
+  });
+
   test("with no create that waits, Start does not ask", async () => {
     const onCreate = vi.fn(() => Promise.resolve());
     renderWizard({ onCreate, createWaiting: false });

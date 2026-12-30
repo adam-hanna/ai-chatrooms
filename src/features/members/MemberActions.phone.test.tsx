@@ -9,7 +9,12 @@ import type { CapabilityView } from "../../bindings/CapabilityView";
 import { CoreError } from "../../core/errors";
 import { deferred, member } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
-import { PAGE_WRITE_LATE_TEXT, PAGE_WRITE_LIMIT_MS } from "../roomSettings/pageWrite";
+import {
+  type LateFailure,
+  LateFailureContext,
+  PAGE_WRITE_LATE_TEXT,
+  PAGE_WRITE_LIMIT_MS,
+} from "../roomSettings/pageWrite";
 import { ContextActionsPart } from "./ContextControls";
 import { DeleteWorktreeControl, RemoveControl } from "./MemberActions";
 
@@ -170,4 +175,68 @@ test("Compact: after the limit, Compact stays off; a late end keeps a dialog ope
   await settle(() => compact.resolve());
   expect(screen.getByRole("form", { name: "Compact the context of impl" })).toBe(dialog);
   expect(onCompact).toHaveBeenCalledTimes(1);
+});
+
+// Review of PR #608, P3: a late failure of a Remove that the user left does
+// not contradict a later Remove that succeeded (the agent is gone). The
+// context applies the rule of the shell: a failure of a write that started
+// before the last success of the item gives no notice.
+test("Remove: no 'not removed' notice after a later Remove of the same agent succeeded", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const first = deferred<void>();
+  const calls = [() => first.promise, () => Promise.resolve()];
+  const onRemove = vi.fn(() => calls.shift()?.() ?? Promise.resolve());
+  const notices: LateFailure[] = [];
+  const successes = new Map<string, number>();
+  const context = {
+    report(failure: LateFailure) {
+      if ((failure.started ?? 0) < (successes.get(failure.key) ?? 0)) return;
+      notices.push(failure);
+    },
+    clear: () => undefined,
+    succeeded(key: string, started: number) {
+      successes.set(key, started);
+    },
+  };
+  const view = (shown: "first" | "second" | "none") => (
+    <LateFailureContext.Provider value={context}>
+      {shown !== "none" && (
+        <RemoveControl
+          key={shown}
+          member={member("impl")}
+          onRemove={onRemove}
+          onFocusLost={() => undefined}
+        />
+      )}
+    </LateFailureContext.Provider>
+  );
+  const { rerender } = render(view("first"));
+  await settle(() => fireEvent.click(screen.getByRole("button", { name: "Remove impl" })));
+  await settle(() =>
+    fireEvent.click(
+      within(screen.getByRole("group", { name: "Remove impl" })).getByRole("button", {
+        name: "Remove",
+      }),
+    ),
+  );
+  act(() => {
+    vi.advanceTimersByTime(PAGE_WRITE_LIMIT_MS);
+  });
+  // The user leaves the card, and comes back to a new card.
+  rerender(view("none"));
+  rerender(view("second"));
+  await settle(() => fireEvent.click(screen.getByRole("button", { name: "Remove impl" })));
+  await settle(() =>
+    fireEvent.click(
+      within(screen.getByRole("group", { name: "Remove impl" })).getByRole("button", {
+        name: "Remove",
+      }),
+    ),
+  );
+  expect(onRemove).toHaveBeenCalledTimes(2);
+  expect(successes.get("member-remove:impl")).toBeGreaterThan(0);
+  // The agent is gone; the first Remove fails after that.
+  rerender(view("none"));
+  await settle(() => first.reject(new CoreError("not_found", "the member does not exist")));
+  expect(notices).toEqual([]);
 });

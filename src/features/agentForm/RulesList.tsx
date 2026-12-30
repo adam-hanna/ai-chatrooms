@@ -106,6 +106,7 @@ export function RulesList(props: { memberId: string; rules: RulesApi }): JSX.Ele
     setRemoveError(null);
     try {
       await api.current.revokeRule(ruleId);
+      write.succeeded();
     } catch (reason: unknown) {
       setRemoveError(toCoreError(reason));
       write.failed(reason);

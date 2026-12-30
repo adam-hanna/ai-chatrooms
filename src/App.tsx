@@ -668,10 +668,22 @@ function PhoneShell(props: {
       dev.__aichatroomsDevNotice = undefined;
     };
   }, [addLateNotice]);
+  // The number of the last write of each item that succeeded. A failure of
+  // an older write gives no notice: it would say the opposite of the later
+  // write (for example "not removed" for an agent that is gone).
+  const successes = useRef(new Map<string, number>());
   const lateFailures = useMemo(
     () => ({
-      report: addLateNotice,
+      report(notice: LateFailure) {
+        const done = successes.current.get(notice.key);
+        if (done !== undefined && (notice.started ?? 0) < done) return;
+        addLateNotice(notice);
+      },
       clear: (key: string) => dropLateNotices((notice) => notice.key === key),
+      succeeded(key: string, started: number) {
+        if ((successes.current.get(key) ?? 0) < started) successes.current.set(key, started);
+        dropLateNotices((notice) => notice.key === key && (notice.started ?? 0) < started);
+      },
     }),
     [addLateNotice, dropLateNotices],
   );

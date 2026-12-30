@@ -156,6 +156,7 @@ export function ContextActionsPart(
       setFailure({ action, text: error });
       return false;
     }
+    write.succeeded();
     return true;
   }
 

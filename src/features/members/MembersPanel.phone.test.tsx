@@ -243,7 +243,11 @@ test("a late failure of Edit gives a notice with the member ID and the room", as
   const impl = member("impl", { id: "m-impl-7" });
   render(
     <LateFailureContext.Provider
-      value={{ report: (failure) => reports.push(failure), clear: () => undefined }}
+      value={{
+        report: (failure) => reports.push(failure),
+        clear: () => undefined,
+        succeeded: () => undefined,
+      }}
     >
       <SubPageHarness>
         <MembersPanel

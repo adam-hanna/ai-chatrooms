@@ -174,6 +174,7 @@ export function RepoTrustPanel(props: RepoTrustPanelProps): JSX.Element {
     const mine = request.current;
     try {
       const info = await api.setRepoTrust(path, trusted);
+      write.succeeded();
       if (request.current === mine) show(info, true);
     } catch (reason: unknown) {
       if (request.current === mine) setError(toCoreError(reason));

@@ -88,6 +88,7 @@ export function FullAutoSwitch(props: FullAutoSwitchProps): JSX.Element {
     setError(null);
     try {
       await props.onChange(on, expected);
+      write.succeeded();
       setAsking(null);
     } catch (reason: unknown) {
       setError(toCoreError(reason));

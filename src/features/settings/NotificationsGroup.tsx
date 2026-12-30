@@ -91,6 +91,7 @@ export function NotificationsGroup(props: NotificationsGroupProps): JSX.Element 
     setSaveError(null);
     try {
       await props.onSave({ ...props.settings, [key]: on });
+      write.succeeded();
     } catch (reason: unknown) {
       setSaveError(toCoreError(reason));
       write.failed(reason);
