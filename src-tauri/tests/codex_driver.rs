@@ -801,6 +801,119 @@ async fn each_start_and_resume_disables_each_server_and_sends_the_full_settings(
 /// The scenario variables of the fake, and the test of the error.
 type FailCase = (Vec<(&'static str, &'static str)>, fn(&DriverError) -> bool);
 
+/// #431, issue #563 (`docs/design-agent-identity.md`, sections 7.2 and
+/// 7.7): each thread binds its token to the one shared process before
+/// `thread/start`, and the first start check that passes seals the record
+/// of the process. R3: the process gets the loopback names in `NO_PROXY` and
+/// `no_proxy`.
+#[tokio::test]
+async fn each_thread_binds_its_token_to_the_shared_process_and_the_check_seals_it() {
+    let harness = Harness::new(&[]).await;
+    let (mut a, mut a_events) = harness.driver().await;
+    let a_cfg = harness.config();
+    a.start(&a_cfg).await.unwrap();
+    assert!(matches!(
+        a_events.try_recv().unwrap(),
+        DriverEvent::SessionReady { .. }
+    ));
+    let (mut b, mut b_events) = harness.driver().await;
+    let b_cfg = harness.config();
+    b.start(&b_cfg).await.unwrap();
+    assert!(matches!(
+        b_events.try_recv().unwrap(),
+        DriverEvent::SessionReady { .. }
+    ));
+    let server = identity_of(harness.manager_pids()[0]);
+    let a_bound = a_cfg.bus_url.peer().bound().expect("a bind");
+    let b_bound = b_cfg.bus_url.peer().bound().expect("a bind");
+    assert!(
+        Arc::ptr_eq(&a_bound, &b_bound),
+        "one record for the process"
+    );
+    assert_eq!(a_bound.leader(), server);
+    assert!(a_bound.is_sealed());
+    // R3: the shared process has the loopback names.
+    let environment = std::fs::read_to_string(harness.dir.path().join("no_proxy")).unwrap();
+    assert_eq!(environment.trim(), expected_no_proxy(), "R3");
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+/// #431, design 11.1 (review of PR #597, P2-2, M15): the slot of each
+/// thread is bound before the driver writes its `thread/start`.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_bind_comes_before_the_thread_start() {
+    let harness = Harness::new(&[]).await;
+    let cfg = harness.config();
+    let relay = StdinRelay::new(
+        Arc::clone(&harness.manager) as Arc<dyn ProcessSpawner>,
+        &cfg.bus_url,
+        "\"method\":\"thread/start\"",
+    );
+    let (mut ctx, mut events) = harness.context();
+    ctx.spawner = Arc::clone(&relay) as Arc<dyn ProcessSpawner>;
+    let mut driver = harness.factory.create(ctx).await.unwrap();
+    driver.start(&cfg).await.unwrap();
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        DriverEvent::SessionReady { .. }
+    ));
+    assert_eq!(relay.seen(), [true]);
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+/// R3: the line `"<NO_PROXY> <no_proxy>"` that a fake CLI writes when the
+/// user has no value, derived from the system (`<unset>` for a name that
+/// the system does not have apart: on Windows the two names are one
+/// variable, and the shell of the fake sees only `NO_PROXY`).
+fn expected_no_proxy() -> String {
+    let set = ai_chatrooms::drivers::loopback_no_proxy(&AgentEnv::from_vars(BTreeMap::new()));
+    let value_of = |name: &str| {
+        set.iter()
+            .find(|(known, _)| known == name)
+            .map_or_else(|| "<unset>".to_owned(), |(_, value)| value.clone())
+    };
+    format!("{} {}", value_of("NO_PROXY"), value_of("no_proxy"))
+}
+
+/// #431 (`docs/design-agent-identity.md`, section 7.5): a failed bus check
+/// does not seal, and it names the cause and the next step only when the
+/// bus refused a request of the process for this token (the mark).
+#[tokio::test]
+async fn a_failed_bus_check_names_the_cause_only_with_the_mark() {
+    let harness = Harness::new(&[("FAKE_CODEX_MCP", "nobus")]).await;
+    let (mut driver, _events) = harness.driver().await;
+    let cfg = harness.config();
+    let cause = ai_chatrooms::bus_mcp::PEER_REFUSED_CAUSE;
+    let message_of = |error: DriverError| match error {
+        DriverError::StartCheck {
+            check: StartCheck::BusConnection,
+            message,
+        } => message,
+        other => panic!("{other:?}"),
+    };
+    let first = message_of(driver.start(&cfg).await.unwrap_err());
+    assert!(!first.contains(cause), "{first}");
+    let bound = cfg
+        .bus_url
+        .peer()
+        .bound()
+        .expect("the bind before thread/start");
+    assert!(!bound.is_sealed(), "a failed check does not seal");
+    // The bus refused a request of the process for this token. The next
+    // start binds the same record, which keeps the mark.
+    cfg.bus_url.peer().mark_refused();
+    let second = message_of(driver.start(&cfg).await.unwrap_err());
+    assert!(second.ends_with(cause), "{second}");
+    assert_eq!(second.matches(cause).count(), 1);
+    assert!(!second.contains(TOKEN));
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
 #[tokio::test]
 async fn start_fails_closed_for_each_failed_check() {
     let cases: Vec<FailCase> = vec![
@@ -4588,4 +4701,83 @@ async fn a_steer_in_the_stop_window_counts_no_attempt_and_uses_no_restart() {
         driver.shutdown().await.unwrap();
     }
     harness.assert_clean().await;
+}
+
+/// #431 (review of PR #597, P2-2): a spawner that puts a relay in front of
+/// the stdin of the child. For each line with `marker` that the driver
+/// writes, the relay records if the token of `url` is bound, before the
+/// child gets the line. So a bind that comes after the answer of the child
+/// is seen as "not bound". Unix only (a pipe of the test process).
+#[cfg(unix)]
+struct StdinRelay {
+    inner: Arc<dyn ProcessSpawner>,
+    url: BusUrl,
+    marker: &'static str,
+    seen: Arc<std::sync::Mutex<Vec<bool>>>,
+}
+
+#[cfg(unix)]
+impl StdinRelay {
+    fn new(inner: Arc<dyn ProcessSpawner>, url: &BusUrl, marker: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            url: url.clone(),
+            marker,
+            seen: Arc::default(),
+        })
+    }
+
+    /// For each line with the marker so far: the token was bound.
+    fn seen(&self) -> Vec<bool> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl ProcessSpawner for StdinRelay {
+    async fn spawn(&self, spec: ChildSpec) -> Result<ManagedChild, ProcessError> {
+        use std::io::{BufRead as _, Write as _};
+        let ManagedChild {
+            stdin,
+            stdout,
+            stderr,
+            control,
+        } = self.inner.spawn(spec).await?;
+        let mut real = std::fs::File::from(stdin.into_owned_fd().unwrap());
+        let (reader, writer) = std::io::pipe().unwrap();
+        let stdin = tokio::process::ChildStdin::from_std(std::process::ChildStdin::from(
+            std::os::fd::OwnedFd::from(writer),
+        ))
+        .unwrap();
+        let (url, marker, seen) = (self.url.clone(), self.marker, Arc::clone(&self.seen));
+        std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(reader);
+            let mut line = Vec::new();
+            while matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+                if String::from_utf8_lossy(&line).contains(marker) {
+                    seen.lock().unwrap().push(url.peer().bound().is_some());
+                }
+                // The fd of tokio can be in the non-blocking mode.
+                let mut rest = &line[..];
+                while !rest.is_empty() {
+                    match real.write(rest) {
+                        Ok(0) => return,
+                        Ok(n) => rest = &rest[n..],
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(_) => return,
+                    }
+                }
+                line.clear();
+            }
+        });
+        Ok(ManagedChild {
+            stdin,
+            stdout,
+            stderr,
+            control,
+        })
+    }
 }
