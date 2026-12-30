@@ -461,11 +461,17 @@ export function sampleFolders(path: string | null): FolderPage {
     };
   }
   const parent = path === inRoot ? null : path.slice(0, path.lastIndexOf("/"));
+  // The page of the home folder looks into none of its folders (design-phone 15).
+  const home = path === "/home/demo";
   return {
     path,
     parent,
-    folders: (FOLDERS[path] ?? []).map((name) => item(name, `${path}/${name}`)),
+    folders: (FOLDERS[path] ?? []).map((name) => {
+      const folder = item(name, `${path}/${name}`);
+      return home ? { ...folder, isGitRepo: false } : folder;
+    }),
     more: false,
+    isGitRepo: GIT_FOLDERS.has(path),
   };
 }
 

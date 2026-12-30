@@ -19,6 +19,7 @@ import type { WizardApi } from "./api";
 import { MORE_FOLDERS_TEXT, ROOTS_TITLE } from "./FolderBrowser";
 import type { FolderApi } from "./folderApi";
 import {
+  CREATE_WAITING_TEXT,
   KEYBOARD_DELAY_MS,
   PHONE_STEP_NAMES,
   PHONE_STEPS,
@@ -118,6 +119,7 @@ const PARSER: FolderPage = {
   parent: "/home/demo",
   folders: [],
   more: true,
+  isGitRepo: true,
 };
 
 function folderApi(
@@ -143,6 +145,7 @@ function renderWizard(
         onCancel={vi.fn()}
         initialView={props.initialView}
         folderApi={folders}
+        createWaiting={props.createWaiting}
       />
     </PageGuardContext.Provider>,
   );
@@ -192,22 +195,27 @@ describe("the steps", () => {
   test("one step shows at a time, with Back and Next at the bottom", async () => {
     renderWizard();
     await settle();
-    expect(shownSteps()).toEqual(["1. Room"]);
+    expect(shownSteps()).toEqual(["Room"]);
     expect(screen.getByText(`Step 1 of ${PHONE_STEPS.length - 1}: Room`)).toBeTruthy();
+    // One number for one step: the headings of the steps have no number
+    // (review of PR #608, P3 5).
+    for (const heading of screen.getAllByRole("heading", { level: 2, hidden: true })) {
+      expect(heading.textContent ?? "").not.toMatch(/^\d/);
+    }
     // The page bar of the shell cancels: no Cancel, and no Start before the last step.
     expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Start" })).toBeNull();
 
     await next();
-    expect(shownSteps()).toEqual(["2. Moderator"]);
+    expect(shownSteps()).toEqual(["Moderator"]);
     // The heading of the new step takes the focus and scrolls into view.
-    const heading = within(step("2. Moderator")).getByRole("heading", { level: 2 });
+    const heading = within(step("Moderator")).getByRole("heading", { level: 2 });
     expect(document.activeElement).toBe(heading);
     expect(scrolled).toContain(heading);
 
     await next();
     await next();
-    expect(shownSteps()).toEqual(["4. Guardrails"]);
+    expect(shownSteps()).toEqual(["Guardrails"]);
     // The last step shows the guardrails open, and Start.
     expect(field("Turn budget")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Start" })).toBeTruthy();
@@ -216,7 +224,7 @@ describe("the steps", () => {
     await settle(() =>
       fireEvent.click(screen.getByRole("button", { name: `Back to ${PHONE_STEP_NAMES.agents}` })),
     );
-    expect(shownSteps()).toEqual(["3. Agents"]);
+    expect(shownSteps()).toEqual(["Agents"]);
   });
 
   test("a value stays when the user moves between the steps", async () => {
@@ -241,7 +249,7 @@ describe("the steps", () => {
     const menu = screen.getByRole("dialog", { name: "Pair" });
     await settle(() => fireEvent.click(within(menu).getByRole("button", { name: "Use" })));
     expect(api.getTemplate).toHaveBeenCalledWith("t1");
-    expect(shownSteps()).toEqual(["1. Room"]);
+    expect(shownSteps()).toEqual(["Room"]);
     expect(field("Room name").value).toBe("From template");
     expect(screen.queryByRole("dialog")).toBeNull();
   });
@@ -252,7 +260,7 @@ describe("the steps", () => {
     await goToLastStep();
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Start" })));
     expect(onCreate).not.toHaveBeenCalled();
-    expect(shownSteps()).toEqual(["1. Room"]);
+    expect(shownSteps()).toEqual(["Room"]);
     expect(screen.getByText("Correct these fields:")).toBeTruthy();
   });
 });
@@ -265,7 +273,7 @@ describe("the keyboard of the phone", () => {
     act(() => name.focus());
     await settle(() => fireEvent.keyDown(name, { key: "Enter" }));
     expect(document.activeElement).toBe(screen.getByRole("button", { name: /^Next/ }));
-    expect(shownSteps()).toEqual(["1. Room"]);
+    expect(shownSteps()).toEqual(["Room"]);
     expect(onCreate).not.toHaveBeenCalled();
   });
 
@@ -294,7 +302,7 @@ describe("the keyboard of the phone", () => {
     await settle();
     const checked: string[] = [];
     for (const name of PHONE_STEPS.slice(1)) {
-      const region = step(`${PHONE_STEPS.indexOf(name)}. ${PHONE_STEP_NAMES[name]}`);
+      const region = step(PHONE_STEP_NAMES[name]);
       const fields = within(region).queryAllByRole("textbox");
       const target = fields[0] ?? within(region).queryAllByRole("spinbutton")[0];
       if (target !== undefined) {
@@ -345,12 +353,18 @@ describe("the folder browser", () => {
     expect(folders.listFolders).toHaveBeenLastCalledWith({ path: "/home/demo" });
     // The full path is text, not a hover title.
     expect(within(sheet).getByText("/home/demo")).toBeTruthy();
+    // The page of the home folder has no mark of its own.
+    expect(sheet.querySelector(".folder-browser-page-git")).toBeNull();
     expect(within(sheet).getByRole("button", { name: `Up to ${ROOTS_TITLE}` })).toBeTruthy();
     await settle(() =>
       fireEvent.click(within(sheet).getByRole("button", { name: "parser Git repository" })),
     );
     expect(within(sheet).getByText(MORE_FOLDERS_TEXT)).toBeTruthy();
     expect(within(sheet).getByText("This folder has no folders.")).toBeTruthy();
+    // The mark of the folder that shows (`FolderPage.isGitRepo`).
+    expect(
+      within(sheet).getByText("Git repository").closest(".folder-browser-page-git"),
+    ).not.toBeNull();
     await settle(() =>
       fireEvent.click(within(sheet).getByRole("button", { name: "Up one folder" })),
     );
@@ -385,6 +399,51 @@ describe("the folder browser", () => {
     const sheet = screen.getByRole("dialog", { name: "Choose a folder" });
     expect(within(sheet).queryByRole("alert")).toBeNull();
     expect(within(sheet).getByText(ROOTS_TITLE)).toBeTruthy();
+  });
+
+  test("starts at the path of the field, and Use this folder takes the folder that shows", async () => {
+    // Review of PR #608, P3 6 (mutation X9): not the start path.
+    const { folders } = renderWizard();
+    await settle();
+    fireEvent.change(field("Repository path"), { target: { value: "/home/demo" } });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Choose a folder" })));
+    expect(folders.listFolders).toHaveBeenLastCalledWith({ path: "/home/demo" });
+    const sheet = screen.getByRole("dialog", { name: "Choose a folder" });
+    await settle(() =>
+      fireEvent.click(within(sheet).getByRole("button", { name: "parser Git repository" })),
+    );
+    await settle(() =>
+      fireEvent.click(within(sheet).getByRole("button", { name: "Use this folder" })),
+    );
+    expect(field("Repository path").value).toBe("/home/demo/parser");
+  });
+
+  test("a name or a path with an invisible character shows it as [U+XXXX]", async () => {
+    // Review of PR #608, P3 8: the function of the approvals tray.
+    const odd: FolderPage = {
+      path: "/home/demo/a\u202Eb",
+      parent: "/home/demo",
+      folders: [{ name: "x\u200By", path: "/home/demo/a\u202Eb/x\u200By", isGitRepo: false }],
+      more: false,
+    };
+    const folders = folderApi((path) =>
+      Promise.resolve(
+        path === null ? ROOTS : path === odd.path ? odd : { ...PARSER, path, parent: odd.path },
+      ),
+    );
+    renderWizard({ folders });
+    await settle();
+    fireEvent.change(field("Repository path"), { target: { value: odd.path ?? "" } });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Choose a folder" })));
+    const sheet = screen.getByRole("dialog", { name: "Choose a folder" });
+    expect(within(sheet).getByText("/home/demo/a[U+202E]b")).toBeTruthy();
+    const item = within(sheet).getByRole("button", { name: "x[U+200B]y" });
+    // The path that the field gets is the real path.
+    await settle(() => fireEvent.click(item));
+    await settle(() =>
+      fireEvent.click(within(sheet).getByRole("button", { name: "Use this folder" })),
+    );
+    expect(field("Repository path").value).toBe("/home/demo/a\u202Eb/x\u200By");
   });
 
   test("a refusal of the core shows its sentence, with Try again", async () => {
@@ -454,5 +513,49 @@ describe("Back while Start runs", () => {
     // The form stays locked: no second create.
     expect(screen.getByRole("button", { name: "Starting…" })).toHaveProperty("disabled", true);
     await settle(() => create.resolve());
+  });
+});
+
+describe("a create of an earlier wizard that still waits (review of PR #608, P1-A)", () => {
+  test("the wizard says so, and Start and Enter do not create", async () => {
+    const onCreate = vi.fn(() => Promise.resolve());
+    const view = renderWizard({ onCreate, createWaiting: true });
+    await settle();
+    expect(screen.getByText(CREATE_WAITING_TEXT).getAttribute("role")).toBe("status");
+    fireEvent.change(field("Room name"), { target: { value: "Parser" } });
+    fireEvent.change(field("Repository path"), { target: { value: "/work/app" } });
+    await settle(() => fireEvent.blur(field("Repository path")));
+    await next();
+    await next();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Add agent" })));
+    const box = screen.getByRole("dialog", { name: "Add agent" });
+    fireEvent.change(within(box).getByLabelText("Name"), { target: { value: "dev" } });
+    fireEvent.change(within(box).getByLabelText("Prompt"), { target: { value: "Build it." } });
+    await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Add agent" })));
+    await next();
+    const start = screen.getByRole("button", { name: "Start" });
+    expect(start).toHaveProperty("disabled", true);
+    const form = start.closest("form");
+    if (form === null) throw new Error("no form");
+    await settle(() => fireEvent.submit(form));
+    expect(onCreate).not.toHaveBeenCalled();
+    // The create ends: Start works.
+    view.rerender(
+      <PageGuardContext.Provider value={null}>
+        <Wizard
+          providers={[READY]}
+          templates={[]}
+          api={view.api}
+          onCreate={onCreate}
+          onCancel={vi.fn()}
+          initialView={undefined}
+          folderApi={view.folders}
+          createWaiting={false}
+        />
+      </PageGuardContext.Provider>,
+    );
+    expect(screen.queryByText(CREATE_WAITING_TEXT)).toBeNull();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Start" })));
+    expect(onCreate).toHaveBeenCalledTimes(1);
   });
 });

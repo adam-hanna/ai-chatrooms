@@ -9,9 +9,11 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { App } from "./App";
 import { FakeAgentCore } from "./features/agentView/testing";
+import roomPhoneCss from "./features/room/room.phone.css?raw";
 import { resetSeen } from "./features/room/testDoubles";
 import { BackLayersContext } from "./features/roomSettings/Modal";
 import { PAGE_WRITE_LATE_TEXT, PAGE_WRITE_LIMIT_MS } from "./features/roomSettings/pageWrite";
+import { ROOM_SETTINGS_REASON } from "./features/roomSettings/RoomSettings";
 import { DOUBLE_SAVE_REASON, doubleWrites } from "./features/roomSettings/subPage.testing";
 import { createBackStack } from "./phone/nav";
 import { type CommandName, FakeCore, INFO } from "./state/fakeCore";
@@ -206,15 +208,21 @@ describe("the sub page", () => {
     expect(screen.getByRole("navigation", { name: "Rooms" })).toBeTruthy();
   });
 
-  test("the card of an agent goes when the page under it shows another view", async () => {
+  test("a delete of the last room closes the card and the room page: the empty list shows", async () => {
     const { core, stack } = await startApp();
     await openCard();
-    // The last room goes: the page under the card shows the wizard.
+    // The last room goes. The reducer turns the view to the wizard; the
+    // phone shows the empty list with the notice of the delete (review of
+    // PR #608, decision 2).
     await settle(() => core.emit({ name: "room://deleted", payload: { roomId: ROOM_ID } }));
     await settle();
-    expect(stack.depth()).toBe(1);
+    expect(stack.depth()).toBe(0);
     expect(screen.queryByRole("heading", { name: "impl", level: 1 })).toBeNull();
     expect(screen.queryByTestId("sub-body")).toBeNull();
+    expect(screen.queryByRole("heading", { name: "New room", level: 1 })).toBeNull();
+    const list = screen.getByRole("navigation", { name: "Rooms" });
+    expect(list.textContent).toContain("No rooms yet.");
+    expect(document.body.textContent).toContain("Review loop");
   });
 
   test("under the approvals page it stays mounted and inert, with its write", async () => {
@@ -235,5 +243,121 @@ describe("the sub page", () => {
     await settle(() => stack.back());
     heading("impl");
     expect(card.hasAttribute("inert")).toBe(false);
+  });
+});
+
+describe("a write that fails after its page went (review of PR #608, decision 1)", () => {
+  async function leaveAfterTheLimit(stack: ReturnType<typeof createBackStack>): Promise<void> {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    await settle(() => vi.advanceTimersByTime(PAGE_WRITE_LIMIT_MS));
+    await settle(() => stack.back());
+    expect(screen.queryByTestId("sub-body")).toBeNull();
+  }
+
+  test("gives one notice of the shell that names the item; OK closes it", async () => {
+    const { stack } = await startApp();
+    await openSettingsGroup();
+    await leaveAfterTheLimit(stack);
+    await settle(() => doubleWrites[0]?.reject({ kind: "io", message: "the disk is full" }));
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toContain("The Double group was not saved: ");
+    expect(alert.textContent).toContain("the disk is full");
+    // No room: no Open.
+    expect(within(alert).queryByRole("button", { name: "Open" })).toBeNull();
+    await settle(() => fireEvent.click(within(alert).getByRole("button", { name: "OK" })));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("a new write of the item takes its notice away", async () => {
+    const { stack } = await startApp();
+    await openSettingsGroup();
+    await leaveAfterTheLimit(stack);
+    await settle(() => doubleWrites[0]?.reject({ kind: "io", message: "the disk is full" }));
+    expect(screen.getByRole("alert")).toBeTruthy();
+    vi.useRealTimers();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Open Double group" })));
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  test("the notice of an item of a room has Open, and goes with its room", async () => {
+    const { core, stack } = await startApp([summary(), summary({ id: "room-2", name: "Second" })]);
+    await openCard();
+    await leaveAfterTheLimit(stack);
+    await settle(() => doubleWrites[0]?.reject({ kind: "io", message: "the disk is full" }));
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toContain("The impl was not saved: ");
+    expect(within(alert).getByRole("button", { name: "Open" })).toBeTruthy();
+    await settle(() => core.emit({ name: "room://deleted", payload: { roomId: ROOM_ID } }));
+    await settle();
+    expect(screen.queryByText(/The impl was not saved/)).toBeNull();
+  });
+
+  test("a failure while the page still shows stays in the page", async () => {
+    const { stack } = await startApp();
+    await openSettingsGroup();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    await settle(() => doubleWrites[0]?.reject({ kind: "io", message: "the disk is full" }));
+    expect(screen.getByRole("alert").textContent).toBe("The double failed in its page.");
+    expect(stack.depth()).toBe(2);
+  });
+});
+
+describe("the room settings (review of PR #608, decision 3)", () => {
+  async function openRoomSettings(): Promise<HTMLElement> {
+    await settle(() =>
+      fireEvent.click(
+        within(screen.getByRole("navigation", { name: "Rooms" })).getByRole("button", {
+          name: /^Review loop/,
+        }),
+      ),
+    );
+    (await settledScreen()).getByRole("heading", { name: "Review loop", level: 1 });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Menu" })));
+    const opener = screen.getByRole("button", { name: "Room settings" });
+    act(() => opener.focus());
+    await settle(() => fireEvent.click(opener));
+    return opener;
+  }
+
+  test("open as a sub page of the room, a page of forms; Back gives the focus back", async () => {
+    const { stack } = await startApp();
+    const opener = await openRoomSettings();
+    expect(stack.depth()).toBe(2);
+    const title = heading("Room settings");
+    expect(document.activeElement).toBe(title);
+    const slot = slotOf(title);
+    expect(slot.classList).toContain("phone-slot-page");
+    expect(within(slot).getByLabelText("Brief")).toBeTruthy();
+    expect(within(slot).getByRole("checkbox", { name: "Full auto for every agent" })).toBeTruthy();
+    // The menu of the room under it does not hold the form.
+    expect(slotOf(opener).querySelector(".room-settings")).toBeNull();
+    // The page scrolls as a whole: the box of the menu form has no height
+    // limit in a sub page (jsdom applies no CSS; room.phone.css).
+    const box = slot.querySelector(".phone-sub > .room-settings-slot");
+    expect(box).not.toBeNull();
+    const plain = roomPhoneCss.replace(/\/\*[\s\S]*?\*\//g, "");
+    const rule =
+      /\[data-form="phone"\] \.phone-sub > \.room-settings-slot \{([^}]*)\}/.exec(plain)?.[1] ?? "";
+    expect(rule).toMatch(/max-height:\s*none/);
+    expect(rule).toMatch(/overflow:\s*visible/);
+    await settle(() => stack.back());
+    expect(stack.depth()).toBe(1);
+    expect(document.activeElement).toBe(opener);
+  });
+
+  test("a save holds the sub page with its reason, and closes it when it ends", async () => {
+    const { core, stack } = await startApp();
+    await openRoomSettings();
+    const slot = slotOf(heading("Room settings"));
+    fireEvent.change(within(slot).getByLabelText("Brief"), { target: { value: "A new brief." } });
+    await settle(() => fireEvent.click(within(slot).getByRole("button", { name: "Save" })));
+    await settle(() => stack.back());
+    expect(stack.depth()).toBe(2);
+    expect(screen.getByText(ROOM_SETTINGS_REASON)).toBeTruthy();
+    await settle(() => core.resolve("updateRoom", summary({ brief: "A new brief." })));
+    expect(stack.depth()).toBe(1);
+    expect(screen.queryByRole("heading", { name: "Room settings", level: 1 })).toBeNull();
   });
 });

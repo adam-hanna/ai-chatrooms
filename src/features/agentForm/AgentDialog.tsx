@@ -245,7 +245,12 @@ export function AgentDialog(props: AgentDialogProps): JSX.Element {
   const keep = useRef<HTMLButtonElement>(null);
   const [busy, setBusy] = useState(false);
   const running = useRef(false);
-  const write = usePageWrite(busy, AGENT_DIALOG_REASON);
+  // The name of the item for the notice of a failure after the dialog went.
+  const itemName = (props.kind === "agent" ? props.form.value.name : props.value.name).trim();
+  const write = usePageWrite(busy, AGENT_DIALOG_REASON, {
+    key: `agent-dialog:${props.title}:${itemName}`,
+    what: `${props.failurePrefix?.replace(/:\s*$/, "") ?? `${props.title}: the change was not saved`}${itemName.length > 0 ? ` (${itemName})` : ""}`,
+  });
   // The writes of the parts of the dialog (`useDialogWrite`).
   const [partWrites, setPartWrites] = useState(0);
   const partWrite = useMemo(
@@ -301,9 +306,17 @@ export function AgentDialog(props: AgentDialogProps): JSX.Element {
     wasAsking.current = asking;
   }, [asking]);
 
-  /** Cancel and Escape. */
+  /**
+   * Cancel and Escape. They wait while a write holds the dialog. After the
+   * time limit of the write (the phone), they close it at once: the fields
+   * stay locked, and the write goes on (review of PR #608, P1-B).
+   */
   function requestClose(): void {
-    if (busy || running.current || partWrites > 0) return;
+    if (holding || (running.current && !write.late)) return;
+    if (write.late) {
+      props.onClose();
+      return;
+    }
     if (asking) {
       // Escape while the question shows: keep editing.
       setAsking(false);
@@ -335,6 +348,7 @@ export function AgentDialog(props: AgentDialogProps): JSX.Element {
       await props.onSubmit();
     } catch (reason: unknown) {
       setFailure(firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT));
+      write.failed(reason);
     } finally {
       running.current = false;
       setBusy(false);
@@ -440,7 +454,13 @@ export function AgentDialog(props: AgentDialogProps): JSX.Element {
               >
                 {busy ? busyLabel(submitLabel) : submitLabel}
               </button>
-              <button type="button" ref={cancel} aria-disabled={busy} onClick={requestClose}>
+              <button
+                type="button"
+                ref={cancel}
+                // The desktop: as before (a part write leaves Cancel as it is).
+                aria-disabled={write.holding || (platform.form === "phone" && partWrites > 0)}
+                onClick={requestClose}
+              >
                 Cancel
               </button>
             </div>

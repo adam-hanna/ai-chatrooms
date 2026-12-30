@@ -256,6 +256,41 @@ pub fn canonicalize(path: impl AsRef<std::path::Path>) -> std::io::Result<std::p
     std::fs::canonicalize(path)
 }
 
+/// Tells if the system marks the entry as hidden. `meta` is the metadata of
+/// the entry itself (`symlink_metadata`, or a `DirEntry`). macOS: the flag
+/// `UF_HIDDEN` (`chflags hidden`, for example `~/Library`). Linux has no
+/// such mark: only a name with a dot hides a folder there.
+pub fn is_hidden_entry(meta: &std::fs::Metadata) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt as _;
+        /// `UF_HIDDEN` of `<sys/stat.h>`.
+        const UF_HIDDEN: u32 = 0x0000_8000;
+        meta.st_flags() & UF_HIDDEN != 0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Tells, by the text only, if the path is a network path or a device path
+/// that the folder browser must not open. A Unix path has no such form: a
+/// share has a local mount path, and the browser refuses each path outside
+/// the roots by its text.
+pub fn path_is_remote_or_device(path: &std::path::Path) -> bool {
+    let _ = path;
+    false
+}
+
+/// Tells, by the text only, if the target of a link is a network path or a
+/// device path. Always `false` on Unix, as [`path_is_remote_or_device`].
+pub fn link_target_is_remote_or_device(target: &std::path::Path) -> bool {
+    let _ = target;
+    false
+}
+
 #[cfg(any(test, feature = "test-support"))]
 /// The facts of a file that tell a change, beyond its size and its
 /// modification time: the change time of the inode in seconds and

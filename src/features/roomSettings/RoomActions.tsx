@@ -290,7 +290,11 @@ function DeleteDialog(props: {
   const deleting = phase === "deleting";
   // The phone: the dialog and its page wait at most 30 s; then Cancel and
   // Back work, and the delete goes on in the core.
-  const write = usePageWrite(deleting, DELETE_ROOM_REASON);
+  const write = usePageWrite(deleting, DELETE_ROOM_REASON, {
+    key: `room-delete:${props.room.id}`,
+    what: `The room ${props.room.name} was not deleted`,
+    roomId: props.room.id,
+  });
   const busy = write.holding;
   const closed = props.room.state === "closed";
   const { onClose } = props;
@@ -321,6 +325,7 @@ function DeleteDialog(props: {
       setError(toCoreError(reason));
       setPhase("ask");
       running.current = false;
+      write.failed(reason);
     }
   }
 

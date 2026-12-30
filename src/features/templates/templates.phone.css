@@ -30,3 +30,15 @@
   width: 100%;
   min-height: 44px;
 }
+
+/*
+ * The whole brief of a template, with no cut (the owner rule: the full text
+ * of content, no ellipsis; review of PR #608, P3 9). The desktop keeps its
+ * two lines (templates.css).
+ */
+[data-form="phone"] .templates-brief {
+  display: block;
+  -webkit-line-clamp: unset;
+  overflow: visible;
+  overflow-wrap: anywhere;
+}

@@ -79,7 +79,10 @@ export function AgentDefaultsGroup(props: AgentDefaultsGroupProps): JSX.Element 
   /** The values that the form loaded: the save compares its preset. */
   const [base, setBase] = useState<Draft>(current);
   const [busy, setBusy] = useState(false);
-  const write = usePageWrite(busy, AGENT_DEFAULTS_REASON);
+  const write = usePageWrite(busy, AGENT_DEFAULTS_REASON, {
+    key: "settings:agent-defaults",
+    what: "The defaults for new agents were not saved",
+  });
   const [failure, setFailure] = useState<CoreError | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [checked, setChecked] = useState(false);
@@ -129,6 +132,7 @@ export function AgentDefaultsGroup(props: AgentDefaultsGroupProps): JSX.Element 
       setChecked(false);
     } catch (reason: unknown) {
       setFailure(toCoreError(reason));
+      write.failed(reason);
     } finally {
       setBusy(false);
     }

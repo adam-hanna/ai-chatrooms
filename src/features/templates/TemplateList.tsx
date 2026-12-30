@@ -63,7 +63,14 @@ function TemplateRow(props: {
   const [menuOpen, setMenuOpen] = useState(false);
   const menuButton = useRef<HTMLButtonElement>(null);
   const useButton = useRef<HTMLButtonElement>(null);
-  const write = usePageWrite(busy === "delete", TEMPLATE_DELETE_REASON);
+  const write = usePageWrite(busy === "delete", TEMPLATE_DELETE_REASON, {
+    key: `template-delete:${template.id}`,
+    what: `The template ${template.name} was not deleted`,
+  });
+  const closeMenu = (): void => {
+    setMenuOpen(false);
+    setConfirming(false);
+  };
 
   useEffect(() => {
     if (confirming) {
@@ -85,6 +92,7 @@ function TemplateRow(props: {
       setMenuOpen(false);
     } catch (reason: unknown) {
       setError({ action, error: toCoreError(reason) });
+      if (action === "delete") write.failed(reason);
     } finally {
       setBusy(null);
     }
@@ -133,10 +141,7 @@ function TemplateRow(props: {
             returnFocus={[menuButton]}
             busy={write.holding}
             className="templates-menu"
-            onClose={() => {
-              setMenuOpen(false);
-              setConfirming(false);
-            }}
+            onClose={closeMenu}
           >
             <h2 id={`${id}-menu-title`} className="templates-untrusted">
               {template.name}
@@ -158,7 +163,13 @@ function TemplateRow(props: {
                 >
                   {busy === "delete" ? "Deleting…" : "Delete the template"}
                 </button>{" "}
-                <button type="button" disabled={busy !== null} onClick={() => setConfirming(false)}>
+                {/* After the time limit of the delete, Cancel closes the sheet
+                    (review of PR #608, P1-B: iOS has no back gesture). */}
+                <button
+                  type="button"
+                  disabled={write.holding}
+                  onClick={write.late ? closeMenu : () => setConfirming(false)}
+                >
                   Cancel
                 </button>
               </fieldset>
@@ -184,7 +195,7 @@ function TemplateRow(props: {
                 >
                   Delete
                 </button>
-                <button type="button" disabled={busy !== null} onClick={() => setMenuOpen(false)}>
+                <button type="button" disabled={write.holding} onClick={closeMenu}>
                   Close
                 </button>
               </div>

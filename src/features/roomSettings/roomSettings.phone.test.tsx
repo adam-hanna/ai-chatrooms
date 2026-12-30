@@ -2,12 +2,13 @@
 // actions on the phone (phone issue 3.3): no Export (the save panel is at
 // the computer), and each write holds the page of the room with its reason.
 
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import { deferred, HUMAN, member, summary } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { FULL_AUTO_REASON, FullAutoSwitch } from "./FullAutoSwitch";
 import { type PageGuard, PageGuardContext } from "./Modal";
+import { PAGE_WRITE_LATE_TEXT, PAGE_WRITE_LIMIT_MS } from "./pageWrite";
 import { DELETE_ROOM_REASON, RoomActions } from "./RoomActions";
 import { ROOM_SETTINGS_REASON, RoomSettings } from "./RoomSettings";
 
@@ -101,4 +102,33 @@ test("the switch holds the page while it changes, with the confirmation as on th
   expect(holds).toEqual([FULL_AUTO_REASON]);
   await settle(() => change.resolve());
   expect(holds).toEqual([]);
+});
+
+test("after the limit, Turn on Full auto stays off and Cancel closes the question", async () => {
+  // Review of PR #608, P3 7 (mutation X10).
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const change = deferred<void>();
+  const onChange = vi.fn(() => change.promise);
+  render(<FullAutoSwitch on={false} agentNames={["impl"]} onChange={onChange} />);
+  await settle(() =>
+    fireEvent.click(screen.getByRole("checkbox", { name: "Full auto for every agent" })),
+  );
+  const dialog = screen.getByRole("dialog", { name: "Turn on Full auto for every agent?" });
+  await settle(() =>
+    fireEvent.click(within(dialog).getByRole("button", { name: "Turn on Full auto" })),
+  );
+  const confirm = within(dialog).getAllByRole("button")[0] as HTMLButtonElement;
+  const cancel = within(dialog).getByRole("button", { name: "Cancel" }) as HTMLButtonElement;
+  expect(cancel.disabled).toBe(true);
+  act(() => {
+    vi.advanceTimersByTime(PAGE_WRITE_LIMIT_MS);
+  });
+  expect(within(dialog).getByText(PAGE_WRITE_LATE_TEXT)).toBeTruthy();
+  expect(confirm.disabled).toBe(true);
+  expect(cancel.disabled).toBe(false);
+  await settle(() => fireEvent.click(cancel));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(onChange).toHaveBeenCalledTimes(1);
+  await settle(() => change.resolve());
+  vi.useRealTimers();
 });

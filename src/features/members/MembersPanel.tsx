@@ -1,5 +1,6 @@
 import {
   type JSX,
+  type ReactNode,
   type RefObject,
   useCallback,
   useEffect,
@@ -24,6 +25,7 @@ import { platform } from "../../core/platform";
 import { isRemoved, memberOrder } from "../../state/members";
 import type { MemberActivity } from "../../state/reducer";
 import type { RulesApi, SessionsApi } from "../agentForm/AgentForm";
+import { type PageGuard, PageGuardContext } from "../roomSettings/Modal";
 import { SubPage, useSubPageHost } from "../roomSettings/subPage";
 import { SaveTemplateDialog } from "../templates/SaveTemplateDialog";
 import { AddAgent } from "./AddAgent";
@@ -335,25 +337,35 @@ export function MembersPanel(
           />
         )}
         {dialogShown !== null && props.onEdit !== undefined && props.readSettings !== undefined && (
-          <EditAgent
-            // A new member or use starts a new dialog.
-            key={`${dialogShown.use}-${dialogShown.member.id}`}
-            use={dialogShown.use}
-            member={dialogShown.member}
-            members={members}
-            providers={providers}
-            repo={props.repo}
-            roomHasModerator={room.hasModerator}
-            roomFullAuto={room.fullAuto}
-            listModels={props.listModels}
-            defaults={props.defaults}
-            rules={props.rules}
-            readSettings={props.readSettings}
-            onEdit={props.onEdit}
-            onSetModerator={props.onSetModerator}
-            onClose={() => setMemberDialog(null)}
-            returnFocus={[dialogOpener, heading]}
-          />
+          // The phone: the dialog of a card holds the page of the card, not
+          // the room page under it (review of PR #608, decision 4).
+          <CardGuard
+            guard={
+              phoneList && host?.openKey === cardPageKey(dialogShown.member.id)
+                ? host.guard
+                : undefined
+            }
+          >
+            <EditAgent
+              // A new member or use starts a new dialog.
+              key={`${dialogShown.use}-${dialogShown.member.id}`}
+              use={dialogShown.use}
+              member={dialogShown.member}
+              members={members}
+              providers={providers}
+              repo={props.repo}
+              roomHasModerator={room.hasModerator}
+              roomFullAuto={room.fullAuto}
+              listModels={props.listModels}
+              defaults={props.defaults}
+              rules={props.rules}
+              readSettings={props.readSettings}
+              onEdit={props.onEdit}
+              onSetModerator={props.onSetModerator}
+              onClose={() => setMemberDialog(null)}
+              returnFocus={[dialogOpener, heading]}
+            />
+          </CardGuard>
         )}
         {addModeratorShown && props.onSetModerator !== undefined && (
           <AddModerator
@@ -762,4 +774,15 @@ function useStateAnnouncements(
 /** A member that is not removed and has a card. */
 function hasCard(member: MemberView): boolean {
   return !isRemoved(member) && rowKind(member) === "card";
+}
+
+/** Gives its children the guard of the card page, when there is one. */
+function CardGuard(props: {
+  guard: PageGuard | null | undefined;
+  children: ReactNode;
+}): JSX.Element {
+  if (props.guard === undefined) return <>{props.children}</>;
+  return (
+    <PageGuardContext.Provider value={props.guard}>{props.children}</PageGuardContext.Provider>
+  );
 }

@@ -12,7 +12,7 @@ import { type CoreError, toCoreError } from "../../core/errors";
 import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningBadge";
 import { LateLine } from "./LateLine";
 import { Modal } from "./Modal";
-import { pageWriteReason, usePageWrite } from "./pageWrite";
+import { type PageWriteItem, pageWriteReason, usePageWrite } from "./pageWrite";
 
 /** The phone: why Back waits while the switch changes. */
 export const FULL_AUTO_REASON = pageWriteReason("Changing Full auto for every agent.");
@@ -54,6 +54,8 @@ export type FullAutoSwitchProps = {
   timing?: string | undefined;
   /** The text under the switch while it is on, for example `FULL_AUTO_OFF_TIMING`. */
   offTiming?: string | undefined;
+  /** The phone: the item of the change, for a notice when it fails after the user left. */
+  writeItem?: PageWriteItem | undefined;
   /** The switch is off for input (a closed room, a save in progress). */
   disabled?: boolean | undefined;
   /**
@@ -78,7 +80,7 @@ export function FullAutoSwitch(props: FullAutoSwitchProps): JSX.Element {
   const [asking, setAsking] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
   // The phone: the page and the dialog wait for the change, at most 30 s.
-  const write = usePageWrite(busy, FULL_AUTO_REASON);
+  const write = usePageWrite(busy, FULL_AUTO_REASON, props.writeItem);
   const [error, setError] = useState<CoreError | null>(null);
 
   async function change(on: boolean, expected: boolean): Promise<void> {
@@ -90,6 +92,7 @@ export function FullAutoSwitch(props: FullAutoSwitchProps): JSX.Element {
     } catch (reason: unknown) {
       setError(toCoreError(reason));
       setAsking(null);
+      write.failed(reason);
     } finally {
       setBusy(false);
     }

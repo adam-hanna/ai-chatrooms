@@ -11,7 +11,12 @@ import { AGENT_DEFAULTS } from "../../state/fakeCore";
 import { deferred, provider } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { BackLayersContext, type PageGuard, PageGuardContext } from "../roomSettings/Modal";
-import { PAGE_WRITE_LATE_TEXT, PAGE_WRITE_LIMIT_MS } from "../roomSettings/pageWrite";
+import {
+  type LateFailure,
+  LateFailureContext,
+  PAGE_WRITE_LATE_TEXT,
+  PAGE_WRITE_LIMIT_MS,
+} from "../roomSettings/pageWrite";
 import { AGENT_DIALOG_REASON, AgentDialog, DISCARD_QUESTION } from "./AgentDialog";
 import { RULE_REMOVE_REASON, type RulesApi } from "./RulesList";
 
@@ -179,4 +184,83 @@ test("the Remove of a rule keeps the dialog and its page while it runs", async (
   expect(holds).toEqual([]);
   await settle(() => stack.back());
   expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+// Review of PR #608, P1-B: iOS has no back gesture, so the Cancel of the
+// sheet must close it after the limit. The fields stay locked.
+test.each(["Cancel", "Escape"])(
+  "after the limit, %s closes the dialog; before it, Cancel waits",
+  async (how) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const save = deferred<void>();
+    const { dialog } = await openDialog(() => save.promise);
+    // A changed field: after the limit, Cancel closes with no question.
+    fireEvent.change(within(dialog).getByLabelText("Prompt"), { target: { value: "Other." } });
+    await settle(() => fireEvent.click(within(dialog).getByRole("button", { name: "Add agent" })));
+    const cancel = within(dialog).getByRole("button", { name: "Cancel" });
+    expect(cancel.getAttribute("aria-disabled")).toBe("true");
+    await settle(() => fireEvent.click(cancel));
+    expect(screen.getByRole("dialog", { name: "Add agent" })).toBeTruthy();
+    act(() => {
+      vi.advanceTimersByTime(PAGE_WRITE_LIMIT_MS);
+    });
+    expect(cancel.getAttribute("aria-disabled")).toBe("false");
+    // The fields stay locked: no second send.
+    expect(within(dialog).getByLabelText("Prompt").matches(":disabled")).toBe(true);
+    if (how === "Cancel") await settle(() => fireEvent.click(cancel));
+    else await settle(() => fireEvent.keyDown(dialog, { key: "Escape" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByText(DISCARD_QUESTION)).toBeNull();
+    await settle(() => save.resolve());
+  },
+);
+
+test("a save that fails after the dialog went gives a notice that names the agent", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const reports: LateFailure[] = [];
+  const cleared: string[] = [];
+  const save = deferred<void>();
+  const stack = createBackStack(null);
+  render(
+    <BackLayersContext.Provider value={stack}>
+      <LateFailureContext.Provider
+        value={{ report: (failure) => reports.push(failure), clear: (key) => cleared.push(key) }}
+      >
+        <Harness onSubmit={() => save.promise} />
+      </LateFailureContext.Provider>
+    </BackLayersContext.Provider>,
+  );
+  await settle(() => fireEvent.click(screen.getByRole("button", { name: "Open" })));
+  const dialog = screen.getByRole("dialog", { name: "Add agent" });
+  await settle(() => fireEvent.click(within(dialog).getByRole("button", { name: "Add agent" })));
+  // A new write of the item clears its old notice.
+  expect(cleared).toHaveLength(1);
+  act(() => {
+    vi.advanceTimersByTime(PAGE_WRITE_LIMIT_MS);
+  });
+  await settle(() => fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" })));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await settle(() => save.reject({ kind: "io", message: "the disk is full" }));
+  expect(reports).toHaveLength(1);
+  expect(reports[0]?.text).toContain("(impl)");
+  expect(reports[0]?.text).toContain("the disk is full");
+  expect(reports[0]?.key).toBe(cleared[0]);
+});
+
+test("a save that fails while the dialog shows gives no notice", async () => {
+  const reports: LateFailure[] = [];
+  const save = deferred<void>();
+  render(
+    <LateFailureContext.Provider
+      value={{ report: (failure) => reports.push(failure), clear: () => undefined }}
+    >
+      <Harness onSubmit={() => save.promise} />
+    </LateFailureContext.Provider>,
+  );
+  await settle(() => fireEvent.click(screen.getByRole("button", { name: "Open" })));
+  const dialog = screen.getByRole("dialog", { name: "Add agent" });
+  await settle(() => fireEvent.click(within(dialog).getByRole("button", { name: "Add agent" })));
+  await settle(() => save.reject({ kind: "io", message: "the disk is full" }));
+  expect(within(dialog).getByRole("alert").textContent).toContain("the disk is full");
+  expect(reports).toEqual([]);
 });

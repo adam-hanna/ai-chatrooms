@@ -10,15 +10,42 @@
 // refuse Back for at most `PAGE_WRITE_LIMIT_MS`, and the shell shows the
 // reason after each refused Back. After the limit, the write goes on, its
 // form stays locked (no second send), Back works again, and the form says
-// that the outcome is not known. A failure that comes after the user left
-// does not show; the form says so before the user leaves.
+// that the outcome is not known. A failure that comes after the form went
+// (the user left its page or dialog) shows as a notice of the shell that
+// names the item (`LateFailureContext`; review of PR #608, decision 1).
 //
 // On the desktop (no page guard) the hook changes nothing: `holding` is the
 // same as `running`, with no time limit, as before.
 
-import { useEffect, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
+import { errorText } from "../../core/coreText";
+import { toCoreError } from "../../core/errors";
 import { platform } from "../../core/platform";
 import { usePageBusy } from "./Modal";
+
+/** The failure of a write that ended after its form went. */
+export type LateFailure = {
+  /** One notice for each key: a later failure of the same item replaces it. */
+  key: string;
+  text: string;
+  /** The room of the item: its notice goes with the room, and Open shows it. */
+  roomId: string | null;
+};
+
+/** The notices of the phone shell for late failures. `null`: the desktop and most tests. */
+export const LateFailureContext = createContext<{
+  report(failure: LateFailure): void;
+  /** A new write of the item: its old notice no longer applies. */
+  clear(key: string): void;
+} | null>(null);
+
+/** The item of a write, for its notice after a late failure. */
+export type PageWriteItem = {
+  key: string;
+  /** The sentence before the reason, for example "The agent Ada was not removed". */
+  what: string;
+  roomId?: string | null | undefined;
+};
 
 /** The time after which a write of a form stops to keep its page (as the composer: 30 s). */
 export const PAGE_WRITE_LIMIT_MS = 30_000;
@@ -39,12 +66,53 @@ export function pageWriteReason(what: string): string {
  * `late` is `true` after the limit while the write still runs.
  *
  * On the desktop `holding` is `running` and `late` stays `false`.
+ *
+ * With `item`, call `failed` with the error of the write: when the form went
+ * (the user left it after the limit), the shell shows one notice that names
+ * the item, until OK, Open, a new write of the item or the end of its room.
+ * A new write of the item takes its old notice away. `gone` tells that the
+ * form went, so that a late success does not close it again.
  */
 export function usePageWrite(
   running: boolean,
   reason: string,
-): { holding: boolean; late: boolean } {
+  item?: PageWriteItem,
+): {
+  holding: boolean;
+  late: boolean;
+  failed: (reason: unknown) => void;
+  /** The form went (the user left it after the limit): do not close it again. */
+  gone: () => boolean;
+} {
   const phone = platform.form === "phone";
+  const notices = useContext(LateFailureContext);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  const itemNow = useRef(item);
+  itemNow.current = item;
+  const key = item?.key ?? null;
+  useEffect(() => {
+    if (running && key !== null) notices?.clear(key);
+  }, [running, key, notices]);
+  // Call it with the error of the write (or its text). A form that still shows the write
+  // shows its own error; a form that went gives the notice of the shell.
+  const failed = useCallback(
+    (error: unknown) => {
+      const what = itemNow.current;
+      if (mounted.current || what === undefined || notices === null) return;
+      notices.report({
+        key: what.key,
+        text: `${what.what}: ${typeof error === "string" ? error : errorText(toCoreError(error))}`,
+        roomId: what.roomId ?? null,
+      });
+    },
+    [notices],
+  );
   const [late, setLate] = useState(false);
   useEffect(() => {
     setLate(false);
@@ -54,5 +122,6 @@ export function usePageWrite(
   }, [running, phone]);
   const holding = running && !(phone && late);
   usePageBusy(holding, reason);
-  return { holding, late: phone && running && late };
+  const gone = useCallback(() => !mounted.current, []);
+  return { holding, late: phone && running && late, failed, gone };
 }

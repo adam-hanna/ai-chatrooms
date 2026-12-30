@@ -44,7 +44,10 @@ export function RulesList(props: { memberId: string; rules: RulesApi }): JSX.Ele
   const [rules, setRules] = useState<Rules>({ state: "loading" });
   const [removing, setRemoving] = useState<string | null>(null);
   // The dialog and its page wait for the Remove, at most 30 s on the phone.
-  const write = usePageWrite(removing !== null, RULE_REMOVE_REASON);
+  const write = usePageWrite(removing !== null, RULE_REMOVE_REASON, {
+    key: `rule-remove:${memberId}`,
+    what: "An Always allow rule was not removed",
+  });
   useDialogWrite(write.holding);
   // The rule whose Remove asks for a confirmation.
   const [asking, setAsking] = useState<string | null>(null);
@@ -105,6 +108,7 @@ export function RulesList(props: { memberId: string; rules: RulesApi }): JSX.Ele
       await api.current.revokeRule(ruleId);
     } catch (reason: unknown) {
       setRemoveError(toCoreError(reason));
+      write.failed(reason);
     }
     // Read the list again also after a failure: the rule can be gone.
     await load();
@@ -175,7 +179,7 @@ export function RulesList(props: { memberId: string; rules: RulesApi }): JSX.Ele
                     if (event.key === "Escape") {
                       event.preventDefault();
                       event.stopPropagation();
-                      if (removing === null) cancel(rule.id);
+                      if (!write.holding) cancel(rule.id);
                     }
                   }}
                 >
@@ -183,7 +187,8 @@ export function RulesList(props: { memberId: string; rules: RulesApi }): JSX.Ele
                     label="Remove the rule"
                     question="Remove this rule? The agent then asks again before this action."
                     confirmLabel="Remove rule"
-                    busy={removing !== null}
+                    busy={write.holding}
+                    late={write.late}
                     focusCancel
                     onConfirm={() => void remove(rule.id)}
                     onCancel={() => cancel(rule.id)}

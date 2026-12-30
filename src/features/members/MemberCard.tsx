@@ -334,7 +334,11 @@ function MemberErrorPart(props: {
   const running = useRef(false);
   const [pending, setPending] = useState(false);
   // The phone: the page of the card waits for the call, at most 30 s.
-  usePageWrite(pending, RETRY_REASON);
+  const write = usePageWrite(pending, RETRY_REASON, {
+    key: `retry:${member.id}`,
+    what: `The retry of ${member.name} failed`,
+    roomId: member.roomId,
+  });
   const [waitingOn, setWaitingOn] = useState<MemberView | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   // The newest member value, for the end of a call that started with an older one.
@@ -389,6 +393,7 @@ function MemberErrorPart(props: {
       // reply), the result is on the screen: do not wait for another value.
       setWaitingOn(came ? null : latest.current);
     } catch (reason: unknown) {
+      write.failed(reason);
       setFailure(firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT));
     } finally {
       running.current = false;
@@ -466,7 +471,11 @@ function HoldRetry(props: {
   const running = useRef(false);
   const [pending, setPending] = useState(false);
   // The phone: the page of the card waits for the call, at most 30 s.
-  usePageWrite(pending, RETRY_REASON);
+  const write = usePageWrite(pending, RETRY_REASON, {
+    key: `retry:${member.id}`,
+    what: `The retry of ${member.name} failed`,
+    roomId: member.roomId,
+  });
   const [waitingOn, setWaitingOn] = useState<MemberView | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const latest = useRef(member);
@@ -496,6 +505,7 @@ function HoldRetry(props: {
       const came = await onRetry(member.id);
       setWaitingOn(came ? null : latest.current);
     } catch (reason: unknown) {
+      write.failed(reason);
       setFailure(firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT));
     } finally {
       running.current = false;

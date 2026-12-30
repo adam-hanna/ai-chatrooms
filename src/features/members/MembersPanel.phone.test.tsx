@@ -7,6 +7,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, expect, test, vi } from "vitest";
 import { deferred, HUMAN, member, provider } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
+import { AGENT_DIALOG_REASON } from "../agentForm/AgentDialog";
 import type { PageGuard } from "../roomSettings/Modal";
 import { SubPageHarness } from "../roomSettings/subPage.testing";
 import { REMOVE_REASON } from "./MemberActions";
@@ -117,5 +118,43 @@ test("Remove holds the page of the card with its reason while it runs", async ()
   await settle(() => fireEvent.click(within(question).getByRole("button", { name: "Remove" })));
   expect(holds).toEqual([REMOVE_REASON]);
   await settle(() => removal.resolve());
+  expect(holds).toEqual([]);
+});
+
+test("the Edit dialog of a card holds the page of the card (review of PR #608, decision 4)", async () => {
+  const holds: string[] = [];
+  const guard: PageGuard = {
+    hold(reason) {
+      holds.push(reason);
+      return () => holds.splice(holds.indexOf(reason), 1);
+    },
+  };
+  const edit = deferred<void>();
+  renderPanel(
+    {
+      onEdit: () => edit.promise,
+      readSettings: () =>
+        Promise.resolve({
+          role: "implementer",
+          about: "",
+          prompt: "Write code.",
+          model: null,
+          effort: null,
+          permissionPreset: "edit_worktree",
+          contextPolicy: "compact",
+          compactThreshold: 75,
+        }),
+    },
+    guard,
+  );
+  await settle();
+  await settle(() => fireEvent.click(screen.getByRole("button", { name: /^impl / })));
+  await settle(() => fireEvent.click(subPage().getByRole("button", { name: "Edit impl" })));
+  const form = within(screen.getByRole("dialog", { name: "Edit impl" }));
+  fireEvent.change(form.getByLabelText("Permission preset"), { target: { value: "ask" } });
+  await settle(() => fireEvent.click(form.getByRole("button", { name: "Save" })));
+  // The harness records the holds of the sub page only.
+  expect(holds).toEqual([AGENT_DIALOG_REASON]);
+  await settle(() => edit.resolve());
   expect(holds).toEqual([]);
 });

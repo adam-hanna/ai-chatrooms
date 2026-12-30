@@ -106,7 +106,10 @@ export function RepoTrustPanel(props: RepoTrustPanelProps): JSX.Element {
   const [load, setLoad] = useState<Load>({ state: "loading" });
   const [busy, setBusy] = useState(false);
   // The phone: the page and the question wait for the change, at most 30 s.
-  const write = usePageWrite(busy, TRUST_REASON);
+  const write = usePageWrite(busy, TRUST_REASON, {
+    key: `trust:${path}`,
+    what: `The trust of the repository ${path} was not changed`,
+  });
   const [error, setError] = useState<CoreError | null>(null);
   const [asking, setAsking] = useState(false);
   const request = useRef(0);
@@ -174,6 +177,7 @@ export function RepoTrustPanel(props: RepoTrustPanelProps): JSX.Element {
       if (request.current === mine) show(info, true);
     } catch (reason: unknown) {
       if (request.current === mine) setError(toCoreError(reason));
+      write.failed(reason);
     } finally {
       sending.current = false;
       setBusy(false);
@@ -343,12 +347,12 @@ function TrustQuestion(props: {
             when the dialog opens under the pointer: it does not trust. */}
         <button
           type="button"
-          aria-disabled={props.busy}
+          aria-disabled={props.busy || props.late}
           onClick={(event) => {
-            if (event.detail < 2) props.onTrust();
+            if (event.detail < 2 && !props.late) props.onTrust();
           }}
         >
-          {props.busy ? "Saving…" : "Trust"}
+          {props.busy || props.late ? "Saving…" : "Trust"}
         </button>
         {/* Not `disabled` while busy: a disabled control loses the focus. */}
         <button

@@ -75,7 +75,10 @@ export const TEST_SENT =
 export function NotificationsGroup(props: NotificationsGroupProps): JSX.Element {
   const id = useId();
   const [saving, setSaving] = useState<Toggle | null>(null);
-  const write = usePageWrite(saving !== null, NOTIFICATIONS_REASON);
+  const write = usePageWrite(saving !== null, NOTIFICATIONS_REASON, {
+    key: "settings:notifications",
+    what: "The notification settings were not saved",
+  });
   const [saveError, setSaveError] = useState<CoreError | null>(null);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<
@@ -90,6 +93,7 @@ export function NotificationsGroup(props: NotificationsGroupProps): JSX.Element 
       await props.onSave({ ...props.settings, [key]: on });
     } catch (reason: unknown) {
       setSaveError(toCoreError(reason));
+      write.failed(reason);
     } finally {
       setSaving(null);
     }

@@ -104,6 +104,13 @@ import { ChangedLine, CLOSE_LINE, usePresetChange } from "../settings/ChangedLin
 export const MODERATOR_STEP_HINT =
   "Each room has one moderator. It decides each message that an agent sends to another agent: it allows it, sends it to another agent, or refuses it. It does no work in the repository.";
 
+/**
+ * The phone: the line of a new wizard while the create of an earlier wizard
+ * still waits for the computer (review of PR #608, P1-A).
+ */
+export const CREATE_WAITING_TEXT =
+  "A room that you started is not made yet. Start works again when the computer answers; then look at the list of rooms first.";
+
 /** #500: the note of the room switch in the wizard. */
 export const WIZARD_CONFIRM_NOTE = "Start asks you to confirm it.";
 
@@ -192,6 +199,11 @@ export type WizardProps = {
    * user changes a guardrail or applies a template.
    */
   roomDefaults?: RoomSettings | null | undefined;
+  /**
+   * The phone: a create of an earlier wizard still waits (the user left it
+   * after the time limit). The wizard says so, and Start does not run.
+   */
+  createWaiting?: boolean | undefined;
   /** The phone form: the call of the folder browser (design-phone 15). Tests give a fake. */
   folderApi?: FolderApi | undefined;
 };
@@ -327,6 +339,7 @@ export function Wizard(props: WizardProps): JSX.Element {
   const editButtons = useRef(new Map<number, HTMLButtonElement>());
   // The phone form: the step that shows, and the folder browser.
   const phone = platform.form === "phone";
+  const waiting = phone && props.createWaiting === true;
   const [step, setStep] = useState<PhoneStep>(
     props.initialView === "templates" ? "templates" : "room",
   );
@@ -839,7 +852,7 @@ export function Wizard(props: WizardProps): JSX.Element {
 
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (busyRef.current) return;
+    if (busyRef.current || waiting) return;
     busyRef.current = true;
     setSubmitError(null);
     setHeld(false);
@@ -888,6 +901,10 @@ export function Wizard(props: WizardProps): JSX.Element {
   }
 
   async function create(spec: NewRoom, done: () => void): Promise<void> {
+    if (waiting) {
+      done();
+      return;
+    }
     try {
       await props.onCreate(spec);
       // The app shows the room. The wizard goes away.
@@ -971,6 +988,11 @@ export function Wizard(props: WizardProps): JSX.Element {
               : `Step ${stepIndex} of ${PHONE_STEPS.length - 1}: ${PHONE_STEP_NAMES[step]}`}
           </p>
         )}
+        {waiting && (
+          <p className="wizard-warning" role="status">
+            {CREATE_WAITING_TEXT}
+          </p>
+        )}
 
         {list.length > 0 && (
           <section
@@ -1018,7 +1040,7 @@ export function Wizard(props: WizardProps): JSX.Element {
             hidden={hiddenStep("room")}
           >
             <h2 id={`${id}-room-title`} ref={stepRef("room")} tabIndex={stepFocus}>
-              1. Room
+              {phone ? "Room" : "1. Room"}
             </h2>
             <div className="wizard-field">
               <label htmlFor={`${id}-room-name`}>Room name</label>
@@ -1162,7 +1184,7 @@ export function Wizard(props: WizardProps): JSX.Element {
             hidden={hiddenStep("moderator")}
           >
             <h2 id={`${id}-moderator-title`} ref={stepRef("moderator")} tabIndex={stepFocus}>
-              2. Moderator
+              {phone ? "Moderator" : "2. Moderator"}
             </h2>
             <p className="hint">{MODERATOR_STEP_HINT}</p>
             <ul className="wizard-rows">
@@ -1188,7 +1210,7 @@ export function Wizard(props: WizardProps): JSX.Element {
             hidden={hiddenStep("agents")}
           >
             <h2 id={`${id}-agents-title`} ref={stepRef("agents")} tabIndex={stepFocus}>
-              3. Agents
+              {phone ? "Agents" : "3. Agents"}
             </h2>
             <p className="hint">{AGENT_STEP_HINT}</p>
             {presetChange.changed && <ChangedLine button={CLOSE_LINE} onUse={presetChange.seen} />}
@@ -1275,7 +1297,7 @@ export function Wizard(props: WizardProps): JSX.Element {
             hidden={hiddenStep("guardrails")}
           >
             <h2 id={`${id}-guardrails-title`} ref={stepRef("guardrails")} tabIndex={stepFocus}>
-              4. Guardrails
+              {phone ? "Guardrails" : "4. Guardrails"}
             </h2>
             {phone ? (
               // The phone: the step is the guardrails, so the fields show open.
@@ -1380,7 +1402,7 @@ export function Wizard(props: WizardProps): JSX.Element {
                 ref={startButton}
                 type="submit"
                 className="primary"
-                disabled={submitting}
+                disabled={submitting || waiting}
                 onPointerDown={() => {
                   pressed.current = pathState;
                 }}
@@ -1409,6 +1431,7 @@ export function Wizard(props: WizardProps): JSX.Element {
         <FullAutoConfirm
           agentNames={confirmFullAuto.agents.map((agent) => agent.name)}
           busy={busy === "start" && write.holding}
+          late={busy === "start" && write.late}
           returnFocus={startButton}
           onConfirm={() => confirmCreate(confirmFullAuto)}
           onCancel={() => setConfirmFullAuto(null)}

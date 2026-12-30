@@ -125,8 +125,15 @@ export function Confirm(props: {
   onConfirm: () => void;
   onCancel: () => void;
   focusCancel?: boolean;
+  /**
+   * The phone: the write passed its time limit (`usePageWrite`). Cancel works
+   * again, and the confirm button stays off: no second write (review of PR
+   * #608, P1-B).
+   */
+  late?: boolean | undefined;
 }): JSX.Element {
   const button = useRef<HTMLButtonElement>(null);
+  const off = props.busy || props.late === true;
   const cancel = useRef<HTMLButtonElement>(null);
   const focusCancel = props.focusCancel === true;
   useEffect(() => {
@@ -139,12 +146,12 @@ export function Confirm(props: {
         type="button"
         ref={button}
         className="member-confirm-yes"
-        aria-disabled={props.busy}
+        aria-disabled={off}
         onClick={() => {
-          if (!props.busy) props.onConfirm();
+          if (!off) props.onConfirm();
         }}
       >
-        {props.busy ? "Working…" : props.confirmLabel}
+        {off ? "Working…" : props.confirmLabel}
       </button>{" "}
       <button type="button" ref={cancel} disabled={props.busy} onClick={props.onCancel}>
         Cancel
@@ -211,7 +218,11 @@ export function RemoveControl(props: {
   const [step, setStep] = useState<Step>("idle");
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState(false);
-  const write = usePageWrite(busy, REMOVE_REASON);
+  const write = usePageWrite(busy, REMOVE_REASON, {
+    key: `member-remove:${member.id}`,
+    what: `The agent ${member.name} was not removed`,
+    roomId: member.roomId,
+  });
   const [failure, setFailure] = useState<string | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const root = useRef<HTMLDivElement>(null);
@@ -254,6 +265,7 @@ export function RemoveControl(props: {
     const error = await attempt(() => props.onRemove(member.id));
     setBusy(false);
     if (error !== null) {
+      write.failed(error);
       setFailure(error);
       refocus();
       setStep("idle");
@@ -288,6 +300,7 @@ export function RemoveControl(props: {
           }
           confirmLabel="Remove"
           busy={write.holding || done}
+          late={write.late}
           onConfirm={() => void remove()}
           onCancel={cancel}
         />
@@ -321,7 +334,11 @@ export function DeleteWorktreeControl(props: {
   const { member, read } = props;
   const [step, setStep] = useState<Step>("idle");
   const [busy, setBusy] = useState(false);
-  const write = usePageWrite(busy, DELETE_WORKTREE_REASON);
+  const write = usePageWrite(busy, DELETE_WORKTREE_REASON, {
+    key: `worktree-delete:${member.id}`,
+    what: `The worktree of ${member.name} was not deleted`,
+    roomId: member.roomId,
+  });
   const [failure, setFailure] = useState<string | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const id = useId();
@@ -346,6 +363,7 @@ export function DeleteWorktreeControl(props: {
     refocus();
     setStep("idle");
     if (error !== null) {
+      write.failed(error);
       setFailure(error);
       if (!force) {
         setRefused(true);
@@ -384,6 +402,7 @@ export function DeleteWorktreeControl(props: {
           }
           confirmLabel="Delete"
           busy={write.holding}
+          late={write.late}
           onConfirm={() => {
             if (dirty || unknown || refused) {
               setStep("confirmDirty");
@@ -406,6 +425,7 @@ export function DeleteWorktreeControl(props: {
           }
           confirmLabel="Delete with the changes"
           busy={write.holding}
+          late={write.late}
           onConfirm={() => void remove(true)}
           onCancel={cancel}
         />

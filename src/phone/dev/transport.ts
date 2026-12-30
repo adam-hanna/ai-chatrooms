@@ -89,6 +89,16 @@ const ANSWERS: { [Name in CommandName]?: (args: InvokeArgs) => unknown } = {
   }),
   get_agent_defaults: () => AGENT_DEFAULTS,
   get_data_info: () => DATA_INFO,
+  get_member_settings: () => ({
+    role: "implementer",
+    about: "Writes the code of the parser.",
+    prompt: "Fix the date parser. Add a test for each format.",
+    model: null,
+    effort: null,
+    permissionPreset: "edit_worktree",
+    contextPolicy: "compact",
+    compactThreshold: 75,
+  }),
   get_notification_settings: () => NOTIFICATION_SETTINGS,
   get_provider_settings: () => PROVIDER_SETTINGS,
   get_repo_trust: (args) => ({
@@ -115,10 +125,44 @@ const ANSWERS: { [Name in CommandName]?: (args: InvokeArgs) => unknown } = {
   },
   list_models: () => ({ models: [], fromFallback: false }),
   list_approvals: () => SAMPLE_APPROVALS,
-  list_approval_rules: () => [],
+  // Phone issue 3.3: the "Always allow" rules of the Edit dialog, and a
+  // template with a long brief (invented data).
+  list_approval_rules: (args) => [
+    {
+      id: "rule-1",
+      memberId: String(args.memberId),
+      tool: "Shell",
+      input: JSON.stringify({ command: "pnpm test --filter parser -- --run --reporter verbose" }),
+      createdAt: 1_767_000_000_000,
+      kind: "exact",
+      starts: [],
+      unsandboxed: false,
+    },
+    {
+      id: "rule-2",
+      memberId: String(args.memberId),
+      tool: "Shell",
+      input: JSON.stringify({ command: "git status" }),
+      createdAt: 1_767_000_100_000,
+      kind: "prefix",
+      starts: [
+        ["git", "status"],
+        ["git", "diff"],
+      ],
+      unsandboxed: false,
+    },
+  ],
   list_providers: () => SAMPLE_PROVIDERS,
   list_rooms: () => [room, SECOND_ROOM],
-  list_templates: () => [],
+  list_templates: () => [
+    {
+      id: "template-1",
+      name: "Parser review",
+      agentCount: 2,
+      brief:
+        "One agent fixes the date parser, and one agent reviews each change. The reviewer runs the tests of each format and asks for a test for each bug that it finds.",
+    },
+  ],
   mark_room_read: () => null,
   post_message: post,
   read_messages: (args) => {

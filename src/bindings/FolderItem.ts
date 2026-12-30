@@ -7,4 +7,9 @@ export type FolderItem = { name: string,
 /**
  * The real path: for a link, the path of its target.
  */
-path: string, isGitRepo: boolean, };
+path: string, 
+/**
+ * The folder holds `.git`. Always `false` on the page of the home
+ * folder: the core does not look into those folders.
+ */
+isGitRepo: boolean, };

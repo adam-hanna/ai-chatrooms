@@ -61,7 +61,10 @@ export function SaveTemplateDialog(props: SaveTemplateDialogProps): JSX.Element 
   const nameField = useRef<HTMLInputElement>(null);
   const firstFocus = useRef(true);
   const replaceButton = useRef<HTMLButtonElement>(null);
-  const write = usePageWrite(saving, SAVE_TEMPLATE_REASON);
+  const write = usePageWrite(saving, SAVE_TEMPLATE_REASON, {
+    key: `template-save:${templateNameKey(name)}`,
+    what: `The template ${name.trim()} was not saved`,
+  });
 
   useEffect(() => {
     nameField.current?.focus();
@@ -84,10 +87,12 @@ export function SaveTemplateDialog(props: SaveTemplateDialogProps): JSX.Element 
     setError(null);
     try {
       await props.onSave(name.trim(), replace);
-      props.onClose();
+      // After the limit the user can close the sheet first (the phone).
+      if (!write.gone()) props.onClose();
     } catch (reason: unknown) {
       setError(toCoreError(reason));
       setSaving(false);
+      write.failed(reason);
     }
   }
 
@@ -131,17 +136,19 @@ export function SaveTemplateDialog(props: SaveTemplateDialogProps): JSX.Element 
               {nameError}
             </p>
           )}
-          {replacing === null && (
-            <div className="templates-dialog-actions">
-              <button type="submit" className="primary">
-                {saving ? "Saving…" : "Save"}
-              </button>
-              <button type="button" onClick={props.onClose}>
-                Cancel
-              </button>
-            </div>
-          )}
         </fieldset>
+        {/* Out of the fieldset: after the time limit of the save, Cancel
+            closes the sheet (the phone; review of PR #608, P1-B). */}
+        {replacing === null && (
+          <div className="templates-dialog-actions">
+            <button type="submit" className="primary" disabled={saving}>
+              {saving ? "Saving…" : "Save"}
+            </button>
+            <button type="button" disabled={write.holding} onClick={props.onClose}>
+              Cancel
+            </button>
+          </div>
+        )}
       </form>
       {replacing !== null && (
         <fieldset className="templates-confirm" aria-label="Replace the template">
@@ -157,7 +164,13 @@ export function SaveTemplateDialog(props: SaveTemplateDialogProps): JSX.Element 
           >
             {saving ? "Saving…" : "Replace"}
           </button>{" "}
-          <button type="button" disabled={saving} onClick={() => setReplacing(null)}>
+          {/* After the time limit (the phone), the Cancel of the question
+              closes the sheet. */}
+          <button
+            type="button"
+            disabled={write.holding}
+            onClick={write.late ? props.onClose : () => setReplacing(null)}
+          >
             Cancel
           </button>
         </fieldset>

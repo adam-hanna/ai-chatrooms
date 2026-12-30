@@ -112,7 +112,11 @@ export function ContextActionsPart(
   const [open, setOpen] = useState<Open>("none");
   const [busy, setBusy] = useState<string | null>(null);
   // The phone: an action keeps the page of the card for at most 30 s.
-  const write = usePageWrite(busy !== null, pageWriteReason(`${busy ?? "The action"} runs.`));
+  const write = usePageWrite(busy !== null, pageWriteReason(`${busy ?? "The action"} runs.`), {
+    key: `context:${member.id}`,
+    what: `${busy ?? "The action"} of ${member.name} failed`,
+    roomId: member.roomId,
+  });
   const holding = (action: string): boolean => busy === action && write.holding;
   const [failure, setFailure] = useState<Failure | null>(null);
   const running = useRef(false);
@@ -148,6 +152,7 @@ export function ContextActionsPart(
     running.current = false;
     setBusy(null);
     if (error !== null) {
+      write.failed(error);
       setFailure({ action, text: error });
       return false;
     }
@@ -258,6 +263,7 @@ export function ContextActionsPart(
           member={member}
           keepTaken={capabilities?.compactKeep === true}
           busy={holding("Compact")}
+          late={busy === "Compact" && write.late}
           onCompact={async (keep) => {
             if (await run("Compact", () => onCompact(member.id, keep))) {
               close(backFromCompact);
@@ -279,6 +285,7 @@ export function ContextActionsPart(
           confirmLabel="Restart"
           focusCancel
           busy={holding("Restart")}
+          late={busy === "Restart" && write.late}
           onConfirm={() =>
             void run("Restart", () => onRestart(member.id)).then((ok) => {
               if (ok) close(backFromRestart);
@@ -300,6 +307,7 @@ export function ContextActionsPart(
           confirmLabel="Start fresh"
           focusCancel
           busy={holding("Start fresh")}
+          late={busy === "Start fresh" && write.late}
           onConfirm={() =>
             void run("Start fresh", () => onStartFresh(member.id)).then((ok) => {
               if (ok) close(backFromFresh);
@@ -330,10 +338,13 @@ function CompactDialog(props: {
   member: MemberView;
   keepTaken: boolean;
   busy: boolean;
+  /** The phone: after the time limit, Cancel works and Compact stays off (see `Confirm`). */
+  late?: boolean | undefined;
   onCompact: (keep: string | null) => Promise<void>;
   onCancel: () => void;
 }): JSX.Element {
   const id = useId();
+  const off = props.busy || props.late === true;
   const [keep, setKeep] = useState("");
   const field = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
@@ -345,7 +356,7 @@ function CompactDialog(props: {
       aria-label={`Compact the context of ${props.member.name}`}
       onSubmit={(event) => {
         event.preventDefault();
-        if (!props.busy) {
+        if (!off) {
           void props.onCompact(keep.trim().length === 0 ? null : keep);
         }
       }}
@@ -366,7 +377,7 @@ function CompactDialog(props: {
         className="member-compact-keep"
         rows={3}
         value={keep}
-        readOnly={props.busy}
+        readOnly={off}
         aria-describedby={props.keepTaken ? undefined : `${id}-note`}
         onChange={(event) => setKeep(event.target.value)}
       />
@@ -375,8 +386,8 @@ function CompactDialog(props: {
           {KEEP_NOTE}
         </p>
       )}
-      <button type="submit" className="member-confirm-yes" aria-disabled={props.busy}>
-        {props.busy ? "Working…" : "Compact"}
+      <button type="submit" className="member-confirm-yes" aria-disabled={off}>
+        {off ? "Working…" : "Compact"}
       </button>{" "}
       <button type="button" disabled={props.busy} onClick={props.onCancel}>
         Cancel

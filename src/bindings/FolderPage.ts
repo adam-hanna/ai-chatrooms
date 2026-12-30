@@ -11,11 +11,19 @@ export type FolderPage = {
  */
 path: string | null, 
 /**
- * The folder above, when it is inside a root. `None` on a root and on
- * the list of the roots: the step up then goes to the list of the roots.
+ * The folder above, when the browser can open it: it is inside a root
+ * and not hidden. A room folder inside the home folder thus has the
+ * folder above it. `None` when the folder above is outside of each
+ * root or hidden, and on the list of the roots: the step up then goes
+ * to the list of the roots.
  */
 parent: string | null, folders: Array<FolderItem>, 
 /**
  * The folder has more than 500 folders; the page has the first 500.
  */
-more: boolean, };
+more: boolean, 
+/**
+ * The folder of the page is the top of a git repository or of a
+ * worktree. Absent on the list of the roots.
+ */
+isGitRepo?: boolean, };

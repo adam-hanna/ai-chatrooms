@@ -15,6 +15,7 @@ import type { RoomSettings as Settings } from "../../bindings/RoomSettings";
 import type { RoomSummary } from "../../bindings/RoomSummary";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
+import { platform } from "../../core/platform";
 import { ChangedLine } from "../settings/ChangedLine";
 import {
   checkSettings,
@@ -71,7 +72,11 @@ export function RoomSettings(props: RoomSettingsProps): JSX.Element {
   const [checked, setChecked] = useState(false);
   const [saving, setSaving] = useState(false);
   // The phone: the page of the room waits for the save, at most 30 s.
-  const write = usePageWrite(saving, ROOM_SETTINGS_REASON);
+  const write = usePageWrite(saving, ROOM_SETTINGS_REASON, {
+    key: `room-settings:${room.id}`,
+    what: `The settings of the room ${room.name} were not saved`,
+    roomId: room.id,
+  });
   const [error, setError] = useState<CoreError | null>(null);
   const briefField = useRef<HTMLTextAreaElement>(null);
 
@@ -100,6 +105,9 @@ export function RoomSettings(props: RoomSettingsProps): JSX.Element {
   };
 
   useEffect(() => {
+    // The phone: the form is a page, and its heading takes the focus (the
+    // shell). A field with the focus would open the keyboard at once.
+    if (platform.form === "phone") return;
     briefField.current?.focus();
   }, []);
 
@@ -133,10 +141,11 @@ export function RoomSettings(props: RoomSettingsProps): JSX.Element {
       await props.onSave(patch);
       // The form ends its hold of the page also when the caller keeps it.
       setSaving(false);
-      props.onClose();
+      if (!write.gone()) props.onClose();
     } catch (reason: unknown) {
       setError(toCoreError(reason));
       setSaving(false);
+      write.failed(reason);
     }
   }
 

@@ -13,6 +13,7 @@ import { type JSX, type RefObject, useEffect, useId, useRef, useState } from "re
 import type { FolderPage } from "../../bindings/FolderPage";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
+import { visibleText } from "../approvals/inputView";
 import { Modal } from "../roomSettings/Modal";
 import type { FolderApi } from "./folderApi";
 
@@ -77,7 +78,10 @@ export function FolderBrowser(props: {
 
   const busy = reading !== undefined;
   const path = page?.path ?? null;
-  const title = path === null ? ROOTS_TITLE : path;
+  // A name or a path shows each invisible character as `[U+XXXX]`, as the
+  // approvals tray does: the user picks the folder that the agents work in
+  // (review of PR #608, P3 8).
+  const title = path === null ? ROOTS_TITLE : visibleText(path);
   return (
     <Modal
       titleId={`${id}-title`}
@@ -95,6 +99,14 @@ export function FolderBrowser(props: {
       <p id={`${id}-path`} className="folder-browser-path" dir="auto">
         {title}
       </p>
+      {/* The mark of the folder that shows. The page of the home folder has
+          no mark on its folders (design-phone 15): the mark comes when the
+          user opens one. */}
+      {page?.isGitRepo === true && (
+        <p className="folder-browser-page-git">
+          <span className="badge folder-browser-git">Git repository</span>
+        </p>
+      )}
       <div className="folder-browser-nav">
         {page !== null && page.path !== null && (
           <button type="button" disabled={busy} onClick={() => setReading(page.parent ?? null)}>
@@ -135,7 +147,7 @@ export function FolderBrowser(props: {
                 onClick={() => setReading(folder.path)}
               >
                 <span className="folder-browser-name" dir="auto">
-                  {folder.name}
+                  {visibleText(folder.name)}
                 </span>
                 {folder.isGitRepo && " "}
                 {folder.isGitRepo && (

@@ -3,6 +3,7 @@
 // tests import this file.
 
 import { type JSX, type ReactNode, useMemo, useState } from "react";
+import { ROOM_ID } from "../../state/testing";
 import { LateLine } from "./LateLine";
 import type { PageGuard } from "./Modal";
 import { usePageWrite } from "./pageWrite";
@@ -12,10 +13,14 @@ import { SubPage, SubPageContext, type SubPageHost, useSubPageHost } from "./sub
 export const DOUBLE_SAVE_REASON = "Saving the double. Back works when it ends.";
 
 /** The answers of the writes that the doubles started, the oldest first. */
-export const doubleWrites: { resolve: () => void }[] = [];
+export const doubleWrites: { resolve: () => void; reject: (reason: unknown) => void }[] = [];
 
 /** A button that opens the sub page `pageKey`, and the sub page with a write. */
-export function SubPageOpener(props: { pageKey: string; title: string }): JSX.Element {
+export function SubPageOpener(props: {
+  pageKey: string;
+  title: string;
+  roomId?: string | null;
+}): JSX.Element {
   const host = useSubPageHost();
   return (
     <>
@@ -23,15 +28,20 @@ export function SubPageOpener(props: { pageKey: string; title: string }): JSX.El
         Open {props.title}
       </button>
       <SubPage pageKey={props.pageKey}>
-        <SubPageBody />
+        <SubPageBody title={props.title} roomId={props.roomId ?? null} />
       </SubPage>
     </>
   );
 }
 
-function SubPageBody(): JSX.Element {
+function SubPageBody(props: { title: string; roomId: string | null }): JSX.Element {
   const [saving, setSaving] = useState(false);
-  const write = usePageWrite(saving, DOUBLE_SAVE_REASON);
+  const [failed, setFailed] = useState(false);
+  const write = usePageWrite(saving, DOUBLE_SAVE_REASON, {
+    key: `double:${props.title}`,
+    what: `The ${props.title} was not saved`,
+    roomId: props.roomId,
+  });
   return (
     <div data-testid="sub-body">
       <button
@@ -39,13 +49,20 @@ function SubPageBody(): JSX.Element {
         disabled={saving}
         onClick={() => {
           setSaving(true);
-          new Promise<void>((resolve) => doubleWrites.push({ resolve })).then(() =>
-            setSaving(false),
+          setFailed(false);
+          new Promise<void>((resolve, reject) => doubleWrites.push({ resolve, reject })).then(
+            () => setSaving(false),
+            (reason: unknown) => {
+              setSaving(false);
+              setFailed(true);
+              write.failed(reason);
+            },
           );
         }}
       >
         Save
       </button>
+      {failed && <p role="alert">The double failed in its page.</p>}
       <LateLine late={write.late} />
     </div>
   );
@@ -58,7 +75,7 @@ export function SettingsPageWithGroup(): JSX.Element {
 
 /** The members panel: the card of one agent as a sub page. */
 export function MembersPanelWithCard(): JSX.Element {
-  return <SubPageOpener pageKey="member:impl" title="impl" />;
+  return <SubPageOpener pageKey="member:impl" title="impl" roomId={ROOM_ID} />;
 }
 
 /**
