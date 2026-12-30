@@ -961,7 +961,7 @@ One process starts a relay server of `iroh-relay` and two `iroh` endpoints, A (t
 From the root of the repository:
 
 ```sh
-# Each case, 3 rounds (about 75 s):
+# Each case, 3 rounds (about 90 s):
 cargo run --manifest-path spikes/remote-filter/Cargo.toml
 
 # 5 rounds of the named cases:
@@ -977,5 +977,6 @@ The cases:
 | `filter-reject` | The filter returns `Reject` for B. |
 | `filter-accept` | The control: the filter accepts B. B must learn the direct address of A, else the spike proves nothing. |
 | `after-handshake` | No filter. `EndpointHooks::after_handshake` rejects B. |
+| `relay-lies` | The effect of a relay that lies: a relay client with the key of P (a key in the list of A) carries the packets of B, which has its own key, to A and back (`src/liar.rs`, a custom transport). The filter accepts P, and `after_handshake` allows only P. |
 
 For each round, the program prints each direct address of A that B learned, from each source: `Connection::paths`, `Connection::path_events`, `Endpoint::remote_info`, the trace event `iroh::_events::qnt::init`, the QUIC frames `ADD_IPV4_ADDRESS` that B got, and the source of each datagram that B got over IP. It also prints the bytes that A sent through the relay, and what the filter saw. The trace of each round, with "A" and "B" in place of the IDs, goes to `spikes/remote-filter/target/trace/` (git ignores `target/`).

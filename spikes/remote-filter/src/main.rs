@@ -20,7 +20,7 @@
 //!
 //! Run: `cargo run --manifest-path spikes/remote-filter/Cargo.toml -- [ROUNDS] [CASE...]`.
 //! The cases: `filter-ignore`, `filter-ignore-classic-kx`, `filter-reject`,
-//! `filter-accept` (the control), `after-handshake`. With no case, the program runs each case. With no rounds, 3 rounds.
+//! `filter-accept` (the control), `after-handshake`, `relay-lies` (see `liar.rs`). With no case, the program runs each case. With no rounds, 3 rounds.
 //! The trace of each round goes to `spikes/remote-filter/target/trace/<case>-<round>.log`
 //! (git ignores `target/`).
 
@@ -35,10 +35,12 @@ use std::{
     time::Duration,
 };
 
+mod liar;
+
 use anyhow::{Context, Result, bail};
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, TransportAddr,
-    Watcher as _,
+    Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
+    TransportAddr, Watcher as _,
     dns::DnsResolver,
     endpoint::{
         AfterHandshakeOutcome, Connection, EndpointHooks, Incoming, IncomingAddr, PathEvent,
@@ -77,15 +79,20 @@ enum Case {
     FilterAccept,
     /// No filter. `EndpointHooks::after_handshake` on A rejects B.
     AfterHandshake,
+    /// A relay that lies: the packets of B come through the relay with the endpoint ID of
+    /// P, a key in the list of A. The filter accepts P; `after_handshake` refuses B by
+    /// the key that the handshake proved. See `liar.rs`.
+    RelayLies,
 }
 
 impl Case {
-    const ALL: [Case; 5] = [
+    const ALL: [Case; 6] = [
         Case::FilterIgnore,
         Case::FilterIgnoreClassicKx,
         Case::FilterReject,
         Case::FilterAccept,
         Case::AfterHandshake,
+        Case::RelayLies,
     ];
 
     fn name(self) -> &'static str {
@@ -95,6 +102,7 @@ impl Case {
             Case::FilterReject => "filter-reject",
             Case::FilterAccept => "filter-accept",
             Case::AfterHandshake => "after-handshake",
+            Case::RelayLies => "relay-lies",
         }
     }
 
@@ -199,6 +207,11 @@ async fn start_local_relay() -> Result<(
 // The endpoints.
 // ---------------------------------------------------------------------------------------
 
+/// Port 9 (discard) on loopback: a DNS query, if any, goes nowhere.
+fn local_dns() -> DnsResolver {
+    DnsResolver::with_nameserver(SocketAddr::from((Ipv4Addr::LOCALHOST, 9)))
+}
+
 /// A builder with no public service: the local relay only, no address lookup, IPv4
 /// loopback only, a DNS resolver that cannot reach a name server.
 fn local_builder(relay: &RelayMap, ca: &CaTlsConfig) -> Result<iroh::endpoint::Builder> {
@@ -207,11 +220,7 @@ fn local_builder(relay: &RelayMap, ca: &CaTlsConfig) -> Result<iroh::endpoint::B
         .clear_address_lookup()
         .relay_mode(RelayMode::Custom(relay.clone()))
         .ca_tls_config(ca.clone())
-        // Port 9 (discard) on loopback: a DNS query, if any, goes nowhere.
-        .dns_resolver(DnsResolver::with_nameserver(SocketAddr::from((
-            Ipv4Addr::LOCALHOST,
-            9,
-        ))))
+        .dns_resolver(local_dns())
         .clear_ip_transports()
         .bind_addr((Ipv4Addr::LOCALHOST, 0))
         .context("bind addr")?;
@@ -241,23 +250,24 @@ impl ProtocolHandler for Echo {
     }
 }
 
-/// The hook of the case `after-handshake`: it rejects B.
+/// The hook of the cases `after-handshake` and `relay-lies`: it allows only the key P (the
+/// list of A), by the key that the TLS handshake proved. So it rejects B.
 #[derive(Debug)]
-struct RejectAfterHandshake {
-    refused: EndpointId,
+struct AllowOnlyAfterHandshake {
+    allowed: EndpointId,
     calls: Arc<AtomicUsize>,
 }
 
-impl EndpointHooks for RejectAfterHandshake {
+impl EndpointHooks for AllowOnlyAfterHandshake {
     async fn after_handshake<'a>(&'a self, conn: &'a Connection) -> AfterHandshakeOutcome {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        if conn.remote_id() == self.refused {
+        if conn.remote_id() == self.allowed {
+            AfterHandshakeOutcome::Accept
+        } else {
             AfterHandshakeOutcome::Reject {
                 error_code: 1u32.into(),
                 reason: b"not paired".to_vec(),
             }
-        } else {
-            AfterHandshakeOutcome::Accept
         }
     }
 }
@@ -266,6 +276,8 @@ impl EndpointHooks for RejectAfterHandshake {
 #[derive(Debug, Default)]
 struct FilterLog {
     relay_from_b: usize,
+    /// Case `relay-lies`: relay packets with the endpoint ID of P (in the list of A).
+    relay_from_listed: usize,
     relay_from_other: usize,
     ip: Vec<SocketAddr>,
     custom: usize,
@@ -351,7 +363,23 @@ async fn run_round(case: Case, round: usize, trace: &TraceBuffer) -> Result<Obse
     let _ = trace.take();
     let (relay_server, relay_map, relay_url, ca, relay_addrs) = start_local_relay().await?;
 
-    // B first, so that A's filter and hook know the ID of B.
+    // P is a paired phone: its key is "in the list" of A. P itself never connects.
+    let key_p = SecretKey::generate();
+    let id_p = key_p.public();
+
+    let filter_log = Arc::new(Mutex::new(FilterLog::default()));
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let mut builder_a = local_builder(&relay_map, &ca)?;
+    if matches!(case, Case::AfterHandshake | Case::RelayLies) {
+        builder_a = builder_a.hooks(AllowOnlyAfterHandshake {
+            allowed: id_p,
+            calls: hook_calls.clone(),
+        });
+    }
+    let ep_a = builder_a.bind().await?;
+    check_loopback(&ep_a, "A")?;
+    let id_a = ep_a.id();
+
     let mut builder_b = local_builder(&relay_map, &ca)?;
     if case == Case::FilterIgnoreClassicKx {
         let mut provider = (*iroh::tls::default_provider()).clone();
@@ -360,26 +388,22 @@ async fn run_round(case: Case, round: usize, trace: &TraceBuffer) -> Result<Obse
             .retain(|g| g.name() != rustls::NamedGroup::X25519MLKEM768);
         builder_b = builder_b.crypto_provider(Arc::new(provider));
     }
+    let mut liar_tasks = Vec::new();
+    if case == Case::RelayLies {
+        let (forward, tasks) = liar::start(&relay_url, &ca, local_dns(), key_p, id_a).await?;
+        liar_tasks = tasks;
+        builder_b = builder_b
+            .relay_mode(RelayMode::Disabled)
+            .add_custom_transport(Arc::new(forward));
+    }
     let ep_b = builder_b.bind().await?;
     check_loopback(&ep_b, "B")?;
     let id_b = ep_b.id();
 
-    let filter_log = Arc::new(Mutex::new(FilterLog::default()));
-    let hook_calls = Arc::new(AtomicUsize::new(0));
-    let mut builder_a = local_builder(&relay_map, &ca)?;
-    if case == Case::AfterHandshake {
-        builder_a = builder_a.hooks(RejectAfterHandshake {
-            refused: id_b,
-            calls: hook_calls.clone(),
-        });
-    }
-    let ep_a = builder_a.bind().await?;
-    check_loopback(&ep_a, "A")?;
-    let id_a = ep_a.id();
-
     let mut router = Router::builder(ep_a.clone());
     if case != Case::AfterHandshake {
         let log = filter_log.clone();
+        let lies = case == Case::RelayLies;
         let verdict_for_b = match case {
             Case::FilterIgnore | Case::FilterIgnoreClassicKx => IncomingFilterOutcome::Ignore,
             Case::FilterReject => IncomingFilterOutcome::Reject,
@@ -388,6 +412,11 @@ async fn run_round(case: Case, round: usize, trace: &TraceBuffer) -> Result<Obse
         router = router.incoming_filter(Arc::new(move |incoming: &Incoming| {
             let mut log = log.lock().unwrap_or_else(|p| p.into_inner());
             match incoming.remote_addr() {
+                IncomingAddr::Relay { endpoint_id, .. } if lies && endpoint_id == id_p => {
+                    // The rule of design 8.5: a key in the list passes the filter.
+                    log.relay_from_listed += 1;
+                    IncomingFilterOutcome::Accept
+                }
                 IncomingAddr::Relay { endpoint_id, .. } if endpoint_id == id_b => {
                     log.relay_from_b += 1;
                     // Can the filter read the ALPN before it decides (design 8.5 needs
@@ -418,6 +447,8 @@ async fn run_round(case: Case, round: usize, trace: &TraceBuffer) -> Result<Obse
                     log.ip.push(addr);
                     verdict_for_b
                 }
+                // `IncomingAddr::Custom`, and each later kind: the enum is
+                // `#[non_exhaustive]`, so the rule of 8.5 ignores what it does not know.
                 _ => {
                     log.custom += 1;
                     IncomingFilterOutcome::Ignore
@@ -431,9 +462,11 @@ async fn run_round(case: Case, round: usize, trace: &TraceBuffer) -> Result<Obse
     tokio::time::timeout(Duration::from_secs(10), ep_a.online())
         .await
         .context("A did not reach the local relay")?;
-    tokio::time::timeout(Duration::from_secs(10), ep_b.online())
-        .await
-        .context("B did not reach the local relay")?;
+    if case != Case::RelayLies {
+        tokio::time::timeout(Duration::from_secs(10), ep_b.online())
+            .await
+            .context("B did not reach the local relay")?;
+    }
 
     // Wait until A knows its own direct address (from the bound socket).
     let a_direct: BTreeSet<SocketAddr> = {
@@ -459,8 +492,13 @@ async fn run_round(case: Case, round: usize, trace: &TraceBuffer) -> Result<Obse
         }
     }
 
-    // B dials A with the endpoint ID and the relay URL only: no direct address.
-    let dial = EndpointAddr::new(id_a).with_relay_url(relay_url.clone());
+    // B dials A with the endpoint ID and the relay URL only: no direct address. In the
+    // case `relay-lies`, B dials the custom address that goes through the liar.
+    let dial = if case == Case::RelayLies {
+        EndpointAddr::from_parts(id_a, [TransportAddr::Custom(liar::addr_of_a())])
+    } else {
+        EndpointAddr::new(id_a).with_relay_url(relay_url.clone())
+    };
     if dial.ip_addrs().next().is_some() {
         bail!("the dial address of B holds a direct address");
     }
@@ -557,6 +595,9 @@ async fn run_round(case: Case, round: usize, trace: &TraceBuffer) -> Result<Obse
     router.shutdown().await.ok();
     ep_b.close().await;
     ep_a.close().await;
+    for t in liar_tasks {
+        t.abort();
+    }
     drop(relay_server);
     tokio::time::sleep(Duration::from_millis(100)).await;
 
@@ -614,7 +655,8 @@ async fn run_round(case: Case, round: usize, trace: &TraceBuffer) -> Result<Obse
             obs.relay_trace_lines_with_a_addr += 1;
         } else if has_a_addr && !in_a {
             obs.other_trace_lines_with_a_addr += 1;
-            println!("    other trace line with an address of A: {line}");
+            let scrubbed = line.replace(&short_a, "<A>").replace(&short_b, "<B>");
+            println!("    other trace line with an address of A: {scrubbed}");
         }
     }
 
@@ -654,8 +696,12 @@ fn print_observation(obs: &Observation) {
     let n = |s: &BTreeSet<SocketAddr>| s.intersection(&obs.a_direct).count();
     println!("    connect of B:                     {}", obs.connect);
     println!(
-        "    filter of A saw:                  relay from B {}, relay from other {}, direct {:?}, custom {}",
-        obs.filter.relay_from_b, obs.filter.relay_from_other, obs.filter.ip, obs.filter.custom
+        "    filter of A saw:                  relay from B {}, relay as P (listed) {}, relay from other {}, direct {:?}, custom {}",
+        obs.filter.relay_from_b,
+        obs.filter.relay_from_listed,
+        obs.filter.relay_from_other,
+        obs.filter.ip,
+        obs.filter.custom
     );
     println!(
         "    filter read the ALPN of B:        yes {}, none {}, other {:?}",

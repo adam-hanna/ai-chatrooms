@@ -3014,10 +3014,13 @@ name = "spike-remote-filter"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "bytes",
  "iroh",
+ "iroh-base",
  "iroh-relay",
  "n0-future",
  "n0-watcher",
+ "noq-udp",
  "rustls",
  "tokio",
  "tracing",
