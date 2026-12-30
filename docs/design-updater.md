@@ -233,11 +233,22 @@ pub fn others_can_change(path: &Path) -> std::io::Result<Option<String>>;   // s
 // process/platform.rs (U3): environment_for_programs applies the changes with this function
 pub fn environment_with_changes(vars: BTreeMap<OsString, OsString>,
     changes: Vec<(OsString, Option<OsString>)>) -> BTreeMap<OsString, OsString>;
-// store/copy.rs (U2); U2 owns this file and `commands/data.rs`, so it can change them
+// store/copy.rs (U2, built)
 pub const BACKUPS_DIR: &str = "backups";
-pub fn list_copies(data_dir: &Path) -> StoreResult<Vec<DatabaseCopy>>;
-pub fn delete_copies(data_dir: &Path) -> StoreResult<()>;
+pub const LAST_STARTED_KEY: &str = "app.lastStartedVersion";
+pub const COMPLETE_START_KEY: &str = "app.completeStartId";  // a random value of each complete start (section 8.1)
+pub const KEEP_DAYS: i64 = 30;
+pub fn list_copies(data_dir: &Path) -> std::io::Result<Vec<DatabaseCopy>>;   // newest first
+pub fn delete_copies(data_dir: &Path) -> std::io::Result<()>;
+pub enum CopyError { NoSpace { needed_mb: u64, folder: String },
+    Failed { reason: String, needed_mb: u64, folder: String } }   // From<CopyError> for Error gives Error::Startup(text)
+pub struct Removed { pub older: usize, pub expired: usize, pub partial: usize }
+// store/mod.rs (U2, built)
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+impl Store { pub async fn complete_start(&self) -> Result<copy::Removed>; }   // `launch` in state.rs calls it at core://ready
 ```
+
+U2 changed the result of `list_copies` and `delete_copies` from `StoreResult` to `std::io::Result`: a file error is not a store error, and a new `StoreError` variant would change the exhaustive match in `commands/support.rs`. A failed copy is `Error::Startup` with the text of `CopyError`, so that `commands/support.rs` needs no change either.
 
 The source and the place (U3). U5 makes the source with `PluginSource::new(app, SourceSettings::for_this_app())` and asks `place::action(&Place::of_this_app())`:
 
@@ -341,6 +352,7 @@ pub struct DataInfo {
     pub log_dir: String,
     pub database_bytes: u64,
     pub copies: Vec<DatabaseCopy>,             // new: the database copies, newest first
+    pub copies_error: Option<String>,          // new: the copies cannot be listed; then `copies` is empty
 }
 
 pub struct DatabaseCopy { pub target_version: String, pub made_at: UnixMillis, pub bytes: u64 }
@@ -661,36 +673,87 @@ A migration goes one way: an older version refuses the database (`VersionMissing
 
 **The new version makes the copy at its start, before its first migration.** This also covers an update by hand (DMG, `.deb`).
 
-The core writes the key `app.lastStartedVersion` to `app_meta` when a start is complete (`core://ready`). `Store::open` reads it before the migrator. A copy is needed when the database exists and one of these is true:
+The core writes the key `app.lastStartedVersion` to `app_meta` when a start is complete (`core://ready`): `launch` in `state.rs` calls `Store::complete_start` before `CoreState::set_ready` and the event. The value is plain text, the version of the binary (`store::APP_VERSION`, from `CARGO_PKG_VERSION`; Tauri takes the version of the app from the same field). In the same SQL statement, the core writes the key `app.completeStartId`: a new random value of 128 bits (32 hex digits, from the random source of the system) at each complete start. `v0.1.0` writes neither key. `Store::open` reads both before the migrator. A copy is needed when the database exists and one of these is true:
 
 - the binary has a migration that the database does not have;
 - `app.lastStartedVersion` is not the version of the binary, or it is missing (each start after `v0.1.0`).
 
-A new database gets no copy.
+A new database gets no copy. A database with no applied migration counts as new.
 
-**A copy belongs to its target version**, the version of the binary that made it. When a copy for the same target exists, the start makes no second copy and keeps that one. Example: a release with two migrations. Start 1 makes the copy, migration 1 passes, and migration 2 fails. Start 2 finds the copy for this target, keeps it, and runs the migrations again. The copy still holds the state before migration 1.
+**A database that the migrator refuses gets no copy.** The rules of the migrator (sqlx 0.9): an applied migration that the binary does not have (a newer version of the app), an applied migration with another checksum, or a failed migration row. Then the store makes no copy, deletes nothing in `backups/` and writes nothing: the migrator stops the start with its error, as before.
+
+**Only one start at a time.** `Core::start_with` takes the single-instance lock of the data directory (`instance.rs`) before `Store::open`. A second copy of the app stops at the lock, or brings the window of the first copy to the front. So only one process reads the need and makes the copy. `Store::open` itself takes no lock: a test that opens one database two times at once can make two copies with two names. Nothing is lost then.
+
+**A copy belongs to its target version**, the version of the binary that made it. When a copy for the same target exists, the start compares the newest one with the database (`copy::holds_the_state`). It makes no second copy when the copy holds the state of the last complete start:
+
+- both have `app.completeStartId`, with the same value: no complete start came after the copy, and only starts that did not complete changed the database; or
+- neither has `app.completeStartId` (the last complete start was by `v0.1.0`), and the database has each migration of the copy and more: a start that did not complete applied them, and `v0.1.0` cannot open such a database, so it did not run after the copy.
+
+Else the start makes a second copy for the same target. This is the case when the old version ran again after a failed start: the user went back by hand, with no migration to undo, and then installs the same new version again. The second copy has the rows that the old version wrote in between, and the keep rule of section 8.3 deletes the first copy at the next complete start. Its name time is at least one second after the name time of the first copy, also when the clock moved back. A copy that cannot be read, or that has no migration, also gives a second copy.
+
+The random value is the exact signal: it changes at each complete start of a version with this code, and at no other time. Two complete starts give the same value only with a chance of 2^-128. A count would not be exact: after a restore by hand of the older of two copies, the count of the database can become equal to the count of the newer copy again. `v0.1.0` changes nothing that the app can compare exactly before the copy (`PRAGMA data_version` is not stable across connections, and the highest `seq` or the count of rows is not exact). So with a database of `v0.1.0` and the same migrations as the copy, the app makes the new copy, and then compares it with the newest copy for the target, byte for byte, before the rename (section 8.2, step 3). When they are equal, `v0.1.0` did not change the database: the app deletes the new partial file and keeps the old copy. When a byte differs, both copies stay. `VACUUM INTO` writes the same bytes for the same content (the tests show it). Where it does not, the copies differ and both stay: that costs disk space and deletes no state.
+
+Example: a release with two migrations. Start 1 makes the copy, migration 1 passes, and migration 2 fails. Start 2 finds the copy for this target with the same value (or, after `v0.1.0`, with fewer migrations than the database), keeps it, and runs the migrations again. The copy still holds the state before migration 1.
 
 ### 8.2 How
 
-1. Make the folder `<data directory>/backups/` (mode 0700) and an empty file `before-<target version>-<UTC time>.db.partial` (mode 0600), both with the private functions of `platform`.
-2. `VACUUM INTO` this file, on the write connection. It includes the WAL file and leaves out the free pages. SQLite permits an empty target file.
-3. `PRAGMA quick_check` on the copy, sync the file, and rename it to its name without `.partial`.
-4. Delete each `.partial` file of an earlier start.
+1. Make the folder `<data directory>/backups/` (mode 0700) and an empty file `before-<target version>-<UTC time>.db.partial` (mode 0600), both with the private functions of `platform` (on Windows: the private access control list from the creation). A link or a file at the place of `backups/` fails the copy; the file is made with "create new" and refuses a link.
+2. `VACUUM INTO` this file, on the write connection. It includes the WAL file and leaves out the free pages. SQLite permits an empty target file. It does not change the database.
+3. `PRAGMA quick_check` on the copy, and a check that the copy has the last applied migration of the database, on a read-only `immutable` connection (no lock, and no `-wal` or `-shm` file of the copy). When a copy for the same target exists (section 8.1), compare the partial file with the newest one: the size first, then the bytes in blocks of 64 KiB (no file in memory as a whole). When they are equal, delete the partial file and its side files, and keep the old copy. Each handle of the compare is closed before the delete, so Windows can delete the file. When the delete fails (for example a virus scanner holds the new file on Windows), the start goes on with a warning in the log: a good copy for the target exists, and the next copy or the next complete start deletes the partial file. A compare that fails keeps both. Else sync the file, rename it to its name without `.partial`, and sync the folder (Windows cannot open a folder as a file: there NTFS keeps the rename in its journal).
+4. Delete each partial file of an earlier start. A complete start deletes them too (section 8.3).
+
+A partial file is a file with the name form `before-<version>-<time>.db.partial`, or that name with `-journal`, `-wal` or `-shm` after it. `VACUUM INTO` makes the side file `<partial>-journal` while it writes, and a crash, a kill or a full disk can leave it. The failure path, the next copy, the complete start, "Delete" and Delete room delete each partial file.
+
+The name: `before-<version>-<YYYYMMDDTHHMMSSZ>.db`, with the time of the store clock in whole seconds, for example `before-0.2.0-rc.1-20261229T101530Z.db`. A version must have only ASCII letters, digits, `.`, `+` and `-` (at most 64 characters), else the copy fails. The list reads the version and the time back from the name.
+
+A file with the name form of a copy (no `.partial`) is thus always a complete and checked copy. A crash, a kill or a full disk in the middle leaves only partial files. The list ignores them, and the next copy or the next complete start deletes them. The database is never changed by a copy. When a step fails, the store deletes the partial files, closes the write connection and runs no migration.
+
+The code never follows a link at `backups/` or at a file in it, and it lists and deletes only regular files with the name form of a copy or of a partial copy. No command takes a name or a path from the UI. No log line holds a row of the copy.
 
 A test on this Mac: a WAL file of 303 MB with 100 MB of deleted rows gave a copy of 201 MB in 0.2 s, with mode 0600.
 
 ### 8.3 Size, failure and removal
 
-- **Size:** at most the size of the database for each copy. Usually one copy exists. Two exist only after a start of a version that did not complete.
-- **Failure** (for example a full disk): the app deletes the partial file, runs no migration and shows a startup error: "The app needs a copy of your database before it updates it, and there is not enough space. It needs about N MB in <folder>. Your data did not change." The user makes space and starts the app again. The earlier version can still open the database.
-- **Removal of older copies:** only after a complete start of the new version (`core://ready`). Then the core deletes each copy of another target version.
-- **Removal after 30 days:** the copy of the running version, at the first complete start after 30 days.
-- **Delete:** "Delete" in the settings group "Data" (`delete_database_copies`).
-- **Delete room** deletes each copy first, then asks the hub to delete the room. The copy holds the text of the room, and the app promises that the text of a deleted room does not stay (`docs/design-m4.md`, section 8.3). The order keeps that promise after a crash between the two steps. The confirmation says it.
+- **Size:** at most the size of the database for each copy. Usually one copy exists. More exist only after starts that did not complete, or when the user deleted the way back (below).
+- **Free space:** the copy needs at most the size of the database file and its WAL file in the folder of the data directory, and a small `-journal` side file while `VACUUM INTO` writes. The app does not measure the free space before the copy: no portable function gives it. It uses the error of the system (`StorageFull`, or `SQLITE_FULL` from SQLite).
+- **Time:** the copy makes the start longer. The review of PR #543 measured on a Mac about 1.5 s for `VACUUM INTO` and 0.25 s for `quick_check` with a database of 318 MB: about 5 s for each GB. The copy has no time limit: it waits for the local disk, not for something outside the core. The window shows "Starting the core…" in this time. Only a start that needs a copy (section 8.1) pays it.
+- **Failure** (for example a full disk): the app deletes the partial file, runs no migration and shows a startup error: "The app needs a copy of your database before it updates it, and there is not enough space. It needs about N MB in <folder>. Your data did not change." N is the size of the database file and its WAL file, rounded up to MB. The folder shows the home folder as `~`. Each other failure (for example a folder that the app cannot write, or a link at `backups/`) gives: "The app needs a copy of your database before it updates it, and the copy failed: <kind>. It needs about N MB in <folder>. Your data did not change." The kind holds no path and no room text: an error of the system gives its kind (for example "permission denied"), a SQLite error gives its result code and a fixed text (for example "SQLite error 11 (the file is damaged)"), and a link or a file at `backups/` gives "the folder "backups" in the data folder is a link or a file; move it away, then start the app again". The user makes space and starts the app again. The earlier version can still open the database.
+- **Removal:** only after a complete start (`core://ready`). `Store::complete_start` reads `app.lastStartedVersion` before it writes the new value: the old value is the version of the last complete start before this one (none for `v0.1.0`). The **base** of a copy is the value of `app.lastStartedVersion` in the copy itself: the version of the last complete start before the copy was made. Then three rules apply, in this order:
+  1. Each partial file goes.
+  2. Each copy made 30 days ago or earlier goes.
+  3. Only at the first complete start after a change of the version (the old value is not the version of the binary): the app chooses the **way back**, the copy with the state of the last complete start, by its content (`copy::way_back`). When it finds one, each other copy goes. Else no other copy goes.
+
+  **How the app chooses the way back.** The candidates are the copies whose base is the old value. Each candidate holds the state of the last complete start: after it, a start that did not complete only adds migration rows (sqlx runs each migration in a transaction, and a migration with `-- no-transaction` manages its own; see `store/mod.rs`), and the old version cannot open a database with a migration that it does not have. So the app reads the set of applied migrations of each candidate (one indexed read on the same `immutable` connection as the base). The way back has the smallest set, and that set must be in the set of each candidate. Of the candidates with exactly that set, the newest name time wins (then the later name).
+
+  - **The set, not the last version.** Migrations can merge out of timestamp order (section "Parallel work" of `AGENTS.md`). A start that did not complete can thus add a migration with a lower version than the last one, and the partly migrated copy has the same last version as the way back. The count or the set of the applied rows shows the difference. The app compares the sets.
+  - **The newest of the same set.** Copies with the same set and the same base differ only in the rows that the old version (or a start that did not complete) wrote between them. The old version can run again between two failed starts of new versions: the user goes back by hand, with no migration to undo. When the second start is another new version, its copy has those rows. When it is the same new version, the start makes a second copy for that target (section 8.1), and that copy has those rows. The newest copy is thus the one with those rows.
+  - **A clock that moved back** can make the app choose an older copy of the same set: that copy opens with the old version, but it can lack the rows written between the two copies. It can never make the app choose a partly migrated copy, because the set decides that, not the time. Two copies for the same target cannot have this fault: the second one gets the later name time (section 8.1). A clock that is 30 or more days ahead at a complete start deletes each copy by rule 2, also the way back.
+  - **No copy goes by rule 3** when the base or the set of any copy cannot be read (for example a damaged copy, or a sharing violation on Windows), when a copy has no migration (the app never makes one: only a file that somebody put in `backups/` by hand), when no copy has the old value as its base (the user deleted it, or it expired), or when no candidate set is in the set of each other candidate (only after a restore by hand). A copy is never deleted on a guess. Rule 2 still deletes each copy after 30 days.
+
+  So the app keeps the copy with the state of the last complete start until a later complete start makes it old. A start that never became complete never causes the delete of the only copy that the last working version can open.
+
+  **The cases** (tests in `store/copy.rs`):
+
+  - `a_start_that_never_completed_does_not_delete_the_way_back` (the case of the first review of PR #543): `0.1.0` starts completely. `0.2.0` makes copy A (base `0.1.0`) and fails after migration 1 of 2. `0.2.1` makes copy B (base `0.1.0` too, because `0.2.0` never wrote the key, but with migration 1 of `0.2.0` in it) and starts completely. A has the smaller set: B goes, A stays, and A opens with `0.1.0`. A later complete start of `0.2.1` changes nothing. The next version makes a copy with base `0.2.1`, and its first complete start deletes A.
+  - `a_version_that_ran_again_keeps_its_newer_copy` (the case of the second review): `0.2.0` runs. `0.3.0` makes copy A and its start does not complete, with no migration. The user goes back to `0.2.0`, which writes new rows and starts completely. `0.3.1` makes copy B with those rows. A and B have the same set, so B, the newer one, stays.
+  - `a_clock_that_moved_back_does_not_choose_a_partly_migrated_copy`: the first case, with copy B made one hour before copy A by the clock. A stays.
+  - `a_downgrade_then_the_upgrade_again_keeps_the_new_rows`: `0.2.0` migrates. The user moves its copy back (section 8.4) and runs `0.1.0`, which writes new rows. `0.2.0` again makes a copy with those rows and keeps it.
+  - `two_failed_versions_in_a_row_keep_the_first_copy`: two failed versions with a migration below the last version of `0.1.0`, then a fixed version. Each of the three copies has the same last version. Only the first copy has the smallest set, and it stays.
+  - `the_same_version_again_after_going_back_makes_a_new_copy` (the case of the third review): `0.2.0` runs; `0.3.0` makes copy A and its start does not complete; the user goes back to `0.2.0`, which writes new rows; the same `0.3.0` again makes a second copy with those rows, and its complete start deletes A. `after_v0_1_0_the_same_version_again_makes_a_new_copy` is the same case after `v0.1.0`, and `after_v0_1_0_a_partly_migrated_database_gets_no_second_copy` the example of section 8.1 after `v0.1.0`.
+  - `failed_starts_after_v0_1_0_with_no_change_add_no_copy` (the fourth review): after `v0.1.0`, five failed starts of `0.2.0` leave one copy; after a change by `v0.1.0`, a second copy stays. `repeated_failed_starts_after_two_copies_add_no_copy`: the compare is with the newest copy for the target. `a_value_on_one_side_only_gives_a_new_copy` and `a_restore_of_an_older_copy_then_a_complete_start_gives_a_new_copy`: the random value after a restore by hand.
+  - `the_upgrade_path_from_v0_1_0`: `v0.1.0`, then `0.2.0` with a migration, then `0.3.0`. The copy of `v0.1.0` has no base, so it is not a candidate at `0.3.0`, and the copy with the data of `0.2.0` stays.
+  - `an_unreadable_copy_stops_the_keep_rule`, `a_copy_with_no_migration_stops_the_keep_rule`, `with_no_way_back_no_other_copy_goes` (two copies stay) and `copies_with_no_common_state_all_stay`: no copy goes by rule 3.
+
+  **The cost in disk space:** one more database (the way back) for at most 30 days after it was made. Until a new version starts completely: one more database for each failed start of a new target version; no more database for a failed start of a target that has a copy, except one more database for each cycle of a failed start of the new version and a complete start of the old version in between (after `v0.1.0`: each cycle in which `v0.1.0` changed the database). A complete start of the old version deletes none of them (rule 3 runs only after a change of the version). They go at the first complete start of a new version, which leaves one copy unless the keep rule cannot choose, or by rule 2 at a complete start 30 days after each was made. When no copy can be chosen as the way back, the other copies stay until they are 30 days old. The way back can be older than the copy of the running version, so it can be smaller or larger. The rule never deletes a copy too early: it deletes a copy only when a copy with the state of the last complete start stays.
+- **Delete:** "Delete" in the settings group "Data" (`delete_database_copies`). It asks first, with the focus on Cancel. The group lists each copy: "Before version 0.2.0, made Dec 29, 2026 (4.0 MB)".
+- **A list that fails** (for example a link at `backups/`): `get_data_info` keeps the paths and the size of the database, and gives the text of the error in `copies_error` (no path), with an empty `copies`. The group shows "The database copies could not be read: <text>", and no "Delete…" button. "Show in file manager" and Export room stay usable.
+- **Delete room** deletes each copy first, then asks the hub to delete the room. The copy holds the text of the room, and the app promises that the text of a deleted room does not stay (`docs/design-m4.md`, section 8.3). The order keeps that promise after a crash between the two steps. The confirmation says it. When a copy cannot be deleted, the delete stops before any other step with `io`: "the database copies could not be deleted, so the room was not deleted: <text>", with the same text with no path as above.
 
 ### 8.4 Going back
 
-Only by hand, with the steps on the documentation site (`site/`): quit the app; install the earlier version; in the data directory, delete `ai-chatrooms.db-wal` and `ai-chatrooms.db-shm` when they exist, and put the copy in the place of `ai-chatrooms.db`. The messages after the update are lost.
+Only by hand, with the steps on the documentation site (`site/`): quit the app; install the earlier version; in the data directory, delete `ai-chatrooms.db-wal` and `ai-chatrooms.db-shm` when they exist, and move the copy to the place of `ai-chatrooms.db`. The messages after the update are lost.
+
+Move the copy, do not copy it. A copy that stays in `backups/` belongs to its target version (section 8.1): a later start of that version then makes no new copy, and the messages that the earlier version wrote would be in no copy.
 
 ## 9. The UI
 
@@ -877,7 +940,7 @@ The updater replaces the program of the user, so a fault here affects each user.
 - The event: `update://changed` goes out also after `Core::shutdown`.
 - The phone side (with a stand-in `RemoteService`): the install stops remote access with the reason "update" before `Core::shutdown`; the remote rows of section 9.2; "Update the phone app too" only at a change of the minor version. The refusal of each update command from a phone is the test of phone design 5.1.
 - `record.rs`: each row of section 7.4, a damaged file, and the wait for the lock.
-- `store/copy.rs`: no copy for a new database; a copy at a change of the version with no migration; a copy before a migration; the content and the mode; a failure leaves the database at its old version; **a failure after migration 1 of 2, then a second start: no second copy, and the first copy still opens with the migrator of the earlier version**; older copies stay until a complete start; 30 days; Delete room deletes the copy before the room.
+- `store/copy.rs`: no copy for a new database; a copy at a change of the version with no migration; a copy before a migration; the content and the mode; a failure leaves the database at its old version; **a failure after migration 1 of 2, then a second start: no second copy, and the first copy still opens with the migrator of the earlier version**; older copies stay until a complete start; 30 days; Delete room deletes the copy before the room; a damaged copy and a copy without the last migration fail the check; a failed migration row gets no copy; the side files of a partial file go; a SQLite error text holds no path; the case of the review of PR #543 in section 8.3 and a complete start with no way back.
 - The configuration: when `plugins.updater` exists, `requireSignedVersion` is true, it has no `dangerous…` key and no `allowDowngrades`, and it has one `https` endpoint. No updater permission is in `capabilities/`. `tests/architecture.rs`: only `update/source.rs` names the plugin.
 - The UI: each text and button of section 9.2 from an `UpdateStatus`.
 
@@ -1007,6 +1070,8 @@ The owner decided each decision on 29 December 2026 (the comments of issue #485)
 | D8 | Where do the backups of the keys and their passwords go? | **Decided by the owner on 29 December 2026: each key file in two places that are not the computer; each password only in your password manager**, never in the same place as a key file | A lost key ends the updates of each installed app. Only you can choose the places |
 | D9 | May the process that starts the app again outlive the core (section 6.4)? | **Decided by the owner on 29 December 2026: yes**, only for the restart process of the updater, with the rules of section 6.4 and the text of U9 in `AGENTS.md` | No restart is possible without it |
 | D10 | One self-made certificate signs each macOS release (section 6.5)? | **Decided by the owner on 29 December 2026: yes, from `v0.2.0`**, if U10 is ready in time. S5 shows if it also keeps the folder permissions | The second spike shows that it keeps the keychain access after an update; the phone design needs that. The cost: a second secret with the same rules, and one more job. Gatekeeper still blocks the first start |
+
+Note of 2026-12-30 on D6 (the reviews of PR #543): the app keeps a copy by its base and its content (section 8.3, rule 3), not by its target version alone. The cost: disk space of one more database (the way back) for at most 30 days after it was made; until a new version starts completely, one more database for each failed start of a new version; when no copy can be chosen as the way back (the user deleted it, a copy cannot be read, or the copies have no common state), the other copies stay until they are 30 days old. The text of D6, "two after a failed start", is thus not exact. Until a new version starts completely, each failed start of a new target version adds one database, and each cycle of a failed start of the new version and a complete start of the old version adds one more database for the same target (after `v0.1.0`: each cycle in which `v0.1.0` changed the database; a copy with the same bytes is not kept). A complete start of the old version deletes none of them. They go at the first complete start of a new version, which leaves one copy unless the keep rule cannot choose (section 8.3, rule 3), or after 30 days.
 
 ## 16. The issues
 

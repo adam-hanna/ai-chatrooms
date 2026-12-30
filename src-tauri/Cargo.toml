@@ -167,6 +167,9 @@ rmcp = { version = "3.12.1", default-features = false, features = [
   "reqwest",
   "transport-streamable-http-client-reqwest",
 ] }
+# The socket of the standard error in tests/shell_line_shells.rs: its buffer
+# sizes, and `SOCK_SEQPACKET` on Linux (feature `all`; issue #549).
+socket2 = { version = "0.6.5", features = ["all"] }
 tauri = { version = "~2.13.0", features = ["test"] }
 tempfile = "3.27.0"
 # The manifest rules of tests/architecture.rs: each form of a TOML key reads

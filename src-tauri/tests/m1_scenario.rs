@@ -1339,7 +1339,7 @@ const STUBS_459_4: &[&str] = &[];
 const UPDATER_STUB_FILES: &[&[&str]] = &[STUBS_UPD_U2, STUBS_UPD_U4, STUBS_UPD_U5];
 
 /// Issue U2: `store::copy::{list_copies, delete_copies}`.
-const STUBS_UPD_U2: &[&str] = &["store/copy.rs"];
+const STUBS_UPD_U2: &[&str] = &[];
 
 /// Issue U4: the hub step `SetUpdateHold`.
 const STUBS_UPD_U4: &[&str] = &[];
