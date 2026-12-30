@@ -833,18 +833,50 @@ async fn each_thread_binds_its_token_to_the_shared_process_and_the_check_seals_i
     assert_eq!(a_bound.leader(), server);
     assert!(a_bound.is_sealed());
     // R3: the shared process has the loopback names.
-    if platform::UNIX_PROCESSES {
-        let environment =
-            std::fs::read_to_string(harness.dir.path().join("no_proxy")).unwrap_or_default();
-        assert_eq!(
-            environment.trim(),
-            "127.0.0.1,localhost 127.0.0.1,localhost",
-            "R3"
-        );
-    }
+    let environment = std::fs::read_to_string(harness.dir.path().join("no_proxy")).unwrap();
+    assert_eq!(environment.trim(), expected_no_proxy(), "R3");
     a.shutdown().await.unwrap();
     b.shutdown().await.unwrap();
     harness.assert_clean().await;
+}
+
+/// #431, design 11.1 (review of PR #597, P2-2, M15): the slot of each
+/// thread is bound before the driver writes its `thread/start`.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_bind_comes_before_the_thread_start() {
+    let harness = Harness::new(&[]).await;
+    let cfg = harness.config();
+    let relay = StdinRelay::new(
+        Arc::clone(&harness.manager) as Arc<dyn ProcessSpawner>,
+        &cfg.bus_url,
+        "\"method\":\"thread/start\"",
+    );
+    let (mut ctx, mut events) = harness.context();
+    ctx.spawner = Arc::clone(&relay) as Arc<dyn ProcessSpawner>;
+    let mut driver = harness.factory.create(ctx).await.unwrap();
+    driver.start(&cfg).await.unwrap();
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        DriverEvent::SessionReady { .. }
+    ));
+    assert_eq!(relay.seen(), [true]);
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+/// R3: the line `"<NO_PROXY> <no_proxy>"` that a fake CLI writes when the
+/// user has no value, derived from the system (`<unset>` for a name that
+/// the system does not have apart: on Windows the two names are one
+/// variable, and the shell of the fake sees only `NO_PROXY`).
+fn expected_no_proxy() -> String {
+    let set = ai_chatrooms::drivers::loopback_no_proxy(&AgentEnv::from_vars(BTreeMap::new()));
+    let value_of = |name: &str| {
+        set.iter()
+            .find(|(known, _)| known == name)
+            .map_or_else(|| "<unset>".to_owned(), |(_, value)| value.clone())
+    };
+    format!("{} {}", value_of("NO_PROXY"), value_of("no_proxy"))
 }
 
 /// #431 (`docs/design-agent-identity.md`, section 7.5): a failed bus check
@@ -4669,4 +4701,83 @@ async fn a_steer_in_the_stop_window_counts_no_attempt_and_uses_no_restart() {
         driver.shutdown().await.unwrap();
     }
     harness.assert_clean().await;
+}
+
+/// #431 (review of PR #597, P2-2): a spawner that puts a relay in front of
+/// the stdin of the child. For each line with `marker` that the driver
+/// writes, the relay records if the token of `url` is bound, before the
+/// child gets the line. So a bind that comes after the answer of the child
+/// is seen as "not bound". Unix only (a pipe of the test process).
+#[cfg(unix)]
+struct StdinRelay {
+    inner: Arc<dyn ProcessSpawner>,
+    url: BusUrl,
+    marker: &'static str,
+    seen: Arc<std::sync::Mutex<Vec<bool>>>,
+}
+
+#[cfg(unix)]
+impl StdinRelay {
+    fn new(inner: Arc<dyn ProcessSpawner>, url: &BusUrl, marker: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            url: url.clone(),
+            marker,
+            seen: Arc::default(),
+        })
+    }
+
+    /// For each line with the marker so far: the token was bound.
+    fn seen(&self) -> Vec<bool> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl ProcessSpawner for StdinRelay {
+    async fn spawn(&self, spec: ChildSpec) -> Result<ManagedChild, ProcessError> {
+        use std::io::{BufRead as _, Write as _};
+        let ManagedChild {
+            stdin,
+            stdout,
+            stderr,
+            control,
+        } = self.inner.spawn(spec).await?;
+        let mut real = std::fs::File::from(stdin.into_owned_fd().unwrap());
+        let (reader, writer) = std::io::pipe().unwrap();
+        let stdin = tokio::process::ChildStdin::from_std(std::process::ChildStdin::from(
+            std::os::fd::OwnedFd::from(writer),
+        ))
+        .unwrap();
+        let (url, marker, seen) = (self.url.clone(), self.marker, Arc::clone(&self.seen));
+        std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(reader);
+            let mut line = Vec::new();
+            while matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+                if String::from_utf8_lossy(&line).contains(marker) {
+                    seen.lock().unwrap().push(url.peer().bound().is_some());
+                }
+                // The fd of tokio can be in the non-blocking mode.
+                let mut rest = &line[..];
+                while !rest.is_empty() {
+                    match real.write(rest) {
+                        Ok(0) => return,
+                        Ok(n) => rest = &rest[n..],
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(_) => return,
+                    }
+                }
+                line.clear();
+            }
+        });
+        Ok(ManagedChild {
+            stdin,
+            stdout,
+            stderr,
+            control,
+        })
+    }
 }

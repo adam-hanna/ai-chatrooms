@@ -75,13 +75,25 @@ impl FakeLookup {
         self.calls.load(Ordering::SeqCst)
     }
 
-    fn hold(&self) {
+    /// Holds each call until the returned guard is dropped: also when an
+    /// assert of the test fails, so that no blocking thread waits for ever.
+    fn hold(self: &Arc<Self>) -> Held {
         *self.held.lock().unwrap() = true;
+        Held(Arc::clone(self))
     }
 
     fn release(&self) {
         *self.held.lock().unwrap() = false;
         self.wake.notify_all();
+    }
+}
+
+/// The hold of a [`FakeLookup`]. The drop releases it.
+struct Held(Arc<FakeLookup>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.release();
     }
 }
 
@@ -237,13 +249,23 @@ impl Tree {
     }
 
     /// `/bin/sh` with `count` (1 or 2) `/bin/cat` children: a launcher that
-    /// starts its programs as children.
+    /// starts its programs as children. A POSIX shell gives `/dev/null` as
+    /// the stdin of a command with `&` when the script has no job control,
+    /// unless the command redirects its stdin itself: `<&0` is not such a
+    /// redirect in each shell (dash keeps `/dev/null`), so the script copies
+    /// stdin to the descriptor 3 first (review of PR #597, P1-1). Without it,
+    /// the first `cat` ends at once and the test waits for two children in
+    /// vain. `AICHATROOMS_TEST_LAUNCHER_SHELL` selects another shell (for
+    /// example `/bin/dash`) for a run on a system whose `/bin/sh` is another
+    /// shell.
     fn launcher(count: usize) -> Self {
         let script = match count {
             1 => "/bin/cat >/dev/null; :",
-            _ => "/bin/cat <&0 >/dev/null & /bin/cat >/dev/null; wait",
+            _ => "exec 3<&0; /bin/cat <&3 >/dev/null & /bin/cat >/dev/null; wait",
         };
-        let mut command = Command::new("/bin/sh");
+        let shell = std::env::var_os("AICHATROOMS_TEST_LAUNCHER_SHELL")
+            .unwrap_or_else(|| std::ffi::OsString::from("/bin/sh"));
+        let mut command = Command::new(shell);
         command.arg("-c").arg(script);
         Self::start(command, count)
     }
@@ -330,7 +352,7 @@ async fn a_bound_token_from_another_process_gets_404_and_takes_no_member_slot() 
     let mut rig = Rig::new(PEER_LIMITS, Owner::Is(me())).await;
     let url = rig.bound(&process);
     // A send from the test process: the bound process is the `cat`.
-    rig.lookup.hold();
+    let held = rig.lookup.hold();
     let request = {
         let bus = Arc::clone(&rig.bus);
         let url = url.clone();
@@ -348,7 +370,7 @@ async fn a_bound_token_from_another_process_gets_404_and_takes_no_member_slot() 
     // In the lookup: a place of the slot, and no member slot.
     assert_eq!(rig.member_slots(), 0);
     assert_eq!(rig.place_sets(), 1);
-    rig.lookup.release();
+    drop(held);
     let (head, body) = request.await.unwrap();
     assert!(head.starts_with("http/1.1 404"), "{head}");
     assert!(head.contains("connection: close"), "{head}");
@@ -485,7 +507,7 @@ async fn a_revoke_during_the_bind_wait_refuses_with_no_event() {
 async fn a_revoke_during_the_lookup_refuses_with_no_event() {
     let mut rig = Rig::new(PEER_LIMITS, Owner::Is(me())).await;
     let url = rig.bound(&PeerProcess::own_process());
-    rig.lookup.hold();
+    let held = rig.lookup.hold();
     let request = {
         let bus = Arc::clone(&rig.bus);
         let url = url.clone();
@@ -493,7 +515,7 @@ async fn a_revoke_during_the_lookup_refuses_with_no_event() {
     };
     assert!(eventually(|| rig.lookup.calls() == 1).await);
     BusEndpoints::revoke(&*rig.bus, &rig.fixture.implementer.id);
-    rig.lookup.release();
+    drop(held);
     assert_eq!(request.await.unwrap(), 404);
     assert_eq!(rig.drain(), Vec::new());
 }
@@ -504,7 +526,7 @@ async fn a_revoke_during_the_lookup_refuses_with_no_event() {
 async fn a_request_over_the_places_waits_for_a_free_place() {
     let rig = Rig::new(PEER_LIMITS, Owner::Is(me())).await;
     let url = rig.bound(&PeerProcess::own_process());
-    rig.lookup.hold();
+    let held = rig.lookup.hold();
     let mut requests = Vec::new();
     for _ in 0..=PEER_LIMITS.peer_pending {
         let bus = Arc::clone(&rig.bus);
@@ -516,7 +538,7 @@ async fn a_request_over_the_places_waits_for_a_free_place() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(rig.lookup.calls(), PEER_LIMITS.peer_pending);
     assert_eq!(rig.member_slots(), 0);
-    rig.lookup.release();
+    drop(held);
     for request in requests {
         assert_eq!(request.await.unwrap(), 200);
     }
@@ -536,7 +558,7 @@ async fn a_request_with_no_free_place_gets_404_at_the_bind_wait() {
     };
     let mut rig = Rig::new(limits, Owner::Is(me())).await;
     let url = rig.bound(&PeerProcess::own_process());
-    rig.lookup.hold();
+    let held = rig.lookup.hold();
     let mut requests = Vec::new();
     for _ in 0..limits.peer_pending {
         let bus = Arc::clone(&rig.bus);
@@ -559,7 +581,7 @@ async fn a_request_with_no_free_place_gets_404_at_the_bind_wait() {
             true
         )]
     );
-    rig.lookup.release();
+    drop(held);
     for request in requests {
         assert_eq!(request.await.unwrap(), 200);
     }
@@ -782,7 +804,7 @@ async fn of_two_learns_at_the_same_time_only_one_passes() {
         .lock()
         .unwrap()
         .extend([Owner::Is(first), Owner::Is(second)]);
-    rig.lookup.hold();
+    let held = rig.lookup.hold();
     let mut requests = Vec::new();
     for _ in 0..2 {
         let bus = Arc::clone(&rig.bus);
@@ -790,7 +812,7 @@ async fn of_two_learns_at_the_same_time_only_one_passes() {
         requests.push(tokio::spawn(async move { call(&bus, &url).await }));
     }
     assert!(eventually(|| rig.lookup.calls() == 2).await);
-    rig.lookup.release();
+    drop(held);
     let mut statuses = Vec::new();
     for request in requests {
         statuses.push(request.await.unwrap());
@@ -835,8 +857,10 @@ async fn an_owner_outside_the_tree_is_not_learned() {
         )]
     );
     assert!(!url.peer().refused());
-    // No owner that the app can read: the class "unknown".
+    // No owner that the app can read: the class "unknown". A new token, as
+    // only the first refusal of a slot and phase gets a class.
     rig.lookup.set(Owner::Nobody);
+    let url = rig.bound(&process);
     assert_eq!(call(&rig.bus, &url).await, 404);
     assert_eq!(
         rig.drain(),
@@ -912,7 +936,7 @@ async fn a_new_bind_during_the_lookup_refuses() {
     old.seal();
     let mut rig = Rig::new(PEER_LIMITS, Owner::Is(first.leader)).await;
     let url = rig.bound(&old);
-    rig.lookup.hold();
+    let held = rig.lookup.hold();
     let request = {
         let bus = Arc::clone(&rig.bus);
         let url = url.clone();
@@ -921,17 +945,12 @@ async fn a_new_bind_during_the_lookup_refuses() {
     assert!(eventually(|| rig.lookup.calls() == 1).await);
     first.end();
     url.peer().bind(PeerProcess::own_process()).unwrap();
-    rig.lookup.release();
+    drop(held);
     assert_eq!(request.await.unwrap(), 404);
-    assert_eq!(
-        rig.drain(),
-        [refused(
-            &rig.fixture,
-            PeerRefusal::Gone,
-            RefusedOwner::Unknown,
-            false
-        )]
-    );
+    // The refusal is of the old process: it does not mark the slot of the
+    // new one, and it is not reported (review of PR #597, P3-1).
+    assert!(rig.drain().is_empty());
+    assert!(!url.peer().refused());
 }
 
 /// Design 11.1: a revoke, then a request on an open connection that was
@@ -961,11 +980,240 @@ async fn a_full_event_channel_drops_the_event_and_the_answer_comes_at_once() {
         start.elapsed()
     );
     assert_eq!(rig.drain().len(), 1);
-    // One warning for each token: the first refusal only.
+    // One report for each slot, record and phase: the first refusal only.
+    let core = &rig.bus.core;
     let slot = Arc::new(BusPeer::default());
-    assert!(rig.bus.core.first_refusal(&slot));
-    assert!(!rig.bus.core.first_refusal(&slot));
-    assert!(rig.bus.core.first_refusal(&Arc::new(BusPeer::default())));
+    let process = PeerProcess::own_process();
+    assert!(core.claim_report(&slot, Some(&process), false));
+    assert!(!core.claim_report(&slot, Some(&process), false));
+    assert!(core.claim_report(&slot, Some(&process), true));
+    assert!(!core.claim_report(&slot, Some(&process), true));
+    assert!(core.claim_report(&slot, None, false));
+    assert!(core.claim_report(&slot, Some(&PeerProcess::own_process()), false));
+    assert!(core.claim_report(&Arc::new(BusPeer::default()), Some(&process), false));
+}
+
+/// Review of PR #597, P2-1 (design 7.5 and 11.1): many refused requests of
+/// one token give one warning and one event for each phase (before the
+/// seal, after the seal), and only the first refusal of a phase reads each
+/// process for its class: each later one costs the one lookup of the
+/// candidates. Each request still gets `404`.
+#[tokio::test]
+async fn many_refusals_give_one_report_and_one_wide_lookup_for_each_phase() {
+    let logs = crate::logging::capture(tracing::Level::WARN);
+    let mut rig = Rig::new(PEER_LIMITS, Owner::Nobody).await;
+    let process = PeerProcess::own_process();
+    let url = rig.bound(&process);
+    const COUNT: usize = 20;
+    for _ in 0..COUNT {
+        assert_eq!(call(&rig.bus, &url).await, 404);
+    }
+    // One lookup of the candidates for each request, and one lookup of the
+    // class for the first one.
+    assert_eq!(rig.lookup.calls(), COUNT + 1);
+    process.seal();
+    for _ in 0..COUNT {
+        assert_eq!(call(&rig.bus, &url).await, 404);
+    }
+    assert_eq!(rig.lookup.calls(), 2 * (COUNT + 1));
+    assert_eq!(
+        rig.drain(),
+        [
+            refused(
+                &rig.fixture,
+                PeerRefusal::OtherProcess,
+                RefusedOwner::Unknown,
+                true
+            ),
+            refused(
+                &rig.fixture,
+                PeerRefusal::OtherProcess,
+                RefusedOwner::Unknown,
+                false
+            ),
+        ]
+    );
+    let text = logs.text();
+    assert_eq!(
+        text.matches("the bus refused a request with the token of a member")
+            .count(),
+        2,
+        "{text}"
+    );
+    assert!(!text.contains(&token_of(&url)), "{text}");
+    // A new bind (a new record) has its own first refusal.
+    let again = rig.bound(&PeerProcess::own_process());
+    assert_eq!(call(&rig.bus, &again).await, 404);
+    assert_eq!(rig.drain().len(), 1);
+}
+
+/// Review of PR #597, P3-1: a lookup that passed its limit changes nothing
+/// after it ends: the owner that it finds later is not learned.
+#[tokio::test]
+async fn a_lookup_after_its_limit_learns_nothing() {
+    if !has_unix_tools() {
+        return;
+    }
+    let tree = Tree::launcher(1);
+    let process = PeerProcess::new(tree.leader);
+    let rig = Rig::new(PEER_LIMITS, Owner::Is(tree.children[0])).await;
+    let url = rig.bound(&process);
+    let held = rig.lookup.hold();
+    assert_eq!(call(&rig.bus, &url).await, 404);
+    drop(held);
+    // The blocking thread of the lookup ends now. Give it time to learn, if
+    // it could.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(process.state(), PeerState::Learning);
+    assert_eq!(call(&rig.bus, &url).await, 200);
+    assert_eq!(process.state(), PeerState::Bound(tree.children[0]));
+}
+
+/// M6 of the review of PR #597: the leader ends during the lookup, and the
+/// lookup names it (the table was read before the end): `404` with the
+/// reason "gone", and nothing is learned.
+#[tokio::test]
+async fn a_leader_that_ends_during_the_lookup_is_not_learned() {
+    if !has_unix_tools() {
+        return;
+    }
+    let tree = Tree::cat();
+    let leader = tree.leader;
+    let process = PeerProcess::new(leader);
+    let limits = Limits {
+        lookup: WAIT,
+        ..PEER_LIMITS
+    };
+    let mut rig = Rig::new(limits, Owner::Is(leader)).await;
+    let url = rig.bound(&process);
+    let held = rig.lookup.hold();
+    let request = {
+        let bus = Arc::clone(&rig.bus);
+        let url = url.clone();
+        tokio::spawn(async move { call(&bus, &url).await })
+    };
+    assert!(eventually(|| rig.lookup.calls() == 1).await);
+    tree.end();
+    drop(held);
+    assert_eq!(request.await.unwrap(), 404);
+    assert_eq!(process.state(), PeerState::Learning);
+    assert_eq!(
+        rig.drain(),
+        [refused(
+            &rig.fixture,
+            PeerRefusal::Gone,
+            RefusedOwner::Unknown,
+            true
+        )]
+    );
+}
+
+/// M21 of the review of PR #597: the wait for a place and the wait for the
+/// bind have one deadline. A request that waited for a place gets `404` at
+/// the bind wait from its start, also when the bind comes later in a
+/// second wait of the same length.
+#[tokio::test]
+async fn the_place_and_the_bind_have_one_deadline() {
+    let limits = Limits {
+        bind_wait: Duration::from_millis(400),
+        peer_pending: 1,
+        ..PEER_LIMITS
+    };
+    let rig = Rig::new(limits, Owner::Is(me())).await;
+    let url = rig.token();
+    // The first request takes the one place and waits for the bind.
+    let first = {
+        let bus = Arc::clone(&rig.bus);
+        let url = url.clone();
+        tokio::spawn(async move { call(&bus, &url).await })
+    };
+    assert!(eventually(|| rig.place_sets() == 1).await);
+    // The second request waits for the place.
+    let start = Instant::now();
+    let second = {
+        let bus = Arc::clone(&rig.bus);
+        let url = url.clone();
+        tokio::spawn(async move { call(&bus, &url).await })
+    };
+    // The bind comes after the deadline of the second request, but in the
+    // bind wait that a new deadline at the free place would give.
+    tokio::time::sleep(limits.bind_wait * 3 / 2).await;
+    url.peer().bind(PeerProcess::own_process()).unwrap();
+    assert_eq!(first.await.unwrap(), 404);
+    assert_eq!(second.await.unwrap(), 404);
+    assert!(
+        start.elapsed() < limits.bind_wait * 3,
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(rig.lookup.calls(), 0);
+}
+
+/// M23 of the review of PR #597: a request with no address of its
+/// connection cannot be checked: a refusal with the class "unknown", with
+/// no lookup.
+#[tokio::test]
+async fn a_request_with_no_address_is_refused() {
+    let mut rig = Rig::new(PEER_LIMITS, Owner::Is(me())).await;
+    let url = rig.bound(&PeerProcess::own_process());
+    let (member, slot) = rig.bus.core.tokens.resolve(&token_of(&url)).unwrap();
+    let path = path_of(&url);
+    let no_address = Connection::new(None, None);
+    for connection in [None, Some(&no_address)] {
+        let check = PeerCheck {
+            core: &rig.bus.core,
+            limits: &PEER_LIMITS,
+            lookup: Arc::clone(&rig.lookup) as Arc<dyn PeerLookup>,
+            member: &member,
+            slot: &slot,
+            path: &path,
+        };
+        assert!(!check_peer(check, connection).await);
+    }
+    assert_eq!(rig.lookup.calls(), 0);
+    assert_eq!(
+        rig.drain(),
+        [refused(
+            &rig.fixture,
+            PeerRefusal::Unknown,
+            RefusedOwner::Unknown,
+            true
+        )]
+    );
+}
+
+/// `docs/drivers.md`, "For issues #562 and #563", with the fake lookup on
+/// each system: a `GET` with a live token from the bound process gets `405`,
+/// and the bind and the seal do not change. A `GET` with the token and a
+/// suffix in the path gets `404` with no lookup and no place.
+#[tokio::test]
+async fn a_get_passes_the_peer_check_and_changes_nothing() {
+    let mut rig = Rig::new(PEER_LIMITS, Owner::Is(me())).await;
+    let process = PeerProcess::own_process();
+    process.seal();
+    let url = rig.bound(&process);
+    let client = reqwest::Client::new();
+    let response = client
+        .get(url.expose())
+        .header("accept", "application/json, text/event-stream")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(rig.lookup.calls(), 1);
+    assert!(Arc::ptr_eq(&url.peer().bound().unwrap(), &process));
+    assert!(process.is_sealed());
+    assert_eq!(process.state(), PeerState::Bound(me()));
+    let response = client
+        .get(format!("{}/x", url.expose()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(rig.lookup.calls(), 1);
+    assert_eq!(rig.place_sets(), 0);
+    assert!(rig.drain().is_empty());
+    assert!(!url.peer().refused());
 }
 
 /// Design 11.1: `BusServer::start` runs the peer check only where
