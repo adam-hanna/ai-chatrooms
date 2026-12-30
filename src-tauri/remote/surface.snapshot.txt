@@ -132,9 +132,13 @@ binding.WaitReason.ts e94c2faa106fe446c79e77f186427135c14d62f218ad19a0b5938bc4ba
 binding.WorkingMember.ts ffdaa9df000f1e79c81b385f11e218712a2f35b176a801c564ae7be093cad45e
 binding.WorktreeStatus.ts 592cca45545f7f7cfe30ec97d9fe6997d01b63d114cdae0b1a338f79763ddcd5
 command.add_member phone change confirm=when
+command.add_member.args member:NewMember roomId:RoomId
 command.answer_approval phone change confirm=when
+command.answer_approval.args answer:ApprovalAnswer approvalId:ApprovalId
 command.answer_close phone change confirm=never
+command.answer_close.args accept:bool roomId:RoomId
 command.app_info phone read confirm=never
+command.app_info.args -
 command.begin_pairing desktop_only change confirm=never
 command.cancel_pairing desktop_only change confirm=never
 command.cancel_update desktop_only change confirm=never
@@ -142,74 +146,129 @@ command.check_for_update desktop_only change confirm=never
 command.choose_cli_path desktop_only change confirm=never
 command.clear_cli_path desktop_only change confirm=never
 command.compact_member phone change confirm=never
+command.compact_member.args keep?:String memberId:MemberId
 command.confirm_update desktop_only change confirm=never
 command.continue_message phone change confirm=never
+command.continue_message.args roomId:RoomId seq:Seq
 command.create_room phone change confirm=when
+command.create_room.args spec:NewRoom
 command.decide_message phone change confirm=never
+command.decide_message.args decision:DecisionDraft roomId:RoomId seq:Seq
 command.delete_database_copies desktop_only change confirm=never
 command.delete_room phone change confirm=always
+command.delete_room.args roomId:RoomId
 command.delete_template phone change confirm=never
+command.delete_template.args id:TemplateId
 command.delete_worktree phone change confirm=always
+command.delete_worktree.args force:bool memberId:MemberId
 command.describe_session phone read confirm=never
+command.describe_session.args provider:ProviderId sessionId:SessionId
 command.dismiss_update_result desktop_only change confirm=never
 command.edit_member phone change confirm=when
+command.edit_member.args expectedPreset:PermissionPreset memberId:MemberId settings:AgentSettings
 command.export_room desktop_only read confirm=never
 command.get_agent phone read confirm=never
+command.get_agent.args memberId:MemberId
 command.get_agent_defaults phone read confirm=never
+command.get_agent_defaults.args -
 command.get_data_info phone read confirm=never
+command.get_data_info.args -
 command.get_member_settings phone read confirm=never
+command.get_member_settings.args memberId:MemberId
 command.get_notification_settings phone read confirm=never
+command.get_notification_settings.args -
 command.get_provider_settings phone read confirm=never
+command.get_provider_settings.args -
 command.get_remote_access desktop_only read confirm=never
 command.get_repo_trust phone read confirm=never
+command.get_repo_trust.args path:String
 command.get_room phone read confirm=never
+command.get_room.args roomId:RoomId
 command.get_room_defaults phone read confirm=never
+command.get_room_defaults.args -
 command.get_template phone read confirm=never
+command.get_template.args id:TemplateId
 command.get_update_status desktop_only read confirm=never
 command.inspect_repo phone read confirm=never
+command.inspect_repo.args path:String
 command.list_approval_rules phone read confirm=never
+command.list_approval_rules.args memberId:MemberId
 command.list_approvals phone read confirm=never
+command.list_approvals.args -
 command.list_folders phone read confirm=never
+command.list_folders.args query:FolderQuery
 command.list_models phone read confirm=never
+command.list_models.args provider:ProviderId refresh:bool
 command.list_providers phone read confirm=never
+command.list_providers.args refresh:bool
 command.list_rooms phone read confirm=never
+command.list_rooms.args -
 command.list_sessions phone read confirm=never
+command.list_sessions.args provider:ProviderId roomId:RoomId
 command.list_templates phone read confirm=never
+command.list_templates.args -
 command.mark_room_read phone change confirm=never
+command.mark_room_read.args roomId:RoomId seq:Seq
 command.open_release_page desktop_only read confirm=never
 command.post_message phone change confirm=never
+command.post_message.args draft:MessageDraft roomId:RoomId
 command.read_messages phone read confirm=never
+command.read_messages.args afterSeq?:Seq limit?:u32 roomId:RoomId
 command.read_room_events phone read confirm=never
+command.read_room_events.args afterId?:i64 beforeId?:i64 limit?:u32 roomId:RoomId
 command.read_transcript phone read confirm=never
+command.read_transcript.args beforeTurnId?:TurnId limit?:u32 memberId:MemberId resultPreviewBytes?:u32
 command.read_turn phone read confirm=never
+command.read_turn.args afterIdx?:u32 memberId:MemberId resultPreviewBytes?:u32 turnId:TurnId
 command.read_turn_row phone read confirm=never
+command.read_turn_row.args idx:u32 memberId:MemberId turnId:TurnId
 command.remove_member phone change confirm=never
+command.remove_member.args memberId:MemberId
 command.restart_member phone change confirm=never
+command.restart_member.args memberId:MemberId
 command.retry_member phone change confirm=never
+command.retry_member.args memberId:MemberId
 command.reveal_data_dir desktop_only read confirm=never
 command.revoke_approval_rule phone change confirm=never
+command.revoke_approval_rule.args ruleId:ApprovalId
 command.revoke_phone desktop_only change confirm=never
 command.room_template phone read confirm=never
+command.room_template.args roomId:RoomId
 command.save_template phone change confirm=never
+command.save_template.args name:String replace:bool spec:NewRoom
 command.send_open_part phone read confirm=never
+command.send_open_part.args memberId:MemberId
 command.send_test_notification desktop_only read confirm=never
 command.set_agent_defaults phone change confirm=when
+command.set_agent_defaults.args defaults:AgentDefaults expectedPreset:PermissionPreset
 command.set_api_key_fallback phone change confirm=when
+command.set_api_key_fallback.args on:bool provider:ProviderId
 command.set_moderator phone change confirm=never
+command.set_moderator.args moderator:NewModerator roomId:RoomId
 command.set_notification_settings phone change confirm=never
+command.set_notification_settings.args settings:NotificationSettings
 command.set_provider_settings phone change confirm=when
+command.set_provider_settings.args settings:ProviderSettings
 command.set_remote_access desktop_only change confirm=never
 command.set_repo_trust phone change confirm=when
+command.set_repo_trust.args path:String trusted:bool
 command.set_room_defaults phone change confirm=never
+command.set_room_defaults.args settings:RoomSettings
 command.set_room_full_auto phone change confirm=when
+command.set_room_full_auto.args expected:bool on:bool roomId:RoomId
 command.set_room_state phone change confirm=never
+command.set_room_state.args action:RoomAction roomId:RoomId
 command.set_update_settings desktop_only change confirm=never
 command.skip_update desktop_only change confirm=never
 command.start_fresh phone change confirm=never
+command.start_fresh.args memberId:MemberId
 command.start_update desktop_only change confirm=never
 command.stop_turn phone change confirm=never
+command.stop_turn.args memberId:MemberId
 command.update_room phone change confirm=never
+command.update_room.args patch:RoomPatch roomId:RoomId
 command.worktree_status phone read confirm=never
+command.worktree_status.args memberId:MemberId
 event.approval://changed forward
 event.core://ready desktop_only
 event.core://resync forward

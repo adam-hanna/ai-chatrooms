@@ -69,7 +69,9 @@ pub async fn answer_approval(
     .await
 }
 
-/// The body of [`answer_approval`]. A request that ended gives `invalid`.
+/// The body of [`answer_approval`]. A request that ended gives `invalid`. An
+/// answer that the store did not write gives `database` with a text for the
+/// human (#577).
 ///
 /// # Errors
 ///
@@ -81,7 +83,11 @@ pub async fn answer_approval_with(
 ) -> Result<(), CommandError> {
     const COMMAND: &str = "answer_approval";
     tracing::debug!(command = COMMAND, approval = %approval_id, "command");
-    // "Always allow" writes a rule (phone issue 0.2: `data://changed`).
+    // "Always allow" writes a rule (phone issue 0.2: `data://changed`). The
+    // supervisor answers `Ok` only when the store wrote the answer with its
+    // rule; else the error goes to the UI and no event goes (#577). A rule
+    // comes only from an answer of the human, so a later rule comes with
+    // its own command and its own event.
     let makes_rule = matches!(answer, ApprovalAnswer::AlwaysAllow { .. });
     core.supervisors()
         .answer_approval(approval_id, answer)
