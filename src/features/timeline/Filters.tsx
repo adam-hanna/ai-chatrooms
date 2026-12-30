@@ -1,10 +1,11 @@
 // The filters of the timeline (PRD 11.2): by member and by kind. They are
 // local state of the timeline (docs/design-m2.md, 11.3), not of the store.
 
-import { type JSX, useId } from "react";
+import { type JSX, useId, useRef, useState } from "react";
 import type { MemberView } from "../../bindings/MemberView";
 import type { MessageKind } from "../../bindings/MessageKind";
 import { isRemoved } from "../../state/members";
+import { Modal } from "../roomSettings/Modal";
 import { isFiltered, KIND_LABELS, NO_FILTER, type TimelineFilter } from "./describe";
 
 const KINDS = Object.keys(KIND_LABELS).filter((value): value is MessageKind =>
@@ -69,5 +70,52 @@ export function Filters(props: {
         </button>
       )}
     </fieldset>
+  );
+}
+
+/**
+ * The phone form of the filters (docs/design-phone.md, section 14.2,
+ * "Timeline"): a button over the timeline that opens the same filters as a
+ * sheet. The button says when a filter is on, and Clear filters stays next
+ * to it.
+ */
+export function PhoneFilters(props: {
+  members: Record<string, MemberView>;
+  filter: TimelineFilter;
+  onChange: (filter: TimelineFilter) => void;
+}): JSX.Element {
+  const [open, setOpen] = useState(false);
+  const button = useRef<HTMLButtonElement>(null);
+  const done = useRef<HTMLButtonElement>(null);
+  const titleId = useId();
+  const on = isFiltered(props.filter);
+  return (
+    <div className="timeline-filter-bar">
+      <button ref={button} type="button" aria-haspopup="dialog" onClick={() => setOpen(true)}>
+        {on ? "Filters: on" : "Filters"}
+      </button>
+      {on && (
+        <button type="button" onClick={() => props.onChange(NO_FILTER)}>
+          Clear filters
+        </button>
+      )}
+      {open && (
+        <Modal
+          titleId={titleId}
+          initialFocus={done}
+          returnFocus={[button]}
+          busy={false}
+          onClose={() => setOpen(false)}
+        >
+          <h2 id={titleId}>Filters</h2>
+          <Filters members={props.members} filter={props.filter} onChange={props.onChange} />
+          <div className="timeline-filter-done">
+            <button ref={done} type="button" className="primary" onClick={() => setOpen(false)}>
+              Done
+            </button>
+          </div>
+        </Modal>
+      )}
+    </div>
   );
 }

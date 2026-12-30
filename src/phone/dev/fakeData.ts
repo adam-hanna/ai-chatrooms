@@ -9,6 +9,7 @@
 
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { AppInfo } from "../../bindings/AppInfo";
+import type { ApprovalView } from "../../bindings/ApprovalView";
 import type { DataInfo } from "../../bindings/DataInfo";
 import type { MemberView } from "../../bindings/MemberView";
 import type { MessageView } from "../../bindings/MessageView";
@@ -17,6 +18,7 @@ import type { ProviderSettings } from "../../bindings/ProviderSettings";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RoomSnapshot } from "../../bindings/RoomSnapshot";
 import type { RoomSummary } from "../../bindings/RoomSummary";
+import type { TranscriptTurn } from "../../bindings/TranscriptTurn";
 import type { UpdateStatus } from "../../bindings/UpdateStatus";
 import { DEFAULT_ROOM_SETTINGS } from "../../features/roomSettings/limits";
 
@@ -263,3 +265,149 @@ export const SAMPLE_MESSAGES: MessageView[] = [
     routingState: "routed",
   }),
 ];
+
+// Phone issue 3.2: more invented data for the screens of the narrow layout
+// (docs/design-phone.md, section 14.2): a second room with the room switch
+// "Full auto for every agent" on, an open approval with the choices of the
+// core, and two turns of an agent with a long tool result.
+
+export const SECOND_ROOM_ID = "second-room";
+
+/** A second room: on Full auto, with an agent that waits for an approval. */
+export const SECOND_ROOM: RoomSummary = {
+  ...SAMPLE_ROOM,
+  id: SECOND_ROOM_ID,
+  name: "Release notes for the next version of the sample tool",
+  brief: "Write the release notes from the merged changes.",
+  repoPath: "/work/sample-docs",
+  fullAuto: true,
+  lastSeq: 9,
+  readSeq: 6,
+  createdAt: 1767000600,
+  needsApproval: 1,
+  moderatorTurns: 0,
+  turnsUsed: 1,
+};
+
+/** The open requests: one of `builder` in the recorded room. */
+export const SAMPLE_APPROVALS: ApprovalView[] = [
+  {
+    id: "approval-1",
+    roomId: SAMPLE_ROOM_ID,
+    memberId: "builder",
+    memberName: "builder",
+    roomName: SAMPLE_ROOM.name,
+    tool: "Bash",
+    input: JSON.stringify({ command: 'git commit -m "Make the seconds optional"' }),
+    cwd: "/work/sample-repo/.aichatrooms/worktrees/builder",
+    note: "Allow once allows the whole line of this request.",
+    state: "open",
+    reason: null,
+    remember: false,
+    createdAt: 1767000400,
+    answeredAt: null,
+    choices: [
+      { id: "first-words", kind: "prefix", starts: [["git", "commit"]], proposal: true },
+      { id: "first-word", kind: "prefix", starts: [["git"]], proposal: false },
+      { id: "exact", kind: "exact", starts: [], proposal: false },
+    ],
+    unsandboxed: false,
+  },
+];
+
+/** A long output of a test run: about 40 KB, so that a page has only its start. */
+const LONG_OUTPUT = Array.from(
+  { length: 900 },
+  (_, index) => `ok ${index + 1} - parses the date format number ${index + 1}`,
+).join("\n");
+
+/** The preview of the long output: its first `bytes`, and the mark of the core. */
+export function previewOf(bytes: number): { summary: string; cutBytes: number } {
+  const shown = LONG_OUTPUT.slice(0, bytes);
+  const cutBytes = LONG_OUTPUT.length - shown.length;
+  return { summary: `${shown}\n[${cutBytes} more bytes]`, cutBytes };
+}
+
+/** The whole long output, as `read_turn_row` gives it. */
+export const LONG_RESULT = { id: "call-2", ok: true, summary: LONG_OUTPUT };
+
+/** Two turns of `builder`. The second one has a long tool result. */
+export function sampleTurns(previewBytes: number): TranscriptTurn[] {
+  const preview = previewOf(previewBytes);
+  return [
+    {
+      id: "turn-1",
+      trigger: "delivery",
+      state: "completed",
+      input: "The parser refuses dates like 2026-12-30T08:00.",
+      contextTokens: 12000,
+      inputTokens: 900,
+      outputTokens: 300,
+      startedAt: 1767000100000,
+      endedAt: 1767000160000,
+      sessionStart: true,
+      events: [
+        {
+          idx: 0,
+          kind: "thinking",
+          payload: JSON.stringify({ text: "**The pattern** needs seconds today." }),
+        },
+        {
+          idx: 1,
+          kind: "tool_call",
+          payload: JSON.stringify({
+            id: "call-1",
+            name: "Read",
+            input: { file_path: "src/date.ts" },
+          }),
+        },
+        {
+          idx: 2,
+          kind: "tool_result",
+          payload: JSON.stringify({
+            id: "call-1",
+            ok: true,
+            summary: "const PATTERN = /^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2}):(\\d{2})$/;",
+          }),
+        },
+        {
+          idx: 3,
+          kind: "text",
+          payload: JSON.stringify({
+            text: "I found the cause: the pattern needs seconds. I make them optional now.",
+          }),
+        },
+      ],
+    },
+    {
+      id: "turn-2",
+      trigger: "delivery",
+      state: "completed",
+      input: "Run the tests.",
+      contextTokens: 15000,
+      inputTokens: 400,
+      outputTokens: 200,
+      startedAt: 1767000300000,
+      endedAt: 1767000360000,
+      sessionStart: false,
+      events: [
+        {
+          idx: 0,
+          kind: "tool_call",
+          payload: JSON.stringify({ id: "call-2", name: "Bash", input: { command: "npm test" } }),
+        },
+        {
+          idx: 1,
+          kind: "tool_result",
+          payload: JSON.stringify({ id: "call-2", ok: true, summary: preview.summary }),
+          cutBytes: preview.cutBytes,
+        },
+        {
+          idx: 2,
+          kind: "text",
+          payload: JSON.stringify({ text: "Each test passes. The fix is ready on my branch." }),
+        },
+      ],
+    },
+  ];
+}

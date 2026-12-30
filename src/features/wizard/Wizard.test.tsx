@@ -1909,6 +1909,197 @@ describe("the defaults for new agents and rooms", () => {
       await start();
       expect(sentPresets(props)).toEqual(["edit_worktree"]);
     });
+
+    // #593 (review of PR #583, P3-E, probe T1): a field that the user
+    // changed in the dialog is chosen, also when the user changed it back
+    // to the value at the open.
+    const selectPreset = (box: HTMLElement, preset: AgentDefaults["permissionPreset"]) =>
+      fireEvent.change(within(box).getByLabelText("Permission preset"), {
+        target: { value: preset },
+      });
+
+    test("#593 Edit: a preset changed and changed back to its value at the open stays", async () => {
+      const props = wizardProps();
+      const { rerender } = render(<Wizard {...props} defaults={ASK} />);
+      await settle();
+      await addAgent("lead");
+      const box = await editRow("lead");
+      rerender(<Wizard {...props} defaults={withPreset("full_auto")} />);
+      await settle();
+      selectPreset(box, "edit_worktree");
+      selectPreset(box, "ask");
+      await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Done" })));
+      expect(within(row("lead")).queryByTitle(FULL_AUTO_WARNING)).toBeNull();
+      expect(screen.queryByRole("complementary", { name: "Full auto warning" })).toBeNull();
+      await fillRoom();
+      await start();
+      expect(sentPresets(props)).toEqual(["ask"]);
+    });
+
+    test("#593 Add: a preset changed and changed back to its value at the open stays", async () => {
+      const props = wizardProps();
+      const { rerender } = render(<Wizard {...props} defaults={ASK} />);
+      await settle();
+      await settle(() => fireEvent.click(screen.getByRole("button", { name: "Add agent" })));
+      rerender(<Wizard {...props} defaults={withPreset("full_auto")} />);
+      await settle();
+      const box = dialog("Add agent");
+      fireEvent.change(text("Name", box), { target: { value: "lead" } });
+      selectPreset(box, "edit_worktree");
+      selectPreset(box, "ask");
+      await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Add agent" })));
+      expect(within(row("lead")).queryByTitle(FULL_AUTO_WARNING)).toBeNull();
+      await fillRoom();
+      await start();
+      expect(sentPresets(props)).toEqual(["ask"]);
+    });
+
+    test("#593: a preset changed back with no change of the default is chosen; an untouched field follows", async () => {
+      const props = wizardProps();
+      const { rerender } = render(<Wizard {...props} defaults={ASK} />);
+      await settle();
+      await addAgent("lead");
+      await addAgent("impl");
+      const box = await editRow("lead");
+      selectPreset(box, "full_auto");
+      selectPreset(box, "ask");
+      // Only the threshold of impl is untouched in this test: lead touches
+      // the preset alone, so its threshold follows too.
+      await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Done" })));
+      rerender(
+        <Wizard {...props} defaults={{ ...withPreset("edit_worktree"), compactThreshold: 75 }} />,
+      );
+      await settle();
+      await fillRoom();
+      await start();
+      expect(
+        lastSpec(props.onCreate).agents.map((agent) => [
+          agent.permissionPreset,
+          agent.compactThreshold,
+        ]),
+      ).toEqual([
+        ["ask", 75],
+        ["edit_worktree", 75],
+      ]);
+    });
+
+    test("#593: the dialog shows the line of a new default preset; OK changes nothing", async () => {
+      const props = wizardProps();
+      const { rerender } = render(<Wizard {...props} defaults={ASK} />);
+      await settle();
+      await addAgent("lead");
+      const box = await editRow("lead");
+      // The default at the open is no change.
+      expect(within(box).queryByText(CHANGED_ELSEWHERE)).toBeNull();
+      rerender(<Wizard {...props} defaults={withPreset("full_auto")} />);
+      await settle();
+      expect(within(box).getByText(CHANGED_ELSEWHERE)).toBeTruthy();
+      await settle(() => fireEvent.click(within(box).getByRole("button", { name: CLOSE_LINE })));
+      expect(within(box).queryByText(CHANGED_ELSEWHERE)).toBeNull();
+      // OK changes no field of the dialog and chooses nothing.
+      expect(presetIn(box)).toBe("ask");
+      await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Done" })));
+      expect(within(row("lead")).getByTitle(FULL_AUTO_WARNING)).toBeTruthy();
+      rerender(<Wizard {...props} defaults={withPreset("edit_worktree")} />);
+      await settle();
+      await fillRoom();
+      await start();
+      expect(sentPresets(props)).toEqual(["edit_worktree"]);
+    });
+
+    test("#593: the Add agent dialog shows the line too", async () => {
+      const props = wizardProps();
+      const { rerender } = render(<Wizard {...props} defaults={ASK} />);
+      await settle();
+      await settle(() => fireEvent.click(screen.getByRole("button", { name: "Add agent" })));
+      const box = dialog("Add agent");
+      expect(within(box).queryByText(CHANGED_ELSEWHERE)).toBeNull();
+      rerender(<Wizard {...props} defaults={withPreset("full_auto")} />);
+      await settle();
+      expect(within(box).getByText(CHANGED_ELSEWHERE)).toBeTruthy();
+    });
+  });
+
+  // #593: Enter in a field does not start a room while the Full auto warning
+  // shows. The browser submits the form at an Enter that nobody stopped
+  // (implicit submission); jsdom does not, so `pressEnter` does it.
+  describe("Enter in a field", () => {
+    function pressEnter(field: HTMLElement): void {
+      if (fireEvent.keyDown(field, { key: "Enter" })) {
+        fireEvent.submit(field.closest("form") as HTMLFormElement);
+      }
+    }
+
+    test("with a Full auto agent, Enter moves the view and the focus to the warning; Start starts the room", async () => {
+      const scrolled = vi.fn();
+      const before = Element.prototype.scrollIntoView;
+      Element.prototype.scrollIntoView = scrolled;
+      try {
+        const { onCreate } = renderWizard({ defaults: ASK });
+        await settle();
+        await fillRoom();
+        await addAgent("impl", { preset: "full_auto" });
+        await settle(() => pressEnter(text("Room name")));
+        expect(onCreate).not.toHaveBeenCalled();
+        const warning = screen.getByRole("complementary", { name: "Full auto warning" });
+        expect(document.activeElement).toBe(warning);
+        expect(scrolled).toHaveBeenCalledTimes(1);
+        expect(scrolled.mock.contexts[0]).toBe(warning);
+        await start();
+        expect(lastSpec(onCreate).agents.map((agent) => agent.permissionPreset)).toEqual([
+          "full_auto",
+        ]);
+      } finally {
+        Element.prototype.scrollIntoView = before;
+      }
+    });
+
+    test("with a Full auto agent, Enter on a button, in a text area and during IME input works as before", async () => {
+      const { onCreate } = renderWizard({ defaults: ASK });
+      await settle();
+      await fillRoom();
+      await addAgent("impl", { preset: "full_auto" });
+      const warning = screen.getByRole("complementary", { name: "Full auto warning" });
+      const brief = text("Brief");
+      brief.focus();
+      // A new line in the Brief: the handler does not stop the key.
+      expect(fireEvent.keyDown(brief, { key: "Enter" })).toBe(true);
+      expect(document.activeElement).toBe(brief);
+      const name = text("Room name");
+      name.focus();
+      // The Enter that ends an IME composition is no submit.
+      expect(fireEvent.keyDown(name, { key: "Enter", isComposing: true })).toBe(true);
+      expect(document.activeElement).toBe(name);
+      expect(document.activeElement).not.toBe(warning);
+      expect(onCreate).not.toHaveBeenCalled();
+      // Enter on the focused Start button clicks it: the room starts.
+      const startButton = screen.getByRole("button", { name: "Start" });
+      startButton.focus();
+      expect(fireEvent.keyDown(startButton, { key: "Enter" })).toBe(true);
+      await start();
+      expect(onCreate).toHaveBeenCalledTimes(1);
+    });
+
+    test("the warning that takes the focus has its text as its description", async () => {
+      renderWizard({ defaults: ASK });
+      await settle();
+      await addAgent("impl", { preset: "full_auto" });
+      const warning = screen.getByRole("complementary", { name: "Full auto warning" });
+      const ids = (warning.getAttribute("aria-describedby") ?? "").split(" ");
+      const described = ids.map((part) => document.getElementById(part)?.textContent ?? "");
+      expect(described).toHaveLength(2);
+      expect(described[0]).toContain("Each agent runs on Full auto.");
+      expect(described[1]).toBe(FULL_AUTO_WARNING);
+    });
+
+    test("with no Full auto agent, Enter starts the room as before", async () => {
+      const { onCreate } = renderWizard({ defaults: ASK });
+      await settle();
+      await fillRoom();
+      await addAgent("impl");
+      await settle(() => pressEnter(text("Room name")));
+      expect(lastSpec(onCreate).agents.map((agent) => agent.permissionPreset)).toEqual(["ask"]);
+    });
   });
 
   const ROOM_DEFAULTS = {

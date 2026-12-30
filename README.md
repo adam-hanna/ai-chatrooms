@@ -6,6 +6,7 @@ AI Chatrooms is a desktop app. You create chat rooms, put several AI coding agen
 
 - [Install](https://adam-hanna.github.io/ai-chatrooms/install)
 - [Your first room](https://adam-hanna.github.io/ai-chatrooms/first-room)
+- [Updates](https://adam-hanna.github.io/ai-chatrooms/install#updates)
 - [Guide](https://adam-hanna.github.io/ai-chatrooms/guide/rooms-agents-messages)
 - [Known limits and troubleshooting](https://adam-hanna.github.io/ai-chatrooms/reference/limits-and-troubleshooting)
 
@@ -18,6 +19,8 @@ Download the app from the [Releases](../../releases) page:
 - **macOS 15 or later on Apple silicon:** the DMG file. The app has an ad-hoc signature, so the first start needs **Open Anyway** in System Settings, Privacy & Security ([The first start](https://adam-hanna.github.io/ai-chatrooms/install#first-start)).
 - **Windows on x64 (preview):** the installer, with no signature. See below.
 - **Linux on x64 (preview):** a Debian package and an AppImage. See below.
+
+From version 0.2.0, the app can update itself, but not the Debian package ([Updates](https://adam-hanna.github.io/ai-chatrooms/install#updates)). Version 0.1.0 has no updater: replace it by hand one time with version 0.2.0 or later.
 
 You also need Claude Code or Codex (or both), installed and logged in with your subscription. [Install](https://adam-hanna.github.io/ai-chatrooms/install) on the documentation site gives each step and how to remove the app. [Check a download](https://adam-hanna.github.io/ai-chatrooms/install#verify) tells how to check a file with `SHA256SUMS` and `gh attestation verify`.
 
@@ -32,6 +35,7 @@ Use the Debian package on Debian 12 or later and Ubuntu 22.04 or later, and the 
 ## Privacy
 
 - The app keeps its data on your computer. It has no account and no telemetry.
+- From version 0.2.0, the app asks GitHub for one public file to find a new version. The requests hold no identifier and no data of your rooms. The switch "Check for updates" in the settings turns it off.
 - Agents run on your subscription login. The app needs no API key and stores no credential.
 - The agent CLIs send your prompts and the files that the agents read to their providers, as they do in a terminal.
 - An export and a debug log can hold secrets. Check them before you share them.

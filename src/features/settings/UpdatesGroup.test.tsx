@@ -167,5 +167,6 @@ test("the settings page shows the group after the group Data", async () => {
   const groups = [...document.querySelectorAll("fieldset.settings-group > legend")].map(
     (legend) => legend.textContent,
   );
-  expect(groups.slice(-2)).toEqual(["Data", "Updates"]);
+  // Phone issue 2.2: "Remote access" comes last.
+  expect(groups.slice(-3)).toEqual(["Data", "Updates", "Remote access"]);
 });
