@@ -3,18 +3,22 @@
 # 20.2), and copy it to its release name. mobile.yml and the job `ios` of
 # release.yml run it.
 #
-#   check-ipa.sh <build folder> [<copy to>]
+#   check-ipa.sh <build folder> [<copy to>] [<version>]
 #
 # The build folder must hold exactly one .ipa. The .ipa must hold
 # Payload/<app>.app with its Info.plist, with the identifier of the phone app
 # and the iPhone platform, and with no provisioning profile: the user signs
 # the app with their own Apple ID, and a profile in the file would hold
-# account data.
+# account data. With <version> (an empty <copy to> copies nothing), the app
+# must have that version, with no pre-release part: iOS allows only
+# MAJOR.MINOR.PATCH in CFBundleShortVersionString, so the Tauri CLI drops
+# the "-rc.1" of 0.2.0-rc.1.
 set -euo pipefail
 trap 'echo "check-ipa: line $LINENO exited $?: $BASH_COMMAND" >&2' ERR
 
-build=${1:?usage: check-ipa.sh <build folder> [<copy to>]}
+build=${1:?usage: check-ipa.sh <build folder> [<copy to>] [<version>]}
 copy=${2:-}
+expected=${3:-}
 bundle=dev.aichatrooms.phone
 
 # find, not a ** glob: the bash of macOS is 3.2, with no globstar.
@@ -55,6 +59,10 @@ if [ -e "$app/embedded.mobileprovision" ]; then
   exit 1
 fi
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")
+if [ -n "$expected" ] && [ "$version" != "${expected%%-*}" ]; then
+  echo "check-ipa: the app has the version $version, not ${expected%%-*}" >&2
+  exit 1
+fi
 echo "check-ipa: $(basename "$app"), $identifier, version $version, for the iPhone, no provisioning profile"
 # Information only: the signature state of the app.
 codesign -dv "$app" 2>&1 | sed 's/^/check-ipa: codesign: /' || true

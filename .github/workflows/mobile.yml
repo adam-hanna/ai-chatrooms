@@ -276,6 +276,15 @@ jobs:
           "$tauri" android init --ci
           "$tauri" android build --apk --target aarch64 --ci
 
+      - name: Check the .apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(jq -r .version mobile/src-tauri/tauri.conf.json)
+          mobile/scripts/check-apk.sh \
+            mobile/src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk \
+            "$version"
+
       - name: Test sign-apk.sh with two new test keys
         shell: bash
         run: |
@@ -326,6 +335,11 @@ jobs:
           scripts/ios-init.sh "$tauri"
           "$tauri" ios build --target aarch64 --no-sign --ci
 
+      # The version of tauri.conf.json, which scripts/release-version.mjs
+      # checks against the version of the desktop app.
       - name: Check the .ipa
         shell: bash
-        run: mobile/scripts/check-ipa.sh mobile/src-tauri/gen/apple/build
+        run: |
+          set -euo pipefail
+          version=$(jq -r .version mobile/src-tauri/tauri.conf.json)
+          mobile/scripts/check-ipa.sh mobile/src-tauri/gen/apple/build "" "$version"

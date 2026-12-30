@@ -3,7 +3,11 @@
 // it before the long builds start.
 //
 // 1. The phone app has the version of the desktop app: `version` of
-//    mobile/src-tauri/Cargo.toml equals `version` of src-tauri/Cargo.toml.
+//    mobile/src-tauri/Cargo.toml and `version` of
+//    mobile/src-tauri/tauri.conf.json equal `version` of
+//    src-tauri/Cargo.toml. On a phone, the Tauri CLI takes the version of
+//    the app (iOS CFBundleShortVersionString, Android versionName and
+//    versionCode) only from tauri.conf.json.
 // 2. A patch release keeps the snapshot of its minor version. The phone runs
 //    its own copy of the UI and of the binding types, and a phone and a
 //    computer connect only with the same major and minor version (section
@@ -32,6 +36,7 @@ import { parseArgs } from "node:util";
 export const SNAPSHOT = "src-tauri/remote/surface.snapshot.txt";
 const DESKTOP_CARGO = "src-tauri/Cargo.toml";
 const PHONE_CARGO = "mobile/src-tauri/Cargo.toml";
+const PHONE_CONF = "mobile/src-tauri/tauri.conf.json";
 const VERSION = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$/;
 // The most lines of a difference that an error shows.
 const SHOWN_LINES = 20;
@@ -59,14 +64,35 @@ export function cargoVersion(text, file) {
   return refuse(`${file} has no version in its [package] table`);
 }
 
-/** Check 1: the phone app has the version of the desktop app. */
-export function checkPhoneVersion(desktopCargo, phoneCargo) {
-  const desktop = cargoVersion(desktopCargo, DESKTOP_CARGO);
-  const phone = cargoVersion(phoneCargo, PHONE_CARGO);
-  if (phone !== desktop) {
-    refuse(
-      `The phone app has the version ${phone} in ${PHONE_CARGO}, but the desktop app has ${desktop} in ${DESKTOP_CARGO}. Give both the same version (docs/design-phone.md, section 20.1).`,
+/** The `version` of a tauri.conf.json text. */
+export function confVersion(text, file) {
+  let config;
+  try {
+    config = JSON.parse(text);
+  } catch (error) {
+    return refuse(`${file} is not valid JSON: ${error.message}`);
+  }
+  if (typeof config?.version !== "string") {
+    return refuse(
+      `${file} has no version. The Tauri CLI then gives the phone app the version 1.0.0.`,
     );
+  }
+  return config.version;
+}
+
+/** Check 1: the phone app has the version of the desktop app. */
+export function checkPhoneVersion(desktopCargo, phoneCargo, phoneConf) {
+  const desktop = cargoVersion(desktopCargo, DESKTOP_CARGO);
+  const found = [
+    [PHONE_CARGO, cargoVersion(phoneCargo, PHONE_CARGO)],
+    [PHONE_CONF, confVersion(phoneConf, PHONE_CONF)],
+  ];
+  for (const [file, phone] of found) {
+    if (phone !== desktop) {
+      refuse(
+        `The phone app has the version ${phone} in ${file}, but the desktop app has ${desktop} in ${DESKTOP_CARGO}. Give ${PHONE_CARGO}, ${PHONE_CONF} and ${DESKTOP_CARGO} the same version (docs/design-phone.md, section 20.1).`,
+      );
+    }
   }
   return desktop;
 }
@@ -149,7 +175,7 @@ export function snapshotAtTag(root, tag) {
 /** Both checks on the tree at `root`. Returns the lines to print. */
 export function checkRelease(root, { fetch = false } = {}) {
   const read = (file) => readFileSync(join(root, file), "utf8");
-  const version = checkPhoneVersion(read(DESKTOP_CARGO), read(PHONE_CARGO));
+  const version = checkPhoneVersion(read(DESKTOP_CARGO), read(PHONE_CARGO), read(PHONE_CONF));
   const lines = [`The phone app has the version ${version} of the desktop app`];
   const tag = firstReleaseTag(version);
   if (tag !== null && fetch) {

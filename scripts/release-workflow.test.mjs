@@ -1078,6 +1078,19 @@ describe("mobile.yml", () => {
     expect(text("ios_release")).toContain("mobile/scripts/check-ipa.sh");
   });
 
+  test("each release build checks the version of the app", () => {
+    expect(job("android").join("\n")).toContain(
+      'mobile/scripts/check-apk.sh "$unsigned" "$VERSION"',
+    );
+    expect(job("ios").join("\n")).toMatch(
+      /mobile\/scripts\/check-ipa\.sh mobile\/src-tauri\/gen\/apple\/build "release-files\/\$name" "\$VERSION"\n/,
+    );
+    expect(mobileJobs.get("android_release").join("\n")).toContain("mobile/scripts/check-apk.sh");
+    expect(mobileJobs.get("ios_release").join("\n")).toContain(
+      'mobile/scripts/check-ipa.sh mobile/src-tauri/gen/apple/build "" "$version"',
+    );
+  });
+
   test("each iOS build makes its Xcode project with ios-init.sh (libresolv)", () => {
     for (const text of [mobileJobs.get("ios"), mobileJobs.get("ios_release"), job("ios")]) {
       const all = text.join("\n");

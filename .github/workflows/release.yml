@@ -968,15 +968,11 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
+          set -euo pipefail
           unsigned=mobile/src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk
-          if [ ! -f "$unsigned" ]; then
-            echo "::error::No unsigned release .apk at $unsigned"
-            exit 1
-          fi
-          if ! unzip -l "$unsigned" | grep -q 'lib/arm64-v8a/'; then
-            echo "::error::The .apk has no library for arm64"
-            exit 1
-          fi
+          # The package name, the version name $VERSION and the library for
+          # arm64 (mobile.yml runs the same check on its release build).
+          mobile/scripts/check-apk.sh "$unsigned" "$VERSION"
           mkdir -p release-files
           name="AI-Chatrooms_${VERSION}_android-arm64-unsigned.apk"
           cp "$unsigned" "release-files/$name"
@@ -1075,7 +1071,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
           name="AI-Chatrooms_${VERSION}_ios-unsigned.ipa"
-          mobile/scripts/check-ipa.sh mobile/src-tauri/gen/apple/build "release-files/$name"
+          mobile/scripts/check-ipa.sh mobile/src-tauri/gen/apple/build "release-files/$name" "$VERSION"
           sha256=$(shasum -a 256 "release-files/$name" | cut -d ' ' -f 1)
           printf '%s  %s\n' "$sha256" "$name"
           echo "name=$name" >> "$GITHUB_OUTPUT"

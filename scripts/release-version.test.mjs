@@ -14,6 +14,7 @@ import {
   checkPhoneVersion,
   checkRelease,
   checkSnapshot,
+  confVersion,
   firstReleaseTag,
   ReleaseVersionError,
   SNAPSHOT,
@@ -23,6 +24,7 @@ import {
 const root = fileURLToPath(new URL("..", import.meta.url));
 const cargo = (version, extra = "") =>
   `[package]\nname = "x"\nversion = "${version}"\n${extra}\n[dependencies]\nserde = { version = "1" }\n`;
+const conf = (version) => `{\n  "identifier": "x",\n  "version": "${version}"\n}\n`;
 const SNAP = "# The snapshot\n# comment\nprotocol 1\ncommand.a read always\nevent.b phone\n";
 
 describe("the version of the phone app", () => {
@@ -35,16 +37,31 @@ describe("the version of the phone app", () => {
   });
 
   test("passes with the same version and refuses another one", () => {
-    expect(checkPhoneVersion(cargo("0.2.0"), cargo("0.2.0"))).toBe("0.2.0");
-    expect(() => checkPhoneVersion(cargo("0.2.1"), cargo("0.2.0"))).toThrow(
+    expect(checkPhoneVersion(cargo("0.2.0"), cargo("0.2.0"), conf("0.2.0"))).toBe("0.2.0");
+    expect(() => checkPhoneVersion(cargo("0.2.1"), cargo("0.2.0"), conf("0.2.1"))).toThrow(
       /The phone app has the version 0\.2\.0 in mobile\/src-tauri\/Cargo\.toml, but the desktop app has 0\.2\.1/,
+    );
+    expect(() => checkPhoneVersion(cargo("0.2.1"), cargo("0.2.1"), conf("0.2.0"))).toThrow(
+      /The phone app has the version 0\.2\.0 in mobile\/src-tauri\/tauri\.conf\.json, but the desktop app has 0\.2\.1/,
     );
   });
 
-  test("the two Cargo.toml files of this tree have the same version", () => {
+  test("refuses a tauri.conf.json with no version (the CLI would give 1.0.0)", () => {
+    expect(confVersion(conf("0.2.0-rc.1"), "tauri.conf.json")).toBe("0.2.0-rc.1");
+    expect(() => confVersion('{"identifier": "x"}', "tauri.conf.json")).toThrow(
+      /tauri\.conf\.json has no version\. The Tauri CLI then gives the phone app the version 1\.0\.0/,
+    );
+    expect(() => confVersion("{", "tauri.conf.json")).toThrow(/is not valid JSON/);
+  });
+
+  test("the three files of this tree have the same version", () => {
     const read = (file) => readFileSync(join(root, file), "utf8");
     expect(() =>
-      checkPhoneVersion(read("src-tauri/Cargo.toml"), read("mobile/src-tauri/Cargo.toml")),
+      checkPhoneVersion(
+        read("src-tauri/Cargo.toml"),
+        read("mobile/src-tauri/Cargo.toml"),
+        read("mobile/src-tauri/tauri.conf.json"),
+      ),
     ).not.toThrow();
   });
 });
@@ -158,6 +175,7 @@ describe.runIf(spawnSync("git", ["--version"]).status === 0)("checkRelease in a 
   const tree = (version, snapshot) => {
     write("src-tauri/Cargo.toml", cargo(version));
     write("mobile/src-tauri/Cargo.toml", cargo(version));
+    write("mobile/src-tauri/tauri.conf.json", conf(version));
     if (snapshot !== undefined) {
       write(SNAPSHOT, snapshot);
     }

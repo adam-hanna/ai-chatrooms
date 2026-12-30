@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Check the unsigned release .apk of `tauri android build --apk --target
+# aarch64` (docs/design-phone.md, section 20.1). mobile.yml and the job
+# `android` of release.yml run it.
+#
+#   check-apk.sh <app.apk> <version>
+#
+# The .apk must have the package name of the phone app, the version name
+# <version> (the version of tauri.conf.json, which is the version of the
+# desktop app: scripts/release-version.mjs), and the library of the app for
+# arm64. It uses aapt2 of the newest build-tools of the Android SDK.
+set -euo pipefail
+trap 'echo "check-apk: line $LINENO exited $?: $BASH_COMMAND" >&2' ERR
+
+apk=${1:?usage: check-apk.sh <app.apk> <version>}
+version=${2:?usage: check-apk.sh <app.apk> <version>}
+package=dev.aichatrooms.phone
+
+if [ ! -f "$apk" ]; then
+  echo "check-apk: no .apk at $apk" >&2
+  exit 1
+fi
+echo "check-apk: $apk ($(wc -c < "$apk" | tr -d ' ') bytes)"
+
+sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}
+tools=$(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+if [ -z "$tools" ] || [ ! -x "$tools/aapt2" ]; then
+  echo "check-apk: no aapt2 in the build-tools of the Android SDK ($sdk)" >&2
+  exit 1
+fi
+badging=$("$tools/aapt2" dump badging "$apk")
+line=$(grep -m 1 '^package:' <<< "$badging")
+echo "check-apk: $line"
+name=$(sed -E "s/.* name='([^']*)'.*/\1/" <<< "$line")
+found=$(sed -E "s/.* versionName='([^']*)'.*/\1/" <<< "$line")
+if [ "$name" != "$package" ]; then
+  echo "check-apk: the .apk has the package name $name, not $package" >&2
+  exit 1
+fi
+if [ "$found" != "$version" ]; then
+  echo "check-apk: the .apk has the version name $found, not $version" >&2
+  exit 1
+fi
+if ! unzip -l "$apk" | grep -q 'lib/arm64-v8a/'; then
+  echo "check-apk: the .apk has no library for arm64" >&2
+  exit 1
+fi
+echo "check-apk: $package, version $found, with the library for arm64"
