@@ -162,6 +162,13 @@ export type UiState = {
    * full. `null` until the first value.
    */
   update: UpdateStatus | null;
+  /**
+   * Phone issue 1.3 (docs/design-phone.md, section 11.2): another screen
+   * deleted the room that this screen showed. The UI says "This room was
+   * deleted." until the user dismisses it or chooses a room or a view.
+   * `null`: no such room.
+   */
+  roomDeleted: { roomId: string; name: string } | null;
 };
 
 /** The kind of one change of the provider settings (issue 5.1). */
@@ -249,7 +256,11 @@ export type Action =
   /** The user dismisses the result of a provider. */
   | { type: "providerChangeDismiss"; provider: string }
   /** The result of `get_update_status`: it replaces the state of the updater. */
-  | { type: "update"; status: UpdateStatus };
+  | { type: "update"; status: UpdateStatus }
+  /** Another screen deleted the room that showed (phone issue 1.3). */
+  | { type: "roomDeleted"; roomId: string; name: string }
+  /** The user read "This room was deleted.". */
+  | { type: "dismissRoomDeleted" };
 
 /** One value of an M4 settings read, with its name. */
 export type SettingsValue = {
@@ -292,6 +303,7 @@ export const initialState: UiState = {
   },
   providerChange: { running: null, results: {} },
   update: null,
+  roomDeleted: null,
 };
 
 export function reduce(state: UiState, action: Action): UiState {
@@ -312,9 +324,9 @@ export function reduce(state: UiState, action: Action): UiState {
         action.keepOlderFrom ?? null,
       );
     case "select":
-      return reduceSelect(state, action.roomId);
+      return withoutDeleted(reduceSelect(state, action.roomId));
     case "view":
-      return state.view === action.view ? state : { ...state, view: action.view };
+      return state.view === action.view ? state : withoutDeleted({ ...state, view: action.view });
     case "templates":
       return { ...withReadError(state, "templates", null), templates: action.templates };
     case "messages":
@@ -369,7 +381,16 @@ export function reduce(state: UiState, action: Action): UiState {
     }
     case "update":
       return { ...state, update: action.status };
+    case "roomDeleted":
+      return { ...state, roomDeleted: { roomId: action.roomId, name: action.name } };
+    case "dismissRoomDeleted":
+      return withoutDeleted(state);
   }
+}
+
+/** The state with no `roomDeleted`: the user chose a room or a view. */
+function withoutDeleted(state: UiState): UiState {
+  return state.roomDeleted === null ? state : { ...state, roomDeleted: null };
 }
 
 function withSettingsError(state: UiState, read: SettingsRead, error: CoreError | null): UiState {
@@ -686,7 +707,8 @@ function reduceEvent(state: UiState, event: CoreEvent): UiState {
     case "data://changed":
     case "remote://changed":
       // Phone issue 0.2 (docs/design-phone.md, section 11.1): the event
-      // itself changes no state. Issue 1.3 reads the part again.
+      // itself changes no state. The controller reads the part again
+      // (phone issue 1.3, `onDataChanged`).
       return state;
   }
 }

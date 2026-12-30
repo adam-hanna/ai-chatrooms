@@ -2436,6 +2436,7 @@ fn error_name(error: &HubError) -> String {
         HubError::RefusedBefore { seq } => format!("RefusedBefore({seq})"),
         HubError::SessionReplaced => "SessionReplaced".to_owned(),
         HubError::AppUpdating => "AppUpdating".to_owned(),
+        HubError::Changed => "Changed".to_owned(),
         HubError::Store(_) => "Store".to_owned(),
         other => format!("another error: {other:?}"),
     }
@@ -9598,6 +9599,11 @@ impl Runner2 {
     /// An Edit (section 10.1): a new role or a new prompt adds
     /// `roster_rev + 1` (M5) and `prompt_rev + 1`. A new description adds
     /// `roster_rev + 1` only (issue #428).
+    ///
+    /// Phone issue 1.3 (`docs/design-phone.md`, section 11.2): in one case
+    /// of four the form loaded another preset than the stored one. The hub
+    /// then refuses with `Changed` and writes nothing, after the check of a
+    /// removed member and before the check of the room state.
     async fn edit(&mut self, agent: usize, change: u8) {
         let members = self.h.store().members(&self.room).await.unwrap();
         let old = members
@@ -9623,13 +9629,28 @@ impl Runner2 {
             _ => new.compact_threshold = if old.compact_threshold == 60 { 80 } else { 60 },
         }
         let before = self.revs(agent).await;
+        let stale = change / 6 % 4 == 3;
+        let expected = if stale {
+            match old.permission_preset {
+                ai_chatrooms::model::PermissionPreset::FullAuto => {
+                    ai_chatrooms::model::PermissionPreset::Ask
+                }
+                _ => ai_chatrooms::model::PermissionPreset::FullAuto,
+            }
+        } else {
+            old.permission_preset
+        };
         let answer = self
             .h
             .hub
-            .edit_member(self.agents[agent].clone(), new.clone())
+            .edit_member(self.agents[agent].clone(), new.clone(), expected)
             .await;
         if self.model.gate.removed[agent] {
             self.refused(answer, "MemberNotFound").await;
+            return;
+        }
+        if stale {
+            self.refused(answer, "Changed").await;
             return;
         }
         if self.model.state == RoomState::Closed {

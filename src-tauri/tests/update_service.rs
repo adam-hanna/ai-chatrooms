@@ -47,11 +47,12 @@ use ai_chatrooms::update::source::{
     Endpoint, Limits, PluginSource, SourceSettings, UrlRules, manifest_key, plugin,
 };
 use ai_chatrooms::update::{
-    AppLife, BROKEN_TEXT, BUSY_TEXT, ConfirmWhen, HoldError, InstallResult, NO_OFFER_TEXT,
-    NOT_CONFIGURED_TEXT, NoRemoteAccess, OpenPageReason, OpenUrl, Package, PlaceFacts, ProgressFn,
-    RELEASE_PAGE_URL, REMOTE_ON_TEXT, Release, RemoteAccess, STEP_STOPPED_TEXT, SWITCH_OFF_TEXT,
-    ServiceError, ServiceParts, StopError, Timing, UpdateAction, UpdateCore, UpdateError,
-    UpdatePhase, UpdateService, UpdateSource, UpdateStatus, UpdateSystem, WorkingMember,
+    AppLife, BROKEN_TEXT, BUSY_TEXT, ConfirmWhen, HoldError, InstallResult, LIST_READ_TRIES,
+    LIST_UNKNOWN_TEXT, NO_OFFER_TEXT, NOT_CONFIGURED_TEXT, NoRemoteAccess, OpenPageReason, OpenUrl,
+    Package, PlaceFacts, ProgressFn, RELEASE_PAGE_URL, REMOTE_ON_TEXT, Release, RemoteAccess,
+    STEP_STOPPED_TEXT, SWITCH_OFF_TEXT, ServiceError, ServiceParts, StopError, Timing,
+    UpdateAction, UpdateCore, UpdateError, UpdatePhase, UpdateService, UpdateSource, UpdateStatus,
+    UpdateSystem, WorkingMember,
 };
 use async_trait::async_trait;
 use common::{Sink, WAIT, eventually};
@@ -1033,6 +1034,152 @@ async fn the_end_of_a_download_always_gives_confirm() {
     assert!(!rig.core.hold_calls().contains(&true));
 }
 
+/// Issue #585 (row 7): a list that stays unknown at the end of a download
+/// ends the step after `LIST_READ_TRIES` reads: `Idle` with an error, the
+/// offer kept, no hold and no `Confirm` with a list that nobody read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_list_that_stays_unknown_ends_the_download_with_an_error() {
+    let rig = Rig::with_offer(true).await;
+    rig.core.off_failures.store(usize::MAX, Ordering::SeqCst);
+    rig.service.start_update().await.unwrap();
+    until("the end of the step", || {
+        rig.service.status().error.is_some()
+    })
+    .await;
+    let status = rig.service.status();
+    assert_eq!(status.phase, UpdatePhase::Idle);
+    assert_eq!(status.error.as_deref(), Some(LIST_UNKNOWN_TEXT));
+    assert_eq!(status.offer.unwrap().version, OFFERED);
+    let calls = rig.core.hold_calls();
+    assert_eq!(
+        calls,
+        vec![false; LIST_READ_TRIES as usize],
+        "one read each poll, and no hold"
+    );
+    // The reads are one poll apart (review of PR #589): a short failure of
+    // the hub does not end the download at once.
+    let times: Vec<Instant> = rig
+        .core
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, at)| *at)
+        .collect();
+    let poll = short_timing().poll;
+    for pair in times.windows(2) {
+        assert!(
+            pair[1] - pair[0] >= poll,
+            "two reads less than one poll apart"
+        );
+    }
+    assert!(times[times.len() - 1] - times[0] >= poll * (LIST_READ_TRIES - 1));
+    assert!(
+        !rig.statuses
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|status| matches!(status.phase, UpdatePhase::Confirm { .. })),
+        "no Confirm with a list that nobody read"
+    );
+    pause().await;
+    assert_eq!(rig.core.hold_calls().len(), calls.len(), "the reads go on");
+    assert!(!rig.hold.is_on());
+    // A new try works when the hub answers again.
+    rig.core.off_failures.store(0, Ordering::SeqCst);
+    rig.service.start_update().await.unwrap();
+    until("Confirm", || {
+        matches!(rig.phase(), UpdatePhase::Confirm { .. })
+    })
+    .await;
+}
+
+/// Row 7 (review of PR #589): a stopped hub ends the step at once, with
+/// its error and with no second read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_hub_ends_the_download_at_once() {
+    let rig = Rig::with_offer(true).await;
+    rig.core
+        .off_answers
+        .lock()
+        .unwrap()
+        .push_back(Err(HoldError::Stopped));
+    rig.service.start_update().await.unwrap();
+    until("the end of the step", || {
+        rig.service.status().error.is_some()
+    })
+    .await;
+    let status = rig.service.status();
+    assert_eq!(status.phase, UpdatePhase::Idle);
+    assert_eq!(
+        status.error.as_deref(),
+        Some(HoldError::Stopped.to_string().as_str())
+    );
+    assert_eq!(status.offer.unwrap().version, OFFERED);
+    pause().await;
+    assert_eq!(rig.core.hold_calls(), vec![false], "one read, no hold");
+    assert!(
+        !rig.statuses
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|status| matches!(status.phase, UpdatePhase::Confirm { .. }))
+    );
+}
+
+/// Row 7 (review of PR #589): a list that stays unknown gives one warning
+/// at the first failed read and one at the end; the reads between them log
+/// only at debug level. The runtime has one thread, so that the capture
+/// sees each task of the service.
+#[tokio::test]
+async fn a_list_that_stays_unknown_logs_two_warnings() {
+    let capture = ai_chatrooms::logging::capture(tracing::Level::WARN);
+    let rig = Rig::with_offer(true).await;
+    rig.core.off_failures.store(usize::MAX, Ordering::SeqCst);
+    rig.service.start_update().await.unwrap();
+    until("the end of the step", || {
+        rig.service.status().error.is_some()
+    })
+    .await;
+    assert_eq!(
+        rig.service.status().error.as_deref(),
+        Some(LIST_UNKNOWN_TEXT)
+    );
+    let text = capture.text();
+    let warnings: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(" WARN ") && line.contains("agents that work"))
+        .collect();
+    assert_eq!(warnings.len(), 2, "{text}");
+    assert!(warnings[0].contains("the app asks again"), "{text}");
+    assert!(warnings[1].contains("the download is dropped"), "{text}");
+}
+
+/// Issue #585: the reads of the list in `Confirm` send an event only when
+/// the list changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_reads_of_confirm_send_no_event_for_the_same_list() {
+    let rig = Rig::in_confirm().await;
+    let reads = rig.core.hold_calls().len();
+    let events = rig.statuses.lock().unwrap().len();
+    until("three more reads", || {
+        rig.core.hold_calls().len() >= reads + 3
+    })
+    .await;
+    assert_eq!(rig.statuses.lock().unwrap().len(), events);
+    *rig.core.default_answer.lock().unwrap() = vec![working("impl")];
+    until("the event of the new list", || {
+        rig.statuses.lock().unwrap().len() == events + 1
+    })
+    .await;
+    let reads = rig.core.hold_calls().len();
+    until("three more reads", || {
+        rig.core.hold_calls().len() >= reads + 3
+    })
+    .await;
+    assert_eq!(rig.statuses.lock().unwrap().len(), events + 1);
+}
+
 /// Review of PR #579 (owner decision D2): the list of `Confirm` is read
 /// again each poll, so the dialog offers "Restart when they finish" when an
 /// agent starts work while it is open. A failed read keeps the last list.
@@ -1216,6 +1363,47 @@ async fn a_cancel_in_waiting_turns_the_hold_off() {
     assert_eq!(rig.source.installs.load(Ordering::SeqCst), 0);
     assert_eq!(rig.life.restarts.load(Ordering::SeqCst), 0);
     assert!(rig.service.confirm(ConfirmWhen::Now).await.is_err());
+}
+
+/// Issue #585 (row 10): while a cancel waits for the hold to go off, the
+/// service refuses `confirm`. No install starts, and the cancel ends in
+/// `Idle`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn confirm_is_refused_while_a_cancel_runs() {
+    let rig = Arc::new(Rig::in_confirm().await);
+    *rig.core.default_answer.lock().unwrap() = vec![working("impl")];
+    rig.service.confirm(ConfirmWhen::WhenIdle).await.unwrap();
+    until("the hold", || rig.hold.is_on()).await;
+    rig.core.off_failures.store(usize::MAX, Ordering::SeqCst);
+    let offs = rig.core.hold_calls().iter().filter(|on| !**on).count();
+    let cancel = tokio::spawn({
+        let rig = Arc::clone(&rig);
+        async move { rig.service.cancel().await }
+    });
+    until("a refused off of the cancel", || {
+        rig.core.hold_calls().iter().filter(|on| !**on).count() > offs
+    })
+    .await;
+    assert!(!cancel.is_finished(), "the cancel waits for the hold");
+    for when in [ConfirmWhen::Now, ConfirmWhen::WhenIdle] {
+        assert!(matches!(
+            rig.service.confirm(when).await,
+            Err(ServiceError::Invalid(_))
+        ));
+    }
+    rig.core.off_failures.store(0, Ordering::SeqCst);
+    cancel.await.unwrap().unwrap();
+    assert_eq!(rig.phase(), UpdatePhase::Idle);
+    assert!(!rig.hold.is_on());
+    pause().await;
+    assert_eq!(rig.source.installs.load(Ordering::SeqCst), 0);
+    assert_eq!(rig.life.restarts.load(Ordering::SeqCst), 0);
+    // The cancel ended: a new download and confirm work again.
+    rig.service.start_update().await.unwrap();
+    until("Confirm", || {
+        matches!(rig.phase(), UpdatePhase::Confirm { .. })
+    })
+    .await;
 }
 
 /// Review of PR #545: a failed "off" is sent again until it passes, and

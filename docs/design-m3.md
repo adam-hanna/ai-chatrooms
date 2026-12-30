@@ -396,7 +396,10 @@ impl Store {
         -> StoreResult<Vec<(TurnRow, Vec<TurnEventRow>)>>;
     // store/settings.rs
     pub async fn agent_defaults(&self) -> StoreResult<AgentDefaults>;
-    pub async fn set_agent_defaults(&self, defaults: &AgentDefaults) -> StoreResult<()>;
+    // Phone issue 1.3 (docs/design-phone.md, section 11.2): `Ok(false)` and
+    // no write when the stored preset is not `expected_preset`.
+    pub async fn set_agent_defaults(&self, defaults: &AgentDefaults, expected_preset: PermissionPreset)
+        -> StoreResult<bool>;
 }
 ```
 
@@ -848,7 +851,10 @@ For a member in `error`, the user can click Start fresh (or Retry, M1). `StartFr
 
 ```rust
 pub enum HubCommand {   // M1, M2 values, then:
-    EditMember { member: MemberId, settings: AgentSettings, reply: Reply<MemberView> },
+    // `expected_preset`: phone issue 1.3 (docs/design-phone.md, section 11.2).
+    // A stored preset that differs gives `HubError::Changed` and no write.
+    EditMember { member: MemberId, settings: AgentSettings, expected_preset: PermissionPreset,
+                 reply: Reply<MemberView> },
     RequestCompact { caller: MemberId, target: String, reply: Reply<ContextAction> },  // the bus
     ResetSeen { member: MemberId, card: ContextRevs, reply: Reply<()> },
     MemberEvent { member: MemberId, kind: RoomEventKind, reply: Reply<RoomEvent> },
@@ -966,13 +972,13 @@ The reference parser of the tests (design 4.2) learns the `[you]` and `[keep]` f
 | `restart_member` | `{ memberId }` | `null` (handoff) | context |
 | `stop_turn` | `{ memberId }` | `null` | members |
 | `start_fresh` | `{ memberId }` | `null` | members |
-| `edit_member` | `{ memberId, settings: AgentSettings }` | `MemberView` | members |
-| `get_member_settings` | `{ memberId }` | `AgentSettings` (the current values, with the prompt; no stored preset gives `full_auto`, decision 8) | members |
+| `edit_member` | `{ memberId, settings: AgentSettings, expectedPreset: PermissionPreset }` (phone issue 1.3: another stored preset gives `conflict` and no write) | `MemberView` | members |
+| `get_member_settings` | `{ memberId }` | `AgentSettings` (the current values, with the prompt; no stored preset gives `edit_worktree`, the preset of its launch, issue #361) | members |
 | `list_sessions` | `{ roomId, provider }` | `SessionOption[]` | sessions |
 | `describe_session` | `{ provider, sessionId }` | `SessionOption` | sessions |
 | `read_transcript` | `{ memberId, beforeTurnId: string \| null, limit: number \| null }` | `TranscriptTurn[]` (at most 50 turns) | transcript |
 | `get_agent_defaults` | none | `AgentDefaults` | settings |
-| `set_agent_defaults` | `{ defaults: AgentDefaults }` | `AgentDefaults` | settings |
+| `set_agent_defaults` | `{ defaults: AgentDefaults, expectedPreset: PermissionPreset }` (phone issue 1.3: another stored preset gives `conflict` and no write) | `AgentDefaults` | settings |
 
 `get_member_settings` (added in PR #301, review of #282): `edit_member` replaces each setting, also the prompt, but `MemberView` has no prompt. `member://changed` sends the view at each status change (the meter, 8.1), so the prompt does not go into the view. The Edit dialog reads the current settings with this command before the form can save. A change of the role to a preset role in the dialog keeps the prompt; "Use the preset prompt" replaces it only on request.
 

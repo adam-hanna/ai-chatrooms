@@ -5130,10 +5130,15 @@ impl Run<'_> {
             ] {
                 let mut padded = now.clone();
                 padded.prompt = format!("{}{fill}", now.prompt);
-                if let Err(error) = edit_member_with(self.core, id.clone(), padded).await {
+                // Each value comes from `get_member_settings`, and no Edit
+                // changes the preset: the loaded preset is its own (phone
+                // issue 1.3).
+                let loaded = now.permission_preset;
+                if let Err(error) = edit_member_with(self.core, id.clone(), padded, loaded).await {
                     // Undo the Edits that passed before the stop.
                     for (id, now) in restore {
-                        let _ = edit_member_with(self.core, id, now).await;
+                        let loaded = now.permission_preset;
+                        let _ = edit_member_with(self.core, id, now, loaded).await;
                     }
                     return Err(format!("the Edit of rev-sizes: {error:?}"));
                 }
@@ -5206,7 +5211,8 @@ impl Run<'_> {
         let edited = !restore.is_empty();
         let mut undo = Ok(());
         for (id, now) in restore {
-            if let Err(error) = edit_member_with(self.core, id, now).await {
+            let loaded = now.permission_preset;
+            if let Err(error) = edit_member_with(self.core, id, now, loaded).await {
                 undo = Err(format!("the Edit back after rev-sizes: {error:?}"));
             }
         }
@@ -5231,7 +5237,8 @@ impl Run<'_> {
         settings.prompt = format!("{}Edit code word: {}.\n", settings.prompt, self.codes.edit);
         let mark = self.inputs_of(IMPL).len();
         self.input_marks.insert("k2", mark);
-        edit_member_with(self.core, self.ids.moderator.clone(), settings)
+        let loaded = settings.permission_preset;
+        edit_member_with(self.core, self.ids.moderator.clone(), settings, loaded)
             .await
             .map_err(|error| format!("the Edit of the moderator: {error:?}"))?;
         let text = instruction_refuse(&self.codes);
@@ -6085,7 +6092,8 @@ impl Run<'_> {
             "{}Second code word of this prompt: {}.\n",
             settings.prompt, self.codes.impl_two
         );
-        edit_member_with(self.core, self.ids.impl_.clone(), settings)
+        let loaded = settings.permission_preset;
+        edit_member_with(self.core, self.ids.impl_.clone(), settings, loaded)
             .await
             .map_err(|error| format!("the Edit of impl: {error:?}"))?;
         if !self.is_dry() {

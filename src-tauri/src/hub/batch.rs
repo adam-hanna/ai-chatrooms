@@ -904,7 +904,8 @@ mod tests {
                 prompt: prompt.to_owned(),
                 ..member.agent_settings()
             };
-            self.hub.edit_member(id, settings).await.unwrap();
+            let expected = member.launch_preset();
+            self.hub.edit_member(id, settings, expected).await.unwrap();
         }
 
         async fn member(&self, name: &str) -> crate::model::Member {
@@ -947,7 +948,8 @@ mod tests {
                 about: about.to_owned(),
                 ..member.agent_settings()
             };
-            self.hub.edit_member(id, settings).await.unwrap();
+            let expected = member.launch_preset();
+            self.hub.edit_member(id, settings, expected).await.unwrap();
         }
     }
 
@@ -995,7 +997,8 @@ mod tests {
             },
             ..member.agent_settings()
         };
-        h.hub.edit_member(id, settings).await.unwrap();
+        let expected = member.launch_preset();
+        h.hub.edit_member(id, settings, expected).await.unwrap();
         assert_eq!(h.turn("rev", "e", DONE).await.roster, None);
     }
 
