@@ -2,7 +2,7 @@
 
 ## Templates {#templates}
 
-A template keeps the setup of a room, so that you can make the same room again. It holds the room name, the brief, the repository path, the base branch, the guardrails, the moderator and each agent with its form.
+A template keeps the setup of a room, so that you can make the same room again. It holds the room name, the brief, the repository path, the base branch, the guardrails, the room switch [Full auto for every agent](./permissions#room-full-auto), the moderator and each agent with its form. The save of a template asks nothing about the switch: the confirmation comes at **Start** of the room.
 
 - **Save a template.** Click **Save as template** in the New room wizard, or in the members panel of a room. Enter a template name. When a template with that name exists, the app asks before it replaces it.
 - **Use a template.** Click **Templates** in the sidebar, or look at "Start from a template" at the top of the New room wizard. Click **Use**. The wizard fills the form from the template. Change what you want, then click **Start**.

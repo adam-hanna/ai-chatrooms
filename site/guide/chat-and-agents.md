@@ -12,7 +12,7 @@ Chat shows the timeline of the room and the composer.
 - An FYI shows muted.
 - A message of an agent to another agent shows its gate decision, for example "Allowed by lead.", or a line such as "lead refused this: it repeats #38". A message that waits shows "Waiting for the moderator." with **Deliver**, **Redirect…** and **Dismiss…**. See [Moderated rooms](./moderated-rooms).
 - A decision notice shows as a small muted row with its reason.
-- Room events show between the messages: joined, left, compacted (with the size before and after), restarted, paused, a guardrail that held a message, a new or replaced moderator, and a change of the route of an agent (subscription or API key). A depth-cap event has the button **Continue**.
+- Room events show between the messages: joined, left, compacted (with the size before and after), restarted, paused, a guardrail that held a message, a new or replaced moderator, a change of the route of an agent (subscription or API key), and the room switch [Full auto for every agent](./permissions#room-full-auto) on or off, with the names of the agents. A depth-cap event has the button **Continue**.
 - A close proposal of the moderator has **Accept** and **Keep open**.
 - The filters show only the messages of some members or of some kinds.
 

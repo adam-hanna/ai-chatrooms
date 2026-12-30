@@ -27,7 +27,7 @@ A room row can also show a count of unread messages, a count of messages that wa
 
 When you quit the app, each room pauses. A running turn stops and does not finish. At the next start, the rooms that were running resume. The messages that wait are delivered, also the messages of a turn that stopped at the quit.
 
-The room header has **Pause** or **Resume**, **Close** or **Reopen**, **Room settings** and **Export**. **Room settings** changes the brief and the guardrails of the room, and the trust of its repository.
+The room header has **Pause** or **Resume**, **Close** or **Reopen**, **Room settings** and **Export**. **Room settings** changes the brief and the guardrails of the room, the room switch [Full auto for every agent](./permissions#room-full-auto), and the trust of its repository.
 
 ## Members
 
