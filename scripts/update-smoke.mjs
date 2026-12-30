@@ -16,10 +16,15 @@
 // the version of the store and of the log line "the core starts"), and
 // `--config` cannot change it. So the script changes the version line of
 // `src-tauri/Cargo.toml` and of `src-tauri/Cargo.lock` for each build, and
-// writes the two files back as they were at the end, also after a failure or
-// Control-C. The two builds share one cargo target folder. Then the script
-// signs the update files with `tauri signer sign`, and deletes the private
-// keys. It never prints a key or a password. The update files:
+// writes the two files back as they were at the end, also after a failure,
+// Control-C or a lost terminal. After a SIGKILL they stay at a test version:
+// the next `build` then refuses to run until the version lines equal HEAD.
+// The two builds share one cargo target folder. Then the script signs the
+// update files with `tauri signer sign`, and deletes the private keys. The
+// keys have no password (`signer generate` takes a password only on its
+// command line, where other accounts can see it): they are only in a folder
+// that only this account can open. The script never prints a key. The update
+// files:
 //
 // - macOS: the `.app` in a `.tar.gz`, made as the release makes it.
 // - Windows: the NSIS installer.
@@ -34,8 +39,12 @@
 //   (with no link in its path), started through LaunchServices as Finder
 //   starts it (`env -i open -n`).
 // - Windows: the NSIS installer, silently, in its default per-user folder
-//   (`%LOCALAPPDATA%\<product name>`). The script refuses to run when that
-//   folder exists, and only on a CI runner or with `--on-this-machine`.
+//   (`%LOCALAPPDATA%\<product name>`, given with `/D=`). The test build
+//   shares the registry keys and the shortcuts of the installer with a real
+//   install (same product name, same publisher). So the script refuses to
+//   run when that folder or one of the two registry keys exists, checks the
+//   keys again after the uninstall, and runs only on a CI runner or with
+//   `--on-this-machine`.
 // - Linux: the AppImage, in a new temporary folder, started with its FUSE
 //   mount on a virtual screen (Xvfb).
 //
@@ -45,7 +54,12 @@
 // override variable of each CLI names a path that does not exist), the
 // endpoint of the local server (AICHATROOMS_UPDATE_ENDPOINT, a loopback
 // address: only a debug build accepts it), and AICHATROOMS_UPDATE_NOW=1 (a
-// debug build then downloads and installs an offer with no click). Three
+// debug build then downloads and installs an offer with no click). On macOS
+// the app also gets CFFIXED_USER_HOME (the throwaway home). macOS and WebKit
+// can still write files of the test identifier in `~/Library` (Caches,
+// WebKit, HTTPStorages, Preferences, Saved Application State, Application
+// Support): the script refuses to run when one of them is there, and at the
+// end removes exactly those of the test identifier that the run made. Four
 // cases, in this order:
 //
 // 1. `older`: `latest.json` offers 0.0.0, with a true signature for 0.0.0.
@@ -60,11 +74,21 @@
 //    starts" with version 0.0.2 and "the core is ready" with the same pid;
 //    the process and the watchdog of 0.0.1 are gone; the data directory is
 //    the same folder; the database copy for 0.0.2 exists (section 8); and
-//    `update.json` is gone after the complete start (section 7.4). It stops
-//    0.0.2 and reads the database and the copy.
+//    `update.json` is gone after the complete start (section 7.4). Then 0.0.2
+//    makes its own first check (10 s after its start), finds no newer
+//    version, downloads nothing and still runs. The script stops 0.0.2 and
+//    reads the database and the copy.
+// 4. `quit`: 0.0.1 again, in a new data directory. At the line "the core
+//    stops for the install" the script sends the normal request to end
+//    (SIGTERM; on Windows the close request, taskkill with no /F). The app
+//    must hold the exit back (section 7.2), finish the install, and start
+//    0.0.2 by itself from the same place; on Linux the AppImage file must be
+//    at its path. On Windows the app ends a few milliseconds after that line
+//    (section 6.2): when the request comes too late, the script says "NOT
+//    TESTED" and checks only the restart.
 //
 // With `--deb` (Linux, only on a CI runner, needs sudo with no password): a
-// fourth case installs the Debian package of 0.0.1, checks that it sees the
+// fifth case installs the Debian package of 0.0.1, checks that it sees the
 // offer of 0.0.2 with the action `OpenPage { reason: DebPackage }` and
 // downloads nothing (section 6), and removes the package.
 //
@@ -80,7 +104,7 @@
 // the environment of this script.
 
 import { spawn, spawnSync } from "node:child_process";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   closeSync,
@@ -101,7 +125,7 @@ import {
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const OLD = "0.0.1";
 const NEW = "0.0.2";
@@ -120,8 +144,14 @@ const CHECK_LIMIT_MS = 120_000;
 const UPDATE_LIMIT_MS = 300_000;
 const STOP_LIMIT_MS = 30_000;
 const SHORT_LIMIT_MS = 15_000;
-const RUN_LIMIT_MS = 25 * 60_000;
+// Under the limit of the step in update-smoke.yml (20 minutes), so that a
+// hang ends here, with the log tail and the clean-up.
+export const RUN_LIMIT_MS = 17 * 60_000;
+// After the new start: the first check of 0.0.2 comes 10 s after its ready
+// line (section 5.1), then the script watches it some seconds more.
+const AFTER_CHECK_MS = 5_000;
 const POLL_MS = 250;
+const FAST_POLL_MS = 25;
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const tauriCli = join(root, "node_modules", "@tauri-apps", "cli", "tauri.js");
@@ -148,14 +178,14 @@ function sleep(ms) {
 }
 
 // Waits until `test` gives a value that is not undefined, at most `limitMs`.
-async function until(test, limitMs) {
+async function until(test, limitMs, pollMs = POLL_MS) {
   const end = Date.now() + limitMs;
   for (;;) {
     const value = test();
     if (value !== undefined || Date.now() >= end) {
       return value;
     }
-    await sleep(POLL_MS);
+    await sleep(pollMs);
   }
 }
 
@@ -258,6 +288,39 @@ const VERSION_PATTERNS = {
 };
 
 let restoreCargo;
+
+// The version line of the crate in a text, or undefined.
+function versionIn(text, pattern) {
+  return new RegExp(`${pattern.source.replace('[^"]+(")', '([^"]+)(")')}`, "m").exec(text)?.[2];
+}
+
+// A build that a SIGKILL or a lost terminal stopped leaves Cargo.toml and
+// Cargo.lock at a test version. A second build would then keep those bytes
+// as "the old bytes". So the build refuses when a version line differs from
+// the commit HEAD.
+function checkCargoVersions() {
+  for (const [file, pattern] of [
+    [CARGO_TOML, VERSION_PATTERNS.toml],
+    [CARGO_LOCK, VERSION_PATTERNS.lock],
+  ]) {
+    const name = `src-tauri/${file === CARGO_TOML ? "Cargo.toml" : "Cargo.lock"}`;
+    const result = spawnSync("git", ["show", `HEAD:${name}`], {
+      cwd: root,
+      encoding: "utf8",
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    if (result.error || result.status !== 0) {
+      fail(`cannot read ${name} of HEAD with git: the build needs a git checkout`);
+    }
+    const here = versionIn(readFileSync(file, "utf8"), pattern);
+    const head = versionIn(result.stdout, pattern);
+    if (here === undefined || here !== head) {
+      fail(
+        `${name} has the version ${here} and HEAD has ${head}. An earlier build stopped before it wrote the file back. Set the version line back to ${head} (for example: git checkout -- src-tauri/Cargo.toml src-tauri/Cargo.lock, which also drops each other change of the two files), then build again.`,
+      );
+    }
+  }
+}
 // The clean-up of `run` after a signal.
 let onSignalCleanUp;
 
@@ -447,7 +510,7 @@ function sign(keys, key, file, version) {
     [tauriCli, "signer", "sign", "-f", join(keys, key.name), "--app-version", version, file],
     {
       quiet: true,
-      env: toolEnv({ TAURI_SIGNING_PRIVATE_KEY_PASSWORD: key.password }),
+      env: toolEnv({ CI: "true", TAURI_SIGNING_PRIVATE_KEY_PASSWORD: key.password }),
       timeout: 600_000,
     },
   );
@@ -462,6 +525,7 @@ async function build(options) {
   if (existsSync(options.work) && readdirSync(options.work).length > 0) {
     fail(`the work folder ${options.work} is not empty`);
   }
+  checkCargoVersions();
   const work = options.work;
   const keys = join(work, "keys");
   mkdirSync(join(work, "www", "files"), { recursive: true });
@@ -469,17 +533,17 @@ async function build(options) {
   const started = Date.now();
   try {
     // Two throwaway keys: the key of the build, and another key for the
-    // case `badsig`. Each has a random password, which only this process
-    // and the CLI see.
+    // case `badsig`. `signer generate` reads a password only from its
+    // command line, where another account of the machine can see it. So the
+    // keys have no password: each one is only in a folder that only this
+    // account can open, and the script deletes it at the end.
     const made = {};
     for (const name of ["good", "other"]) {
-      const password = randomBytes(24).toString("hex");
-      output(
-        process.execPath,
-        [tauriCli, "signer", "generate", "--ci", "-p", password, "-w", join(keys, name)],
-        { quiet: true, env: toolEnv() },
-      );
-      made[name] = { name, password };
+      output(process.execPath, [tauriCli, "signer", "generate", "--ci", "-w", join(keys, name)], {
+        quiet: true,
+        env: toolEnv({ CI: "true" }),
+      });
+      made[name] = { name, password: "" };
     }
     const pubkey = readFileSync(join(keys, "good.pub"), "utf8").trim();
     const linuxTools = system.name === "linux" ? await prepareTools() : undefined;
@@ -571,24 +635,34 @@ function logSize(ctx) {
   }
 }
 
-function isLine(line, message) {
-  return line.includes(`: ${message} `) || line.endsWith(`: ${message}`);
+// The whole message: it ends the line, or the first field follows it.
+export function isLine(line, message) {
+  if (line.endsWith(`: ${message}`)) {
+    return true;
+  }
+  const escaped = message.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`: ${escaped} [A-Za-z_][A-Za-z0-9_.]*=`).test(line);
 }
 
-function linesOf(lines, message) {
+export function linesOf(lines, message) {
   return lines.filter((line) => isLine(line, message));
 }
 
 // The value of a field of a line. A text field is a quoted string with
-// Rust escapes (`version="0.1.0"`); a number and a field with `%` are as
-// they are (`pid=4242`).
-function field(line, name) {
-  const match = new RegExp(`\\s${name}=("(?:[^"\\\\]|\\\\.)*"|\\S+)`).exec(line ?? "");
+// Rust escapes (`version="0.1.0"`). A number and a field with `%` are as they
+// are, also with spaces (`pid=4242`, `data_dir=C:\\Users\\a b\\data`): the
+// value ends at the next ` <name>=` or at the end of the line.
+export function field(line, name) {
+  const match = new RegExp(
+    `(?:^|\\s)${name}=("(?:[^"\\\\]|\\\\.)*"(?=\\s|$)|.*?)(?=\\s[A-Za-z_][A-Za-z0-9_.]*=|$)`,
+  ).exec(line ?? "");
   if (!match) {
     return undefined;
   }
   const value = match[1];
-  return value.startsWith('"') ? value.slice(1, -1).replace(/\\(.)/g, "$1") : value;
+  return value.startsWith('"') && value.endsWith('"') && value.length >= 2
+    ? value.slice(1, -1).replace(/\\(.)/g, "$1")
+    : value;
 }
 
 function printLogTail(ctx, count = 80) {
@@ -629,7 +703,7 @@ function powershell(command, values = {}) {
 }
 
 // Windows ignores the case of a path.
-function samePath(one, other) {
+export function samePath(one, other) {
   if (one === undefined || other === undefined) {
     return false;
   }
@@ -798,16 +872,38 @@ async function waitGone(records, limitMs) {
 
 // ---- The systems ----
 
+// The folders and files that macOS and WebKit can write for the test
+// identifier in the `Library` folder of the account. The app gets
+// CFFIXED_USER_HOME (the throwaway home) too, but a helper process of
+// WebKit can still use the real folder. The script refuses to run when one
+// of these is there, and at the end removes each one that the run made.
+function macLibraryPaths() {
+  const library = join(homedir(), "Library");
+  return [
+    join(library, "Application Support", IDENTIFIER),
+    join(library, "Caches", IDENTIFIER),
+    join(library, "WebKit", IDENTIFIER),
+    join(library, "HTTPStorages", IDENTIFIER),
+    join(library, "HTTPStorages", `${IDENTIFIER}.binarycookies`),
+    join(library, "Preferences", `${IDENTIFIER}.plist`),
+    join(library, "Saved Application State", `${IDENTIFIER}.savedState`),
+  ];
+}
+
 const macos = {
   install(ctx) {
     const folder = join(ctx.work, "Applications");
-    mkdirSync(folder);
+    mkdirSync(folder, { recursive: true });
     output("/usr/bin/tar", ["-xzf", join(ctx.files, ctx.build.old.file), "-C", folder], {
       timeout: 300_000,
     });
     ctx.bundle = join(folder, `${PRODUCT}.app`);
     ctx.programDir = join(ctx.bundle, "Contents", "MacOS");
     say(`installed 0.0.1 at ${ctx.bundle}`);
+  },
+  reinstall(ctx) {
+    rmSync(ctx.bundle, { recursive: true, force: true });
+    macos.install(ctx);
   },
   version(ctx) {
     return output("/usr/libexec/PlistBuddy", [
@@ -832,6 +928,27 @@ const macos = {
   uninstall() {},
 };
 
+// The registry keys of the NSIS installer of Tauri: `Software\<publisher>\
+// <product>` and the uninstall key `<product>`. The publisher is the second
+// part of the identifier when `bundle.publisher` is not set: `aichatrooms`
+// for the test identifier and for the real app. So the test build and a
+// real install share these keys (and the shortcuts), and the installer
+// reads the folder of the last install from them.
+function windowsRegistryKeys() {
+  const conf = JSON.parse(readFileSync(join(root, "src-tauri", "tauri.conf.json"), "utf8"));
+  const publisher = conf.bundle?.publisher ?? IDENTIFIER.split(".")[1];
+  return [
+    `HKCU:\\Software\\${publisher}\\${PRODUCT}`,
+    `HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${PRODUCT}`,
+  ];
+}
+
+function windowsKeysThere() {
+  return windowsRegistryKeys().filter(
+    (key) => powershell("Test-Path -LiteralPath $env:SMOKE_KEY", { SMOKE_KEY: key }) === "True",
+  );
+}
+
 const windows = {
   installDir() {
     if (!process.env.LOCALAPPDATA) {
@@ -839,16 +956,32 @@ const windows = {
     }
     return join(process.env.LOCALAPPDATA, PRODUCT);
   },
+  // Before the first install: no copy of the app may be on this account.
+  preflight() {
+    const dir = windows.installDir();
+    if (existsSync(dir)) {
+      fail(`${dir} exists: the test does not install over an app that is there`);
+    }
+    const keys = windowsKeysThere();
+    if (keys.length > 0) {
+      fail(
+        `the registry has ${keys.join(" and ")}: a copy of the app is installed on this account, and the installer would install over it`,
+      );
+    }
+  },
   install(ctx) {
     const dir = windows.installDir();
     if (existsSync(dir)) {
       fail(`${dir} exists: the test does not install over an app that is there`);
     }
-    // The default per-user folder: no /D. With no /R, the installer does
-    // not start the app.
-    const result = spawnSync(join(ctx.files, ctx.build.old.file), ["/S"], {
+    // The default per-user folder, given with /D= so that the installer does
+    // not take the folder of an earlier install from the registry. /D= must
+    // be the last argument, with no quotes, also with a space in the path.
+    // With no /R, the installer does not start the app.
+    const result = spawnSync(join(ctx.files, ctx.build.old.file), ["/S", `/D=${dir}`], {
       encoding: "utf8",
       timeout: 300_000,
+      windowsVerbatimArguments: true,
     });
     if (result.error || result.status !== 0) {
       fail(`the silent install failed (${result.error?.message ?? `status ${result.status}`})`);
@@ -862,6 +995,20 @@ const windows = {
     }
     ctx.program = join(dir, programs[0]);
     say(`installed 0.0.1 at ${ctx.program}`);
+    // The keys that the preflight checks are the keys of this installer.
+    const keys = windowsKeysThere();
+    if (keys.length !== windowsRegistryKeys().length) {
+      fail(
+        `the install wrote other registry keys than the test checks (found: ${keys.join(", ") || "none"})`,
+      );
+    }
+  },
+  reinstall(ctx) {
+    windows.uninstall(ctx);
+    if (ctx.installed) {
+      fail("the uninstall before the second install failed");
+    }
+    windows.install(ctx);
   },
   version(ctx) {
     return powershell("(Get-Item -LiteralPath $env:SMOKE_FILE).VersionInfo.ProductVersion", {
@@ -901,6 +1048,10 @@ const windows = {
     }
     rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
     ctx.installed = undefined;
+    const left = windowsKeysThere();
+    if (left.length > 0) {
+      console.error(`update-smoke: the uninstall left ${left.join(" and ")}`);
+    }
     say("uninstalled");
   },
 };
@@ -908,11 +1059,17 @@ const windows = {
 const linux = {
   install(ctx) {
     const folder = join(ctx.work, "apps");
-    mkdirSync(folder, { mode: 0o700 });
+    mkdirSync(folder, { mode: 0o700, recursive: true });
     ctx.appImage = join(folder, "AI-Chatrooms.AppImage");
     copyFileSync(join(ctx.files, ctx.build.old.file), ctx.appImage);
     chmodSync(ctx.appImage, 0o755);
     say(`installed 0.0.1 at ${ctx.appImage}`);
+  },
+  reinstall(ctx) {
+    rmSync(ctx.appImage, { force: true });
+    copyFileSync(join(ctx.files, ctx.build.old.file), ctx.appImage);
+    chmodSync(ctx.appImage, 0o755);
+    say(`installed 0.0.1 again at ${ctx.appImage}`);
   },
   version(ctx) {
     const hash = sha256(ctx.appImage);
@@ -956,6 +1113,11 @@ function appEnv(ctx, caseName) {
   // A path that does not exist: the app finds no CLI and runs none.
   for (const variable of cliOverrideVariables()) {
     env[variable] = join(ctx.work, "no-cli");
+  }
+  if (process.platform === "darwin") {
+    // The home of CoreFoundation (NSHomeDirectory), for the files of the app
+    // in `Library`.
+    env.CFFIXED_USER_HOME = ctx.home;
   }
   if (process.platform === "linux") {
     Object.assign(env, {
@@ -1041,7 +1203,8 @@ async function waitForStart(ctx, { offset, version, notPid, child }) {
       const pid = field(ready, "pid");
       const start = linesOf(lines, "the core starts").find((line) => field(line, "pid") === pid);
       if (start && field(start, "version") === version && Number(pid) !== notPid) {
-        return { pid: Number(pid), start, ready };
+        const own = lines.slice(lines.indexOf(start), lines.indexOf(ready) + 1);
+        return { pid: Number(pid), start, ready, own };
       }
     }
     if (child && child.exitCode !== null) {
@@ -1056,7 +1219,9 @@ async function waitForStart(ctx, { offset, version, notPid, child }) {
     diagnoseNoStart(ctx, Date.now() - READY_LIMIT_MS);
     fail(`no complete start of ${version} in ${READY_LIMIT_MS / 1000} s`);
   }
-  const dataLine = linesOf(lines, "data directory").find((line) =>
+  // The line "data directory" of this start: between its line "the core
+  // starts" and its line "the core is ready", not a line of an earlier start.
+  const dataLine = linesOf(found.own, "data directory").find((line) =>
     samePath(field(line, "data_dir"), ctx.dataDir),
   );
   if (!dataLine) {
@@ -1078,7 +1243,7 @@ async function waitForStart(ctx, { offset, version, notPid, child }) {
   }
   track(ctx, watchdog);
   say(`${version} is ready: core pid ${found.pid}, watchdog pid ${watchdog.pid}`);
-  return { core: record, watchdog, lines: found };
+  return { core: record, watchdog, lines: found, dataLine };
 }
 
 async function launch(ctx, caseName, version) {
@@ -1155,8 +1320,7 @@ async function caseBadSignature(ctx) {
   check(
     ctx,
     "badsig: the download fails with a signature error",
-    // The error field is the last field, with spaces: read the rest of the line.
-    /signature/i.test(failed?.slice(failed.indexOf(" error=")) ?? ""),
+    /signature/i.test(field(failed, "error") ?? ""),
     failed,
   );
   check(
@@ -1238,6 +1402,14 @@ async function caseUpdate(ctx) {
   // The script only watches: the app downloads, installs and ends by itself.
   const ended = await until(() => (stillRuns(old.core) ? undefined : true), UPDATE_LIMIT_MS);
   check(ctx, "update: 0.0.1 ends by itself", ended === true, describe(old.core));
+  // Section 7.2, step 4: the watchdog ends before the install, so it is gone
+  // when the core is gone. No wait.
+  check(
+    ctx,
+    "update: the watchdog of 0.0.1 is gone when its core is gone",
+    !stillRuns(old.watchdog),
+    describe(old.watchdog),
+  );
   const fresh = await waitForStart(ctx, { offset: old.offset, version: NEW, notPid: old.core.pid });
   check(
     ctx,
@@ -1256,11 +1428,10 @@ async function caseUpdate(ctx) {
     const installed = linesOf(lines, "the update is installed; the app starts again")[0];
     check(ctx, "update: 0.0.1 logs the install", installed !== undefined, installed);
   }
-  const gone = await waitGone([old.core, old.watchdog], SHORT_LIMIT_MS);
   check(
     ctx,
-    "update: the core and the watchdog of 0.0.1 are gone",
-    gone.length === 0,
+    "update: the core and the watchdog of 0.0.1 are still gone",
+    !stillRuns(old.core) && !stillRuns(old.watchdog),
     `core pid ${old.core.pid}, watchdog pid ${old.watchdog.pid}`,
   );
   if (oldImage) {
@@ -1272,14 +1443,16 @@ async function caseUpdate(ctx) {
     check(ctx, "update: the image of 0.0.1 is no longer mounted", unmounted === true, oldImage);
   }
   const freshLines = logLines(ctx, old.offset);
-  const dataLine = linesOf(freshLines, "data directory").filter((line) =>
-    samePath(field(line, "data_dir"), ctx.dataDir),
-  );
+  // The core writes its log in the data directory that it resolved, so a
+  // start of 0.0.2 in this log proves the same folder; its own line "data
+  // directory" names it. On an elevated Windows runner the folder comes from
+  // the rule of a debug build (source=DevTree), as a release build takes its
+  // folder from the OS and not from a variable.
   check(
     ctx,
-    "update: the new start uses the same data directory",
-    dataLine.length >= 2,
-    dataLine.at(-1),
+    'update: the new start writes its log in the same data directory, and its line "data directory" names it',
+    fresh.dataLine !== undefined,
+    fresh.dataLine,
   );
   const result = linesOf(freshLines, "the last start installed an update")[0];
   check(ctx, "update: the new start reads update.json", result !== undefined, result);
@@ -1300,11 +1473,7 @@ async function caseUpdate(ctx) {
     SHORT_LIMIT_MS,
   );
   check(ctx, "update: update.json is gone after the complete start", recordGone === true);
-  check(
-    ctx,
-    "update: 0.0.2 downloads nothing more",
-    newRequests(ctx, old).filter((path) => path.startsWith("/files/")).length === 1,
-  );
+  await watchNewVersion(ctx, old, fresh, "update");
 
   await stop(fresh, "update");
   const { DatabaseSync } = await import("node:sqlite");
@@ -1326,6 +1495,147 @@ async function caseUpdate(ctx) {
   );
   const inCopy = lastStarted(join(backups, copies[0]));
   check(ctx, "update: the copy holds the state of 0.0.1", inCopy === OLD, inCopy);
+}
+
+// P2-1 of the review of PR #603: 0.0.2 must make its own first check (10 s
+// after its ready line), find no newer version, download nothing, and still
+// run some seconds after it. An update loop or a crash after the start fails.
+async function watchNewVersion(ctx, old, fresh, what) {
+  const checks = () => newRequests(ctx, old).filter((path) => path === "/good/latest.json").length;
+  if (ctx.newVersionHasNoVariables) {
+    // On an elevated Windows runner 0.0.2 gets the environment of the user
+    // profile: it has no endpoint and makes no check.
+    say(
+      `NOT TESTED (${what}): the first check of 0.0.2. On an elevated Windows runner it has no endpoint.`,
+    );
+    await sleep(15_000);
+  } else {
+    // 0.0.1 asked one time; the second request is the check of 0.0.2.
+    const asked = await until(() => (checks() >= 2 ? true : undefined), CHECK_LIMIT_MS);
+    check(ctx, `${what}: 0.0.2 asks for latest.json itself`, asked === true);
+    await sleep(AFTER_CHECK_MS);
+  }
+  const all = logLines(ctx, old.offset);
+  const after = all.slice(all.indexOf(fresh.lines.start));
+  check(
+    ctx,
+    `${what}: 0.0.2 finds no newer version and its check does not fail`,
+    all.includes(fresh.lines.start) &&
+      linesOf(after, "a newer version is available").length === 0 &&
+      linesOf(after, "the check for updates failed").length === 0,
+  );
+  check(
+    ctx,
+    `${what}: 0.0.2 downloads nothing`,
+    newRequests(ctx, old).filter((path) => path.startsWith("/files/")).length === 1,
+  );
+  check(
+    ctx,
+    `${what}: 0.0.2 and its watchdog still run`,
+    stillRuns(fresh.core) && stillRuns(fresh.watchdog),
+    `core pid ${fresh.core.pid}, watchdog pid ${fresh.watchdog.pid}`,
+  );
+}
+
+const HOLD_LINE = "the app installs an update; the exit waits for the end of the install";
+
+// P1-1 of the review of PR #603 (section 7.2, "No exit during the install"):
+// a quit while 0.0.1 installs. The script sends the normal request to end, as
+// the system sends it when a user quits: SIGTERM on macOS and Linux, and on
+// Windows the close request to the windows of the process (taskkill with no
+// /F). It sends it at the line "the core stops for the install": from that
+// line on the phase is `Installing`. The app must hold the exit back, finish
+// the install and start 0.0.2 by itself.
+async function caseQuit(ctx) {
+  say("case quit: a quit while 0.0.1 installs 0.0.2");
+  ctx.system.reinstall(ctx);
+  check(ctx, "quit: the installed app is 0.0.1 again", ctx.system.version(ctx) === OLD);
+  // A new database: the database of the case update has version 0.0.2.
+  rmSync(ctx.dataDir, { recursive: true, force: true, maxRetries: 5 });
+  mkdirSync(ctx.dataDir);
+  const old = await launch(ctx, "good", OLD);
+  const stopsLine = await until(
+    () => linesOf(logLines(ctx, old.offset), "the core stops for the install")[0],
+    UPDATE_LIMIT_MS,
+    FAST_POLL_MS,
+  );
+  if (stopsLine === undefined) {
+    fail("quit: 0.0.1 did not start the install");
+  }
+  const runsAtQuit = stillRuns(old.core);
+  let windowsAnswer;
+  if (runsAtQuit) {
+    if (process.platform === "win32") {
+      const result = spawnSync("taskkill", ["/PID", String(old.core.pid)], {
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+      windowsAnswer = `taskkill status ${result.status}: ${`${result.stdout ?? ""}${result.stderr ?? ""}`.trim()}`;
+    } else {
+      process.kill(old.core.pid, "SIGTERM");
+    }
+  }
+  say(
+    `quit: the request to end went to ${describe(old.core)} ${runsAtQuit ? "while it ran" : "after it had ended"}${windowsAnswer ? ` (${windowsAnswer})` : ""}`,
+  );
+  const ended = await until(() => (stillRuns(old.core) ? undefined : true), UPDATE_LIMIT_MS);
+  check(ctx, "quit: 0.0.1 ends", ended === true, describe(old.core));
+  const fresh = await waitForStart(ctx, { offset: old.offset, version: NEW, notPid: old.core.pid });
+  check(
+    ctx,
+    "quit: 0.0.2 starts by itself after the quit",
+    true,
+    `${fresh.lines.start} / ${fresh.lines.ready}`,
+  );
+  const lines = logLines(ctx, old.offset);
+  const afterStops = lines.slice(lines.indexOf(stopsLine));
+  if (process.platform === "win32") {
+    // Section 6.2: the plugin starts the installer and ends the process at
+    // once. A quit can reach the app only in the milliseconds before that.
+    const held = linesOf(afterStops, HOLD_LINE)[0];
+    say(
+      runsAtQuit && held
+        ? `quit: the close request reached 0.0.1 during the install, and the app held it: ${held}`
+        : "NOT TESTED (quit): on Windows the close request did not reach 0.0.1 during the install. The app ends at once after it starts the installer (section 6.2), so no time is left for a quit.",
+    );
+  } else {
+    check(ctx, "quit: the request to end reached 0.0.1 while it ran", runsAtQuit);
+    const signal = linesOf(afterStops, "exit signal: the app ends gracefully")[0];
+    check(ctx, "quit: 0.0.1 gets the quit during the install", signal !== undefined, signal);
+    const held = linesOf(afterStops, HOLD_LINE)[0];
+    check(ctx, "quit: 0.0.1 holds the exit back", held !== undefined, held);
+    const hard = linesOf(afterStops, "the graceful end did not end in time: stop the children")[0];
+    check(
+      ctx,
+      "quit: the limit of the signal thread does not end 0.0.1 first",
+      hard === undefined,
+      hard,
+    );
+    const installed = linesOf(afterStops, "the update is installed; the app starts again")[0];
+    check(ctx, "quit: 0.0.1 finishes the install", installed !== undefined, installed);
+  }
+  if (process.platform === "linux") {
+    check(
+      ctx,
+      "quit: the AppImage file is at its path",
+      existsSync(ctx.appImage) && statSync(ctx.appImage).isFile(),
+      ctx.appImage,
+    );
+  }
+  check(ctx, "quit: the installed app is 0.0.2", ctx.system.version(ctx) === NEW);
+  check(
+    ctx,
+    "quit: 0.0.2 runs from the place of 0.0.1",
+    ctx.system.runsHere(ctx, fresh.core),
+    describe(fresh.core),
+  );
+  check(
+    ctx,
+    "quit: the core and the watchdog of 0.0.1 are gone",
+    !stillRuns(old.core) && !stillRuns(old.watchdog),
+    `core pid ${old.core.pid}, watchdog pid ${old.watchdog.pid}`,
+  );
+  await stop(fresh, "quit");
 }
 
 async function caseDeb(ctx) {
@@ -1433,9 +1743,21 @@ async function runTest(options) {
       fail(`${ctx.dataDir} exists: the test does not use a data directory that is there`);
     }
     ctx.ownDataDir = ctx.dataDir;
+    ctx.newVersionHasNoVariables = true;
     say(
       `this process is elevated: the data directory is ${ctx.dataDir}, the debug data directory of the source tree`,
     );
+  }
+  if (name === "windows") {
+    windows.preflight();
+  }
+  if (name === "macos") {
+    const there = macLibraryPaths().filter((path) => existsSync(path));
+    if (there.length > 0) {
+      fail(
+        `files of the test identifier are there from an earlier run: ${there.join(", ")}. Remove them, then run again.`,
+      );
+    }
   }
   ctx.logPath = join(ctx.dataDir, LOG_FILE);
   for (const folder of [ctx.dataDir, ctx.home]) {
@@ -1465,6 +1787,14 @@ async function runTest(options) {
       ctx.system.uninstall(ctx);
     } catch (error) {
       console.error(`update-smoke: the uninstall failed: ${error.message}`);
+    }
+    if (name === "macos") {
+      // Each of these was not there at the start (see above), so this run
+      // made it. Only these paths of the test identifier.
+      for (const path of macLibraryPaths().filter((one) => existsSync(one))) {
+        say(`remove ${path} (made by the app of this run)`);
+        rmSync(path, { recursive: true, force: true });
+      }
     }
     if (options.keep) {
       say(`the temporary folder stays at ${work}`);
@@ -1513,6 +1843,7 @@ async function runTest(options) {
     await caseOlder(ctx);
     await caseBadSignature(ctx);
     await caseUpdate(ctx);
+    await caseQuit(ctx);
     if (options.deb) {
       await caseDeb(ctx);
     }
@@ -1530,29 +1861,40 @@ async function runTest(options) {
   }
 }
 
-const options = parseArgs(process.argv.slice(2));
-// Control-C or a stop of the job: write Cargo.toml and Cargo.lock back, and
-// end what the test started.
-for (const signal of ["SIGINT", "SIGTERM"]) {
-  process.on(signal, () => {
-    console.error(`update-smoke: stopped by ${signal}`);
-    try {
-      onSignalCleanUp?.();
-    } finally {
-      restoreCargo?.();
-      process.exit(1);
+async function main() {
+  const options = parseArgs(process.argv.slice(2));
+  // Control-C, a stop of the job or a lost terminal: write Cargo.toml and
+  // Cargo.lock back, and end what the test started. A SIGKILL leaves them as
+  // they are: the next build then refuses to run (checkCargoVersions).
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+    process.on(signal, () => {
+      console.error(`update-smoke: stopped by ${signal}`);
+      try {
+        onSignalCleanUp?.();
+      } finally {
+        restoreCargo?.();
+        process.exit(1);
+      }
+    });
+  }
+  try {
+    if (options.command === "build") {
+      await build(options);
+    } else {
+      await runTest(options);
     }
-  });
+  } catch (error) {
+    if (!(error instanceof SmokeFailure)) {
+      console.error(`update-smoke: FAIL: ${error.stack ?? error}`);
+    }
+    process.exitCode = 1;
+  }
 }
-try {
-  if (options.command === "build") {
-    await build(options);
-  } else {
-    await runTest(options);
-  }
-} catch (error) {
-  if (!(error instanceof SmokeFailure)) {
-    console.error(`update-smoke: FAIL: ${error.stack ?? error}`);
-  }
-  process.exitCode = 1;
+
+// Only when node runs this file: a test imports the helpers above.
+if (
+  process.argv[1] !== undefined &&
+  import.meta.url === pathToFileURL(resolve(process.argv[1])).href
+) {
+  await main();
 }

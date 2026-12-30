@@ -8,10 +8,10 @@ name: Update smoke test
 #   gh workflow run update-smoke.yml --ref <branch>
 #
 # The triggers. `workflow_dispatch` is the normal way. GitHub starts a
-# workflow by hand only when the file is on the default branch, so the
-# workflow also runs for a pull request that changes the smoke test itself
-# (this file or its script), and for no other change. There is no other
-# trigger.
+# workflow by hand only when the file is on the default branch (`develop`),
+# so the workflow also runs for a pull request that changes the smoke test
+# itself (this file or its script), and for no other change. There is no
+# other trigger. scripts/update-smoke.test.mjs checks these rules.
 #
 # The workflow has no secret, no environment and no write permission. The
 # update key is a throwaway key that the script makes in the job. The script
@@ -134,7 +134,9 @@ jobs:
         run: node scripts/update-smoke.mjs build --work "$WORK"
 
       # Installs 0.0.1, serves latest.json on 127.0.0.1, and watches the
-      # update to 0.0.2.
+      # update to 0.0.2, also with a quit during the install. The script has
+      # its own limit of 17 minutes (RUN_LIMIT_MS), so that a hang ends with
+      # the log tail and the clean-up before this limit.
       - name: Install 0.0.1 and update it to 0.0.2
         timeout-minutes: 20
         shell: bash
