@@ -472,9 +472,11 @@ impl RemoteService {
                 } else {
                     Known::Unchecked
                 },
+                turned_off: settings.off_marked,
                 ..State::default()
             }),
             op: tokio::sync::Mutex::new(()),
+            mark: Mutex::new(()),
             stopped: AtomicBool::new(false),
             start_notice: AtomicBool::new(false),
             next_connection: AtomicU64::new(1),
@@ -717,6 +719,14 @@ impl RemoteService {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
+
+    /// Waits until no change holds `op`, or the time ends. `false` when the
+    /// time ended.
+    pub async fn idle(&self, limit: Duration) -> bool {
+        tokio::time::timeout(limit, self.inner.op.lock())
+            .await
+            .is_ok()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -747,6 +757,17 @@ pub(crate) struct State {
     /// The file has a higher counter than the key store: a write of the
     /// counter failed (section 9.2). The next write tries it first.
     store_behind: bool,
+    /// The count of "Turn off" and "Reset" in this run. A change that
+    /// waited (for the key store, a panel or `op`) compares it with the
+    /// count at its own start: a "Turn off" in the meantime wins.
+    offs: u64,
+    /// A "Turn off" or a "Reset" came after the last "Turn on" that wrote
+    /// the file, or the mark "off" was there at the start. Each write of
+    /// the file then says `on: false` and `startAtLogin: false`.
+    turned_off: bool,
+    /// The last checked or written file says `on: true`. A "Turn off" that
+    /// did not get `op` at once writes the file later when it is set.
+    on_in_file: bool,
 }
 
 impl Default for State {
@@ -763,6 +784,9 @@ impl Default for State {
             live: HashMap::new(),
             seen: BTreeMap::new(),
             store_behind: false,
+            offs: 0,
+            turned_off: false,
+            on_in_file: false,
         }
     }
 }
@@ -813,6 +837,14 @@ enum OffBy {
     Phone,
 }
 
+/// What [`Service::unmark_unless_off`] did.
+enum Unmark {
+    Removed,
+    /// A "Turn off" came: the mark stays.
+    TurnedOff,
+    Failed(String),
+}
+
 /// The state machine behind [`RemoteService`].
 pub struct Service {
     events: Arc<dyn EventSink>,
@@ -826,8 +858,13 @@ pub struct Service {
     os: Mutex<Option<Arc<dyn RemoteOs>>>,
     state: Mutex<State>,
     /// Each change of the settings holds it, so that two changes never
-    /// write the file at the same time. The stop does not take it.
+    /// write the file at the same time. "Turn off" acts with no wait for
+    /// it, and the stop does not take it (section 9.4).
     op: tokio::sync::Mutex<()>,
+    /// Held only for the write or the removal of the mark "off", on a
+    /// blocking thread, so that a removal and its check of
+    /// [`State::offs`] are one step against a "Turn off".
+    mark: Mutex<()>,
     stopped: AtomicBool,
     /// The notification of the start is due (section 9.7).
     start_notice: AtomicBool,
@@ -1045,10 +1082,14 @@ impl Service {
         }
         match checked {
             Some(checked) => {
+                st.on_in_file = checked.settings.on;
                 st.settings = checked.settings;
                 st.known = Known::Checked;
             }
-            None => st.known = Known::NoFile,
+            None => {
+                st.on_in_file = false;
+                st.known = Known::NoFile;
+            }
         }
         st.store_behind = store_behind;
         st.seen = self
@@ -1082,47 +1123,120 @@ impl Service {
         Ok(())
     }
 
+    /// "Turn on" (section 9.1). It holds `op`, but a "Turn off" does not
+    /// wait for it: each step after a wait (the question, the key store,
+    /// the write) checks [`State::offs`], and a "Turn off" in the meantime
+    /// wins. Then the answer is `conflict`, and remote access stays off.
     async fn turn_on(self: &Arc<Self>) -> Result<(), CommandError> {
         let _op = self.op.lock().await;
-        if matches!(self.lock().remote, RemoteState::On | RemoteState::Starting) {
-            return Ok(());
-        }
+        let offs = {
+            let st = self.lock();
+            if matches!(st.remote, RemoteState::On | RemoteState::Starting) {
+                return Ok(());
+            }
+            st.offs
+        };
         self.dir_and_store()?;
         if self.ask(|os| os.ask_turn_on()).await != Answer::Allow {
             tracing::info!("the user did not allow remote access");
             return Ok(());
         }
-        self.set_remote(RemoteState::Starting);
+        if !self.set_remote_unless_off(offs, RemoteState::Starting) {
+            return Err(turned_off_meanwhile());
+        }
         if let Err(reason) = self.check_file(true).await {
-            self.set_remote(RemoteState::Failed { reason });
+            if !self.set_remote_unless_off(offs, RemoteState::Failed { reason }) {
+                return Err(turned_off_meanwhile());
+            }
             return Ok(());
         }
-        let mut next = self.lock().settings.clone();
-        next.on = true;
+        let next = {
+            let mut st = self.lock();
+            if st.offs != offs {
+                drop(st);
+                return Err(turned_off_meanwhile());
+            }
+            // From here a write may say "on" again.
+            st.turned_off = false;
+            let mut next = st.settings.clone();
+            next.on = true;
+            next
+        };
         if let Err(error) = self.write(next).await {
-            self.set_remote(RemoteState::Failed {
-                reason: Reason::EndpointFailed,
-            });
+            self.set_remote_unless_off(
+                offs,
+                RemoteState::Failed {
+                    reason: Reason::EndpointFailed,
+                },
+            );
             return Err(error);
         }
         // Only now, after the check and the write, the mark "off" goes. When
         // it stays, the next start is off: so remote access does not turn on.
-        let (dir, _) = self.dir_and_store()?;
-        let unmarked = tokio::task::spawn_blocking(move || settings::unmark_off(&dir))
-            .await
-            .unwrap_or_else(|error| Err(error.to_string()));
-        if let Err(error) = unmarked {
-            tracing::warn!(%error, "the mark \"off\" of remote access was not removed");
-            self.set_remote(RemoteState::Failed {
-                reason: Reason::EndpointFailed,
-            });
-            return Err(CommandError::new(
-                ErrorKind::Io,
-                "Remote access did not turn on: the app could not save the change.",
-            ));
+        match self.unmark_unless_off(offs).await {
+            Unmark::Removed => {}
+            Unmark::TurnedOff => {
+                // The mark stays; the "Turn off" writes the file when it
+                // gets `op`.
+                return Err(turned_off_meanwhile());
+            }
+            Unmark::Failed(error) => {
+                tracing::warn!(%error, "the mark \"off\" of remote access was not removed");
+                self.set_remote_unless_off(
+                    offs,
+                    RemoteState::Failed {
+                        reason: Reason::EndpointFailed,
+                    },
+                );
+                return Err(CommandError::new(
+                    ErrorKind::Io,
+                    format!(
+                        "Remote access did not turn on: the app cannot remove the file \"{}\" in its data folder, and while that file is there, remote access stays off. Remove the file or folder \"{}\", then try again.",
+                        settings::OFF_FILE,
+                        settings::OFF_FILE
+                    ),
+                ));
+            }
         }
         self.start_endpoint().await;
         Ok(())
+    }
+
+    /// Sets `remote` only when no "Turn off" came after the count `offs`.
+    /// `false` when one came: the state stays as the "Turn off" left it.
+    fn set_remote_unless_off(&self, offs: u64, remote: RemoteState) -> bool {
+        {
+            let mut st = self.lock();
+            if st.offs != offs {
+                return false;
+            }
+            st.remote = remote;
+        }
+        self.emit();
+        true
+    }
+
+    /// Removes the mark "off" when no "Turn off" came after the count
+    /// `offs`. The check and the removal hold [`Service::mark`], which a
+    /// "Turn off" also takes for its mark: so the mark of a later "Turn
+    /// off" is never removed.
+    async fn unmark_unless_off(self: &Arc<Self>, offs: u64) -> Unmark {
+        let Some(dir) = self.data_dir.clone() else {
+            return Unmark::Failed("the app has no data folder".to_owned());
+        };
+        let inner = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _mark = inner.mark.lock().unwrap_or_else(PoisonError::into_inner);
+            if inner.lock().offs != offs {
+                return Unmark::TurnedOff;
+            }
+            match settings::unmark_off(&dir) {
+                Ok(()) => Unmark::Removed,
+                Err(error) => Unmark::Failed(error),
+            }
+        })
+        .await
+        .unwrap_or_else(|error| Unmark::Failed(error.to_string()))
     }
 
     /// Binds the endpoint and starts the accept loop. `false` when it did
@@ -1238,23 +1352,19 @@ impl Service {
     // -----------------------------------------------------------------------
     // Turn off, reset, the other switches
 
-    /// "Turn off" (section 9.1), from the page or from a phone (8.4). It
-    /// always turns remote access off for this run. For the next start it
-    /// first writes the mark "off", which needs no key store, and then the
-    /// signed file with `on: false` when the file is checked. It answers
-    /// success only when one of them holds for the next start.
+    /// "Turn off" (section 9.1), from the page, the tray or a phone (8.4).
+    /// It acts at once, with no wait for `op` (section 9.4): the state
+    /// `off`, the end of the pairing window, the mark "off" and `RemoteOff`
+    /// to each phone. None of these needs the key store. Then the signed
+    /// file gets `on: false` when it is checked and says on: at once when
+    /// `op` is free, else in a task when `op` is free again. A change that
+    /// waits for `op` then sees the "Turn off" ([`State::offs`]).
+    ///
+    /// It answers success only when the mark or the signed file holds for
+    /// the next start. With the mark written and `op` busy, it answers at
+    /// once.
     async fn turn_off(self: &Arc<Self>, by: OffBy) -> Result<(), CommandError> {
-        let _op = self.op.lock().await;
-        let (known, file_on) = {
-            let mut st = self.lock();
-            if let Some(window) = st.pairing.as_mut() {
-                window.end(PairingStep::Ended {
-                    reason: Reason::NoCode,
-                });
-            }
-            st.remote = RemoteState::Off;
-            (st.known, st.settings.on)
-        };
+        let known = self.off_now();
         let marked = self.mark_off().await;
         self.pairing_changed();
         self.shut(CloseCode::RemoteOff).await;
@@ -1262,15 +1372,36 @@ impl Service {
             OffBy::User => tracing::info!("the user turned off remote access"),
             OffBy::Phone => tracing::info!("a phone turned off remote access"),
         }
-        let signed = if known == Known::Checked && file_on {
-            let mut next = self.lock().settings.clone();
-            next.on = false;
-            next.start_at_login = false;
-            Some(self.write(next).await)
-        } else {
-            None
+        self.emit();
+        let signed = match self.op.try_lock() {
+            Ok(_op) => self.save_off().await,
+            Err(_) if marked => {
+                // Another change holds `op` (it can wait for a panel). The
+                // mark holds for the next start; the file follows.
+                let inner = Arc::clone(self);
+                tokio::spawn(async move {
+                    let _op = inner.op.lock().await;
+                    if let Some(Err(error)) = inner.save_off().await {
+                        tracing::warn!(
+                            message = %error.message,
+                            "remote.json does not say off yet; the mark \"off\" holds"
+                        );
+                    }
+                    inner.emit();
+                });
+                return Ok(());
+            }
+            Err(_) => {
+                // Nothing holds yet: wait for `op` to write the file.
+                let _op = self.op.lock().await;
+                self.save_off().await
+            }
         };
         self.emit();
+        let (known_now, on_in_file) = {
+            let st = self.lock();
+            (st.known, st.on_in_file)
+        };
         match signed {
             // A failed write, or a counter that the key store did not take:
             // an earlier copy of the file can still say "on" (section 9.2).
@@ -1279,7 +1410,10 @@ impl Service {
             Some(Ok(_)) => Ok(()),
             // The file was not checked (a fault of the key store), or says
             // off already, or does not exist: the mark is what holds.
-            None if marked || known == Known::NoFile || (known == Known::Checked && !file_on) => {
+            None if marked
+                || known == Known::NoFile
+                || (known_now == Known::Checked && !on_in_file) =>
+            {
                 Ok(())
             }
             None => Err(CommandError::new(
@@ -1289,14 +1423,58 @@ impl Service {
         }
     }
 
+    /// The part of "Turn off" and "Reset" that needs no lock but the state:
+    /// the count [`State::offs`], the state `off`, the end of the pairing
+    /// window, and the settings in memory say off. Returns what is known of
+    /// the file.
+    fn off_now(&self) -> Known {
+        let mut st = self.lock();
+        st.offs = st.offs.wrapping_add(1);
+        st.turned_off = true;
+        if let Some(window) = st.pairing.as_mut() {
+            window.end(PairingStep::Ended {
+                reason: Reason::NoCode,
+            });
+        }
+        st.remote = RemoteState::Off;
+        st.settings.on = false;
+        st.settings.start_at_login = false;
+        st.known
+    }
+
+    /// The signed write of "Turn off", for a caller that holds `op`: the
+    /// file gets `on: false` when it is checked and says on, and no later
+    /// "Turn on" turned remote access on again. `None` when no write was
+    /// due.
+    async fn save_off(self: &Arc<Self>) -> Option<Result<Saved, CommandError>> {
+        let next = {
+            let st = self.lock();
+            let due = st.known == Known::Checked
+                && st.on_in_file
+                && !matches!(st.remote, RemoteState::On | RemoteState::Starting);
+            if !due {
+                return None;
+            }
+            let mut next = st.settings.clone();
+            next.on = false;
+            next.start_at_login = false;
+            next
+        };
+        Some(self.write(next).await)
+    }
+
     /// Writes the mark "off" (section 9.2). `false` when it was not written.
-    async fn mark_off(&self) -> bool {
+    async fn mark_off(self: &Arc<Self>) -> bool {
         let Some(dir) = self.data_dir.clone() else {
             return false;
         };
-        let result = tokio::task::spawn_blocking(move || settings::mark_off(&dir))
-            .await
-            .unwrap_or_else(|error| Err(error.to_string()));
+        let inner = Arc::clone(self);
+        let result = tokio::task::spawn_blocking(move || {
+            let _mark = inner.mark.lock().unwrap_or_else(PoisonError::into_inner);
+            settings::mark_off(&dir)
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()));
         if let Err(error) = &result {
             tracing::warn!(%error, "the mark \"off\" of remote access was not written");
         }
@@ -1311,17 +1489,9 @@ impl Service {
         if self.ask(|os| os.ask_reset()).await != Answer::Allow {
             return Ok(());
         }
+        self.off_now();
         let marked = self.mark_off().await;
-        {
-            let mut st = self.lock();
-            if let Some(window) = st.pairing.as_mut() {
-                window.end(PairingStep::Ended {
-                    reason: Reason::NoCode,
-                });
-            }
-            st.pairing = None;
-            st.remote = RemoteState::Off;
-        }
+        self.lock().pairing = None;
         self.pairing_changed();
         self.shut(CloseCode::RemoteOff).await;
         let result = tokio::task::spawn_blocking(move || {
@@ -1346,6 +1516,7 @@ impl Service {
             st.settings = Settings::new();
             st.seen.clear();
             st.store_behind = false;
+            st.on_in_file = false;
             let file_stays = self
                 .data_dir
                 .as_deref()
@@ -1463,9 +1634,15 @@ impl Service {
     /// memory then stay as they were.
     async fn write(self: &Arc<Self>, mut next: Settings) -> Result<Saved, CommandError> {
         let (dir, store) = self.dir_and_store()?;
-        let (key, behind) = {
+        let (key, behind, offs) = {
             let st = self.lock();
-            (st.file_key.clone(), st.store_behind)
+            if st.turned_off {
+                // A "Turn off" came after the last "Turn on": no change
+                // writes "on" again.
+                next.on = false;
+                next.start_at_login = false;
+            }
+            (st.file_key.clone(), st.store_behind, st.offs)
         };
         let Some(key) = key else {
             return Err(CommandError::new(
@@ -1492,8 +1669,16 @@ impl Service {
         .map_err(|error| error.to_string())
         .and_then(|result| result);
         match result {
-            Ok((next, key, stored)) => {
+            Ok((mut next, key, stored)) => {
                 let mut st = self.lock();
+                st.on_in_file = next.on;
+                if st.offs != offs {
+                    // A "Turn off" came during the write: the file can say
+                    // on, but the settings in memory say off, and the "Turn
+                    // off" writes the file when it gets `op`.
+                    next.on = false;
+                    next.start_at_login = false;
+                }
                 st.settings = next;
                 st.known = Known::Checked;
                 let store_behind = match stored {
@@ -2103,6 +2288,14 @@ fn store_behind_error() -> CommandError {
     CommandError::new(
         ErrorKind::Io,
         "The change is in effect, but the key store did not save it. An older copy of the settings could undo it. Try the change again.",
+    )
+}
+
+/// The answer to a "Turn on" that a "Turn off" overtook while it waited.
+fn turned_off_meanwhile() -> CommandError {
+    CommandError::new(
+        ErrorKind::Conflict,
+        "Remote access stays off: it was turned off while it turned on.",
     )
 }
 

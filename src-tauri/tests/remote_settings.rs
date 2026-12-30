@@ -9,7 +9,8 @@
 //! OS. Each endpoint binds to 127.0.0.1 with no relay and no lookup.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use ai_chatrooms::events::RecordingSink;
@@ -20,32 +21,130 @@ use ai_chatrooms::remote::pairing::test_phone;
 use ai_chatrooms::remote::settings::{self as file, Settings};
 use ai_chatrooms::remote::{Parts, RemoteService, settings_with};
 use aichatrooms_remote::hex;
-use aichatrooms_remote::identity::{Entry, KeyStore, MemoryStore, StoreFault, read_file_key};
+use aichatrooms_remote::identity::{
+    Entry, KeyStore, MemoryStore, StoreError, StoreFault, read_file_key,
+};
 use aichatrooms_remote::pairing::PairFromComputer;
 use aichatrooms_remote::view::{Reason, RemoteAccessChange, RemoteState, StayAwake};
 use iroh::{Endpoint, SecretKey};
 
 const APP: &str = env!("CARGO_PKG_VERSION");
 const WAIT: Duration = Duration::from_secs(10);
+/// The most time that "Turn off" or a stop may take while another change
+/// waits. The other change waits until the test lets it go, so a call that
+/// waits for it never ends in this time.
+const AT_ONCE: Duration = Duration::from_secs(2);
+
+/// The store in memory, whose reads or writes can wait until the test lets
+/// them go, as a keychain panel does.
+struct Held {
+    inner: Arc<MemoryStore>,
+    reads: AtomicBool,
+    writes: AtomicBool,
+    open: Mutex<bool>,
+    wake: Condvar,
+    waiting: AtomicUsize,
+}
+
+impl Held {
+    fn new(inner: Arc<MemoryStore>) -> Self {
+        Self {
+            inner,
+            reads: AtomicBool::new(false),
+            writes: AtomicBool::new(false),
+            open: Mutex::new(true),
+            wake: Condvar::new(),
+            waiting: AtomicUsize::new(0),
+        }
+    }
+
+    /// The next reads wait until [`Held::release`].
+    fn hold_reads(&self) {
+        *self.open.lock().unwrap() = false;
+        self.reads.swap(true, Ordering::SeqCst);
+    }
+
+    /// The next writes wait until [`Held::release`].
+    fn hold_writes(&self) {
+        *self.open.lock().unwrap() = false;
+        self.writes.swap(true, Ordering::SeqCst);
+    }
+
+    fn release(&self) {
+        self.reads.swap(false, Ordering::SeqCst);
+        self.writes.swap(false, Ordering::SeqCst);
+        *self.open.lock().unwrap() = true;
+        self.wake.notify_all();
+    }
+
+    fn wait_if(&self, held: &AtomicBool) {
+        if !held.load(Ordering::SeqCst) {
+            return;
+        }
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let open = self.open.lock().unwrap();
+        // Never longer than a test: a lost release fails the test, not CI.
+        let _ = self
+            .wake
+            .wait_timeout_while(open, Duration::from_secs(30), |open| !*open)
+            .unwrap();
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    /// Waits until a read or a write waits.
+    async fn until_waiting(&self) {
+        wait_until(|| self.waiting.load(Ordering::SeqCst) > 0).await;
+    }
+}
+
+impl KeyStore for Held {
+    fn read(&self, entry: Entry) -> Result<Option<Vec<u8>>, StoreError> {
+        self.wait_if(&self.reads);
+        self.inner.read(entry)
+    }
+
+    fn write(&self, entry: Entry, bytes: &[u8]) -> Result<(), StoreError> {
+        self.wait_if(&self.writes);
+        self.inner.write(entry, bytes)
+    }
+
+    fn delete(&self, entry: Entry) -> Result<(), StoreError> {
+        self.inner.delete(entry)
+    }
+
+    fn name(&self) -> &'static str {
+        "a store in memory that can wait"
+    }
+}
 
 struct Rig {
     dir: tempfile::TempDir,
     store: Arc<MemoryStore>,
+    held: Arc<Held>,
     os: Arc<ScriptedOs>,
 }
 
 impl Rig {
     fn new() -> Self {
+        let store = Arc::new(MemoryStore::new());
         Self {
             dir: tempfile::tempdir().unwrap(),
-            store: Arc::new(MemoryStore::new()),
+            held: Arc::new(Held::new(Arc::clone(&store))),
+            store,
             os: Arc::new(ScriptedOs::new()),
         }
     }
 
     async fn start(&self) -> Arc<RemoteService> {
-        let settings = settings_with(self.dir.path(), self.store.clone()).await;
-        let service = RemoteService::start_with(
+        let service = self.start_unsettled().await;
+        service.settled(WAIT).await;
+        service
+    }
+
+    /// A service whose start can still run.
+    async fn start_unsettled(&self) -> Arc<RemoteService> {
+        let settings = settings_with(self.dir.path(), self.held.clone()).await;
+        RemoteService::start_with(
             Parts {
                 events: Arc::new(RecordingSink::new()),
                 net: NetConfig::loopback(),
@@ -55,9 +154,7 @@ impl Rig {
                 os: Some(self.os.clone()),
             },
             settings,
-        );
-        service.settled(WAIT).await;
-        service
+        )
     }
 
     /// A service that turned remote access on, then stopped: the file says
@@ -646,10 +743,376 @@ async fn a_change_at_the_same_time_as_turn_off_leaves_remote_access_off() {
         let _ = login;
         assert_eq!(service.state(), RemoteState::Off, "round {round}");
         assert!(!service.has_endpoint(), "round {round}");
-        let settings = rig.settings();
-        assert!(!settings.on, "round {round}");
-        assert!(!settings.start_at_login, "round {round}");
+        // "Turn off" does not wait for the other changes: when one of them
+        // held the lock, the mark holds at once and the file follows.
+        assert!(file::off_marked(rig.dir.path()), "round {round}");
+        assert!(service.idle(WAIT).await, "round {round}");
+        wait_until(|| {
+            let settings = rig.settings();
+            !settings.on && !settings.start_at_login
+        })
+        .await;
         service.change(RemoteAccessChange::TurnOn).await.unwrap();
     }
+    service.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// "Turn off" acts at once (R2-P2-1 and R2-P2-2 of the review of PR #584;
+// `docs/design-phone.md`, section 9.4)
+
+/// Lets the held store go, then waits until the change that waited ended:
+/// no read or write waits, and no change holds the lock.
+async fn release_and_settle(rig: &Rig, service: &RemoteService) {
+    rig.held.release();
+    wait_until(|| rig.held.waiting.load(Ordering::SeqCst) == 0).await;
+    // The change that waited takes the lock again after its read.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(service.idle(WAIT).await, "a change still holds the lock");
+}
+
+/// Remote access is off, with no endpoint, and stays off at the next start.
+async fn off_now_and_at_the_next_start(rig: &Rig, service: &RemoteService) {
+    assert_eq!(service.state(), RemoteState::Off);
+    assert!(!service.has_endpoint());
+    assert!(file::off_marked(rig.dir.path()));
+    service.stop().await;
+    let service = rig.start().await;
+    assert_eq!(service.state(), RemoteState::Off);
+    assert!(!service.has_endpoint());
+    service.stop().await;
+}
+
+/// "Turn off" while the start of the app waits for the key store: it
+/// answers at once, and the start that ends later binds no endpoint. Its
+/// result does not go into the state (section 9.1): the page shows no
+/// phone of a check that the "Turn off" overtook.
+#[tokio::test]
+async fn turn_off_while_the_start_reads_the_key_store_holds() {
+    let rig = Rig::new();
+    on_with_a_phone(&rig).await;
+    rig.held.hold_reads();
+    let service = rig.start_unsettled().await;
+    rig.held.until_waiting().await;
+    assert_eq!(service.state(), RemoteState::Starting);
+    tokio::time::timeout(AT_ONCE, service.change(RemoteAccessChange::TurnOff))
+        .await
+        .expect("Turn off waited for the start")
+        .unwrap();
+    assert_eq!(service.state(), RemoteState::Off);
+    release_and_settle(&rig, &service).await;
+    assert!(service.view().phones.is_empty(), "{:?}", service.view());
+    off_now_and_at_the_next_start(&rig, &service).await;
+}
+
+/// "Reset" while the start of the app waits for the key store: the start
+/// that ends later neither binds an endpoint nor brings back the keys or
+/// the phones of the file that "Reset" deleted.
+#[tokio::test]
+async fn reset_while_the_start_reads_the_key_store_holds() {
+    let rig = Rig::new();
+    on_with_a_phone(&rig).await;
+    rig.held.hold_reads();
+    let service = rig.start_unsettled().await;
+    rig.held.until_waiting().await;
+    rig.os.answer_reset(Answer::Allow);
+    tokio::time::timeout(AT_ONCE, service.change(RemoteAccessChange::Reset))
+        .await
+        .expect("Reset waited for the start")
+        .unwrap();
+    assert_eq!(service.state(), RemoteState::Off);
+    release_and_settle(&rig, &service).await;
+    assert!(service.view().phones.is_empty(), "{:?}", service.view());
+    assert!(!rig.path().exists());
+    off_now_and_at_the_next_start(&rig, &service).await;
+}
+
+/// "Turn off" while the start of the app gives the key store the counter of
+/// the file (a stop between the two writes): the check of the state before
+/// the endpoint goes live keeps it off.
+#[tokio::test]
+async fn turn_off_while_the_start_repairs_the_counter_holds() {
+    let rig = Rig::new();
+    rig.turned_on().await;
+    let mut settings = rig.settings();
+    settings.counter += 1;
+    rig.write_signed(&settings);
+    rig.held.hold_writes();
+    let service = rig.start_unsettled().await;
+    rig.held.until_waiting().await;
+    tokio::time::timeout(AT_ONCE, service.change(RemoteAccessChange::TurnOff))
+        .await
+        .expect("Turn off waited for the start")
+        .unwrap();
+    release_and_settle(&rig, &service).await;
+    // The "Turn off" wrote the file when it got the lock.
+    wait_until(|| !rig.settings().on).await;
+    off_now_and_at_the_next_start(&rig, &service).await;
+}
+
+/// "Turn off" while a "Turn on" waits for the key store: "Turn off"
+/// answers at once, the "Turn on" answers `conflict` when its read ends, and
+/// it writes nothing.
+#[tokio::test]
+async fn turn_off_while_turn_on_waits_for_the_key_store_wins() {
+    let rig = Rig::new();
+    rig.turned_on().await;
+    let service = rig.start().await;
+    service.change(RemoteAccessChange::TurnOff).await.unwrap();
+    let counter = rig.counter_in_store();
+    let before = rig.bytes();
+    rig.held.hold_reads();
+    let on = {
+        let service = Arc::clone(&service);
+        tokio::spawn(async move { service.change(RemoteAccessChange::TurnOn).await })
+    };
+    rig.held.until_waiting().await;
+    assert_eq!(service.state(), RemoteState::Starting);
+    tokio::time::timeout(AT_ONCE, service.change(RemoteAccessChange::TurnOff))
+        .await
+        .expect("Turn off waited for Turn on")
+        .unwrap();
+    assert_eq!(service.state(), RemoteState::Off);
+    release_and_settle(&rig, &service).await;
+    let error = on.await.unwrap().unwrap_err();
+    assert_eq!(error.kind, ai_chatrooms::error::ErrorKind::Conflict);
+    // The "Turn on" that waited wrote nothing: no "on" in the file, and no
+    // new counter.
+    assert_eq!(rig.bytes(), before);
+    assert_eq!(rig.counter_in_store(), counter);
+    off_now_and_at_the_next_start(&rig, &service).await;
+}
+
+/// "Turn off" while the counter write of another change waits for a panel
+/// of the key store, with remote access on: it answers at once, and the
+/// file says off when the other change ends.
+#[tokio::test]
+async fn turn_off_while_a_counter_write_waits_acts_at_once() {
+    let rig = Rig::new();
+    rig.turned_on().await;
+    let service = rig.start().await;
+    assert_eq!(service.state(), RemoteState::On);
+    rig.held.hold_writes();
+    let change = {
+        let service = Arc::clone(&service);
+        tokio::spawn(async move {
+            service
+                .change(RemoteAccessChange::StayAwake {
+                    value: StayAwake::Never,
+                })
+                .await
+        })
+    };
+    rig.held.until_waiting().await;
+    tokio::time::timeout(AT_ONCE, service.change(RemoteAccessChange::TurnOff))
+        .await
+        .expect("Turn off waited for the counter write")
+        .unwrap();
+    assert_eq!(service.state(), RemoteState::Off);
+    assert!(!service.has_endpoint());
+    release_and_settle(&rig, &service).await;
+    change.await.unwrap().unwrap();
+    wait_until(|| {
+        let settings = rig.settings();
+        !settings.on && !settings.start_at_login
+    })
+    .await;
+    off_now_and_at_the_next_start(&rig, &service).await;
+}
+
+/// "Turn off" while the panel of "Reset" is open: it answers at once.
+#[tokio::test]
+async fn turn_off_while_the_reset_panel_is_open_acts_at_once() {
+    let rig = Rig::new();
+    rig.turned_on().await;
+    let service = rig.start().await;
+    rig.os.hold_reset();
+    let reset = {
+        let service = Arc::clone(&service);
+        tokio::spawn(async move { service.change(RemoteAccessChange::Reset).await })
+    };
+    wait_until(|| rig.os.calls().contains(&OsCall::AskReset)).await;
+    tokio::time::timeout(AT_ONCE, service.change(RemoteAccessChange::TurnOff))
+        .await
+        .expect("Turn off waited for the panel")
+        .unwrap();
+    assert_eq!(service.state(), RemoteState::Off);
+    assert!(!service.has_endpoint());
+    rig.os.release(Answer::DoNotAllow);
+    reset.await.unwrap().unwrap();
+    assert!(service.idle(WAIT).await);
+    wait_until(|| !rig.settings().on).await;
+    off_now_and_at_the_next_start(&rig, &service).await;
+}
+
+/// The stop of the app does not wait for a change that waits for the key
+/// store or for a panel.
+#[tokio::test]
+async fn the_stop_does_not_wait_for_a_change_that_waits() {
+    // A "Turn on" that waits for the key store.
+    let rig = Rig::new();
+    let service = rig.start().await;
+    rig.held.hold_reads();
+    let on = {
+        let service = Arc::clone(&service);
+        tokio::spawn(async move { service.change(RemoteAccessChange::TurnOn).await })
+    };
+    rig.held.until_waiting().await;
+    assert!(
+        tokio::time::timeout(AT_ONCE, ai_chatrooms::remote::stop_service(&service))
+            .await
+            .expect("the stop waited for Turn on")
+    );
+    rig.held.release();
+    let _ = on.await.unwrap();
+    assert!(!service.has_endpoint());
+
+    // The panel of "Reset".
+    let rig = Rig::new();
+    rig.turned_on().await;
+    let service = rig.start().await;
+    rig.os.hold_reset();
+    let reset = {
+        let service = Arc::clone(&service);
+        tokio::spawn(async move { service.change(RemoteAccessChange::Reset).await })
+    };
+    wait_until(|| rig.os.calls().contains(&OsCall::AskReset)).await;
+    assert!(
+        tokio::time::timeout(AT_ONCE, ai_chatrooms::remote::stop_service(&service))
+            .await
+            .expect("the stop waited for the panel")
+    );
+    assert!(!service.has_endpoint());
+    rig.os.release(Answer::DoNotAllow);
+    reset.await.unwrap().unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// The mark "off" and the counter (R2-P3-1 and R2-P3-2)
+
+/// A mark that cannot be removed (here a folder with a file in it, made by
+/// another program): "Turn on" answers an error that names the file and
+/// what to do, and remote access does not turn on.
+#[tokio::test]
+async fn turn_on_with_a_mark_that_cannot_be_removed_says_why() {
+    let rig = Rig::new();
+    let mark = rig.dir.path().join(file::OFF_FILE);
+    std::fs::create_dir(&mark).unwrap();
+    std::fs::write(mark.join("x"), b"x").unwrap();
+    let service = rig.start().await;
+    assert_eq!(service.state(), RemoteState::Off);
+    let error = service
+        .change(RemoteAccessChange::TurnOn)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ai_chatrooms::error::ErrorKind::Io);
+    assert!(error.message.contains(file::OFF_FILE), "{}", error.message);
+    assert!(error.message.contains("Remove"), "{}", error.message);
+    assert_eq!(
+        service.state(),
+        RemoteState::Failed {
+            reason: Reason::EndpointFailed
+        }
+    );
+    assert!(!service.has_endpoint());
+    service.stop().await;
+}
+
+/// "Turn on" removes the mark only after its check of the file passed: a
+/// check that fails leaves the mark.
+#[tokio::test]
+async fn turn_on_keeps_the_mark_until_its_check_passes() {
+    let rig = Rig::new();
+    rig.turned_on().await;
+    let service = rig.start().await;
+    service.change(RemoteAccessChange::TurnOff).await.unwrap();
+    service.stop().await;
+    assert!(file::off_marked(rig.dir.path()));
+    rig.store.fail_reads(Some(fault(StoreFault::Locked)));
+    let service = rig.start().await;
+    assert_eq!(service.state(), RemoteState::Off);
+    service.change(RemoteAccessChange::TurnOn).await.unwrap();
+    assert_eq!(
+        service.state(),
+        RemoteState::Failed {
+            reason: Reason::KeyStoreLocked
+        }
+    );
+    assert!(file::off_marked(rig.dir.path()));
+    service.stop().await;
+}
+
+/// After a counter that the key store did not take, the next write first
+/// gives the store the counter of the file. So the copy of the file between
+/// the two changes does not pass the check after the second change.
+#[tokio::test]
+async fn the_write_after_a_store_that_is_behind_catches_up_first() {
+    let rig = Rig::new();
+    let phone = on_with_a_phone(&rig).await;
+    let service = rig.start().await;
+    rig.store.fail_writes(Some(fault(StoreFault::Refused)));
+    service.revoke_phone(&phone).await.unwrap_err();
+    let between = rig.bytes();
+    rig.store.fail_writes(None);
+    service
+        .change(RemoteAccessChange::StayAwake {
+            value: StayAwake::Never,
+        })
+        .await
+        .unwrap();
+    service.stop().await;
+    std::fs::write(rig.path(), &between).unwrap();
+    stays_off(&rig, Reason::SettingsChanged).await;
+}
+
+/// A confirmed phone gets its `Welcome` while another change holds the lock
+/// (here a counter write that waits for a panel of the key store).
+#[tokio::test]
+async fn a_confirmed_phone_does_not_wait_for_the_lock() {
+    let rig = Rig::new();
+    rig.turned_on().await;
+    let device = SecretKey::generate();
+    let mut settings = rig.settings();
+    settings.phones.push(file::PhoneEntry {
+        key: hex::encode(device.public().as_bytes()),
+        name: "Known".to_owned(),
+        paired_at: 1,
+        confirmed: true,
+    });
+    rig.write_signed(&settings);
+    let service = rig.start().await;
+    assert_eq!(service.state(), RemoteState::On);
+    rig.held.hold_writes();
+    let change = {
+        let service = Arc::clone(&service);
+        tokio::spawn(async move {
+            service
+                .change(RemoteAccessChange::StayAwake {
+                    value: StayAwake::Never,
+                })
+                .await
+        })
+    };
+    rig.held.until_waiting().await;
+    let phone = endpoint(device).await;
+    let link = test_phone::connect(
+        &phone,
+        service.endpoint_addr().unwrap(),
+        APP,
+        Duration::from_secs(3),
+    )
+    .await;
+    rig.held.release();
+    let link = link.expect("the phone waited for the lock");
+    assert!(
+        matches!(
+            link.welcome,
+            aichatrooms_remote::wire::FromComputer::Welcome { .. }
+        ),
+        "{:?}",
+        link.welcome
+    );
+    change.await.unwrap().unwrap();
+    phone.close().await;
     service.stop().await;
 }
