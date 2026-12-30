@@ -449,6 +449,21 @@ pub struct PermissionRequest {
     pub key: String,
     /// A warning for the tray, in the words of the driver.
     pub note: Option<String>,
+    /// #499 (`docs/design-always-allow.md`, section 7): the facts of a shell
+    /// command request, for the wide "Always allow" rules. `None` for a
+    /// request that is not a shell command.
+    pub shell: Option<ShellRequest>,
+}
+
+/// #499: the facts of a shell command request that the driver read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellRequest {
+    /// The line that the shell runs, when the driver read it with certainty
+    /// from the request: the true command, not a wrapper of the CLI. `None`:
+    /// the request offers only the exact rule.
+    pub line: Option<String>,
+    /// After Allow, the command runs with no sandbox.
+    pub unsandboxed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]

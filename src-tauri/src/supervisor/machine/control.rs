@@ -238,6 +238,7 @@ mod tests {
                 input: serde_json::json!({}),
                 key: id.to_owned(),
                 note: None,
+                shell: None,
             },
         )))
     }
@@ -278,7 +279,7 @@ mod tests {
                 Effect::AnswerPermission {
                     id: PermissionId::from("p1"),
                     decision: Decision::DenyAndStop,
-                    record: Some((ApprovalId::from("a1"), ApprovalState::Denied, false)),
+                    record: Some((ApprovalId::from("a1"), ApprovalState::Denied, None)),
                 },
                 Effect::AnswerPermission {
                     id: PermissionId::from("p2"),
@@ -454,7 +455,7 @@ mod tests {
                 Effect::AnswerPermission {
                     id: PermissionId::from("p1"),
                     decision: Decision::DenyAndStop,
-                    record: Some((ApprovalId::from("a1"), ApprovalState::Denied, false)),
+                    record: Some((ApprovalId::from("a1"), ApprovalState::Denied, None)),
                 },
                 Effect::Interrupt,
             ]

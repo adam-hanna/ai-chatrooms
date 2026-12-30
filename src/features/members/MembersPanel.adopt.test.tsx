@@ -60,7 +60,16 @@ function renderPanel(change: Partial<PanelProps> = {}) {
     rules: {
       listRules: () =>
         Promise.resolve([
-          { id: "r-1", memberId: "impl", tool: "Bash", input: '{"command":"ls"}', createdAt: 1 },
+          {
+            id: "r-1",
+            memberId: "impl",
+            tool: "Bash",
+            input: '{"command":"ls"}',
+            createdAt: 1,
+            kind: "exact",
+            starts: [],
+            unsandboxed: false,
+          },
         ]),
       revokeRule: () => Promise.resolve(),
     },
@@ -205,7 +214,9 @@ describe("the Edit dialog", () => {
     renderPanel();
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Edit impl" })));
     const dialog = within(screen.getByRole("dialog", { name: "Edit impl" }));
-    const remove = dialog.getByRole("button", { name: "Remove the rule for Bash" });
+    const remove = dialog.getByRole("button", {
+      name: "Remove the rule for Bash: Exact input only",
+    });
     fireEvent.click(remove);
     await settle();
     // The focus is on Cancel of the question.
