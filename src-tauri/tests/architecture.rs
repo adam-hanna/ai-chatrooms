@@ -63,8 +63,10 @@ const PROVIDER_FREE: &[&str] = &[
 
 /// M4: a provider-free directory that a later issue makes. The check reads
 /// it when it exists. When its issue merges, the directory moves to
-/// [`PROVIDER_FREE`]. Issue 4.1 moved `export`; no directory waits now.
-const PROVIDER_FREE_WHEN_PRESENT: &[&str] = &[];
+/// [`PROVIDER_FREE`]. Issue 4.1 moved `export`. The phone design adds
+/// `remote` and `background` (issue 0.2 of `docs/design-phone-issues.md`
+/// makes them).
+const PROVIDER_FREE_WHEN_PRESENT: &[&str] = &["remote", "background"];
 
 /// The only file that writes the hub tables.
 const HUB_WRITER_FILE: &str = "store/hub.rs";
@@ -1058,6 +1060,181 @@ fn the_crate_lint_denies_unsafe_code() {
         manifest.contains("unsafe_code = \"deny\""),
         "Cargo.toml sets the lint unsafe_code to deny"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The phone design (`docs/design-phone.md`, section 4.2)
+//
+// 6. `hub/`, `supervisor/`, `drivers/`, `bus_mcp/`, `store/`, `worktree/`,
+//    `catalog/` and `export/` do not use `crate::remote`, `crate::background`
+//    or the shared crate `aichatrooms_remote`. So no bus tool and no agent
+//    path reaches remote access (section 9.6).
+// 7. `src/remote/` does not use `crate::store`, `crate::hub` or
+//    `crate::supervisor`: it calls the bodies of the commands, as the window
+//    does.
+// 8. The shared crate `remote/` names no provider, has no Tauri type and no
+//    type of `ai_chatrooms`, and forbids `unsafe`.
+
+/// Rule 6: the modules of the core that do not use remote access.
+const NO_REMOTE_ACCESS: &[&str] = &[
+    "hub",
+    "supervisor",
+    "drivers",
+    "bus_mcp",
+    "store",
+    "worktree",
+    "catalog",
+    "export",
+];
+
+/// A path into a module of `names` of the crate, in the code (not in a
+/// comment or a string): `crate::name`, also in a `use crate::{..}` group.
+fn crate_paths(names: &[&str]) -> Regex {
+    let names = names.join("|");
+    Regex::new(&format!(
+        r"\bcrate\s*::\s*(?:{names})\b|\bcrate\s*::\s*\{{[^}}]*\b(?:{names})\b"
+    ))
+    .unwrap()
+}
+
+/// Each line of `source` that matches `pattern` in the code.
+fn code_hits(source: &str, pattern: &Regex) -> Vec<String> {
+    let code = lex(source).code;
+    pattern
+        .find_iter(&code)
+        .map(|hit| format!("line {}: {}", line_at(&code, hit.start()), hit.as_str()))
+        .collect()
+}
+
+/// Rule 6: each use of remote access in one file.
+fn remote_access_uses(source: &str) -> Vec<String> {
+    static SHARED_CRATE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\baichatrooms_remote\b").unwrap());
+    let mut hits = code_hits(source, &crate_paths(&["remote", "background"]));
+    hits.extend(code_hits(source, &SHARED_CRATE));
+    hits
+}
+
+/// Rule 8: each name of Tauri or of the core in the code of the shared crate.
+fn core_or_tauri_names(source: &str) -> Vec<String> {
+    static NAMES: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b(?:tauri|ai_chatrooms)\b").unwrap());
+    code_hits(source, &NAMES)
+}
+
+/// The folder of the shared crate.
+fn shared_crate_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("remote")
+}
+
+#[test]
+fn the_core_modules_do_not_use_remote_access() {
+    let mut errors = Vec::new();
+    for dir in NO_REMOTE_ACCESS {
+        let files = rust_files(&src_dir().join(dir));
+        assert!(!files.is_empty(), "src/{dir} has Rust files");
+        for (file, source) in files {
+            for hit in remote_access_uses(&source) {
+                errors.push(format!("{file}: {hit}"));
+            }
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "a core module uses remote access (docs/design-phone.md, section 4.2):\n{}",
+        errors.join("\n")
+    );
+}
+
+#[test]
+fn remote_access_does_not_write_the_store_or_call_the_hub() {
+    let dir = src_dir().join("remote");
+    if !dir.is_dir() {
+        // Issue 0.2 of the phone design makes the module.
+        return;
+    }
+    let pattern = crate_paths(&["store", "hub", "supervisor"]);
+    let mut errors = Vec::new();
+    for (file, source) in rust_files(&dir) {
+        for hit in code_hits(&source, &pattern) {
+            errors.push(format!("{file}: {hit}"));
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "src/remote/ calls the store, the hub or the supervisor; call commands::<name>_with \
+         (docs/design-phone.md, section 4.2):\n{}",
+        errors.join("\n")
+    );
+}
+
+#[test]
+fn the_shared_crate_names_no_provider_and_no_core_type() {
+    let dir = shared_crate_dir();
+    let files = rust_files_under(&dir.join("src"), &dir);
+    assert!(!files.is_empty(), "remote/src has Rust files");
+    let manifest = fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+    let mut errors = Vec::new();
+    for (file, source) in files
+        .iter()
+        .chain([&("Cargo.toml".to_owned(), manifest.clone())])
+    {
+        for line in provider_names(source) {
+            errors.push(format!("{file}: a provider name: {}", line.trim()));
+        }
+    }
+    for (file, source) in &files {
+        for hit in core_or_tauri_names(source) {
+            errors.push(format!("{file}: {hit}"));
+        }
+    }
+    // The dependencies of the crate: no Tauri crate and not the core.
+    let dependencies = manifest
+        .split("\n[")
+        .filter(|section| section.starts_with("dependencies]") || section.starts_with("target."))
+        .flat_map(str::lines)
+        .map(str::trim)
+        .filter(|line| line.starts_with("tauri") || line.starts_with("ai-chatrooms"));
+    errors.extend(dependencies.map(|line| format!("Cargo.toml: {line}")));
+    if !manifest.contains("unsafe_code = \"forbid\"") {
+        errors.push("Cargo.toml: set the lint unsafe_code to forbid".to_owned());
+    }
+    assert!(
+        errors.is_empty(),
+        "the shared crate remote/ must stay free of providers, Tauri and the core \
+         (docs/design-phone.md, section 4.1):\n{}",
+        errors.join("\n")
+    );
+}
+
+#[test]
+fn the_remote_checks_find_each_form() {
+    let uses = "use crate::remote::RemoteService;\nuse crate::{model, background::Tray};\n\
+                fn f() { crate :: remote::start(); aichatrooms_remote::wire::PROTOCOL; }\n";
+    assert_eq!(
+        remote_access_uses(uses).len(),
+        4,
+        "{:?}",
+        remote_access_uses(uses)
+    );
+    let quiet = "// crate::remote and aichatrooms_remote in a comment\n\
+                 const TEXT: &str = \"crate::remote\";\nuse crate::remotes;\nuse crate::{model};\n";
+    assert!(
+        remote_access_uses(quiet).is_empty(),
+        "{:?}",
+        remote_access_uses(quiet)
+    );
+    let store = crate_paths(&["store", "hub", "supervisor"]);
+    assert_eq!(
+        code_hits("use crate::{store::Store, model};", &store).len(),
+        1
+    );
+    assert!(code_hits("use crate::commands::post_message_with;", &store).is_empty());
+    assert_eq!(
+        core_or_tauri_names("use tauri::AppHandle;\nfn f(_: ai_chatrooms::Core) {}").len(),
+        2
+    );
+    assert!(core_or_tauri_names("/// Not tauri.\nconst A: &str = \"ai_chatrooms\";").is_empty());
 }
 
 // The checkers themselves: each rule finds each form of a violation, and no

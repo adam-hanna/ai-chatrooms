@@ -24,6 +24,7 @@ src-tauri/gen/schemas/
 # A plain `cargo test` writes the TypeScript bindings here. Only
 # `pnpm bindings` writes src/bindings/ (scripts/bindings.mjs).
 /src-tauri/bindings/
+/src-tauri/remote/bindings/
 
 # OS and editor files
 .DS_Store
