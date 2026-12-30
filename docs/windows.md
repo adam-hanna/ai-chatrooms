@@ -229,6 +229,7 @@ The run of the owner with the real CLIs ("Status" above) has no record, so it cl
 - The points "Not checked" of "Codex and the trust of a folder".
 - A real console event (Ctrl+C, close, logoff) to the core.
 - An install by hand on a Windows 11 machine: the SmartScreen warning, the block by Smart App Control, the Start menu entry, an update over an older version, and the uninstall with and without "Delete the application data".
+- The life of the app while remote access is on (phone issue 2.3, `docs/design-phone.md`, section 13). The tests use a fake of each call of the OS, and no run on Windows used the real ones: the tray icon in the notification area and its menu, the hide of the window at a close and its return from the tray, the question before "Quit" while agents work, the login item (the value in the `Run` key of the user that `tauri-plugin-autostart` writes, with `--hidden`), a start at login with no window, and "Keep the computer awake" (`SetThreadExecutionState` with `ES_SYSTEM_REQUIRED` on the thread of the lock: that the computer does not sleep when idle, that the screen still sleeps, and that the lock ends with the app, also after a crash).
 
 ### The live tests on Windows
 
