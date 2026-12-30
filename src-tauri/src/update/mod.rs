@@ -98,6 +98,14 @@ pub const NOTHING_TO_CANCEL_TEXT: &str = "No update step can be canceled now.";
 pub const SKIP_OTHER_TEXT: &str = "Only the version of the offer can be skipped.";
 /// The error of a step that stopped with a panic.
 pub const STEP_STOPPED_TEXT: &str = "The update stopped because of an error in the app.";
+/// The error at the end of a download when the list of the agents that work
+/// cannot be read (row 7; issue #585). The dialog shows it in the line of a
+/// failed update, with "Try again".
+pub const LIST_UNKNOWN_TEXT: &str = "The app could not read which agents work now.";
+/// The count of failed reads of the list at the end of a download before
+/// the step ends with [`LIST_UNKNOWN_TEXT`] (row 7; issue #585). The reads
+/// are [`Timing::poll`] apart: about 10 s in the app.
+pub const LIST_READ_TRIES: u32 = 5;
 
 /// A newer version that [`UpdateSource::check`] found. Plain data: the
 /// source keeps the object of the plugin itself, so that this module has no
@@ -1310,24 +1318,40 @@ impl Inner {
         // The list of the agents that work, for the dialog. An unknown list
         // is not an empty list (owner decision D2: with agents at work the
         // dialog offers "Restart when they finish"): the phase stays
-        // `Downloading` until a read passes.
+        // `Downloading` while the service asks again. A list that stays
+        // unknown ends the step after [`LIST_READ_TRIES`] reads, with an
+        // error and with no package (issue #585): the user then sees a
+        // reason and "Try again", not a full bar with no end.
+        let mut failed = 0;
         let working = loop {
-            match self.working().await {
+            let error = match self.working().await {
                 Ok(list) => break list,
-                Err(HoldError::Stopped) => {
-                    self.change(|state| {
-                        if state.run == run {
-                            state.phase = UpdatePhase::Idle;
-                            state.error = Some(HoldError::Stopped.to_string());
-                        }
-                    });
-                    return;
-                }
+                Err(HoldError::Stopped) => HoldError::Stopped.to_string(),
                 Err(error) => {
-                    tracing::warn!(%error, "cannot read the agents that work; the app asks again");
-                    tokio::time::sleep(self.timing.poll).await;
+                    failed += 1;
+                    if failed == 1 {
+                        tracing::warn!(%error, "cannot read the agents that work; the app asks again");
+                    } else {
+                        tracing::debug!(%error, failed, "cannot read the agents that work");
+                    }
+                    if failed < LIST_READ_TRIES {
+                        tokio::time::sleep(self.timing.poll).await;
+                        continue;
+                    }
+                    tracing::warn!(
+                        failed,
+                        "the agents that work stay unknown; the download is dropped"
+                    );
+                    LIST_UNKNOWN_TEXT.to_owned()
                 }
-            }
+            };
+            self.change(|state| {
+                if state.run == run && !state.cancelling {
+                    state.phase = UpdatePhase::Idle;
+                    state.error = Some(error);
+                }
+            });
+            return;
         };
         let confirm = self.enter_confirm(run, Some(package), working);
         if confirm && self.update_now {
@@ -1829,34 +1853,12 @@ mod tests {
                 let needle = format!("tracing::{level}");
                 for (start, _) in text.match_indices(&needle) {
                     let call = &text[start + needle.len()..];
-                    // The end of the call: the bracket that closes the
-                    // first one, outside strings.
-                    let (mut depth, mut in_text, mut escaped) = (1_usize, false, false);
-                    let mut end = call.len();
-                    for (index, c) in call.char_indices() {
-                        match (in_text, c) {
-                            (true, '\\') if !escaped => escaped = true,
-                            (true, '"') if !escaped => in_text = false,
-                            (true, _) => escaped = false,
-                            (false, '"') => in_text = true,
-                            (false, '(') => depth += 1,
-                            (false, ')') => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    end = index;
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    let call = &call[..end];
-                    // The text of the message may say "path"; only the
-                    // fields count. The message is the last string.
-                    let fields = call.rsplit_once('"').map_or(call, |(head, _)| {
-                        head.rsplit_once('"').map_or(head, |(fields, _)| fields)
-                    });
-                    if forbidden.iter().any(|word| fields.contains(word)) {
+                    let (call, code) = log_call_code(call);
+                    // The text of the strings may say "path"; the rest of
+                    // the call counts: the fields before the message and
+                    // the format arguments after it (issue #585).
+                    let code = code.as_str();
+                    if forbidden.iter().any(|word| code.contains(word)) {
                         found.push(format!("{file}: {call}"));
                     }
                 }
@@ -1866,6 +1868,66 @@ mod tests {
             found.is_empty(),
             "a log line above debug level shows a path: {found:#?}"
         );
+    }
+
+    /// The text of one log call after `tracing::<level>!(`, up to the
+    /// bracket that closes it, and the same text with the contents of each
+    /// string literal removed.
+    fn log_call_code(call: &str) -> (&str, String) {
+        let (mut depth, mut in_text, mut escaped) = (1_usize, false, false);
+        let mut code = String::new();
+        let mut end = call.len();
+        for (index, c) in call.char_indices() {
+            match (in_text, c) {
+                (true, '\\') if !escaped => escaped = true,
+                (true, '"') if !escaped => {
+                    in_text = false;
+                    code.push('"');
+                }
+                (true, _) => escaped = false,
+                (false, '"') => {
+                    in_text = true;
+                    code.push('"');
+                }
+                (false, '(') => {
+                    depth += 1;
+                    code.push(c);
+                }
+                (false, ')') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = index;
+                        break;
+                    }
+                    code.push(c);
+                }
+                (false, _) => code.push(c),
+            }
+        }
+        (&call[..end], code)
+    }
+
+    /// The scan of [`no_log_line_above_debug_holds_a_path`] sees a path in
+    /// a field and in a format argument after the message, and not in the
+    /// text of the message (issue #585).
+    #[test]
+    fn the_log_scan_sees_a_path_after_the_message() {
+        let forbidden = |call: &str| {
+            let (_, code) = log_call_code(call);
+            [".display()", "path", "previous_app"]
+                .iter()
+                .any(|word| code.contains(word))
+        };
+        assert!(forbidden(r#"path = %path.display(), "the place"); x"#));
+        assert!(forbidden(r#""the place: {}", path.display()); x"#));
+        assert!(forbidden(
+            r#""the place {} ({})", kind, previous_app.display(),
+            ); x"#
+        ));
+        assert!(!forbidden(
+            r#"%error, "the path \"x\" (of the app)"); path"#
+        ));
+        assert!(!forbidden(r#""the app path is {}", kind); path.display()"#));
     }
 
     /// A core that counts the calls of the hold.
@@ -1907,10 +1969,9 @@ mod tests {
         }
     }
 
-    /// Review of PR #579, P3-4: the "on" of a step that a cancel ended
-    /// changes nothing: no flag, no `UpdateHold` and no call of the hub.
-    #[tokio::test]
-    async fn a_step_that_ended_sends_no_late_on() {
+    /// A service with no source, and a core that counts the calls of the
+    /// hold.
+    fn counting_service(timing: Timing) -> (UpdateService, Arc<CountingCore>, UpdateHold) {
         let hold = UpdateHold::default();
         let service = UpdateService::new(ServiceParts {
             current_version: "0.2.0".to_owned(),
@@ -1923,11 +1984,72 @@ mod tests {
             hold: hold.clone(),
             clock: Arc::new(crate::clock::ManualClock::new(0)),
             emit: Arc::new(|_| {}),
-            timing: Timing::default(),
+            timing,
             update_now: false,
         });
         let core = Arc::new(CountingCore::default());
         *lock(&service.inner.core) = Some(Arc::clone(&core) as Arc<dyn UpdateCore>);
+        (service, core, hold)
+    }
+
+    /// Issue #585: an "on" that waits for its turn while a cancel takes the
+    /// turn first and sends "off" sends nothing after it. Without the second
+    /// check of the wanted hold, the late "on" leaves the hold of the hub on
+    /// with no task that removes it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_on_that_lost_its_turn_to_an_off_sends_nothing() {
+        let (service, core, hold) = counting_service(Timing::default());
+        let inner = Arc::clone(&service.inner);
+        let run = lock(&inner.state).run;
+        // The release of a cancel has the turn.
+        let turn = inner.hold_lock.lock().await;
+        let on = tokio::spawn({
+            let inner = Arc::clone(&inner);
+            async move { inner.hold_on(run).await }
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !*lock(&inner.want_hold) {
+            assert!(std::time::Instant::now() < deadline, "no hold_on");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        // The cancel: the wanted hold goes off, the release sends "off" in
+        // its turn and clears `UpdateHold`.
+        *lock(&inner.want_hold) = false;
+        core.0.lock().unwrap().push(false);
+        hold.set(false);
+        drop(turn);
+        assert!(on.await.unwrap().is_err());
+        assert_eq!(*core.0.lock().unwrap(), vec![false], "a late on");
+        assert!(!hold.is_on());
+    }
+
+    /// Issue #585 (review of PR #579, P3-7): a read of the list waits for
+    /// the turn of the hold at most [`Timing::poll`], so that a hub that
+    /// refuses "off" for a long time does not stop the caller.
+    #[tokio::test]
+    async fn a_read_of_the_list_waits_for_its_turn_at_most_one_poll() {
+        let (service, core, _hold) = counting_service(Timing {
+            poll: Duration::from_millis(50),
+            ..Timing::default()
+        });
+        let inner = &service.inner;
+        let turn = inner.hold_lock.lock().await;
+        let read = tokio::time::timeout(Duration::from_secs(5), inner.working()).await;
+        assert!(
+            matches!(read, Ok(Err(HoldError::Failed(_)))),
+            "the read waited past its limit: {read:?}"
+        );
+        assert!(core.0.lock().unwrap().is_empty());
+        drop(turn);
+        assert!(inner.working().await.is_ok());
+        assert_eq!(*core.0.lock().unwrap(), vec![false]);
+    }
+
+    /// Review of PR #579, P3-4: the "on" of a step that a cancel ended
+    /// changes nothing: no flag, no `UpdateHold` and no call of the hub.
+    #[tokio::test]
+    async fn a_step_that_ended_sends_no_late_on() {
+        let (service, core, hold) = counting_service(Timing::default());
         let current = lock(&service.inner.state).run;
         // A step whose number is old.
         assert!(service.inner.hold_on(current + 1).await.is_err());
