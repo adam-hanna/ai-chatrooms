@@ -625,10 +625,6 @@ pub fn symlink_if_possible(
 mod tests {
     use super::*;
 
-    /// #431, owner decision O9: the peer check is on only on macOS in
-    /// v0.2.0. On the other systems the lookup answers `Unsupported`, also
-    /// with no candidate. The tests of the macOS form are in
-    /// `platform/unix.rs` (`loopback_owner`).
     /// The fake sockets of [`owner_by`]: the addresses of one connection.
     fn pair() -> (std::net::SocketAddrV4, std::net::SocketAddrV4) {
         (
@@ -866,6 +862,10 @@ mod tests {
         }
     }
 
+    /// #431, owner decision O9: the peer check is on only on macOS in
+    /// v0.2.0. On the other systems the lookup answers `Unsupported`, also
+    /// with no candidate. The tests of the macOS form are in
+    /// `platform/unix.rs` (`loopback_owner`).
     #[test]
     fn the_lookup_is_unsupported_where_the_peer_check_is_off() {
         assert_eq!(PEER_CHECK_ON, cfg!(target_os = "macos"));

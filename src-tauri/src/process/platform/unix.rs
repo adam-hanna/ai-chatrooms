@@ -4287,9 +4287,26 @@ mod loopback_owner {
     #[test]
     fn a_udp_socket_with_the_same_pair_is_never_the_owner() {
         let listener = listener();
-        let (client, _server, local, remote) = own_connection(&listener);
+        // Another process can hold a UDP socket on the port of the TCP
+        // client by chance: then a new connection gives a new port. Only
+        // `AddrInUse` is tried again, at most 20 times.
+        const TRIES: usize = 20;
+        let mut found = None;
+        for _ in 0..TRIES {
+            let (client, server, local, remote) = own_connection(&listener);
+            match std::net::UdpSocket::bind(local) {
+                Ok(udp) => {
+                    found = Some((client, server, local, remote, udp));
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+                Err(error) => panic!("bind of the UDP socket: {error}"),
+            }
+        }
+        let Some((client, _server, local, remote, udp)) = found else {
+            panic!("each of {TRIES} UDP ports of a new TCP connection was in use");
+        };
         let child = LoopbackChild::hold(client).unwrap();
-        let udp = std::net::UdpSocket::bind(local).unwrap();
         udp.connect(remote).unwrap();
         assert_eq!(v4(udp.local_addr().unwrap()), local);
         assert_eq!(v4(udp.peer_addr().unwrap()), remote);

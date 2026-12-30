@@ -288,7 +288,7 @@ The build of #561 on macOS:
 
 ### 7.4 Cost
 
-One lookup for each new pair of connection and bound process. A CLI keeps its connection open between requests (`IDLE_LIMIT` 30 s), so a busy agent makes few new connections. On macOS one lookup took about 5 µs [review probe]. On macOS one lookup took 5 to 11 µs with 2 candidates and about 65 µs with 65 candidates (debug build, #561). Each socket descriptor of a candidate costs about 1 µs. The Linux form reads one `proc` table and the links of a few processes. The Windows form reads one table of the system. The lookup runs on a blocking thread (`spawn_blocking`) with a time limit (`LOOKUP_LIMIT`, new, 1 s), so it never holds the serve loop. A lookup over the limit counts as "cannot tell" (refuse).
+One lookup for each new pair of connection and bound process. A CLI keeps its connection open between requests (`IDLE_LIMIT` 30 s), so a busy agent makes few new connections. On macOS: the review probe of this design (a test program with one candidate) took about 5 µs for one lookup [review probe]; the product lookup of #561 took 5 to 11 µs with 2 candidates and about 65 µs with 65 candidates (debug build, the test `the_time_of_one_lookup`). Each socket descriptor of a candidate costs about 1 µs. The Linux form reads one `proc` table and the links of a few processes. The Windows form reads one table of the system. The lookup runs on a blocking thread (`spawn_blocking`) with a time limit (`LOOKUP_LIMIT`, new, 1 s), so it never holds the serve loop. A lookup over the limit counts as "cannot tell" (refuse).
 
 ### 7.5 What the user and the log see
 
