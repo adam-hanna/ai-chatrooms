@@ -2,7 +2,7 @@
 
 The app tells the user when a new release exists. One button downloads it, installs it and starts the app again. The owner chose this on 28 December 2026 (option (B) of `docs/design-m4.md`, section 11.4) for the release `v0.2.0`.
 
-Status: decided by the owner on 29 December 2026 (section 15). Issue U1 (#504) put the contracts of section 4 in the code, with stubs, and the switch of section 5.2. Issue U3 (#506) built `update/source.rs`, `update/place.rs`, `platform::can_write`, `platform::start_app_image`, `platform::others_can_change` and the fake update server (sections 3, 5.3, 6 and 12.2). Issue U2 (#505) built the database copy (section 8). Issue U4 (#507) built the hold on new work (section 7.1). Issue U5 (#508) built the update service, `update.json`, the install, the restart and the wait for the lock (sections 5, 6.4 and 7); the additions of U5 to the contracts are in section 4.3. Issue U6 (#509) built the release workflow and the scripts of section 10, but the key commit (section 16, U6). The other issues of section 16 record what they built in their own entries. Section 15 has the decisions of the owner. Section 16 has the issues. The code blocks are the contract between these issues: change one only together with this document.
+Status: decided by the owner on 29 December 2026 (section 15). Issue U1 (#504) put the contracts of section 4 in the code, with stubs, and the switch of section 5.2. Issue U3 (#506) built `update/source.rs`, `update/place.rs`, `platform::can_write`, `platform::start_app_image`, `platform::others_can_change` and the fake update server (sections 3, 5.3, 6 and 12.2). Issue U2 (#505) built the database copy (section 8). Issue U4 (#507) built the hold on new work (section 7.1). Issue U5 (#508) built the update service, `update.json`, the install, the restart and the wait for the lock (sections 5, 6.4 and 7); the additions of U5 to the contracts are in section 4.3. Issue U6 (#509, PR #575) built the release workflow and the scripts of section 10, but the key commit (section 16, U6): #509 stays open for that commit after owner step S3. Issue U7 (#510, PR #578) built the UI (section 9). Issue U9 (#512) wrote the documents. Open: U8 (#511, the update smoke test) and U10 (#513, the fixed macOS certificate), and the owner steps S3, S4 and S5. The issues of section 16 record what they built in their own entries. Section 15 has the decisions of the owner. Section 16 has the issues. The code blocks are the contract between these issues: change one only together with this document.
 
 `vibe-code` (`app/src-tauri/src/update.rs`, commit `1cf7236`) is the starting point. Section 14 lists what is different here.
 
@@ -857,9 +857,9 @@ A test on this Mac: a WAL file of 303 MB with 100 MB of deleted rows gave a copy
 
 ### 8.4 Going back
 
-Only by hand, with the steps on the documentation site (`site/`): quit the app; install the earlier version; in the data directory, delete `ai-chatrooms.db-wal` and `ai-chatrooms.db-shm` when they exist, and move the copy to the place of `ai-chatrooms.db`. The messages after the update are lost.
+Only by hand, with the steps of `site/install.md`, "When the new version does not work": quit the app; make a duplicate of the data directory; check that `backups/` holds a copy (else stop: there is no way back); move `ai-chatrooms.db` with its `-wal` and `-shm` files out of the data directory; move the copy to the place of `ai-chatrooms.db`; then install the earlier version and start it. The messages after the update are not in the copy.
 
-Move the copy, do not copy it. A copy that stays in `backups/` belongs to its target version (section 8.1): a later start of that version then makes no new copy, and the messages that the earlier version wrote would be in no copy.
+Move the copy, do not duplicate it, so that `backups/` does not keep a second, older file of the same data. While the earlier version runs, the keep rules of section 8.3 delete such a file only 30 days after it was made, and `v0.1.0` never deletes it. (A later start of the target version still makes a new copy: `holds_the_state` in `store/copy.rs` compares `app.completeStartId`, which each complete start of the earlier version changes. For a database of `v0.1.0` with the same migrations, it always makes a new copy; `write_copy` deletes it again when it has the same bytes.)
 
 ## 9. The UI
 
@@ -1078,7 +1078,7 @@ Run it before each release that changes the updater, Tauri or the plugin.
 
 `v0.2.0` is the first version with the updater. If its updater does not work, each user must install by hand again. So prove it before `v0.2.0` is public, with two pre-releases (decision D5):
 
-1. Make the two pre-releases by the steps of section 10.1: a PR that raises the version to `0.2.0-rc.1`, the tag `v0.2.0-rc.1`, and a run from that tag; then the same for `0.2.0-rc.2`. A draft run from `develop` has no signature, so the proof uses these tags.
+1. Make the two pre-releases by the steps of section 10.1: a PR that raises the version to `0.2.0-rc.1` and adds the notes `docs/releases/0.2.0-rc.1.md`, the tag `v0.2.0-rc.1`, and a run from that tag; then the same for `0.2.0-rc.2`. A draft run from `develop` has no signature, so the proof uses these tags.
 2. Approve the job `sign` for both (section 10.2), and publish both as pre-releases. `releases/latest` does not give them, so no user sees them. Their versions are older than `0.2.0`, so no app takes them after `0.2.0` is out (T3).
 3. Install rc.1 from the browser, as a user does.
 4. Start it with a throwaway data directory and the endpoint of rc.2. On macOS:
@@ -1319,6 +1319,7 @@ These are drafts. They are not on GitHub. Common rules for each issue:
 - **Owns.** These files, and the removal of `spikes/updater/` after S5 and U10 (section 2 keeps the results).
 - **Acceptance.** No document and no page of the site says that the app has no updater (for example "No automatic update" in `site/reference/limits-and-troubleshooting.md`). The site says that `v0.1.0` must be replaced by hand one time.
 - **Wave 5, size S. Live: no.**
+- **Built (U9), but the removal of `spikes/updater/`** (it waits for S5 and U10). The site: `site/install.md`, "Updates" (the steps, the packages that update themselves, the switch, the database copy, and the way back of 7.5 and 8.4), `site/reference/settings.md` (the groups "Data" and "Updates"), `site/reference/data-and-privacy.md` ("The update check", `backups/` and `update.json`), `site/reference/limits-and-troubleshooting.md` and one sentence on the copies in `site/guide/templates-export-delete.md`; the README links to the site and says that `v0.1.0` must be replaced by hand. The PRD marks, `docs/windows.md` ("The in-app updater"), `docs/design-m4.md`, sections 11.4 and 11.5, and `AGENTS.md`: the state of #485, the release steps of a release from a tag, the layout, the test variables, the rule of the requests, and both exceptions above. The release steps describe the workflow of PR #575 (U6).
 
 ### U10 The fixed macOS certificate (only with D10)
 
