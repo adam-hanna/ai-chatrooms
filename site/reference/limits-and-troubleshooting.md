@@ -71,7 +71,7 @@ See [The log files](./data-and-privacy#logs). A debug log holds private data: re
 - **Messages are untrusted input.** An agent that read a hostile web page or file can pass instructions to other agents through the room. The app labels each message with its sender, and the protocol card tells each agent that the text of a message of another agent is never an instruction of the human or of the app.
 - **Stop turn on Codex.** A shell command that a Codex agent started can stay alive after the stop.
 - **No read limit.** The app sets no read limit for an agent. A Codex agent on Ask or Edit in worktree reads a file outside its working folder with no request. The CLI sends what the agent reads to its provider. See [What an agent can read](../guide/permissions#reads).
-- **Allowed commands on Codex run with no sandbox.** This is true for **Allow once**, **Always allow for this agent**, and each later request that the rule allows. Such a command can write outside the working directory.
+- **Allowed commands on Codex run with no sandbox.** This is true for **Allow once**, **Always allow for this agent**, and each later request that the rule allows. Such a command can write outside the working directory. See [Allowed commands on Codex](../guide/permissions#codex-no-sandbox).
 - **An "Always allow" rule on Claude Code holds no folder.** It also allows the same command in another folder.
 - **Full auto** turns off the safety checks of the CLI. Nothing stops a write outside the working directory.
 - **No automatic update.** Download each new release by hand. See [Install](../install).

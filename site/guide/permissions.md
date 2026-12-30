@@ -23,7 +23,10 @@ More facts:
 - The default preset for a new agent is **Edit in worktree**. Change the default in Settings, "Defaults for new agents", and the preset of one agent in its form.
 - The moderator has no preset choice. It runs on Ask, and the app denies each of its requests. See [Moderated rooms](./moderated-rooms#what-the-moderator-can-and-cannot-do).
 - A change of the preset applies at the next turn of the agent.
-- On Codex, each command that you allow runs with no sandbox: **Allow once**, **Always allow for this agent**, and each later request that the rule allows. Such a command can write outside the working directory. The approvals tray says so on each Codex command request.
+
+### Allowed commands on Codex {#codex-no-sandbox}
+
+On Codex, each command that you allow runs with no sandbox: **Allow once**, **Always allow for this agent**, and each later request that the rule allows. Such a command can write outside the working directory. The approvals tray says so on each Codex command request.
 
 ### What an agent can read {#reads}
 
@@ -83,7 +86,7 @@ The app keeps each "Always allow" rule itself. Neither CLI keeps such a rule lon
 - A rule for a command does not check the files that the command runs. If the agent changes them later, the same command runs the changed files with no request.
 - On Claude Code, a rule for a command does not hold the folder: it also allows the same command in another folder. This is also true when the tray shows a working directory for the request.
 - On Codex, a rule for a command holds the working directory of the request.
-- On Codex, a command that a rule allows runs with no sandbox, as after **Allow once**.
+- On Codex, a command that a rule allows runs with no sandbox. See [Allowed commands on Codex](#codex-no-sandbox).
 - The Edit dialog of an agent lists its rules. You can remove each rule there.
 - No rule applies to the moderator.
 

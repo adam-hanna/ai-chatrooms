@@ -81,7 +81,7 @@ pnpm --dir site docs:build    # the build; a dead link to a page fails it
 pnpm --dir site docs:check    # after the build: a dead anchor fails it
 ```
 
-The workflow `.github/workflows/pages.yml` builds the site and checks its links for each pull request that changes `site/`, `README.md` or `release.yml`, and deploys it to GitHub Pages from `main`. To check the anchors and the site URLs of this README and of the release notes, run `pnpm --dir site docs:check` after the build. Write each new text for users in `site/`, not in this README.
+The workflow `.github/workflows/pages.yml` builds the site and checks its links for each pull request that changes `site/`, `README.md` or `release.yml`, and deploys it to GitHub Pages at each push to `main`. "Run workflow" for "Pages" also deploys by hand from `main` or `develop`, and from no other branch (for example the first deploy, from `develop`). To check the anchors and the site URLs of this README and of the release notes, run `pnpm --dir site docs:check` after the build. Write each new text for users in `site/`, not in this README.
 
 ## License
 

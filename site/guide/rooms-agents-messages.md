@@ -139,7 +139,7 @@ When a room has a repository path and the agent has **Own git worktree** on, the
 
 - The folder is `<repository>/.aichatrooms/worktrees/<slug>/<member>`, on the branch `aichatrooms/<slug>/<member>`, from the base branch of the room. The slug is the room name in lowercase letters, digits and hyphens (at most 32 characters), then `-` and the last 6 hex characters of the room ID. Example: the agent `impl` in the room "Todo app" gets the branch `aichatrooms/todo-app-3f9a1c/impl`.
 - The first worktree of a repository adds `/.aichatrooms/` to `.git/info/exclude`, so the worktrees do not show in `git status` of the main checkout.
-- **More** on the card shows the branch and the commits ahead of the base branch under **More**.
+- **More** on the card shows the branch and the commits ahead of the base branch.
 - Removing an agent leaves its worktree. The card then offers **Delete worktree**, and asks before it deletes uncommitted changes.
 - Merging is your job. The app does not merge.
 

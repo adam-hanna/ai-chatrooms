@@ -608,7 +608,7 @@ Do not launch Claude with `--bare`. Bare mode does not use the subscription logi
 | Preset | Meaning | Driver mapping |
 | --- | --- | --- |
 | Ask | Every file edit and command asks the user. On Codex a command asks less (see below). | Claude Code: the strictest ask mode. Codex: `on-request` with the sandbox `read-only` (decision 4 of `docs/design-m3.md`). Requests go to the approvals tray. It is not the provider default (#12). |
-| Edit in worktree | The agent edits files in its working directory with no request, and an edit outside it asks. Claude Code asks more often than Codex: it asks before most commands. On Codex a command runs in the sandbox with no request: the sandbox stops a write outside the working directory, but it has no read limit, so a command can read each file that the user account can read (#12). This is the default preset. | Provider's accept-edits or workspace-write mode. |
+| Edit in worktree | The agent edits files in its working directory with no request, and an edit outside it asks. Claude Code asks more often than Codex: it asks before most commands. On Codex a command runs in the sandbox with no request: the sandbox stops a write outside the working directory, but it has no read limit, so a command can read each file that the user account can read (#12, point 6, which did not test reads; #422, R1 in `docs/drivers.md`: the sandbox of Codex has no read limit). This is the default preset. | Provider's accept-edits or workspace-write mode. |
 | Full auto | Nothing asks. The agent runs with the safety checks of its CLI off. | Provider's bypass mode. The UI shows a warning badge on the agent. |
 
 The owner decided these points on 2026-12-03 (issue #22):
