@@ -227,6 +227,21 @@ mod tests {
         );
     }
 
+    /// Section 13.2: the limit is one minute, as the design says.
+    #[test]
+    fn the_limit_of_a_hidden_start_is_one_minute() {
+        assert_eq!(START_LIMIT, Duration::from_secs(60));
+        let seen = StartSeen::NoService;
+        assert_eq!(
+            hidden_start_step(seen, Duration::from_secs(59)),
+            StartStep::Wait
+        );
+        assert_eq!(
+            hidden_start_step(seen, Duration::from_secs(60)),
+            StartStep::Show
+        );
+    }
+
     #[test]
     fn a_hidden_start_shows_the_window_after_its_limit() {
         for seen in [StartSeen::CoreStarting, StartSeen::NoService] {

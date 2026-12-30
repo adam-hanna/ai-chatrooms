@@ -6,14 +6,27 @@
 //!
 //! - **On**: the login item is there exactly when the checked settings say
 //!   "start at login".
-//! - **Off**: no login item. Off is also a start with the mark "off" (the
-//!   mark forces `on` and `start_at_login` to `false`, section 9.2), a
-//!   "Turn off" from the page or from a phone, and a file that says off.
+//! - **Off, when the app knows it**: no login item. The app knows it after
+//!   remote access was `on` or `starting` in this run (a "Turn off" from the
+//!   page or from a phone), and when the mark "off" exists (section 9.2).
+//! - **Off at the start with no mark**: no change. The service also starts
+//!   `off` when the read of the settings takes longer than
+//!   `remote::SETTINGS_LIMIT`, and a start at login is the time when the
+//!   disk is slowest (review of PR #601, P2-1).
 //! - **Starting** and **failed**: no change. A failed read of the key store
 //!   is not a choice of the user, so the login item stays as it is; the
 //!   settings in the file are not checked then. The same holds while the
 //!   updater stops the app (`super`), and after the start of a quit: remote
 //!   access then comes back at the next start as the user left it.
+//!
+//! **When the app writes.** `super::Background` calls [`sync`] only when the
+//! wish of this list changes in a run: at the first `on` of a start, and at
+//! a later change (`on` with another "start at login", a known `off`). It
+//! does not write at each moment of its loop. [`sync`] writes the entry
+//! again on each wish "there", so the entry names the program of this
+//! copy of the app; it removes the entry only when the OS has one. So the
+//! app adds back an entry that the user removed in the OS at the next such
+//! change: issue #599 makes the page show what the OS says, and stops that.
 //!
 //! **Only through [`LoginItem`].** The real one is the plugin
 //! `tauri-plugin-autostart`, with its calls from Rust only: the webview
@@ -49,11 +62,16 @@ pub fn plugin<R: Runtime>(product: &str) -> tauri::plugin::TauriPlugin<R> {
 }
 
 /// The login item that the state of remote access wants. `None`: no change.
-pub fn login_item_wanted(state: &RemoteState, start_at_login: bool) -> Option<bool> {
+/// `known_off`: an `off` is a choice of the user (see the module).
+pub fn login_item_wanted(
+    state: &RemoteState,
+    start_at_login: bool,
+    known_off: bool,
+) -> Option<bool> {
     match state {
         RemoteState::On => Some(start_at_login),
-        RemoteState::Off => Some(false),
-        RemoteState::Starting | RemoteState::Failed { .. } => None,
+        RemoteState::Off if known_off => Some(false),
+        RemoteState::Off | RemoteState::Starting | RemoteState::Failed { .. } => None,
     }
 }
 
@@ -79,22 +97,23 @@ pub trait LoginItem: Send + Sync {
     fn disable(&self) -> Result<(), String>;
 }
 
-/// Makes the OS agree with `wanted`. It reads the OS first and writes only
-/// on a difference. Returns `true` when it wrote.
+/// Makes the OS agree with `wanted`. For "there" it writes the entry each
+/// time, so that the entry names the program of this copy of the app (an
+/// app that moved, or another build); the OS only checks that an entry
+/// exists. For "not there" it removes an entry only when the OS has one.
+/// Returns `true` when the OS had another state.
 ///
 /// # Errors
 ///
 /// The text of the OS.
 pub fn sync(item: &dyn LoginItem, wanted: bool) -> Result<bool, String> {
-    if item.is_enabled()? == wanted {
-        return Ok(false);
-    }
+    let was = item.is_enabled()?;
     if wanted {
         item.enable()?;
-    } else {
+    } else if was {
         item.disable()?;
     }
-    Ok(true)
+    Ok(was != wanted)
 }
 
 /// The plugin's manager.
@@ -166,24 +185,41 @@ pub(crate) mod tests {
 
     #[test]
     fn the_login_item_follows_the_live_state_of_remote_access() {
-        assert_eq!(login_item_wanted(&RemoteState::On, true), Some(true));
-        assert_eq!(login_item_wanted(&RemoteState::On, false), Some(false));
-        // Off, also with the mark "off": no login item, also when the claim of
-        // the file said "start at login".
-        assert_eq!(login_item_wanted(&RemoteState::Off, true), Some(false));
-        assert_eq!(login_item_wanted(&RemoteState::Starting, true), None);
-        let failed = RemoteState::Failed {
-            reason: Reason::KeyStoreLocked,
-        };
-        assert_eq!(login_item_wanted(&failed, false), None);
+        for known_off in [false, true] {
+            assert_eq!(
+                login_item_wanted(&RemoteState::On, true, known_off),
+                Some(true)
+            );
+            assert_eq!(
+                login_item_wanted(&RemoteState::On, false, known_off),
+                Some(false)
+            );
+            assert_eq!(
+                login_item_wanted(&RemoteState::Starting, true, known_off),
+                None
+            );
+            let failed = RemoteState::Failed {
+                reason: Reason::KeyStoreLocked,
+            };
+            assert_eq!(login_item_wanted(&failed, false, known_off), None);
+        }
+        // A known off, also with the mark "off": no login item, also when the
+        // claim of the file said "start at login".
+        assert_eq!(
+            login_item_wanted(&RemoteState::Off, true, true),
+            Some(false)
+        );
+        // An off that can be a slow read of the settings: no change.
+        assert_eq!(login_item_wanted(&RemoteState::Off, true, false), None);
     }
 
     #[test]
-    fn a_sync_reads_the_os_and_writes_only_a_difference() {
+    fn a_sync_writes_each_wish_there_and_removes_only_an_entry() {
         let item = FakeLoginItem::default();
         assert_eq!(sync(&item, false), Ok(false));
         assert_eq!(sync(&item, true), Ok(true));
         assert!(*item.enabled.lock().unwrap());
+        // An entry exists: it is written again, so it names this program.
         assert_eq!(sync(&item, true), Ok(false));
         assert_eq!(sync(&item, false), Ok(true));
         assert_eq!(
@@ -193,6 +229,7 @@ pub(crate) mod tests {
                 "is_enabled",
                 "enable",
                 "is_enabled",
+                "enable",
                 "is_enabled",
                 "disable"
             ]

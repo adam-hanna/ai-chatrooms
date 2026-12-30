@@ -7,19 +7,30 @@
 //! from the page or from a phone, a failed start, the stop of the updater
 //! and the end of the app each release the lock.
 //!
-//! **Idle sleep only.** The crate `keepawake` holds the idle sleep of the
-//! system, never the sleep of the screen. A laptop still sleeps when it is
-//! closed.
+//! **Idle sleep only.** The crate `keepawake` 0.6.1 with `display(false)`,
+//! `idle(true)` and `sleep(false)` on each system ([`OPTIONS`]): the
+//! computer does not sleep when it is idle, the screen still sleeps, and a
+//! sleep that the user asks for (the menu, the power button, a closed lid)
+//! still comes (review of PR #601, P2-3). What each option is, read in the
+//! source of `keepawake` 0.6.1:
+//!
+//! | Option | macOS | Windows | Linux |
+//! | --- | --- | --- | --- |
+//! | `display` | assertion `PreventUserIdleDisplaySleep` | `ES_DISPLAY_REQUIRED` | `org.freedesktop.ScreenSaver.Inhibit` |
+//! | `idle` | assertion `PreventUserIdleSystemSleep` | `ES_SYSTEM_REQUIRED` | logind lock `idle`, mode `block` |
+//! | `sleep` | assertion `PreventSystemSleep` | `ES_AWAYMODE_REQUIRED` | logind lock `sleep`, mode `block` |
+//!
+//! A logind lock `sleep` in the mode `block` also holds a suspend from the
+//! menu of the desktop, so the app does not take it. The lock `idle` is
+//! weaker: logind gives it to the desktop as a hint, and a desktop that
+//! does not read it (`docs/design-phone.md`, section 24) can still suspend
+//! an idle computer.
 //!
 //! **Each lock ends with the process, also at a crash.** macOS: an IOKit
-//! power assertion (`PreventUserIdleSystemSleep`), which the OS releases
-//! when the process ends. Windows: `SetThreadExecutionState` with
-//! `ES_SYSTEM_REQUIRED` on the thread of [`Awake`]; the state belongs to
-//! that thread and ends with it. Linux: an inhibitor lock of logind
-//! (`idle` and `sleep`, mode `block`) over D-Bus; the lock is an open file
-//! descriptor, which the kernel closes when the process ends. logind lets
-//! a closed lid suspend also with such a lock (`LidSwitchIgnoreInhibited`,
-//! default yes).
+//! power assertion, which the OS releases when the process ends. Windows:
+//! `SetThreadExecutionState` on the thread of [`Awake`]; the state belongs
+//! to that thread and ends with it. Linux: the lock of logind is an open
+//! file descriptor, which the kernel closes when the process ends.
 //!
 //! **One thread owns the lock.** The Linux calls block on D-Bus, and the
 //! Windows state belongs to one thread. So [`Awake`] makes each OS call on
@@ -68,6 +79,9 @@ pub trait Inhibitor: Send {
     fn release(&mut self);
 }
 
+/// The options of `keepawake` on each system: `(display, idle, sleep)`.
+pub const OPTIONS: (bool, bool, bool) = (false, true, false);
+
 /// The crate `keepawake`: the idle sleep of the system, never the screen.
 pub struct KeepAwakeOs {
     product: String,
@@ -88,15 +102,11 @@ impl Inhibitor for KeepAwakeOs {
         if self.held.is_some() {
             return Ok(());
         }
-        // On Linux the idle lock of logind alone does not stop each desktop
-        // from its automatic suspend; the `sleep` lock does, and a closed lid
-        // still suspends. On macOS and Windows `sleep` would hold more than
-        // the idle sleep (a power assertion that also holds a lid on power,
-        // the away mode), so only Linux takes it.
+        let (display, idle, sleep) = OPTIONS;
         let held = keepawake::Builder::default()
-            .display(false)
-            .idle(true)
-            .sleep(std::env::consts::OS == "linux")
+            .display(display)
+            .idle(idle)
+            .sleep(sleep)
             .reason("Remote access is on")
             .app_name(self.product.clone())
             .app_reverse_domain("dev.aichatrooms.app")
@@ -309,6 +319,13 @@ pub(crate) mod tests {
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(rec.names(), ["take", "release", "release"]);
         assert!(!awake.held());
+    }
+
+    #[test]
+    fn the_lock_holds_only_the_idle_sleep_on_each_system() {
+        // (display, idle, sleep): the screen sleeps, a sleep that the user
+        // asks for comes, an idle sleep does not.
+        assert_eq!(OPTIONS, (false, true, false));
     }
 
     #[test]

@@ -49,13 +49,20 @@ impl WindowOs for FakeWindow {
 #[derive(Default)]
 struct FakeTray {
     fail: bool,
+    /// A panic at this count of shows: a fault of a library of the OS.
+    panic_at: Option<usize>,
     shows: Mutex<Vec<TrayView>>,
     removes: AtomicUsize,
 }
 
 impl TrayOs for FakeTray {
     fn show(&self, view: &TrayView) -> Result<(), String> {
-        self.shows.lock().unwrap().push(view.clone());
+        let count = {
+            let mut shows = self.shows.lock().unwrap();
+            shows.push(view.clone());
+            shows.len()
+        };
+        assert_ne!(Some(count), self.panic_at, "a fault of the tray library");
         if self.fail {
             Err("no tray".to_owned())
         } else {
@@ -88,7 +95,10 @@ impl Panels for FakePanels {
 
 struct FakeApp {
     remote: Mutex<RemoteSeen>,
+    off_marked: Mutex<bool>,
     rooms: Mutex<Result<usize, String>>,
+    /// The read of the agents never ends.
+    rooms_hang: bool,
     holds_exit: bool,
     data_dir: Option<PathBuf>,
     calls: Mutex<Vec<&'static str>>,
@@ -100,7 +110,9 @@ impl FakeApp {
     fn new(remote: RemoteSeen) -> Self {
         Self {
             remote: Mutex::new(remote),
+            off_marked: Mutex::new(false),
             rooms: Mutex::new(Ok(0)),
+            rooms_hang: false,
             holds_exit: false,
             data_dir: None,
             calls: Mutex::new(Vec::new()),
@@ -127,11 +139,18 @@ impl AppParts for FakeApp {
         false
     }
 
+    fn off_marked(&self) -> bool {
+        *self.off_marked.lock().unwrap()
+    }
+
     fn holds_exit(&self) -> bool {
         self.holds_exit
     }
 
     async fn rooms_with_work(&self) -> Result<usize, String> {
+        if self.rooms_hang {
+            std::future::pending::<()>().await;
+        }
         self.rooms.lock().unwrap().clone()
     }
 
@@ -168,6 +187,8 @@ struct RigOptions {
     os: &'static str,
     remote: RemoteSeen,
     tray_fails: bool,
+    tray_panics_at: Option<usize>,
+    rooms_hang: bool,
     answer: bool,
     holds_exit: bool,
     data_dir: Option<PathBuf>,
@@ -180,6 +201,8 @@ impl Default for RigOptions {
             os: "macos",
             remote: RemoteSeen::NotYet,
             tray_fails: false,
+            tray_panics_at: None,
+            rooms_hang: false,
             answer: true,
             holds_exit: false,
             data_dir: None,
@@ -193,6 +216,7 @@ fn rig(options: RigOptions) -> Rig {
     *window.shown.lock().unwrap() = !options.hidden;
     let tray = Arc::new(FakeTray {
         fail: options.tray_fails,
+        panic_at: options.tray_panics_at,
         ..FakeTray::default()
     });
     let login = FakeLoginItem::default();
@@ -203,6 +227,7 @@ fn rig(options: RigOptions) -> Rig {
     });
     let mut app = FakeApp::new(options.remote);
     app.holds_exit = options.holds_exit;
+    app.rooms_hang = options.rooms_hang;
     app.data_dir = options.data_dir;
     let app = Arc::new(app);
     let start = Instant::now();
@@ -257,16 +282,23 @@ impl Rig {
         *self.app.remote.lock().unwrap() = remote;
     }
 
-    /// One moment, `after` the start, with the remote state of the app.
-    fn step_at(&self, after: Duration, core: CorePhase, agents_work: Option<bool>) {
-        let facts = Facts {
+    /// The facts of one moment, `after` the start, in the order of the loop.
+    fn facts_at(&self, after: Duration, core: CorePhase, agents_work: Option<bool>) -> Facts {
+        Facts {
             now: self.start + after,
+            closes: self.background.engine().closes(),
             core,
             remote: self.app.remote(),
+            off_marked: self.app.off_marked(),
             window_shown: self.window.shown(),
             agents_work,
             update_hold: false,
-        };
+        }
+    }
+
+    /// One moment, `after` the start, with the remote state of the app.
+    fn step_at(&self, after: Duration, core: CorePhase, agents_work: Option<bool>) {
+        let facts = self.facts_at(after, core, agents_work);
         self.background.step(&facts);
     }
 
@@ -324,7 +356,8 @@ fn row_off_close_ends_the_app() {
 #[test]
 fn row_on_close_hides_the_window_and_tells_the_first_time() {
     let dir = tempfile::tempdir().unwrap();
-    for state in [RemoteState::On, RemoteState::Starting] {
+    let mut rigs = Vec::new();
+    for state in [RemoteState::On, RemoteState::Starting, RemoteState::On] {
         let rig = rig(RigOptions {
             remote: view(state.clone()),
             data_dir: Some(dir.path().to_path_buf()),
@@ -337,18 +370,20 @@ fn row_on_close_hides_the_window_and_tells_the_first_time() {
         rig.step();
         assert!(rig.tray_shows().last().is_some(), "{state:?}");
         assert!(rig.window.calls().iter().all(|call| *call == "hide"));
+        // Each close waits for the panel task of the one before it.
+        wait_until("the mark of the panel", || {
+            dir.path().join(close::CLOSE_TOLD_FILE).exists()
+        });
+        rigs.push(rig);
     }
-    // The panel of the first close came once, over both closes.
-    wait_until("panel", || dir.path().join(close::CLOSE_TOLD_FILE).exists());
-    std::thread::sleep(Duration::from_millis(50));
-    let rig = rig(RigOptions {
-        remote: view(RemoteState::On),
-        data_dir: Some(dir.path().to_path_buf()),
-        ..RigOptions::default()
-    });
-    assert_eq!(rig.background.close_requested(), CloseAction::Hide);
-    std::thread::sleep(Duration::from_millis(50));
-    assert!(rig.panels.told.lock().unwrap().is_empty());
+    std::thread::sleep(Duration::from_millis(100));
+    // One panel over the three closes of the same data directory.
+    let told: usize = rigs
+        .iter()
+        .map(|rig| rig.panels.told.lock().unwrap().len())
+        .sum();
+    assert_eq!(told, 1);
+    assert_eq!(rigs[0].panels.told.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -452,6 +487,20 @@ async fn quit_while_agents_work_asks_first() {
     yes.background.quit_now().await;
     assert_eq!(yes.panels.asked.lock().unwrap().len(), 1);
     assert_eq!(yes.app.calls(), ["stop_remote", "exit"]);
+}
+
+/// A read of the agents that takes longer than its limit asks: it never
+/// counts as "no work".
+#[tokio::test(start_paused = true)]
+async fn quit_asks_when_the_read_of_the_agents_takes_too_long() {
+    let rig = rig(RigOptions {
+        answer: false,
+        rooms_hang: true,
+        ..RigOptions::default()
+    });
+    rig.background.quit_now().await;
+    assert_eq!(*rig.panels.asked.lock().unwrap(), [tray::QUIT_UNKNOWN_TEXT]);
+    assert!(rig.app.calls().is_empty(), "Cancel: no stop and no exit");
 }
 
 /// A list of the agents that cannot be read: the quit asks.
@@ -781,7 +830,11 @@ fn the_login_item_follows_the_live_state() {
     rig.set_remote(view_with(RemoteState::On, true, StayAwake::Never));
     rig.step();
     rig.step();
-    assert_eq!(rig.login_calls(), ["is_enabled"], "one read, no write");
+    assert_eq!(
+        rig.login_calls(),
+        ["is_enabled", "enable"],
+        "one write that names this program, at the change only"
+    );
     rig.set_remote(view_with(RemoteState::On, false, StayAwake::Never));
     rig.step();
     assert!(!*rig.login.enabled.lock().unwrap());
@@ -802,6 +855,7 @@ fn a_start_with_the_mark_off_removes_the_login_item() {
         ..RigOptions::default()
     });
     *rig.login.enabled.lock().unwrap() = true;
+    *rig.app.off_marked.lock().unwrap() = true;
     // The mark: the service starts off, whatever the file claims.
     rig.set_remote(view_with(RemoteState::Off, false, StayAwake::Never));
     rig.step();
@@ -809,18 +863,57 @@ fn a_start_with_the_mark_off_removes_the_login_item() {
     assert_eq!(rig.window.calls(), ["show"]);
 }
 
+/// An `off` at the start with no mark can be a slow read of the settings
+/// (`remote::SETTINGS_LIMIT`): the login item stays. A later `off` after
+/// `on` is a choice of the user: the login item goes (review of PR #601,
+/// P2-1).
+#[test]
+fn an_off_at_the_start_with_no_mark_keeps_the_login_item() {
+    let rig = rig(RigOptions {
+        hidden: true,
+        ..RigOptions::default()
+    });
+    *rig.login.enabled.lock().unwrap() = true;
+    rig.set_remote(view_with(RemoteState::Off, false, StayAwake::Never));
+    rig.step();
+    rig.step();
+    assert!(rig.login_calls().is_empty(), "no read and no write");
+    assert!(*rig.login.enabled.lock().unwrap());
+    // The window shows: remote access is off.
+    assert_eq!(rig.window.calls(), ["show"]);
+    // The user turns it on, then off.
+    rig.set_remote(view_with(RemoteState::Starting, false, StayAwake::Never));
+    rig.step();
+    rig.set_remote(view_with(RemoteState::Off, false, StayAwake::Never));
+    rig.step();
+    assert!(!*rig.login.enabled.lock().unwrap());
+}
+
+fn engine_facts(remote: RemoteSeen) -> Facts {
+    Facts {
+        now: Instant::now(),
+        closes: 0,
+        core: CorePhase::Ready,
+        remote,
+        off_marked: false,
+        window_shown: true,
+        agents_work: None,
+        update_hold: false,
+    }
+}
+
 /// While the updater holds new work, the login item does not change: the
 /// stop of the update is not a choice of the user.
 #[test]
 fn the_login_item_does_not_change_during_an_update() {
     let mut engine = Engine::default();
+    assert_eq!(
+        engine.step(&engine_facts(view(RemoteState::On))).login_item,
+        Some(false)
+    );
     let facts = Facts {
-        now: Instant::now(),
-        core: CorePhase::Ready,
-        remote: view(RemoteState::Off),
-        window_shown: true,
-        agents_work: None,
         update_hold: true,
+        ..engine_facts(view(RemoteState::Off))
     };
     assert_eq!(engine.step(&facts).login_item, None);
     let facts = Facts {
@@ -916,4 +1009,251 @@ fn a_room_works_by_the_rule_of_the_hold() {
     // The human never counts.
     assert!(!room_works(&[(Human, false, Running, true)]));
     assert!(!room_works(&[]));
+}
+
+// ---------------------------------------------------------------------------
+// The order of the reads (review of PR #601, P1-1)
+
+/// The probe of the review: the loop reads the facts, a close comes, and
+/// the step runs with the old facts. The window must still come back when
+/// remote access ends, and the tray must stay while the window is away.
+#[test]
+fn a_close_during_a_moment_of_the_loop_keeps_the_way_back() {
+    for os in ["macos", "windows", "linux"] {
+        let rig = rig(RigOptions {
+            os,
+            remote: view(RemoteState::On),
+            ..RigOptions::default()
+        });
+        rig.step();
+        let old = rig.facts_at(Duration::from_secs(2), CorePhase::Ready, None);
+        assert!(old.window_shown);
+        assert_eq!(rig.background.close_requested(), CloseAction::Hide);
+        rig.background.step(&old);
+        // The next moment reads again: the tray stays for the window.
+        rig.step();
+        assert!(rig.tray_shows().last().is_some(), "{os}");
+        assert_eq!(rig.tray.removes.load(Ordering::SeqCst), 0, "{os}");
+        rig.set_remote(view(RemoteState::Off));
+        rig.step();
+        let away = if os == "linux" { "minimize" } else { "hide" };
+        assert_eq!(rig.window.calls(), [away, "show"], "{os}");
+    }
+}
+
+/// A moment whose facts were read before a close changes nothing at all:
+/// not the window, not the tray, not the login item, not the lock.
+#[test]
+fn old_facts_change_nothing() {
+    let mut engine = Engine::default();
+    let on = view_with(RemoteState::On, true, StayAwake::WhileRemoteAccessIsOn);
+    let first = engine.step(&engine_facts(on.clone()));
+    engine.went_away(Away::Hide);
+    let old = Facts {
+        remote: view(RemoteState::Off),
+        ..engine_facts(on)
+    };
+    let wanted = engine.step(&old);
+    assert_eq!(
+        wanted,
+        Wanted {
+            window: None,
+            ..first
+        }
+    );
+    // A moment with the new count acts again.
+    let fresh = Facts {
+        closes: engine.closes(),
+        window_shown: false,
+        ..old
+    };
+    assert_eq!(engine.step(&fresh).window, Some(WindowAct::Show));
+}
+
+// ---------------------------------------------------------------------------
+// The window at the start (review of PR #601, P2-4)
+
+/// No argument: the window shows at once. `--hidden`: it stays away where
+/// it hides, and shows minimized where it only minimizes. The loop then
+/// shows it for each cause of a failed start
+/// (`a_failed_hidden_start_shows_the_window`).
+#[test]
+fn the_window_at_the_start() {
+    let window = FakeWindow::default();
+    assert_eq!(start_window(&window, false, Away::Hide), None);
+    assert_eq!(window.calls(), ["show"]);
+    let window = FakeWindow::default();
+    assert_eq!(start_window(&window, false, Away::Minimize), None);
+    assert_eq!(window.calls(), ["show"]);
+    let window = FakeWindow::default();
+    assert_eq!(start_window(&window, true, Away::Hide), Some(Away::Hide));
+    assert!(window.calls().is_empty());
+    let window = FakeWindow::default();
+    assert_eq!(
+        start_window(&window, true, Away::Minimize),
+        Some(Away::Minimize)
+    );
+    assert_eq!(window.calls(), ["show", "minimize"]);
+}
+
+/// The main window starts hidden only together with the one call that
+/// shows it: `on_setup` calls `start_window` with the argument of the
+/// process, and `start_window` shows the window with no `--hidden`.
+#[test]
+fn the_config_hides_the_window_only_with_the_call_that_shows_it() {
+    let config: serde_json::Value =
+        serde_json::from_str(include_str!("../../tauri.conf.json")).unwrap();
+    let windows = config["app"]["windows"].as_array().unwrap();
+    let main = windows
+        .iter()
+        .find(|window| window["label"] == crate::MAIN_WINDOW)
+        .unwrap();
+    assert_eq!(main["visible"], serde_json::Value::Bool(false));
+
+    let source = include_str!("mod.rs");
+    let body = |name: &str| {
+        let start = source.find(&format!("pub fn {name}")).unwrap();
+        let end = source[start..].find("\n}\n").unwrap();
+        source[start..start + end].to_owned()
+    };
+    let setup = body("on_setup");
+    assert!(
+        setup.contains("start_window(")
+            && setup.contains("close::hidden_start(std::env::args_os())"),
+        "on_setup must decide the window by start_window: {setup}"
+    );
+    let start = body("start_window");
+    assert!(
+        start.contains("if !hidden {\n        window.show();"),
+        "start_window must show the window with no --hidden: {start}"
+    );
+    // `lib.rs` calls the setup of the module.
+    assert!(include_str!("../lib.rs").contains("background::on_setup("));
+}
+
+/// The first start after an install shows the window: `state::start` calls
+/// `focus_main_window` (`UpdateAtStart::focus_window`). A start at login
+/// that the updater restarted keeps `--hidden`, so the module must keep a
+/// window that another part showed, also while remote access is on
+/// (review of PR #601, P2-5).
+#[test]
+fn a_window_that_the_updater_shows_after_an_install_stays() {
+    let rig = rig(RigOptions {
+        hidden: true,
+        remote: view(RemoteState::On),
+        ..RigOptions::default()
+    });
+    rig.step();
+    assert!(rig.window.calls().is_empty(), "remote access is on");
+    // `focus_main_window` after the ready core.
+    *rig.window.shown.lock().unwrap() = true;
+    rig.step();
+    rig.set_remote(view(RemoteState::Off));
+    rig.step();
+    assert!(rig.window.calls().is_empty(), "no hide, and no second show");
+    // A close now is a close of the user again.
+    rig.set_remote(view(RemoteState::On));
+    assert_eq!(rig.background.close_requested(), CloseAction::Hide);
+}
+
+// ---------------------------------------------------------------------------
+// A fault of the loop (review of PR #601, P3-5)
+
+/// A panic of a call of the OS ends the loop. The module logs it, releases
+/// the sleep lock, shows the window, and a later close only minimizes.
+#[tokio::test]
+async fn a_fault_of_the_loop_releases_the_lock_and_shows_the_window() {
+    let rig = rig(RigOptions {
+        remote: view_with(RemoteState::On, false, StayAwake::WhileRemoteAccessIsOn),
+        tray_panics_at: Some(2),
+        ..RigOptions::default()
+    });
+    let task = tokio::spawn(Arc::clone(&rig.background).run());
+    let awake = rig.awake.clone();
+    tokio::task::spawn_blocking(move || awake.wait_for(1))
+        .await
+        .unwrap();
+    assert_eq!(rig.background.close_requested(), CloseAction::Hide);
+    // A new count of phones: the second show of the tray panics.
+    rig.set_remote(RemoteSeen::View {
+        state: RemoteState::On,
+        start_at_login: false,
+        stay_awake: StayAwake::WhileRemoteAccessIsOn,
+        phones: 1,
+    });
+    rig.background.wake();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the loop ends")
+        .unwrap();
+    let awake = rig.awake.clone();
+    let names = tokio::task::spawn_blocking(move || awake.wait_for(2))
+        .await
+        .unwrap();
+    assert_eq!(names[..2], ["take", "release"]);
+    assert_eq!(rig.window.calls(), ["hide", "show"]);
+    assert_eq!(rig.background.close_requested(), CloseAction::Hide);
+    assert_eq!(rig.window.calls(), ["hide", "show", "minimize"]);
+}
+
+// ---------------------------------------------------------------------------
+// The rule of the agents that work (review of PR #601, P3-2)
+
+/// `room_works` and the hold of the updater (`hub/hold.rs`,
+/// `working_members`, which the hub keeps private) use one rule. The test
+/// reads both sources and fails when they differ.
+#[test]
+fn the_rule_of_the_agents_is_the_rule_of_the_hold() {
+    fn states(source: &str, from: &str) -> Vec<String> {
+        let start = source.find(from).unwrap();
+        let block = &source[start..];
+        let end = block.find("\n}\n").unwrap_or(block.len());
+        let mut found: Vec<String> = block[..end]
+            .split("MemberState::")
+            .skip(1)
+            .map(|rest| {
+                rest.chars()
+                    .take_while(char::is_ascii_alphanumeric)
+                    .collect::<String>()
+            })
+            .collect();
+        found.sort();
+        found.dedup();
+        found
+    }
+    let hold = include_str!("../hub/hold.rs");
+    let ours = include_str!("mod.rs");
+    let hold_fn = &hold[hold.find("async fn working_members").unwrap()..];
+    let hold_fn = &hold_fn[..hold_fn.find("\n    }\n").unwrap()];
+    let mut hold_states: Vec<String> = hold_fn
+        .split("MemberState::")
+        .skip(1)
+        .map(|rest| {
+            rest.chars()
+                .take_while(char::is_ascii_alphanumeric)
+                .collect::<String>()
+        })
+        // The hold shows a member of an `in_turn` row as `running`.
+        .collect();
+    hold_states.sort();
+    hold_states.dedup();
+    assert_eq!(states(ours, "pub fn room_works"), hold_states);
+    for part in [
+        "RoomState::Closed",
+        "member.kind == MemberKind::Agent && member.removed_at.is_none()",
+        "slots.contains(&member.id)",
+    ] {
+        assert!(hold_fn.contains(part), "the hold no longer has {part}");
+    }
+    let ours_fn = &ours[ours.find("pub async fn rooms_with_work").unwrap()..];
+    for part in [
+        "RoomState::Closed",
+        "member.removed_at.is_some()",
+        "slots.contains(&member.id)",
+    ] {
+        assert!(
+            ours_fn.contains(part),
+            "rooms_with_work no longer has {part}"
+        );
+    }
 }

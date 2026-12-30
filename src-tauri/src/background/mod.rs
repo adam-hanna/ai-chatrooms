@@ -151,12 +151,24 @@ impl RemoteSeen {
 }
 
 /// The facts of one moment.
+///
+/// **The order of the reads.** The loop reads [`Engine::closes`] first, then
+/// the remote state, then the window. A close request runs on the main
+/// thread and can come between two reads. It counts itself only after it
+/// put the window away ([`Engine::went_away`]). So a moment whose `closes`
+/// differs from the count of the engine holds facts from before a close,
+/// and the engine does not act on them (review of PR #601, P1-1).
 #[derive(Debug, Clone)]
 pub struct Facts {
     pub now: Instant,
+    /// The count of closes ([`Engine::closes`]) before the other reads.
+    pub closes: u64,
     pub core: CorePhase,
     pub remote: RemoteSeen,
-    /// The main window shows and is not minimized.
+    /// The mark "off" of remote access exists (`remote::settings::off_marked`).
+    /// The loop reads it only while the state is `off`.
+    pub off_marked: bool,
+    /// The main window shows and is not minimized. A failed read is `false`.
     pub window_shown: bool,
     /// A member is in a turn now. `None`: not read this time.
     pub agents_work: Option<bool>,
@@ -185,6 +197,15 @@ pub struct Wanted {
 /// The state of the rules between two moments. Pure: no OS, no clock.
 #[derive(Debug, Default)]
 pub struct Engine {
+    /// The count of the closes that put the window away ([`Facts`]).
+    closes: u64,
+    /// The last wish with no act of the window: the answer to a moment with
+    /// old facts.
+    last: Wanted,
+    /// Remote access was `on` or `starting` in this run. Only then is a
+    /// later `off` a choice of the user for the login item: an `off` at the
+    /// start can be a slow read of the settings (review of PR #601, P2-1).
+    seen_on: bool,
     /// The time of a start with `--hidden` that is not decided yet.
     start: Option<Instant>,
     /// The window is away by the app, and how.
@@ -212,6 +233,14 @@ impl Engine {
     pub fn step(&mut self, facts: &Facts) -> Wanted {
         if self.ending {
             return Wanted::default();
+        }
+        if facts.closes != self.closes {
+            // A close came after the reads: the facts are old. The close
+            // woke the loop, so the next moment reads again.
+            return self.last.clone();
+        }
+        if facts.remote.on() {
+            self.seen_on = true;
         }
         if facts.window_shown {
             // The user brought the window back (the Dock, a second start).
@@ -260,7 +289,11 @@ impl Engine {
                 state,
                 start_at_login,
                 ..
-            } if !facts.update_hold => autostart::login_item_wanted(state, *start_at_login),
+            } if !facts.update_hold => autostart::login_item_wanted(
+                state,
+                *start_at_login,
+                self.seen_on || facts.off_marked,
+            ),
             _ => None,
         };
         if facts.agents_work == Some(true) {
@@ -274,6 +307,12 @@ impl Engine {
             } => awake::wants_awake(*stay_awake, true, self.last_work, facts.now),
             _ => false,
         };
+        self.last = Wanted {
+            window: None,
+            tray: tray.clone(),
+            login_item,
+            awake,
+        };
         Wanted {
             window,
             tray,
@@ -282,13 +321,27 @@ impl Engine {
         }
     }
 
-    /// A close request of the main window, on `os`.
-    pub fn close(&mut self, remote_on: bool, os: &str) -> CloseStep {
-        let step = close::close_action(remote_on, close::away_mode(os, self.tray_failed));
-        if let CloseStep::Away(away) = step {
-            self.away = Some(away);
+    /// The count of the closes that put the window away. The loop reads it
+    /// before the other facts ([`Facts`]).
+    pub fn closes(&self) -> u64 {
+        self.closes
+    }
+
+    /// What a close request of the main window does, on `os`. It changes
+    /// nothing: the caller puts the window away, then calls
+    /// [`Engine::went_away`].
+    pub fn close(&self, remote_on: bool, os: &str) -> CloseStep {
+        if self.ending {
+            return CloseStep::Close;
         }
-        step
+        close::close_action(remote_on, close::away_mode(os, self.tray_failed))
+    }
+
+    /// The window went away by `away`: a close request, after the call of
+    /// the OS.
+    pub fn went_away(&mut self, away: Away) {
+        self.away = Some(away);
+        self.closes += 1;
     }
 
     /// The app showed the window.
@@ -297,7 +350,8 @@ impl Engine {
         self.start = None;
     }
 
-    /// The tray could not be made.
+    /// The tray could not be made, or the loop ended with a fault: a close
+    /// then only minimizes, so the window always has a way back.
     pub fn set_tray_failed(&mut self) {
         self.tray_failed = true;
     }
@@ -339,6 +393,10 @@ pub trait AppParts: Send + Sync {
     fn product(&self) -> String;
     fn remote(&self) -> RemoteSeen;
     fn update_hold(&self) -> bool;
+    /// The mark "off" of remote access exists. `true` when the app cannot
+    /// tell (`remote::settings::off_marked`); `false` before the core is
+    /// ready.
+    fn off_marked(&self) -> bool;
     /// The updater holds back an exit (it installs).
     fn holds_exit(&self) -> bool;
     /// The count of rooms where a member is in a turn.
@@ -472,11 +530,25 @@ impl Background {
     }
 
     /// The loop of the module, until the app ends.
+    ///
+    /// A step ends the loop in two ways only: the app ends (the engine is
+    /// `ending`), or the blocking task of the step does not complete: a
+    /// panic of a call of the OS (the tray, the window, the login item), or
+    /// the stop of the runtime at the exit. Then [`Background::loop_failed`]
+    /// logs it, releases the sleep lock and shows the window.
     pub async fn run(self: Arc<Self>) {
         let mut last_read: Option<Instant> = None;
         loop {
             let now = Instant::now();
+            let closes = self.engine().closes();
             let remote = self.os.app.remote();
+            let off_marked = matches!(
+                remote,
+                RemoteSeen::View {
+                    state: RemoteState::Off,
+                    ..
+                }
+            ) && self.os.app.off_marked();
             let agents_work = if remote.reads_agents()
                 && last_read.is_none_or(|at| now - at >= AGENTS_POLL)
             {
@@ -498,8 +570,10 @@ impl Background {
             let stepped = tokio::task::spawn_blocking(move || {
                 let facts = Facts {
                     now,
+                    closes,
                     core,
                     remote,
+                    off_marked,
                     window_shown: this.os.window.shown(),
                     agents_work,
                     update_hold,
@@ -507,7 +581,11 @@ impl Background {
                 this.step(&facts);
             })
             .await;
-            if stepped.is_err() || self.engine().ending() {
+            if self.engine().ending() {
+                return;
+            }
+            if let Err(error) = stepped {
+                self.loop_failed(&error.to_string());
                 return;
             }
             tokio::select! {
@@ -515,6 +593,17 @@ impl Background {
                 () = tokio::time::sleep(TICK) => {}
             }
         }
+    }
+
+    /// The step of the loop did not complete. The module then acts no more
+    /// by itself: the error goes to the log, the sleep lock goes, the window
+    /// shows, and a later close only minimizes. "Open" and "Quit" of the
+    /// tray still work.
+    fn loop_failed(&self, error: &str) {
+        tracing::error!(%error, "the loop of the tray and of the window ended with a fault");
+        self.os.awake.end();
+        self.engine().set_tray_failed();
+        self.os.window.show();
     }
 
     /// A close request of the main window. It puts the window away itself.
@@ -528,6 +617,9 @@ impl Background {
             Away::Hide => self.os.window.hide(),
             Away::Minimize => self.os.window.minimize(),
         }
+        // Counted after the call of the OS: a moment of the loop that read
+        // the window before it is then old ([`Facts`]).
+        self.engine().went_away(away);
         self.wake();
         let this = Arc::clone(self);
         drop(tauri::async_runtime::spawn_blocking(move || {
@@ -590,12 +682,14 @@ impl Background {
         }));
     }
 
-    /// The steps of [`Background::quit`].
+    /// The steps of [`Background::quit`]. A read of the agents that fails or
+    /// takes longer than [`AGENTS_READ_LIMIT`] asks: it never counts as "no
+    /// work".
     pub async fn quit_now(self: &Arc<Self>) {
         let rooms =
             match tokio::time::timeout(AGENTS_READ_LIMIT, self.os.app.rooms_with_work()).await {
                 Ok(Ok(rooms)) => Ok(rooms),
-                _ => Err(()),
+                Ok(Err(_)) | Err(_) => Err(()),
             };
         if let Some(text) = tray::quit_question(rooms) {
             let panels = Arc::clone(&self.os.panels);
@@ -701,8 +795,10 @@ impl<R: Runtime> TauriWindow<R> {
 
 impl<R: Runtime> WindowOs for TauriWindow<R> {
     fn shown(&self) -> bool {
+        // A failed read is "not shown": the app then keeps the window away
+        // only by the remote state, and shows it again (review of PR #601).
         self.window().is_some_and(|window| {
-            window.is_visible().unwrap_or(true) && !window.is_minimized().unwrap_or(false)
+            window.is_visible().unwrap_or(false) && !window.is_minimized().unwrap_or(true)
         })
     }
 
@@ -801,6 +897,11 @@ impl<R: Runtime> AppParts for TauriApp<R> {
             .is_some_and(|hold| hold.is_on())
     }
 
+    fn off_marked(&self) -> bool {
+        self.data_dir()
+            .is_some_and(|dir| crate::remote::settings::off_marked(&dir))
+    }
+
     fn holds_exit(&self) -> bool {
         self.0
             .try_state::<UpdateService>()
@@ -851,24 +952,36 @@ fn background<R: Runtime>(app: &AppHandle<R>) -> Option<Arc<Background>> {
         .map(|state| Arc::clone(state.inner()))
 }
 
+/// The window at the start. The main window starts hidden
+/// (`"visible": false` in `tauri.conf.json`), so this is the one call that
+/// shows it: at once with no `--hidden`, minimized with `--hidden` where the
+/// window only minimizes ([`close::away_mode`]). With `--hidden` elsewhere
+/// the loop decides ([`close::hidden_start_step`]). Returns the window of a
+/// hidden start for [`Background::new`].
+pub fn start_window(window: &dyn WindowOs, hidden: bool, away: Away) -> Option<Away> {
+    if !hidden {
+        window.show();
+        return None;
+    }
+    tracing::info!("a start with --hidden: the window stays away while remote access is on");
+    if away == Away::Minimize {
+        window.show();
+        window.minimize();
+    }
+    Some(away)
+}
+
 /// The setup of the app: the window by the argument `--hidden`, the tray,
-/// the login item and the stay awake (sections 13.1 to 13.3). The main
-/// window starts hidden (`tauri.conf.json`), so this decides if it shows.
+/// the login item and the stay awake (sections 13.1 to 13.3).
 pub fn on_setup<R: Runtime>(app: &App<R>) {
     let handle = app.handle().clone();
     let os = std::env::consts::OS;
     let window = Arc::new(TauriWindow(handle.clone()));
-    let hidden = close::hidden_start(std::env::args_os());
-    let away = close::away_mode(os, false);
-    if hidden {
-        tracing::info!("a start with --hidden: the window stays away while remote access is on");
-        if away == Away::Minimize {
-            window.show();
-            window.minimize();
-        }
-    } else {
-        window.show();
-    }
+    let hidden = start_window(
+        window.as_ref(),
+        close::hidden_start(std::env::args_os()),
+        close::away_mode(os, false),
+    );
     let product = app.package_info().name.clone();
     let parts = Os {
         os,
@@ -881,7 +994,7 @@ pub fn on_setup<R: Runtime>(app: &App<R>) {
     };
     let background = Arc::new(Background::new(
         parts,
-        hidden.then(|| (Instant::now(), away)),
+        hidden.map(|away| (Instant::now(), away)),
     ));
     app.manage(Arc::clone(&background));
     let waker = Arc::clone(&background);
