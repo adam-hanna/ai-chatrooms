@@ -97,10 +97,17 @@ use crate::store::{InputOutcome, StoreError};
 
 /// Answers a command that reaches no actor. A command with no reply is
 /// dropped.
+///
+/// #593: an answer to a request gets `NotAnswerable`, "this request ended
+/// before the answer". With no actor, no machine holds the request open:
+/// the stop of the actor (a Close of the room, a Remove) or the startup
+/// closed it, and the agent gets no answer.
 fn refuse(command: MemberCommand, error: SupervisorError) {
     match command {
-        MemberCommand::Answer { reply, .. }
-        | MemberCommand::Context { reply, .. }
+        MemberCommand::Answer { reply, .. } => {
+            let _ = reply.send(Err(SupervisorError::NotAnswerable));
+        }
+        MemberCommand::Context { reply, .. }
         | MemberCommand::StopTurn { reply, .. }
         | MemberCommand::StartFresh { reply }
         | MemberCommand::SendOpenPart { reply } => {
@@ -737,8 +744,13 @@ impl Manager {
         let handle = self.tasks.spawn(async move {
             let _token = token;
             // A closed inbox drops the command: its reply gives `Stopped`
-            // to the caller.
-            let _ = inbox.send(command).await;
+            // to the caller. #593: an answer to a request gets
+            // `NotAnswerable`, as in `refuse`.
+            if let Err(mpsc::error::SendError(MemberCommand::Answer { reply, .. })) =
+                inbox.send(command).await
+            {
+                let _ = reply.send(Err(SupervisorError::NotAnswerable));
+            }
             TaskEnd::Forwarded
         });
         self.owners.insert(handle.id(), Owner::Forward(member));

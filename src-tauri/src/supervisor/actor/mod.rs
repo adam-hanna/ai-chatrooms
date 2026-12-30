@@ -874,6 +874,15 @@ fn answer_with_no_machine(command: MemberCommand) -> Option<MemberCommand> {
     }
 }
 
+/// Tells if the step of `input` takes the front of `command_replies`: the
+/// inputs of the commands with a reply (`on_m3_command`).
+fn takes_command_reply(input: &Input) -> bool {
+    matches!(
+        input,
+        Input::Answer { .. } | Input::Context { .. } | Input::StopTurn(_) | Input::StartFresh
+    )
+}
+
 /// The setup of the machine from the rows that the actor read
 /// (`docs/design-m3.md`, section 6.5; M4: `last_route` and `start_limit`,
 /// `docs/design-m4.md`, sections 6.3 and 7.6).
@@ -1147,6 +1156,38 @@ impl Actor {
     }
 
     async fn run(mut self) -> ActorExit {
+        let exit = self.run_steps().await;
+        self.refuse_left_answers();
+        exit
+    }
+
+    /// #593: the actor ends (a Close of the room, a Remove, the shutdown).
+    /// An answer of the human that no step took gets `NotAnswerable`, "this
+    /// request ended before the answer", and not the `Stopped` of a dropped
+    /// reply: the stop closed the request, and the agent gets no answer. The
+    /// inbox closes first, so a later command of the manager comes back to
+    /// it (`refuse`). Each other command that waits keeps the behaviour of a
+    /// dropped reply.
+    fn refuse_left_answers(&mut self) {
+        let mut replies = std::mem::take(&mut self.command_replies);
+        for input in self.ready.drain(..) {
+            if !takes_command_reply(&input) {
+                continue;
+            }
+            let reply = replies.pop_front();
+            if let (Input::Answer { .. }, Some(reply)) = (input, reply) {
+                let _ = reply.send(Err(SupervisorError::NotAnswerable));
+            }
+        }
+        self.inbox.close();
+        while let Ok(command) = self.inbox.try_recv() {
+            if let MemberCommand::Answer { reply, .. } = command {
+                let _ = reply.send(Err(SupervisorError::NotAnswerable));
+            }
+        }
+    }
+
+    async fn run_steps(&mut self) -> ActorExit {
         self.ready.push_back(Input::Begin);
         loop {
             loop {
@@ -1391,12 +1432,9 @@ impl Actor {
     }
 
     async fn step(&mut self, input: Input) {
-        let reply = matches!(
-            input,
-            Input::Answer { .. } | Input::Context { .. } | Input::StopTurn(_) | Input::StartFresh
-        )
-        .then(|| self.command_replies.pop_front())
-        .flatten();
+        let reply = takes_command_reply(&input)
+            .then(|| self.command_replies.pop_front())
+            .flatten();
         // M4 (section 6.3): the answer comes after the step that set the flag.
         let release = matches!(input, Input::ReleaseKeyRoute)
             .then(|| self.release_replies.pop_front())
