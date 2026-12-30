@@ -112,6 +112,7 @@ impl Harness {
     /// 3.1).
     async fn room(&self, core: &Core, names: &[&str]) -> (RoomId, HashMap<String, MemberId>) {
         let spec = NewRoom {
+            full_auto: false,
             name: "m5".to_owned(),
             brief: "The brief.".to_owned(),
             repo_path: self.repo.to_string_lossy().into_owned(),
@@ -942,6 +943,7 @@ async fn create_room_refuses_a_moderator_that_is_not_valid() {
     let h = Harness::new();
     let core = h.start().await;
     let spec = |agents: &[&str], moderator: NewModerator| NewRoom {
+        full_auto: false,
         name: "m5".to_owned(),
         brief: String::new(),
         repo_path: h.repo.to_string_lossy().into_owned(),

@@ -65,6 +65,7 @@ afterEach(async () => {
 });
 
 const SPEC: NewRoom = {
+  fullAuto: false,
   name: "Review loop",
   brief: "",
   repoPath: "/work/repo",

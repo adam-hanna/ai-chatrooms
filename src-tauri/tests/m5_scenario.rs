@@ -828,6 +828,7 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
     // -- Step 1: create. A create needs a moderator, and an agent cannot be
     // marked as one (section 13.1).
     let spec = NewRoom {
+        full_auto: false,
         name: "gated".to_owned(),
         brief: "Build the invoice importer.".to_owned(),
         repo_path: h.repo.to_string_lossy().into_owned(),
@@ -2060,6 +2061,7 @@ async fn m4_database(path: &Path, rows: &[String]) {
 /// the room settings of M4 (no setting of M5), and the agents of `agents`.
 fn m4_template(repo: &Path, agents: Vec<NewAgent>) -> String {
     let spec = NewRoom {
+        full_auto: false,
         name: "earlier template".to_owned(),
         brief: "A template of M4.".to_owned(),
         repo_path: repo.to_string_lossy().into_owned(),

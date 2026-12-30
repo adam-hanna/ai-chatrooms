@@ -185,6 +185,8 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
         providers,
         repo,
         roomHasModerator: room.hasModerator,
+        // #500: the new agent also runs on Full auto.
+        roomFullAuto: room.fullAuto,
         listModels: props.listModels,
         catchUp: { value: catchUp, moderatorPresent: room.hasModerator, onChange: setCatchUp },
         onChange: change,

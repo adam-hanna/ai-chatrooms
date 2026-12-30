@@ -245,6 +245,9 @@ fn room_spec(room: Room, members: &[Member]) -> NewRoom {
         })
         .collect();
     NewRoom {
+        // Issue #500: a template holds the room switch. Each agent keeps its
+        // own preset, so the switch off gives the same presets again.
+        full_auto: room.full_auto,
         name: room.name,
         brief: room.brief,
         repo_path: room.repo_path.unwrap_or_default(),
@@ -291,6 +294,7 @@ mod tests {
 
     fn spec(agents: Vec<NewAgent>, moderator: Option<NewModerator>) -> NewRoom {
         NewRoom {
+            full_auto: false,
             name: String::new(),
             brief: String::new(),
             repo_path: std::env::temp_dir().to_string_lossy().into_owned(),
@@ -482,6 +486,7 @@ mod tests {
 
     fn room() -> Room {
         Room {
+            full_auto: false,
             id: RoomId::from("r"),
             name: "billing".into(),
             brief: String::new(),

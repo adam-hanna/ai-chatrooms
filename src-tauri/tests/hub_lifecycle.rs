@@ -106,6 +106,7 @@ impl Harness {
         let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
         let mut writer = store.take_hub_writer().unwrap();
         let spec = NewRoom {
+            full_auto: false,
             name: "earlier".into(),
             brief: "the first brief".into(),
             repo_path: dir.path().to_str().unwrap().to_owned(),
@@ -146,6 +147,7 @@ impl Harness {
     /// gets the moderator [`MODERATOR`].
     fn spec(&self, agents: &[&str], moderator: Option<&str>) -> NewRoom {
         let spec = NewRoom {
+            full_auto: false,
             name: "billing".into(),
             brief: "the first brief".into(),
             repo_path: self.repo(),

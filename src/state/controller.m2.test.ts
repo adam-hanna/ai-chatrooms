@@ -388,6 +388,7 @@ describe("mark_room_read", () => {
 
 describe("the wizard", () => {
   const spec: NewRoom = {
+    fullAuto: false,
     name: "New",
     brief: "",
     repoPath: "/work/repo",
