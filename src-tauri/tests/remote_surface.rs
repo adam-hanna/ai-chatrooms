@@ -443,13 +443,14 @@ struct WireArgument {
 /// of a call.
 const INJECTED: &[&str] = &["State", "AppHandle", "Window", "Webview", "WebviewWindow"];
 
-/// The names that a file imports from `tauri` with one line `use
-/// tauri::Name;` or `use tauri::{A, B};`. The test does not read an import
-/// over more than one line: a bare name of [`INJECTED`] then fails, and the
-/// error says what to write.
+/// The names that a file imports from `tauri` with `use tauri::Name;` or
+/// with a group `use tauri::{A, B};`, also a group over more than one line
+/// (rustfmt wraps a long one). The test does not read a nested group
+/// (`use tauri::{webview::{..}, State};`): a bare name of [`INJECTED`] then
+/// fails, and the error says what to write.
 fn tauri_imports(source: &str) -> BTreeSet<String> {
     let single = Regex::new(r"(?m)^\s*use\s+tauri::(\w+)\s*;").unwrap();
-    let group = Regex::new(r"(?m)^\s*use\s+tauri::\{([^}\n]*)\}\s*;").unwrap();
+    let group = Regex::new(r"(?m)^\s*use\s+tauri::\{([^{}]*)\}\s*;").unwrap();
     let name = Regex::new(r"^\w+$").unwrap();
     let mut out: BTreeSet<String> = single
         .captures_iter(source)
@@ -485,8 +486,9 @@ fn injected(ty: &str, imports: &BTreeSet<String>) -> Result<bool, String> {
     }
     Err(format!(
         "`{ty}` has the name of a type that Tauri gives, but the file does not import `{name}` \
-         from tauri on one line: write `tauri::{name}`, or `use tauri::{name};`, or give the \
-         type another name"
+         from tauri in a form that the test reads: write `tauri::{name}`, or import `{name}` \
+         with `use tauri::{name};` or in a `use tauri::{{..}}` group with no nested group (not \
+         both), or give the type another name"
     ))
 }
 
@@ -821,6 +823,20 @@ fn has_binding(snapshot: &BTreeMap<String, String>, ty: &str) -> bool {
     snapshot.contains_key(&format!("binding.{ty}.ts"))
 }
 
+/// Why a new required argument breaks.
+const NEW_ARGUMENT: &str = "an old phone does not send this argument";
+
+/// The same, when the file has `args` lines but none for this phone command.
+/// The usual cause is a branch that made the command a phone command before
+/// the `args` lines came (#587). The step compares the branch with develop,
+/// so it does not hide a real breaking change: the script marks it again.
+const NEW_ARGUMENT_NO_OLD_LINE: &str = "an old phone does not send this argument. The file has \
+     no `args` line for this phone command. If your branch added the command (or made it a \
+     phone command) and develop has no `args` line for it, take the snapshot file of develop \
+     (`git checkout origin/develop -- src-tauri/remote/surface.snapshot.txt`) and run the \
+     script again: it then compares your branch with develop, and a real breaking change stays \
+     marked";
+
 /// The value of one argument in the text of a difference.
 fn argument_value(required: bool, ty: &str) -> String {
     let need = if required { "required" } else { "optional" };
@@ -846,6 +862,7 @@ fn argument_differences(
     new: &str,
     old_file: &BTreeMap<String, String>,
     new_file: &BTreeMap<String, String>,
+    old_line_missing: bool,
 ) -> Vec<Difference> {
     let (Some(old_args), Some(new_args)) = (read_arguments(old), read_arguments(new)) else {
         return vec![Difference {
@@ -860,7 +877,11 @@ fn argument_differences(
         let (line, breaks) = match (old_args.get(name), new_args.get(name)) {
             (None, Some((required, ty))) => (
                 format!("{entry}: added ({})", argument_value(*required, ty)),
-                required.then_some("an old phone does not send this argument"),
+                required.then_some(if old_line_missing {
+                    NEW_ARGUMENT_NO_OLD_LINE
+                } else {
+                    NEW_ARGUMENT
+                }),
             ),
             (Some(_), None) => (
                 format!("{entry}: removed"),
@@ -961,6 +982,9 @@ fn the_reader_of_a_signature_is_strict() {
         "use tauri::Window;\n#[tauri::command]\npub fn a(window: Window) {}\n",
         "use tauri::{State, Webview};\n#[tauri::command]\npub fn a(view: Webview) {}\n",
         "#[tauri::command]\npub fn a(view: tauri::WebviewWindow) {}\n",
+        // A group that rustfmt wraps over more than one line.
+        "use tauri::{\n    AppHandle, Emitter, Manager as _, Runtime, State, WebviewWindow,\n    \
+         ipc::Channel,\n};\n#[tauri::command]\npub fn a(core: State<'_, X>) {}\n",
     ] {
         assert_eq!(
             one(source).unwrap(),
@@ -991,12 +1015,13 @@ fn the_reader_of_a_signature_is_strict() {
         // it from `tauri`.
         "#[tauri::command]\npub fn a(window: Window) {}\n",
         "use crate::model::Window;\n#[tauri::command]\npub fn a(window: Window) {}\n",
-        "use tauri::{\n    State,\n};\n#[tauri::command]\npub fn a(core: State<'_, X>) {}\n",
+        "use tauri::{webview::{Webview}, State};\n#[tauri::command]\npub fn a(core: State<'_, X>) {}\n",
         // A comment in the signature.
         "#[tauri::command]\npub fn a(limit: Option<u32> /*x*/) {}\n",
         "#[tauri::command]\npub fn a(limit: Option</*x*/u32>) {}\n",
         "#[tauri::command]\npub fn a(limit: Option<u32> /* , y: u32 */) {}\n",
         "#[tauri::command]\npub fn a(\n    limit: u32, // x\n) {}\n",
+        "#[tauri::command]\npub fn a(limit: Option<u32> // x\n) {}\n",
         "#[tauri::command]\npub fn a(\n    // old: u32,\n    limit: u32,\n) {}\n",
     ] {
         assert!(one(source).is_err(), "the reader must refuse: {source}");
@@ -1399,10 +1424,10 @@ fn differences(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -
         .filter(|key| old.get(*key) != new.get(*key))
         .flat_map(|key| match (old.get(key), new.get(key)) {
             (Some(old_args), Some(new_args)) if is_arguments_key(key) => {
-                argument_differences(key, old_args, new_args, old, new)
+                argument_differences(key, old_args, new_args, old, new, false)
             }
             (None, Some(new_args)) if is_arguments_key(key) && args_were_recorded(key, old) => {
-                argument_differences(key, "-", new_args, old, new)
+                argument_differences(key, "-", new_args, old, new, true)
             }
             (old_value, new_value) => vec![difference(key, old_value, new_value, old)],
         })
@@ -1950,6 +1975,25 @@ fn the_snapshot_rules_find_each_argument_change() {
             "command.x.args.limit: added (optional u32)",
             "command.x.args.roomId: added (required RoomId) [breaking]"
         ]
+    );
+    // Only this case names the step with the snapshot file of develop.
+    let reason = |old: &BTreeMap<String, String>, new: &BTreeMap<String, String>| {
+        differences(old, new)
+            .into_iter()
+            .find_map(|change| change.breaks)
+            .unwrap()
+    };
+    let missing_line = with_other(&[("command.x", "phone change confirm=never")]);
+    assert!(
+        reason(&missing_line, &new)
+            .contains("git checkout origin/develop -- src-tauri/remote/surface.snapshot.txt")
+    );
+    assert_eq!(
+        reason(
+            &args_entry("phone", "-"),
+            &args_entry("phone", "roomId:RoomId")
+        ),
+        NEW_ARGUMENT
     );
     assert_eq!(
         marked(
