@@ -10306,6 +10306,13 @@ mod tests {
                 }
             }
 
+            /// #547: the open row of the store is the row of the session
+            /// that the machine has open. Only then can `EndSessionWithNote`
+            /// write (the actor gives `NotFound` else).
+            fn handoff_row_open(&self) -> bool {
+                self.store_row.is_some() && self.store_row == self.store_session
+            }
+
             /// #286: the handoff note is in the store and no new session
             /// completed its first turn.
             fn note_owed(&self) -> bool {
@@ -10334,7 +10341,7 @@ mod tests {
                     self.status_route,
                     self.m
                 );
-                if self.pending == Some(Pending::EndHandoff) && commit {
+                if self.pending == Some(Pending::EndHandoff) && commit && self.handoff_row_open() {
                     self.store_row = None;
                     self.ended_note = self.pending_note.take();
                     // #311: a new handoff note is in the store.
@@ -12399,7 +12406,14 @@ mod tests {
                         }
                         self.give(Input::CompactDone(Ok(())));
                     }
-                    Some(Pending::EndHandoff) => self.give(Input::HandoffEnded(Ok(()))),
+                    // The store writes the note only into the open row of
+                    // the session (`end_session_with_note`); else `NotFound`.
+                    Some(Pending::EndHandoff) if self.handoff_row_open() => {
+                        self.give(Input::HandoffEnded(Ok(())));
+                    }
+                    Some(Pending::EndHandoff) => self.give(Input::HandoffEnded(Err(
+                        StoreError::NotFound("no open row".to_owned()),
+                    ))),
                     Some(Pending::Apply) => self.give(Input::Applied(Ok(()))),
                     None => {}
                 }
@@ -12572,18 +12586,18 @@ mod tests {
                 (7, 0),
                 (0, 0),
                 (0, 0),
-                (141, 0),
-                (221, 0),
+                (17, 0),
+                (4, 0),
                 (0, 0),
-                (66, 0),
+                (4, 0),
                 (0, 0),
-                (135, 108),
-                (147, 0),
-                (198, 44),
-                (131, 0),
-                (221, 62),
-                (228, 3),
-                (162, 0),
+                (11, 108),
+                (23, 0),
+                (12, 44),
+                (7, 0),
+                (4, 62),
+                (11, 3),
+                (7, 0),
                 (7, 0),
                 (6, 0),
             ] {

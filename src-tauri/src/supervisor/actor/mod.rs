@@ -3833,7 +3833,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(facts.open_session.unwrap().ready);
-        // A write that succeeds ends the row and its owed mark.
+        // Now the row is open: the write succeeds and ends the row.
         actor
             .perform(Effect::EndSessionWithNote {
                 vendor: v1.clone(),
@@ -3844,7 +3844,14 @@ pub(crate) mod tests {
             actor.ready.pop_front(),
             Some(Input::HandoffEnded(Ok(())))
         ));
-        assert!(actor.ready_owed.is_empty());
+        assert!(actor.session_row.is_none());
+        let facts = actor
+            .supervisor_store
+            .start_facts(&actor.member.id)
+            .await
+            .unwrap();
+        assert!(facts.open_session.is_none());
+        assert_eq!(facts.handoff_note.as_deref(), Some("the note"));
     }
 
     /// Issue #306: `EndSession` ends only the open row of its vendor ID. A
