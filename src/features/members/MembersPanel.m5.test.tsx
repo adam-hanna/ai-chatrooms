@@ -8,6 +8,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import type { AgentSettings } from "../../bindings/AgentSettings";
 import type { MemberView } from "../../bindings/MemberView";
 import type { NewModerator } from "../../bindings/NewModerator";
+import type { PermissionPreset } from "../../bindings/PermissionPreset";
 import { CoreError } from "../../core/errors";
 import { AGENT_DEFAULTS } from "../../state/fakeCore";
 import { HUMAN, member, provider, summary } from "../../state/testing";
@@ -238,7 +239,9 @@ describe("Add agent and Edit open the agent dialog", () => {
   });
 
   test("Edit of the moderator: edit_member with the role and the preset kept, no rules list", async () => {
-    const onEdit = vi.fn((_id: string, _settings: AgentSettings) => Promise.resolve());
+    const onEdit = vi.fn((_id: string, _settings: AgentSettings, _expected: PermissionPreset) =>
+      Promise.resolve(),
+    );
     renderPanel({ onEdit });
     const edit = within(card("moderator")).getByRole("button", { name: "Edit moderator" });
     await settle(() => fireEvent.click(edit));
@@ -255,17 +258,25 @@ describe("Add agent and Edit open the agent dialog", () => {
       target: { value: "Decides each message." },
     });
     await settle(() => fireEvent.click(box.getByRole("button", { name: "Save" })));
-    expect(onEdit).toHaveBeenCalledWith("mod", {
-      ...SETTINGS,
-      about: "Decides each message.",
-      prompt: "Decide fast.",
-    });
+    expect(onEdit).toHaveBeenCalledWith(
+      "mod",
+      {
+        ...SETTINGS,
+        about: "Decides each message.",
+        prompt: "Decide fast.",
+      },
+      SETTINGS.permissionPreset,
+    );
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(document.activeElement).toBe(edit);
   });
 
-  test("Edit of a moderator with no stored preset sends Ask, not Full auto", async () => {
-    const onEdit = vi.fn((_id: string, _settings: AgentSettings) => Promise.resolve());
+  test("Edit of a moderator with no preset in its view sends the preset of the read (Ask)", async () => {
+    // Phone issue 1.3: the preset comes from `get_member_settings`, not from
+    // the view, and it is also the expected preset.
+    const onEdit = vi.fn((_id: string, _settings: AgentSettings, _expected: PermissionPreset) =>
+      Promise.resolve(),
+    );
     renderPanel({
       onEdit,
       members: [HUMAN, { ...MODERATOR, permissionPreset: null }],
@@ -276,6 +287,7 @@ describe("Add agent and Edit open the agent dialog", () => {
     expect(onEdit).toHaveBeenCalledWith(
       "mod",
       expect.objectContaining({ permissionPreset: "ask" }),
+      "ask",
     );
   });
 

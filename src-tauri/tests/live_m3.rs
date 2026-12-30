@@ -2516,27 +2516,42 @@ impl Run<'_> {
         let window_before = self.view(ASKER).await.context.and_then(|c| c.window);
         let asker_session = self.open_session(&asker).await.must("asker session");
         let init_before = claude_init_of(&self.record_dir, asker_session.vendor.as_str());
+        let asker_loaded = get_member_settings_with(self.core, asker.clone())
+            .await
+            .must("get_member_settings (asker)");
+        // The form loaded this preset (phone issue 1.3).
+        let asker_preset = asker_loaded.permission_preset;
         let asker_settings = AgentSettings {
             model: Some(edit_model.clone()),
             permission_preset: PermissionPreset::EditWorktree,
-            ..get_member_settings_with(self.core, asker.clone())
-                .await
-                .must("get_member_settings (asker)")
+            ..asker_loaded
         };
-        edit_member_with(self.core, asker.clone(), asker_settings.clone())
-            .await
-            .must("edit_member (asker)");
+        edit_member_with(
+            self.core,
+            asker.clone(),
+            asker_settings.clone(),
+            asker_preset,
+        )
+        .await
+        .must("edit_member (asker)");
         let codex_effort = self.codex_edit_effort;
+        let builder_loaded = get_member_settings_with(self.core, builder.clone())
+            .await
+            .must("get_member_settings (builder)");
+        let builder_preset = builder_loaded.permission_preset;
         let builder_settings = AgentSettings {
             effort: codex_effort.or(Some(Effort::Low)),
             permission_preset: PermissionPreset::Ask,
-            ..get_member_settings_with(self.core, builder.clone())
-                .await
-                .must("get_member_settings (builder)")
+            ..builder_loaded
         };
-        edit_member_with(self.core, builder.clone(), builder_settings.clone())
-            .await
-            .must("edit_member (builder)");
+        edit_member_with(
+            self.core,
+            builder.clone(),
+            builder_settings.clone(),
+            builder_preset,
+        )
+        .await
+        .must("edit_member (builder)");
         self.policy = Some(Box::new(|_: &str, _: &ApprovalView| Verdict::unplanned()));
         self.ask_each(&[ASKER, BUILDER], EDITED, "the turns after the Edit")
             .await;

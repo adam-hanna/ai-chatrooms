@@ -28,6 +28,7 @@ import type { NewMember } from "../bindings/NewMember";
 import type { NewModerator } from "../bindings/NewModerator";
 import type { NewRoom } from "../bindings/NewRoom";
 import type { NotificationSettings } from "../bindings/NotificationSettings";
+import type { PermissionPreset } from "../bindings/PermissionPreset";
 import type { PostReceipt } from "../bindings/PostReceipt";
 import type { ProviderId } from "../bindings/ProviderId";
 import type { ProviderSettings } from "../bindings/ProviderSettings";
@@ -399,9 +400,17 @@ export async function startFresh(memberId: MemberId): Promise<void> {
   await call<null>(COMMANDS.startFresh, { memberId });
 }
 
-/** Replaces the settings of an agent. */
-export function editMember(memberId: MemberId, settings: AgentSettings): Promise<MemberView> {
-  return call<MemberView>(COMMANDS.editMember, { memberId, settings });
+/**
+ * Replaces the settings of an agent. `expectedPreset` is the preset that the
+ * form loaded: the core gives `conflict` and writes nothing when the stored
+ * preset differs (docs/design-phone.md, section 11.2).
+ */
+export function editMember(
+  memberId: MemberId,
+  settings: AgentSettings,
+  expectedPreset: PermissionPreset,
+): Promise<MemberView> {
+  return call<MemberView>(COMMANDS.editMember, { memberId, settings, expectedPreset });
 }
 
 /** Returns the current settings of an agent, with its prompt (the Edit dialog). */
@@ -491,9 +500,16 @@ export function getAgentDefaults(): Promise<AgentDefaults> {
   return call<AgentDefaults>(COMMANDS.getAgentDefaults);
 }
 
-/** Writes the defaults for new agents. */
-export function setAgentDefaults(defaults: AgentDefaults): Promise<AgentDefaults> {
-  return call<AgentDefaults>(COMMANDS.setAgentDefaults, { defaults });
+/**
+ * Writes the defaults for new agents. `expectedPreset` is the preset that the
+ * form loaded: the core gives `conflict` and writes nothing when the stored
+ * preset differs (docs/design-phone.md, section 11.2).
+ */
+export function setAgentDefaults(
+  defaults: AgentDefaults,
+  expectedPreset: PermissionPreset,
+): Promise<AgentDefaults> {
+  return call<AgentDefaults>(COMMANDS.setAgentDefaults, { defaults, expectedPreset });
 }
 
 // ---- M4 (docs/design-m4.md, section 14.1) ----
