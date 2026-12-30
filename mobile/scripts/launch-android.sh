@@ -53,13 +53,25 @@ wait_for_text() {
   return 1
 }
 
-save_log() {
+# The log of the app process. Tauri gives the standard output of the Rust of
+# the phone to logcat (tag RustStdoutStderr), so the log must show the key of
+# the phone and the link to the mock computer.
+check_log() {
   local pid
-  if pid=$(adb shell pidof "$package"); then
-    adb logcat -d --pid="$pid" > "$out/logcat.txt" || true
-  else
+  if ! pid=$(adb shell pidof "$package"); then
     adb logcat -d -b crash > "$out/logcat-crash.txt" || true
+    echo "launch-android: the app process stopped" >&2
+    return 1
   fi
+  adb logcat -d --pid="$pid" > "$out/logcat.txt"
+  local line
+  for line in "phone: the device key is ready" "remote link state=connected"; do
+    if ! grep -qF -- "$line" "$out/logcat.txt"; then
+      echo "launch-android: the log of the app has no line \"$line\"" >&2
+      return 1
+    fi
+  done
+  echo "launch-android: the log has the key of the phone and the link to the mock computer"
 }
 
 adb install -r "$apk"
@@ -71,10 +83,11 @@ if wait_for_text rooms "$room" 240; then
   # Let the first paint end, so that the screenshot shows the drawn list.
   sleep 3
   adb exec-out screencap -p > "$out/android-rooms.png"
-  # The centre of the bounds of the first node with the room name. A webview
-  # gives a text as `text` or as `content-desc`. The room name is a plain
-  # text of the recorded answers, with no character that grep -E reads.
-  bounds=$(grep -oE "(text|content-desc)=\"$room\"[^>]*bounds=\"\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]\"" "$out/rooms.xml" |
+  # The centre of the bounds of the first node whose text starts with the
+  # room name (the button of a room has the text "<name> , <state>"). A
+  # webview gives a text as `text` or as `content-desc`. The room name is a
+  # plain text of the recorded answers, with no character that grep -E reads.
+  bounds=$(grep -oE "(text|content-desc)=\"$room[^\"]*\"[^>]*bounds=\"\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]\"" "$out/rooms.xml" |
     head -n 1 | grep -oE '\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]' || true)
   if [ -z "$bounds" ]; then
     echo "launch-android: the screen tree has no bounds for the room \"$room\"" >&2
@@ -93,7 +106,7 @@ else
   status=1
   adb exec-out screencap -p > "$out/android-rooms.png" || true
 fi
-save_log
+check_log || status=1
 if [ "$status" -ne 0 ]; then
   echo "launch-android: FAIL" >&2
   exit 1
