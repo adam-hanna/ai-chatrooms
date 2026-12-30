@@ -1056,6 +1056,24 @@ async fn a_list_that_stays_unknown_ends_the_download_with_an_error() {
         vec![false; LIST_READ_TRIES as usize],
         "one read each poll, and no hold"
     );
+    // The reads are one poll apart (review of PR #589): a short failure of
+    // the hub does not end the download at once.
+    let times: Vec<Instant> = rig
+        .core
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, at)| *at)
+        .collect();
+    let poll = short_timing().poll;
+    for pair in times.windows(2) {
+        assert!(
+            pair[1] - pair[0] >= poll,
+            "two reads less than one poll apart"
+        );
+    }
+    assert!(times[times.len() - 1] - times[0] >= poll * (LIST_READ_TRIES - 1));
     assert!(
         !rig.statuses
             .lock()
@@ -1074,6 +1092,67 @@ async fn a_list_that_stays_unknown_ends_the_download_with_an_error() {
         matches!(rig.phase(), UpdatePhase::Confirm { .. })
     })
     .await;
+}
+
+/// Row 7 (review of PR #589): a stopped hub ends the step at once, with
+/// its error and with no second read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_hub_ends_the_download_at_once() {
+    let rig = Rig::with_offer(true).await;
+    rig.core
+        .off_answers
+        .lock()
+        .unwrap()
+        .push_back(Err(HoldError::Stopped));
+    rig.service.start_update().await.unwrap();
+    until("the end of the step", || {
+        rig.service.status().error.is_some()
+    })
+    .await;
+    let status = rig.service.status();
+    assert_eq!(status.phase, UpdatePhase::Idle);
+    assert_eq!(
+        status.error.as_deref(),
+        Some(HoldError::Stopped.to_string().as_str())
+    );
+    assert_eq!(status.offer.unwrap().version, OFFERED);
+    pause().await;
+    assert_eq!(rig.core.hold_calls(), vec![false], "one read, no hold");
+    assert!(
+        !rig.statuses
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|status| matches!(status.phase, UpdatePhase::Confirm { .. }))
+    );
+}
+
+/// Row 7 (review of PR #589): a list that stays unknown gives one warning
+/// at the first failed read and one at the end; the reads between them log
+/// only at debug level. The runtime has one thread, so that the capture
+/// sees each task of the service.
+#[tokio::test]
+async fn a_list_that_stays_unknown_logs_two_warnings() {
+    let capture = ai_chatrooms::logging::capture(tracing::Level::WARN);
+    let rig = Rig::with_offer(true).await;
+    rig.core.off_failures.store(usize::MAX, Ordering::SeqCst);
+    rig.service.start_update().await.unwrap();
+    until("the end of the step", || {
+        rig.service.status().error.is_some()
+    })
+    .await;
+    assert_eq!(
+        rig.service.status().error.as_deref(),
+        Some(LIST_UNKNOWN_TEXT)
+    );
+    let text = capture.text();
+    let warnings: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains(" WARN ") && line.contains("agents that work"))
+        .collect();
+    assert_eq!(warnings.len(), 2, "{text}");
+    assert!(warnings[0].contains("the app asks again"), "{text}");
+    assert!(warnings[1].contains("the download is dropped"), "{text}");
 }
 
 /// Issue #585: the reads of the list in `Confirm` send an event only when
