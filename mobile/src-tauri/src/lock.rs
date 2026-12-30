@@ -8,8 +8,11 @@
 //!
 //! The lock applies when the phone has a lock or may have one
 //! ([`DeviceLock::Set`] or [`DeviceLock::Unknown`]). A phone with no lock at
-//! all has nothing to ask with, so the app does not lock there (as
-//! `vibe-code`); each risky action is refused on such a phone (design 16.1).
+//! all has nothing to ask with, so the app does not lock there, and the
+//! answer "no screen lock" of the prompt unlocks (as `vibe-code`); each risky
+//! action is refused on such a phone (design 16.1). No answer of the OS can
+//! leave the app with no way out: "Start again on this phone" works also
+//! while the app is locked, and it leaves nothing to protect.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -78,21 +81,30 @@ impl Lock {
         !self.locked.swap(true, Ordering::SeqCst)
     }
 
-    /// Unlocks with the answer of the prompt. Only [`Proof::Given`] unlocks.
-    /// [`Proof::NoDeviceLock`] unlocks only when the phone says now that it
-    /// has no lock: then nothing can give a proof, and the app does not lock
-    /// on such a phone at its start either ([`starts_locked`]). `true` when
-    /// the app is unlocked after the call.
-    pub fn unlock_with(&self, proof: &Proof, device_now: DeviceLock) -> bool {
+    /// Unlocks with the answer of the prompt. [`Proof::Given`] unlocks.
+    /// [`Proof::NoDeviceLock`] unlocks too: the OS says that the phone has no
+    /// screen lock, so nothing can give a proof, and the app does not lock on
+    /// such a phone at its start either ([`starts_locked`]). Only the OS gives
+    /// this answer, and to remove the screen lock a person must know it. On
+    /// Android the status of the plugin never says "no lock" (it says
+    /// "no fingerprint"), so only the prompt tells it (as `vibe-code` does).
+    /// A refused, cancelled or failed prompt keeps the app locked. `true`
+    /// when the app is unlocked after the call.
+    pub fn unlock_with(&self, proof: &Proof) -> bool {
         let unlocks = match proof {
-            Proof::Given => true,
-            Proof::NoDeviceLock => device_now == DeviceLock::None,
+            Proof::Given | Proof::NoDeviceLock => true,
             Proof::Refused | Proof::Failed(_) => false,
         };
         if unlocks {
             self.locked.store(false, Ordering::SeqCst);
         }
         !self.is_locked()
+    }
+
+    /// Unlocks with no proof: only after "Start again on this phone", when
+    /// the phone has no key and no computer left, so nothing to protect.
+    pub fn unlock_empty(&self) -> bool {
+        self.locked.swap(false, Ordering::SeqCst)
     }
 
     /// The app went to the background at `now_ms`.
@@ -136,28 +148,21 @@ mod tests {
     }
 
     #[test]
-    fn only_a_proof_unlocks() {
+    fn only_a_proof_or_the_answer_no_screen_lock_unlocks() {
         let lock = Lock::new(true);
         assert_eq!(lock.check(), Err(LOCKED));
-        assert!(!lock.unlock_with(&Proof::Refused, DeviceLock::Set));
-        assert!(!lock.unlock_with(&Proof::Failed("no window".into()), DeviceLock::Set));
-        assert!(
-            !lock.unlock_with(&Proof::NoDeviceLock, DeviceLock::Set),
-            "the plugin says no lock, the phone says a lock: no unlock"
-        );
-        assert!(
-            !lock.unlock_with(&Proof::NoDeviceLock, DeviceLock::Unknown),
-            "not known: no unlock"
-        );
+        assert!(!lock.unlock_with(&Proof::Refused));
+        assert!(!lock.unlock_with(&Proof::Failed("no window".into())));
         assert!(lock.is_locked());
-        assert!(lock.unlock_with(&Proof::Given, DeviceLock::Set));
+        assert!(lock.unlock_with(&Proof::Given));
         assert_eq!(lock.check(), Ok(()));
     }
 
     #[test]
-    fn a_phone_with_no_lock_unlocks_with_no_proof_as_it_starts_with_none() {
+    fn a_phone_with_no_screen_lock_unlocks_as_it_starts_with_none() {
         let lock = Lock::new(true);
-        assert!(lock.unlock_with(&Proof::NoDeviceLock, DeviceLock::None));
+        assert!(lock.unlock_with(&Proof::NoDeviceLock));
+        assert!(!lock.is_locked());
     }
 
     #[test]

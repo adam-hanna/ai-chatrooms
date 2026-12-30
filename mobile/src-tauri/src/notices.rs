@@ -125,10 +125,16 @@ pub fn decide(notice: &Notice, settings: &PhoneSettings, open_room: Option<&str>
     }
 }
 
-/// The local notifications of the OS.
+/// The local notifications of the OS. Each method can block on the plugin:
+/// the phone calls them in a blocking task, never in the event pump.
 pub trait Notifier: Send + Sync {
-    /// Shows one notification. It never waits for the user.
+    /// Shows one notification when the OS allows it. It never asks for the
+    /// permission and never waits for the user.
     fn show(&self, title: &str, body: &str);
+    /// Asks the OS for the permission to show notifications, when it was not
+    /// asked yet. It can wait for the user. The phone calls it at a moment
+    /// when the user is in the app: after an unlock or a pairing.
+    fn ask_permission(&self);
 }
 
 /// A run on a computer, for development: no notification centre, only a
@@ -140,44 +146,23 @@ impl Notifier for LogNotifier {
     fn show(&self, _title: &str, _body: &str) {
         tracing::info!("phone: a notice (a run on a computer shows no notification)");
     }
+
+    fn ask_permission(&self) {}
 }
 
 /// The notification plugin of a phone.
 #[cfg(mobile)]
-pub struct MobileNotifier {
-    app: tauri::AppHandle,
-    asked: std::sync::atomic::AtomicBool,
-}
-
-#[cfg(mobile)]
-impl MobileNotifier {
-    pub fn new(app: tauri::AppHandle) -> Self {
-        Self {
-            app,
-            asked: std::sync::atomic::AtomicBool::new(false),
-        }
-    }
-}
+pub struct MobileNotifier(pub tauri::AppHandle);
 
 #[cfg(mobile)]
 impl Notifier for MobileNotifier {
     fn show(&self, title: &str, body: &str) {
         use tauri::plugin::PermissionState;
         use tauri_plugin_notification::NotificationExt;
-        let notification = self.app.notification();
-        let mut state = notification
-            .permission_state()
-            .unwrap_or(PermissionState::Denied);
-        if matches!(
-            state,
-            PermissionState::Prompt | PermissionState::PromptWithRationale
-        ) && !self.asked.swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
-            state = notification
-                .request_permission()
-                .unwrap_or(PermissionState::Denied);
-        }
-        if state != PermissionState::Granted {
+        let notification = self.0.notification();
+        // Only a read of the state: the question to the user is
+        // `ask_permission`, at a moment when the user is in the app.
+        if notification.permission_state().ok() != Some(PermissionState::Granted) {
             return;
         }
         if notification
@@ -190,12 +175,29 @@ impl Notifier for MobileNotifier {
             tracing::warn!("phone: a notification did not show");
         }
     }
+
+    fn ask_permission(&self) {
+        use tauri::plugin::PermissionState;
+        use tauri_plugin_notification::NotificationExt;
+        let notification = self.0.notification();
+        if matches!(
+            notification.permission_state(),
+            Ok(PermissionState::Prompt | PermissionState::PromptWithRationale)
+        ) && notification.request_permission().is_err()
+        {
+            tracing::info!("phone: the question about notifications did not show");
+        }
+    }
 }
 
 /// Notifications for tests: it keeps each one.
 #[derive(Debug, Default)]
 pub struct RecordingNotifier {
     shown: Mutex<Vec<String>>,
+    asked: std::sync::atomic::AtomicUsize,
+    /// While it holds a receiver, each `show` waits for one message on it:
+    /// a notification centre that does not answer.
+    hold: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl RecordingNotifier {
@@ -206,14 +208,43 @@ impl RecordingNotifier {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
+
+    /// How many times the phone asked for the permission.
+    pub fn asked(&self) -> usize {
+        self.asked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// From now on each `show` waits until the sender sends one message (or
+    /// is dropped). Gives the sender.
+    pub fn hold(&self) -> std::sync::mpsc::Sender<()> {
+        let (release, wait) = std::sync::mpsc::channel();
+        *self
+            .hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(wait);
+        release
+    }
 }
 
 impl Notifier for RecordingNotifier {
     fn show(&self, _title: &str, body: &str) {
+        {
+            let hold = self
+                .hold
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(wait) = hold.as_ref() {
+                let _ = wait.recv();
+            }
+        }
         self.shown
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(body.to_owned());
+    }
+
+    fn ask_permission(&self) {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 

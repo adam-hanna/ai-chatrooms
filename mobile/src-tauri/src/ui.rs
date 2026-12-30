@@ -31,6 +31,12 @@ pub const PHONE_NOTICE: &str = "phone://notice";
 /// "It is not known if this action was done" (design 6.4).
 pub const PHONE_RESTARTED: &str = "phone://restarted";
 
+/// The app goes to the background (`{ "cover": true }`) or comes back
+/// (`{ "cover": false }`) while the app lock is on. The UI shows a plain
+/// cover over each screen, so that the screenshot of the app switcher holds
+/// no content (design 12). The Rust sends it before the app goes away.
+pub const PHONE_COVER: &str = "phone://cover";
+
 /// The payload of `core://resync` (`CoreResync` of the desktop core).
 pub fn resync_payload() -> Value {
     serde_json::json!({ "lost": 0 })
@@ -41,12 +47,19 @@ pub trait Ui: Send + Sync {
     /// Gives the event `name` with `payload` to the webview. It never waits
     /// for the webview.
     fn emit(&self, name: &str, payload: &Value);
+
+    /// Hides the content of the window from the screenshots of the OS (the
+    /// app switcher) while `on` (design 12). On Android this is the flag
+    /// `FLAG_SECURE` of the window; other systems have no such flag, and the
+    /// UI shows the cover of [`PHONE_COVER`]. It never waits.
+    fn hide_snapshots(&self, on: bool);
 }
 
 /// A webview for tests: it keeps each event.
 #[derive(Debug, Default)]
 pub struct RecordingUi {
     events: Mutex<Vec<(String, Value)>>,
+    hidden: Mutex<Vec<bool>>,
 }
 
 impl RecordingUi {
@@ -61,6 +74,14 @@ impl RecordingUi {
     /// The names of the events so far, in order.
     pub fn names(&self) -> Vec<String> {
         self.events().into_iter().map(|(name, _)| name).collect()
+    }
+
+    /// Each call of `hide_snapshots` so far, in order.
+    pub fn hidden(&self) -> Vec<bool> {
+        self.hidden
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Forgets the events so far.
@@ -78,5 +99,12 @@ impl Ui for RecordingUi {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((name.to_owned(), payload.clone()));
+    }
+
+    fn hide_snapshots(&self, on: bool) {
+        self.hidden
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(on);
     }
 }

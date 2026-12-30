@@ -17,8 +17,10 @@
 //! - A **release build on a computer** has no store: the phone app is for a
 //!   phone, and a computer build is only for development.
 //!
-//! Only [`app_store`] makes the store of the app. The tests use the store in
-//! memory of the shared crate.
+//! Only [`app_store`] makes the store of the app, and it never fails: a store
+//! that does not open gives its error at each read, so the app starts and
+//! offers "Start again on this phone" (design 20.1). The tests use the store
+//! in memory of the shared crate.
 //!
 //! "Start again on this phone" ([`crate::phone::Phone::start_again`]) removes
 //! the key with `identity::forget_keys` and empties the list of computers.
@@ -26,9 +28,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-#[cfg(not(debug_assertions))]
-use aichatrooms_remote::identity::StoreFault;
-use aichatrooms_remote::identity::{KeyStore, StoreError};
+use aichatrooms_remote::identity::KeyStore;
 
 /// The service name of the entry in the key store of the OS.
 pub const SERVICE: &str = "dev.aichatrooms.phone";
@@ -58,21 +58,17 @@ pub const fn store_kind() -> StoreKind {
     }
 }
 
-/// The store of the app for the data folder `data_dir`.
-///
-/// # Errors
-///
-/// A [`StoreError`] when this build has no store, or when the store of the
-/// OS does not open.
-pub fn app_store(data_dir: &Path) -> Result<Arc<dyn KeyStore>, StoreError> {
+/// The store of the app for the data folder `data_dir`. It never fails: a
+/// store that does not open gives its error at each use.
+pub fn app_store(data_dir: &Path) -> Arc<dyn KeyStore> {
     #[cfg(debug_assertions)]
     {
-        Ok(Arc::new(FileStore::new(data_dir.join(DEV_KEY_FILE))))
+        Arc::new(FileStore::new(data_dir.join(DEV_KEY_FILE)))
     }
     #[cfg(all(not(debug_assertions), any(target_os = "android", target_os = "ios")))]
     {
         let _ = data_dir;
-        Ok(Arc::new(os_store::OsStore::open()?))
+        Arc::new(os_store::OsStore::default())
     }
     #[cfg(all(
         not(debug_assertions),
@@ -80,10 +76,43 @@ pub fn app_store(data_dir: &Path) -> Result<Arc<dyn KeyStore>, StoreError> {
     ))]
     {
         let _ = data_dir;
-        Err(StoreError::new(
+        Arc::new(no_store::NoStore)
+    }
+}
+
+/// A release build on a computer: no store.
+#[cfg(all(
+    not(debug_assertions),
+    not(any(target_os = "android", target_os = "ios"))
+))]
+mod no_store {
+    use aichatrooms_remote::identity::{Entry, KeyStore, StoreError, StoreFault};
+
+    pub struct NoStore;
+
+    fn none() -> StoreError {
+        StoreError::new(
             StoreFault::NoStore,
             "a release build of the phone app on a computer has no key store",
-        ))
+        )
+    }
+
+    impl KeyStore for NoStore {
+        fn read(&self, _entry: Entry) -> Result<Option<Vec<u8>>, StoreError> {
+            Err(none())
+        }
+
+        fn write(&self, _entry: Entry, _bytes: &[u8]) -> Result<(), StoreError> {
+            Err(none())
+        }
+
+        fn delete(&self, _entry: Entry) -> Result<(), StoreError> {
+            Err(none())
+        }
+
+        fn name(&self) -> &'static str {
+            "no key store"
+        }
     }
 }
 
@@ -231,13 +260,22 @@ mod file_store {
 #[cfg(all(not(debug_assertions), any(target_os = "android", target_os = "ios")))]
 mod os_store {
     use std::collections::HashMap;
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex, PoisonError};
 
     use aichatrooms_remote::identity::{Entry, KeyStore, StoreError, StoreFault};
     use keyring_core::Error as KeyError;
 
+    type Store = Arc<keyring_core::CredentialStore>;
+
+    /// The store opens at its first use, not at the start of the app. A store
+    /// that does not open (on Android: its Keystore key is lost, for example
+    /// after a restore or a change of the screen lock) gives its error at
+    /// each read; the app then offers "Start again on this phone", and the
+    /// delete of "Start again" removes the whole store, so that the next use
+    /// makes a new one.
+    #[derive(Default)]
     pub struct OsStore {
-        store: Arc<keyring_core::CredentialStore>,
+        store: Mutex<Option<Store>>,
     }
 
     fn fault_of(error: &KeyError) -> StoreFault {
@@ -254,20 +292,43 @@ mod os_store {
         StoreError::new(fault_of(error), error.to_string())
     }
 
-    impl OsStore {
-        pub fn open() -> Result<Self, StoreError> {
-            #[cfg(target_os = "android")]
-            let store = android_native_keyring_store::Store::new()
-                .map(|store| store as Arc<keyring_core::CredentialStore>);
-            #[cfg(target_os = "ios")]
-            let store = apple_native_keyring_store::protected::Store::new()
-                .map(|store| store as Arc<keyring_core::CredentialStore>);
-            store
-                .map(|store| Self { store })
+    fn open() -> Result<Store, KeyError> {
+        #[cfg(target_os = "android")]
+        let store = android_native_keyring_store::Store::new()
+            .map(|store| store as Arc<keyring_core::CredentialStore>);
+        #[cfg(target_os = "ios")]
+        let store = apple_native_keyring_store::protected::Store::new()
+            .map(|store| store as Arc<keyring_core::CredentialStore>);
+        store
+    }
+
+    /// Removes a store that does not open. Android only: its file stays
+    /// when its Keystore key is lost, and the crate can still delete it.
+    fn remove_broken() -> Result<(), StoreError> {
+        #[cfg(target_os = "android")]
+        {
+            android_native_keyring_store::Store::delete(&HashMap::new())
+                .map(|_| ())
                 .map_err(|error| store_error(&error))
         }
+        #[cfg(target_os = "ios")]
+        {
+            Ok(())
+        }
+    }
 
-        fn entry(&self, entry: Entry) -> Result<keyring_core::Entry, StoreError> {
+    impl OsStore {
+        fn store(&self) -> Result<Store, KeyError> {
+            let mut held = self.store.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(store) = held.as_ref() {
+                return Ok(store.clone());
+            }
+            let store = open()?;
+            *held = Some(store.clone());
+            Ok(store)
+        }
+
+        fn entry(store: &Store, entry: Entry) -> Result<keyring_core::Entry, StoreError> {
             // iOS: "this device only", so that no backup and no other device
             // holds the key (section 20.1).
             #[cfg(target_os = "ios")]
@@ -275,7 +336,7 @@ mod os_store {
             #[cfg(not(target_os = "ios"))]
             let modifiers: HashMap<&str, &str> = HashMap::new();
             keyring_core::Entry::new_in_store_with_modifiers(
-                &self.store,
+                store,
                 super::SERVICE,
                 entry.name(),
                 &modifiers,
@@ -286,7 +347,8 @@ mod os_store {
 
     impl KeyStore for OsStore {
         fn read(&self, entry: Entry) -> Result<Option<Vec<u8>>, StoreError> {
-            match self.entry(entry)?.get_secret() {
+            let store = self.store().map_err(|error| store_error(&error))?;
+            match Self::entry(&store, entry)?.get_secret() {
                 Ok(bytes) => Ok(Some(bytes)),
                 Err(KeyError::NoEntry) => Ok(None),
                 Err(error) => Err(store_error(&error)),
@@ -294,13 +356,19 @@ mod os_store {
         }
 
         fn write(&self, entry: Entry, bytes: &[u8]) -> Result<(), StoreError> {
-            self.entry(entry)?
+            let store = self.store().map_err(|error| store_error(&error))?;
+            Self::entry(&store, entry)?
                 .set_secret(bytes)
                 .map_err(|error| store_error(&error))
         }
 
         fn delete(&self, entry: Entry) -> Result<(), StoreError> {
-            match self.entry(entry)?.delete_credential() {
+            let store = match self.store() {
+                Ok(store) => store,
+                // "Start again": a store that does not open goes as a whole.
+                Err(_) => return remove_broken(),
+            };
+            match Self::entry(&store, entry)?.delete_credential() {
                 Ok(()) | Err(KeyError::NoEntry) => Ok(()),
                 Err(error) => Err(store_error(&error)),
             }
@@ -326,7 +394,7 @@ mod tests {
     fn a_test_build_uses_the_file_and_never_the_key_store_of_the_os() {
         assert_eq!(store_kind(), StoreKind::File);
         let dir = tempfile::tempdir().unwrap();
-        let store = app_store(dir.path()).unwrap();
+        let store = app_store(dir.path());
         assert_eq!(store.name(), "the key file of this debug build");
     }
 

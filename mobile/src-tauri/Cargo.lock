@@ -66,6 +66,7 @@ dependencies = [
  "android-native-keyring-store",
  "apple-native-keyring-store",
  "iroh",
+ "jni 0.21.1",
  "keyring-core",
  "serde",
  "serde_json",

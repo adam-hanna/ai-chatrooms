@@ -52,7 +52,12 @@ pub mod notices;
 pub mod phone;
 pub mod plog;
 pub mod proof;
+#[cfg(target_os = "android")]
+mod screen;
 pub mod settings;
+/// A computer in memory, for the tests and the mock computer: only in a
+/// debug build, so no release build holds it.
+#[cfg(debug_assertions)]
 pub mod standin;
 pub mod ui;
 
@@ -137,6 +142,11 @@ mod tests {
             cfg!(feature = "mock-computer"),
             "a test build is a debug build"
         );
+        // The computer in memory of the tests is not in a release build.
+        assert!(
+            lib.contains("#[cfg(debug_assertions)]\npub mod standin;"),
+            "src/lib.rs: the module standin needs #[cfg(debug_assertions)]"
+        );
     }
 
     /// The webview gets each command of `command_list.rs`, the two events
@@ -184,7 +194,9 @@ mod tests {
         <activity android:name=".MainActivity" />
     </application>
 </manifest>"#;
+        assert!(!super::android_build::has_no_backup(template));
         let changed = super::android_build::no_backup_manifest(template).unwrap();
+        assert!(super::android_build::has_no_backup(&changed));
         for (name, value) in super::android_build::NO_BACKUP_ATTRIBUTES {
             assert_eq!(
                 changed.matches(&format!("{name}=\"{value}\"")).count(),
@@ -202,7 +214,9 @@ mod tests {
             "<application\n",
             "<application\n        android:allowBackup=\"true\"\n",
         );
+        assert!(!super::android_build::has_no_backup(&with_backup));
         let fixed = super::android_build::no_backup_manifest(&with_backup).unwrap();
+        assert!(super::android_build::has_no_backup(&fixed));
         assert!(fixed.contains("android:allowBackup=\"false\""));
         assert!(!fixed.contains("android:allowBackup=\"true\""));
         assert_eq!(

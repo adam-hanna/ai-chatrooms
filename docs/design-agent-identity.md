@@ -222,10 +222,10 @@ A request reaches `rmcp` only when all of these are true, in this order. The ord
 2. The pair (connection, bound identity) is in the cache of the connection: go to step 6.
 3. The request gets a place in the peer steps of its member. A member has at most `MAX_PEER_PENDING` (new, 4) requests in steps 3 to 5 at the same time. A request with no free place waits for one. Then, when the token has no bind yet, the request waits for the bind (section 7.2). The wait for a place and the wait for the bind together end at `BIND_WAIT` (new, 2 s) from the start of step 3. Then `404`. This cap is not the member slot.
 4. The bound process is alive with the same start time (`platform::check` gives `Same`). Else `404`.
-5. The client end of the connection (the remote address of the accepted socket) belongs to the bound identity, or, while the `PeerProcess` learns, to the leader or to one direct child of the leader (section 7.2). Else `404`. On success the pair goes into the cache of the connection.
+5. The client end of the connection (the remote address of the accepted socket) belongs to the bound identity, or, while the `PeerProcess` learns, to the leader or to one direct child of the leader (section 7.2). Else `404`. On success the pair goes into the cache of the connection. The lookup runs on a blocking thread, at most `LOOKUP_LIMIT`, and changes nothing. The learn step runs after it, outside that thread, only when the request is still in its limit, its token is live and the slot still holds the process of the check (review of PR #597, P3-1). A lookup that passed its limit thus learns nothing, also when its thread ends later. A refusal where no candidate holds the socket needs one more lookup for its class (section 7.5: the read of each process for the first one of a phase, the tree of the member for each later one), with the same limit.
 6. The checks of today: `Host`, no `Origin`, `POST`, then the member slot (`MAX_MEMBER_REQUESTS`).
 
-**What a copied token can do to the member.** It cannot get a request through. After the bind, its lookup ends in microseconds with `404` and its connection closes, so it holds a place only for that time. It can still delay or stop the member: with many parallel connections it can keep the places full, so that a new connection of the real CLI waits up to `BIND_WAIT` and then gets `404`. At a start, the start check then fails; after the seal, a tool call fails, and the member gets the warning of the class "unknown" (section 7.5). A restart of the member gives a new token, which the copy does not have. Availability against a holder of a token is not a goal (section 1); the refusal is safe (fail closed). S1 records the largest number of parallel new connections of each CLI at its start, and issue 4 sets `MAX_PEER_PENDING` above it.
+**What a copied token can do to the member.** It cannot get a request through. After the bind, its lookup ends in microseconds with `404` and its connection closes, so it holds a place only for that time. It can still delay or stop the member: with many parallel connections it can keep the places full, so that a new connection of the real CLI waits up to `BIND_WAIT` and then gets `404`. At a start, the start check then fails; after the seal, a tool call fails, and the member gets the warning of the class "unknown" (section 7.5). The refusals of the copy itself come first, with the class "other", but they do not use up the report of the class "unknown": the bus reports each class one time (section 7.5). A restart of the member gives a new token, which the copy does not have. Availability against a holder of a token is not a goal (section 1); the refusal is safe (fail closed). S1 records the largest number of parallel new connections of each CLI at its start, and issue 4 sets `MAX_PEER_PENDING` above it.
 
 The cache key is the pair (connection, bound process identity), not the member. So a proof never outlives its bind: a new bind (a new token, the #490 retry, a new app-server after a route change) needs a new lookup. A connection can carry requests of more than one member (the app-server of Codex can use one connection for two threads [not tested]); two members with the same bound process share one cache entry, which is correct because the check is about the process.
 
@@ -293,12 +293,17 @@ One lookup for each new pair of connection and bound process. A CLI keeps its co
 ### 7.5 What the user and the log see
 
 - A refused request with a valid token gets `404` with no body, as an unknown token. The caller learns nothing more.
-- The bus writes one warning for each token at the first refusal: the member ID and the kind (`not_bound`, `gone`, `other_process`, `unknown`). No token, no address, no pid of another process.
-- The bus classifies the owner of each refused connection, only for the messages below, never for access (`RefusedOwner`):
+- The bus reports only the first refusal of each token, bound record, phase (before the seal, after the seal) and class: one warning (the member ID, the kind `not_bound`, `gone`, `other_process` or `unknown`, the class and the phase) and one `PeerRefused`. So it sends at most three reports for each token, record and phase, one for each class. No token, no address, no pid of another process. Each later refusal of the same token, record, phase and class still gets `404`, but it writes only a debug line and sends no event (review of PR #597, P2-1, and review round 2, P1-1). A report of one class never hides the first report of another class: a copy of the token that the bus refuses first (class "other") does not hide a later refusal of the CLI itself (class "in the tree" or "unknown"). A new bind (the #490 retry) is a new record, with its own reports. A refusal of a record that the slot no longer holds (a late answer for the old process after a new bind) is not reported.
+- The bus classifies the owner of a refused connection, only for the messages below, never for access (`RefusedOwner`). A refusal at the wait for a place or for the bind, of a process that is gone, or of a lookup error has its class with no more read. When no candidate holds the socket:
+  - the first such refusal of each token, record and phase reads each process that the app can read (`platform::all_processes`) and looks up the owner among them, for the class;
+  - each later one looks up the owner only among the leader, the bound identity and their descendants that are not candidates: it reads the children of each process of that tree (at most `MAX_TREE_PROCESSES`, 256), not each process of the system. An owner there is "in the tree" (the report of that class and the mark); a lookup error or the time limit is "unknown"; no owner there gives no class, no report and no mark. After the report "in the tree" of the phase the bus does not look in the tree again: that lookup can change nothing;
+  - the cost of a refused request thus stays bounded, also for a loop of requests with a copy of a token: one lookup of the candidates, at most one lookup of the tree of the member, and, while the record learns (before the first learn and before the seal), one read of the process table for the candidates (`read_owner`). Requests in the learn phase are bounded too: at most `MAX_PEER_PENDING` (4) of one token are in the peer steps at a time, each with at most `BIND_WAIT` for the place and the bind and `LOOKUP_LIMIT` for each lookup, and the phase ends at the seal, at the end of the start check. The read of each process for the class comes once for each token, record and phase.
+
+  The classes:
   - **in the tree** (`InTree`): the lookup found the owner, and it is the bound identity, a descendant of it, or a descendant of the leader. That is a process of the member's own CLI or of its commands. The copy of another agent cannot be in this class (on Windows only with the access of limit 6.3 point 1);
   - **unknown** (`Unknown`): no lookup result: the wait for a place or for the bind ended, the lookup failed or passed `LOOKUP_LIMIT`, or more than one process holds the socket. That can be the CLI itself. A holder of a copy that fills the waiting places can also cause this class (the availability case below);
   - **other** (`Other`): the lookup found an owner outside the tree. That is a copy in another process.
-- The bus tells the supervisor (`BusEvent::PeerRefused`, new) with `try_send` on a bounded channel, and drops the event when the channel is full: the bus never waits for the supervisor, as the hub never does. For a refusal of the class "in the tree" or "unknown", the bus also marks the bind slot of the token (`BusPeer::mark_refused`, new). A refusal of the class "other" does not mark it. A new bind clears the mark.
+- The bus tells the supervisor (`BusEvent::PeerRefused`, new) with `try_send` on a bounded channel, and drops the event when the channel is full: the bus never waits for the supervisor, as the hub never does. For a refusal of the class "in the tree" or "unknown", the bus also marks the bind slot of the token (`BusPeer::mark_refused`, new). A refusal of the class "other" does not mark it. A refusal with no class (no process of the tree holds the socket, above) does not mark it. The bus marks the slot only while the slot still holds the process of the check, so a late refusal of the old process after a new bind (the #490 retry) does not mark the slot of the new process (review of PR #597, P3-1). A new bind clears the mark.
 - **A refusal never changes the state of a member directly, also of the moderator.** No `PeerRefused` changes the state of a member. A copy of a token in another process cannot change the connection of the CLI itself, so it cannot make the CLI report a failure. The one indirect effect: a holder of a token can fill the waiting places, so that a new connection of the real CLI is refused (section 7.1). That is availability, which is not a goal of R1 (section 1). A restart of the member gives a new token.
 - **The member error comes only from a check of the driver:** a start check, or the check of each Claude `system/init` (it finds the bus missing). When such a check reports the bus as lost and the slot has the mark, the driver puts the cause in the message of the error (proposed): "The app could not confirm that the bus connection comes from the CLI of this agent. This can happen with a CLI that starts through another program, with security software that sends local connections through its own process, or with a proxy setting of the system. Install the native build of the CLI, or allow local connections of the app, and start the agent again." For a start check, this is the `message` of `StartCheck::BusConnection`. With no mark, the error keeps the text of today. The docs page of known limits gets one line with the same text.
   - **At a start (before the seal):** the CLI's start connection is refused, the CLI reports the bus as `failed`, the start check fails, and the error names the cause. For Codex this also holds for a later thread on a sealed app-server: its start check fails with the same text.
@@ -438,10 +443,12 @@ impl BusPeer {
     pub fn bind(&self, process: Arc<PeerProcess>) -> DriverResult<()>;
     /// The bound process, if any.
     pub fn bound(&self) -> Option<Arc<PeerProcess>>;
-    /// Waits at most `limit` (tokio time) for a bind. The bus calls it.
-    /// `None` when no bind came in that time. A limit too large for the
-    /// clock waits with no deadline.
-    pub async fn wait_bound(&self, limit: Duration) -> Option<Arc<PeerProcess>>;
+    /// Waits until `deadline` (tokio time) at the latest for a bind. The bus
+    /// calls it with one deadline for the wait for a place and the wait for
+    /// the bind together (section 7.1, step 3; issue #563 changed the
+    /// `limit` of #562 to a deadline, so no wait with no limit exists).
+    /// `None` when no bind came before the deadline.
+    pub async fn wait_bound(&self, deadline: tokio::time::Instant) -> Option<Arc<PeerProcess>>;
     /// New (#431): the bus refused a connection of the class "in the tree"
     /// or "unknown" for this token (section 7.5). The bus calls it.
     pub fn mark_refused(&self);
@@ -499,6 +506,11 @@ impl BusServer {
     /// Unchanged signature: uses the OS lookup when `platform::PEER_CHECK_ON`,
     /// else runs no peer check (Windows and Linux in v0.2.0).
     pub async fn start(hub: HubHandle, store: Store) -> Result<Arc<Self>, BusError>;
+    /// New (#563): true when this server runs the peer check.
+    pub fn checks_peers(&self) -> bool;
+    /// New (#563): the channel of `BusEvent`s. `state.rs` calls it once,
+    /// before the supervisor starts; the bus uses `try_send` only.
+    pub fn send_events_to(&self, events: mpsc::Sender<BusEvent>);
     /// New (#431): with another lookup, and always with the peer check (on
     /// each CI system). Tests only.
     #[cfg(any(test, feature = "test-support"))]
@@ -516,6 +528,24 @@ pub enum PeerRefusal { NotBound, Gone, OtherProcess, Unknown }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefusedOwner { InTree, Unknown, Other }
 
+// bus_mcp/mod.rs (#563)
+pub enum BusEvent {
+    PeerRefused { member: MemberId, reason: PeerRefusal, owner: RefusedOwner, before_seal: bool },
+}
+/// The capacity of the channel of `BusEvent`s that `state.rs` makes.
+pub const BUS_EVENT_CAPACITY: usize = 64;
+/// The cause and the next step of section 7.5.
+pub const PEER_REFUSED_CAUSE: &str = "The app could not confirm ...";
+/// `message` with the cause when `refused`; else `message` as it is.
+pub fn with_peer_cause(message: String, refused: bool) -> String;
+
+// supervisor/manager.rs (#563)
+/// `spawn_supervisor_with`, and the manager reads the `BusEvent`s.
+pub fn spawn_supervisor_with_bus_events(
+    rx: mpsc::UnboundedReceiver<SupervisorCommand>, deps: SupervisorDeps,
+    options: SupervisorOptions, bus_events: mpsc::Receiver<BusEvent>,
+) -> JoinHandle<()>;
+
 // bus_mcp/tokens.rs
 // `Entry` keeps `Arc<BusPeer>` next to the hash. `resolve` returns the
 // `MemberRef` and the slot. `issue` makes the slot and puts it in the `BusUrl`.
@@ -523,7 +553,7 @@ pub enum RefusedOwner { InTree, Unknown, Other }
 // `resolve_url` (and so `BusServer::resolve`) keeps `Option<MemberRef>`.
 ```
 
-`BusEvent::PeerRefused { member: MemberId, reason: PeerRefusal, owner: RefusedOwner, before_seal: bool }` (new) goes to the supervisor manager through one bounded channel that `state.rs` makes; the bus uses `try_send` only. In v0.2.0 the supervisor writes one log line for it, and shows the member warning of issue 8 for the classes "in the tree" and "unknown" after the seal; the class "other" can wait (issue 8b). No `PeerRefused` changes the state of a member (section 7.5). No new Tauri command and no new Tauri event: the member error of a failed start uses the existing path of `StartCheck` errors. No migration.
+`BusEvent::PeerRefused { member: MemberId, reason: PeerRefusal, owner: RefusedOwner, before_seal: bool }` (new) goes to the supervisor manager through one bounded channel that `state.rs` makes; the bus uses `try_send` only. The bus sends at most one `PeerRefused` for each token, bound record, phase and class (section 7.5), so for each token and record the supervisor gets at most three before the seal and three after it, one for each class. Issue 8 shows the warning at the first of them after the seal with the class "in the tree" or "unknown", so a report of the class "other" never hides it. In v0.2.0 the supervisor writes one log line for it, and shows the member warning of issue 8 for the classes "in the tree" and "unknown" after the seal; the class "other" can wait (issue 8b). No `PeerRefused` changes the state of a member (section 7.5). No new Tauri command and no new Tauri event: the member error of a failed start uses the existing path of `StartCheck` errors. No migration.
 
 ### 9.4 Drivers
 
@@ -532,7 +562,7 @@ pub enum RefusedOwner { InTree, Unknown, Other }
 - Both: when a check of the driver reports the bus as lost and `cfg.bus_url.peer().refused()` is true, the error holds the cause and the next step of section 7.5 (for a start check, in the `message` of `StartCheck::BusConnection`).
 - Both, on each system: the binds and R3. On Windows and Linux in v0.2.0 the binds have no effect, because the bus runs no peer check there.
 - Both: `NO_PROXY` and `no_proxy` in `extra_env` (R3; for Claude Code the agent launch builds `extra_env` in `drivers/claude/launch.rs`), with one shared helper in `drivers/mod.rs` (new: `fn loopback_no_proxy(env: &AgentEnv) -> Vec<(String, String)>`; one entry on Windows, two elsewhere).
-- `drivers/fake.rs`: binds `PeerProcess::own_process()` at `start` and `resume`, with the same `cfg` as that function.
+- `drivers/fake.rs`: binds one shared, sealed record of the test process (`fake::test_process_peer`, from `PeerProcess::own_process()`) at `start` and `resume`, with the same `cfg` as that function. One shared record, because a slot refuses a second record of a live process (issue #563).
 
 ### 9.5 Rules that change
 
@@ -604,7 +634,7 @@ Bus (`bus_mcp/server.rs` tests, with a fake `PeerLookup`):
 - The cache: one lookup for each pair of connection and bound identity; a new bind on the same connection needs a new lookup; two app-servers (two `PeerProcess`) never share a proof.
 - A revoke, then a request on an open connection that was proven: `404`.
 - `bind` of a second process while the first leader is alive: refused, and the first holds; after the first leader is gone, or reused (the same pid with another start time): accepted.
-- The warning comes one time for each token. A full event channel drops `PeerRefused` and the request still gets its answer at once.
+- The warning and `PeerRefused` come one time for each token, bound record, phase and class: many refusals of each class give one of each for each class before the seal and after it, and only the first refusal of a phase with no candidate reads each process for its class. A report of the class "other" first does not hide a later report of "unknown" (a lookup error after the seal) or of "in the tree" (a child of the bound process after the seal, a grandchild of the leader before it, with the mark, so that the failed start names the cause). A full event channel drops `PeerRefused` and the request still gets its answer at once.
 - The property test of the bus connections (`docs/design.md`, section 5.1) keeps its rules with the peer check on.
 
 Platform (`process/platform/*` tests; in v0.2.0 the macOS form, and on the other systems the `Unsupported` answer):

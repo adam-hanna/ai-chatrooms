@@ -21,6 +21,11 @@ use crate::phone::PhoneError;
 /// The most characters of a path in a prompt.
 pub const MAX_PATH_CHARS: usize = 120;
 
+/// The most characters of the words of "Always allow" in a prompt, so that
+/// the agent and the room name stay in the visible part of the prompt. A
+/// longer rule gets no prompt: the user does it at the computer.
+pub const MAX_RULE_CHARS: usize = 160;
+
 /// The reads that a prompt text needs, from the computer.
 pub trait Reads: Send + Sync {
     /// The answer of the read command `command` with `args`.
@@ -45,13 +50,29 @@ fn name(raw: &str) -> String {
     pairing::clean_name(raw).unwrap_or_else(|| "?".to_owned())
 }
 
+/// The filter of [`pairing::clean_name`] for a longer text: no control
+/// character, no format character (the marks that change the direction of
+/// a text, the zero-width space) and no line or paragraph separator. Other
+/// space characters become a plain space.
+fn clean_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut one = [0_u8; 4];
+    for c in raw.chars() {
+        if c == ' ' {
+            out.push(' ');
+        } else if c.is_whitespace() {
+            if !c.is_control() && c != '\u{2028}' && c != '\u{2029}' {
+                out.push(' ');
+            }
+        } else if pairing::clean_name(c.encode_utf8(&mut one)).is_some() {
+            out.push(c);
+        }
+    }
+    out.trim().to_owned()
+}
+
 fn path(raw: &str) -> String {
-    let clean: String = raw
-        .chars()
-        .filter(|c| !c.is_control())
-        .collect::<String>()
-        .trim()
-        .to_owned();
+    let clean = clean_text(raw);
     let count = clean.chars().count();
     if count <= MAX_PATH_CHARS {
         return clean;
@@ -123,14 +144,16 @@ fn choice_words(choice: &Value) -> Option<String> {
         if words.is_empty() {
             return None;
         }
-        let text: String = words
-            .join(" ")
-            .chars()
-            .filter(|c| !c.is_control())
-            .collect();
+        let text = clean_text(&words.join(" "));
+        if text.is_empty() {
+            return None;
+        }
         parts.push(format!("\"{text}\""));
     }
-    (!parts.is_empty()).then(|| parts.join(" and "))
+    // The exact words or no prompt: a rule that is too long for the
+    // prompt is done at the computer (NO_TEXT), never shown cut.
+    let all = parts.join(" and ");
+    (!parts.is_empty() && all.chars().count() <= MAX_RULE_CHARS).then_some(all)
 }
 
 async fn always_allow(
@@ -570,5 +593,31 @@ mod tests {
         );
         let long = format!("/{}", "a".repeat(300));
         assert_eq!(path(&long).chars().count(), MAX_PATH_CHARS);
+    }
+
+    #[test]
+    fn paths_and_rule_words_lose_format_characters() {
+        let raw = "/work/safe\u{202e}cod.evil\u{202c}/x\u{200b}y\u{2028}z\u{a0}w";
+        assert_eq!(path(raw), "/work/safecod.evil/xyz w");
+        assert_eq!(clean_text(" a\tb\u{2066}c "), "abc");
+        let choice = json!({ "starts": [["git", "push\u{202e}"], ["ls"]] });
+        assert_eq!(
+            choice_words(&choice).as_deref(),
+            Some("\"git push\" and \"ls\"")
+        );
+    }
+
+    #[test]
+    fn a_rule_too_long_for_the_prompt_gets_no_prompt() {
+        let words: Vec<String> = (0..60).map(|n| format!("w{n}")).collect();
+        let choice = json!({ "starts": [words] });
+        assert_eq!(choice_words(&choice), None);
+        let short = json!({ "starts": [["a".repeat(MAX_RULE_CHARS - 2)]] });
+        assert!(
+            choice_words(&short).is_some(),
+            "the limit counts the quotes"
+        );
+        let over = json!({ "starts": [["a".repeat(MAX_RULE_CHARS - 1)]] });
+        assert_eq!(choice_words(&over), None);
     }
 }

@@ -931,7 +931,7 @@ What issue 1.3 built (the contract for issues 2.1, 2.2 and 3.x):
 
 ## 12. What the phone does with no connection
 
-The phone shows the last state in memory with a line at the top: "No connection. Trying again…" or the sentence of the reason. Each action is off. The text of the composer stays. After an end of the app, nothing is left to show, because the phone stores no content (R2). The screenshot of the app in the app switcher is hidden while the app lock is on.
+The phone shows the last state in memory with a line at the top: "No connection. Trying again…" or the sentence of the reason. Each action is off. The text of the composer stays. After an end of the app, nothing is left to show, because the phone stores no content (R2). The screenshot of the app in the app switcher is hidden while the app lock is on. Issue 3.1 builds it in two parts. On Android the window gets the flag `FLAG_SECURE` while the app lock is on (`mobile/src-tauri/src/screen.rs`, through the JNI handle of Tauri, with no `unsafe`); Android then also allows no screenshot of the app. On each system the phone Rust sends `phone://cover` (`{ "cover": true }`) to the UI before anything else when the app goes to the background, and `{ "cover": false }` after the lock screen when it comes back; the UI shows a plain cover over each screen. iOS has no flag such as `FLAG_SECURE`, and a native cover view needs `unsafe` code (section 24).
 
 ## 13. The life of the desktop app
 
@@ -1051,6 +1051,11 @@ The phone asks for Face ID, fingerprint or the PIN of the phone before it sends 
 The limit: the biometric plugin gives only success or failure. So the proof is as good as the phone app that asks. It protects a phone that somebody else holds while it is open. It does not protect against a changed phone app: a paired phone has the rights of the user. A later version can use a key on the phone that needs the proof of the user for each use, and the core can then check a signature (section 24, "open"). A phone with no lock at all cannot do these actions, and the sentence tells why.
 
 **App lock.** On by default: after 5 minutes in the background the app asks for the same proof. While it is locked, the Rust of the phone refuses each command and sends no content to the webview. The user can turn it off in "This phone", and this also needs the proof.
+
+Issue 3.1 adds two rules, so that no answer of the OS leaves the app with no way out:
+
+- The answer "no screen lock" of the prompt (`passcodeNotSet`) unlocks, as `vibe-code` does. On Android the status of the biometric plugin never says "no lock" (it asks only for a fingerprint), so only the prompt tells it. To remove the screen lock a person must know it, so this is the rule of the start ("a phone with no lock does not lock"). Each risky action stays refused on such a phone.
+- "Start again on this phone" works also while the app is locked (a prompt that never shows, a key store that lost its key). It gives nothing of the computer: it removes the key, the list and the settings of the phone. After it nothing is left to protect, so the app unlocks.
 
 ### 16.2 "Always allow" (#499)
 
@@ -1323,6 +1328,12 @@ Not verified:
 - The version 0.1.8 of `num_threads` on iOS (section 20.1).
 - The types of #499 are in `docs/design-always-allow.md`, section 8, and the types of #500 in `docs/design-m3.md`, section 19. Both merged after this design was written (#514, #516). Section 16 says what this design needs from them. The names of the update commands are known (section 5.2).
 - The times of section 20.3 for this repository: they come from `vibe-code`.
+- Issue 3.1, not built, and the reason:
+  - iOS: no cover view of its own over the app switcher snapshot (section 12). iOS has no flag such as `FLAG_SECURE`; a native view needs Objective-C or Swift through `unsafe` code, which `AGENTS.md` allows only in `process/platform/`. The UI cover of `phone://cover` is the only part. iOS takes its snapshot after "did enter background", and the phone sends the cover at "will resign active", but a person must check on an iPhone that the snapshot shows the cover (section 21.4).
+  - iOS: no camera scan of the pairing code in `v0.2.0` (decision of the orchestrator, 30 December 2026). The barcode plugin has no Rust API, and its Swift class loads only through `tauri::ios_plugin_binding!`, which expands `unsafe` code into the crate (`unsafe_code = "forbid"` does not report code from a macro of another crate). The user types the code. A follow-up issue asks the owner.
+  - iOS: the files of the phone (the list of computers, `phone.json`) are not excluded from the iCloud backup (section 20.1). The mark needs `unsafe` code. Keeping the list in the Keychain instead is not a small change: the client of the shared crate (`begin_pairing`, `Challenged::finish`) writes the list as a file through `PairedList`. The key itself is in the Keychain with "this device only". A follow-up before the iPhone leaves "experimental".
+  - The rule "no notice for the room that is open in front" compares room names: the frame `Notice` has no room ID. Two rooms with the same name hide the notices of each other while one is open.
+- Issue 3.1, not verified on a phone: `FLAG_SECURE` through JNI; the cover in the snapshot of iOS; the events `Suspended`, `Resumed` and `Focused` on iOS (the phone takes `Focused(true)` as "back in front", because iOS gives no `Resumed` after a system sheet); the key store of Android after a lost Keystore key (the phone removes the store with `Store::delete` of `android-native-keyring-store` 2.0.0 and makes a new one); the answer `passcodeNotSet` of each system.
 
 Open, with no block for the first version: mDNS, an Android service for notifications, an export on the phone, a tablet layout, compression, a key on the phone that needs the proof of the user for each use, so that the core checks a signature and not only a confirmation (section 16.1).
 

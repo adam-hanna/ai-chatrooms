@@ -14,17 +14,19 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use aichatrooms_phone::device::{DeviceLock, NO_DEVICE_LOCK, Proof, ScriptedDevice};
+use aichatrooms_phone::device::{Device, DeviceLock, NO_DEVICE_LOCK, Proof, ScriptedDevice};
 use aichatrooms_phone::lock::LOCKED;
 use aichatrooms_phone::notices::RecordingNotifier;
-use aichatrooms_phone::phone::{NOT_CONFIRMED, Parts, Phone, PhoneError};
+use aichatrooms_phone::phone::{
+    COMPUTER_CHANGED, LOCKED_AFTER_CHANGE, NOT_CONFIRMED, Parts, Phone, PhoneError,
+};
 use aichatrooms_phone::plog::LogBuffer;
 use aichatrooms_phone::settings::{self, Patch};
 use aichatrooms_phone::standin::{self, Answer, StandIn};
 use aichatrooms_phone::ui::{self, RecordingUi};
 use aichatrooms_remote::client::{Clock, OUTCOME_UNKNOWN, SystemClock};
 use aichatrooms_remote::hex;
-use aichatrooms_remote::identity::{self, Entry, MemoryStore};
+use aichatrooms_remote::identity::{self, Entry, KeyStore, MemoryStore, StoreError, StoreFault};
 use aichatrooms_remote::paired::{ComputerEntry, PairedList};
 use aichatrooms_remote::surface;
 use aichatrooms_remote::view::LinkState;
@@ -252,7 +254,6 @@ async fn while_locked_no_command_leaves_the_phone() {
         Err(locked.clone())
     );
     assert_eq!(rig.phone.turn_off().await, Err(locked.clone()));
-    assert_eq!(rig.phone.start_again().await, Err(locked.clone()));
     assert_eq!(rig.phone.set_lock(false).await, Err(locked.clone()));
     assert_eq!(
         rig.phone.apply_settings(&Patch::default()),
@@ -878,7 +879,7 @@ async fn no_room_content_goes_to_the_disk_of_the_phone() {
 #[tokio::test]
 async fn the_key_file_of_a_debug_build_holds_only_the_key() {
     let dir = tempfile::tempdir().unwrap();
-    let store = aichatrooms_phone::keys::app_store(dir.path()).unwrap();
+    let store = aichatrooms_phone::keys::app_store(dir.path());
     identity::load_or_make_device_key(&*store).unwrap();
     let written = files(dir.path());
     assert_eq!(written.len(), 1);
@@ -927,4 +928,537 @@ async fn the_mock_computer_answers_the_reads_and_refuses_changes() {
             .len(),
         1
     );
+}
+
+// ---------------------------------------------------------------------------
+// Fix round 1 of the review of PR #609
+
+/// Parts of a phone with the computer of `rig`-like tests, but with any
+/// device and key store.
+async fn start_with(
+    dir: &Path,
+    keys: Arc<dyn KeyStore>,
+    device: Arc<dyn Device>,
+    ui: Arc<RecordingUi>,
+    computer: &StandIn,
+) -> Arc<Phone> {
+    Phone::start(Parts {
+        data_dir: dir.to_path_buf(),
+        keys,
+        device,
+        notifier: Arc::new(RecordingNotifier::default()),
+        ui,
+        networks: Arc::new(computer.clone()),
+        clock: Arc::new(SystemClock),
+        app_version: env!("CARGO_PKG_VERSION").to_owned(),
+        log: LogBuffer::default(),
+        start_unlocked: false,
+    })
+    .await
+}
+
+/// A computer whose answer to `command` waits until the test sends one
+/// message on the sender.
+fn computer_that_waits(command: &'static str) -> (StandIn, std::sync::mpsc::Sender<()>) {
+    let computer = StandIn::new(COMPUTER, "Desk", env!("CARGO_PKG_VERSION"));
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let wait = std::sync::Mutex::new(wait);
+    let rest = computer_answers();
+    computer.answer_with(Arc::new(move |call: &Call| {
+        if call.command == command {
+            let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(10));
+        }
+        rest(call)
+    }));
+    (computer, release)
+}
+
+async fn paired_rig_with(
+    computer: StandIn,
+    device: Arc<dyn Device>,
+) -> (TempDir, Arc<Phone>, Arc<RecordingUi>, StandIn) {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = Arc::new(MemoryStore::new());
+    let (key, _) = identity::load_or_make_device_key(&*keys).unwrap();
+    computer.pair_device(standin::public_key(&key));
+    PairedList::in_dir(dir.path())
+        .add(ComputerEntry {
+            key: hex::encode(&COMPUTER),
+            relay: Some(standin::RELAY.to_owned()),
+            computer_name: Some("Desk".to_owned()),
+            name: None,
+            paired_at: 1,
+            last_seen: None,
+        })
+        .unwrap();
+    std::fs::write(dir.path().join(settings::FILE), r#"{"lock":false}"#).unwrap();
+    let ui = Arc::new(RecordingUi::default());
+    let phone = start_with(dir.path(), keys, device, ui.clone(), &computer).await;
+    let seen = ui.clone();
+    until("the Welcome", || {
+        seen.names().contains(&ui::CORE_RESYNC.to_owned())
+    })
+    .await;
+    (dir, phone, ui, computer)
+}
+
+/// P1-1: a read that starts before the lock and answers after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_that_comes_after_the_lock_never_reaches_the_webview() {
+    let (computer, release) = computer_that_waits("read_messages");
+    let device = Arc::new(ScriptedDevice::new(DeviceLock::Set, []));
+    let (_dir, phone, ui, computer) = paired_rig_with(computer, device).await;
+    let caller = phone.clone();
+    let read = tokio::spawn(async move {
+        caller
+            .remote_call("read_messages", json!({ "roomId": "r1" }))
+            .await
+    });
+    let at = computer.clone();
+    until("the read at the computer", || {
+        at.calls()
+            .iter()
+            .any(|call| call.command == "read_messages")
+    })
+    .await;
+    phone.lock_now().await;
+    ui.clear();
+    release.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), read)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result, Err(PhoneError::unavailable(LOCKED)));
+    settle().await;
+    assert!(ui.events().is_empty(), "{:?}", ui.events());
+}
+
+/// P1-1: a change whose answer comes after the lock: it was sent, and its
+/// answer is dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_whose_answer_comes_after_the_lock_says_it_was_sent() {
+    let (computer, release) = computer_that_waits("post_message");
+    let device = Arc::new(ScriptedDevice::new(DeviceLock::Set, []));
+    let (_dir, phone, _ui, computer) = paired_rig_with(computer, device).await;
+    let caller = phone.clone();
+    let post = tokio::spawn(async move {
+        caller
+            .remote_call("post_message", json!({ "roomId": "r1", "draft": {} }))
+            .await
+    });
+    let at = computer.clone();
+    until("the post at the computer", || {
+        at.calls().iter().any(|call| call.command == "post_message")
+    })
+    .await;
+    phone.lock_now().await;
+    release.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), post)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result, Err(PhoneError::unavailable(LOCKED_AFTER_CHANGE)));
+}
+
+/// A device whose prompt waits until the test answers it.
+struct WaitingDevice {
+    prompts: std::sync::Mutex<Vec<String>>,
+    answers: std::sync::Mutex<std::sync::mpsc::Receiver<Proof>>,
+}
+
+impl Device for WaitingDevice {
+    fn confirm(&self, text: &str) -> Proof {
+        self.prompts.lock().unwrap().push(text.to_owned());
+        self.answers
+            .lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or(Proof::Refused)
+    }
+
+    fn lock_state(&self) -> DeviceLock {
+        DeviceLock::Set
+    }
+}
+
+fn waiting_device() -> (Arc<WaitingDevice>, std::sync::mpsc::Sender<Proof>) {
+    let (answer, answers) = std::sync::mpsc::channel();
+    (
+        Arc::new(WaitingDevice {
+            prompts: std::sync::Mutex::new(Vec::new()),
+            answers: std::sync::Mutex::new(answers),
+        }),
+        answer,
+    )
+}
+
+/// P1-1: the app locks while the prompt shows: the proof that comes after
+/// the lock sends nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lock_during_the_prompt_sends_nothing() {
+    let computer = StandIn::new(COMPUTER, "Desk", env!("CARGO_PKG_VERSION"));
+    computer.answer_with(computer_answers());
+    let (device, answer) = waiting_device();
+    let (_dir, phone, _ui, computer) = paired_rig_with(computer, device.clone()).await;
+    let caller = phone.clone();
+    let delete = tokio::spawn(async move {
+        caller
+            .remote_call("delete_room", json!({ "roomId": "r1" }))
+            .await
+    });
+    let shown = device.clone();
+    until("the prompt", || !shown.prompts.lock().unwrap().is_empty()).await;
+    phone.lock_now().await;
+    answer.send(Proof::Given).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), delete)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result, Err(PhoneError::unavailable(LOCKED)));
+    settle().await;
+    assert!(
+        !computer
+            .calls()
+            .iter()
+            .any(|call| call.command == "delete_room"),
+        "the risky call left the phone after the lock"
+    );
+}
+
+/// P3-2: the open computer changes while the prompt shows: nothing goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_switch_of_the_computer_during_the_prompt_sends_nothing() {
+    let computer = StandIn::new(COMPUTER, "Desk", env!("CARGO_PKG_VERSION"));
+    computer.answer_with(computer_answers());
+    let (device, answer) = waiting_device();
+    let (_dir, phone, _ui, computer) = paired_rig_with(computer, device.clone()).await;
+    let caller = phone.clone();
+    let delete = tokio::spawn(async move {
+        caller
+            .remote_call("delete_room", json!({ "roomId": "r1" }))
+            .await
+    });
+    let shown = device.clone();
+    until("the prompt", || !shown.prompts.lock().unwrap().is_empty()).await;
+    phone.open_from_ui(&hex::encode(&COMPUTER)).await.unwrap();
+    answer.send(Proof::Given).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), delete)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result, Err(PhoneError::unavailable(COMPUTER_CHANGED)));
+    settle().await;
+    assert!(
+        !computer
+            .calls()
+            .iter()
+            .any(|call| call.command == "delete_room")
+    );
+}
+
+/// P1-2 and the general rule: for each answer that the status and the
+/// prompt can give, the app never stays with no way out. Either the unlock
+/// works, or "Start again on this phone" works and leaves the app unlocked.
+/// A status that gives an error is `Unknown` (`device::device_lock_of`), and
+/// a cancelled prompt is `Refused`.
+#[tokio::test]
+async fn no_answer_of_the_os_leaves_the_app_with_no_way_out() {
+    let statuses = [DeviceLock::Set, DeviceLock::None, DeviceLock::Unknown];
+    let answers = [
+        Proof::Given,
+        Proof::Refused,
+        Proof::NoDeviceLock,
+        Proof::Failed("the prompt cannot show".into()),
+    ];
+    for status in statuses {
+        for answer in &answers {
+            let dir = tempfile::tempdir().unwrap();
+            let computer = StandIn::new(COMPUTER, "Desk", env!("CARGO_PKG_VERSION"));
+            let device = Arc::new(ScriptedDevice::new(status, vec![answer.clone(); 4]));
+            let ui = Arc::new(RecordingUi::default());
+            let keys = Arc::new(MemoryStore::new());
+            let phone = start_with(dir.path(), keys, device.clone(), ui, &computer).await;
+            let case = format!("{status:?} / {answer:?}");
+            assert_eq!(phone.is_locked(), status != DeviceLock::None, "{case}");
+            let unlocked = phone.unlock().await;
+            let expected =
+                matches!(answer, Proof::Given | Proof::NoDeviceLock) || status == DeviceLock::None;
+            assert_eq!(unlocked, expected, "{case}");
+            assert_eq!(!phone.is_locked(), expected, "{case}");
+            if matches!(answer, Proof::NoDeviceLock) {
+                // No screen lock: each risky action is refused. With a status
+                // that says "a lock" (the cache of iOS), the prompt shows and
+                // says "no lock" again; else no prompt shows.
+                let before = device.prompts().len();
+                assert_eq!(
+                    phone.set_lock(false).await.unwrap_err().message,
+                    NO_DEVICE_LOCK,
+                    "{case}"
+                );
+                if status != DeviceLock::Set {
+                    assert_eq!(device.prompts().len(), before, "{case}");
+                }
+            }
+            if !unlocked {
+                // The way out: "Start again" works while locked.
+                phone.start_again().await.unwrap();
+                assert!(!phone.is_locked(), "{case}");
+                assert!(phone.view().await.key_problem.is_none(), "{case}");
+            }
+        }
+    }
+}
+
+/// P1-2: the Android case. The status says "not enrolled" (Unknown), the
+/// prompt says "no screen lock": the app unlocks, and the next time it comes
+/// back it does not lock again.
+#[tokio::test]
+async fn an_android_phone_with_no_screen_lock_unlocks_and_stays_unlocked() {
+    let clock = aichatrooms_remote::client::testing::ManualClock::new(1_800_000_000_000);
+    let rig = rig(Plan {
+        lock_on: true,
+        device: DeviceLock::Unknown,
+        answers: vec![Proof::NoDeviceLock],
+        clock: clock.clone(),
+        ..Plan::default()
+    })
+    .await;
+    assert!(rig.phone.is_locked());
+    assert!(rig.phone.unlock().await);
+    assert_eq!(rig.phone.view().await.device_lock, DeviceLock::None);
+    rig.phone.suspended().await;
+    clock.advance(Duration::from_secs(10 * 60));
+    rig.phone.resumed().await;
+    assert!(!rig.phone.is_locked(), "nothing to unlock with");
+    // The user sets a screen lock: the status says so, and the lock applies
+    // again.
+    rig.device.set_lock(DeviceLock::Set);
+    rig.device.answer([Proof::Refused]);
+    assert_eq!(
+        rig.phone
+            .remote_call("delete_room", json!({ "roomId": "r1" }))
+            .await
+            .unwrap_err()
+            .message,
+        NOT_CONFIRMED
+    );
+    rig.phone.suspended().await;
+    clock.advance(Duration::from_secs(10 * 60));
+    rig.phone.resumed().await;
+    assert!(rig.phone.is_locked());
+}
+
+/// A key store whose store is lost (Android: the Keystore key is gone):
+/// each read fails until "Start again" removes the store.
+struct LostStore {
+    inner: MemoryStore,
+    lost: std::sync::atomic::AtomicBool,
+}
+
+impl KeyStore for LostStore {
+    fn read(&self, entry: Entry) -> Result<Option<Vec<u8>>, StoreError> {
+        if self.lost.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(StoreError::new(
+                StoreFault::Refused,
+                "the store key is gone",
+            ));
+        }
+        self.inner.read(entry)
+    }
+
+    fn write(&self, entry: Entry, bytes: &[u8]) -> Result<(), StoreError> {
+        if self.lost.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(StoreError::new(
+                StoreFault::Refused,
+                "the store key is gone",
+            ));
+        }
+        self.inner.write(entry, bytes)
+    }
+
+    fn delete(&self, entry: Entry) -> Result<(), StoreError> {
+        self.lost.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.inner.delete(entry)
+    }
+
+    fn name(&self) -> &'static str {
+        "a lost store"
+    }
+}
+
+/// P2-1: the app starts with a lost key store and offers "Start again".
+#[tokio::test]
+async fn a_lost_key_store_starts_the_app_and_start_again_fixes_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let computer = StandIn::new(COMPUTER, "Desk", env!("CARGO_PKG_VERSION"));
+    let keys = Arc::new(LostStore {
+        inner: MemoryStore::new(),
+        lost: std::sync::atomic::AtomicBool::new(true),
+    });
+    // Lock on, and a phone with a lock: the app starts locked.
+    let device = Arc::new(ScriptedDevice::new(DeviceLock::Set, [Proof::Given]));
+    let ui = Arc::new(RecordingUi::default());
+    let phone = start_with(dir.path(), keys.clone(), device, ui, &computer).await;
+    assert!(phone.unlock().await);
+    let problem = phone.view().await.key_problem.unwrap();
+    assert!(problem.contains("Start again on this phone"), "{problem}");
+    assert!(problem.contains("cannot give the key"), "{problem}");
+    phone.start_again().await.unwrap();
+    assert_eq!(phone.view().await.key_problem, None);
+    assert_eq!(keys.inner.get(Entry::DeviceKey).unwrap().len(), 32);
+}
+
+/// P2-2: the cover goes to the UI before anything else when the app goes
+/// away, and the window hides its snapshots while the app lock is on.
+#[tokio::test]
+async fn the_cover_comes_first_and_snapshots_are_hidden_while_the_lock_is_on() {
+    let clock = aichatrooms_remote::client::testing::ManualClock::new(1_800_000_000_000);
+    let rig = rig(Plan {
+        lock_on: true,
+        answers: vec![Proof::Given, Proof::Given, Proof::Given],
+        clock: clock.clone(),
+        ..Plan::default()
+    })
+    .await;
+    assert_eq!(rig.ui.hidden(), vec![true], "hidden from the start");
+    assert!(rig.phone.unlock().await);
+    rig.ui.clear();
+    rig.phone.going_away();
+    assert_eq!(
+        rig.ui.events(),
+        vec![(ui::PHONE_COVER.to_owned(), json!({ "cover": true }))],
+        "the cover is the first and only step before the app is away"
+    );
+    clock.advance(Duration::from_secs(6 * 60));
+    rig.phone.resumed().await;
+    assert_eq!(
+        rig.ui.names(),
+        vec![
+            ui::PHONE_COVER.to_owned(),
+            ui::PHONE_LOCKED.to_owned(),
+            ui::PHONE_COVER.to_owned()
+        ],
+        "the lock screen is there before the cover goes"
+    );
+    assert_eq!(rig.ui.events()[2].1, json!({ "cover": false }));
+    // The lock off: no cover and no hidden snapshots.
+    assert!(rig.phone.unlock().await);
+    rig.phone.set_lock(false).await.unwrap();
+    assert_eq!(rig.ui.hidden(), vec![true, false]);
+    rig.ui.clear();
+    rig.phone.going_away();
+    assert!(rig.ui.events().is_empty());
+    rig.phone.set_lock(true).await.unwrap();
+    assert_eq!(rig.ui.hidden(), vec![true, false, true]);
+}
+
+/// P2-4: a notification centre that does not answer never stops the events.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_notification_that_waits_does_not_stop_the_events() {
+    let rig = rig(Plan::default()).await;
+    rig.connected().await;
+    let release = rig.notifier.hold();
+    rig.computer.push(Push::Notice {
+        seq: 1,
+        kind: "approval".to_owned(),
+        room_name: "Other".to_owned(),
+        member_name: None,
+        count: 1,
+    });
+    rig.computer.push(Push::Event {
+        seq: 2,
+        name: "room://changed".to_owned(),
+        payload: json!({ "id": "r1" }),
+    });
+    let ui = rig.ui.clone();
+    until("the event after the notice", || {
+        ui.names().contains(&"room://changed".to_owned())
+    })
+    .await;
+    assert!(
+        rig.notifier.shown().is_empty(),
+        "the notification still waits"
+    );
+    release.send(()).unwrap();
+    let notifier = rig.notifier.clone();
+    until("the notification", || !notifier.shown().is_empty()).await;
+    // The question about notifications comes at a moment with the user (the
+    // start of an unlocked app), never in the pump.
+    assert_eq!(rig.notifier.asked(), 1);
+}
+
+/// "Start again" removes each file that the phone wrote.
+#[tokio::test]
+async fn start_again_leaves_no_file_of_before() {
+    let rig = rig(Plan::default()).await;
+    rig.connected().await;
+    std::fs::write(rig.dir.path().join("paired-computers.json.new"), "{}").unwrap();
+    rig.phone.start_again().await.unwrap();
+    let left: Vec<String> = files(rig.dir.path())
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// P1-1: the app locks while the prompt text is read from the computer: no
+/// prompt shows, and nothing is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lock_during_the_read_of_the_prompt_text_shows_no_prompt() {
+    let (computer, release) = computer_that_waits("get_room");
+    let device = Arc::new(ScriptedDevice::new(DeviceLock::Set, [Proof::Given]));
+    let (_dir, phone, _ui, computer) = paired_rig_with(computer, device.clone()).await;
+    let caller = phone.clone();
+    let delete = tokio::spawn(async move {
+        caller
+            .remote_call("delete_room", json!({ "roomId": "r1" }))
+            .await
+    });
+    let at = computer.clone();
+    until("the read of the room name", || {
+        at.calls().iter().any(|call| call.command == "get_room")
+    })
+    .await;
+    phone.lock_now().await;
+    release.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), delete)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result, Err(PhoneError::unavailable(LOCKED)));
+    assert!(
+        device.prompts().is_empty(),
+        "a prompt with names over a locked app"
+    );
+    assert!(
+        !computer
+            .calls()
+            .iter()
+            .any(|call| call.command == "delete_room")
+    );
+}
+
+/// P1-1: the app locks while the view waits for the state: the view holds
+/// only the lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lock_during_the_view_gives_the_locked_view() {
+    let rig = rig(Plan::default()).await;
+    rig.connected().await;
+    let held = rig.phone.hold_state_for_test().await;
+    let viewer = rig.phone.clone();
+    let view = tokio::spawn(async move { viewer.view().await });
+    settle().await;
+    let locker = rig.phone.clone();
+    let lock = tokio::spawn(async move { locker.lock_now().await });
+    let phone = rig.phone.clone();
+    until("the lock", || phone.is_locked()).await;
+    drop(held);
+    let view = tokio::time::timeout(Duration::from_secs(10), view)
+        .await
+        .unwrap()
+        .unwrap();
+    lock.await.unwrap();
+    assert!(view.locked);
+    assert!(view.computers.is_empty());
+    assert_eq!(view.settings, None);
 }

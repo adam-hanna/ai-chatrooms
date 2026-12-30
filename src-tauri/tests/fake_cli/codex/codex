@@ -230,6 +230,8 @@ if [ -r "/proc/$$/winpid" ]; then
 fi
 printf '%s\n' "$self_pid" >>"$dir/pids"
 printf '%s\n' "$*" >>"$dir/args"
+# #431, R3: the loopback names around a proxy.
+printf '%s %s\n' "${NO_PROXY-<unset>}" "${no_proxy-<unset>}" >"$dir/no_proxy"
 
 account=${FAKE_CODEX_ACCOUNT:-chatgpt}
 servers=${FAKE_CODEX_SERVERS-mail github}
