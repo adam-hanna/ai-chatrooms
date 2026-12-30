@@ -60,8 +60,8 @@
 //! Only after a complete start (`core://ready`, [`super::Store::complete_start`]),
 //! by the rules of [`remove_after_start`]: each partial file, each copy older
 //! than [`KEEP_DAYS`] days, and, at the first complete start after a change
-//! of the version, each copy but the way back (the oldest copy that holds
-//! the state of the last complete start). "Delete" in the settings group
+//! of the version, each copy but the way back (the copy with the state of
+//! the last complete start, chosen by its content: [`way_back`]). "Delete" in the settings group
 //! "Data" and Delete room call [`delete_copies`].
 //!
 //! # Links and names
@@ -71,6 +71,7 @@
 //! partial copy) in `backups/`. No function takes a name or a path from the
 //! UI. A copy holds the room texts: no log line holds a row of it.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use sqlx::SqlitePool;
@@ -494,10 +495,9 @@ pub struct Removed {
 /// 1. Each partial copy and each SQLite side file of a partial copy goes.
 /// 2. Each copy made [`KEEP_DAYS`] days ago or earlier goes.
 /// 3. When `last_started` is not `version` (the first complete start after
-///    a change of the version): the way back is the oldest remaining copy
-///    whose base is `last_started`. It holds the state of the last complete
-///    start. When it exists, each other copy goes. When no copy has that
-///    base, no other copy goes.
+///    a change of the version): [`way_back`] chooses the copy with the
+///    state of the last complete start. When it finds one, each other copy
+///    goes. Else no other copy goes.
 ///
 /// A start that never became complete thus never causes the delete of the
 /// way back to the last version that ran.
@@ -528,26 +528,12 @@ pub(super) async fn remove_after_start(
             None => {}
         }
     }
-    if last_started != Some(version) {
-        kept.sort();
-        let mut way_back = None;
-        for (index, (_, path)) in kept.iter().enumerate() {
-            match base_of(path).await {
-                Ok(base) if base.as_deref() == last_started => {
-                    way_back = Some(index);
-                    break;
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(error = %StepError::Sql(error), "cannot read the base of a database copy");
-                }
-            }
-        }
-        if let Some(way_back) = way_back {
-            for (index, (_, path)) in kept.into_iter().enumerate() {
-                if index != way_back {
-                    gone.push((path, Rule::Older));
-                }
+    if last_started != Some(version)
+        && let Some(way_back) = way_back(&kept, last_started).await
+    {
+        for (index, (_, path)) in kept.into_iter().enumerate() {
+            if index != way_back {
+                gone.push((path, Rule::Older));
             }
         }
     }
@@ -579,10 +565,66 @@ enum Rule {
     Partial,
 }
 
-/// The base of the copy `path`: the key [`LAST_STARTED_KEY`] in the copy
-/// itself, `None` when the copy does not have it. The copy is opened
-/// read-only and `immutable`: no lock, no side file.
-async fn base_of(path: &Path) -> Result<Option<String>, sqlx::Error> {
+/// The index in `copies` (the time in the name and the path of each copy)
+/// of the way back of rule 3 of [`remove_after_start`], or `None` when no
+/// copy may go (section 8.3).
+///
+/// - The candidates are the copies whose base is `last_started`.
+/// - The state of the last complete start is in each candidate: after it,
+///   a start that did not complete only adds migration rows, and the
+///   version `last_started` cannot open a database with a migration that
+///   it does not have. So the way back has the smallest set of applied
+///   migrations, and that set is in the set of each candidate. The code
+///   compares the sets, not the last migration version: migrations can
+///   merge out of timestamp order, so a partly migrated copy can have the
+///   same last version.
+/// - Of the candidates with that set, the newest name time wins (then the
+///   later name). They differ only in the rows that `last_started` (or a
+///   start that did not complete) wrote between them. A clock that moved
+///   back can thus choose an older one of them, but never a partly
+///   migrated copy.
+///
+/// `None` when a copy cannot be read, when no copy is a candidate, or when
+/// no candidate set is in each other candidate set.
+async fn way_back(copies: &[(UnixMillis, PathBuf)], last_started: Option<&str>) -> Option<usize> {
+    let mut candidates: Vec<(usize, BTreeSet<i64>)> = Vec::new();
+    for (index, (_, path)) in copies.iter().enumerate() {
+        match facts_of(path).await {
+            Ok((base, applied)) => {
+                if base.as_deref() == last_started {
+                    candidates.push((index, applied));
+                }
+            }
+            Err(error) => {
+                tracing::warn!(error = %StepError::Sql(error), "cannot read a database copy; no copy goes");
+                return None;
+            }
+        }
+    }
+    let smallest = candidates
+        .iter()
+        .map(|(_, applied)| applied)
+        .min_by_key(|applied| applied.len())?
+        .clone();
+    if !candidates
+        .iter()
+        .all(|(_, applied)| applied.is_superset(&smallest))
+    {
+        tracing::warn!("the database copies have no common state; no copy goes");
+        return None;
+    }
+    candidates
+        .into_iter()
+        .filter(|(_, applied)| *applied == smallest)
+        .map(|(index, _)| index)
+        .max_by(|left, right| copies[*left].cmp(&copies[*right]))
+}
+
+/// The base of the copy `path` (the key [`LAST_STARTED_KEY`] in the copy
+/// itself, `None` when the copy does not have it) and the versions of its
+/// applied migrations. The copy is opened read-only and `immutable`: no
+/// lock, no side file.
+async fn facts_of(path: &Path) -> Result<(Option<String>, BTreeSet<i64>), sqlx::Error> {
     let options = SqliteConnectOptions::new()
         .filename(path)
         .read_only(true)
@@ -593,11 +635,15 @@ async fn base_of(path: &Path) -> Result<Option<String>, sqlx::Error> {
         .bind(LAST_STARTED_KEY)
         .fetch_optional(&mut connection)
         .await;
+    let applied = sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success = 1")
+        .fetch_all(&mut connection)
+        .await;
     // Windows: the file must be closed before a delete.
     let closed = connection.close().await;
     let base = base?;
+    let applied: Vec<i64> = applied?;
     closed?;
-    Ok(base)
+    Ok((base, applied.into_iter().collect()))
 }
 
 /// The name of the copy of `version` made at `at`, or `None` when the
@@ -955,6 +1001,10 @@ mod tests {
     const ADDED_1: i64 = 99_990_101_000_001;
     const ADDED_2: i64 = 99_990_101_000_002;
     const ADDED_3: i64 = 99_990_101_000_003;
+    /// A migration with a version below the last migration of `v0.1.0`: a
+    /// branch that merged out of timestamp order.
+    const LOW: i64 = 20_000_101_000_001;
+    const DAY: i64 = 86_400_000;
 
     /// 29 December 2026, 10:15:30 UTC.
     fn t0() -> UnixMillis {
@@ -1040,6 +1090,26 @@ mod tests {
 
         async fn open(&self, version: &str, migrator: &Migrator) -> crate::error::Result<Store> {
             self.open_with_hook(version, migrator, None).await
+        }
+
+        /// [`Rig::open`] with a clock of its own at `at`: a clock that
+        /// moved back ([`ManualClock::set`] does not go back).
+        async fn open_at(
+            &self,
+            version: &str,
+            migrator: &Migrator,
+            at: UnixMillis,
+        ) -> crate::error::Result<Store> {
+            Store::open_with(
+                &self.database(),
+                Arc::new(ManualClock::new(at)),
+                OpenPlan {
+                    version,
+                    migrator,
+                    copy_hook: None,
+                },
+            )
+            .await
         }
 
         /// A complete start of `version`: open, `complete_start`, close.
@@ -1610,9 +1680,8 @@ mod tests {
         };
         assert_eq!(versions(rig.copies()), ["0.3.0", "0.2.0"], "newest first");
 
-        // Both copies hold the state of the last complete start (0.1.0). The
-        // way back is the oldest one: a later copy can hold the migrations
-        // of a start that did not complete.
+        // Both copies hold the state of the last complete start (0.1.0) with
+        // the same migrations. The way back is the newer one.
         let removed = rig.start("0.3.0", &v010()).await;
         assert_eq!(
             removed,
@@ -1622,7 +1691,7 @@ mod tests {
                 partial: 4
             }
         );
-        assert_eq!(versions(rig.copies()), ["0.2.0"]);
+        assert_eq!(versions(rig.copies()), ["0.3.0"]);
         assert_eq!(rig.backup_names().len(), 1);
     }
 
@@ -1674,17 +1743,24 @@ mod tests {
         assert_eq!(left[0].target_version, "0.3.0");
     }
 
-    /// Rule 3 of `remove_after_start`: when no copy holds the state of the
-    /// last complete start (the user deleted it), no other copy goes.
+    /// Rule 3 of `remove_after_start`: when no copy has the base of the last
+    /// complete start, no copy goes. Two copies with another base stay. The
+    /// key of the database is set by hand to a version whose copy is gone.
     #[tokio::test]
     async fn with_no_way_back_no_other_copy_goes() {
         let rig = Rig::new();
         rig.start("0.1.0", &v010()).await;
-        rig.start("0.2.0", &v010()).await;
-        let a = rig.copies();
-        assert_eq!(a.len(), 1);
+        rig.open("0.2.0", &v010()).await.unwrap().close().await;
+        rig.clock.advance(60_000);
+        rig.open("0.2.1", &v010()).await.unwrap().close().await;
+        let two = rig.copies();
+        assert_eq!(two.len(), 2);
         rig.clock.advance(60_000);
         let store = rig.open("0.3.0", &v010()).await.unwrap();
+        store
+            .set_setting_text(LAST_STARTED_KEY, "0.1.5")
+            .await
+            .unwrap();
         let c = rig
             .copies()
             .into_iter()
@@ -1693,7 +1769,201 @@ mod tests {
         std::fs::remove_file(rig.copy_path(&c)).unwrap();
         assert_eq!(store.complete_start().await.unwrap(), Removed::default());
         store.close().await;
+        assert_eq!(rig.copies(), two);
+    }
+
+    /// P1-A of the second review of PR #543: 0.2.0 runs; 0.3.0 makes copy A
+    /// and its start does not complete; the user goes back to 0.2.0, which
+    /// writes new rows; 0.3.1 makes copy B with those rows. A and B have the
+    /// same migrations, so B, the newer one, is the way back.
+    #[tokio::test]
+    async fn a_version_that_ran_again_keeps_its_newer_copy() {
+        let rig = Rig::new();
+        rig.start("0.2.0", &v010()).await;
+        rig.open("0.3.0", &v010()).await.unwrap().close().await;
+        assert_eq!(rig.copies().len(), 1, "copy A");
+        rig.clock.advance(DAY);
+        let store = rig.open("0.2.0", &v010()).await.unwrap();
+        write_probe(&store, "written by 0.2.0 after going back").await;
+        assert_eq!(store.complete_start().await.unwrap(), Removed::default());
+        store.close().await;
+        rig.clock.advance(DAY);
+        assert_eq!(rig.start("0.3.1", &one_added()).await.older, 1);
+        let left = rig.copies();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].target_version, "0.3.1");
+        assert_eq!(
+            facts(&rig.copy_path(&left[0])).await,
+            (
+                V010_LAST,
+                Some("written by 0.2.0 after going back".to_owned())
+            )
+        );
+    }
+
+    /// P2-C of the second review: the clock moved back between the failed
+    /// start and the fix release, so copy B has the earlier name time. B
+    /// has migration 1 of 0.2.0, so it is never the way back.
+    #[tokio::test]
+    async fn a_clock_that_moved_back_does_not_choose_a_partly_migrated_copy() {
+        let rig = Rig::new();
+        rig.start("0.1.0", &v010()).await;
+        let broken = v010_and(&[
+            (ADDED_1, "CREATE TABLE upd_one (x INTEGER);"),
+            (ADDED_2, "CREATE TABLE upd_one (x INTEGER);"),
+        ]);
+        assert!(rig.open("0.2.0", &broken).await.is_err());
+        let a = rig.copies();
+        let fixed = v010_and(&[
+            (ADDED_1, "CREATE TABLE upd_one (x INTEGER);"),
+            (ADDED_3, "CREATE TABLE upd_three (x INTEGER);"),
+        ]);
+        let store = rig
+            .open_at("0.2.1", &fixed, t0() - 3_600_000)
+            .await
+            .unwrap();
+        assert_eq!(rig.copies().len(), 2);
+        assert_eq!(store.complete_start().await.unwrap().older, 1);
+        store.close().await;
+        assert_eq!(rig.copies(), a, "A stays");
+    }
+
+    /// The way back after a downgrade: 0.2.0 migrates; the user moves copy A
+    /// back and runs 0.1.0, which writes new rows; 0.2.0 again makes copy C
+    /// with those rows and keeps it.
+    #[tokio::test]
+    async fn a_downgrade_then_the_upgrade_again_keeps_the_new_rows() {
+        let rig = Rig::new();
+        rig.start("0.1.0", &v010()).await;
+        rig.start("0.2.0", &one_added()).await;
+        let a = rig.copies();
+        assert_eq!(a.len(), 1);
+        // The steps of section 8.4: delete the side files, move the copy.
+        for suffix in ["-wal", "-shm"] {
+            let mut name = rig.database().into_os_string();
+            name.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(name));
+        }
+        std::fs::rename(rig.copy_path(&a[0]), rig.database()).unwrap();
+        rig.clock.advance(DAY);
+        let store = rig.open("0.1.0", &v010()).await.unwrap();
+        write_probe(&store, "written by 0.1.0 after going back").await;
+        store.complete_start().await.unwrap();
+        store.close().await;
+        assert!(rig.copies().is_empty(), "0.1.0 needs no copy");
+        rig.clock.advance(DAY);
+        rig.start("0.2.0", &one_added()).await;
+        let left = rig.copies();
+        assert_eq!(left.len(), 1);
+        assert_eq!(
+            facts(&rig.copy_path(&left[0])).await,
+            (
+                V010_LAST,
+                Some("written by 0.1.0 after going back".to_owned())
+            )
+        );
+    }
+
+    /// Two failed versions in a row, with a migration that merged out of
+    /// timestamp order: each copy has the same last migration version, so
+    /// only the count of the applied migrations shows that B and C are
+    /// partly migrated. A stays.
+    #[tokio::test]
+    async fn two_failed_versions_in_a_row_keep_the_first_copy() {
+        let rig = Rig::new();
+        rig.start("0.1.0", &v010()).await;
+        let failing = v010_and(&[
+            (LOW, "CREATE TABLE upd_low (x INTEGER);"),
+            (ADDED_2, "CREATE TABLE upd_low (x INTEGER);"),
+        ]);
+        assert!(rig.open("0.2.0", &failing).await.is_err());
+        let a = rig.copies();
+        assert_eq!(a.len(), 1);
+        rig.clock.advance(60_000);
+        assert!(rig.open("0.2.1", &failing).await.is_err());
+        rig.clock.advance(60_000);
+        let fixed = v010_and(&[
+            (LOW, "CREATE TABLE upd_low (x INTEGER);"),
+            (ADDED_2, "CREATE TABLE upd_two (x INTEGER);"),
+        ]);
+        let store = rig.open("0.2.2", &fixed).await.unwrap();
+        let three = rig.copies();
+        assert_eq!(three.len(), 3);
+        for copy in &three {
+            assert_eq!(facts(&rig.copy_path(copy)).await.0, V010_LAST);
+        }
+        assert_eq!(store.complete_start().await.unwrap().older, 2);
+        store.close().await;
         assert_eq!(rig.copies(), a);
+        let back = Rig::new();
+        std::fs::copy(rig.copy_path(&a[0]), back.database()).unwrap();
+        back.open("0.1.0", &v010()).await.unwrap().close().await;
+    }
+
+    /// Rule 3 deletes nothing when no candidate set is in each other one.
+    /// The way there needs a restore by hand: 0.2.0 fails after migration
+    /// 1 (copy A), 0.2.1 fails again (copy B, with migration 1); the user
+    /// puts copy A back; 0.2.2 fails after migration 2 (copy C); 0.2.3
+    /// makes copy D (with migration 2). The user deletes A and C. B and D
+    /// have no common state, so both stay.
+    #[tokio::test]
+    async fn copies_with_no_common_state_all_stay() {
+        let rig = Rig::new();
+        rig.start("0.1.0", &v010()).await;
+        let one_then_fail = v010_and(&[
+            (ADDED_1, "CREATE TABLE upd_one (x INTEGER);"),
+            (ADDED_2, "CREATE TABLE upd_one (x INTEGER);"),
+        ]);
+        assert!(rig.open("0.2.0", &one_then_fail).await.is_err());
+        let a = rig.copies().remove(0);
+        rig.clock.advance(60_000);
+        assert!(rig.open("0.2.1", &one_then_fail).await.is_err());
+        for suffix in ["-wal", "-shm"] {
+            let mut name = rig.database().into_os_string();
+            name.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(name));
+        }
+        std::fs::copy(rig.copy_path(&a), rig.database()).unwrap();
+        rig.clock.advance(60_000);
+        let two_then_fail = v010_and(&[
+            (ADDED_2, "CREATE TABLE upd_two (x INTEGER);"),
+            (ADDED_3, "CREATE TABLE upd_two (x INTEGER);"),
+        ]);
+        assert!(rig.open("0.2.2", &two_then_fail).await.is_err());
+        rig.clock.advance(60_000);
+        let two_and_three = v010_and(&[
+            (ADDED_2, "CREATE TABLE upd_two (x INTEGER);"),
+            (ADDED_3, "CREATE TABLE upd_three (x INTEGER);"),
+        ]);
+        let store = rig.open("0.2.3", &two_and_three).await.unwrap();
+        for copy in rig.copies() {
+            if copy.target_version == "0.2.0" || copy.target_version == "0.2.2" {
+                std::fs::remove_file(rig.copy_path(&copy)).unwrap();
+            }
+        }
+        let two = rig.copies();
+        assert_eq!(two.len(), 2);
+        assert_eq!(store.complete_start().await.unwrap(), Removed::default());
+        store.close().await;
+        assert_eq!(rig.copies(), two);
+    }
+
+    /// P2-B of the second review: when the facts of one copy cannot be
+    /// read, rule 3 deletes nothing at this start.
+    #[tokio::test]
+    async fn an_unreadable_copy_stops_the_keep_rule() {
+        let rig = Rig::new();
+        rig.start("0.1.0", &v010()).await;
+        rig.open("0.2.0", &v010()).await.unwrap().close().await;
+        let damaged = copy_file_name("0.1.5", t0() - 1000).unwrap();
+        std::fs::write(rig.backups().join(&damaged), b"not a database").unwrap();
+        rig.clock.advance(60_000);
+        let store = rig.open("0.2.1", &v010()).await.unwrap();
+        let three = rig.copies();
+        assert_eq!(three.len(), 3);
+        assert_eq!(store.complete_start().await.unwrap(), Removed::default());
+        store.close().await;
+        assert_eq!(rig.copies(), three);
     }
 
     #[tokio::test]
