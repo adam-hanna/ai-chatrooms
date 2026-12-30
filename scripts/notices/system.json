@@ -1,10 +1,10 @@
 {
   "about": [
     "The reviewed list of the files of other projects in the AppImage (scripts/appimage-notices.mjs, #607).",
-    "packages: one entry for each Ubuntu package that gives a file to the AppDir. class: permissive, lgpl, library-not-gpl, gpl-library or needs-owner (CLASSES of scripts/appimage-notices.mjs), from a reading of its copyright file; reason: what the reading found; choice: the chosen licence of a licence with alternatives. A package with no entry fails the run. A gpl-library or needs-owner entry fails the run until the owner sets ownerAccepted to true. reviewedVersion and copyrightSha256 (the SHA-256 of the copyright file after cleanText) are of the reviewed version: a change is a warning, not a failure.",
-    "tools: the files that the tools of the AppImage add, with the project, the pin of scripts/release-linux.mjs, the licence and the text in scripts/notices/system-texts. A tool with a sha256 must have it in the AppDir. ownerAccepted false: the tool waits for the owner.",
+    "packages: one entry for each Ubuntu package that gives a file to the AppDir. class: permissive, lgpl, library-not-gpl, gpl-library or needs-owner (CLASSES of scripts/appimage-notices.mjs), from a reading of its copyright file; reason: what the reading found; choice: the chosen licence of a licence with alternatives. A package with no entry fails the run. A gpl-library or needs-owner entry fails the run until the owner sets ownerAccepted to true; decision names the decision of the owner (the owner decided on 2026-12-30 to keep the AppImage and meet the terms of each licence). reviewedVersion and copyrightSha256 (the SHA-256 of the copyright file after cleanText) are of the reviewed version: a change is a warning, not a failure.",
+    "tools: the files that the tools of the AppImage add, with the project, the pin of scripts/release-linux.mjs, the licence, the texts in scripts/notices/system-texts and the source of a part that is under a licence that asks for it. A tool with a sha256 must have it in the AppDir.",
     "buildFiles: the files that the build makes from the files of the packages (caches). They hold no code of their own.",
-    "The readings are of proof run 1 of the release workflow (run 52828961919, 30 December 2026), with the copyright files of the same versions from changelogs.ubuntu.com. The data packages (typelibs, schemas, io-wmf.a) are from the contents index of Ubuntu 22.04; run 2 gives their versions."
+    "The readings are of proof runs 1 and 2 of the release workflow (runs 52828961919 and 52841488523, 30 December 2026), with the copyright files of the same versions from changelogs.ubuntu.com and the Ubuntu packages."
   ],
   "packages": [
     {
@@ -13,97 +13,6 @@
       "reviewedVersion": "0.40.0-3ubuntu0.1",
       "copyrightSha256": "82457a4f3ff6e30b31615f444dcee8aa5870782a49cb71c6406fdc92ce7c3f77",
       "reason": "The GIO module of dconf is under the LGPL 2 or later (*). The GPL 3 covers only the Debian packaging (debian/*)."
-    },
-    {
-      "package": "gir1.2-atk-1.0",
-      "class": "lgpl",
-      "reason": "A GObject typelib of ATK (copyright file of atk1.0: the LGPL 2 or later)."
-    },
-    {
-      "package": "gir1.2-atspi-2.0",
-      "class": "library-not-gpl",
-      "reason": "A GObject typelib of at-spi2-core (as libatspi2.0-0)."
-    },
-    {
-      "package": "gir1.2-ayatanaappindicator3-0.1",
-      "class": "gpl-library",
-      "ownerAccepted": false,
-      "reason": "A GObject typelib of libayatana-appindicator (as libayatana-appindicator3-1)."
-    },
-    {
-      "package": "gir1.2-ayatanaido3-0.4",
-      "class": "gpl-library",
-      "ownerAccepted": false,
-      "reason": "A GObject typelib of ayatana-ido (as libayatana-ido3-0.4-0)."
-    },
-    {
-      "package": "gir1.2-dazzle-1.0",
-      "class": "needs-owner",
-      "ownerAccepted": false,
-      "reason": "A GObject typelib of libdazzle, whose copyright file names the GPL 3 or later for * and LGPL for some folders. The app does not hold libdazzle; the GTK plugin copies each typelib of the build machine."
-    },
-    {
-      "package": "gir1.2-dbusmenu-glib-0.4",
-      "class": "library-not-gpl",
-      "reason": "A GObject typelib of libdbusmenu (as libdbusmenu-glib4)."
-    },
-    {
-      "package": "gir1.2-freedesktop",
-      "class": "needs-owner",
-      "ownerAccepted": false,
-      "reason": "GObject typelibs (DBus, GL, xlib, cairo and others) that gobject-introspection makes; its copyright file names the GPL 2 or later for * (the gir/ folder) and the LGPL for girepository/. The app does not use GObject introspection."
-    },
-    {
-      "package": "gir1.2-gdkpixbuf-2.0",
-      "class": "library-not-gpl",
-      "reason": "A GObject typelib of gdk-pixbuf (as libgdk-pixbuf-2.0-0)."
-    },
-    {
-      "package": "gir1.2-glib-2.0",
-      "class": "needs-owner",
-      "ownerAccepted": false,
-      "reason": "GObject typelibs of GLib that gobject-introspection makes (as gir1.2-freedesktop: the GPL 2 or later for * in its copyright file)."
-    },
-    {
-      "package": "gir1.2-gtk-3.0",
-      "class": "lgpl",
-      "reason": "GObject typelibs of GTK (as libgtk-3-0)."
-    },
-    {
-      "package": "gir1.2-harfbuzz-0.0",
-      "class": "permissive",
-      "reason": "A GObject typelib of HarfBuzz (as libharfbuzz-icu0: MIT)."
-    },
-    {
-      "package": "gir1.2-json-1.0",
-      "class": "lgpl",
-      "reason": "A GObject typelib of json-glib (the LGPL 2.1 or later for all files)."
-    },
-    {
-      "package": "gir1.2-pango-1.0",
-      "class": "library-not-gpl",
-      "reason": "GObject typelibs of Pango (as libpango-1.0-0)."
-    },
-    {
-      "package": "gir1.2-polkit-1.0",
-      "class": "lgpl",
-      "reason": "GObject typelibs of polkit (policykit-1: the LGPL 2 or later; Apache 2.0 for a test mock)."
-    },
-    {
-      "package": "gir1.2-rsvg-2.0",
-      "class": "needs-owner",
-      "ownerAccepted": false,
-      "reason": "A GObject typelib of librsvg (as librsvg2-2)."
-    },
-    {
-      "package": "gir1.2-secret-1",
-      "class": "library-not-gpl",
-      "reason": "A GObject typelib of libsecret (as libsecret-1-0)."
-    },
-    {
-      "package": "gir1.2-soup-3.0",
-      "class": "lgpl",
-      "reason": "A GObject typelib of libsoup (as libsoup-3.0-0)."
     },
     {
       "package": "glib-networking",
@@ -115,6 +24,8 @@
     {
       "package": "gsettings-desktop-schemas",
       "class": "lgpl",
+      "reviewedVersion": "42.0-1ubuntu1",
+      "copyrightSha256": "5e8f4dd3178617474ae98f686f02b5ec14c765dcbb5fccff2a02e86f42ed4a52",
       "reason": "GSettings schemas: the LGPL 2.1 or later for all files."
     },
     {
@@ -134,10 +45,11 @@
     {
       "package": "libatomic1",
       "class": "gpl-library",
-      "ownerAccepted": false,
+      "ownerAccepted": true,
       "reviewedVersion": "12.3.0-1ubuntu1~22.04.4",
       "copyrightSha256": "a348bf97b97050e726ee676c007399ab9872c1efd902d914a22287d346da2a36",
-      "reason": "Free text of GCC 12: libatomic is under the GPL 3 or later with the GCC Runtime Library Exception. The exception applies: a program that links the runtime library is not bound by the GPL."
+      "reason": "Free text of GCC 12: libatomic is under the GPL 3 or later with the GCC Runtime Library Exception. The exception applies: a program that links the runtime library is not bound by the GPL.",
+      "decision": "owner decision of 2026-12-30"
     },
     {
       "package": "libatspi2.0-0",
@@ -164,26 +76,29 @@
     {
       "package": "libayatana-appindicator3-1",
       "class": "gpl-library",
-      "ownerAccepted": false,
+      "ownerAccepted": true,
       "reviewedVersion": "0.5.90-7ubuntu2",
       "copyrightSha256": "4cd4843fba50d4162372ea58a185a42a8fa7b654e7bfeb010cf59a8107fe7236",
-      "reason": "The library is under the LGPL 2.1 or 3 (src/app-indicator.*), but src/generate-id.c and src/dbus-shared.h, which the library compiles, are under the GPL 3 (version 3 only). The GPL 3 also covers bindings, examples, tests and debian/*. The tray of the app (phone issue 2.3) loads this library."
+      "reason": "The library is under the LGPL 2.1 or 3 (src/app-indicator.*), but src/generate-id.c and src/dbus-shared.h, which the library compiles, are under the GPL 3 (version 3 only). The GPL 3 also covers bindings, examples, tests and debian/*. The tray of the app (phone issue 2.3) loads this library.",
+      "decision": "owner decision of 2026-12-30"
     },
     {
       "package": "libayatana-ido3-0.4-0",
       "class": "gpl-library",
-      "ownerAccepted": false,
+      "ownerAccepted": true,
       "reviewedVersion": "0.9.1-1",
       "copyrightSha256": "7c9fd246034099d53beb58821a01a1e861b0b30c4cc995d3c9e1c69a1d94e907",
-      "reason": "Many files of src/ that the library compiles (ayatanamenuitemfactory.c, idoactionhelper.c, idoalarmmenuitem.c and others) are under the GPL 3 (version 3 only); other files are under the LGPL 2.1 or 3. A dependency of the tray (libayatana-indicator3, libayatana-appindicator3)."
+      "reason": "Many files of src/ that the library compiles (ayatanamenuitemfactory.c, idoactionhelper.c, idoalarmmenuitem.c and others) are under the GPL 3 (version 3 only); other files are under the LGPL 2.1 or 3. A dependency of the tray (libayatana-indicator3, libayatana-appindicator3).",
+      "decision": "owner decision of 2026-12-30"
     },
     {
       "package": "libayatana-indicator3-7",
       "class": "gpl-library",
-      "ownerAccepted": false,
+      "ownerAccepted": true,
       "reviewedVersion": "0.9.1-1",
       "copyrightSha256": "cdb8f43458797d6fb20cd5d1d4f4bc298d3f004fd628b882fa2fd4d407267fc0",
-      "reason": "The files of the library itself (src/indicator-object.c, src/indicator-service*.c, src/indicator-desktop-shortcuts.c, src/indicator-image-helper.c, src/indicator-ng.c) are under the GPL 3 (version 3 only). A dependency of the tray."
+      "reason": "The files of the library itself (src/indicator-object.c, src/indicator-service*.c, src/indicator-desktop-shortcuts.c, src/indicator-image-helper.c, src/indicator-ng.c) are under the GPL 3 (version 3 only). A dependency of the tray.",
+      "decision": "owner decision of 2026-12-30"
     },
     {
       "package": "libblkid1",
@@ -321,11 +236,10 @@
     },
     {
       "package": "libevdev2",
-      "class": "needs-owner",
-      "ownerAccepted": false,
+      "class": "library-not-gpl",
       "reviewedVersion": "1.12.1+dfsg-1",
       "copyrightSha256": "354a663237b041ef60350dd313d41d654f6ff00f9cbc1eac368f85733dbf265e",
-      "reason": "The library is MIT (*). It compiles two Linux headers: include/linux/linux/input.h (upstream marks it GPL-2.0 WITH Linux-syscall-note: GPL 2 only, with the syscall note) and include/linux/linux/uinput.h (the GPL 2 or later, with no syscall note in this copy; the Linux kernel gives the note to the same header). The headers hold constants and structures of the kernel interface."
+      "reason": "The library is MIT (*). It compiles two Linux headers of the kernel interface (constants and structures): include/linux/linux/input.h, under \"GPL-2.0 WITH Linux-syscall-note\" (its own SPDX line); the syscall note covers its use by a program that calls the kernel. include/linux/linux/uinput.h is an older copy with the GPL 2 or later text and no SPDX line; the Linux kernel marks the same header \"GPL-2.0+ WITH Linux-syscall-note\" (include/uapi/linux/uinput.h)."
     },
     {
       "package": "libffi8",
@@ -347,13 +261,6 @@
       "reviewedVersion": "2.42.8+dfsg-1ubuntu0.5",
       "copyrightSha256": "dcf29c79808c98d8b2667da5a2bc7815391405a8938d27799aa8767e40eb4a9f",
       "reason": "The library and its loaders are under the LGPL 2 and 2.1 or later with CC0 parts (*). The GPL 2 or later covers only tests/*, gdk-pixbuf/test-gdk-pixbuf.c and thumbnailer/*."
-    },
-    {
-      "package": "libgdk-pixbuf-2.0-dev",
-      "class": "library-not-gpl",
-      "reviewedVersion": "2.42.8+dfsg-1ubuntu0.5",
-      "copyrightSha256": "dcf29c79808c98d8b2667da5a2bc7815391405a8938d27799aa8767e40eb4a9f",
-      "reason": "As libgdk-pixbuf-2.0-0 (the same source); a link of this -dev package can name a library."
     },
     {
       "package": "libglib2.0-0",
@@ -409,10 +316,11 @@
     {
       "package": "libgstreamer1.0-0",
       "class": "gpl-library",
-      "ownerAccepted": false,
+      "ownerAccepted": true,
       "reviewedVersion": "1.20.3-0ubuntu1.2",
       "copyrightSha256": "1d2f8837227362259a1112efe12713d6e65e4221507d1f217b0ca6d6dae6155e",
-      "reason": "Free text: GStreamer is under the LGPL 2 or later and 2.1 or later. gst/parse/grammar.tab.h, the parser header that Bison makes and the library compiles, is under the GPL 3 or later with the Bison exception, which applies: the output of Bison can be used under any licence. The GPL 2 or later covers only build files (common/coverage/*, ltmain.sh)."
+      "reason": "Free text: GStreamer is under the LGPL 2 or later and 2.1 or later. The build runs Bison (gst/parse/meson.build, gen_grammar.py) to make the parser grammar.tab.c and grammar.tab.h from grammar.y, and the library compiles them; the source tarball 1.20.3 holds no grammar.tab.h (the Debian copyright line for it is older). Bison 3.8.2 (Ubuntu 22.04) writes its skeleton under the GPL 3 or later with this exception (data/skeletons/bison.m4): \"As a special exception, you may create a larger work that contains part or all of the Bison parser skeleton and distribute that work under terms of your choice, so long as that work isn't itself a parser generator using the skeleton\". libgstreamer is not a parser generator, so the exception applies. The GPL 2 or later covers only build files (common/coverage/*, ltmain.sh).",
+      "decision": "owner decision of 2026-12-30"
     },
     {
       "package": "libgtk-3-0",
@@ -425,6 +333,8 @@
     {
       "package": "libgtk-3-common",
       "class": "lgpl",
+      "reviewedVersion": "3.24.33-1ubuntu2.2",
+      "copyrightSha256": "35297987c7d2713f687c5f6bf138b8e81bd524280055398e4bb29c337bf8aa16",
       "reason": "The GSettings schemas of GTK (the copyright file of gtk+3.0, as libgtk-3-0)."
     },
     {
@@ -475,18 +385,20 @@
     {
       "package": "libjavascriptcoregtk-4.1-0",
       "class": "gpl-library",
-      "ownerAccepted": false,
+      "ownerAccepted": true,
       "reviewedVersion": "2.50.4-0ubuntu0.22.04.1",
       "copyrightSha256": "3d1844b9b5ffc52876497a2c0c9cf6e6aa4fbf802eb28ff5f19f14d5b5058f75",
-      "reason": "WebKit is under the LGPL 2 or later and BSD style licences (many named BSD 2- and 3-clause variants, read as such). Generated parsers that the library compiles (Source/WebCore/xml/XPathGrammar.*, ANGLE preprocessor_tab_autogen.cpp) are under the GPL 2 or 3 or later with the Bison exception, which applies. The GPL 3 or later alone covers only ANGLE tools/flex-bison skeletons. Some WTF files (Source/WTF/wtf/text/*JSON*) are under the MPL 2.0."
+      "reason": "WebKit is under the LGPL 2 or later and BSD style licences (many named BSD 2- and 3-clause variants, read as such). Generated parsers that the library compiles (Source/WebCore/xml/XPathGrammar.*, ANGLE preprocessor_tab_autogen.cpp) are under the GPL 2 or 3 or later with the Bison exception, which applies. The GPL 3 or later alone covers only ANGLE tools/flex-bison skeletons. Some WTF files (Source/WTF/wtf/text/*JSON*) are under the MPL 2.0.",
+      "decision": "owner decision of 2026-12-30"
     },
     {
       "package": "libjbig0",
       "class": "gpl-library",
-      "ownerAccepted": false,
+      "ownerAccepted": true,
       "reviewedVersion": "2.1-3.1ubuntu0.22.04.1",
       "copyrightSha256": "31021003cf165e3928824b3b877a5893b6c0bc8a423fa010f57c029c841ab99a",
-      "reason": "JBIG-KIT is under the GPL 2 or later for all files (*). libtiff5 links it, and WebKit and gdk-pixbuf link libtiff5."
+      "reason": "JBIG-KIT is under the GPL 2 or later for all files (*). libtiff5 links it, and WebKit and gdk-pixbuf link libtiff5.",
+      "decision": "owner decision of 2026-12-30"
     },
     {
       "package": "libjpeg-turbo8",
@@ -605,13 +517,6 @@
       "reason": "Pango is under the LGPL 2 and 2.1 or later (*), with Unicode, ICU, TCL and Chromium BSD notices for some files. The GPL 2 or later, CC-BY-SA 3.0 and \"Apache 2.0 or GPL 3 or later\" cover only subprojects/gi-docgen (a documentation tool); Bitstream Vera and the OFL only test fonts."
     },
     {
-      "package": "libpango1.0-dev",
-      "class": "library-not-gpl",
-      "reviewedVersion": "1.50.6+ds-2ubuntu1.1",
-      "copyrightSha256": "7481222b75a4837b69d2dd2686cf7a82cad5554a307cb677bba2f489d4c0824c",
-      "reason": "As libpango-1.0-0 (the same source); a link of this -dev package can name a library."
-    },
-    {
       "package": "libpangocairo-1.0-0",
       "class": "library-not-gpl",
       "reviewedVersion": "1.50.6+ds-2ubuntu1.1",
@@ -669,27 +574,19 @@
     },
     {
       "package": "librsvg2-2",
-      "class": "needs-owner",
-      "ownerAccepted": false,
+      "class": "lgpl",
       "reviewedVersion": "2.52.5+dfsg-3ubuntu0.2",
       "copyrightSha256": "b68549d30ebeb9dec17e7d350a1201c15b5818acdd32ecb3b9925e6965c97f1e",
-      "reason": "librsvg is under the LGPL 2 or later (*), but it compiles vendored Rust crates (vendor/*) under Apache 2.0, BSD, MIT, zlib, Sun-permissive and the MPL 2.0. MPL 2.0 code in a library needs the same word of the owner as the crate option-ext (scripts/notices/allow.json, waitForOwner). CC-BY-3.0 covers only an example of a vendored crate."
+      "reason": "librsvg is under the LGPL 2 or later (*). It compiles vendored Rust crates (vendor/*) under Apache 2.0, BSD, MIT, zlib, a Sun permissive notice and the MPL 2.0 (the crates cssparser, cssparser-macros, selectors and dtoa-short, read from their Cargo.toml in the source 2.52.5+dfsg; the note names them). CC-BY-3.0 covers only an example of a vendored crate.",
+      "note": "The MPL-2.0 files: the vendored Rust crates vendor/cssparser, vendor/selectors and vendor/dtoa-short, which librsvg compiles (vendor/cssparser-macros, also MPL-2.0, runs only at build time). The MPL 2.0 asks that the source of these files is available: the Source line gives the source package of this exact version, which holds them."
     },
     {
       "package": "librsvg2-common",
-      "class": "needs-owner",
-      "ownerAccepted": false,
+      "class": "lgpl",
       "reviewedVersion": "2.52.5+dfsg-3ubuntu0.2",
       "copyrightSha256": "b68549d30ebeb9dec17e7d350a1201c15b5818acdd32ecb3b9925e6965c97f1e",
-      "reason": "The gdk-pixbuf loader of librsvg (the same copyright file as librsvg2-2): the MPL 2.0 code of vendored crates."
-    },
-    {
-      "package": "librsvg2-dev",
-      "class": "needs-owner",
-      "ownerAccepted": false,
-      "reviewedVersion": "2.52.5+dfsg-3ubuntu0.2",
-      "copyrightSha256": "b68549d30ebeb9dec17e7d350a1201c15b5818acdd32ecb3b9925e6965c97f1e",
-      "reason": "As librsvg2-2 (the same source); a link of this -dev package can name a library."
+      "reason": "The gdk-pixbuf loader of librsvg (the same copyright file as librsvg2-2): LGPL 2 or later, with the MPL 2.0 files of vendored crates (the note names them).",
+      "note": "The MPL-2.0 files: the vendored Rust crates vendor/cssparser, vendor/selectors and vendor/dtoa-short, which librsvg compiles (vendor/cssparser-macros, also MPL-2.0, runs only at build time). The MPL 2.0 asks that the source of these files is available: the Source line gives the source package of this exact version, which holds them."
     },
     {
       "package": "libseccomp2",
@@ -728,11 +625,10 @@
     },
     {
       "package": "libsystemd0",
-      "class": "needs-owner",
-      "ownerAccepted": false,
+      "class": "library-not-gpl",
       "reviewedVersion": "249.11-0ubuntu3.23",
       "copyrightSha256": "5cf3dc237e5d58512a0fed66b6189da8edd113640d5c5d323578c7c3a00444fd",
-      "reason": "libsystemd is under the LGPL 2.1 or later (*), with CC0, MIT and public domain parts. src/basic/ioprio.h says: \"This is minimal version of Linux' linux/ioprio.h header file, which is licensed GPL2\" (GPL 2 only, no syscall note); libsystemd is built with the code of src/basic, so the header can be in the library. Linux headers in src/basic/linux/* are under the GPL 2 with the syscall note. The GPL 2 or later covers only udev tools."
+      "reason": "libsystemd is under the LGPL 2.1 or later (*), with CC0, MIT and public domain parts. src/basic/ioprio.h (Debian: GPL-2) is a minimal copy of the Linux header: macros, two enums and two static inline syscall wrappers. In systemd 249 only src/basic/process-util.c includes it, for the enum values in a table of class names (\"none\", \"realtime\", \"best-effort\", \"idle\") and two parse functions; only src/core and src/shared call them, and neither is part of libsystemd or libudev. The build uses -ffunction-sections, -fdata-sections and --gc-sections, and the real library of 249.11-0ubuntu3.23 holds no string \"best-effort\": no code or data of the header is in the library. Upstream removed the header after 249 (commit 5bead76e4, PR 20736). Linux headers in src/basic/linux/* are under the GPL 2 with the syscall note. The GPL 2 or later covers only udev tools."
     },
     {
       "package": "libtasn1-6",
@@ -757,11 +653,10 @@
     },
     {
       "package": "libudev1",
-      "class": "needs-owner",
-      "ownerAccepted": false,
+      "class": "library-not-gpl",
       "reviewedVersion": "249.11-0ubuntu3.23",
       "copyrightSha256": "5cf3dc237e5d58512a0fed66b6189da8edd113640d5c5d323578c7c3a00444fd",
-      "reason": "As libsystemd0 (the same copyright file of systemd): src/basic/ioprio.h is under the GPL 2 only, and libudev is built with the code of src/basic."
+      "reason": "As libsystemd0 (the same copyright file of systemd): libudev (src/libudev/*) is under the LGPL 2.1 or later, and the real library holds no string \"best-effort\" of the ioprio code."
     },
     {
       "package": "libunistring2",
@@ -788,10 +683,11 @@
     {
       "package": "libwebkit2gtk-4.1-0",
       "class": "gpl-library",
-      "ownerAccepted": false,
+      "ownerAccepted": true,
       "reviewedVersion": "2.50.4-0ubuntu0.22.04.1",
       "copyrightSha256": "3d1844b9b5ffc52876497a2c0c9cf6e6aa4fbf802eb28ff5f19f14d5b5058f75",
-      "reason": "As libjavascriptcoregtk-4.1-0 (the same copyright file of webkit2gtk): parsers that Bison made, under the GPL with the Bison exception (the exception applies), and MPL 2.0 files in WTF."
+      "reason": "As libjavascriptcoregtk-4.1-0 (the same copyright file of webkit2gtk): parsers that Bison made, under the GPL with the Bison exception (the exception applies), and MPL 2.0 files in WTF.",
+      "decision": "owner decision of 2026-12-30"
     },
     {
       "package": "libwebp7",
@@ -815,11 +711,6 @@
       "reason": "As libwebp7 (the same copyright file)."
     },
     {
-      "package": "libwmf-dev",
-      "class": "lgpl",
-      "reason": "io-wmf.a, a static archive of the WMF loader of libwmf (the LGPL 2 or later, *). The AGPL 3 with a font exception covers only fonts/*, which this file does not hold. The app does not need it: a runtime loader is a .so file."
-    },
-    {
       "package": "libwoff1",
       "class": "permissive",
       "reviewedVersion": "1.0.2-1build4",
@@ -835,27 +726,24 @@
     },
     {
       "package": "libxcb-randr0",
-      "class": "needs-owner",
-      "ownerAccepted": false,
+      "class": "permissive",
       "reviewedVersion": "1.14-3ubuntu3",
       "copyrightSha256": "65b35e8812b5b42bd45668c047013599cc7b3a3d760ab7055cfc4ff3f6b8ead3",
-      "reason": "Free text of libxcb (SHA-256 in the entry). A person could not get the text to read it before this commit; libxcb is MIT/X11 upstream, but the review is open."
+      "reason": "Free text of libxcb: the MIT/X11 licence of Bart Massey, Jamey Sharp and Josh Triplett (2001-2006), with the X11 clause on the names of the authors. Read from the copyright file of libxcb-shm0 1.14-3ubuntu3 (the same SHA-256 as in the run)."
     },
     {
       "package": "libxcb-render0",
-      "class": "needs-owner",
-      "ownerAccepted": false,
+      "class": "permissive",
       "reviewedVersion": "1.14-3ubuntu3",
       "copyrightSha256": "65b35e8812b5b42bd45668c047013599cc7b3a3d760ab7055cfc4ff3f6b8ead3",
-      "reason": "As libxcb-randr0 (the same copyright file)."
+      "reason": "Free text of libxcb: the MIT/X11 licence of Bart Massey, Jamey Sharp and Josh Triplett (2001-2006), with the X11 clause on the names of the authors. Read from the copyright file of libxcb-shm0 1.14-3ubuntu3 (the same SHA-256 as in the run)."
     },
     {
       "package": "libxcb-shm0",
-      "class": "needs-owner",
-      "ownerAccepted": false,
+      "class": "permissive",
       "reviewedVersion": "1.14-3ubuntu3",
       "copyrightSha256": "65b35e8812b5b42bd45668c047013599cc7b3a3d760ab7055cfc4ff3f6b8ead3",
-      "reason": "As libxcb-randr0 (the same copyright file)."
+      "reason": "Free text of libxcb: the MIT/X11 licence of Bart Massey, Jamey Sharp and Josh Triplett (2001-2006), with the X11 clause on the names of the authors. Read from the copyright file of libxcb-shm0 1.14-3ubuntu3 (the same SHA-256 as in the run)."
     },
     {
       "package": "libxcomposite1",
@@ -965,7 +853,7 @@
       "pin": "TOOLS.appRun of scripts/release-linux.mjs (SHA-256 f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f)",
       "sha256": "f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f",
       "licence": "MIT",
-      "text": "AppImageKit-LICENSE.txt"
+      "texts": ["AppImageKit-LICENSE.txt"]
     },
     {
       "name": "AppRun (the wrapper script)",
@@ -973,7 +861,7 @@
       "project": "linuxdeploy (https://github.com/linuxdeploy/linuxdeploy): src/core/appdir_root_setup.cpp writes this script, which runs the hooks and then AppRun.wrapped.",
       "pin": "TOOLS.linuxdeploy of scripts/release-linux.mjs (linuxdeploy 07333c6, SHA-256 36a2d7e274d12e1050d0e9ecfe11d339ed54720b2bec464c286d53f8b07f5c62); the build writes the file",
       "licence": "MIT",
-      "text": "linuxdeploy-LICENSE.txt"
+      "texts": ["linuxdeploy-LICENSE.txt"]
     },
     {
       "name": "The GTK hook",
@@ -981,17 +869,34 @@
       "project": "linuxdeploy-plugin-gtk (https://github.com/linuxdeploy/linuxdeploy-plugin-gtk), in the copy that the Tauri CLI holds (crates/tauri-bundler/src/bundle/linux/appimage/linuxdeploy-plugin-gtk.sh). The plugin writes this hook, which sets the variables of GTK.",
       "pin": "@tauri-apps/cli 2.13.0 (package.json); the build writes the file",
       "licence": "MIT",
-      "text": "linuxdeploy-plugin-gtk-LICENSE.txt"
+      "texts": ["linuxdeploy-plugin-gtk-LICENSE.txt"]
     },
     {
       "name": "The AppImage runtime",
       "place": "the start of the AppImage file (not in the AppDir)",
       "project": "type2-runtime (https://github.com/AppImage/type2-runtime), release 20251108",
       "pin": "TOOLS.runtime of scripts/release-linux.mjs (SHA-256 2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d)",
-      "licence": "MIT; the runtime holds statically linked code of musl libc, libfuse (LGPL 2.1), squashfuse, libzstd and zlib",
-      "text": "type2-runtime-LICENSE.txt",
-      "ownerAccepted": false,
-      "ownerNote": "the runtime holds a static copy of libfuse (LGPL 2.1, with the patch patches/libfuse/mount.c.diff of type2-runtime), and its licence file only links to the texts of musl, libfuse, squashfuse, libzstd and zlib"
+      "licence": "MIT (type2-runtime). The runtime is a static program: it holds musl libc 1.2.5 (MIT), libfuse 3.15.0 (the library: LGPL 2.1, with the patch patches/libfuse/mount.c.diff of type2-runtime), squashfuse 0.5.2 (BSD 2-clause), libzstd 1.5.6 (BSD 3-clause, of BSD or GPL 2), zlib 1.3.1 (zlib) and mimalloc 2.1.7 (MIT)",
+      "texts": [
+        "type2-runtime-LICENSE.txt",
+        "musl-COPYRIGHT.txt",
+        "libfuse-LICENSE.txt",
+        "libfuse-LGPL2.txt",
+        "squashfuse-LICENSE.txt",
+        "zstd-LICENSE.txt",
+        "zlib-LICENSE.txt",
+        "mimalloc-LICENSE.txt"
+      ],
+      "source": [
+        "https://github.com/AppImage/type2-runtime/tree/20251108 (the runtime, its build scripts and the libfuse patch)",
+        "https://github.com/libfuse/libfuse/releases/tag/fuse-3.15.0",
+        "https://github.com/vasi/squashfuse/releases/tag/0.5.2",
+        "https://musl.libc.org/releases/musl-1.2.5.tar.gz",
+        "https://github.com/facebook/zstd/releases/tag/v1.5.6",
+        "https://github.com/madler/zlib/releases/tag/v1.3.1",
+        "https://github.com/microsoft/mimalloc/releases/tag/v2.1.7"
+      ],
+      "versionsFrom": "libfuse 3.15.0 from scripts/common/install-dependencies.sh of type2-runtime 20251108; zlib 1.3.1, zstd 1.5.6 and squashfuse 0.5.2 from the strings of the pinned runtime file; musl 1.2.5 and mimalloc 2.1.7 from the Alpine 3.21 packages of its Dockerfile"
     }
   ],
   "buildFiles": [

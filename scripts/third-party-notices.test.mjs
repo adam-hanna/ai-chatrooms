@@ -335,6 +335,26 @@ describe("the check", () => {
     expect(result.problems).toEqual([]);
     expect(result.waiting).toEqual(["crate mpl 1.0.0: MPL-2.0"]);
   });
+
+  test("a licence that the owner allowed for one crate by name; another crate with it fails", () => {
+    const mpl = crate("mpl", "1.0.0", "MPL-2.0", { LICENSE: "Mozilla Public License Version 2.0" });
+    const other = crate("other", "1.0.0", "MPL-2.0", {
+      LICENSE: "Mozilla Public License Version 2.0",
+    });
+    const allow = {
+      allowed: [],
+      allowedFor: [{ kind: "crate", name: "mpl", expression: "MPL-2.0" }],
+    };
+    const result = checkPackages(
+      cratesOf("mpl v1.0.0\nother v1.0.0", metadataOf([mpl, other])),
+      allow,
+      STANDARD,
+    );
+    expect(result.waiting).toEqual([]);
+    expect(result.problems).toEqual([
+      'crate other 1.0.0 has the licence "MPL-2.0", which is not on the allow list scripts/notices/allow.json',
+    ]);
+  });
 });
 
 describe("the text", () => {
@@ -431,6 +451,15 @@ describe("the data of the repository", () => {
     for (const entry of allow.waitForOwner) {
       expect(allow.allowed).not.toContain(entry.expression);
     }
+    // Each licence that is allowed for one package names the decision of the owner.
+    for (const entry of allow.allowedFor) {
+      expect(allow.allowed).not.toContain(entry.expression);
+      expect(entry.decision).toMatch(/^owner decision of \d{4}-\d{2}-\d{2}$/);
+      expect(entry.reason.length).toBeGreaterThan(20);
+    }
+    expect(allow.allowedFor.map((e) => `${e.kind} ${e.name}: ${e.expression}`)).toEqual([
+      "crate option-ext: MPL-2.0",
+    ]);
   });
 
   test("the Tauri overlay puts the file of the script in the resources", () => {

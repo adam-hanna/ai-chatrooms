@@ -643,6 +643,12 @@ export function checkPackages(packages, allow, standardTexts, options = {}) {
   const { skip = [], accept = [], cache = new Map(), limits = LIMITS } = options;
   const allowed = new Set(allow.allowed);
   const waitFor = new Set((allow.waitForOwner ?? []).map((entry) => entry.expression));
+  // A licence that the owner allowed for one package by name: another
+  // package with the same licence is still not on the list.
+  const allowedFor = (pkg, expression) =>
+    (allow.allowedFor ?? []).some(
+      (each) => each.kind === pkg.kind && each.name === pkg.name && each.expression === expression,
+    );
   const problems = [];
   const waiting = [];
   const used = new Set();
@@ -658,7 +664,9 @@ export function checkPackages(packages, allow, standardTexts, options = {}) {
       return entry;
     }
     used.add(expression);
-    if (waitFor.has(expression)) {
+    if (allowedFor(pkg, expression)) {
+      used.add(`${pkg.kind} ${pkg.name}: ${expression}`);
+    } else if (waitFor.has(expression)) {
       waiting.push(`${label}: ${expression}`);
     } else if (!allowed.has(expression)) {
       problems.push(
@@ -740,7 +748,9 @@ export function checkPackages(packages, allow, standardTexts, options = {}) {
           continue;
         }
         used.add(id);
-        if (waitFor.has(id)) {
+        if (allowedFor(pkg, id)) {
+          used.add(`${pkg.kind} ${pkg.name}: ${id}`);
+        } else if (waitFor.has(id)) {
           waiting.push(`${label}: ${id} in ${file.name}`);
         } else if (!allowed.has(id)) {
           problems.push(
@@ -1104,6 +1114,13 @@ export function main(argv, env = process.env) {
     const listed = [...allow.allowed, ...(allow.waitForOwner ?? []).map((e) => e.expression)];
     for (const expression of listed.filter((e) => !used.has(e))) {
       warnings.push(`no package has the listed licence "${expression}": remove it from allow.json`);
+    }
+    for (const each of allow.allowedFor ?? []) {
+      if (!used.has(`${each.kind} ${each.name}: ${each.expression}`)) {
+        warnings.push(
+          `no ${each.kind} ${each.name} has the licence "${each.expression}": remove its allowedFor entry from allow.json`,
+        );
+      }
     }
     for (const rule of skip.filter((r) => !usedRules.has(r))) {
       warnings.push(

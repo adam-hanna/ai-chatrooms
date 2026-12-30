@@ -273,26 +273,20 @@ describe("the check of the packages", () => {
     ]);
   });
 
-  test("the tools: a pinned SHA-256, a missing file, the word of the owner", () => {
+  test("the tools: a pinned SHA-256, a missing file; a tool outside the AppDir is not checked", () => {
     const tools = {
       tools: [
         { name: "a", path: "AppRun.wrapped", sha256: "111" },
         { name: "b", path: "AppRun" },
-        {
-          name: "c",
-          place: "the start of the file",
-          ownerAccepted: false,
-          ownerNote: "static LGPL",
-        },
+        { name: "c", place: "the start of the file" },
       ],
     };
-    expect(checkTools(tools, (path) => ({ "AppRun.wrapped": "111", AppRun: "x" })[path])).toEqual([
-      "the tool c waits for the owner: static LGPL",
-    ]);
+    expect(checkTools(tools, (path) => ({ "AppRun.wrapped": "111", AppRun: "x" })[path])).toEqual(
+      [],
+    );
     expect(checkTools(tools, (path) => ({ "AppRun.wrapped": "222" })[path])).toEqual([
       "the tool file AppRun.wrapped has the SHA-256 222, not the pinned 111",
       "the tool file AppRun is not in the AppDir",
-      "the tool c waits for the owner: static LGPL",
     ]);
   });
 });
@@ -364,7 +358,11 @@ describe("the text of the AppImage", () => {
   const base = `${FIRST_LINE}AI Chatrooms 1.0.0 (Rust target x)\n\nIntro.\n\nRust crates in the program: 1\nnpm packages in the user interface: 1\n\n== Rust crates in the program ==\n\na 1.0\n  Texts: 1\n`;
   const data = {
     packages: [
-      entry("libwebkit2gtk-4.1-0", "gpl-library", { ownerAccepted: true }),
+      entry("libwebkit2gtk-4.1-0", "gpl-library", {
+        ownerAccepted: true,
+        decision: "owner decision of 2026-12-30",
+        note: "A note.",
+      }),
       entry("libgtk-3-0", "lgpl", { choice: "LGPL-2+" }),
       entry("libglib2.0-0", "library-not-gpl"),
     ],
@@ -376,7 +374,7 @@ describe("the text of the AppImage", () => {
         project: "P",
         pin: "pin",
         licence: "MIT",
-        text: "a.txt",
+        texts: ["a.txt"],
       },
       {
         name: "Runtime",
@@ -384,7 +382,8 @@ describe("the text of the AppImage", () => {
         project: "Q",
         pin: "pin2",
         licence: "MIT",
-        text: "a.txt",
+        texts: ["a.txt", "b.txt"],
+        source: ["https://example.com/q", "https://example.com/r"],
       },
     ],
   };
@@ -401,7 +400,12 @@ describe("the text of the AppImage", () => {
     );
     return addSystemSection(
       base,
-      renderSystemSection(entries, data, { "a.txt": "The MIT text." }, "Ubuntu 22.04.5 LTS"),
+      renderSystemSection(
+        entries,
+        data,
+        { "a.txt": "The MIT text.", "b.txt": "The B text." },
+        "Ubuntu 22.04.5 LTS",
+      ),
       entries.length,
     );
   }
@@ -416,7 +420,11 @@ describe("the text of the AppImage", () => {
     );
     expect(text).toContain("\nusr/lib/gio/modules/giomodule.cache\n  Made by: gio-querymodules\n");
     expect(text).toContain(
-      "\nRuntime\n  File: the start of the AppImage file\n  Project: Q\n  Pinned: pin2\n  Licence: MIT\n  Text: T1\n",
+      "\nlibwebkit2gtk-4.1-0 1.0-1\n  Class: gpl-library (accepted: owner decision of 2026-12-30)\n",
+    );
+    expect(text).toContain("/copyright\n  Note: A note.\n");
+    expect(text).toContain(
+      "\nRuntime\n  File: the start of the AppImage file\n  Project: Q\n  Pinned: pin2\n  Licence: MIT\n  Source: https://example.com/q\n          https://example.com/r\n  Texts: T1, T2\n",
     );
     // Two tools with the same text share one copy.
     expect(text.split("The MIT text.").length - 1).toBe(1);
@@ -460,9 +468,14 @@ describe("the data of the repository", () => {
     for (const e of data.packages) {
       expect(Object.keys(CLASSES)).toContain(e.class);
       expect(e.reason.length).toBeGreaterThan(10);
-      // The owner decides each gpl-library and needs-owner entry.
-      if (OWNER_CLASSES.includes(e.class)) expect(e.ownerAccepted).toBe(false);
-      else expect(e.ownerAccepted).toBeUndefined();
+      // The owner decided each gpl-library entry (2026-12-30); no entry needs the owner.
+      if (OWNER_CLASSES.includes(e.class)) {
+        expect(e.ownerAccepted).toBe(true);
+        expect(e.decision).toBe("owner decision of 2026-12-30");
+      } else {
+        expect(e.ownerAccepted).toBeUndefined();
+      }
+      expect(e.class).not.toBe("needs-owner");
     }
     // The libraries that the review found with GPL code in them.
     const gpl = data.packages.filter((e) => e.class === "gpl-library").map((e) => e.package);
@@ -479,7 +492,15 @@ describe("the data of the repository", () => {
       if (tool.sha256 !== undefined) expect(tool.pin).toContain(tool.sha256);
     }
     const texts = toolTexts(data);
-    for (const tool of data.tools) expect(texts[tool.text]).toMatch(/Permission is hereby granted/);
+    for (const tool of data.tools) {
+      expect(texts[tool.texts[0]]).toMatch(/Permission is hereby granted/);
+      for (const name of tool.texts) expect(texts[name].length).toBeGreaterThan(400);
+    }
+    // The runtime is a static program: each part has its text and its source.
+    const runtime = data.tools.find((t) => t.place !== undefined);
+    expect(runtime.texts).toHaveLength(8);
+    expect(runtime.source[0]).toContain("https://github.com/AppImage/type2-runtime/tree/20251108");
+    expect(linux).toContain("runtime-20251108");
     const cli = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).devDependencies[
       "@tauri-apps/cli"
     ];
@@ -493,6 +514,11 @@ describe("the data of the repository", () => {
     const write = linux.indexOf("writeAppImageNotices({");
     const pack = linux.indexOf('["--no-appstream", "--comp", "zstd"');
     expect(write).toBeGreaterThan(linux.indexOf("TRAY_LIBRARY))"));
+    // The files that the app does not need leave the AppDir before the notices.
+    expect(linux).toContain('const UNUSED_FOLDERS = ["usr/lib/girepository-1.0"];');
+    expect(linux.indexOf("for (const folder of UNUSED_FOLDERS)")).toBeGreaterThan(0);
+    expect(linux.indexOf("for (const folder of UNUSED_FOLDERS)")).toBeLessThan(write);
+    expect(linux.indexOf('if (!name.endsWith(".so"))')).toBeLessThan(write);
     expect(pack).toBeGreaterThan(write);
   });
 });

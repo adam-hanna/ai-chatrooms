@@ -3,8 +3,9 @@
 // The AppImage holds files of the build machine (Ubuntu 22.04): linuxdeploy
 // copies each library that the program needs and that is not on the exclude
 // list of AppImage (WebKitGTK, GTK, GLib and others), and its GTK plugin
-// copies data folders (GObject typelibs, GSettings schemas, the gdk-pixbuf
-// loaders). The tools of the AppImage add their own files (AppRun, a hook, the
+// copies data folders (GSettings schemas, the gdk-pixbuf loaders; release-
+// linux.mjs removes the GObject typelibs and the files that gdk-pixbuf cannot
+// load before this step). The tools of the AppImage add their own files (AppRun, a hook, the
 // runtime). These are not crates and not npm packages, so
 // scripts/third-party-notices.mjs does not list them. The Debian package, the
 // macOS app and the Windows installer hold no such files.
@@ -329,7 +330,13 @@ export function checkSystemPackages(packages, data) {
       );
     }
     report.push(`    class ${entry.class}: ${state.join(", ")}`);
-    entries.push({ ...pkg, class: entry.class, choice: entry.choice });
+    entries.push({
+      ...pkg,
+      class: entry.class,
+      choice: entry.choice,
+      note: entry.note,
+      decision: entry.decision,
+    });
   }
   for (const name of reviewed.keys()) {
     if (!packages.some((pkg) => pkg.package === name)) {
@@ -357,11 +364,6 @@ export function checkTools(data, hashOf) {
       failures.push(
         `the tool file ${tool.path} has the SHA-256 ${actual}, not the pinned ${tool.sha256}`,
       );
-    }
-  }
-  for (const tool of data.tools ?? []) {
-    if (tool.ownerAccepted === false) {
-      failures.push(`the tool ${tool.name} waits for the owner: ${tool.ownerNote}`);
     }
   }
   return failures;
@@ -412,13 +414,20 @@ export function renderSystemSection(entries, data, texts, system) {
       `${entry.package} ${entry.version}`,
       wrap(
         "  Class:",
-        `${entry.class}${entry.choice ? ` (${entry.choice})` : ""}`.split(" "),
+        [
+          entry.class,
+          ...(entry.choice ? [`(${entry.choice})`] : []),
+          ...(entry.decision ? [`(accepted: ${entry.decision})`] : []),
+        ]
+          .join(" ")
+          .split(" "),
         "         ",
       ),
       wrap("  Files:", list(entry.files), "         "),
       `  Source: ${entry.source} ${entry.sourceVersion}, ${sourceUrl(entry.source, entry.sourceVersion)}`,
       `  Copyright file in the AppImage: ${copyrightPath(entry.package)}`,
     );
+    if (entry.note !== undefined) out.push(wrap("  Note:", entry.note.split(" "), "        "));
   }
   out.push(
     "",
@@ -445,16 +454,19 @@ export function renderSystemSection(entries, data, texts, system) {
   );
   const ids = new Map();
   for (const tool of data.tools ?? []) {
-    if (!ids.has(tool.text)) ids.set(tool.text, ids.size + 1);
+    for (const name of tool.texts) if (!ids.has(name)) ids.set(name, ids.size + 1);
     out.push(
       "",
       tool.name,
       wrap("  File:", (tool.path ?? tool.place).split(" "), "        "),
       wrap("  Project:", tool.project.split(" "), "           "),
       wrap("  Pinned:", tool.pin.split(" "), "          "),
-      `  Licence: ${tool.licence}`,
-      `  Text: T${ids.get(tool.text)}`,
+      wrap("  Licence:", tool.licence.split(" "), "           "),
     );
+    for (const [index, line] of (tool.source ?? []).entries()) {
+      out.push(wrap(index === 0 ? "  Source:" : "         ", line.split(" "), "           "));
+    }
+    out.push(`  Texts: ${tool.texts.map((name) => `T${ids.get(name)}`).join(", ")}`);
   }
   for (const [name, id] of ids) {
     out.push("", `---- Tool text T${id} ----`, "", cleanText(texts[name]));
@@ -525,7 +537,7 @@ export function checkNoSystemNotices(text) {
 export function toolTexts(data) {
   const texts = {};
   for (const tool of data.tools ?? []) {
-    texts[tool.text] = readFileSync(join(TEXTS, tool.text), "utf8");
+    for (const name of tool.texts) texts[name] = readFileSync(join(TEXTS, name), "utf8");
   }
   return texts;
 }
