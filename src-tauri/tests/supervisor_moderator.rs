@@ -790,9 +790,10 @@ async fn an_edit_of_the_moderator_keeps_ask() {
     // An Edit with the stored Full auto, and one that sets Full auto.
     for prompt in ["the-new-prompt-of-lead.", "the-third-prompt-of-lead."] {
         let mut settings = get_member_settings_with(&core, lead.clone()).await.unwrap();
+        let loaded = settings.permission_preset;
         settings.prompt = prompt.to_owned();
         settings.permission_preset = PermissionPreset::FullAuto;
-        edit_member_with(&core, lead.clone(), settings)
+        edit_member_with(&core, lead.clone(), settings, loaded)
             .await
             .unwrap();
         // Stop turn goes through the inbox after `Edited`: its reply tells
@@ -1081,7 +1082,8 @@ async fn edit_prompt(core: &Core, member: &MemberId, prompt: &str) {
         .unwrap();
     settings.prompt = prompt.to_owned();
     settings.about = NEW_ABOUT.to_owned();
-    edit_member_with(core, member.clone(), settings)
+    let loaded = settings.permission_preset;
+    edit_member_with(core, member.clone(), settings, loaded)
         .await
         .unwrap();
 }

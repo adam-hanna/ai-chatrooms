@@ -432,10 +432,15 @@ describe("Transcript and Edit", () => {
     fireEvent.change(role, { target: { value: " reviewer of code " } });
     await settle(() => fireEvent.click(within(form).getByRole("button", { name: "Save" })));
     // The role goes as the user typed it (#293): no trim.
-    expect(onEdit).toHaveBeenCalledWith("impl", {
-      ...SETTINGS,
-      role: " reviewer of code ",
-    });
+    // Phone issue 1.3: the third value is the preset that the dialog read.
+    expect(onEdit).toHaveBeenCalledWith(
+      "impl",
+      {
+        ...SETTINGS,
+        role: " reviewer of code ",
+      },
+      SETTINGS.permissionPreset,
+    );
     expect(screen.queryByRole("dialog", { name: "Edit impl" })).toBeNull();
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "Edit impl" }));
   });
@@ -472,7 +477,11 @@ describe("Transcript and Edit", () => {
     const prompt = within(form).getByLabelText("Prompt") as HTMLTextAreaElement;
     expect(prompt.value).toBe("");
     await settle(() => fireEvent.click(within(form).getByRole("button", { name: "Save" })));
-    expect(onEdit).toHaveBeenLastCalledWith("impl", expect.objectContaining({ prompt: "" }));
+    expect(onEdit).toHaveBeenLastCalledWith(
+      "impl",
+      expect.objectContaining({ prompt: "" }),
+      SETTINGS.permissionPreset,
+    );
   });
 
   test("Use the preset prompt puts the prompt of the preset role into the form", async () => {
@@ -495,25 +504,30 @@ describe("Transcript and Edit", () => {
       "impl",
       // The prompt goes as the form has it (#293): no trim.
       expect.objectContaining({ role: preset.role, prompt: preset.prompt }),
+      SETTINGS.permissionPreset,
     );
   });
 
-  test("an agent with no stored preset shows Full auto, and a save keeps it", async () => {
+  test("the form shows the preset of the read, and a save sends it as the expected preset", async () => {
+    // Phone issue 1.3: the core compares the preset that `get_member_settings`
+    // gave, not the preset of the view (a view with no preset is not Full auto
+    // in the core since #361).
     const onEdit = vi.fn(() => Promise.resolve());
     renderPanel({
       members: only({ permissionPreset: null }),
-      readSettings: () => Promise.resolve(SETTINGS),
+      readSettings: () => Promise.resolve({ ...SETTINGS, permissionPreset: "edit_worktree" }),
       onEdit,
     });
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Edit impl" })));
     const form = screen.getByRole("dialog", { name: "Edit impl" });
     expect((within(form).getByLabelText("Permission preset") as HTMLSelectElement).value).toBe(
-      "full_auto",
+      "edit_worktree",
     );
     await settle(() => fireEvent.click(within(form).getByRole("button", { name: "Save" })));
     expect(onEdit).toHaveBeenCalledWith(
       "impl",
-      expect.objectContaining({ permissionPreset: "full_auto" }),
+      expect.objectContaining({ permissionPreset: "edit_worktree" }),
+      "edit_worktree",
     );
   });
 

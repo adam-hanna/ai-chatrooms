@@ -9,6 +9,7 @@ import type { RoomSettings as Settings } from "../../bindings/RoomSettings";
 import { CoreError } from "../../core/errors";
 import { summary } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
+import { CHANGED_ELSEWHERE, USE_NEW_VALUES } from "../settings/ChangedLine";
 import {
   isLimitKey,
   LIMIT_KEYS,
@@ -305,5 +306,63 @@ describe("the limits of M5 (design-m5 6.2, 15.6)", () => {
     expect(onSave.mock.calls).toEqual([
       [{ brief: null, settings: { ...DEFAULT_ROOM_SETTINGS, [key]: value } }],
     ]);
+  });
+});
+
+// Phone issue 1.3 (docs/design-phone.md, section 11.2): another screen
+// changes the room while the form shows.
+describe("a change from another screen", () => {
+  function show(room: ReturnType<typeof summary>, onSave: (patch: RoomPatch) => Promise<void>) {
+    return <RoomSettings room={room} onSave={onSave} onClose={() => undefined} />;
+  }
+
+  test("a form with no change takes the new values and shows no line", () => {
+    const onSave = vi.fn((_patch: RoomPatch) => Promise.resolve());
+    const view = render(show(summary({ brief: "Fix the parser." }), onSave));
+    view.rerender(show(summary({ brief: "Fix the lexer." }), onSave));
+    expect(field("Brief").value).toBe("Fix the lexer.");
+    expect(screen.queryByText(CHANGED_ELSEWHERE)).toBeNull();
+  });
+
+  test("a form with a new brief keeps its text, and sends no guardrail", async () => {
+    const onSave = vi.fn((_patch: RoomPatch) => Promise.resolve());
+    const first = summary({ brief: "Fix the parser.", settings: DEFAULT_ROOM_SETTINGS });
+    const view = render(show(first, onSave));
+    fireEvent.change(field("Brief"), { target: { value: "Fix the parser and the tests." } });
+    const changed = { ...DEFAULT_ROOM_SETTINGS, turnBudget: 50 };
+    view.rerender(show(summary({ brief: "Fix the lexer.", settings: changed }), onSave));
+    expect(field("Brief").value).toBe("Fix the parser and the tests.");
+    expect(screen.getByText(CHANGED_ELSEWHERE)).toBeTruthy();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    // The guardrails of the other screen stay: the form did not change them.
+    expect(onSave.mock.calls).toEqual([
+      [{ brief: "Fix the parser and the tests.", settings: null }],
+    ]);
+  });
+
+  test("a form with a new guardrail sends the guardrails of the room with only that field changed", async () => {
+    // The probe of the review of PR #583 (P2-1): the user changes the depth
+    // cap, another screen sets a turn budget of 50.
+    const onSave = vi.fn((_patch: RoomPatch) => Promise.resolve());
+    const first = summary({ brief: "Fix the parser.", settings: DEFAULT_ROOM_SETTINGS });
+    const view = render(show(first, onSave));
+    typeIn("depthCap", "3");
+    const changed = { ...DEFAULT_ROOM_SETTINGS, turnBudget: 50 };
+    view.rerender(show(summary({ brief: "Fix the parser.", settings: changed }), onSave));
+    expect(screen.getByText(CHANGED_ELSEWHERE)).toBeTruthy();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    expect(onSave.mock.calls).toEqual([
+      [{ brief: null, settings: { ...DEFAULT_ROOM_SETTINGS, depthCap: 3, turnBudget: 50 } }],
+    ]);
+  });
+
+  test("Use the new values puts the values of the room into the form", () => {
+    const onSave = vi.fn((_patch: RoomPatch) => Promise.resolve());
+    const view = render(show(summary({ brief: "Fix the parser." }), onSave));
+    fireEvent.change(field("Brief"), { target: { value: "Mine." } });
+    view.rerender(show(summary({ brief: "Theirs." }), onSave));
+    fireEvent.click(screen.getByRole("button", { name: USE_NEW_VALUES }));
+    expect(field("Brief").value).toBe("Theirs.");
+    expect(screen.queryByText(CHANGED_ELSEWHERE)).toBeNull();
   });
 });
