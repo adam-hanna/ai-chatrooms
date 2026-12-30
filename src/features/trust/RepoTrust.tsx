@@ -11,6 +11,7 @@ import { type CoreError, toCoreError } from "../../core/errors";
 import { Modal } from "../roomSettings/Modal";
 import "../roomSettings/roomSettings.css";
 import "./trust.css";
+import { useDataRevision } from "../../state/dataSignals";
 
 /** The two calls of the trust. Each one rejects with a `CoreError`. */
 export type TrustApi = {
@@ -142,6 +143,17 @@ export function RepoTrustPanel(props: RepoTrustPanelProps): JSX.Element {
   useEffect(() => {
     if (props.version !== undefined && props.version > 0) reload(path, true);
   }, [props.version]);
+
+  // Phone issue 1.3 (docs/design-phone.md, section 11.1): `data://changed`
+  // with `repo_trust`, or a resync, reads again while the panel shows.
+  const changes = useDataRevision("repo_trust");
+  const firstChanges = useRef(changes);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only a new count reads again.
+  useEffect(() => {
+    if (changes === firstChanges.current) return;
+    firstChanges.current = changes;
+    reload(path, true);
+  }, [changes]);
 
   async function change(trusted: boolean): Promise<void> {
     if (sending.current) return;

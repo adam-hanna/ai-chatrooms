@@ -8,6 +8,13 @@
 // that start from its current settings: "Edit moderator" (`edit_member`, no
 // rules list, the provider read-only) and "Replace moderator"
 // (`set_moderator`).
+//
+// Two screens (docs/design-phone.md, section 11.2; phone issue 1.3): the form
+// starts from the settings that `get_member_settings` read, and `edit_member`
+// sends the preset of that read (`expectedPreset`). The core refuses a stale
+// form with `conflict`. When another screen changes the agent while the
+// dialog shows, a form with no change reads the settings again. A form with a
+// change keeps its text and shows "This changed on another device.".
 
 import { type JSX, type RefObject, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
@@ -16,6 +23,7 @@ import type { MemberView } from "../../bindings/MemberView";
 import type { ModelOptions } from "../../bindings/ModelOptions";
 import type { NewAgent } from "../../bindings/NewAgent";
 import type { NewModerator } from "../../bindings/NewModerator";
+import type { PermissionPreset } from "../../bindings/PermissionPreset";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
 import { errorText } from "../../core/coreText";
@@ -26,6 +34,7 @@ import { otherPromptBytes } from "../agentForm/promptSize";
 import { agentRolePreset } from "../agentForm/rolePresets";
 import { trimAbout } from "../agentForm/validate";
 import { Modal } from "../roomSettings/Modal";
+import { ChangedLine } from "../settings/ChangedLine";
 import { agentOfMember, BUILT_IN_DEFAULTS, settingsOf, thresholdError } from "./agentSettings";
 import { ERROR_TEXT_LIMIT, firstChars } from "./memberText";
 
@@ -43,8 +52,15 @@ export type EditAgentProps = {
   rules: RulesApi | undefined;
   /** The current settings of the agent (`get_member_settings`). Rejects with a `CoreError`. */
   readSettings: (memberId: string) => Promise<AgentSettings>;
-  /** Rejects with a `CoreError`. */
-  onEdit: (memberId: string, settings: AgentSettings) => Promise<void>;
+  /**
+   * Rejects with a `CoreError`. `expectedPreset` is the preset of the
+   * settings that the dialog read (phone issue 1.3).
+   */
+  onEdit: (
+    memberId: string,
+    settings: AgentSettings,
+    expectedPreset: PermissionPreset,
+  ) => Promise<void>;
   onClose: () => void;
   /** The controls that get the focus back at the close (the button that opened the dialog). */
   returnFocus: RefObject<HTMLElement | null>[];
@@ -60,7 +76,41 @@ export type EditAgentProps = {
 type Read =
   | { state: "reading" }
   | { state: "failed"; text: string }
-  | { state: "ready"; prompt: string };
+  | {
+      state: "ready";
+      settings: AgentSettings;
+      /** `editKey` of the member at the read. */
+      key: string;
+      /** A new number at each read: a new read gives a new form. */
+      count: number;
+    };
+
+/**
+ * The fields of a member that the Edit dialog shows. A change of one of them
+ * while the dialog shows comes from another screen (phone issue 1.3). The
+ * state, the queue and the context are not in the key.
+ */
+export function editKey(member: MemberView): string {
+  return JSON.stringify([
+    member.role,
+    member.about,
+    member.model,
+    member.effort,
+    member.permissionPreset,
+    member.contextPolicy,
+    member.compactThreshold,
+    member.promptBytes,
+  ]);
+}
+
+/** The props of a form of the dialog, after the read. */
+type FormProps = EditAgentProps & {
+  settings: AgentSettings;
+  /** Another screen changed the agent after the read. */
+  stale: boolean;
+  /** Reads the settings again: the form gets the new values. */
+  onReload: () => void;
+};
 
 /** The title of the dialog of each use (design-m5 15.2). */
 function titleOf(props: EditAgentProps): string {
@@ -80,25 +130,38 @@ export function EditAgent(props: EditAgentProps): JSX.Element {
   const { member, readSettings } = props;
   const [read, setRead] = useState<Read>({ state: "reading" });
   const reading = useRef(0);
+  // The key of the member now, for the answer of a read.
+  const keyNow = useRef(editKey(member));
+  keyNow.current = editKey(member);
 
-  const load = useCallback(() => {
-    reading.current += 1;
-    const mine = reading.current;
-    setRead({ state: "reading" });
-    readSettings(member.id).then(
-      (settings) => {
-        if (reading.current === mine) setRead({ state: "ready", prompt: settings.prompt });
-      },
-      (reason: unknown) => {
-        if (reading.current === mine) {
-          setRead({
-            state: "failed",
-            text: firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT),
-          });
-        }
-      },
-    );
-  }, [member.id, readSettings]);
+  /** Reads the settings. `quiet`: the form shows until the answer comes (phone issue 1.3). */
+  const read_ = useCallback(
+    (quiet: boolean) => {
+      reading.current += 1;
+      const mine = reading.current;
+      if (!quiet) setRead({ state: "reading" });
+      // The key before the read: a change during the read gives a stale form.
+      const key = keyNow.current;
+      readSettings(member.id).then(
+        (settings) => {
+          if (reading.current === mine) {
+            setRead({ state: "ready", settings, key, count: mine });
+          }
+        },
+        (reason: unknown) => {
+          if (reading.current === mine) {
+            setRead({
+              state: "failed",
+              text: firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT),
+            });
+          }
+        },
+      );
+    },
+    [member.id, readSettings],
+  );
+  const load = useCallback(() => read_(false), [read_]);
+  const reload = useCallback(() => read_(true), [read_]);
 
   useEffect(() => {
     load();
@@ -111,10 +174,31 @@ export function EditAgent(props: EditAgentProps): JSX.Element {
   if (read.state !== "ready") {
     return <ReadDialog {...props} read={read} onRetry={load} />;
   }
+  const form: FormProps = {
+    ...props,
+    settings: read.settings,
+    stale: read.key !== editKey(member),
+    onReload: reload,
+  };
   if (member.isModerator) {
-    return <ModeratorForm {...props} prompt={read.prompt} />;
+    return <ModeratorForm key={read.count} {...form} />;
   }
-  return <EditForm {...props} prompt={read.prompt} />;
+  return <EditForm key={read.count} {...form} />;
+}
+
+/**
+ * The step of a form when another screen changed the agent: a form with no
+ * change reads the settings again. A form with a change shows the line.
+ */
+function useStale(stale: boolean, dirty: boolean, onReload: () => void): boolean {
+  const asked = useRef(false);
+  useEffect(() => {
+    if (stale && !dirty && !asked.current) {
+      asked.current = true;
+      onReload();
+    }
+  }, [stale, dirty, onReload]);
+  return stale && dirty;
 }
 
 /** The dialog while the settings are read, or after the read failed. */
@@ -159,10 +243,16 @@ function ReadDialog(
   );
 }
 
-/** The form of an agent, with the current prompt of the agent. */
-function EditForm(props: EditAgentProps & { prompt: string }): JSX.Element {
-  const { member } = props;
-  const [agent, setAgent] = useState<NewAgent>(() => agentOfMember(member, props.prompt));
+/** The form of an agent, with the current settings of the agent. */
+function EditForm(props: FormProps): JSX.Element {
+  const { member, settings } = props;
+  // The preset of the read, not of the view (phone issue 1.3): the core
+  // compares the preset of the read.
+  const [initial] = useState<NewAgent>(() => ({
+    ...agentOfMember(member, settings.prompt),
+    permissionPreset: settings.permissionPreset,
+  }));
+  const [agent, setAgent] = useState<NewAgent>(initial);
   // The prompt of the preset role that the user chose, when it differs from
   // the prompt of the form. The form never replaces the prompt by itself.
   const [offer, setOffer] = useState<{ role: string; prompt: string } | null>(null);
@@ -171,6 +261,11 @@ function EditForm(props: EditAgentProps & { prompt: string }): JSX.Element {
   const threshold = thresholdError(agent.compactThreshold);
   const blocked = threshold !== null;
   const taken = props.members.filter((item) => item.id !== member.id).map((item) => item.name);
+  const changedElsewhere = useStale(
+    props.stale,
+    JSON.stringify(agent) !== JSON.stringify(initial),
+    props.onReload,
+  );
 
   /**
    * A change of the role keeps the prompt: the agent form fills the prompt
@@ -199,7 +294,7 @@ function EditForm(props: EditAgentProps & { prompt: string }): JSX.Element {
     if (blocked) {
       return;
     }
-    await props.onEdit(member.id, settingsOf(agent, member));
+    await props.onEdit(member.id, settingsOf(agent, member), settings.permissionPreset);
     props.onClose();
   }
 
@@ -230,6 +325,7 @@ function EditForm(props: EditAgentProps & { prompt: string }): JSX.Element {
         memberId: member.id,
       }}
     >
+      {changedElsewhere && <ChangedLine onUse={props.onReload} />}
       {offer !== null && (
         <p className="hint members-edit-offer">
           The prompt stays as it is.{" "}
@@ -281,10 +377,16 @@ function modelOf(model: string | null): string | null {
 }
 
 /** "Edit moderator" and "Replace moderator": the form of the moderator, from its current settings. */
-function ModeratorForm(props: EditAgentProps & { prompt: string }): JSX.Element {
-  const { member } = props;
+function ModeratorForm(props: FormProps): JSX.Element {
+  const { member, settings: loaded } = props;
   const replace = props.use === "replace";
-  const [value, setValue] = useState<NewModerator>(() => moderatorOfMember(member, props.prompt));
+  const [initial] = useState<NewModerator>(() => moderatorOfMember(member, loaded.prompt));
+  const [value, setValue] = useState<NewModerator>(initial);
+  const changedElsewhere = useStale(
+    props.stale,
+    JSON.stringify(value) !== JSON.stringify(initial),
+    props.onReload,
+  );
 
   async function submit(): Promise<void> {
     const { settings } = value;
@@ -301,18 +403,23 @@ function ModeratorForm(props: EditAgentProps & { prompt: string }): JSX.Element 
       });
     } else {
       // The role and the preset of the moderator do not change (section 13.7).
-      await props.onEdit(member.id, {
-        role: member.role,
-        about: trimAbout(settings.about),
-        prompt: blankToEmpty(settings.prompt),
-        model: modelOf(settings.model),
-        effort: settings.effort,
-        // A moderator runs on Ask (design-m5 13.2). A view with no preset is
-        // not Full auto here (`memberPreset` is the rule of an agent of M1).
-        permissionPreset: member.permissionPreset ?? "ask",
-        contextPolicy: settings.contextPolicy ?? member.contextPolicy,
-        compactThreshold: settings.compactThreshold ?? member.compactThreshold,
-      });
+      // A moderator runs on Ask (design-m5 13.2): the form sends the
+      // preset that it read, and the hub keeps it (section 13.7). It is also
+      // the preset that the core compares (phone issue 1.3).
+      await props.onEdit(
+        member.id,
+        {
+          role: member.role,
+          about: trimAbout(settings.about),
+          prompt: blankToEmpty(settings.prompt),
+          model: modelOf(settings.model),
+          effort: settings.effort,
+          permissionPreset: loaded.permissionPreset,
+          contextPolicy: settings.contextPolicy ?? member.contextPolicy,
+          compactThreshold: settings.compactThreshold ?? member.compactThreshold,
+        },
+        loaded.permissionPreset,
+      );
     }
     props.onClose();
   }
@@ -332,6 +439,8 @@ function ModeratorForm(props: EditAgentProps & { prompt: string }): JSX.Element 
       onClose={props.onClose}
       returnFocus={props.returnFocus}
       failurePrefix={replace ? "The moderator was not replaced:" : "The moderator was not changed:"}
-    />
+    >
+      {changedElsewhere && <ChangedLine onUse={props.onReload} />}
+    </AgentDialog>
   );
 }

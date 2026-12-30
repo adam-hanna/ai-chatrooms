@@ -187,6 +187,9 @@ async function startRoom(room: RoomSummary, members: MemberView[]) {
   const core = new FakeCore();
   const view = render(<App api={core.api} agentApi={AGENT_API} />);
   await settle(() => core.listen());
+  // Phone issue 1.3: a person is at the window (an input in the last 2
+  // minutes), so the shown room is marked read.
+  fireEvent.pointerDown(window);
   await waitForCall(core, "listRooms");
   await settle(() => {
     core.resolve("appInfo", INFO);

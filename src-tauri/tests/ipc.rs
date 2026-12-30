@@ -1011,7 +1011,8 @@ fn valid_args(command: &str) -> Value {
         "describe_session" => json!({ "provider": FAKE, "sessionId": "s1" }),
         "edit_member" => json!({ "memberId": REVIEWER, "settings": {
             "role": "r", "prompt": "", "model": null, "effort": null,
-            "permissionPreset": "full_auto", "contextPolicy": "compact", "compactThreshold": 75 } }),
+            "permissionPreset": "full_auto", "contextPolicy": "compact", "compactThreshold": 75 },
+            "expectedPreset": "full_auto" }),
         "get_agent_defaults" | "list_approvals" => json!({}),
         "get_member_settings"
         | "list_approval_rules"
@@ -1025,7 +1026,8 @@ fn valid_args(command: &str) -> Value {
         "revoke_approval_rule" => json!({ "ruleId": "a1" }),
         "set_agent_defaults" => json!({ "defaults": {
             "permissionPreset": "edit_worktree", "workerPolicy": "compact",
-            "moderatorPolicy": "restart", "compactThreshold": 75, "worktree": false } }),
+            "moderatorPolicy": "restart", "compactThreshold": 75, "worktree": false },
+            "expectedPreset": "edit_worktree" }),
         // M4 (`docs/design-m4.md`, section 14.1).
         "choose_cli_path" | "clear_cli_path" => json!({ "provider": FAKE }),
         "delete_room" => json!({ "roomId": ROOM }),
@@ -3650,6 +3652,44 @@ fn the_write_of_the_agent_defaults_sends_data_changed_and_a_failed_write_sends_n
     harness.invoke(command, valid_args(command)).unwrap();
     assert_data_event(&received, part, command);
     assert_no_data_event(&harness, &received, part);
+}
+
+/// Phone issue 1.3 (`docs/design-phone.md`, section 11.2): the argument
+/// `expectedPreset` of the window. A form that loaded another preset than
+/// the stored one gets `conflict` with the text of the design, the core
+/// writes nothing and sends no `data://changed`. Then the form that loaded
+/// the stored preset saves, also Full auto.
+#[test]
+fn a_stale_set_agent_defaults_gives_conflict_and_writes_nothing() {
+    let (harness, received) = data_harness(HubMode::Stopped, None);
+    let part = DataPart::AgentDefaults;
+    let command = "set_agent_defaults";
+    let mut full_auto = valid_args(command);
+    full_auto["defaults"]["permissionPreset"] = json!("full_auto");
+    full_auto["expectedPreset"] = json!("ask");
+    let error = harness.invoke(command, full_auto.clone()).unwrap_err();
+    assert_eq!(error_kind(&error), "conflict", "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("This changed in the meantime. Look at the new values and try again."),
+        "{error}"
+    );
+    assert_no_data_event(&harness, &received, part);
+    let stored = harness.invoke("get_agent_defaults", json!({})).unwrap();
+    assert_eq!(stored["permissionPreset"], json!("edit_worktree"));
+
+    // A call with no `expectedPreset` is refused by the IPC layer.
+    let mut missing = full_auto.clone();
+    missing.as_object_mut().unwrap().remove("expectedPreset");
+    assert!(harness.invoke(command, missing).is_err());
+    assert_no_data_event(&harness, &received, part);
+
+    full_auto["expectedPreset"] = json!("edit_worktree");
+    harness.invoke(command, full_auto).unwrap();
+    assert_data_event(&received, part, command);
+    let stored = harness.invoke("get_agent_defaults", json!({})).unwrap();
+    assert_eq!(stored["permissionPreset"], json!("full_auto"));
 }
 
 #[test]

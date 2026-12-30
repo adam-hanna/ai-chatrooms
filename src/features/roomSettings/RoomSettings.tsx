@@ -1,12 +1,20 @@
 // The room settings: the brief and the guardrails (PRD 7.5, PRD 11.4;
 // docs/design-m2.md, sections 5.6, 11.4 and 11.5).
+//
+// Two screens (docs/design-phone.md, section 11.2; phone issue 1.3): the form
+// keeps the values that it loaded (`base`) and sends only the parts that the
+// user changed from them. New values of the room replace a form with no
+// change. A form with a change keeps its text and shows "This changed on
+// another device.".
 
 import { type FormEvent, type JSX, useEffect, useId, useRef, useState } from "react";
 import type { RoomPatch } from "../../bindings/RoomPatch";
+import type { RoomSettings as Settings } from "../../bindings/RoomSettings";
 import type { RoomSummary } from "../../bindings/RoomSummary";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
-import { checkSettings, patchOf, ROOM_SETTING_FIELDS, settingsDraft } from "./form";
+import { ChangedLine } from "../settings/ChangedLine";
+import { checkSettings, patchOf, ROOM_SETTING_FIELDS, sameDraft, settingsDraft } from "./form";
 import { GuardrailField } from "./GuardrailField";
 import "./roomSettings.css";
 
@@ -26,15 +34,53 @@ export const BRIEF_NOTE = "Agents get the new brief with their next turn.";
  * sends only the parts that changed. A value out of the range of
  * `SETTINGS_LIMITS` shows its error and sends nothing.
  */
+/** The brief and the guardrails of a room. */
+type Loaded = { brief: string; settings: Settings };
+
+function loadedOf(room: RoomSummary): Loaded {
+  return { brief: room.brief, settings: room.settings };
+}
+
+/** The values of `Loaded` as one text: a new room object with the same values is no change. */
+function keyOf(loaded: Loaded): string {
+  return JSON.stringify([loaded.brief, loaded.settings]);
+}
+
 export function RoomSettings(props: RoomSettingsProps): JSX.Element {
   const { room } = props;
   const id = useId();
   const [brief, setBrief] = useState(room.brief);
   const [settings, setSettings] = useState(() => settingsDraft(room.settings));
+  /** The values that the form loaded: the save sends only the parts that differ from them. */
+  const [base, setBase] = useState<Loaded>(() => loadedOf(room));
   const [checked, setChecked] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<CoreError | null>(null);
   const briefField = useRef<HTMLTextAreaElement>(null);
+
+  const current = loadedOf(room);
+  const same = (a: Loaded) =>
+    brief.trim() === a.brief.trim() && sameDraft(settings, settingsDraft(a.settings));
+  const dirty = !same(base);
+  // New values of the room (another screen, a resync) replace a form with no
+  // change, and a form that has the same values.
+  const [seen, setSeen] = useState(() => keyOf(current));
+  if (seen !== keyOf(current)) {
+    setSeen(keyOf(current));
+    if (!dirty) {
+      setBrief(current.brief);
+      setSettings(settingsDraft(current.settings));
+    }
+    if (!dirty || same(current)) setBase(current);
+  }
+  const changedElsewhere = dirty && keyOf(base) !== keyOf(current);
+  const takeNewValues = () => {
+    setBrief(current.brief);
+    setSettings(settingsDraft(current.settings));
+    setBase(current);
+    setChecked(false);
+    setError(null);
+  };
 
   useEffect(() => {
     briefField.current?.focus();
@@ -42,7 +88,7 @@ export function RoomSettings(props: RoomSettingsProps): JSX.Element {
 
   const found = checkSettings(settings);
   const errors = checked ? found.errors : {};
-  const briefChanged = brief.trim() !== room.brief.trim();
+  const briefChanged = brief.trim() !== base.brief.trim();
 
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
@@ -56,7 +102,7 @@ export function RoomSettings(props: RoomSettingsProps): JSX.Element {
       }
       return;
     }
-    const patch = patchOf(room, brief, found.settings);
+    const patch = patchOf(base, brief, found.settings);
     if (patch === null) {
       props.onClose();
       return;
@@ -116,6 +162,7 @@ export function RoomSettings(props: RoomSettingsProps): JSX.Element {
             />
           ))}
         </div>
+        {changedElsewhere && <ChangedLine onUse={takeNewValues} />}
         <div className="room-settings-actions">
           <button type="submit" className="primary">
             {saving ? "Saving…" : "Save"}

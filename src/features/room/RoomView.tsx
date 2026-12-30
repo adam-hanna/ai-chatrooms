@@ -10,6 +10,7 @@ import type { MessageDraft } from "../../bindings/MessageDraft";
 import type { ModelOptions } from "../../bindings/ModelOptions";
 import type { NewMember } from "../../bindings/NewMember";
 import type { NewModerator } from "../../bindings/NewModerator";
+import type { PermissionPreset } from "../../bindings/PermissionPreset";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
 import type { RepoTrustInfo } from "../../bindings/RepoTrustInfo";
@@ -113,7 +114,12 @@ export type MembersM3Props = {
   onRestart: (memberId: string) => Promise<void>;
   onStopTurn: (memberId: string) => Promise<void>;
   onStartFresh: (memberId: string) => Promise<void>;
-  onEdit: (memberId: string, settings: AgentSettings) => Promise<void>;
+  /** `expectedPreset`: the preset that the Edit form loaded (phone issue 1.3). */
+  onEdit: (
+    memberId: string,
+    settings: AgentSettings,
+    expectedPreset: PermissionPreset,
+  ) => Promise<void>;
   /** The Edit dialog: the current settings of an agent, with its prompt (`get_member_settings`). */
   readSettings: (memberId: string) => Promise<AgentSettings>;
   /** Shows the view "Agents" with this agent. */
@@ -161,7 +167,11 @@ export type RoomCalls = {
   restartMember: (memberId: string) => Promise<void>;
   stopTurn: (memberId: string) => Promise<void>;
   startFresh: (memberId: string) => Promise<void>;
-  editMember: (memberId: string, settings: AgentSettings) => Promise<void>;
+  editMember: (
+    memberId: string,
+    settings: AgentSettings,
+    expectedPreset: PermissionPreset,
+  ) => Promise<void>;
   memberSettings: (memberId: string) => Promise<AgentSettings>;
   listSessions: (provider: string) => Promise<SessionOption[]>;
   describeSession: (provider: string, sessionId: string) => Promise<SessionOption>;

@@ -219,3 +219,20 @@
 .settings-grid > .settings-field > label {
   align-self: end;
 }
+
+/* Phone issue 1.3: "This changed on another device." in a form with an edit. */
+.settings-changed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  color: var(--color-text);
+  background: var(--color-warning-bg);
+  border: 1px solid var(--color-warning-border);
+  border-radius: var(--radius);
+}
+
+.settings-changed p {
+  margin: 0;
+}

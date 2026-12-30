@@ -478,9 +478,10 @@ impl Hub {
             HubCommand::EditMember {
                 member,
                 settings,
+                expected_preset,
                 reply,
             } => {
-                let result = self.edit_member(&member, &settings).await;
+                let result = self.edit_member(&member, &settings, expected_preset).await;
                 self.answer("edit_member", reply, result);
             }
             HubCommand::ResetSeen {
@@ -3102,7 +3103,10 @@ mod tests {
         let row = h.store.member(&impl_id).await.unwrap().unwrap();
         let mut settings = row.agent_settings();
         settings.permission_preset = crate::model::PermissionPreset::Ask;
-        h.hub.edit_member(impl_id.clone(), settings).await.unwrap();
+        h.hub
+            .edit_member(impl_id.clone(), settings, row.launch_preset())
+            .await
+            .unwrap();
         let idle_on = |preset| MemberStatus {
             process_preset: Some(preset),
             ..MemberStatus::new(MemberState::Idle)

@@ -4,6 +4,12 @@
 // an agent that exists. Issue 5.1 adds the role defaults (`roles`), with
 // `providers` and `loadModels`, and takes the help of each preset from the
 // catalog texts of each provider (`ProviderStatus.texts`, section 5.5).
+//
+// Two screens (docs/design-phone.md, section 11.2; phone issue 1.3): the form
+// keeps the values that it loaded (`base`). New defaults from the core replace
+// a form with no change. A form with a change keeps its text and shows "This
+// changed on another device.". A save sends the preset of `base`: the core
+// refuses it with `conflict` when another screen changed the preset.
 
 import { type FormEvent, type JSX, useId, useState } from "react";
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
@@ -15,6 +21,7 @@ import { type CoreError, toCoreError } from "../../core/errors";
 import { POLICIES, POLICY_TEXT, PRESET_LABELS, PRESETS } from "../agentForm/context";
 import { THRESHOLD_MAX, THRESHOLD_MIN, thresholdError } from "../members/agentSettings";
 import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningBadge";
+import { ChangedLine } from "./ChangedLine";
 import { normalRoles, RoleDefaultsEditor, sameRoles } from "./RoleDefaultsEditor";
 import "./settings.css";
 
@@ -30,8 +37,11 @@ export type AgentDefaultsGroupProps = {
   defaults: AgentDefaults;
   providers: ProviderStatus[];
   loadModels(provider: string): Promise<ModelOptions>;
-  /** Rejects with a `CoreError`. */
-  onSave(next: AgentDefaults): Promise<void>;
+  /**
+   * Rejects with a `CoreError`. `expectedPreset` is the preset of the
+   * defaults that the form loaded (phone issue 1.3).
+   */
+  onSave(next: AgentDefaults, expectedPreset: PermissionPreset): Promise<void>;
 };
 
 /** The form keeps the threshold as text, so that the user can clear it and type. */
@@ -59,21 +69,33 @@ function sameDraft(a: Draft, b: Draft): boolean {
 
 export function AgentDefaultsGroup(props: AgentDefaultsGroupProps): JSX.Element {
   const id = useId();
-  const saved = draftOf(props.defaults);
-  const [draft, setDraft] = useState<Draft>(saved);
+  const current = draftOf(props.defaults);
+  const [draft, setDraft] = useState<Draft>(current);
+  /** The values that the form loaded: the save compares its preset. */
+  const [base, setBase] = useState<Draft>(current);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<CoreError | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [checked, setChecked] = useState(false);
-  const dirty = !sameDraft(draft, saved);
+  const dirty = !sameDraft(draft, base);
 
-  // New defaults from the core (another save, a resync) replace a form with
-  // no change.
+  // New defaults from the core (a save of this form, another screen, a
+  // resync) replace a form with no change, and a form that has the same
+  // values. A form with another change keeps its text.
   const [seen, setSeen] = useState(props.defaults);
   if (seen !== props.defaults) {
     setSeen(props.defaults);
-    if (sameDraft(draft, draftOf(seen))) setDraft(draftOf(props.defaults));
+    if (sameDraft(draft, base)) setDraft(current);
+    if (sameDraft(draft, base) || sameDraft(draft, current)) setBase(current);
   }
+  const changedElsewhere = dirty && !sameDraft(base, current);
+  const takeNewValues = () => {
+    setDraft(current);
+    setBase(current);
+    setChecked(false);
+    setFailure(null);
+    setStatus(null);
+  };
 
   const threshold = thresholdOf(draft.threshold);
   const thresholdProblem = thresholdError(threshold);
@@ -93,7 +115,10 @@ export function AgentDefaultsGroup(props: AgentDefaultsGroupProps): JSX.Element 
     const { threshold: _text, ...rest } = draft;
     setBusy(true);
     try {
-      await props.onSave({ ...rest, roles: normalRoles(rest.roles), compactThreshold: threshold });
+      await props.onSave(
+        { ...rest, roles: normalRoles(rest.roles), compactThreshold: threshold },
+        base.permissionPreset,
+      );
       setStatus("The defaults are saved. They apply to each new agent.");
       setChecked(false);
     } catch (reason: unknown) {
@@ -239,19 +264,13 @@ export function AgentDefaultsGroup(props: AgentDefaultsGroupProps): JSX.Element 
             onChange={(roles) => change({ roles })}
           />
 
+          {changedElsewhere && <ChangedLine onUse={takeNewValues} />}
+
           <div className="settings-actions">
             <button type="submit" className="primary" disabled={!dirty}>
               {busy ? "Saving…" : "Save"}
             </button>
-            <button
-              type="button"
-              disabled={!dirty}
-              onClick={() => {
-                setDraft(saved);
-                setChecked(false);
-                setFailure(null);
-              }}
-            >
+            <button type="button" disabled={!dirty} onClick={takeNewValues}>
               Undo changes
             </button>
           </div>

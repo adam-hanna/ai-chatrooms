@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 306f76f45128f438d34a417d934e4d1e1aa27444b70f5c669dbfa68015c7f4fd # shrinks to case = Case2 { agents: 2, settings: SettingsPick { depth_cap: 0, turns: 0, concurrent: 0, budget: 0, duplicate: false, short_timeout: false, waiting: 0, moderator: 0 }, ops: [Edit { agent: 0, change: 18 }], start: Moderated }
+cc 6acc5fbeb364bfd18248f5df639af375d3609d2af721be2677dfb697f0c0f364 # shrinks to case = Case2 { agents: 2, settings: SettingsPick { depth_cap: 0, turns: 0, concurrent: 0, budget: 0, duplicate: false, short_timeout: false, waiting: 0, moderator: 0 }, ops: [Edit { agent: 0, change: 18 }], start: Moderated }
