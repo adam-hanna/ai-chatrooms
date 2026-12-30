@@ -159,6 +159,9 @@ rmcp = { version = "3.12.1", default-features = false, features = [
   "reqwest",
   "transport-streamable-http-client-reqwest",
 ] }
+# The buffer sizes of the socket of the standard error in
+# tests/shell_line_shells.rs (issue #549).
+socket2 = "0.6.5"
 tauri = { version = "~2.13.0", features = ["test"] }
 tempfile = "3.27.0"
 # `tokio::time::pause` for tests of time limits.
