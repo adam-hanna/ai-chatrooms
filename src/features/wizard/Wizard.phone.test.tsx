@@ -193,7 +193,7 @@ describe("the steps", () => {
     renderWizard();
     await settle();
     expect(shownSteps()).toEqual(["1. Room"]);
-    expect(screen.getByText(`Step 2 of ${PHONE_STEPS.length}: Room`)).toBeTruthy();
+    expect(screen.getByText(`Step 1 of ${PHONE_STEPS.length - 1}: Room`)).toBeTruthy();
     // The page bar of the shell cancels: no Cancel, and no Start before the last step.
     expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Start" })).toBeNull();

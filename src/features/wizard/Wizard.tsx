@@ -964,7 +964,11 @@ export function Wizard(props: WizardProps): JSX.Element {
         {!phone && <h1 id={`${id}-title`}>New room</h1>}
         {phone && (
           <p className="wizard-step-count">
-            Step {stepIndex + 1} of {PHONE_STEPS.length}: {PHONE_STEP_NAMES[step]}
+            {/* The steps of the form have the numbers of their headings; the
+                templates come before them, with no number. */}
+            {step === "templates"
+              ? PHONE_STEP_NAMES.templates
+              : `Step ${stepIndex} of ${PHONE_STEPS.length - 1}: ${PHONE_STEP_NAMES[step]}`}
           </p>
         )}
 
