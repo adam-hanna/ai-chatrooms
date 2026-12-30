@@ -439,6 +439,8 @@ pub const UPDATE_NOW_VARIABLE: &str = "AICHATROOMS_UPDATE_NOW";   // lib.rs read
 pub const REMOTE_STOP_LIMIT: Duration;           // 500 ms
 pub const WATCHDOG_END_LIMIT: Duration;          // 3 s
 pub const BROKEN_TEXT: &str;                     // the text of UpdatePhase::Broken
+pub const LIST_UNKNOWN_TEXT: &str;               // row 7: the list stays unknown (issue #585)
+pub const LIST_READ_TRIES: u32;                  // 5 reads, Timing::poll apart
 // update/record.rs
 pub const RECORD_FILE: &str = "update.json";
 pub const LOCK_WAIT_AFTER_UPDATE: Duration;      // 15 s
@@ -479,7 +481,7 @@ More rules of U5:
 - A failed step always waits before the next try: a check that panics counts as a failed check (`last_check` with `ok: false`), and the schedule then waits for its next wake.
 - `Waiting` asks the hub each 2 s (`SetUpdateHold { on: true }` again). It goes on only after two empty answers, the second about 2 s after the first. An answer that is an error is not empty.
 - A failure after the stop of the core (also a panic) writes `failed` and restarts in the old version, except `PreviousAppNotRestored` (`Broken`).
-- No log line of the updater above debug level holds a path: the path of the app, the reason of a shared place (it names the path and can name another account), the text of an install error and of a failed start of the AppImage go only to debug level. A test of the source text (`update::tests::no_log_line_above_debug_holds_a_path`) checks the files of the updater and `lib.rs`.
+- No log line of the updater above debug level holds a path: the path of the app, the reason of a shared place (it names the path and can name another account), the text of an install error and of a failed start of the AppImage go only to debug level. A test of the source text (`update::tests::no_log_line_above_debug_holds_a_path`) checks the files of the updater and `lib.rs`: each part of a log call outside its string literals, so a field before the message and a format argument after it (issue #585). A value that a message captures by name (`"{shown}"`) is a limit of a test of the source text: it does not see it.
 
 ## 5. The check
 
@@ -621,7 +623,7 @@ One self-made code-signing certificate signs the app of each macOS release, in p
 | 4 | `Downloading` | Failure, a bad signature, or the switch goes off | `Idle` with `error`. The core did not change |
 | 5 | `Downloading` | `cancel_update` | `Idle` |
 | 6 | `Downloading` | Done. The place is not good any more | `Idle` with the new action and its reason |
-| 7 | `Downloading` | Done | `Confirm`, with the agents that work now (the list can be empty). U5: a failed read of the list keeps `Downloading`, and the service asks again each 2 s; an unknown list never shows as "no agent works" |
+| 7 | `Downloading` | Done | `Confirm`, with the agents that work now (the list can be empty). U5: a failed read of the list keeps `Downloading`, and the service asks again each 2 s; an unknown list never shows as "no agent works". Issue #585: after `LIST_READ_TRIES` (5) failed reads, `Idle` with the error `LIST_UNKNOWN_TEXT` ("The app could not read which agents work now."), the package dropped and the offer kept; the dialog shows the row Error with **Try again**. The log has one warning for the first failed read and one for the end, and the reads between them only at debug level. A stopped hub gives `Idle` with its error at once |
 | 8 | `Confirm` | `confirm_update(now)` | Hold on, then `Installing` |
 | 9 | `Confirm` | `confirm_update(when_idle)` (refused when remote access is on, section 7.6) | Hold on, then `Waiting`. `Installing` at once when no agent works |
 | 10 | `Downloading`, `Confirm`, `Waiting` | `cancel_update` | Hold off, then `Idle` and its event. The package is dropped. While the hold goes off (at most 5 s), the phase stays, and the service refuses each other command |
@@ -1260,7 +1262,7 @@ These are drafts. They are not on GitHub. Common rules for each issue:
   - After a failed "off" (`SetUpdateHold { on: false }` answers an error), the flag of the hub is already off, but the wakes wait. Send "off" again until it answers `Ok`; a second "off" sends the wakes that the first one could not send.
   - One answer costs one read of the rooms and two reads for each room that is not closed. A call every 2 s is acceptable; do not ask more often.
 - **Acceptance.** The service, order, restart-process and record tests of 12.1. With the switch off, a test counts zero requests at the server of U3. A cancel works in each state that permits it. No path leaves the hold on without an install.
-- **Built (PR #579).** The contracts that U5 added are in section 4.3. The additions to the types of section 4.1 for the UI (U7): `UpdateOffer.path`, `UpdateStatus.system` (`UpdateSystem`) and `UpdatePhase::Broken { text, previous_app }`; the row `UnknownPackage` of section 9.2. `update.json` got the key `seen` (section 7.4). `skip_update` does not wait for the core; with no core it answers `unavailable`. The review of PR #579 added: the list of `Confirm` read again each 2 s, the order of row 10, no exit during the install (section 7.2), the read of `update.json` under the lock, and the log rule of section 4.3. Not verified: a real install, a real restart, a quit during the install, and the Windows and AppImage paths (each needs a release build; U8 and the proof of section 12.4).
+- **Built (PR #579).** The contracts that U5 added are in section 4.3. The additions to the types of section 4.1 for the UI (U7): `UpdateOffer.path`, `UpdateStatus.system` (`UpdateSystem`) and `UpdatePhase::Broken { text, previous_app }`; the row `UnknownPackage` of section 9.2. `update.json` got the key `seen` (section 7.4). `skip_update` does not wait for the core; with no core it answers `unavailable`. The review of PR #579 added: the list of `Confirm` read again each 2 s, the order of row 10, no exit during the install (section 7.2), the read of `update.json` under the lock, and the log rule of section 4.3. Issue #585 added the end of row 7 after 5 failed reads and tests for five rules of the review. Not verified: a real install, a real restart, a quit during the install, and the Windows and AppImage paths (each needs a release build; U8 and the proof of section 12.4).
 - **For the phone issue 2.2.** `UpdateStatus` does not hold the state of remote access or the ad-hoc signature of the build, which the row "`Confirm`, remote access on" of section 9.2 needs: issue 2.2 feeds these two facts to the UI (and gives `RemoteService` to the update service as its `RemoteAccess`). Until then the UI takes both as "off".
 - **Wave 3, size L, high risk. Live: no.** For a smaller first version, "Restart when they finish" (rows 9, 11 and 12) can be a PR of its own.
 

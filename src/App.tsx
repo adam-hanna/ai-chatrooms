@@ -10,6 +10,7 @@ import { platform } from "./core/platform";
 import type { AgentViewApi } from "./features/agentView/controller";
 import { ApprovalsTray } from "./features/approvals/ApprovalsTray";
 import { type RoomCalls, RoomView } from "./features/room/RoomView";
+import { RoomDeletedNotice } from "./features/roomSettings/RoomDeletedNotice";
 import { SettingsPage, type SettingsPageProps } from "./features/settings/SettingsPage";
 import { Sidebar } from "./features/sidebar/Sidebar";
 import { type UpdateApi, updateApi } from "./features/update/api";
@@ -127,6 +128,7 @@ export function App(props: {
         onRetry={actions.reload}
       />
       <UpdateResultLine status={update} api={updateCalls} onOpen={updateDialog.show} />
+      <RoomDeletedNotice deleted={state.roomDeleted} onDismiss={actions.dismissRoomDeleted} />
       <div className="app-body">
         {showSidebar && (
           <div className="app-sidebar">
@@ -397,7 +399,8 @@ function roomCalls(actions: CoreActions, roomId: string): RoomCalls {
     restartMember: (memberId) => actions.restartMember(memberId),
     stopTurn: (memberId) => actions.stopTurn(memberId),
     startFresh: (memberId) => actions.startFresh(memberId),
-    editMember: (memberId, settings) => actions.editMember(memberId, settings),
+    editMember: (memberId, settings, expectedPreset) =>
+      actions.editMember(memberId, settings, expectedPreset),
     memberSettings: (memberId) => actions.getMemberSettings(memberId),
     listSessions: (provider) => actions.listSessions(roomId, provider),
     describeSession: (provider, sessionId) => actions.describeSession(provider, sessionId),

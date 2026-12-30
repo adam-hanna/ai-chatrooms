@@ -7,6 +7,7 @@ import { type JSX, useCallback, useEffect, useId, useRef, useState } from "react
 import type { ApprovalRuleView } from "../../bindings/ApprovalRuleView";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
+import { useDataRevision } from "../../state/dataSignals";
 import { Confirm } from "../members/MemberActions";
 
 /** The "Always allow" rules of the Edit dialog (section 13.5). */
@@ -63,6 +64,17 @@ export function RulesList(props: { memberId: string; rules: RulesApi }): JSX.Ele
     setRules({ state: "loading" });
     void load();
   }, [load]);
+
+  // Phone issue 1.3 (docs/design-phone.md, section 11.1): `data://changed`
+  // with `approval_rules`, or a resync, reads the list again while it shows.
+  const changes = useDataRevision("approval_rules");
+  const firstChanges = useRef(changes);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only a new count reads again.
+  useEffect(() => {
+    if (changes === firstChanges.current) return;
+    firstChanges.current = changes;
+    void load();
+  }, [changes]);
 
   useEffect(() => {
     if (back !== null && asking === null) {

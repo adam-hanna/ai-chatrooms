@@ -5,6 +5,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { RoomState } from "../../bindings/RoomState";
+import { DATA_PARTS, signalData } from "../../state/dataSignals";
 import type { RoomCache } from "../../state/reducer";
 import { HUMAN, member, messages, provider, summary } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
@@ -174,6 +175,35 @@ describe("the trust state in the header (issue #444)", () => {
     fail = false;
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Read again" })));
     expect(screen.queryByText(TRUST_UNKNOWN)).toBeNull();
+    screen.getByText(NOT_TRUSTED_INDICATOR);
+  });
+});
+
+describe("the trust state in the header follows another screen (phone issue 1.3)", () => {
+  test("data://changed with repo_trust, or a resync, reads each folder again", async () => {
+    let trusted = false;
+    const getRepoTrust = vi.fn((path: string) =>
+      Promise.resolve({ path, root: "/work/repo", trusted, settings: [], instructions: [] }),
+    );
+    await settle(() => renderRoom("running", { calls: fakeRoomCalls({ getRepoTrust }) }));
+    screen.getByText(NOT_TRUSTED_INDICATOR);
+    const reads = getRepoTrust.mock.calls.length;
+    // Another part: no read.
+    await settle(() => signalData(["approval_rules"]));
+    expect(getRepoTrust.mock.calls.length).toBe(reads);
+    // A signal with no change of the trust: no "Trust changed".
+    await settle(() => signalData(["repo_trust"]));
+    expect(screen.queryByText(TRUST_CHANGED)).toBeNull();
+    // Another screen trusts the repository.
+    trusted = true;
+    await settle(() => signalData(["repo_trust"]));
+    expect(getRepoTrust.mock.calls.length).toBe(reads + 2);
+    expect(screen.queryByText(NOT_TRUSTED_INDICATOR)).toBeNull();
+    // A running agent keeps the rule of its start (review P3-B).
+    screen.getByText(TRUST_CHANGED);
+    // A resync (each part) after the trust went off again.
+    trusted = false;
+    await settle(() => signalData(DATA_PARTS));
     screen.getByText(NOT_TRUSTED_INDICATOR);
   });
 });

@@ -234,7 +234,11 @@ impl Harness {
         let member = self.member(room, name).await;
         let mut settings = settings_of(&member);
         change(&mut settings);
-        self.hub.edit_member(member.id, settings).await.unwrap();
+        let expected = member.launch_preset();
+        self.hub
+            .edit_member(member.id, settings, expected)
+            .await
+            .unwrap();
     }
 }
 
@@ -347,7 +351,7 @@ async fn an_edit_writes_each_field_with_its_revisions_its_events_and_the_link_ca
         change(&mut settings);
         let view = h
             .hub
-            .edit_member(id.clone(), settings.clone())
+            .edit_member(id.clone(), settings.clone(), before.launch_preset())
             .await
             .unwrap();
 
@@ -415,7 +419,11 @@ async fn an_edit_with_the_same_settings_writes_nothing_and_signals_nothing() {
     let member = h.member(&room, "impl").await;
     let view = h
         .hub
-        .edit_member(member.id.clone(), settings_of(&member))
+        .edit_member(
+            member.id.clone(),
+            settings_of(&member),
+            member.launch_preset(),
+        )
         .await
         .unwrap();
     assert_eq!(view.id, member.id);
@@ -441,14 +449,18 @@ async fn an_edit_is_refused_for_a_removed_member_a_human_a_closed_room_and_bad_s
     human_settings.role = "x".into();
     let error = h
         .hub
-        .edit_member(human.id.clone(), human_settings)
+        .edit_member(human.id.clone(), human_settings, human.launch_preset())
         .await
         .unwrap_err();
     assert!(matches!(error, HubError::MemberNotFound(_)), "{error:?}");
 
     let mut bad = settings_of(&review);
     bad.compact_threshold = 96;
-    let error = h.hub.edit_member(review.id.clone(), bad).await.unwrap_err();
+    let error = h
+        .hub
+        .edit_member(review.id.clone(), bad, review.launch_preset())
+        .await
+        .unwrap_err();
     assert!(matches!(error, HubError::InvalidSettings(_)), "{error:?}");
 
     // A paused room permits an edit.
@@ -463,7 +475,7 @@ async fn an_edit_is_refused_for_a_removed_member_a_human_a_closed_room_and_bad_s
     settings.prompt = "after the remove".into();
     let error = h
         .hub
-        .edit_member(review.id.clone(), settings)
+        .edit_member(review.id.clone(), settings, review.launch_preset())
         .await
         .unwrap_err();
     assert!(matches!(error, HubError::MemberNotFound(_)), "{error:?}");
@@ -477,7 +489,12 @@ async fn an_edit_is_refused_for_a_removed_member_a_human_a_closed_room_and_bad_s
     let member = h.member(&room, "impl").await;
     let mut settings = settings_of(&member);
     settings.prompt = "closed".into();
-    let error = h.hub.edit_member(member.id, settings).await.unwrap_err();
+    let expected = member.launch_preset();
+    let error = h
+        .hub
+        .edit_member(member.id, settings, expected)
+        .await
+        .unwrap_err();
     assert!(
         matches!(
             error,

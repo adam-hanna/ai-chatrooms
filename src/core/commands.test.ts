@@ -236,13 +236,13 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
   await restartMember("m1");
   await stopTurn("m1");
   await startFresh("m1");
-  await editMember("m1", settings);
+  await editMember("m1", settings, "edit_worktree");
   await getMemberSettings("m1");
   await listSessions("r1", "p");
   await describeSession("p", "s1");
   await readTranscript("m1", "t1", 20);
   await getAgentDefaults();
-  await setAgentDefaults(defaults);
+  await setAgentDefaults(defaults, "ask");
   // M4 (docs/design-m4.md, section 14.1).
   const providerSettings = { apiKeyFallback: { p: true } };
   const notifications = {
@@ -345,13 +345,13 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
     { cmd: "restart_member", args: { memberId: "m1" } },
     { cmd: "stop_turn", args: { memberId: "m1" } },
     { cmd: "start_fresh", args: { memberId: "m1" } },
-    { cmd: "edit_member", args: { memberId: "m1", settings } },
+    { cmd: "edit_member", args: { memberId: "m1", settings, expectedPreset: "edit_worktree" } },
     { cmd: "get_member_settings", args: { memberId: "m1" } },
     { cmd: "list_sessions", args: { roomId: "r1", provider: "p" } },
     { cmd: "describe_session", args: { provider: "p", sessionId: "s1" } },
     { cmd: "read_transcript", args: { memberId: "m1", beforeTurnId: "t1", limit: 20 } },
     { cmd: "get_agent_defaults", args: {} },
-    { cmd: "set_agent_defaults", args: { defaults } },
+    { cmd: "set_agent_defaults", args: { defaults, expectedPreset: "ask" } },
     { cmd: "choose_cli_path", args: { provider: "p" } },
     { cmd: "clear_cli_path", args: { provider: "p" } },
     { cmd: "get_provider_settings", args: {} },

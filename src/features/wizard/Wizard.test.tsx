@@ -25,6 +25,7 @@ import { FULL_AUTO_WARNING } from "../members/PresetWarningBadge";
 import { FULL_AUTO_NEW_AGENT_NOTE } from "../roomSettings/FullAutoSwitch";
 import { ROUTING_TIMEOUT_LABEL } from "../roomSettings/form";
 import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "../roomSettings/limits";
+import { CHANGED_ELSEWHERE, CLOSE_LINE, USE_NEW_VALUES } from "../settings/ChangedLine";
 import { APPLIES_AT_START, TRUST_LABEL } from "../trust/RepoTrust";
 import type { WizardApi } from "./api";
 import {
@@ -1719,6 +1720,8 @@ describe("the defaults for new agents and rooms", () => {
     rerender(<Wizard {...props} defaults={ASK} />);
     await settle();
     expect(screen.queryByText(/has not read the saved defaults/)).toBeNull();
+    // The first read of the defaults is no change from another screen.
+    expect(screen.queryByText(CHANGED_ELSEWHERE)).toBeNull();
     await fillRoom();
     await start();
     expect(
@@ -1731,6 +1734,181 @@ describe("the defaults for new agents and rooms", () => {
       ["ask", "manual", 60],
       ["full_auto", "manual", 60],
     ]);
+  });
+
+  function wizardProps(change: { templates?: TemplateSummary[] } = {}) {
+    return {
+      providers: [READY_A, READY_B],
+      templates: change.templates ?? [],
+      api: makeApi(),
+      onCreate: vi.fn((_spec: NewRoom) => Promise.resolve()),
+      onCancel: () => {},
+    };
+  }
+
+  test("phone issue 1.3: a new default preset shows the line; an untouched agent follows it, a chosen preset stays, OK changes nothing", async () => {
+    const props = wizardProps();
+    const { rerender } = render(<Wizard {...props} defaults={ASK} />);
+    await settle();
+    await addAgent("lead");
+    await addAgent("impl", { preset: "edit_worktree" });
+    expect(screen.queryByText(CHANGED_ELSEWHERE)).toBeNull();
+    const fullAuto = { ...ASK, permissionPreset: "full_auto" as const };
+    rerender(<Wizard {...props} defaults={fullAuto} />);
+    await settle();
+    expect(screen.getByText(CHANGED_ELSEWHERE)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: USE_NEW_VALUES })).toBeNull();
+    // The untouched agent follows the default: the badge and the warning show.
+    expect(within(row("lead")).getByTitle(FULL_AUTO_WARNING)).toBeTruthy();
+    expect(within(row("impl")).queryByTitle(FULL_AUTO_WARNING)).toBeNull();
+    const warning = screen.getByRole("complementary", { name: "Full auto warning" });
+    expect(warning.textContent).toContain(FULL_AUTO_WARNING);
+    // OK only closes the line.
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: CLOSE_LINE })));
+    expect(screen.queryByText(CHANGED_ELSEWHERE)).toBeNull();
+    expect(within(row("impl")).queryByTitle(FULL_AUTO_WARNING)).toBeNull();
+    // A second change after OK: the chosen preset still stays, the line comes again.
+    rerender(<Wizard {...props} defaults={{ ...fullAuto, permissionPreset: "ask" }} />);
+    await settle();
+    expect(screen.getByText(CHANGED_ELSEWHERE)).toBeTruthy();
+    rerender(<Wizard {...props} defaults={fullAuto} />);
+    await settle();
+    await fillRoom();
+    await start();
+    expect(lastSpec(props.onCreate).agents.map((agent) => agent.permissionPreset)).toEqual([
+      "full_auto",
+      "edit_worktree",
+    ]);
+  });
+
+  test("phone issue 1.3: the agents of a template keep their values at a new default preset and after OK", async () => {
+    const props = wizardProps({ templates: [SUMMARY] });
+    const { rerender } = render(<Wizard {...props} defaults={ASK} />);
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use" })));
+    rerender(<Wizard {...props} defaults={{ ...ASK, permissionPreset: "edit_worktree" }} />);
+    await settle();
+    expect(screen.getByText(CHANGED_ELSEWHERE)).toBeTruthy();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: CLOSE_LINE })));
+    rerender(<Wizard {...props} defaults={{ ...ASK, permissionPreset: "ask" }} />);
+    await settle();
+    await start();
+    expect(lastSpec(props.onCreate).agents.map((agent) => agent.permissionPreset)).toEqual(
+      TEMPLATE_SPEC.agents.map((agent) => agent.permissionPreset),
+    );
+  });
+
+  // Review of PR #583, P2-B (probes W1 to W3): the agent dialog compares
+  // with its value at the open, not with the agent of the list.
+  describe("the agent dialog while the default preset changes", () => {
+    const presetIn = (box: HTMLElement) =>
+      (within(box).getByLabelText("Permission preset") as HTMLSelectElement).value;
+    const sentPresets = (props: ReturnType<typeof wizardProps>) =>
+      lastSpec(props.onCreate).agents.map((agent) => agent.permissionPreset);
+    const withPreset = (preset: AgentDefaults["permissionPreset"]) => ({
+      ...ASK,
+      permissionPreset: preset,
+    });
+    async function editRow(name: string): Promise<HTMLElement> {
+      await settle(() =>
+        fireEvent.click(within(row(name)).getByRole("button", { name: `Edit ${name}` })),
+      );
+      return dialog(`Edit ${name}`);
+    }
+
+    test("W1 Edit: Done with no change keeps an untouched agent on the defaults", async () => {
+      const props = wizardProps();
+      const { rerender } = render(<Wizard {...props} defaults={ASK} />);
+      await settle();
+      await addAgent("lead");
+      const box = await editRow("lead");
+      rerender(<Wizard {...props} defaults={withPreset("full_auto")} />);
+      await settle();
+      // The dialog shows its value at the open.
+      expect(presetIn(box)).toBe("ask");
+      await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Done" })));
+      // After Done the untouched preset has the current default.
+      expect(within(row("lead")).getByTitle(FULL_AUTO_WARNING)).toBeTruthy();
+      rerender(<Wizard {...props} defaults={withPreset("edit_worktree")} />);
+      await settle();
+      await fillRoom();
+      await start();
+      expect(sentPresets(props)).toEqual(["edit_worktree"]);
+    });
+
+    test("W3 Add: an agent that the user did not set follows the defaults", async () => {
+      const props = wizardProps();
+      const { rerender } = render(<Wizard {...props} defaults={ASK} />);
+      await settle();
+      await settle(() => fireEvent.click(screen.getByRole("button", { name: "Add agent" })));
+      rerender(<Wizard {...props} defaults={withPreset("full_auto")} />);
+      await settle();
+      const box = dialog("Add agent");
+      fireEvent.change(text("Name", box), { target: { value: "lead" } });
+      await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Add agent" })));
+      expect(within(row("lead")).getByTitle(FULL_AUTO_WARNING)).toBeTruthy();
+      rerender(<Wizard {...props} defaults={withPreset("edit_worktree")} />);
+      await settle();
+      await fillRoom();
+      await start();
+      expect(sentPresets(props)).toEqual(["edit_worktree"]);
+    });
+
+    test("W2 Edit: a preset that the user set in the dialog stays after a later default change", async () => {
+      const props = wizardProps();
+      const { rerender } = render(<Wizard {...props} defaults={withPreset("full_auto")} />);
+      await settle();
+      await addAgent("lead");
+      const box = await editRow("lead");
+      rerender(<Wizard {...props} defaults={ASK} />);
+      await settle();
+      fireEvent.change(within(box).getByLabelText("Permission preset"), {
+        target: { value: "ask" },
+      });
+      await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Done" })));
+      rerender(<Wizard {...props} defaults={withPreset("full_auto")} />);
+      await settle();
+      expect(within(row("lead")).queryByTitle(FULL_AUTO_WARNING)).toBeNull();
+      await fillRoom();
+      await start();
+      expect(sentPresets(props)).toEqual(["ask"]);
+    });
+
+    test("W2 Add: a preset that the user set in the dialog stays after a later default change", async () => {
+      const props = wizardProps();
+      const { rerender } = render(<Wizard {...props} defaults={withPreset("full_auto")} />);
+      await settle();
+      await settle(() => fireEvent.click(screen.getByRole("button", { name: "Add agent" })));
+      rerender(<Wizard {...props} defaults={ASK} />);
+      await settle();
+      const box = dialog("Add agent");
+      fireEvent.change(text("Name", box), { target: { value: "lead" } });
+      fireEvent.change(within(box).getByLabelText("Permission preset"), {
+        target: { value: "ask" },
+      });
+      await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Add agent" })));
+      rerender(<Wizard {...props} defaults={withPreset("full_auto")} />);
+      await settle();
+      await fillRoom();
+      await start();
+      expect(sentPresets(props)).toEqual(["ask"]);
+    });
+
+    test("Edit: Done with no change keeps a chosen preset chosen", async () => {
+      const props = wizardProps();
+      const { rerender } = render(<Wizard {...props} defaults={ASK} />);
+      await settle();
+      await addAgent("lead", { preset: "edit_worktree" });
+      const box = await editRow("lead");
+      rerender(<Wizard {...props} defaults={withPreset("full_auto")} />);
+      await settle();
+      await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Done" })));
+      rerender(<Wizard {...props} defaults={withPreset("ask")} />);
+      await settle();
+      await fillRoom();
+      await start();
+      expect(sentPresets(props)).toEqual(["edit_worktree"]);
+    });
   });
 
   const ROOM_DEFAULTS = {

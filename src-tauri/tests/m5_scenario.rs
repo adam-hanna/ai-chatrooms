@@ -1527,6 +1527,7 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
     let settings = get_member_settings_with(&core, rev_id.clone())
         .await
         .unwrap();
+    let loaded = settings.permission_preset;
     edit_member_with(
         &core,
         rev_id.clone(),
@@ -1535,6 +1536,7 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
             about: NEW_REV_ABOUT.to_owned(),
             ..settings
         },
+        loaded,
     )
     .await
     .unwrap();
