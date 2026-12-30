@@ -1,12 +1,15 @@
 // The settings group "Data" (PRD 11.8, 12; docs/design-m4.md, sections 8, 9
 // and 14.3; decision 5): the database path and size, the log folder, "Show
-// in file manager" for each, and Export room with the warning of section 8.2.
-// The core opens the save panel: the group sends no path. #541: the label of
-// the reveal is the same on each system (Finder, Explorer, the file manager
-// of Linux), because the core opens the file manager of each system
+// in file manager" for each, the database copies of the updater with
+// "Delete" (docs/design-updater.md, section 8.3), and Export room with the
+// warning of section 8.2. The core opens the save panel: the group sends no
+// path, and the delete of the copies sends no name. #541: the label of the
+// reveal is the same on each system (Finder, Explorer, the file manager of
+// Linux), because the core opens the file manager of each system
 // (`reveal_item_in_dir`) and the UI does not know the system.
 
-import { type JSX, useId, useState } from "react";
+import { type JSX, useEffect, useId, useRef, useState } from "react";
+import type { DatabaseCopy } from "../../bindings/DatabaseCopy";
 import type { DataInfo } from "../../bindings/DataInfo";
 import type { ExportFormat } from "../../bindings/ExportFormat";
 import type { ExportReceipt } from "../../bindings/ExportReceipt";
@@ -24,7 +27,48 @@ export type DataGroupProps = {
   onReveal(which: "database" | "logs"): Promise<void>;
   /** After the warning of design-m4 8.2. `null`: the user cancelled the save panel. */
   onExport(roomId: string, format: ExportFormat): Promise<ExportReceipt | null>;
+  /**
+   * Deletes each database copy (design-updater 8.3), after the confirmation.
+   * The controller reads `info` again, also after an error. Rejects with a
+   * `CoreError`.
+   */
+  onDeleteCopies(): Promise<void>;
 };
+
+const MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
+/** A time (Unix milliseconds) as a local date, "Dec 29, 2026". */
+export function dateText(at: number): string {
+  const time = new Date(at);
+  if (Number.isNaN(time.getTime())) return "an unknown date";
+  return `${MONTHS[time.getMonth()]} ${time.getDate()}, ${time.getFullYear()}`;
+}
+
+/** One line of the list of the copies. */
+export function copyText(copy: DatabaseCopy): string {
+  return `Before version ${copy.targetVersion}, made ${dateText(copy.madeAt)} (${sizeText(copy.bytes)})`;
+}
+
+/** What a copy is for (design-updater 8, 8.3 and 8.4). */
+export const COPIES_HINT =
+  "Before a new version of the app changes the database, the app makes a copy of it. With the copy, you can go back to the earlier version of the app. After the first complete start of a new version, the app usually keeps only the copy with the state of the last version that started completely. It deletes each copy at the first complete start 30 days or more after the copy was made. Each copy holds the text of your rooms.";
+
+/** The question before the delete. */
+export const DELETE_COPIES_QUESTION =
+  "Delete each database copy? Then you cannot go back to the earlier version of the app with a copy.";
 
 type Which = "database" | "logs";
 
@@ -68,6 +112,25 @@ export function DataGroup(props: DataGroupProps): JSX.Element {
   // A room that went (a delete) gives its place to the first room.
   const roomId = rooms.some((room) => room.id === chosen) ? chosen : (rooms[0]?.id ?? null);
   const [format, setFormat] = useState<ExportFormat>("markdown");
+  const [copiesPhase, setCopiesPhase] = useState<"idle" | "asking" | "deleting" | "deleted">(
+    "idle",
+  );
+  const [copiesError, setCopiesError] = useState<CoreError | null>(null);
+  const copies = props.info.copies;
+  const askButton = useRef<HTMLButtonElement>(null);
+  const cancelButton = useRef<HTMLButtonElement>(null);
+  const asked = useRef(false);
+  // The delete loses the way back: the question puts the focus on Cancel,
+  // so that a second Enter deletes nothing. A Cancel gives the focus back.
+  useEffect(() => {
+    if (copiesPhase === "asking") {
+      asked.current = true;
+      cancelButton.current?.focus();
+    } else if (copiesPhase === "idle" && asked.current) {
+      asked.current = false;
+      askButton.current?.focus();
+    }
+  }, [copiesPhase]);
   const [exporting, setExporting] = useState(false);
   const [exportResult, setExportResult] = useState<
     | { kind: "written"; receipt: ExportReceipt }
@@ -86,6 +149,19 @@ export function DataGroup(props: DataGroupProps): JSX.Element {
       setRevealError({ which, error: toCoreError(reason) });
     } finally {
       setRevealing(null);
+    }
+  }
+
+  async function deleteCopies(): Promise<void> {
+    if (copiesPhase === "deleting") return;
+    setCopiesPhase("deleting");
+    setCopiesError(null);
+    try {
+      await props.onDeleteCopies();
+      setCopiesPhase("deleted");
+    } catch (reason: unknown) {
+      setCopiesError(toCoreError(reason));
+      setCopiesPhase("idle");
     }
   }
 
@@ -143,6 +219,74 @@ export function DataGroup(props: DataGroupProps): JSX.Element {
       {revealError !== null && (
         <p className={revealError.error.kind === "not_found" ? "hint" : "field-error"} role="alert">
           {revealErrorText(revealError.which, revealError.error)}
+        </p>
+      )}
+
+      <h3 className="settings-subheading">Database copies</h3>
+      <p className="hint" id={`${id}-copies-hint`}>
+        {COPIES_HINT}
+      </p>
+      {props.info.copiesError != null ? (
+        <p className="field-error" role="alert">
+          The database copies could not be read: {props.info.copiesError}
+        </p>
+      ) : copies.length === 0 ? (
+        <p className="hint">No database copy.</p>
+      ) : (
+        <>
+          <ul aria-label="Database copies" aria-describedby={`${id}-copies-hint`}>
+            {copies.map((copy) => (
+              <li key={`${copy.targetVersion}-${copy.madeAt}`}>{copyText(copy)}</li>
+            ))}
+          </ul>
+          {copiesPhase === "asking" || copiesPhase === "deleting" ? (
+            <div className="settings-actions">
+              <p className="settings-warning" id={`${id}-copies-question`} role="note">
+                {DELETE_COPIES_QUESTION}
+              </p>
+              <button
+                type="button"
+                aria-disabled={copiesPhase === "deleting"}
+                aria-describedby={`${id}-copies-question`}
+                onClick={() => void deleteCopies()}
+              >
+                {copiesPhase === "deleting" ? "Deleting…" : "Delete the copies"}
+              </button>
+              <button
+                type="button"
+                ref={cancelButton}
+                aria-disabled={copiesPhase === "deleting"}
+                onClick={() => {
+                  if (copiesPhase !== "deleting") setCopiesPhase("idle");
+                }}
+              >
+                Cancel
+              </button>
+            </div>
+          ) : (
+            <div className="settings-actions">
+              <button
+                type="button"
+                ref={askButton}
+                onClick={() => {
+                  setCopiesError(null);
+                  setCopiesPhase("asking");
+                }}
+              >
+                Delete…
+              </button>
+            </div>
+          )}
+        </>
+      )}
+      <div aria-live="polite">
+        {copiesPhase === "deleted" && copies.length === 0 && (
+          <p className="hint">The database copies are deleted.</p>
+        )}
+      </div>
+      {copiesError !== null && (
+        <p className="field-error" role="alert">
+          A database copy was not deleted: {errorText(copiesError)}
         </p>
       )}
 
