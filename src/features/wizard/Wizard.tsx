@@ -11,8 +11,18 @@
 //
 // The dialogs keep no draft: the wizard gives a copy of the value to the
 // dialog and writes it back only on Done (or Add agent).
+//
+// The phone form (docs/design-phone.md, sections 14.2 and 15; phone issue
+// 3.3): one step at a time, with "Back" and "Next" at the bottom, and the
+// folder browser next to the path field. The steps are the same sections,
+// and each one stays mounted, so no value goes when the user moves between
+// them. Enter in a field of a step that is not the last moves the focus to
+// Next; on the last step the rule of #593 above holds. A field that takes
+// the focus scrolls into view when the keyboard of the phone opens. Start
+// and Save as template keep the page for at most 30 s (`usePageWrite`).
 
 import {
+  type FocusEvent,
   type FormEvent,
   type JSX,
   type KeyboardEvent,
@@ -32,6 +42,7 @@ import type { RoomSettings } from "../../bindings/RoomSettings";
 import type { TemplateSummary } from "../../bindings/TemplateSummary";
 import { errorText, shortenHome, shortenHomePaths } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
+import { platform } from "../../core/platform";
 import { AgentDialog } from "../agentForm/AgentDialog";
 import { moderatorStartProvider, moderatorStartValues } from "../agentForm/moderatorStart";
 import { agentErrors, hasErrors, providerError } from "../agentForm/validate";
@@ -45,6 +56,7 @@ import {
 } from "../roomSettings/FullAutoSwitch";
 import { ROOM_SETTING_FIELDS } from "../roomSettings/form";
 import { GuardrailField } from "../roomSettings/GuardrailField";
+import { PAGE_WRITE_LATE_TEXT, pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
 import { SaveTemplateDialog, templateNameKey } from "../templates/SaveTemplateDialog";
 import { TemplateList } from "../templates/TemplateList";
 import { RepoTrustPanel } from "../trust/RepoTrust";
@@ -82,7 +94,10 @@ import {
   withNewDefaults,
   worktreeInUse,
 } from "./draft";
+import { FolderBrowser } from "./FolderBrowser";
+import { type FolderApi, folderApi } from "./folderApi";
 import "./wizard.css";
+import "./wizard.phone.css";
 import { ChangedLine, CLOSE_LINE, usePresetChange } from "../settings/ChangedLine";
 
 /** The hint of the moderator step (design-m5 15.1). */
@@ -109,6 +124,42 @@ export const NO_WORKTREE_TEXT = "No worktree: the folder is not a git repository
 /** The message when the check at Start took a worktree or the base branch away. */
 export const START_HELD_TEXT =
   "The room did not start, because the check of the folder changed its values: an agent gets no worktree, or the base branch is not used. Look at the form, then click Start again to use these values.";
+
+/** The steps of the wizard in the phone form, in their order (design-phone 14.2). */
+export const PHONE_STEPS = ["templates", "room", "moderator", "agents", "guardrails"] as const;
+
+export type PhoneStep = (typeof PHONE_STEPS)[number];
+
+/** The name of each step in the phone form. */
+export const PHONE_STEP_NAMES: Record<PhoneStep, string> = {
+  templates: "Template",
+  room: "Room",
+  moderator: "Moderator",
+  agents: "Agents",
+  guardrails: "Guardrails",
+};
+
+/** The time that the keyboard of a phone takes to open, before a field scrolls into view. */
+export const KEYBOARD_DELAY_MS = 300;
+
+/** The phone: the reasons that the shell shows when Back waits for a write of the wizard. */
+export const WIZARD_START_REASON = pageWriteReason("Starting the room.");
+export const WIZARD_SAVE_REASON = pageWriteReason("Checking the folder.");
+
+/** The first step of the phone form with an error, or `null`. */
+export function firstErrorStep(errors: DraftErrors): PhoneStep | null {
+  if (errors.name !== undefined || errors.repoPath !== undefined) return "room";
+  if (errors.moderator !== undefined) return "moderator";
+  if (
+    errors.agents !== undefined ||
+    errors.prompts !== undefined ||
+    Object.keys(errors.agent).length > 0
+  ) {
+    return "agents";
+  }
+  if (Object.keys(errors.settings).length > 0) return "guardrails";
+  return null;
+}
 
 /** The model of a summary row: the ID, or "Provider default" (design-m5 15.1). */
 export function rowModel(model: string | null): string {
@@ -141,6 +192,8 @@ export type WizardProps = {
    * user changes a guardrail or applies a template.
    */
   roomDefaults?: RoomSettings | null | undefined;
+  /** The phone form: the call of the folder browser (design-phone 15). Tests give a fake. */
+  folderApi?: FolderApi | undefined;
 };
 
 /** The result of `inspect_repo` for one path. */
@@ -251,6 +304,11 @@ export function Wizard(props: WizardProps): JSX.Element {
   const [busy, setBusy] = useState<null | "start" | "save">(null);
   const busyRef = useRef(false);
   const submitting = busy !== null;
+  // The phone: Start and Save as template keep the page for at most 30 s.
+  const write = usePageWrite(
+    submitting,
+    busy === "save" ? WIZARD_SAVE_REASON : WIZARD_START_REASON,
+  );
   const [submitError, setSubmitError] = useState<CoreError | null>(null);
   const [templateNote, setTemplateNote] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -267,6 +325,16 @@ export function Wizard(props: WizardProps): JSX.Element {
   // The key of a new row whose Edit button takes the focus (the list is full).
   const [focusRow, setFocusRow] = useState<number | null>(null);
   const editButtons = useRef(new Map<number, HTMLButtonElement>());
+  // The phone form: the step that shows, and the folder browser.
+  const phone = platform.form === "phone";
+  const [step, setStep] = useState<PhoneStep>(
+    props.initialView === "templates" ? "templates" : "room",
+  );
+  const stepHeadings = useRef(new Map<PhoneStep, HTMLHeadingElement>());
+  const [stepMoved, setStepMoved] = useState(0);
+  const nextButton = useRef<HTMLButtonElement>(null);
+  const browseButton = useRef<HTMLButtonElement>(null);
+  const [browsing, setBrowsing] = useState(false);
 
   // The providers can arrive after the wizard. Give each agent with no provider a default.
   useEffect(() => {
@@ -338,6 +406,17 @@ export function Wizard(props: WizardProps): JSX.Element {
       summaryRef.current?.focus();
     }
   }, [focusSummary]);
+
+  // The phone: after Back or Next, the heading of the new step takes the
+  // focus, and the step shows from its top.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `stepMoved` counts each move.
+  useEffect(() => {
+    if (stepMoved === 0) return;
+    const heading = stepHeadings.current.get(step);
+    if (heading === undefined) return;
+    if (typeof heading.scrollIntoView === "function") heading.scrollIntoView({ block: "start" });
+    heading.focus();
+  }, [stepMoved]);
 
   useEffect(() => {
     if (focusAdd > 0) {
@@ -598,6 +677,35 @@ export function Wizard(props: WizardProps): JSX.Element {
     setChecked(mode);
     if (Object.keys(found.settings).length > 0) setGuardrailsOpen(true);
     setFocusSummary((count) => count + 1);
+    // The phone: the step of the first error shows under the list.
+    const errorStep = phone ? firstErrorStep(found) : null;
+    if (errorStep !== null) setStep(errorStep);
+  }
+
+  /** The phone: shows a step and moves the focus to its heading. */
+  function goToStep(next: PhoneStep): void {
+    setStep(next);
+    setStepMoved((count) => count + 1);
+  }
+
+  /** The phone: a field that takes the focus scrolls into view after the keyboard opened. */
+  function focusIn(event: FocusEvent<HTMLFormElement>): void {
+    if (!phone) return;
+    const target = event.target;
+    if (
+      !(
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement
+      )
+    ) {
+      return;
+    }
+    setTimeout(() => {
+      if (document.activeElement === target && typeof target.scrollIntoView === "function") {
+        target.scrollIntoView({ block: "center" });
+      }
+    }, KEYBOARD_DELAY_MS);
   }
 
   async function applyTemplate(templateId: string): Promise<void> {
@@ -641,6 +749,7 @@ export function Wizard(props: WizardProps): JSX.Element {
     );
     setRepoCheck(null);
     inspect(spec.repoPath);
+    if (phone) goToStep("room");
   }
 
   async function deleteTemplate(templateId: string): Promise<void> {
@@ -712,6 +821,13 @@ export function Wizard(props: WizardProps): JSX.Element {
     // room), and Enter in a text area makes a new line. The form has no
     // `input` of the type `submit` or `button`.
     if (!(target instanceof HTMLInputElement)) return;
+    // The phone: a step that is not the last has no Start. Enter moves the
+    // focus to Next, and only Next moves on.
+    if (phone && step !== "guardrails") {
+      event.preventDefault();
+      nextButton.current?.focus();
+      return;
+    }
     const warning = fullAutoWarning.current;
     if (warning === null) return;
     event.preventDefault();
@@ -796,11 +912,59 @@ export function Wizard(props: WizardProps): JSX.Element {
   const note = baseNote(draft, pathState);
   const fullAuto = draft.agents.filter((item) => item.agent.permissionPreset === "full_auto");
   const full = draft.agents.length >= MAX_OTHER_AGENTS;
+  // The phone form shows one step; the desktop each one.
+  const stepIndex = PHONE_STEPS.indexOf(step);
+  const lastStep = !phone || step === "guardrails";
+  const hiddenStep = (name: PhoneStep): boolean => phone && step !== name;
+  const stepRef =
+    (name: PhoneStep) =>
+    (element: HTMLHeadingElement | null): void => {
+      if (element === null) stepHeadings.current.delete(name);
+      else stepHeadings.current.set(name, element);
+    };
+  const stepFocus = phone ? -1 : undefined;
+  const guardrailFields = (
+    <>
+      <p className="hint">
+        {roomDefaults !== null
+          ? "The values come from Settings, Defaults for new rooms."
+          : "The app has not read the defaults for new rooms, so these are the built-in values."}{" "}
+        Change them for this room here, or later in the room settings.
+      </p>
+      <div className="wizard-grid">
+        {ROOM_SETTING_FIELDS.map((field) => (
+          <GuardrailField
+            key={field.key}
+            field={field}
+            fieldId={`${id}-setting-${field.key}`}
+            className="wizard-field"
+            draft={draft.settings}
+            error={errors.settings[field.key]}
+            onChange={(next) => {
+              guardrailsChosen.current = true;
+              setDraft((current) => ({ ...current, settings: next(current.settings) }));
+            }}
+          />
+        ))}
+      </div>
+    </>
+  );
 
   return (
-    <div className="wizard">
-      <form noValidate aria-labelledby={`${id}-title`} onSubmit={submit} onKeyDown={keyDown}>
+    <div className={phone ? "wizard wizard-phone" : "wizard"}>
+      <form
+        noValidate
+        aria-labelledby={`${id}-title`}
+        onSubmit={submit}
+        onKeyDown={keyDown}
+        onFocus={focusIn}
+      >
         <h1 id={`${id}-title`}>New room</h1>
+        {phone && (
+          <p className="wizard-step-count">
+            Step {stepIndex + 1} of {PHONE_STEPS.length}: {PHONE_STEP_NAMES[step]}
+          </p>
+        )}
 
         {list.length > 0 && (
           <section
@@ -819,8 +983,19 @@ export function Wizard(props: WizardProps): JSX.Element {
         )}
 
         <fieldset className="wizard-body" disabled={submitting}>
-          <section className="wizard-card" aria-labelledby={`${id}-templates-title`}>
-            <h2 id={`${id}-templates-title`} ref={templatesRef} tabIndex={-1}>
+          <section
+            className="wizard-card"
+            aria-labelledby={`${id}-templates-title`}
+            hidden={hiddenStep("templates")}
+          >
+            <h2
+              id={`${id}-templates-title`}
+              ref={(element) => {
+                templatesRef.current = element;
+                stepRef("templates")(element);
+              }}
+              tabIndex={-1}
+            >
               Start from a template
             </h2>
             <TemplateList templates={templates} onUse={applyTemplate} onDelete={deleteTemplate} />
@@ -831,8 +1006,14 @@ export function Wizard(props: WizardProps): JSX.Element {
             )}
           </section>
 
-          <section className="wizard-card" aria-labelledby={`${id}-room-title`}>
-            <h2 id={`${id}-room-title`}>1. Room</h2>
+          <section
+            className="wizard-card"
+            aria-labelledby={`${id}-room-title`}
+            hidden={hiddenStep("room")}
+          >
+            <h2 id={`${id}-room-title`} ref={stepRef("room")} tabIndex={stepFocus}>
+              1. Room
+            </h2>
             <div className="wizard-field">
               <label htmlFor={`${id}-room-name`}>Room name</label>
               <input
@@ -904,6 +1085,17 @@ export function Wizard(props: WizardProps): JSX.Element {
                   Check
                 </button>
               </div>
+              {phone && (
+                <button
+                  type="button"
+                  className="wizard-browse"
+                  ref={browseButton}
+                  aria-haspopup="dialog"
+                  onClick={() => setBrowsing(true)}
+                >
+                  Choose a folder
+                </button>
+              )}
               <p className="hint" id={`${id}-repo-path-hint`}>
                 An absolute path. An agent with no worktree works in this folder.
               </p>
@@ -958,8 +1150,14 @@ export function Wizard(props: WizardProps): JSX.Element {
             )}
           </section>
 
-          <section className="wizard-card" aria-labelledby={`${id}-moderator-title`}>
-            <h2 id={`${id}-moderator-title`}>2. Moderator</h2>
+          <section
+            className="wizard-card"
+            aria-labelledby={`${id}-moderator-title`}
+            hidden={hiddenStep("moderator")}
+          >
+            <h2 id={`${id}-moderator-title`} ref={stepRef("moderator")} tabIndex={stepFocus}>
+              2. Moderator
+            </h2>
             <p className="hint">{MODERATOR_STEP_HINT}</p>
             <ul className="wizard-rows">
               <ModeratorRow
@@ -978,8 +1176,14 @@ export function Wizard(props: WizardProps): JSX.Element {
             </ul>
           </section>
 
-          <section className="wizard-card" aria-labelledby={`${id}-agents-title`}>
-            <h2 id={`${id}-agents-title`}>3. Agents</h2>
+          <section
+            className="wizard-card"
+            aria-labelledby={`${id}-agents-title`}
+            hidden={hiddenStep("agents")}
+          >
+            <h2 id={`${id}-agents-title`} ref={stepRef("agents")} tabIndex={stepFocus}>
+              3. Agents
+            </h2>
             <p className="hint">{AGENT_STEP_HINT}</p>
             {presetChange.changed && <ChangedLine button={CLOSE_LINE} onUse={presetChange.seen} />}
             {stored === undefined && (
@@ -1059,40 +1263,57 @@ export function Wizard(props: WizardProps): JSX.Element {
             </div>
           </section>
 
-          <section className="wizard-card" aria-labelledby={`${id}-guardrails-title`}>
-            <h2 id={`${id}-guardrails-title`}>4. Guardrails</h2>
-            <details
-              open={guardrailsOpen}
-              onToggle={(event) => setGuardrailsOpen(event.currentTarget.open)}
-            >
-              <summary>Change the guardrails</summary>
-              <p className="hint">
-                {roomDefaults !== null
-                  ? "The values come from Settings, Defaults for new rooms."
-                  : "The app has not read the defaults for new rooms, so these are the built-in values."}{" "}
-                Change them for this room here, or later in the room settings.
-              </p>
-              <div className="wizard-grid">
-                {ROOM_SETTING_FIELDS.map((field) => (
-                  <GuardrailField
-                    key={field.key}
-                    field={field}
-                    fieldId={`${id}-setting-${field.key}`}
-                    className="wizard-field"
-                    draft={draft.settings}
-                    error={errors.settings[field.key]}
-                    onChange={(next) => {
-                      guardrailsChosen.current = true;
-                      setDraft((current) => ({ ...current, settings: next(current.settings) }));
-                    }}
-                  />
-                ))}
-              </div>
-            </details>
+          <section
+            className="wizard-card"
+            aria-labelledby={`${id}-guardrails-title`}
+            hidden={hiddenStep("guardrails")}
+          >
+            <h2 id={`${id}-guardrails-title`} ref={stepRef("guardrails")} tabIndex={stepFocus}>
+              4. Guardrails
+            </h2>
+            {phone ? (
+              // The phone: the step is the guardrails, so the fields show open.
+              guardrailFields
+            ) : (
+              <details
+                open={guardrailsOpen}
+                onToggle={(event) => setGuardrailsOpen(event.currentTarget.open)}
+              >
+                <summary>Change the guardrails</summary>
+                {guardrailFields}
+              </details>
+            )}
           </section>
         </fieldset>
 
-        {(fullAuto.length > 0 || draft.fullAuto) && (
+        {phone && (
+          <div className="wizard-step-nav">
+            {stepIndex > 0 && (
+              <button
+                type="button"
+                disabled={submitting}
+                aria-label={`Back to ${PHONE_STEP_NAMES[PHONE_STEPS[stepIndex - 1] ?? "room"]}`}
+                onClick={() => goToStep(PHONE_STEPS[stepIndex - 1] ?? "room")}
+              >
+                Back
+              </button>
+            )}
+            {!lastStep && (
+              <button
+                type="button"
+                className="primary"
+                ref={nextButton}
+                disabled={submitting}
+                aria-label={`Next: ${PHONE_STEP_NAMES[PHONE_STEPS[stepIndex + 1] ?? "guardrails"]}`}
+                onClick={() => goToStep(PHONE_STEPS[stepIndex + 1] ?? "guardrails")}
+              >
+                Next
+              </button>
+            )}
+          </div>
+        )}
+
+        {lastStep && (fullAuto.length > 0 || draft.fullAuto) && (
           <aside
             ref={fullAutoWarning}
             tabIndex={-1}
@@ -1114,50 +1335,74 @@ export function Wizard(props: WizardProps): JSX.Element {
           </aside>
         )}
 
-        <div className="wizard-actions">
-          {held && (
-            <div className="wizard-warning" role="alert">
-              {START_HELD_TEXT}
+        {lastStep && (
+          <div className="wizard-actions">
+            {write.late && (
+              <p className="wizard-warning" role="status">
+                {PAGE_WRITE_LATE_TEXT}
+              </p>
+            )}
+            {held && (
+              <div className="wizard-warning" role="alert">
+                {START_HELD_TEXT}
+              </div>
+            )}
+            {submitError !== null && (
+              <div className="wizard-submit-error" role="alert">
+                {submitError.kind === "invalid"
+                  ? "The core refused the room: "
+                  : "The room was not created: "}
+                {errorText(submitError)}
+              </div>
+            )}
+            <div className="wizard-buttons">
+              {/* The phone: Back of the page bar cancels. */}
+              {!phone && (
+                <button type="button" onClick={props.onCancel} disabled={submitting}>
+                  Cancel
+                </button>
+              )}
+              <button
+                type="button"
+                ref={saveButton}
+                onClick={() => void openSave()}
+                disabled={submitting || saving}
+              >
+                {busy === "save" ? "Checking the folder…" : "Save as template"}
+              </button>
+              <button
+                ref={startButton}
+                type="submit"
+                className="primary"
+                disabled={submitting}
+                onPointerDown={() => {
+                  pressed.current = pathState;
+                }}
+              >
+                {busy === "start" ? "Starting…" : "Start"}
+              </button>
             </div>
-          )}
-          {submitError !== null && (
-            <div className="wizard-submit-error" role="alert">
-              {submitError.kind === "invalid"
-                ? "The core refused the room: "
-                : "The room was not created: "}
-              {errorText(submitError)}
-            </div>
-          )}
-          <div className="wizard-buttons">
-            <button type="button" onClick={props.onCancel} disabled={submitting}>
-              Cancel
-            </button>
-            <button
-              type="button"
-              ref={saveButton}
-              onClick={() => void openSave()}
-              disabled={submitting || saving}
-            >
-              {busy === "save" ? "Checking the folder…" : "Save as template"}
-            </button>
-            <button
-              ref={startButton}
-              type="submit"
-              className="primary"
-              disabled={submitting}
-              onPointerDown={() => {
-                pressed.current = pathState;
-              }}
-            >
-              {busy === "start" ? "Starting…" : "Start"}
-            </button>
           </div>
-        </div>
+        )}
       </form>
+      {browsing && (
+        <FolderBrowser
+          api={props.folderApi ?? folderApi}
+          start={isAbsolutePath(repoPath) ? repoPath : null}
+          returnFocus={[browseButton]}
+          onClose={() => setBrowsing(false)}
+          onChoose={(path) => {
+            setBrowsing(false);
+            setHeld(false);
+            setDraft((current) => ({ ...current, repoPath: path }));
+            void inspect(path);
+          }}
+        />
+      )}
       {confirmFullAuto !== null && (
         <FullAutoConfirm
           agentNames={confirmFullAuto.agents.map((agent) => agent.name)}
-          busy={busy === "start"}
+          busy={busy === "start" && write.holding}
           returnFocus={startButton}
           onConfirm={() => confirmCreate(confirmFullAuto)}
           onCancel={() => setConfirmFullAuto(null)}

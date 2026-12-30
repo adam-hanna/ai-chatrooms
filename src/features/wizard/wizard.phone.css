@@ -1,0 +1,138 @@
+/*
+ * The phone form of the New room wizard (docs/design-phone.md, sections 14.2
+ * and 15; phone issue 3.3): one column, one step at a time, Back and Next at
+ * the bottom, and the folder browser as a sheet. Each rule starts with
+ * [data-form="phone"] (section 14.1). The page scrolls in its own slot
+ * (`.phone-main` of App.phone.css), never in the shell. The body already has
+ * the safe areas.
+ */
+
+[data-form="phone"] .wizard {
+  max-width: none;
+  margin: 0;
+  padding: var(--space-3);
+  gap: var(--space-3);
+}
+
+[data-form="phone"] .wizard h1 {
+  margin: 0;
+  font-size: 1.2rem;
+}
+
+[data-form="phone"] .wizard-step-count {
+  margin: var(--space-1) 0 var(--space-2);
+  color: var(--color-muted);
+}
+
+[data-form="phone"] .wizard-card {
+  padding: var(--space-3);
+}
+
+/* One column: each row of fields, of facts and of buttons wraps. */
+[data-form="phone"] .wizard-row,
+[data-form="phone"] .wizard-summary-row,
+[data-form="phone"] .wizard-summary-actions,
+[data-form="phone"] .wizard-buttons {
+  flex-wrap: wrap;
+}
+
+[data-form="phone"] .wizard-row input {
+  flex-basis: 100%;
+}
+
+[data-form="phone"] .wizard-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+[data-form="phone"] .wizard-grid > .wizard-field {
+  display: block;
+}
+
+[data-form="phone"] .wizard input[type="text"],
+[data-form="phone"] .wizard textarea,
+[data-form="phone"] .wizard select {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 44px;
+}
+
+[data-form="phone"] .wizard-browse {
+  margin-top: var(--space-2);
+}
+
+[data-form="phone"] .wizard-actions {
+  align-items: stretch;
+  margin-top: 0;
+}
+
+[data-form="phone"] .wizard-buttons > button {
+  flex: 1 1 auto;
+}
+
+/* Back and Next at the bottom of each step: Next at the end of the line. */
+[data-form="phone"] .wizard-step-nav {
+  display: flex;
+  gap: var(--space-2);
+  justify-content: space-between;
+}
+
+[data-form="phone"] .wizard-step-nav > button {
+  flex: 1 1 0;
+}
+
+[data-form="phone"] .wizard-step-nav > button.primary:only-child {
+  margin-inline-start: auto;
+  flex: 0 1 50%;
+}
+
+/* The folder browser (FolderBrowser.tsx): a sheet of the shared dialog. */
+[data-form="phone"] .folder-browser-title {
+  margin: 0;
+  font-size: 1.1rem;
+}
+
+[data-form="phone"] .folder-browser-path {
+  margin: 0;
+  font-family: ui-monospace, monospace;
+  overflow-wrap: anywhere;
+  unicode-bidi: isolate;
+}
+
+[data-form="phone"] .folder-browser-status:empty {
+  display: none;
+}
+
+[data-form="phone"] .folder-browser-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+[data-form="phone"] .folder-browser-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  min-height: 44px;
+  text-align: start;
+}
+
+[data-form="phone"] .folder-browser-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  unicode-bidi: isolate;
+}
+
+[data-form="phone"] .folder-browser-git {
+  flex: none;
+}
+
+[data-form="phone"] .folder-browser-actions {
+  display: flex;
+  gap: var(--space-2);
+}
+
+[data-form="phone"] .folder-browser-actions > button {
+  flex: 1 1 0;
+}

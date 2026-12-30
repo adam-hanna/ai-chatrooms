@@ -22,6 +22,7 @@ import { ApprovalsTray } from "./features/approvals/ApprovalsTray";
 import { approvalsWaitText, type RoomCalls, RoomView } from "./features/room/RoomView";
 import { type PageGuard, PageGuardContext, useBackLayer } from "./features/roomSettings/Modal";
 import { RoomDeletedNotice } from "./features/roomSettings/RoomDeletedNotice";
+import { SubPageContext, type SubPageHost } from "./features/roomSettings/subPage";
 import { SettingsPage, type SettingsPageProps } from "./features/settings/SettingsPage";
 import { Sidebar } from "./features/sidebar/Sidebar";
 import { type UpdateApi, updateApi } from "./features/update/api";
@@ -530,9 +531,14 @@ type PhoneMain = {
 /**
  * The pages of the phone over the list of rooms (docs/design-phone.md,
  * section 14.2). `main` is the page of `state.view`: a room, the wizard or
- * the settings. `approvals` is the page of the approvals tray.
+ * the settings. `sub` is a page that a component of `main` opens (phone issue
+ * 3.3, `SubPageHost`): the card of an agent, or one settings group.
+ * `approvals` is the page of the approvals tray.
  */
-export type PhonePage = "main" | "approvals";
+export type PhonePage = "main" | "sub" | "approvals";
+
+/** The pages whose writes have a time limit: Back waits for them and says why. */
+const PAGES_THAT_WAIT: readonly PhonePage[] = ["main", "sub"];
 
 /**
  * The phone form of the shell (docs/design-phone.md, section 14; phone issue
@@ -585,19 +591,27 @@ function PhoneShell(props: {
   const [, setGuardChanges] = useState(0);
   const [guards] = useState(() => {
     const changed = () => setGuardChanges((count) => count + 1);
-    return { main: createPageGuard(changed), approvals: createPageGuard(changed) };
+    return {
+      main: createPageGuard(changed),
+      sub: createPageGuard(changed),
+      approvals: createPageGuard(changed),
+    };
   });
   const [pages, setPages] = useState<PhonePage[]>([]);
   const top = pages.at(-1) ?? null;
   const topNow = useRef(top);
   topNow.current = top;
   const mainOpen = pages.includes("main");
-  // The text after a refused Back (the page of a room while a send runs).
-  const [refused, setRefused] = useState<string | null>(null);
-  const mainBusy = guards.main.busy();
+  const subOpen = pages.includes("sub");
+  // The sub page (phone issue 3.3): its key, its title and the element of its body.
+  const [sub, setSub] = useState<{ key: string; title: string } | null>(null);
+  const [subBody, setSubBody] = useState<HTMLElement | null>(null);
+  // The text after a refused Back (a write with a time limit runs in the page).
+  const [refused, setRefused] = useState<{ page: PhonePage; text: string } | null>(null);
+  const refusedBusy = refused !== null && guards[refused.page].busy();
   useEffect(() => {
-    if (!mainBusy) setRefused(null);
-  }, [mainBusy]);
+    if (!refusedBusy) setRefused(null);
+  }, [refusedBusy]);
   // The failed answers that came while the approvals page did not show, one
   // for each request. A notice goes when its request leaves the list.
   const [answerFailures, setAnswerFailures] = useState<{ id: string; text: string }[]>([]);
@@ -622,11 +636,12 @@ function PhoneShell(props: {
 
   const closePage = useCallback(
     (page: PhonePage): boolean => {
-      // A send runs in the page of the room: it stays, and says why. The send
-      // has a time limit, so the page is free again in at most 30 s. The
-      // approvals page leaves at once (its answer has no time limit).
-      if (page === "main" && guards.main.busy()) {
-        setRefused(guards.main.reason());
+      // A write with a time limit runs in the page (a send of the room, a
+      // save of a form: at most 30 s): it stays, and says why. The approvals
+      // page leaves at once (its answer has no time limit).
+      const guard = guards[page];
+      if (PAGES_THAT_WAIT.includes(page) && guard.busy()) {
+        setRefused({ page, text: guard.reason() ?? "" });
         return false;
       }
       closed.current = page;
@@ -643,6 +658,10 @@ function PhoneShell(props: {
     },
     [actions, guards],
   );
+  // The sub page goes with the page under it (a slice of the stack above).
+  useEffect(() => {
+    if (!subOpen) setSub(null);
+  }, [subOpen]);
   const openPage = useCallback((page: PhonePage) => {
     const opener = document.activeElement;
     if (opener instanceof HTMLElement && opener !== document.body) openers.current[page] = opener;
@@ -712,12 +731,33 @@ function PhoneShell(props: {
     if (shownRoom.current === null) {
       shownRoom.current = activeRoomId;
     } else if (shownRoom.current !== activeRoomId || state.roomDeleted !== null) {
-      // Only the page of the room goes: an approvals page over it stays.
+      // Only the page of the room goes, with its sub page (the card of an
+      // agent of the room): an approvals page over it stays.
       shownRoom.current = null;
-      setPages((current) => current.filter((page) => page !== "main"));
+      setPages((current) => current.filter((page) => page !== "main" && page !== "sub"));
     }
   }, [mainOpen, state.view, activeRoomId, state.roomDeleted]);
 
+  const subKey = useRef<string | null>(null);
+  subKey.current = sub?.key ?? null;
+  const subHost = useMemo<SubPageHost>(
+    () => ({
+      open(key, title) {
+        setSub({ key, title });
+        openPage("sub");
+      },
+      close(key) {
+        if (subKey.current !== key) return;
+        closed.current = "sub";
+        setPages((current) => current.filter((page) => page !== "sub"));
+      },
+      openKey: sub?.key ?? null,
+      shown: top === "sub",
+      body: subBody,
+      guard: guards.sub,
+    }),
+    [openPage, sub, top, subBody, guards],
+  );
   // The controller marks the active room as read only while its chat shows.
   // The list of rooms does not show it (docs/design-phone.md, section 11.2).
   const roomShows = mainOpen && top === "main" && state.view === "room";
@@ -793,9 +833,9 @@ function PhoneShell(props: {
           </button>
         </div>
       ))}
-      {refused !== null && mainBusy && (
+      {refused !== null && refusedBusy && (
         <p className="notice phone-busy" role="status">
-          {refused}
+          {refused.text}
         </p>
       )}
     </>
@@ -807,36 +847,46 @@ function PhoneShell(props: {
   };
 
   return (
-    <div className={roomPage ? "app phone-app phone-app-room" : "app phone-app"}>
-      {/* The layers come before the pages (the rule of `useBackLayer`). */}
-      {pages.map((page) => (
-        <PageLayer key={page} onClose={() => closePage(page)} />
-      ))}
-      {notices}
-      {approvalsBar}
-      <PageSlot shown={top === null} slotRef={slotRef("list")}>
-        {renderList()}
-      </PageSlot>
-      {mainOpen && (
-        <PageSlot
-          shown={top === "main"}
-          guard={guards.main}
-          room={props.roomRenders && state.view === "room"}
-          slotRef={slotRef("main")}
-        >
-          {renderMainPage()}
+    <SubPageContext.Provider value={subHost}>
+      <div className={roomPage ? "app phone-app phone-app-room" : "app phone-app"}>
+        {/* The layers come before the pages (the rule of `useBackLayer`). */}
+        {pages.map((page) => (
+          <PageLayer key={page} onClose={() => closePage(page)} />
+        ))}
+        {notices}
+        {approvalsBar}
+        <PageSlot shown={top === null} slotRef={slotRef("list")}>
+          {renderList()}
         </PageSlot>
-      )}
-      {approvalsMounted && (
-        <PageSlot
-          shown={top === "approvals"}
-          guard={guards.approvals}
-          slotRef={slotRef("approvals")}
-        >
-          {renderApprovals()}
-        </PageSlot>
-      )}
-    </div>
+        {mainOpen && (
+          <PageSlot
+            shown={top === "main"}
+            guard={guards.main}
+            room={props.roomRenders && state.view === "room"}
+            slotRef={slotRef("main")}
+          >
+            {renderMainPage()}
+          </PageSlot>
+        )}
+        {subOpen && (
+          <PageSlot shown={top === "sub"} guard={guards.sub} slotRef={slotRef("sub")}>
+            <div className="phone-page">
+              <PageBar title={sub?.title ?? ""} onBack={() => closePage("sub")} />
+              <main className="app-main phone-main phone-sub" ref={setSubBody} />
+            </div>
+          </PageSlot>
+        )}
+        {approvalsMounted && (
+          <PageSlot
+            shown={top === "approvals"}
+            guard={guards.approvals}
+            slotRef={slotRef("approvals")}
+          >
+            {renderApprovals()}
+          </PageSlot>
+        )}
+      </div>
+    </SubPageContext.Provider>
   );
 
   function renderList(): JSX.Element {
@@ -965,11 +1015,13 @@ function PageSlot(props: {
   guard?: PageGuard;
   /** The slot holds a `RoomView`: on a phone on its side it scrolls as a whole (App.phone.css). */
   room?: boolean;
+
   slotRef: (element: HTMLDivElement | null) => void;
   children: ReactNode;
 }): JSX.Element {
   const classes = ["phone-slot"];
   if (props.room === true) classes.push("phone-slot-room");
+
   if (!props.shown) classes.push("phone-slot-under");
   return (
     <PageGuardContext.Provider value={props.guard ?? null}>

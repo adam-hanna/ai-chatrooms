@@ -1,0 +1,32 @@
+/*
+ * The phone form of the template list and of Save as template
+ * (docs/design-phone.md, section 14.2, "Templates" and "Dialogs"; phone issue
+ * 3.3): a list with a menu for each template, and the menu and the dialog as
+ * sheets. Each rule starts with [data-form="phone"] (section 14.1).
+ */
+
+[data-form="phone"] .templates-row {
+  flex-wrap: nowrap;
+  align-items: center;
+}
+
+[data-form="phone"] .templates-row-main {
+  flex: 1 1 auto;
+}
+
+[data-form="phone"] .templates-menu-button {
+  flex: none;
+}
+
+[data-form="phone"] .templates-menu-actions,
+[data-form="phone"] .templates-dialog-actions {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+[data-form="phone"] .templates-sheet input[type="text"] {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 44px;
+}
