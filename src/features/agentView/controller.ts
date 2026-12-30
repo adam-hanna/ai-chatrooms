@@ -48,9 +48,14 @@
 // (`send_open_part`). The part comes as an activity with `whole`, in the
 // order of the other activities, and takes the place of the live text
 // (`state.ts`). A part over 256 KiB comes with its end only, and the view says
-// in words that the start is missing. A full activity lane drops its oldest
-// activity with no resync (`events.rs`), so a live tail can still have a gap
-// that no `send_open_part` repairs; the row of the part has the whole text.
+// in words that the start is missing.
+//
+// #515: a full activity lane drops its oldest activity with no resync
+// (`events.rs`). In its place the core sends one activity of the same member
+// with `lost` (the count) and no text. The view then does what it does at a
+// resync for its history: it reads the newest page and the newest turn, and
+// asks for the open part again. Until the part comes, the tail says in words
+// that text is missing (`state.ts`).
 //
 // #459, issue 5 (d): the marks. After the header and the first page, the
 // view reads the room events of its room (`read_room_events`, the newest
@@ -412,7 +417,11 @@ export function createHistoryController(memberId: string, api: AgentViewApi): Hi
         const isPart = activity.kind === "text" || activity.kind === "thinking";
         const before = state.activitySeq;
         dispatch({ type: "activity", activity });
-        if (activity.kind === "turn_started" || activity.turnId === null) {
+        if ((activity.lost ?? 0) > 0) {
+          // #515: any kind can be lost, also a signal of a row or of a turn.
+          wantOpenPart = true;
+          askNewest();
+        } else if (activity.kind === "turn_started" || activity.turnId === null) {
           if (!isPart) askNewest();
         } else if (ROW_SIGNALS.has(activity.kind) || (isPart && state.activitySeq !== before)) {
           askTurn(activity.turnId);
