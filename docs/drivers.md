@@ -6155,3 +6155,29 @@ Evidence: the public source of openai/codex, `codex-rs/features/src/lib.rs` at t
   - `codex_4_kill_in_a_turn_then_resume`: each step passed with the keys: the turn, the kill in a turn, the `thread/resume` in 0.6 s with the start checks, and the turn after it. Then the test failed at its end: one process was left after 15 s. The keys do not cause this failure. The same test failed the same way on `develop` with no keys. The cause is the limit of `docs/design.md`, section 4.5 (issue #454; PR #455 changes the test).
 - **Not tested:** the keys on Linux, the keys with 0.158.0, and which key is sufficient alone.
 - **Before a recording goes into `tests/fixtures/`:** by the source of 0.177.4 (`thread_processor.rs`), with plugins off the results of `thread/start` and `thread/resume` can list the plugin IDs of the user in `disabledPluginIds`. No run has shown it. The scrub of the live records does not know this field: look at it before you commit a recording, because the repository is public.
+
+## The bus identity (#431)
+
+Spike S1 and S1-T of issue #560 (`docs/design-agent-identity.md`, section 11.2): which process opens each bus connection of each real CLI. The test is `src-tauri/tests/live_identity.rs`, with its parts in `src-tauri/tests/identity_spike/`. It runs on macOS only.
+
+### How the test records
+
+- The bus of the test is a recording server on loopback (`identity_spike/bus.rs`). It has the server name `room`, the URL form `/mcp/<64 hex characters>`, the transport settings of the real bus (`rmcp`, stateless, JSON responses) and the agent tools `send`, `members` and `read_log` with fixed results. It refuses nothing. The real `BusServer` has no place for a lookup before issue #563, so the test does not use it. The connections of the CLI do not depend on the result of a tool.
+- For each accepted connection, the server first asks `/usr/sbin/lsof` (no admin right) which process holds the client end, and serves the connection after the answer. R1 does the same before the first request.
+- The results name only the relation of the owner to the CLI process that the test started: "leader", "child", "grandchild", "deeper" or "other". No pid, token or bus URL goes to the results.
+- Pass criterion (design section 11.2): each connection of one CLI process has one and the same owner, and that owner is the leader or a direct child of it.
+
+### The groups
+
+| Group | Command | Cost | Login |
+| --- | --- | --- | --- |
+| S1 | `AICHATROOMS_LIVE_TESTS=1 pnpm --dir <worktree> test:rust --test live_identity s1_no_turn -- --nocapture --test-threads=1` | 0 turns | none: throwaway `HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and XDG folders |
+| S1-T | `AICHATROOMS_LIVE_TESTS=1 pnpm --dir <worktree> test:rust --test live_identity s1t_turns -- --nocapture --test-threads=1` | 3 real turns and 1 compaction step (a hard cap in the code) | the subscription login |
+
+The case 6 of S1 runs only with `AICHATROOMS_LIVE_NPM_CLAUDE` and `AICHATROOMS_LIVE_NPM_CODEX`: the absolute path of the npm launcher of each CLI. S1-T uses the model `moderatorDefault` of `providers.json` at the effort `low`, and the preset Full auto (no supervisor answers a permission request in the test). Each group writes `results.md` and `connections.md` to `src-tauri/target/tmp/live/live_identity-<unix seconds>/`.
+
+### Results
+
+<!-- RESULTS OF #560: write the results of the runs of the owner here. For each case on macOS: the CLI versions, the answer, and if R1 as designed can ship for each CLI. The number for MAX_PEER_PENDING (case 7). Windows and Linux: not verified. -->
+
+Not run yet.

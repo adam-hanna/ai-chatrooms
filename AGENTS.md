@@ -164,6 +164,13 @@ AICHATROOMS_LIVE_TESTS=1 pnpm --dir <worktree> test:rust --test live_codex_trust
 
 `live_history_gaps` (#466) records the Codex plan and the text of a Claude Code subagent. It takes 2 real turns. `live_thinking` (#490) checks the `thinking` row of each CLI. It takes 4 real turns. `docs/drivers.md`, "History gaps (#466)" and "The thinking summary (#490)", gives the commands.
 
+`live_identity` (#560, spike S1 of the bus identity, macOS only) records which process opens each bus connection of each real CLI (`docs/design-agent-identity.md`, section 11.2). The group `s1_no_turn` spends no turn and uses no login: each CLI gets throwaway folders, and the test does not read or write `~/.claude`, `~/.claude.json` or `~/.codex`. The group `s1t_turns` uses the subscription login, with a hard cap of 3 real turns and 1 compaction step. Run each group alone. `docs/drivers.md`, "The bus identity (#431)", gives the cases and the results:
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 pnpm --dir <worktree> test:rust --test live_identity s1_no_turn -- --nocapture --test-threads=1
+AICHATROOMS_LIVE_TESTS=1 pnpm --dir <worktree> test:rust --test live_identity s1t_turns -- --nocapture --test-threads=1
+```
+
 `live_m5` (issue 6.1 of M5, #397) is the live test of the M5 "done when": the real core with a Claude agent, a Codex agent and a real moderator of each CLI (Replace in the middle of the room), with the live checks of #382 (L2.3), #415, #422 and PR #403. `AICHATROOMS_LIVE_M5_TEST_GROUPS` selects groups (`allow`, `refuse`, `sizes`, `replace`, `resume`, `helper`, `rev-sizes`, `export`). The default groups (`allow`, `refuse`, `replace`, `export`) plan 14 real turns, with a cap of 16 (the plan and a margin of 2). All groups together plan 22 real turns; with the margin that is over the cap of 20 that the owner heard, so such a run needs `AICHATROOMS_LIVE_M5_CAP` (at most 23) with the approval of the owner. The second run of #397 (`allow,replace,resume,helper,rev-sizes,export`) plans 17 real turns, with a cap of 19, and the third run (`allow,rev-sizes`) 7, with a cap of 9. The cap holds each delivery turn that the hub counts before it starts (the room turn budget); an unplanned turn that the hub does not count (a rate limit, a stop of the app) can pass it by at most 1, and the meter does not see a second request of a helper agent or a compaction. The agents and the moderators use the cheap model of `moderatorDefault` of `providers.json`; the model variables choose another model for an agent. Name the test in the command, so that the dry cases (`m5_dry_cases`, in CI) do not run after it. `docs/drivers.md`, "The M5 live test (#397)", gives the turns, the checks, the guarantee of the cap and the pass criteria:
 
 ```sh
