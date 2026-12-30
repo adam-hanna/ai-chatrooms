@@ -464,6 +464,15 @@ The reason bytes of a close: for `Version`, a `ComputerVersion { oldestProtocol,
 | Connection with no traffic | A keep-alive each 5 s, the end after 20 s |
 | Time between two tries | 1 s, doubled up to 30 s. A change of the network, or the app in front, tries at once |
 
+**What issue 1.2 added (the client, `remote/src/client.rs`).** Issues 2.1 and 3.1 build on these points:
+
+- The event stream is a unidirectional stream that the computer opens after the `Welcome` (`Connection::accept_uni` on the phone). The phone sends `Ack` and `Interest` on the control stream. The phone says its last `Interest` again after each `Welcome`.
+- A call is one bidirectional stream: the phone writes one `Call` frame and finishes its side, then reads one `Reply` frame. An open change goes again on a new stream with the same `Call` (the same request ID, command, arguments and confirmation).
+- The phone closes the connection with `BadFrame` and stops when a frame of the computer does not read (also a second `Welcome`), on each stream. A pairing connection has no close code: a pairing that ends with no answer is `Reason::Unreachable`.
+- A close code that the phone does not know, a code 0 and a connection that breaks give `Reason::Unreachable` (or `Offline` when the OS says so), and the phone tries again (section 7.3). A `Version` close whose reason does not read names the phone as the side to update.
+- `Reason::WaitsForPassword` (section 9.5) is not made by the client: the phone does not know the system of the computer. Issue 4.1 decides it, or the `Welcome` gets a field for it.
+- The client stops to read the event stream while the phone app does not take its events (a queue of 64). The credit of section 6.3 then stops the sends of the computer.
+
 ### 7.5 The version
 
 - `PROTOCOL` starts at 1. The computer accepts each version from `OLDEST_PROTOCOL` to `PROTOCOL`. The phone sends its number, and the Welcome says the number in use.
