@@ -684,6 +684,23 @@ describe("a request that ends", () => {
     expect(within(request).queryByRole("alert")).toBeNull();
   });
 
+  test("#577: an Always allow that the core did not save shows the text of the core, and can answer again", async () => {
+    // The text of `SupervisorError::NotRecorded { rule: true }`.
+    const text =
+      "the app could not save the answer. The agent did not get it, and the app kept no rule. " +
+      "The request is still open: answer it again.";
+    const reply = deferred<void>();
+    const onAnswer = vi.fn(() => reply.promise);
+    setup([approval("a")], onAnswer);
+    openTray();
+    const request = screen.getByRole("article");
+    const always = within(request).getByRole("button", { name: "Always allow this exact input" });
+    await settle(() => fireEvent.click(always));
+    await settle(() => reply.reject(new CoreError("database", text)));
+    expect(within(request).getByRole("alert").textContent).toBe(`The answer was not sent: ${text}`);
+    expect((always as HTMLButtonElement).disabled).toBe(false);
+  });
+
   test("an answer that the core took: the row goes with no note when its change comes", async () => {
     const { update } = setup([approval("a")]);
     openTray();

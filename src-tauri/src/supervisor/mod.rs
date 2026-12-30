@@ -207,6 +207,18 @@ pub enum MemberCommand {
     },
 }
 
+/// The text of [`SupervisorError::NotRecorded`] for the human (#577). The
+/// tray shows it after "The answer was not sent: ".
+fn not_recorded_text(rule: bool) -> &'static str {
+    if rule {
+        "the app could not save the answer. The agent did not get it, and the app kept no rule. \
+         The request is still open: answer it again."
+    } else {
+        "the app could not save the answer. The agent did not get it. \
+         The request is still open: answer it again."
+    }
+}
+
 /// An error of the supervisor.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum SupervisorError {
@@ -234,6 +246,15 @@ pub enum SupervisorError {
     /// offer for this request. The request stays open.
     #[error("this choice of Always allow was not offered for this request")]
     NotOffered,
+    /// #577: the store did not write the answer of the human. The agent got
+    /// no answer, and with "Always allow" (`rule`) no rule exists. The
+    /// machine opened the request again in the same step, before this
+    /// reply.
+    #[error("{}", not_recorded_text(*.rule))]
+    NotRecorded {
+        /// The answer was "Always allow".
+        rule: bool,
+    },
     /// The driver of the member does not have the capability.
     #[error("the agent does not support {0}")]
     Unsupported(&'static str),
@@ -394,7 +415,8 @@ impl SupervisorHandle {
     }
 
     /// The answer of the human to a request (`docs/design-m3.md`, section
-    /// 7.3).
+    /// 7.3). `Ok` tells that the store wrote the answer, and for "Always
+    /// allow" also its rule, in the same row (#577).
     ///
     /// # Errors
     ///
