@@ -220,6 +220,8 @@ impl From<SupervisorError> for CommandError {
             SupervisorError::Timeout(_) => ErrorKind::Unavailable,
             SupervisorError::UnknownMember(_) => ErrorKind::NotFound,
             SupervisorError::NotImplemented => ErrorKind::Internal,
+            // #577: the store did not write the answer of the human.
+            SupervisorError::NotRecorded { .. } => ErrorKind::Database,
             // `docs/design-m3.md`, section 6.1.
             SupervisorError::NotRunning
             | SupervisorError::NotAnswerable
@@ -335,6 +337,14 @@ mod tests {
             CommandError::from(SupervisorError::UnknownMember(MemberId::from("m"))).kind,
             ErrorKind::NotFound
         );
+        // #577: each text says that the agent got no answer; only the text
+        // of "Always allow" names the rule.
+        for rule in [true, false] {
+            let error = CommandError::from(SupervisorError::NotRecorded { rule });
+            assert_eq!(error.kind, ErrorKind::Database);
+            assert!(error.message.contains("The agent did not get it"));
+            assert_eq!(error.message.contains("no rule"), rule, "{}", error.message);
+        }
         assert_eq!(
             CommandError::from(StoreError::Conflict("name".into())).kind,
             ErrorKind::Invalid

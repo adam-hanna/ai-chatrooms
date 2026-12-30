@@ -4017,14 +4017,14 @@ fn the_write_of_a_repository_trust_sends_data_changed_and_a_failed_write_sends_n
 #[test]
 fn a_new_or_revoked_approval_rule_sends_data_changed_and_a_failed_write_sends_none() {
     // The supervisor answers each request. While `refuse` is on, it answers
-    // with an error, as when the write of the rule fails.
+    // with the error of a failed write of the rule (#577).
     let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let supervisor: SupervisorAnswer = {
         let refuse = Arc::clone(&refuse);
         Box::new(move |command| {
             if let SupervisorCommand::AnswerApproval { reply, .. } = command {
                 let answer = if refuse.load(std::sync::atomic::Ordering::SeqCst) {
-                    Err(SupervisorError::NotAnswerable)
+                    Err(SupervisorError::NotRecorded { rule: true })
                 } else {
                     Ok(())
                 };
@@ -4046,8 +4046,10 @@ fn a_new_or_revoked_approval_rule_sends_data_changed_and_a_failed_write_sends_no
         .unwrap();
     assert_no_data_event(&harness, &received, part);
     refuse.store(true, std::sync::atomic::Ordering::SeqCst);
-    let answer = harness.invoke("answer_approval", always.clone());
-    assert!(answer.is_err(), "{answer:?}");
+    let error = harness
+        .invoke("answer_approval", always.clone())
+        .unwrap_err();
+    assert_eq!(error_kind(&error), "database", "{error}");
     assert_no_data_event(&harness, &received, part);
     refuse.store(false, std::sync::atomic::Ordering::SeqCst);
     harness.invoke("answer_approval", always).unwrap();
