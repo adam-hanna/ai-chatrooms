@@ -227,8 +227,12 @@ fn update_service<R: Runtime>(app: &App<R>) -> UpdateService {
     } else {
         Arc::new(NotConfiguredSource)
     };
-    // Until the phone issues 1.1 and 2.1 give `RemoteService`: always off.
-    let remote: Arc<dyn RemoteAccess> = Arc::new(NoRemoteAccess);
+    // Phone issue 2.1: the handle of remote access, so that a restart for an
+    // update closes each phone with the reason "update".
+    let remote: Arc<dyn RemoteAccess> = match app.try_state::<remote::RemoteAccess>() {
+        Some(access) => Arc::new(access.inner().clone()),
+        None => Arc::new(NoRemoteAccess),
+    };
     let life = Arc::new(TauriLife::new(
         handle.clone(),
         Arc::clone(&remote),

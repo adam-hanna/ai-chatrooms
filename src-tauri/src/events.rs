@@ -22,6 +22,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::marker::PhantomData;
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
@@ -236,20 +237,111 @@ pub trait EventSink: Send + Sync {
 /// surface lets a phone get ([`phone_may_get`]): never `remote://changed`,
 /// which holds the live pairing code. The target of a phone applies the
 /// rule of the open room itself (section 6.3).
+///
+/// Issue 2.1 adds a second kind of target, [`PhoneTarget`] (the lanes of a
+/// phone). `emit` makes one [`PhoneEvent`] before the lock, only when a
+/// phone target is there, and gives each phone an `Arc` of it under the
+/// lock: the JSON of a large message body is made one time, and no copy is
+/// made for each phone.
 pub struct FanoutSink {
     targets: Mutex<Targets>,
+    /// The count of phone targets. `emit` reads it before the lock, so that
+    /// it makes the [`PhoneEvent`] outside the lock, and only when a phone
+    /// is there.
+    phones: AtomicUsize,
 }
 
 /// The targets of a [`FanoutSink`].
 struct Targets {
     window: Arc<dyn EventSink>,
     others: Vec<(TargetId, Arc<dyn EventSink>)>,
+    /// Issue 2.1: the second kind of target, the lanes of a phone. Each one
+    /// gets the same shared [`PhoneEvent`].
+    phones: Vec<(TargetId, Arc<dyn PhoneTarget>)>,
     next: u64,
 }
 
-/// The ID of a target that [`FanoutSink::add_target`] added.
+/// The ID of a target that [`FanoutSink::add_target`] or
+/// [`FanoutSink::add_phone`] added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TargetId(u64);
+
+/// Phone issue 2.1 (`docs/design-phone.md`, section 6.2): one event for each
+/// phone, made one time for all phones and outside the lock of
+/// [`FanoutSink::emit`]. Each phone target gets an `Arc` of it, so a large
+/// message body is never copied once for each phone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhoneEvent {
+    /// A state event, with the JSON of its payload as the window gets it.
+    State {
+        name: &'static str,
+        payload: Box<str>,
+    },
+    /// A `member://activity` event. The lanes of a phone apply the rule of
+    /// the open room and the join of live texts to it, and write its JSON
+    /// at the send.
+    Activity(ActivityEvent),
+    /// A state event whose payload did not serialize. A phone gets a
+    /// `core://resync` in its place.
+    Unwritable { name: &'static str },
+}
+
+impl PhoneEvent {
+    /// The event for the phones. The caller checks [`phone_may_get`] first:
+    /// `remote://changed` never gets here.
+    pub fn of(event: &UiEvent) -> Self {
+        if let UiEvent::Activity(activity) = event {
+            return Self::Activity(activity.clone());
+        }
+        let name = event.name();
+        match payload_json(event) {
+            Ok(payload) => Self::State {
+                name,
+                payload: payload.into_boxed_str(),
+            },
+            Err(error) => {
+                tracing::warn!(event = name, %error, "an event for the phones did not serialize");
+                Self::Unwritable { name }
+            }
+        }
+    }
+
+    /// The event name.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::State { name, .. } | Self::Unwritable { name } => name,
+            Self::Activity(_) => MEMBER_ACTIVITY,
+        }
+    }
+}
+
+/// The JSON of the payload of `event`, as the window gets it.
+///
+/// # Errors
+///
+/// The error of `serde_json`.
+pub fn payload_json(event: &UiEvent) -> serde_json::Result<String> {
+    match event {
+        UiEvent::RoomChanged(room) => serde_json::to_string(room),
+        UiEvent::MemberChanged(member) => serde_json::to_string(member),
+        UiEvent::MessageAppended(message) => serde_json::to_string(message),
+        UiEvent::Activity(activity) => serde_json::to_string(activity),
+        UiEvent::ProvidersChanged(providers) => serde_json::to_string(providers),
+        UiEvent::RoomEvent(event) => serde_json::to_string(event),
+        UiEvent::ApprovalChanged(approval) => serde_json::to_string(approval),
+        UiEvent::RoomDeleted(deleted) => serde_json::to_string(deleted),
+        UiEvent::DataChanged(changed) => serde_json::to_string(changed),
+        UiEvent::RemoteChanged(view) => serde_json::to_string(view),
+    }
+}
+
+/// Phone issue 2.1: the lanes of one phone, as a target of [`FanoutSink`].
+/// `push` runs under the lock of `emit`, so it keeps the rules of a target:
+/// it never waits, never calls back into the same `FanoutSink`, and never
+/// panics.
+pub trait PhoneTarget: Send + Sync {
+    fn push(&self, event: &Arc<PhoneEvent>);
+}
 
 impl FanoutSink {
     /// A fan-out point with the window as its only target.
@@ -258,8 +350,10 @@ impl FanoutSink {
             targets: Mutex::new(Targets {
                 window,
                 others: Vec::new(),
+                phones: Vec::new(),
                 next: 0,
             }),
+            phones: AtomicUsize::new(0),
         }
     }
 
@@ -273,18 +367,34 @@ impl FanoutSink {
         id
     }
 
-    /// Removes a target, under the lock of `emit`. It gets no event that
-    /// `emit` starts after this call. `false` when the target is not there.
-    pub fn remove_target(&self, id: TargetId) -> bool {
+    /// Phone issue 2.1: adds the lanes of a phone, under the lock of `emit`.
+    /// They get each event that `emit` starts after this call and that a
+    /// phone may get ([`phone_may_get`]).
+    pub fn add_phone(&self, target: Arc<dyn PhoneTarget>) -> TargetId {
         let mut targets = self.lock();
-        let before = targets.others.len();
-        targets.others.retain(|(target, _)| *target != id);
-        targets.others.len() != before
+        let id = TargetId(targets.next);
+        targets.next += 1;
+        targets.phones.push((id, target));
+        self.phones.store(targets.phones.len(), Ordering::SeqCst);
+        id
     }
 
-    /// The count of targets other than the window.
+    /// Removes a target of either kind, under the lock of `emit`. It gets no
+    /// event that `emit` starts after this call. `false` when the target is
+    /// not there.
+    pub fn remove_target(&self, id: TargetId) -> bool {
+        let mut targets = self.lock();
+        let before = targets.others.len() + targets.phones.len();
+        targets.others.retain(|(target, _)| *target != id);
+        targets.phones.retain(|(target, _)| *target != id);
+        self.phones.store(targets.phones.len(), Ordering::SeqCst);
+        targets.others.len() + targets.phones.len() != before
+    }
+
+    /// The count of targets other than the window, of both kinds.
     pub fn target_count(&self) -> usize {
-        self.lock().others.len()
+        let targets = self.lock();
+        targets.others.len() + targets.phones.len()
     }
 
     fn lock(&self) -> MutexGuard<'_, Targets> {
@@ -302,8 +412,19 @@ impl fmt::Debug for FanoutSink {
 
 impl EventSink for FanoutSink {
     fn emit(&self, event: UiEvent) {
+        let for_phones = phone_may_get(event.name());
+        // The serialization for the phones runs before the lock, one time
+        // for all phones. A phone that comes between this read and the lock
+        // does not get the event: its `emit` started before the add.
+        let shared = (for_phones && self.phones.load(Ordering::SeqCst) > 0)
+            .then(|| Arc::new(PhoneEvent::of(&event)));
         let targets = self.lock();
-        if targets.others.is_empty() || !phone_may_get(event.name()) {
+        if let Some(shared) = &shared {
+            for (_, phone) in &targets.phones {
+                phone.push(shared);
+            }
+        }
+        if targets.others.is_empty() || !for_phones {
             targets.window.emit(event);
             return;
         }
@@ -418,9 +539,15 @@ struct Capacity {
 /// The lanes of a [`TauriSink`]. A webview that is slow for a few seconds
 /// loses no state event.
 const CAPACITY: Capacity = Capacity {
-    state: 1024,
-    activity: 256,
+    state: STATE_LANE,
+    activity: ACTIVITY_LANE,
 };
+
+/// The entries of the state lane of the window, and of each phone
+/// (`docs/design-phone.md`, section 6.3).
+pub const STATE_LANE: usize = 1024;
+/// The entries of the activity lane of the window, and of each phone.
+pub const ACTIVITY_LANE: usize = 256;
 
 /// A log line that a change of the lanes asks for. The lanes hold no logger,
 /// so that a test can read their decisions.
