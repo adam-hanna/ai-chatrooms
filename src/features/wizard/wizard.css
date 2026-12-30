@@ -188,6 +188,12 @@
   border-radius: var(--radius);
 }
 
+/* #593: Enter in a field moves the focus to the Full auto warning. */
+.wizard-full-auto:focus {
+  outline: 2px solid var(--color-focus);
+  outline-offset: 2px;
+}
+
 /* Text from the user, git or the core: it cannot change the order of the text around it. */
 .wizard-untrusted {
   unicode-bidi: isolate;

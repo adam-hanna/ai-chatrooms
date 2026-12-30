@@ -1,0 +1,147 @@
+/*
+ * The settings group "Remote access" (phone issue 2.2). It uses the tokens on
+ * :root, the classes of src/styles.css and of settings.css. Each class here
+ * starts with "remote-".
+ */
+
+.remote-state p {
+  margin: var(--space-1) 0 0;
+}
+
+.remote-state-on {
+  font-weight: 600;
+}
+
+.remote-state-failed,
+.remote-failed {
+  color: var(--color-error);
+}
+
+.remote-texts {
+  margin: var(--space-2) 0 0;
+  padding-inline-start: var(--space-4);
+}
+
+.remote-texts li + li {
+  margin-top: var(--space-1);
+}
+
+.remote-system-text {
+  color: var(--color-warning);
+  font-weight: 600;
+}
+
+.remote-outcome {
+  margin: var(--space-2) 0 0;
+}
+
+.remote-code {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--space-4);
+  margin-top: var(--space-2);
+}
+
+.remote-code-side {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.remote-code-side p {
+  margin: 0 0 var(--space-2);
+}
+
+/*
+ * The QR code: dark modules on a light square in each theme, so that a phone
+ * can read it also in the dark theme. Only classes: no inline style.
+ */
+.remote-qr {
+  display: block;
+  width: 288px;
+  height: 288px;
+  flex: none;
+  border-radius: var(--radius);
+}
+
+.remote-qr-light {
+  fill: white;
+}
+
+.remote-qr-dark {
+  fill: black;
+}
+
+.remote-pair-text {
+  display: block;
+  overflow-wrap: anywhere;
+  font-family: ui-monospace, monospace;
+  font-size: 0.87rem;
+  padding: var(--space-2);
+  background: var(--color-surface-muted);
+  border-radius: var(--radius);
+}
+
+/* A name that a phone gave: its direction stays inside it. */
+.remote-name {
+  unicode-bidi: isolate;
+  overflow-wrap: anywhere;
+}
+
+.remote-phones {
+  margin: var(--space-2) 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.remote-phone {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) 0;
+  border-top: 1px solid var(--color-border);
+}
+
+.remote-phone-text {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.remote-phone-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  font-weight: 600;
+}
+
+.remote-badge {
+  padding: 0 var(--space-2);
+  font-size: 0.8rem;
+  font-weight: 400;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+}
+
+.remote-badge-warn {
+  color: var(--color-warning);
+  border-color: var(--color-warning-border);
+}
+
+.remote-danger {
+  color: var(--color-error);
+}
+
+/*
+ * A control that does nothing now (another action runs) looks inactive. The
+ * group uses aria-disabled and not disabled, so that the focus stays.
+ */
+.remote-group button[aria-disabled="true"],
+.remote-group select[aria-disabled="true"],
+.remote-group input[aria-disabled="true"] {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
