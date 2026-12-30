@@ -2,7 +2,7 @@
 
 The app tells the user when a new release exists. One button downloads it, installs it and starts the app again. The owner chose this on 28 December 2026 (option (B) of `docs/design-m4.md`, section 11.4) for the release `v0.2.0`.
 
-Status: decided by the owner on 29 December 2026 (section 15). Issue U1 (#504) put the contracts of section 4 in the code, with stubs, and the switch of section 5.2. Nothing else of sections 3 to 13 is built. Section 15 has the decisions of the owner. Section 16 has the issues. The code blocks are the contract between these issues: change one only together with this document.
+Status: decided by the owner on 29 December 2026 (section 15). Issue U1 (#504) put the contracts of section 4 in the code, with stubs, and the switch of section 5.2. Issue U3 (#506) built `update/source.rs`, `update/place.rs`, `platform::can_write`, `platform::start_app_image` and the fake update server (sections 3, 5.3, 6 and 12.2). Nothing else of sections 3 to 13 is built. Section 15 has the decisions of the owner. Section 16 has the issues. The code blocks are the contract between these issues: change one only together with this document.
 
 `vibe-code` (`app/src-tauri/src/update.rs`, commit `1cf7236`) is the starting point. Section 14 lists what is different here.
 
@@ -163,6 +163,12 @@ Do not go below 2.14.0. Version 2.13.2 made the macOS install safe (one atomic s
 
 **The test endpoint.** `AICHATROOMS_UPDATE_ENDPOINT` replaces the endpoint. A release build accepts only a URL that starts with `https://github.com/adam-hanna/ai-chatrooms/releases/`. A debug build also accepts `http` on a loopback address. A value that is not valid is ignored, with a warning. The log names the URL at each start with the variable. The signature check stays, so the variable can lead only to a package that the owner signed.
 
+**The addresses of each request** (`update::source::UrlRules`, issue U3). The source applies one rule to each address that it asks, also the endpoint of `tauri.conf.json` and the `url` of the package in `latest.json`:
+
+- The manifest and the package: the URL starts with the release prefix above, with `https`, the host `github.com`, no port and no user. A debug build also permits `http` or `https` on a loopback IP address (not a host name). The URL is compared after the parser removed `..` segments. A `latest.json` whose package URL breaks the rule is no offer (a failed check).
+- A redirect: `https` to each host, or in a debug build also a loopback IP address. At most 10 redirects. A release build also sets `https_only` on the client. The rule permits each `https` host on purpose: GitHub serves the files of a release from other hosts (`release-assets.githubusercontent.com` today, other hosts before), and a list of hosts that GitHub changes would stop each update for good. The signature protects the package.
+- Only a loopback endpoint turns off the system proxy for its requests.
+
 A debug build with no `AICHATROOMS_UPDATE_ENDPOINT` never checks.
 
 ## 4. The core module
@@ -210,21 +216,58 @@ pub enum UpdateError { NotConfigured, Off, Check(String), Download(String), TooL
 pub enum StopError { ShutdownLate, WatchdogLate, ChildrenAlive { count: usize }, Other(String) }
 ```
 
-**Who registers the plugin.** `update/source.rs` (U3) gives `pub fn plugin<R: Runtime>() -> tauri::plugin::TauriPlugin<R>`, with the limits of section 5.3. `lib.rs` (U5) registers it with one line, and only when `tauri.conf.json` has `plugins.updater` (`update::UPDATER_CONFIG_KEY`). No other file names the plugin crate. `update/mod.rs` declares `pub mod place;` and `pub mod source;` since U1, so U3 does not edit it.
+**Who registers the plugin.** `update/source.rs` (U3) gives `pub fn plugin<R: Runtime>() -> impl tauri::plugin::Plugin<R>`, with the limits of section 5.3. (The builder of the plugin gives `TauriPlugin<R, tauri_plugin_updater::Config>`, not `TauriPlugin<R>`; the `impl` type keeps the name of the plugin crate out of `lib.rs`.) `lib.rs` (U5) registers it with one line, and only when `tauri.conf.json` has `plugins.updater` (`update::UPDATER_CONFIG_KEY`). No other file names the plugin crate. `update/mod.rs` declares `pub mod place;` and `pub mod source;` since U1, so U3 does not edit it.
 
 The other contracts of U1, each a stub until the issue in brackets builds it:
 
 ```rust
 // process/manager.rs (U5)
 pub async fn end_watchdog(&self, limit: Duration) -> Result<(), ProcessError>;
-// process/platform/unix.rs and windows.rs (U3); a stub gives `ErrorKind::Unsupported`
-pub fn can_write(path: &Path) -> std::io::Result<bool>;      // Ok(false): the system refuses
+// process/platform/unix.rs and windows.rs (U3)
+pub fn can_write(path: &Path) -> std::io::Result<bool>;      // Ok(false): the system refuses;
+                                                             // Err(kind ReadOnlyFilesystem): a read-only volume
 pub fn start_app_image(path: &Path) -> std::io::Result<()>;  // Windows: always Unsupported
+// process/platform.rs (U3): environment_for_programs applies the changes with this function
+pub fn environment_with_changes(vars: BTreeMap<OsString, OsString>,
+    changes: Vec<(OsString, Option<OsString>)>) -> BTreeMap<OsString, OsString>;
 // store/copy.rs (U2); U2 owns this file and `commands/data.rs`, so it can change them
 pub const BACKUPS_DIR: &str = "backups";
 pub fn list_copies(data_dir: &Path) -> StoreResult<Vec<DatabaseCopy>>;
 pub fn delete_copies(data_dir: &Path) -> StoreResult<()>;
 ```
+
+The source and the place (U3). U5 makes the source with `PluginSource::new(app, SourceSettings::for_this_app())` and asks `place::action(&Place::of_this_app())`:
+
+```rust
+// update/source.rs
+pub const ENDPOINT_VARIABLE: &str = "AICHATROOMS_UPDATE_ENDPOINT";
+pub const CHECK_TIMEOUT: Duration;      // 30 s
+pub const DOWNLOAD_TIMEOUT: Duration;   // 30 minutes
+pub const MAX_PACKAGE_BYTES: u64;       // 500 000 000
+pub const MAX_REDIRECTS: usize;         // 10
+pub enum UrlRules { Release, Debug }    // of_this_build(), allows(&Url), allows_redirect(&Url)
+pub enum Endpoint { Configured, Variable(Url), Off }
+pub fn choose_endpoint(value: Option<&OsStr>, rules: UrlRules) -> Endpoint;
+pub struct Limits { pub check_timeout: Duration, pub download_timeout: Duration, pub max_bytes: u64 }
+pub struct SourceSettings { pub endpoint: Endpoint, pub package: PackageType, pub rules: UrlRules,
+    pub limits: Limits, pub executable_path: Option<PathBuf> }   // for_this_app()
+pub fn manifest_key(package: PackageType) -> Option<String>;   // the exact keys of section 6
+pub struct PluginSource<R: Runtime>;    // new(AppHandle<R>, SourceSettings); impl UpdateSource
+// update/place.rs
+pub enum PackageType { MacApp, WindowsNsis, AppImage, Deb, Other }   // of_this_build(), from_bundle(..)
+pub struct Place { pub package: PackageType, pub exe: PathBuf, pub app_image: Option<PathBuf> }
+pub trait PlaceChecks { .. }            // SystemChecks does the checks of section 6.1
+pub fn action(place: &Place) -> UpdateAction;
+pub fn action_with(place: &Place, checks: &dyn PlaceChecks) -> UpdateAction;
+```
+
+More rules of the source:
+
+- `Endpoint::Off` (a debug build with no valid variable) and a build with no `plugins.updater` give `NotConfigured` with no request.
+- The source keeps the update object of the last check. `download` and `install` accept only its version.
+- `download` and `install` refuse a `.deb`, an unknown build, a macOS program outside an `.app` bundle and an AppImage with no absolute path, before any request. `SourceSettings::for_this_app` gives the program for macOS and `$APPIMAGE` for an AppImage as `executable_path`, so the plugin and the checks name the same file. Without it the plugin would replace the program itself or its folder.
+- The size limit: the plugin cannot stop from its progress callback, so the source drops the download at the next wait when the callback counts more than the limit, or when `Content-Length` states more. A body that came in one go is counted again after the download.
+- An error text holds the text of each cause, for example the redirect rule.
 
 `UpdateService` is Tauri state of its own, next to `CoreState`: it must work after the core stopped. It starts after `core://ready`. When the start of the core failed, it does not start. (An app that cannot open its database can then not offer an update. The README names the release page for this case.)
 
@@ -355,7 +398,7 @@ A `GET` of a public file. It has the header `User-Agent: tauri-plugin-updater/<v
 | `.deb` | - | `OpenPage(DebPackage)` |
 | Else | - | `OpenPage(UnknownPackage)` |
 
-The check for write access is `access(W_OK)`. It is `unsafe`, so it is `platform::can_write` in `process/platform/unix.rs`, with an equal function in `windows.rs`.
+The check for write access is `access(W_OK)`. It is `unsafe`, so it is `platform::can_write` in `process/platform/unix.rs`, with an equal function in `windows.rs` (an open with the rights to write and append data, which writes nothing). `EROFS` (a DMG, a translocated app) is an error of the kind `ReadOnlyFilesystem`, and `place.rs` gives `ReadOnlyPlace` for it; `EACCES` and `EPERM` are `Ok(false)` and give `NoWriteAccess`. A macOS program outside an `.app` bundle (a development build: Tauri gives "app" as the bundle type of each macOS build) gives `UnknownPackage`.
 
 `latest.json` has only the exact keys `darwin-aarch64-app`, `windows-x86_64-nsis` and `linux-x86_64-appimage`. It has no key `linux-x86_64`: the plugin of a `.deb` falls back to that key and would get the AppImage. A `.deb` build sets the target `linux-x86_64-appimage` for the check only, so that it sees the new version. If a fault still calls `install` there, the plugin refuses the file, because it is not a Debian package. No run has tested the `.deb` path.
 
@@ -366,7 +409,7 @@ The plugin unpacks the new bundle in a temporary folder beside the bundle and sw
 The checks, before the download and again before the stop of the core. None of them can damage the app:
 
 1. `access(W_OK)` on the bundle and on its folder.
-2. Make an empty folder beside the bundle, then remove it. The plugin does the same as its first step.
+2. Make an empty folder beside the bundle, then remove it. The name is hidden and has 16 random hexadecimal digits. (The plugin 2.14.1 makes its temporary folders in the temporary folder of the system when it is on the volume of the app, else beside the bundle. The swap itself always needs write access to the folder of the bundle.)
 3. Open `Contents/Info.plist` for writing, with no truncation, write nothing, and close it.
 
 When a check fails, the action is `OpenPage(NoWriteAccess)`. The dialog of section 9.2 says that macOS does not let the app change itself in this place. Owner step S1 shows which check "App Management" refuses (section 2.4). If S1 shows a refusal of the swap that no check finds, macOS gets `OpenPage` for each place.
@@ -374,6 +417,8 @@ When a check fails, the action is `OpenPage(NoWriteAccess)`. The dialog of secti
 Do not copy the swap of two test folders of the spike into the product: a stop between its two steps can leave a damaged bundle.
 
 If the swap is still refused after the checks passed, the plugin shows its dialog. A cancel is a failed install (section 7.2).
+
+After the swap the plugin 2.14.1 runs `touch <bundle>` with `std::process::Command`: a short child process with the environment of the app, from `PATH`, not through `process/`. The app cannot change this.
 
 macOS does not check the origin of the new version: the app has no Developer ID. The check of our signature is the only one.
 
@@ -397,7 +442,7 @@ Not tested: no run on Linux.
 
 The plugin moves the old file to a temporary folder and writes the new file at the path of `$APPIMAGE`.
 
-`AppHandle::restart` is not correct for an AppImage: the new process would get the variables of the old image and the open descriptors of its runtime (`docs/design-m4.md`, section 11.5). The old image would then stay mounted for the whole run of the new app. So the app starts the file itself: `platform::start_app_image(path)` uses `environment_for_programs()` and sets close-on-exec on each descriptor from 3 up. The handler of `RunEvent::Exit` calls it as its last step.
+`AppHandle::restart` is not correct for an AppImage: the new process would get the variables of the old image and the open descriptors of its runtime (`docs/design-m4.md`, section 11.5). The old image would then stay mounted for the whole run of the new app. So the app starts the file itself: `platform::start_app_image(path)` uses `environment_for_programs()` and sets close-on-exec on each descriptor from 3 up. The handler of `RunEvent::Exit` calls it as its last step. As built by U3: the path must be absolute; the process gets only the variables of `environment_for_programs()`, the start folder of `own_package_start_dir()`, no standard stream, and a new session (`setsid`); Linux marks the descriptors with one `close_range(CLOSE_RANGE_CLOEXEC)` call, else (and on macOS) one `fcntl` for each number up to the soft limit of open files (at most 2^20). A thread of the core waits for the process, so a core that still runs leaves no zombie.
 
 If the computer stops while the plugin writes the file, the AppImage can be damaged. The old file is then in a `tauri_current_app…` folder. The user downloads the AppImage again. The data is not affected.
 
@@ -781,6 +826,8 @@ The updater replaces the program of the user, so a fault here affects each user.
 The real plugin against an `axum` server on loopback. The test makes a new key at each run (the crate `minisign`, a dev-dependency) and gives the public key to the builder. No key is in the repository. A test build is a debug build, so the plugin permits `http`.
 
 Cases: 404; 500; not JSON; no key for this package; the same version; an older version; a good package; one changed byte; another key; a signature with no version; an old package announced as a new one; the connection stops in the middle; no `Content-Length`; a body over the limit; a server that never answers; a redirect, as GitHub makes one; a `.deb` build with the target override sees the version and does not install. On macOS and Linux also a real install in a temporary folder (`executable_path`).
+
+Issue U3 added: a pre-release of the installed version is no offer; the headers of a request (section 5.3); the rules of the addresses (section 3): the release rules refuse a loopback endpoint before a request, a package URL of another host or repository is no offer, a redirect to plain `http` on another host is refused before a connection, a redirect loop ends at 10; the configured endpoint follows the same rules; no endpoint and no configuration send no request; a download of a version that no check offered is refused; a build that cannot name its file never downloads or installs; the install refuses a package whose bytes changed after the download, and a package of another key, and the app does not change. The test makes its key with `minisign` (Ed25519, as `tauri signer`) and builds the macOS update file with `/usr/bin/tar`. A test that does not install sets an `executable_path` that does not exist, never the program of the tests.
 
 ### 12.3 The update smoke test (`.github/workflows/update-smoke.yml`, started by hand)
 

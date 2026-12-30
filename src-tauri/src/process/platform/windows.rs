@@ -2073,18 +2073,40 @@ pub fn exit_signal_pipe() -> std::io::Result<std::fs::File> {
 
 /// The updater (`docs/design-updater.md`, section 6): `Ok(true)` when the
 /// user can write `path`, `Ok(false)` when the system refuses it. The same
-/// function as in `unix.rs`. Issue U3 builds it.
+/// function as in `unix.rs`.
+///
+/// Windows has no `access(W_OK)` that reads the access control list. So the
+/// function opens `path` with the rights to write data and to append data,
+/// and closes it at once: for a folder these are the rights to make a file
+/// and a folder in it. The open asks the system the same question as a
+/// write, writes nothing and changes no time of the file.
 ///
 /// # Errors
 ///
-/// Returns another error of the system call. Until issue U3: an error of
-/// the kind `Unsupported`.
+/// An error of the kind `ReadOnlyFilesystem` when the volume is write
+/// protected. Another error of the open, for example `NotFound`, or a
+/// sharing violation for a program that runs.
 pub fn can_write(path: &Path) -> std::io::Result<bool> {
-    let _ = path;
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "not implemented: can_write",
-    ))
+    use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_WRITE_PROTECT};
+    use windows_sys::Win32::Storage::FileSystem::FILE_APPEND_DATA;
+    let opened = std::fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_DATA | FILE_APPEND_DATA)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path);
+    match opened {
+        Ok(_) => Ok(true),
+        Err(error) => match error
+            .raw_os_error()
+            .and_then(|code| u32::try_from(code).ok())
+        {
+            Some(ERROR_ACCESS_DENIED) => Ok(false),
+            Some(ERROR_WRITE_PROTECT) => Err(std::io::Error::new(
+                std::io::ErrorKind::ReadOnlyFilesystem,
+                error,
+            )),
+            _ => Err(error),
+        },
+    }
 }
 
 /// The updater (`docs/design-updater.md`, sections 6.3 and 6.4): Windows
@@ -2731,5 +2753,39 @@ mod tests {
         ensure_close_on_exec(&read).unwrap();
         assert_eq!(raise_open_file_limit().unwrap(), None);
         assert!(account_shell().is_none());
+    }
+
+    #[test]
+    fn can_write_tells_a_refusal_from_a_permission() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(can_write(temp.path()).unwrap());
+        let file = temp.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(can_write(&file).unwrap());
+        let before = std::fs::metadata(&file).unwrap().modified().unwrap();
+
+        let missing = can_write(&temp.path().join("missing")).unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions.clone()).unwrap();
+        assert!(!can_write(&file).unwrap());
+
+        // The check changed nothing.
+        assert_eq!(std::fs::read(&file).unwrap(), b"x");
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().modified().unwrap(),
+            before
+        );
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&file, permissions).unwrap();
+    }
+
+    #[test]
+    fn start_app_image_is_unsupported() {
+        let error = start_app_image(Path::new("C:\\New.AppImage")).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
     }
 }

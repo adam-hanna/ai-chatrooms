@@ -2318,3 +2318,30 @@ impl HubWriter { pub async fn decide_gate(&mut self) {} }
         gate_switch_hits(quiet)
     );
 }
+
+/// The updater (`docs/design-updater.md`, sections 4 and 12.1): only
+/// `update/source.rs` names the crate of the updater plugin, so only that
+/// file can send an update request. The check reads the whole text of each
+/// file of `src/`, also comments and strings.
+#[test]
+fn only_the_source_names_the_updater_plugin() {
+    let crate_name = ["tauri", "plugin", "updater"].join("_");
+    let source = "update/source.rs";
+    let mut hits = Vec::new();
+    let mut source_names_it = false;
+    for (file, text) in rust_files(&src_dir()) {
+        if !text.contains(&crate_name) {
+            continue;
+        }
+        if file == source {
+            source_names_it = true;
+        } else {
+            hits.push(file);
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "only {source} may name the updater plugin: {hits:?}"
+    );
+    assert!(source_names_it, "{source} gives the plugin");
+}

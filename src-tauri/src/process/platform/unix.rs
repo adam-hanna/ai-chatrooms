@@ -1485,36 +1485,158 @@ pub fn exit_signal_pipe() -> std::io::Result<std::fs::File> {
 
 /// The updater (`docs/design-updater.md`, section 6): `Ok(true)` when the
 /// user can write `path` (`access(W_OK)`), `Ok(false)` when the system
-/// refuses it. Issue U3 builds it.
+/// refuses it (`EACCES` or `EPERM`). The call changes nothing.
 ///
 /// # Errors
 ///
-/// Returns another error of the system call. Until issue U3: an error of
-/// the kind `Unsupported`.
+/// An error of the kind `ReadOnlyFilesystem` when `path` is on a read-only
+/// volume (`EROFS`: a mounted disk image, a translocated app). Another error
+/// of the system call, for example `NotFound`.
+#[allow(unsafe_code)]
 pub fn can_write(path: &std::path::Path) -> std::io::Result<bool> {
-    let _ = path;
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "not implemented: can_write",
-    ))
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "the path has a NUL byte")
+    })?;
+    // SAFETY: `name` is a C string that lives until the call returns, and
+    // `access` only reads it.
+    if unsafe { libc::access(name.as_ptr(), libc::W_OK) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EACCES | libc::EPERM) => Ok(false),
+        _ => Err(error),
+    }
 }
+
+/// The most descriptors that [`start_detached`] marks close-on-exec one by
+/// one. The soft limit of open files can be "unlimited"; a loop to such a
+/// limit would not end.
+const MOST_DESCRIPTORS_TO_MARK: u64 = 1 << 20;
 
 /// The updater (`docs/design-updater.md`, sections 6.3 and 6.4): starts the
 /// new AppImage at `path` after the core stopped. The process outlives the
-/// core (owner decision D9): it has no record and no watchdog entry. It gets
-/// [`environment_for_programs`](super::environment_for_programs), and each
-/// descriptor from 3 up is close-on-exec. Issue U3 builds it.
+/// core (owner decision D9): it has no record and no watchdog entry, and it
+/// leads a new session. It gets
+/// [`environment_for_programs`](super::environment_for_programs) and no
+/// other variable, the start folder of
+/// [`own_package_start_dir`](super::own_package_start_dir), no standard
+/// stream, and each descriptor from 3 up is close-on-exec. A thread waits
+/// for its end, so that a core that still runs leaves no zombie.
 ///
 /// # Errors
 ///
-/// Returns the error of the start. Until issue U3: an error of the kind
-/// `Unsupported`.
+/// `InvalidInput` for a path that is not absolute; else the error of the
+/// start.
 pub fn start_app_image(path: &std::path::Path) -> std::io::Result<()> {
-    let _ = path;
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "not implemented: start_app_image",
-    ))
+    let env = super::environment_for_programs();
+    let dir = super::own_package_start_dir();
+    let mut child = start_detached(path, &env, dir.as_deref())?;
+    let reaper = std::thread::Builder::new()
+        .name("app-image-reaper".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    if let Err(error) = reaper {
+        tracing::warn!(%error, "no thread waits for the new AppImage");
+    }
+    Ok(())
+}
+
+/// Starts `path` with exactly the variables `env`, in `dir` when it is
+/// given, in a new session, with no standard stream and each descriptor from
+/// 3 up close-on-exec. The core of [`start_app_image`]; the tests give their
+/// own `env`.
+#[allow(unsafe_code)]
+fn start_detached(
+    path: &std::path::Path,
+    env: &BTreeMap<OsString, OsString>,
+    dir: Option<&std::path::Path>,
+) -> std::io::Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+    if !path.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the path of the AppImage is not absolute",
+        ));
+    }
+    let mut command = std::process::Command::new(path);
+    command
+        .env_clear()
+        .envs(env)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    // Read the limit before the fork: the closure must call only
+    // async-signal-safe functions.
+    let last = open_file_soft_limit().min(MOST_DESCRIPTORS_TO_MARK);
+    // SAFETY: the closure runs in the child between `fork` and `exec`. It
+    // calls only `setsid`, `fcntl` and the system call `close_range`, which
+    // are async-signal-safe, and allocates nothing.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            mark_close_on_exec_from_3(last);
+            Ok(())
+        });
+    }
+    command.spawn()
+}
+
+/// The soft limit of open files of this process, or
+/// [`MOST_DESCRIPTORS_TO_MARK`] when the call fails.
+#[allow(unsafe_code)]
+fn open_file_soft_limit() -> u64 {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid `rlimit` for the call to write.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
+        return MOST_DESCRIPTORS_TO_MARK;
+    }
+    limit.rlim_cur
+}
+
+/// Sets close-on-exec on each open descriptor from 3 to `last` (not
+/// included). Linux first tries one system call for all of them. Only
+/// async-signal-safe calls: it runs between `fork` and `exec`.
+#[allow(unsafe_code)]
+fn mark_close_on_exec_from_3(last: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `close_range` with `CLOSE_RANGE_CLOEXEC` closes nothing; it
+        // only sets the flag. A kernel before 5.11 answers an error, and the
+        // loop below then does the work.
+        let done = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                3_u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if done == 0 {
+            return;
+        }
+    }
+    let last = libc::c_int::try_from(last).unwrap_or(libc::c_int::MAX);
+    for fd in 3..last {
+        // SAFETY: `fcntl` on a descriptor number. A number that is not open
+        // gives `EBADF` and changes nothing.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2055,5 +2177,162 @@ mod tests {
 
         assert!(signal_group(&root, root.pid, Signal::Kill));
         child.wait().await.unwrap();
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn can_write_tells_a_refusal_from_a_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(can_write(dir.path()).unwrap());
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(can_write(&file).unwrap());
+        let missing = can_write(&dir.path().join("missing")).unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+
+        // A folder with no write bit. The user root may write each folder,
+        // so the check of the refusal needs another user.
+        let closed = dir.path().join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        set_mode(&closed, 0o555).unwrap();
+        set_mode(&file, 0o444).unwrap();
+        // SAFETY: `geteuid` has no precondition.
+        let root = unsafe { libc::geteuid() } == 0;
+        if !root {
+            assert!(!can_write(&closed).unwrap());
+            assert!(!can_write(&file).unwrap());
+        }
+        // The check changed nothing.
+        assert_eq!(mode_of(&closed).unwrap() & 0o777, 0o555);
+        assert_eq!(std::fs::read(&file).unwrap(), b"x");
+        set_mode(&closed, 0o755).unwrap();
+    }
+
+    /// The lines of the file at `path`, when the stand-in wrote it.
+    fn wait_for_file(path: &std::path::Path) -> String {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                return text;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the stand-in wrote no {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A stand-in AppImage: a script that writes its variables to `env.txt`
+    /// and then `open` or `closed` for the descriptor `fd` to `fd.txt`, in
+    /// `out`.
+    fn stand_in_app_image(out: &std::path::Path, fd: libc::c_int) -> std::path::PathBuf {
+        let script = out.join("New.AppImage");
+        let env = out.join("env.txt");
+        let result = out.join("fd.txt");
+        let partial = out.join("fd.partial");
+        let text = format!(
+            "#!/bin/sh\nenv > '{env}'\nif [ -e /dev/fd/{fd} ]; then echo open; else echo closed; fi > '{partial}'\nmv '{partial}' '{result}'\n",
+            env = env.display(),
+            partial = partial.display(),
+            result = result.display(),
+        );
+        std::fs::write(&script, text).unwrap();
+        set_mode(&script, 0o755).unwrap();
+        script
+    }
+
+    /// Issue U3, acceptance: the new AppImage gets no variable of the image
+    /// and no descriptor from 3 up (`docs/design-updater.md`, section 6.3).
+    #[test]
+    #[allow(unsafe_code)]
+    fn start_app_image_gives_no_variable_of_the_image_and_no_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        // A descriptor with no close-on-exec, as a runtime of an image can
+        // leave one. 200 is above the descriptors that a shell uses for its
+        // script and below the soft limit of each system (256 on macOS).
+        let held = std::fs::File::open(dir.path()).unwrap();
+        // SAFETY: `fcntl` with `F_DUPFD` on an open descriptor. The new
+        // descriptor has no close-on-exec; `OwnedFd` closes it at the end.
+        let leaked = unsafe {
+            let raw = libc::fcntl(held.as_raw_fd(), libc::F_DUPFD, 200);
+            assert!(raw >= 200, "{}", std::io::Error::last_os_error());
+            OwnedFd::from_raw_fd(raw)
+        };
+        let fd = leaked.as_raw_fd();
+
+        // The control: a plain start gives the descriptor to the child, so
+        // the stand-in can see it.
+        let control = dir.path().join("control");
+        std::fs::create_dir(&control).unwrap();
+        let script = stand_in_app_image(&control, fd);
+        let status = std::process::Command::new(&script).status().unwrap();
+        assert!(status.success());
+        assert_eq!(wait_for_file(&control.join("fd.txt")).trim(), "open");
+
+        // The environment of an app in an AppImage, and the changes that
+        // `environment_for_programs` makes for it.
+        let image = dir.path().join(".mount_AiChat");
+        std::fs::create_dir_all(image.join("usr/bin")).unwrap();
+        let exe = image.join("usr/bin/ai-chatrooms");
+        let image_text = image.display().to_string();
+        let vars: BTreeMap<OsString, OsString> = [
+            ("APPDIR", image_text.clone()),
+            ("APPIMAGE", "/home/user/AI-Chatrooms.AppImage".to_owned()),
+            ("ARGV0", "AI-Chatrooms.AppImage".to_owned()),
+            ("PATH", format!("{image_text}/usr/bin:/usr/bin:/bin")),
+            ("LD_LIBRARY_PATH", format!("{image_text}/usr/lib")),
+            ("KEEP_ME", "yes".to_owned()),
+        ]
+        .into_iter()
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+        .collect();
+        let env =
+            super::super::environment_with_changes(vars.clone(), package_env_changes(&vars, &exe));
+
+        let started = dir.path().join("started");
+        std::fs::create_dir(&started).unwrap();
+        let script = stand_in_app_image(&started, fd);
+        let mut child = start_detached(&script, &env, Some(dir.path())).unwrap();
+        let fd_state = wait_for_file(&started.join("fd.txt"));
+        assert!(child.wait().unwrap().success());
+        assert_eq!(
+            fd_state.trim(),
+            "closed",
+            "the descriptor {fd} reached the new app"
+        );
+
+        let seen = std::fs::read_to_string(started.join("env.txt")).unwrap();
+        let names: Vec<&str> = seen
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+            .collect();
+        for name in ["APPDIR", "APPIMAGE", "ARGV0", "LD_LIBRARY_PATH"] {
+            assert!(!names.contains(&name), "{name} reached the new app: {seen}");
+        }
+        assert!(seen.lines().any(|line| line == "KEEP_ME=yes"), "{seen}");
+        assert!(
+            seen.lines().any(|line| line == "PATH=/usr/bin:/bin"),
+            "{seen}"
+        );
+        assert!(!seen.contains(".mount_AiChat"), "{seen}");
+        // Only the variables of `env`: none of the test process.
+        if std::env::var_os("CARGO_MANIFEST_DIR").is_some() {
+            assert!(!names.contains(&"CARGO_MANIFEST_DIR"), "{seen}");
+        }
+        drop(leaked);
+    }
+
+    #[test]
+    fn start_app_image_refuses_a_relative_path_and_starts_an_absolute_one() {
+        let error = start_app_image(std::path::Path::new("New.AppImage")).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+
+        let dir = tempfile::tempdir().unwrap();
+        let script = stand_in_app_image(dir.path(), 200);
+        start_app_image(&script).unwrap();
+        // The reaper thread waits for the end of the stand-in.
+        assert!(!wait_for_file(&dir.path().join("fd.txt")).is_empty());
     }
 }
