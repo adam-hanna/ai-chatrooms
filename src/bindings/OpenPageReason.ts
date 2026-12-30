@@ -3,4 +3,4 @@
 /**
  * Why the app opens the release page in place of an install (section 6).
  */
-export type OpenPageReason = "deb_package" | "read_only_place" | "no_write_access" | "app_image_missing" | "unknown_package";
+export type OpenPageReason = "deb_package" | "read_only_place" | "no_write_access" | "shared_place" | "app_image_missing" | "unknown_package";
