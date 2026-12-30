@@ -438,13 +438,23 @@ async fn write_copy(
         match blocking(move || same_bytes(&new, &old)).await {
             Ok(true) => {
                 let files = partial_files(partial);
-                blocking(move || {
+                let removed = blocking(move || {
+                    let mut first = None;
                     for file in files {
-                        remove_if_present(&file)?;
+                        if let Err(error) = remove_if_present(&file) {
+                            first.get_or_insert(error);
+                        }
                     }
-                    Ok(())
+                    first.map_or(Ok(()), Err)
                 })
-                .await?;
+                .await;
+                // A good copy for the target exists, so the start goes on
+                // (for example when a virus scanner holds the new file on
+                // Windows). The next copy or the next complete start
+                // deletes the partial file.
+                if let Err(error) = removed {
+                    tracing::warn!(%error, "the partial database copy with the same bytes could not be deleted; the start goes on");
+                }
                 return Ok(Written::Same);
             }
             Ok(false) => {}
@@ -2275,6 +2285,37 @@ mod tests {
             facts(&rig.copy_path(&two[0])).await,
             (V010_LAST, Some("a change".to_owned()))
         );
+    }
+
+    /// When the new copy has the same bytes as the old one and its partial
+    /// file cannot be deleted, the start goes on: a good copy for the target
+    /// exists. A folder at the place of the `-wal` side file makes the
+    /// delete fail on each system.
+    #[tokio::test]
+    async fn a_same_bytes_copy_that_cannot_be_deleted_does_not_stop_the_start() {
+        let rig = Rig::new();
+        rig.open("0.1.0", &v010()).await.unwrap().close().await;
+        let fails_at_once = v010_and(&[(ADDED_1, "CREATE TABLE app_meta (x INTEGER);")]);
+        rig.clock.advance(60_000);
+        assert!(rig.open("0.2.0", &fails_at_once).await.is_err());
+        let first = rig.copies();
+        let backups = rig.backups();
+        let block = move |step: CopyStep| {
+            if step == CopyStep::Checked {
+                let mut name = partial_in(&backups).into_os_string();
+                name.push("-wal");
+                std::fs::create_dir(PathBuf::from(name)).unwrap();
+            }
+            Ok(())
+        };
+        rig.clock.advance(60_000);
+        let store = rig
+            .open_with_hook("0.2.0", &one_added(), Some(&block))
+            .await
+            .unwrap();
+        assert_eq!(store.schema_version().await.unwrap(), ADDED_1);
+        store.close().await;
+        assert_eq!(rig.copies(), first);
     }
 
     /// P2-O of the fourth review: the start compares the database with the
