@@ -2,7 +2,7 @@
 
 The app tells the user when a new release exists. One button downloads it, installs it and starts the app again. The owner chose this on 28 December 2026 (option (B) of `docs/design-m4.md`, section 11.4) for the release `v0.2.0`.
 
-Status: decided by the owner on 29 December 2026 (section 15). Issue U1 (#504) put the contracts of section 4 in the code, with stubs, and the switch of section 5.2. Nothing else of sections 3 to 13 is built. Section 15 has the decisions of the owner. Section 16 has the issues. The code blocks are the contract between these issues: change one only together with this document.
+Status: decided by the owner on 29 December 2026 (section 15). Issue U1 (#504) put the contracts of section 4 in the code, with stubs, and the switch of section 5.2. Issue U6 (#509) built the release workflow and the scripts of section 10, but the key commit (section 16, U6). The other issues of section 16 record what they built in their own entries. Section 15 has the decisions of the owner. Section 16 has the issues. The code blocks are the contract between these issues: change one only together with this document.
 
 `vibe-code` (`app/src-tauri/src/update.rs`, commit `1cf7236`) is the starting point. Section 14 lists what is different here.
 
@@ -680,6 +680,8 @@ The first job `version` of #503 accepts this run: the version has no published r
 
 Before each release from a tag, the release workflow also checks that `plugins.updater.pubkey` in `tauri.conf.json` equals the repository variable `UPDATER_PUBKEY` that the owner sets in S3. A missing `plugins.updater` fails a release from version 0.2.0 on. So no release ships a public key that the owner does not hold (section 3).
 
+As built (U6): the job `version` makes these checks in a run from a tag, before the builds start: the version form, the notes file (`write-latest-json.mjs --check-notes`), and the updater configuration (`verify-update-files.mjs --check-config`). A pre-release counts as its version: `0.2.0-rc.1` also needs `plugins.updater`, because the proof of section 12.4 updates from rc.1 to rc.2. The configuration check also refuses each setting of section 3 that weakens the updater: `requireSignedVersion` not true, `allowDowngrades` or a `dangerous…` key at any depth, and endpoints other than exactly the one of section 3. The output `sign` of the job `version` is `true` only for a draft run from a tag with `plugins.updater`. A run from a tag of a version below 0.2.0 with no `plugins.updater` makes a draft with no signature.
+
 ### 10.2 The protected jobs
 
 The owner decided on 29 December 2026 that the key is a GitHub secret. The alternative that the owner did not choose: the owner signs the three files on the owner's computer after each draft, and the key never goes to GitHub.
@@ -711,6 +713,13 @@ The owner decided on 29 December 2026 that the key is a GitHub secret. The alter
 7. After the key step, the job uploads the three `.sig` files as the artifact `release-signatures` and gives their names and SHA-256 as outputs.
 
 **The job `verify`** (`contents: read`, no secret, a checkout) writes `latest.json` with `scripts/write-latest-json.mjs`, runs `scripts/verify-update-files.mjs`, and gives the SHA-256 of `latest.json` as an output. `attest` then also attests the `.sig` files and `latest.json`, `SHA256SUMS` has them, and `release` uploads them.
+
+As built (U6):
+
+- **Rule 2.** The job `sign` does not use the notes. The job `verify` reads `docs/releases/<version>.md` from its own checkout of the same commit. So no notes text passes between jobs, as a job output or as an artifact. The job `version` checks the file before the builds.
+- **Rule 5.** `env -i` gets the two key values as arguments, so a process of the same user on the runner can read them in the process list while the CLI starts. Such a process can also read the environment of the CLI. The job starts no such process: only the pinned actions and the checked CLI run before the key step.
+- **The job `sign_proof`** (no permission, no environment, no secret) has the steps of `sign`, but its step "Make a throwaway key" makes a key with the checked CLI and a random password, masks both in the log, and gives them to the key step in place of the secrets. Only a run with the input `signing_proof` on and `draft_release` off, not from a tag, starts it. `verify` then checks its files with the throwaway public key (an output of `sign_proof`), only when `sign` did not pass. `attest` does not attest its signatures, and `release` never runs with it. It is the proof of the acceptance of U6, and of each later change of the steps of `sign`: `gh workflow run release.yml --ref <branch> -f draft_release=false -f signing_proof=true`. `scripts/release-workflow.test.mjs` checks that the two jobs have the same steps but the key, and the rules 1, 5 and 6 and the pins.
+- In a proof run with no notes file, `verify` writes a fixed text. In a run from a tag, a missing notes file fails `verify` too.
 
 GitHub skips a job when a job in its `needs` was skipped, so `attest` and `release` need an explicit condition: the build jobs passed, and `macos-sign`, `sign` and `verify` passed or were skipped. A failure of one of them must stop `attest` and `release`.
 
@@ -745,6 +754,14 @@ GitHub skips a job when a job in its `needs` was skipped, so `attest` and `relea
 - `latest.json`: exactly the three keys, each URL has this repository, this tag and the right file name, and each signature equals its `.sig` file.
 
 It finds a wrong key before a release is public. A change of `pubkey` in `tauri.conf.json` makes it fail for files of the true key. The owner uses the same script to test a backup (section 13).
+
+As built (U6), the command lines:
+
+- `--file <file> --version <version> [--pubkey <file>]`: one file and `<file>.sig` (section 13, step 10).
+- `--dir <folder> --version <version> --latest <latest.json> [--notes <file>] [--pubkey <file>]`: the three update files, their `.sig` files and `latest.json` (the job `verify`).
+- `--check-config --version <version>`, with `UPDATER_PUBKEY` in the environment: prints `configured` or `absent` (the job `version`, section 10.1).
+
+The check is stricter than the plugin: it accepts only the prehashed form `ED` of the Tauri CLI (the plugin also accepts the legacy form `Ed`), and the signed version must be the exact text of the version (the plugin compares versions). `latest.json` must have exactly the keys `version`, `notes`, `pub_date` and `platforms`, and each platform exactly `url` and `signature`; each URL must be exactly `https://github.com/adam-hanna/ai-chatrooms/releases/download/v<version>/<file name>`. The tests are `scripts/update-files.test.mjs` (Vitest, with keys that the test makes at run time, and one case with the `tauri signer` of `node_modules`) and `scripts/release-workflow.test.mjs`.
 
 ### 10.6 The draft and the publish
 
@@ -1014,6 +1031,7 @@ These are drafts. They are not on GitHub. Common rules for each issue:
 - **Owns.** `.github/workflows/release.yml`, `scripts/write-latest-json.mjs`, `scripts/verify-update-files.mjs` and their tests, `docs/releases/**`, `tauri.conf.json` (`plugins.updater` only).
 - **Acceptance.** **Before the merge, one run on the branch signs the three update files with a throwaway key made in the job, with no environment, and runs `write-latest-json` and `verify` on them.** This run uses the steps of `sign` with the throwaway key in place of the secrets. A run from the branch with `draft_release` off passes, and no signature is made. The verify script refuses: a changed file, another key, no version, a wrong version, a fourth platform key, a URL of another repository, a changed `pubkey`. No step but one names a secret of the key, no `run:` script of `sign` has `${{ needs.`, and each action of `sign` is pinned by its commit hash.
 - **Wave 3, size M, high risk. Live: no.**
+- **Built (U6), but the key commit.** The jobs `version` (outputs `version` and `sign`), `sign`, `sign_proof`, `verify`, and the conditions of `attest` and `release`; the macOS update file in the job `macos`; the pre-release rule and the update line of the draft text; the two scripts with their tests in `scripts/`; the notes `docs/releases/0.2.0.md` (a draft for the owner to edit). The details are in sections 10.1, 10.2 and 10.5 ("As built (U6)"). The tests of `scripts/` run in Vitest: `vite.config.ts` includes `scripts/**/*.test.mjs` (one line outside "Owns"). **Left for after S3:** the commit with `plugins.updater` and the public key of the owner in `tauri.conf.json`, and the configuration test of 12.1 on it. The acceptance run on the branch (`signing_proof`) needs a person to start it.
 
 ### U7 The UI
 

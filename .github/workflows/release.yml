@@ -12,42 +12,82 @@ name: Release
 # After a push of a tag by hand, start the workflow with `--ref <tag>`.
 #
 # The workflow builds the app for Apple silicon, signs it, checks the DMG and
-# runs the smoke test. It builds the Windows installer for
-# x64, checks it, installs it and runs the smoke test of Windows. It builds
-# the Debian package and the AppImage for x64, checks them and runs the smoke
-# test of Linux on several distributions. It attests the build provenance of
-# the four files, and makes a DRAFT release with them and SHA256SUMS. A person
-# installs the draft, and then publishes it. The workflow never publishes.
-# Only a run from `develop`, `main` or a tag `v*` makes the draft release, and
-# only with `draft_release` on. A run from another ref, or with
-# `draft_release` off, builds, checks and attests only. The first job stops a
-# run that would make a draft for a version that has a published release, or
-# that has a tag, unless the run is from that tag. The job `release` repeats
-# the check just before it makes the draft.
+# runs the smoke test, and makes the update file of macOS. It builds the
+# Windows installer for x64, checks it, installs it and runs the smoke test of
+# Windows. It builds the Debian package and the AppImage for x64, checks them
+# and runs the smoke test of Linux on several distributions. It attests the
+# build provenance of the five files, and makes a DRAFT release with them and
+# SHA256SUMS. A person installs the draft, and then publishes it. The workflow
+# never publishes. Only a run from `develop`, `main` or a tag `v*` makes the
+# draft release, and only with `draft_release` on. A run from another ref, or
+# with `draft_release` off, builds, checks and attests only. The first job
+# stops a run that would make a draft for a version that has a published
+# release, or that has a tag, unless the run is from that tag. The job
+# `release` repeats the check just before it makes the draft.
 #
-# Six jobs:
-# - `version` (contents: read) reads the version, and checks the tag and the
-#   releases before the long builds start.
+# The in-app updater (docs/design-updater.md, section 10). Only a draft run
+# from a tag `v*` gets update signatures: the job `sign` signs the three
+# update files (the macOS update file, the Windows installer, the AppImage)
+# with the key of the environment `release-signing`, and the job `verify`
+# writes `latest.json` and checks it. A draft from `develop` or `main` has the
+# update files and no signature, so no installed app sees it as an update.
+# A release from a tag (section 10.1):
+#   1. Raise `version` in src-tauri/Cargo.toml (and Cargo.lock) with a PR, and
+#      add the notes `docs/releases/<version>.md` (plain text, at most 600
+#      characters, no link).
+#   2. Push the tag `v<version>` on the merged commit.
+#   3. `gh workflow run release.yml --ref v<version> -f draft_release=true`.
+#   4. When the run waits at `sign`, compare the workflow files with the last
+#      signed release (section 10.2), then approve the deployment.
+#
+# The jobs:
+# - `version` (contents: read) reads the version, and checks the tag, the
+#   releases, the notes and the updater configuration before the long builds
+#   start. In a run from a tag it refuses a version outside
+#   MAJOR.MINOR.PATCH with an optional -rc.N, a missing notes file, and a
+#   public key in tauri.conf.json that differs from the repository variable
+#   UPDATER_PUBKEY. Its output `sign` is "true" only for a draft run from a
+#   tag with `plugins.updater` in tauri.conf.json.
 # - `macos`, `windows` and `linux` (contents: read) run each step that runs
 #   code of the repository or of a dependency: the checks, the build, the
 #   smoke test. Each one uploads its release files as a workflow artifact of
 #   its own (`release-macos`, `release-windows`, `release-linux`), and gives
 #   the name and the SHA-256 of each file as job outputs.
+# - `sign` (no permission, the environment `release-signing`) runs no
+#   checkout, no npm and no cargo. It checks each value of another job against
+#   a strict pattern, checks the three update files against the outputs of the
+#   build jobs, downloads the Tauri CLI and checks its SHA-256, and signs in
+#   one step with only the two key variables. Only that step names a secret of
+#   the key. It uploads the three `.sig` files (`release-signatures`).
+# - `sign_proof` (no permission, no environment) has the steps of `sign`, but
+#   makes a throwaway key in the job in place of the secrets. Only a run with
+#   `signing_proof` on and `draft_release` off, not from a tag, starts it: the
+#   proof of the signing steps before a change of them merges (issue #509).
+#   Its signatures go into no release.
+# - `verify` (contents: read, no secret) writes `latest.json` with
+#   scripts/write-latest-json.mjs and checks the files, the signatures and
+#   `latest.json` with scripts/verify-update-files.mjs and the public key of
+#   tauri.conf.json (in a proof run: the throwaway public key).
 # - `attest` (id-token: write, attestations: write) runs no checkout and no
 #   build code. It downloads each artifact by its name into a folder of its
 #   own, checks the file names and compares the hash of each file with the
-#   output of the job that built it. Then it makes a signed build provenance
-#   attestation of the four files (issue #361). A user checks it with
+#   output of the job that made it. Then it makes a signed build provenance
+#   attestation of the five files (issue #361), and of the `.sig` files and
+#   `latest.json` of `sign` and `verify`. A user checks it with
 #   `gh attestation verify` (https://adam-hanna.github.io/ai-chatrooms/install#verify).
 # - `release` (contents: write) runs no checkout and no build code. It makes
 #   the same checks, writes SHA256SUMS from the job outputs and makes the
-#   draft release.
+#   draft release (a pre-release when the version has a `-`).
 # Thus no token that can write is in a job that runs third-party build code,
 # and each job has only the permissions of its own step. A build job cannot
 # replace a file of another build job: only a job sets its own outputs, and a
 # file whose hash differs from them stops the run. `attest` and `release` need
 # the three build jobs: when one of them fails, no attestation and no draft
 # release come, also not one with the files of the other systems only.
+# `sign` and `verify` can be skipped, so `attest` and `release` have an
+# explicit condition: a failure of `sign`, `sign_proof` or `verify` stops
+# them, and a run whose job `version` gives `sign` "true" needs both `sign`
+# and `verify`.
 #
 # Signing (decision 2 of docs/design-m4.md, section 18): ad hoc
 # (`signingIdentity: "-"` in src-tauri/tauri.conf.json). The ad-hoc signature
@@ -69,6 +109,11 @@ name: Release
 #   (checkout, pnpm and setup-node are the versions of ci.yml). To update an
 #   action, resolve the new tag to its commit and change both.
 # - The jobs use no cache. A release build starts from the lockfiles only.
+# - A value of an input, a tag, a release note or another job goes into a
+#   `run:` script only through `env:`, never through `${{ }}` in the script.
+# - The rules 1 to 7 of the job `sign` (docs/design-updater.md, section 10.2)
+#   hold for `sign` and `sign_proof`. scripts/release-workflow.test.mjs checks
+#   them, and that the two jobs have the same steps but the key.
 
 on:
   # No `push: tags`: see the top of this file (issue #497).
@@ -78,6 +123,10 @@ on:
         description: "Make the draft release. Off: build, check and attest only."
         type: boolean
         default: true
+      signing_proof:
+        description: "Sign the update files with a throwaway key made in the job (needs draft_release off; not from a tag)."
+        type: boolean
+        default: false
 
 # No permission for the workflow. Each job gets only what it needs.
 permissions: {}
@@ -96,11 +145,42 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+      sign: ${{ steps.updater.outputs.sign }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The token stays out of .git/config.
           persist-credentials: false
+
+      # The version is `version` of src-tauri/Cargo.toml. In a run from a tag,
+      # the tag must be `v<version>`, and the version must have the form that
+      # the job `sign` accepts (docs/design-updater.md, section 10.2, rule 1).
+      - name: Read the version
+        id: read
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' src-tauri/Cargo.toml | head -n 1)
+          if [ -z "$version" ]; then
+            echo "::error::No version in src-tauri/Cargo.toml"
+            exit 1
+          fi
+          if [ "$REF_TYPE" = tag ]; then
+            if [ "$REF_NAME" != "v$version" ]; then
+              echo "::error::The tag $REF_NAME differs from the version v$version of src-tauri/Cargo.toml"
+              exit 1
+            fi
+            if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]]; then
+              echo "::error::A release from a tag needs a version of the form MAJOR.MINOR.PATCH with an optional -rc.N, not $version"
+              exit 1
+            fi
+          fi
+          echo "Version $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
 
       # Issue #497. `gh release create` for a tag that exists ignores
       # `--target`: the draft would have files of this commit and a tag of
@@ -116,13 +196,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REF: ${{ github.ref }}
+          VERSION: ${{ steps.read.outputs.version }}
         run: |
-          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' src-tauri/Cargo.toml | head -n 1)
-          if [ -z "$version" ]; then
-            echo "::error::No version in src-tauri/Cargo.toml"
-            exit 1
-          fi
-          TAG="v$version"
+          TAG="v$VERSION"
           releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
             --jq '.[] | select(.draft | not) | .tag_name')
           if grep -Fxq -- "$TAG" <<< "$releases"; then
@@ -135,6 +211,55 @@ jobs:
             exit 1
           fi
           echo "$TAG has no published release and no other tag"
+
+      # The scripts below use only the modules of Node. No pnpm install.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      # docs/design-updater.md, section 10.1: the notes of a release from a tag
+      # are docs/releases/<version>.md. A run for a tag with no such file
+      # fails. A notes file of another run is checked when it exists.
+      - name: Check the notes
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          VERSION: ${{ steps.read.outputs.version }}
+        run: |
+          notes="docs/releases/$VERSION.md"
+          if [ -f "$notes" ]; then
+            node scripts/write-latest-json.mjs --check-notes "$notes"
+          elif [ "$REF_TYPE" = tag ]; then
+            echo "::error::A release from a tag needs the notes file $notes (docs/design-updater.md, section 10.1)"
+            exit 1
+          else
+            echo "No notes file $notes. This run is not from a tag, so it gets no update signature."
+          fi
+
+      # docs/design-updater.md, section 10.1: before each release from a tag,
+      # plugins.updater.pubkey in tauri.conf.json must equal the repository
+      # variable UPDATER_PUBKEY (owner step S3), and a version from 0.2.0 on
+      # must have plugins.updater. So no release ships a public key that the
+      # owner does not hold. The script also refuses each updater setting that
+      # weakens the check (scripts/verify-update-files.mjs, --check-config).
+      - name: Check the updater configuration
+        id: updater
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          VERSION: ${{ steps.read.outputs.version }}
+          DRAFT_RELEASE: ${{ inputs.draft_release }}
+          UPDATER_PUBKEY: ${{ vars.UPDATER_PUBKEY }}
+        run: |
+          sign=false
+          if [ "$REF_TYPE" = tag ]; then
+            state=$(node scripts/verify-update-files.mjs --check-config --version "$VERSION")
+            if [ "$state" = configured ] && [ "$DRAFT_RELEASE" = true ]; then
+              sign=true
+            fi
+          fi
+          echo "Update signatures in this run: $sign"
+          echo "sign=$sign" >> "$GITHUB_OUTPUT"
 
   macos:
     name: Build and check (macOS, Apple silicon)
@@ -149,6 +274,8 @@ jobs:
       developer_id: ${{ steps.signing.outputs.developer_id }}
       dmg_name: ${{ steps.files.outputs.name }}
       dmg_sha256: ${{ steps.files.outputs.sha256 }}
+      update_name: ${{ steps.update.outputs.name }}
+      update_sha256: ${{ steps.update.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -349,6 +476,50 @@ jobs:
           fi
           echo "The app in the DMG: version $shown, signature verified"
           node scripts/release-smoke.mjs "$app"
+
+      # docs/design-updater.md, section 10.1: the update file of macOS, made as
+      # the spike made it (section 2.1), from the app whose signature the step
+      # "Check the signature" checked. The archive has no AppleDouble file.
+      # The step unpacks it again, checks the signature and the version of the
+      # app in it, and gives its name and SHA-256 as job outputs. This job
+      # signs nothing with the update key: the job `sign` does, and only in a
+      # run from a tag v*.
+      - name: Make the update file
+        id: update
+        shell: bash
+        env:
+          APP: ${{ steps.bundle.outputs.app }}
+          PRODUCT: ${{ steps.bundle.outputs.product }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          name="AI-Chatrooms_${VERSION}_aarch64.app.tar.gz"
+          COPYFILE_DISABLE=1 tar --no-mac-metadata -czf "release-files/$name" \
+            -C "$(dirname "$APP")" "$PRODUCT.app"
+          listing=$(tar -tzf "release-files/$name")
+          if grep -Eq '(^|/)\._' <<< "$listing"; then
+            echo "::error::The update file has AppleDouble files"
+            exit 1
+          fi
+          unpacked=$(mktemp -d)
+          tar -xzf "release-files/$name" -C "$unpacked"
+          entries=$(ls -A "$unpacked")
+          if [ "$entries" != "$PRODUCT.app" ]; then
+            echo "::error::The update file must hold only $PRODUCT.app. It holds: $entries"
+            exit 1
+          fi
+          codesign --verify --deep --strict "$unpacked/$PRODUCT.app"
+          shown=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$unpacked/$PRODUCT.app/Contents/Info.plist")
+          if [ "$shown" != "$VERSION" ]; then
+            echo "::error::The app in the update file has the version $shown, not $VERSION"
+            exit 1
+          fi
+          rm -rf "$unpacked"
+          sha256=$(shasum -a 256 "release-files/$name" | cut -d ' ' -f 1)
+          echo "$sha256  $name (version $shown, signature verified after the unpack)"
+          {
+            echo "name=$name"
+            echo "sha256=$sha256"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Upload the release files
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -666,22 +837,49 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Issue #361: a signed statement of GitHub that this workflow run made the
-  # four release files. The job runs no checkout and no build code. The action
-  # is pinned to the commit of its tag v4.2.2 (checked with the GitHub API: the
-  # tag refers to this commit). It needs the three build jobs.
-  attest:
-    name: Attest the build provenance
-    needs: [macos, windows, linux]
+  # docs/design-updater.md, section 10.2: the one job with the update signing
+  # key. The key and its password are secrets of the environment
+  # `release-signing`, which permits only tags v* and needs the approval of
+  # the owner (D4). The job has no checkout, no npm and no cargo. It runs three
+  # pinned programs: download-artifact and upload-artifact (each pinned by its
+  # commit) and the Tauri CLI (checked by its SHA-256). The rules:
+  # 1. Each value of another job goes into a step only through `env:`, and
+  #    each step checks it against a strict pattern before use. No `run:`
+  #    script of this job has `${{ }}`.
+  # 2. The notes are not used here: the job `verify` reads them from its own
+  #    checkout of the same commit. No notes text is a job output.
+  # 3. The job compares the name and the SHA-256 of each downloaded file with
+  #    the outputs of the job that made it.
+  # 4. The Tauri CLI is the release asset of tauri-cli-v2.13.0, with its
+  #    SHA-256 from the GitHub API (29 December 2026).
+  # 5. Only the step "Sign the three update files" names a secret. It runs the
+  #    checked CLI by its absolute path, with an environment that holds only
+  #    the two key variables (`env -i`), prints no variable and writes no key
+  #    to a file. It fails with a clear text when a key variable is empty.
+  # 6. No step before the key step writes to GITHUB_PATH or GITHUB_ENV.
+  # 7. After the key step, the job uploads the three `.sig` files
+  #    (`release-signatures`) and gives their names and SHA-256 as outputs.
+  # Keep the steps the same as the steps of `sign_proof`, but the key
+  # (scripts/release-workflow.test.mjs checks it).
+  sign:
+    name: Sign the update files
+    needs: [version, macos, windows, linux]
+    if: >-
+      needs.version.outputs.sign == 'true' && inputs.draft_release &&
+      startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    permissions:
-      # The OIDC token for the Sigstore certificate of the attestation.
-      id-token: write
-      # The attestation in the attestations store of the repository.
-      attestations: write
+    timeout-minutes: 15
+    permissions: {}
+    environment: release-signing
+    outputs:
+      macos_sig_name: ${{ steps.signatures.outputs.macos_name }}
+      macos_sig_sha256: ${{ steps.signatures.outputs.macos_sha256 }}
+      windows_sig_name: ${{ steps.signatures.outputs.windows_name }}
+      windows_sig_sha256: ${{ steps.signatures.outputs.windows_sha256 }}
+      linux_sig_name: ${{ steps.signatures.outputs.linux_name }}
+      linux_sig_sha256: ${{ steps.signatures.outputs.linux_sha256 }}
     steps:
-      - name: Download the DMG
+      - name: Download the macOS files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-macos
@@ -699,10 +897,636 @@ jobs:
           name: release-linux
           path: linux
 
+      - name: Check the values and the files against the jobs that made them
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          MACOS_VERSION: ${{ needs.macos.outputs.version }}
+          WINDOWS_VERSION: ${{ needs.windows.outputs.version }}
+          LINUX_VERSION: ${{ needs.linux.outputs.version }}
+          DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
+          DMG_SHA256: ${{ needs.macos.outputs.dmg_sha256 }}
+          UPDATE_NAME: ${{ needs.macos.outputs.update_name }}
+          UPDATE_SHA256: ${{ needs.macos.outputs.update_sha256 }}
+          INSTALLER_NAME: ${{ needs.windows.outputs.installer_name }}
+          INSTALLER_SHA256: ${{ needs.windows.outputs.installer_sha256 }}
+          DEB_NAME: ${{ needs.linux.outputs.deb_name }}
+          DEB_SHA256: ${{ needs.linux.outputs.deb_sha256 }}
+          APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
+          APPIMAGE_SHA256: ${{ needs.linux.outputs.appimage_sha256 }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$'
+          if ! [[ "$VERSION" =~ $pattern ]]; then
+            fail "The job version gives the version $VERSION, not MAJOR.MINOR.PATCH with an optional -rc.N"
+          fi
+          for other in "$MACOS_VERSION" "$WINDOWS_VERSION" "$LINUX_VERSION"; do
+            if [ "$other" != "$VERSION" ]; then
+              fail "A build job has the version $other, the job version $VERSION"
+            fi
+          done
+          # The files of one artifact: exactly the names in the arguments.
+          check_folder() {
+            local folder=$1 expected found
+            shift
+            expected=$(printf '%s\n' "$@" | LC_ALL=C sort)
+            found=$(ls -A "$folder" | LC_ALL=C sort)
+            if [ "$found" != "$expected" ]; then
+              fail "The artifact of the $folder job must hold only: $expected. It holds: $found"
+            fi
+          }
+          check() {
+            local folder=$1 name=$2 sha256=$3 expected=$4 actual
+            if [ "$name" != "$expected" ]; then
+              fail "The $folder job gives the file name $name, not $expected"
+            fi
+            if ! [[ "$sha256" =~ ^[0-9a-f]{64}$ ]]; then
+              fail "The $folder job gives no SHA-256 for $name"
+            fi
+            actual=$(sha256sum "$folder/$name" | cut -d ' ' -f 1)
+            if [ "$actual" != "$sha256" ]; then
+              fail "$folder/$name has the SHA-256 $actual, but the $folder job made $sha256"
+            fi
+            echo "$folder/$name: SHA-256 $actual, the same as the output of the $folder job"
+          }
+          dmg="AI-Chatrooms_${VERSION}_aarch64.dmg"
+          update="AI-Chatrooms_${VERSION}_aarch64.app.tar.gz"
+          installer="AI-Chatrooms_${VERSION}_x64-setup.exe"
+          deb="AI-Chatrooms_${VERSION}_amd64.deb"
+          appimage="AI-Chatrooms_${VERSION}_x86_64.AppImage"
+          check_folder macos "$dmg" "$update"
+          check_folder windows "$installer"
+          check_folder linux "$deb" "$appimage"
+          check macos "$DMG_NAME" "$DMG_SHA256" "$dmg"
+          check macos "$UPDATE_NAME" "$UPDATE_SHA256" "$update"
+          check windows "$INSTALLER_NAME" "$INSTALLER_SHA256" "$installer"
+          check linux "$DEB_NAME" "$DEB_SHA256" "$deb"
+          check linux "$APPIMAGE_NAME" "$APPIMAGE_SHA256" "$appimage"
+
+      # Rule 4. The same version as @tauri-apps/cli in package.json. To update
+      # it, change the URL and the SHA-256 together (the digest of the release
+      # asset in the GitHub API). Not tested before the first proof run: this
+      # file on ubuntu-24.04.
+      - name: Download and check the Tauri CLI
+        shell: bash
+        env:
+          CARGO_TAURI_URL: https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.0/cargo-tauri-x86_64-unknown-linux-gnu.tgz
+          CARGO_TAURI_SHA256: b1c20ce3911604d27a61b7c7db67bf621e316c6e9d75f52c4b77d78c7069d42a
+        run: |
+          folder="$RUNNER_TEMP/cargo-tauri"
+          mkdir -p "$folder"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --tlsv1.2 --retry 3 --max-time 300 --output "$folder/cargo-tauri.tgz" "$CARGO_TAURI_URL"
+          echo "$CARGO_TAURI_SHA256  $folder/cargo-tauri.tgz" | sha256sum --check --strict -
+          tar -xzf "$folder/cargo-tauri.tgz" -C "$folder" --no-same-owner cargo-tauri
+          chmod 755 "$folder/cargo-tauri"
+          "$folder/cargo-tauri" --version
+
+      # Rule 5: the one step with the key.
+      - name: Sign the three update files
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          VERSION: ${{ needs.version.outputs.version }}
+          UPDATE_NAME: ${{ needs.macos.outputs.update_name }}
+          INSTALLER_NAME: ${{ needs.windows.outputs.installer_name }}
+          APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$'
+          if ! [[ "$VERSION" =~ $pattern ]]; then
+            fail "The version $VERSION is not MAJOR.MINOR.PATCH with an optional -rc.N"
+          fi
+          if [ "$UPDATE_NAME" != "AI-Chatrooms_${VERSION}_aarch64.app.tar.gz" ] ||
+            [ "$INSTALLER_NAME" != "AI-Chatrooms_${VERSION}_x64-setup.exe" ] ||
+            [ "$APPIMAGE_NAME" != "AI-Chatrooms_${VERSION}_x86_64.AppImage" ]; then
+            fail "The names of the update files are not the names of version $VERSION"
+          fi
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            fail "The key variable TAURI_SIGNING_PRIVATE_KEY is empty. Set the secret in the environment release-signing (docs/design-updater.md, section 13)."
+          fi
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" ]; then
+            fail "The key variable TAURI_SIGNING_PRIVATE_KEY_PASSWORD is empty. Set the secret in the environment release-signing (docs/design-updater.md, section 13)."
+          fi
+          tool="$RUNNER_TEMP/cargo-tauri/cargo-tauri"
+          if [ ! -f "$tool" ] || [ -L "$tool" ] || [ ! -x "$tool" ]; then
+            fail "No checked Tauri CLI at $tool"
+          fi
+          for file in "macos/$UPDATE_NAME" "windows/$INSTALLER_NAME" "linux/$APPIMAGE_NAME"; do
+            /usr/bin/env -i \
+              TAURI_SIGNING_PRIVATE_KEY="$TAURI_SIGNING_PRIVATE_KEY" \
+              TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" \
+              "$tool" signer sign --app-version "$VERSION" "$file" > /dev/null
+            if [ ! -s "$file.sig" ]; then
+              fail "The Tauri CLI made no signature for $file"
+            fi
+            echo "Signed $file for version $VERSION"
+          done
+
+      - name: Give the names and the hashes of the signatures
+        id: signatures
+        shell: bash
+        env:
+          UPDATE_NAME: ${{ needs.macos.outputs.update_name }}
+          INSTALLER_NAME: ${{ needs.windows.outputs.installer_name }}
+          APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
+        run: |
+          mkdir -p signatures
+          give() {
+            local system=$1 file=$2 name sha256
+            name="$(basename "$file").sig"
+            cp "$file.sig" "signatures/$name"
+            sha256=$(sha256sum "signatures/$name" | cut -d ' ' -f 1)
+            echo "$sha256  $name"
+            {
+              echo "${system}_name=$name"
+              echo "${system}_sha256=$sha256"
+            } >> "$GITHUB_OUTPUT"
+          }
+          give macos "macos/$UPDATE_NAME"
+          give windows "windows/$INSTALLER_NAME"
+          give linux "linux/$APPIMAGE_NAME"
+
+      - name: Upload the signatures
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-signatures
+          path: signatures/
+          if-no-files-found: error
+          retention-days: 7
+
+  # The proof of the signing steps (issue #509, acceptance): the steps of
+  # `sign`, with a throwaway key made in this job in place of the secrets, and
+  # with no environment. Start it from a branch:
+  #   gh workflow run release.yml --ref <branch> -f draft_release=false -f signing_proof=true
+  # Its signatures go into no release: `release` never runs with it, and
+  # `attest` does not attest them. No app has the throwaway public key.
+  sign_proof:
+    name: Sign with a throwaway key (proof, no environment)
+    needs: [version, macos, windows, linux]
+    if: >-
+      inputs.signing_proof && !inputs.draft_release &&
+      !startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {}
+    outputs:
+      macos_sig_name: ${{ steps.signatures.outputs.macos_name }}
+      macos_sig_sha256: ${{ steps.signatures.outputs.macos_sha256 }}
+      windows_sig_name: ${{ steps.signatures.outputs.windows_name }}
+      windows_sig_sha256: ${{ steps.signatures.outputs.windows_sha256 }}
+      linux_sig_name: ${{ steps.signatures.outputs.linux_name }}
+      linux_sig_sha256: ${{ steps.signatures.outputs.linux_sha256 }}
+      pubkey: ${{ steps.throwaway.outputs.pubkey }}
+    steps:
+      - name: Download the macOS files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-macos
+          path: macos
+
+      - name: Download the installer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-windows
+          path: windows
+
+      - name: Download the Linux files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-linux
+          path: linux
+
+      - name: Check the values and the files against the jobs that made them
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          MACOS_VERSION: ${{ needs.macos.outputs.version }}
+          WINDOWS_VERSION: ${{ needs.windows.outputs.version }}
+          LINUX_VERSION: ${{ needs.linux.outputs.version }}
+          DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
+          DMG_SHA256: ${{ needs.macos.outputs.dmg_sha256 }}
+          UPDATE_NAME: ${{ needs.macos.outputs.update_name }}
+          UPDATE_SHA256: ${{ needs.macos.outputs.update_sha256 }}
+          INSTALLER_NAME: ${{ needs.windows.outputs.installer_name }}
+          INSTALLER_SHA256: ${{ needs.windows.outputs.installer_sha256 }}
+          DEB_NAME: ${{ needs.linux.outputs.deb_name }}
+          DEB_SHA256: ${{ needs.linux.outputs.deb_sha256 }}
+          APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
+          APPIMAGE_SHA256: ${{ needs.linux.outputs.appimage_sha256 }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$'
+          if ! [[ "$VERSION" =~ $pattern ]]; then
+            fail "The job version gives the version $VERSION, not MAJOR.MINOR.PATCH with an optional -rc.N"
+          fi
+          for other in "$MACOS_VERSION" "$WINDOWS_VERSION" "$LINUX_VERSION"; do
+            if [ "$other" != "$VERSION" ]; then
+              fail "A build job has the version $other, the job version $VERSION"
+            fi
+          done
+          # The files of one artifact: exactly the names in the arguments.
+          check_folder() {
+            local folder=$1 expected found
+            shift
+            expected=$(printf '%s\n' "$@" | LC_ALL=C sort)
+            found=$(ls -A "$folder" | LC_ALL=C sort)
+            if [ "$found" != "$expected" ]; then
+              fail "The artifact of the $folder job must hold only: $expected. It holds: $found"
+            fi
+          }
+          check() {
+            local folder=$1 name=$2 sha256=$3 expected=$4 actual
+            if [ "$name" != "$expected" ]; then
+              fail "The $folder job gives the file name $name, not $expected"
+            fi
+            if ! [[ "$sha256" =~ ^[0-9a-f]{64}$ ]]; then
+              fail "The $folder job gives no SHA-256 for $name"
+            fi
+            actual=$(sha256sum "$folder/$name" | cut -d ' ' -f 1)
+            if [ "$actual" != "$sha256" ]; then
+              fail "$folder/$name has the SHA-256 $actual, but the $folder job made $sha256"
+            fi
+            echo "$folder/$name: SHA-256 $actual, the same as the output of the $folder job"
+          }
+          dmg="AI-Chatrooms_${VERSION}_aarch64.dmg"
+          update="AI-Chatrooms_${VERSION}_aarch64.app.tar.gz"
+          installer="AI-Chatrooms_${VERSION}_x64-setup.exe"
+          deb="AI-Chatrooms_${VERSION}_amd64.deb"
+          appimage="AI-Chatrooms_${VERSION}_x86_64.AppImage"
+          check_folder macos "$dmg" "$update"
+          check_folder windows "$installer"
+          check_folder linux "$deb" "$appimage"
+          check macos "$DMG_NAME" "$DMG_SHA256" "$dmg"
+          check macos "$UPDATE_NAME" "$UPDATE_SHA256" "$update"
+          check windows "$INSTALLER_NAME" "$INSTALLER_SHA256" "$installer"
+          check linux "$DEB_NAME" "$DEB_SHA256" "$deb"
+          check linux "$APPIMAGE_NAME" "$APPIMAGE_SHA256" "$appimage"
+
+      # Rule 4. The same version as @tauri-apps/cli in package.json. To update
+      # it, change the URL and the SHA-256 together (the digest of the release
+      # asset in the GitHub API). Not tested before the first proof run: this
+      # file on ubuntu-24.04.
+      - name: Download and check the Tauri CLI
+        shell: bash
+        env:
+          CARGO_TAURI_URL: https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.0/cargo-tauri-x86_64-unknown-linux-gnu.tgz
+          CARGO_TAURI_SHA256: b1c20ce3911604d27a61b7c7db67bf621e316c6e9d75f52c4b77d78c7069d42a
+        run: |
+          folder="$RUNNER_TEMP/cargo-tauri"
+          mkdir -p "$folder"
+          curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            --tlsv1.2 --retry 3 --max-time 300 --output "$folder/cargo-tauri.tgz" "$CARGO_TAURI_URL"
+          echo "$CARGO_TAURI_SHA256  $folder/cargo-tauri.tgz" | sha256sum --check --strict -
+          tar -xzf "$folder/cargo-tauri.tgz" -C "$folder" --no-same-owner cargo-tauri
+          chmod 755 "$folder/cargo-tauri"
+          "$folder/cargo-tauri" --version
+
+      # The proof only: a throwaway key, made by the checked Tauri CLI with a
+      # random password. The log masks the key and the password. They go to
+      # the key step as step outputs, in place of the secrets of `sign`. The
+      # public key is a job output for the job `verify`. The step deletes the
+      # key file.
+      - name: Make a throwaway key
+        id: throwaway
+        shell: bash
+        run: |
+          folder=$(mktemp -d)
+          password=$(openssl rand -hex 32)
+          echo "::add-mask::$password"
+          /usr/bin/env -i "$RUNNER_TEMP/cargo-tauri/cargo-tauri" signer generate --ci \
+            -p "$password" -w "$folder/throwaway.key" > /dev/null
+          key=$(tr -d '\r\n' < "$folder/throwaway.key")
+          echo "::add-mask::$key"
+          pubkey=$(tr -d '\r\n' < "$folder/throwaway.key.pub")
+          rm -rf "$folder"
+          {
+            echo "key=$key"
+            echo "password=$password"
+            echo "pubkey=$pubkey"
+          } >> "$GITHUB_OUTPUT"
+          echo "The throwaway public key: $pubkey"
+
+      # Rule 5: the one step with the key (here the throwaway key).
+      - name: Sign the three update files
+        shell: bash
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ steps.throwaway.outputs.key }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ steps.throwaway.outputs.password }}
+          VERSION: ${{ needs.version.outputs.version }}
+          UPDATE_NAME: ${{ needs.macos.outputs.update_name }}
+          INSTALLER_NAME: ${{ needs.windows.outputs.installer_name }}
+          APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$'
+          if ! [[ "$VERSION" =~ $pattern ]]; then
+            fail "The version $VERSION is not MAJOR.MINOR.PATCH with an optional -rc.N"
+          fi
+          if [ "$UPDATE_NAME" != "AI-Chatrooms_${VERSION}_aarch64.app.tar.gz" ] ||
+            [ "$INSTALLER_NAME" != "AI-Chatrooms_${VERSION}_x64-setup.exe" ] ||
+            [ "$APPIMAGE_NAME" != "AI-Chatrooms_${VERSION}_x86_64.AppImage" ]; then
+            fail "The names of the update files are not the names of version $VERSION"
+          fi
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+            fail "The key variable TAURI_SIGNING_PRIVATE_KEY is empty. Set the secret in the environment release-signing (docs/design-updater.md, section 13)."
+          fi
+          if [ -z "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" ]; then
+            fail "The key variable TAURI_SIGNING_PRIVATE_KEY_PASSWORD is empty. Set the secret in the environment release-signing (docs/design-updater.md, section 13)."
+          fi
+          tool="$RUNNER_TEMP/cargo-tauri/cargo-tauri"
+          if [ ! -f "$tool" ] || [ -L "$tool" ] || [ ! -x "$tool" ]; then
+            fail "No checked Tauri CLI at $tool"
+          fi
+          for file in "macos/$UPDATE_NAME" "windows/$INSTALLER_NAME" "linux/$APPIMAGE_NAME"; do
+            /usr/bin/env -i \
+              TAURI_SIGNING_PRIVATE_KEY="$TAURI_SIGNING_PRIVATE_KEY" \
+              TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" \
+              "$tool" signer sign --app-version "$VERSION" "$file" > /dev/null
+            if [ ! -s "$file.sig" ]; then
+              fail "The Tauri CLI made no signature for $file"
+            fi
+            echo "Signed $file for version $VERSION"
+          done
+
+      - name: Give the names and the hashes of the signatures
+        id: signatures
+        shell: bash
+        env:
+          UPDATE_NAME: ${{ needs.macos.outputs.update_name }}
+          INSTALLER_NAME: ${{ needs.windows.outputs.installer_name }}
+          APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
+        run: |
+          mkdir -p signatures
+          give() {
+            local system=$1 file=$2 name sha256
+            name="$(basename "$file").sig"
+            cp "$file.sig" "signatures/$name"
+            sha256=$(sha256sum "signatures/$name" | cut -d ' ' -f 1)
+            echo "$sha256  $name"
+            {
+              echo "${system}_name=$name"
+              echo "${system}_sha256=$sha256"
+            } >> "$GITHUB_OUTPUT"
+          }
+          give macos "macos/$UPDATE_NAME"
+          give windows "windows/$INSTALLER_NAME"
+          give linux "linux/$APPIMAGE_NAME"
+
+      - name: Upload the signatures
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-signatures
+          path: signatures/
+          if-no-files-found: error
+          retention-days: 7
+
+  # docs/design-updater.md, sections 10.2, 10.4 and 10.5. No secret. It
+  # writes `latest.json` from the version, the notes of its checkout (the
+  # same commit) and the three `.sig` files, then checks the update files, the
+  # signatures and `latest.json` with the public key of tauri.conf.json. In a
+  # proof run (only `sign_proof` passed) it uses the throwaway public key,
+  # and a missing notes file gets a fixed text. In a run from a tag the notes
+  # file must exist.
+  verify:
+    name: Write and check latest.json
+    needs: [version, macos, windows, linux, sign, sign_proof]
+    if: >-
+      (needs.sign.result == 'success' || needs.sign_proof.result == 'success') &&
+      !cancelled()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      latest_sha256: ${{ steps.check.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The token stays out of .git/config.
+          persist-credentials: false
+
+      # The scripts use only the modules of Node. No pnpm install.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - name: Download the macOS files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-macos
+          path: macos
+
+      - name: Download the installer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-windows
+          path: windows
+
+      - name: Download the Linux files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-linux
+          path: linux
+
+      - name: Download the signatures
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-signatures
+          path: signatures
+
+      # The update files and the signatures against the jobs that made them.
+      # Then the three update files and their `.sig` files go into one folder.
+      - name: Check the files against the jobs that made them
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          UPDATE_NAME: ${{ needs.macos.outputs.update_name }}
+          UPDATE_SHA256: ${{ needs.macos.outputs.update_sha256 }}
+          INSTALLER_NAME: ${{ needs.windows.outputs.installer_name }}
+          INSTALLER_SHA256: ${{ needs.windows.outputs.installer_sha256 }}
+          APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
+          APPIMAGE_SHA256: ${{ needs.linux.outputs.appimage_sha256 }}
+          MACOS_SIG_NAME: ${{ needs.sign.outputs.macos_sig_name || needs.sign_proof.outputs.macos_sig_name }}
+          MACOS_SIG_SHA256: ${{ needs.sign.outputs.macos_sig_sha256 || needs.sign_proof.outputs.macos_sig_sha256 }}
+          WINDOWS_SIG_NAME: ${{ needs.sign.outputs.windows_sig_name || needs.sign_proof.outputs.windows_sig_name }}
+          WINDOWS_SIG_SHA256: ${{ needs.sign.outputs.windows_sig_sha256 || needs.sign_proof.outputs.windows_sig_sha256 }}
+          LINUX_SIG_NAME: ${{ needs.sign.outputs.linux_sig_name || needs.sign_proof.outputs.linux_sig_name }}
+          LINUX_SIG_SHA256: ${{ needs.sign.outputs.linux_sig_sha256 || needs.sign_proof.outputs.linux_sig_sha256 }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          check() {
+            local folder=$1 name=$2 sha256=$3 expected=$4 actual
+            if [ "$name" != "$expected" ]; then
+              fail "The job gives the file name $name, not $expected"
+            fi
+            if ! [[ "$sha256" =~ ^[0-9a-f]{64}$ ]]; then
+              fail "The job gives no SHA-256 for $name"
+            fi
+            actual=$(sha256sum "$folder/$name" | cut -d ' ' -f 1)
+            if [ "$actual" != "$sha256" ]; then
+              fail "$folder/$name has the SHA-256 $actual, but its job made $sha256"
+            fi
+            echo "$folder/$name: SHA-256 $actual, the same as the output of its job"
+          }
+          update="AI-Chatrooms_${VERSION}_aarch64.app.tar.gz"
+          installer="AI-Chatrooms_${VERSION}_x64-setup.exe"
+          appimage="AI-Chatrooms_${VERSION}_x86_64.AppImage"
+          expected=$(printf '%s\n' "$update.sig" "$installer.sig" "$appimage.sig" | LC_ALL=C sort)
+          found=$(ls -A signatures | LC_ALL=C sort)
+          if [ "$found" != "$expected" ]; then
+            fail "The artifact release-signatures must hold only: $expected. It holds: $found"
+          fi
+          check macos "$UPDATE_NAME" "$UPDATE_SHA256" "$update"
+          check windows "$INSTALLER_NAME" "$INSTALLER_SHA256" "$installer"
+          check linux "$APPIMAGE_NAME" "$APPIMAGE_SHA256" "$appimage"
+          check signatures "$MACOS_SIG_NAME" "$MACOS_SIG_SHA256" "$update.sig"
+          check signatures "$WINDOWS_SIG_NAME" "$WINDOWS_SIG_SHA256" "$installer.sig"
+          check signatures "$LINUX_SIG_NAME" "$LINUX_SIG_SHA256" "$appimage.sig"
+          mkdir -p update-files
+          cp "macos/$update" "windows/$installer" "linux/$appimage" signatures/*.sig update-files/
+
+      - name: Write latest.json
+        id: write
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          notes="docs/releases/$VERSION.md"
+          if [ ! -f "$notes" ]; then
+            if [ "$REF_TYPE" = tag ]; then
+              echo "::error::A release from a tag needs the notes file $notes"
+              exit 1
+            fi
+            notes="$RUNNER_TEMP/notes.md"
+            echo "A proof run of the release workflow. Not a release." > "$notes"
+            echo "No notes file for $VERSION: a fixed text (this run is not from a tag)"
+          fi
+          node scripts/write-latest-json.mjs --version "$VERSION" --notes "$notes" \
+            --dir update-files --out update-files/latest.json
+          echo "notes=$notes" >> "$GITHUB_OUTPUT"
+
+      # The public key of tauri.conf.json, which the job `version` compared
+      # with UPDATER_PUBKEY. Only when `sign` did not pass and `sign_proof`
+      # passed: the throwaway public key.
+      - name: Check latest.json and the signatures
+        id: check
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          NOTES: ${{ steps.write.outputs.notes }}
+          PROOF: ${{ needs.sign.result != 'success' && needs.sign_proof.result == 'success' }}
+          PROOF_PUBKEY: ${{ needs.sign_proof.outputs.pubkey }}
+        run: |
+          key=()
+          if [ "$PROOF" = true ]; then
+            printf '%s\n' "$PROOF_PUBKEY" > "$RUNNER_TEMP/throwaway.key.pub"
+            key=(--pubkey "$RUNNER_TEMP/throwaway.key.pub")
+            echo "The key: the throwaway public key of the job sign_proof (a proof run)"
+          else
+            echo "The key: plugins.updater.pubkey of src-tauri/tauri.conf.json"
+          fi
+          node scripts/verify-update-files.mjs --dir update-files --version "$VERSION" \
+            --latest update-files/latest.json --notes "$NOTES" "${key[@]}"
+          sha256=$(sha256sum update-files/latest.json | cut -d ' ' -f 1)
+          echo "$sha256  latest.json"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Upload latest.json
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-latest
+          path: update-files/latest.json
+          if-no-files-found: error
+          retention-days: 7
+
+  # Issue #361: a signed statement of GitHub that this workflow run made the
+  # release files. The job runs no checkout and no build code. The action
+  # is pinned to the commit of its tag v4.2.2 (checked with the GitHub API: the
+  # tag refers to this commit). It needs the three build jobs, and `sign` and
+  # `verify` when they run.
+  attest:
+    name: Attest the build provenance
+    needs: [version, macos, windows, linux, sign, sign_proof, verify]
+    # GitHub skips a job when a job in its `needs` was skipped, so the
+    # condition is explicit (docs/design-updater.md, section 10.2): the build
+    # jobs passed; `sign`, `sign_proof` and `verify` passed or were skipped;
+    # `verify` passed after each signing job that passed; and a run whose job
+    # `version` gives `sign` "true" has both `sign` and `verify`.
+    if: >-
+      needs.version.result == 'success' && needs.macos.result == 'success' &&
+      needs.windows.result == 'success' && needs.linux.result == 'success' &&
+      (needs.sign.result == 'success' || needs.sign.result == 'skipped') &&
+      (needs.sign_proof.result == 'success' || needs.sign_proof.result == 'skipped') &&
+      (needs.verify.result == 'success' || needs.verify.result == 'skipped') &&
+      (needs.sign.result != 'success' || needs.verify.result == 'success') &&
+      (needs.sign_proof.result != 'success' || needs.verify.result == 'success') &&
+      (needs.version.outputs.sign != 'true' ||
+      (needs.sign.result == 'success' && needs.verify.result == 'success')) &&
+      !cancelled()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      # The OIDC token for the Sigstore certificate of the attestation.
+      id-token: write
+      # The attestation in the attestations store of the repository.
+      attestations: write
+    steps:
+      - name: Download the macOS files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-macos
+          path: macos
+
+      - name: Download the installer
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-windows
+          path: windows
+
+      - name: Download the Linux files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-linux
+          path: linux
+
+      # The `.sig` files and latest.json only of a run with `sign`, never of a
+      # proof run.
+      - name: Download the signatures
+        if: needs.sign.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-signatures
+          path: signatures
+
+      - name: Download latest.json
+        if: needs.sign.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-latest
+          path: latest
+
       # Each artifact by its own name, in its own folder: exactly the files
       # that its job named, with the hashes that its job computed. A file of
-      # one build job thus cannot replace a file of another one.
-      - name: Check the four files against the build jobs
+      # one job thus cannot replace a file of another one.
+      - name: Check the files against the jobs that made them
         shell: bash
         env:
           VERSION: ${{ needs.macos.outputs.version }}
@@ -710,12 +1534,22 @@ jobs:
           LINUX_VERSION: ${{ needs.linux.outputs.version }}
           DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
           DMG_SHA256: ${{ needs.macos.outputs.dmg_sha256 }}
+          UPDATE_NAME: ${{ needs.macos.outputs.update_name }}
+          UPDATE_SHA256: ${{ needs.macos.outputs.update_sha256 }}
           INSTALLER_NAME: ${{ needs.windows.outputs.installer_name }}
           INSTALLER_SHA256: ${{ needs.windows.outputs.installer_sha256 }}
           DEB_NAME: ${{ needs.linux.outputs.deb_name }}
           DEB_SHA256: ${{ needs.linux.outputs.deb_sha256 }}
           APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
           APPIMAGE_SHA256: ${{ needs.linux.outputs.appimage_sha256 }}
+          SIGNED: ${{ needs.sign.result == 'success' }}
+          MACOS_SIG_NAME: ${{ needs.sign.outputs.macos_sig_name }}
+          MACOS_SIG_SHA256: ${{ needs.sign.outputs.macos_sig_sha256 }}
+          WINDOWS_SIG_NAME: ${{ needs.sign.outputs.windows_sig_name }}
+          WINDOWS_SIG_SHA256: ${{ needs.sign.outputs.windows_sig_sha256 }}
+          LINUX_SIG_NAME: ${{ needs.sign.outputs.linux_sig_name }}
+          LINUX_SIG_SHA256: ${{ needs.sign.outputs.linux_sig_sha256 }}
+          LATEST_SHA256: ${{ needs.verify.outputs.latest_sha256 }}
         run: |
           fail() {
             echo "::error::$1"
@@ -748,31 +1582,52 @@ jobs:
             local actual
             actual=$(sha256sum "$folder/$name" | cut -d ' ' -f 1)
             if [ "$actual" != "$sha256" ]; then
-              fail "$folder/$name has the SHA-256 $actual, but the $folder job built $sha256"
+              fail "$folder/$name has the SHA-256 $actual, but the $folder job made $sha256"
             fi
             echo "$folder/$name: SHA-256 $actual, the same as the output of the $folder job"
           }
           dmg="AI-Chatrooms_${VERSION}_aarch64.dmg"
+          update="AI-Chatrooms_${VERSION}_aarch64.app.tar.gz"
           installer="AI-Chatrooms_${VERSION}_x64-setup.exe"
           deb="AI-Chatrooms_${VERSION}_amd64.deb"
           appimage="AI-Chatrooms_${VERSION}_x86_64.AppImage"
-          check_folder macos "$dmg"
+          check_folder macos "$dmg" "$update"
           check_folder windows "$installer"
           check_folder linux "$deb" "$appimage"
           check macos "$DMG_NAME" "$DMG_SHA256" "$dmg"
+          check macos "$UPDATE_NAME" "$UPDATE_SHA256" "$update"
           check windows "$INSTALLER_NAME" "$INSTALLER_SHA256" "$installer"
           check linux "$DEB_NAME" "$DEB_SHA256" "$deb"
           check linux "$APPIMAGE_NAME" "$APPIMAGE_SHA256" "$appimage"
+          if [ "$SIGNED" = true ]; then
+            check_folder signatures "$update.sig" "$installer.sig" "$appimage.sig"
+            check_folder latest latest.json
+            check signatures "$MACOS_SIG_NAME" "$MACOS_SIG_SHA256" "$update.sig"
+            check signatures "$WINDOWS_SIG_NAME" "$WINDOWS_SIG_SHA256" "$installer.sig"
+            check signatures "$LINUX_SIG_NAME" "$LINUX_SIG_SHA256" "$appimage.sig"
+            check latest latest.json "$LATEST_SHA256" latest.json
+          fi
 
       # The paths are the names that the check above compared.
-      - name: Attest the four files
+      - name: Attest the five files
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
             macos/${{ needs.macos.outputs.dmg_name }}
+            macos/${{ needs.macos.outputs.update_name }}
             windows/${{ needs.windows.outputs.installer_name }}
             linux/${{ needs.linux.outputs.deb_name }}
             linux/${{ needs.linux.outputs.appimage_name }}
+
+      - name: Attest the signatures and latest.json
+        if: needs.sign.result == 'success'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            signatures/${{ needs.sign.outputs.macos_sig_name }}
+            signatures/${{ needs.sign.outputs.windows_sig_name }}
+            signatures/${{ needs.sign.outputs.linux_sig_name }}
+            latest/latest.json
 
       # The same rule as the `if` of the release job, for a line in the
       # summary of the run.
@@ -781,6 +1636,7 @@ jobs:
         env:
           REF: ${{ github.ref }}
           DRAFT_RELEASE: ${{ inputs.draft_release }}
+          SIGNING_PROOF: ${{ needs.sign_proof.result == 'success' }}
         run: |
           case "$REF" in
             refs/heads/develop | refs/heads/main | refs/tags/v*)
@@ -792,6 +1648,9 @@ jobs:
               echo "::notice::This run is from $REF. Only a run from develop, main or a tag v* makes a draft release: this run builds, checks and attests, and makes none."
               ;;
           esac
+          if [ "$SIGNING_PROOF" = true ]; then
+            echo "::notice::A proof run: the job sign_proof signed the update files with a throwaway key, and the job verify checked them. These signatures go into no release."
+          fi
 
   release:
     name: Draft release
@@ -799,19 +1658,30 @@ jobs:
     # three builds. Only a run from develop, main or a tag v* makes it (a run from
     # another ref has the version of that ref and could give a second draft
     # with the name and the tag of the real release), and only with
-    # `draft_release` on.
-    needs: [macos, windows, linux, attest]
+    # `draft_release` on. Never in a proof run. In a run whose job `version`
+    # gives `sign` "true", only with the signatures of `sign` and the
+    # latest.json of `verify` (docs/design-updater.md, section 10.2).
+    needs: [version, macos, windows, linux, sign, sign_proof, verify, attest]
     if: >-
       inputs.draft_release &&
       (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' ||
-      startsWith(github.ref, 'refs/tags/v'))
+      startsWith(github.ref, 'refs/tags/v')) &&
+      needs.version.result == 'success' && needs.macos.result == 'success' &&
+      needs.windows.result == 'success' && needs.linux.result == 'success' &&
+      needs.attest.result == 'success' && needs.sign_proof.result == 'skipped' &&
+      (needs.sign.result == 'success' || needs.sign.result == 'skipped') &&
+      (needs.verify.result == 'success' || needs.verify.result == 'skipped') &&
+      (needs.sign.result != 'success' || needs.verify.result == 'success') &&
+      (needs.version.outputs.sign != 'true' ||
+      (needs.sign.result == 'success' && needs.verify.result == 'success')) &&
+      !cancelled()
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       # The draft release and its files.
       contents: write
     steps:
-      - name: Download the DMG
+      - name: Download the macOS files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-macos
@@ -829,7 +1699,21 @@ jobs:
           name: release-linux
           path: linux
 
-      - name: Check the four files against the build jobs
+      - name: Download the signatures
+        if: needs.sign.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-signatures
+          path: signatures
+
+      - name: Download latest.json
+        if: needs.sign.result == 'success'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-latest
+          path: latest
+
+      - name: Check the files against the jobs that made them
         shell: bash
         env:
           VERSION: ${{ needs.macos.outputs.version }}
@@ -837,12 +1721,22 @@ jobs:
           LINUX_VERSION: ${{ needs.linux.outputs.version }}
           DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
           DMG_SHA256: ${{ needs.macos.outputs.dmg_sha256 }}
+          UPDATE_NAME: ${{ needs.macos.outputs.update_name }}
+          UPDATE_SHA256: ${{ needs.macos.outputs.update_sha256 }}
           INSTALLER_NAME: ${{ needs.windows.outputs.installer_name }}
           INSTALLER_SHA256: ${{ needs.windows.outputs.installer_sha256 }}
           DEB_NAME: ${{ needs.linux.outputs.deb_name }}
           DEB_SHA256: ${{ needs.linux.outputs.deb_sha256 }}
           APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
           APPIMAGE_SHA256: ${{ needs.linux.outputs.appimage_sha256 }}
+          SIGNED: ${{ needs.sign.result == 'success' }}
+          MACOS_SIG_NAME: ${{ needs.sign.outputs.macos_sig_name }}
+          MACOS_SIG_SHA256: ${{ needs.sign.outputs.macos_sig_sha256 }}
+          WINDOWS_SIG_NAME: ${{ needs.sign.outputs.windows_sig_name }}
+          WINDOWS_SIG_SHA256: ${{ needs.sign.outputs.windows_sig_sha256 }}
+          LINUX_SIG_NAME: ${{ needs.sign.outputs.linux_sig_name }}
+          LINUX_SIG_SHA256: ${{ needs.sign.outputs.linux_sig_sha256 }}
+          LATEST_SHA256: ${{ needs.verify.outputs.latest_sha256 }}
         run: |
           fail() {
             echo "::error::$1"
@@ -875,42 +1769,74 @@ jobs:
             local actual
             actual=$(sha256sum "$folder/$name" | cut -d ' ' -f 1)
             if [ "$actual" != "$sha256" ]; then
-              fail "$folder/$name has the SHA-256 $actual, but the $folder job built $sha256"
+              fail "$folder/$name has the SHA-256 $actual, but the $folder job made $sha256"
             fi
             echo "$folder/$name: SHA-256 $actual, the same as the output of the $folder job"
           }
           dmg="AI-Chatrooms_${VERSION}_aarch64.dmg"
+          update="AI-Chatrooms_${VERSION}_aarch64.app.tar.gz"
           installer="AI-Chatrooms_${VERSION}_x64-setup.exe"
           deb="AI-Chatrooms_${VERSION}_amd64.deb"
           appimage="AI-Chatrooms_${VERSION}_x86_64.AppImage"
-          check_folder macos "$dmg"
+          check_folder macos "$dmg" "$update"
           check_folder windows "$installer"
           check_folder linux "$deb" "$appimage"
           check macos "$DMG_NAME" "$DMG_SHA256" "$dmg"
+          check macos "$UPDATE_NAME" "$UPDATE_SHA256" "$update"
           check windows "$INSTALLER_NAME" "$INSTALLER_SHA256" "$installer"
           check linux "$DEB_NAME" "$DEB_SHA256" "$deb"
           check linux "$APPIMAGE_NAME" "$APPIMAGE_SHA256" "$appimage"
+          if [ "$SIGNED" = true ]; then
+            check_folder signatures "$update.sig" "$installer.sig" "$appimage.sig"
+            check_folder latest latest.json
+            check signatures "$MACOS_SIG_NAME" "$MACOS_SIG_SHA256" "$update.sig"
+            check signatures "$WINDOWS_SIG_NAME" "$WINDOWS_SIG_SHA256" "$installer.sig"
+            check signatures "$LINUX_SIG_NAME" "$LINUX_SIG_SHA256" "$appimage.sig"
+            check latest latest.json "$LATEST_SHA256" latest.json
+          fi
 
-      # SHA256SUMS from the outputs of the build jobs: the DMG, the installer,
-      # the Debian package, the AppImage.
+      # SHA256SUMS from the outputs of the jobs: the DMG, the macOS update
+      # file, the installer, the Debian package, the AppImage, and in a run
+      # with `sign` the three `.sig` files and latest.json.
       - name: Make SHA256SUMS
         shell: bash
         env:
           DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
           DMG_SHA256: ${{ needs.macos.outputs.dmg_sha256 }}
+          UPDATE_NAME: ${{ needs.macos.outputs.update_name }}
+          UPDATE_SHA256: ${{ needs.macos.outputs.update_sha256 }}
           INSTALLER_NAME: ${{ needs.windows.outputs.installer_name }}
           INSTALLER_SHA256: ${{ needs.windows.outputs.installer_sha256 }}
           DEB_NAME: ${{ needs.linux.outputs.deb_name }}
           DEB_SHA256: ${{ needs.linux.outputs.deb_sha256 }}
           APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
           APPIMAGE_SHA256: ${{ needs.linux.outputs.appimage_sha256 }}
+          SIGNED: ${{ needs.sign.result == 'success' }}
+          MACOS_SIG_NAME: ${{ needs.sign.outputs.macos_sig_name }}
+          MACOS_SIG_SHA256: ${{ needs.sign.outputs.macos_sig_sha256 }}
+          WINDOWS_SIG_NAME: ${{ needs.sign.outputs.windows_sig_name }}
+          WINDOWS_SIG_SHA256: ${{ needs.sign.outputs.windows_sig_sha256 }}
+          LINUX_SIG_NAME: ${{ needs.sign.outputs.linux_sig_name }}
+          LINUX_SIG_SHA256: ${{ needs.sign.outputs.linux_sig_sha256 }}
+          LATEST_SHA256: ${{ needs.verify.outputs.latest_sha256 }}
         run: |
           printf '%s  %s\n' \
             "$DMG_SHA256" "$DMG_NAME" \
+            "$UPDATE_SHA256" "$UPDATE_NAME" \
             "$INSTALLER_SHA256" "$INSTALLER_NAME" \
             "$DEB_SHA256" "$DEB_NAME" \
             "$APPIMAGE_SHA256" "$APPIMAGE_NAME" > SHA256SUMS
-          cp macos/"$DMG_NAME" windows/"$INSTALLER_NAME" linux/"$DEB_NAME" linux/"$APPIMAGE_NAME" .
+          cp macos/"$DMG_NAME" macos/"$UPDATE_NAME" windows/"$INSTALLER_NAME" \
+            linux/"$DEB_NAME" linux/"$APPIMAGE_NAME" .
+          if [ "$SIGNED" = true ]; then
+            printf '%s  %s\n' \
+              "$MACOS_SIG_SHA256" "$MACOS_SIG_NAME" \
+              "$WINDOWS_SIG_SHA256" "$WINDOWS_SIG_NAME" \
+              "$LINUX_SIG_SHA256" "$LINUX_SIG_NAME" \
+              "$LATEST_SHA256" latest.json >> SHA256SUMS
+            cp signatures/"$MACOS_SIG_NAME" signatures/"$WINDOWS_SIG_NAME" \
+              signatures/"$LINUX_SIG_NAME" latest/latest.json .
+          fi
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
 
@@ -937,6 +1863,8 @@ jobs:
           fi
           echo "$TAG has no published release and no other tag"
 
+      # docs/design-updater.md, section 10.6: a version with a `-` (for example
+      # 0.2.0-rc.1) is a pre-release, which `releases/latest` never gives.
       - name: Make the draft release
         shell: bash
         env:
@@ -945,29 +1873,53 @@ jobs:
           VERSION: ${{ needs.macos.outputs.version }}
           DEVELOPER_ID: ${{ needs.macos.outputs.developer_id }}
           DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
+          UPDATE_NAME: ${{ needs.macos.outputs.update_name }}
           INSTALLER_NAME: ${{ needs.windows.outputs.installer_name }}
           DEB_NAME: ${{ needs.linux.outputs.deb_name }}
           APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
+          SIGNED: ${{ needs.sign.result == 'success' }}
+          MACOS_SIG_NAME: ${{ needs.sign.outputs.macos_sig_name }}
+          WINDOWS_SIG_NAME: ${{ needs.sign.outputs.windows_sig_name }}
+          LINUX_SIG_NAME: ${{ needs.sign.outputs.linux_sig_name }}
         run: |
           if [ "$DEVELOPER_ID" = true ]; then
             signature="a Developer ID signature, notarized"
           else
             signature="an ad-hoc signature. The first start needs \"Open Anyway\" (https://adam-hanna.github.io/ai-chatrooms/install#first-start)"
           fi
+          assets=("$DMG_NAME" "$UPDATE_NAME" "$INSTALLER_NAME" "$DEB_NAME" "$APPIMAGE_NAME")
+          if [ "$SIGNED" = true ]; then
+            assets+=("$MACOS_SIG_NAME" "$WINDOWS_SIG_NAME" "$LINUX_SIG_NAME" latest.json)
+            update="**Update from the app:** an installed app with the updater finds this version after it is published as the latest release. The app installs an update only when it has a signature of the update key of this repository for a newer version: \`$UPDATE_NAME\` on macOS, the installer on Windows, the AppImage on Linux. The Debian package opens the release page."
+          else
+            update="**Update from the app:** this draft has no update signatures and no latest.json, so no installed app sees it as an update. Only a release from a tag v* gets them."
+          fi
+          case "$VERSION" in
+            0.2.0 | 0.2.0-rc.*)
+              update="$update Version 0.1.0 has no updater. Install 0.2.0 by hand one time."
+              ;;
+          esac
+          prerelease=()
+          case "$VERSION" in
+            *-*) prerelease=(--prerelease) ;;
+          esac
           verify="--repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --source-digest $GITHUB_SHA"
           notes="AI Chatrooms $VERSION.
 
-          **macOS:** \`$DMG_NAME\`, for macOS 15 or later on Apple silicon, with $signature.
+          **macOS:** \`$DMG_NAME\`, for macOS 15 or later on Apple silicon, with $signature. \`$UPDATE_NAME\` holds the same app for the update from the app: to install by hand, use the DMG.
 
           **Windows (preview):** \`$INSTALLER_NAME\`, for Windows on x64. Preview, unsigned. The owner of this repository ran the app by hand on Windows with the real Claude Code and Codex CLIs. The automated tests on Windows use simulated CLIs, and no live test suite ran on Windows. Windows SmartScreen warns when you start the installer: click \"More info\", then \"Run anyway\". With Smart App Control on, Windows blocks the installer, and the preview cannot be installed. The installer installs the app for your user account only and needs no administrator rights. The app needs Git for Windows (https://adam-hanna.github.io/ai-chatrooms/install#windows).
 
           **Linux (preview):** \`$DEB_NAME\` for Debian 12 or later and Ubuntu 22.04 or later, and \`$APPIMAGE_NAME\` for other distributions with glibc 2.35 or later, both for x64. Preview: built and tested with simulated CLIs only, on a virtual screen with no graphics card; not yet run with the real Claude Code and Codex CLIs on Linux, and not yet started by a person on a Linux desktop. The app needs git (https://adam-hanna.github.io/ai-chatrooms/install#linux).
 
-          Built from $GITHUB_SHA ($GITHUB_REF_NAME). SHA256SUMS holds the SHA-256 checksum of each of the four files. A check with it (\`shasum -a 256 -c --ignore-missing SHA256SUMS\` on macOS, \`Get-FileHash\` in PowerShell on Windows, \`sha256sum -c --ignore-missing SHA256SUMS\` on Linux) finds a damaged download only: a person who can replace a file can replace SHA256SUMS too. To check that this workflow of $GITHUB_REPOSITORY built a file from the commit $GITHUB_SHA, run \`gh attestation verify <file> $verify\` with the name of the file (https://adam-hanna.github.io/ai-chatrooms/install#verify)."
+          $update
+
+          Built from $GITHUB_SHA ($GITHUB_REF_NAME). SHA256SUMS holds the SHA-256 checksum of each file of this release. A check with it (\`shasum -a 256 -c --ignore-missing SHA256SUMS\` on macOS, \`Get-FileHash\` in PowerShell on Windows, \`sha256sum -c --ignore-missing SHA256SUMS\` on Linux) finds a damaged download only: a person who can replace a file can replace SHA256SUMS too. To check that this workflow of $GITHUB_REPOSITORY built a file from the commit $GITHUB_SHA, run \`gh attestation verify <file> $verify\` with the name of the file (https://adam-hanna.github.io/ai-chatrooms/install#verify)."
           gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --draft \
+            "${prerelease[@]}" \
             --target "$GITHUB_SHA" \
             --title "AI Chatrooms $VERSION" \
             --notes "$notes" \
-            "$DMG_NAME" "$INSTALLER_NAME" "$DEB_NAME" "$APPIMAGE_NAME" SHA256SUMS
+            "${assets[@]}" SHA256SUMS

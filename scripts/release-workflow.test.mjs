@@ -1,0 +1,277 @@
+// @vitest-environment node
+// The rules of .github/workflows/release.yml for the update signing key
+// (docs/design-updater.md, sections 10.2 and 16, U6). The test reads the file
+// as text, with the indentation of this file: two spaces for a job, six for a
+// step, eight for a key of a step.
+// biome-ignore-all lint/suspicious/noTemplateCurlyInString: the tests read the GitHub expressions (`${{ }}`) of the workflow as text.
+
+import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, test } from "vitest";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const workflow = readFileSync(join(root, ".github", "workflows", "release.yml"), "utf8").replace(
+  /\r\n/g,
+  "\n",
+);
+const design = readFileSync(join(root, "docs", "design-updater.md"), "utf8");
+
+/** The jobs: the name and the lines of each one. */
+function jobsOf(text) {
+  const lines = text.split("\n");
+  const jobs = new Map();
+  let current;
+  for (const line of lines.slice(lines.indexOf("jobs:") + 1)) {
+    const name = /^ {2}([A-Za-z0-9_-]+):$/.exec(line)?.[1];
+    if (name !== undefined) {
+      current = [];
+      jobs.set(name, current);
+    } else if (current !== undefined && !/^ {0,2}#/.test(line)) {
+      current.push(line);
+    }
+  }
+  return jobs;
+}
+
+/** The steps of a job, with no comment line and no blank line. */
+function stepsOf(job) {
+  const steps = [];
+  let current;
+  for (const line of job.slice(job.indexOf("    steps:") + 1)) {
+    if (/^ {4}\S/.test(line)) {
+      break;
+    }
+    if (line.trim() === "" || /^\s*#/.test(line)) {
+      continue;
+    }
+    if (line.startsWith("      - ")) {
+      current = [line];
+      steps.push(current);
+    } else {
+      current?.push(line);
+    }
+  }
+  return steps.map((lines) => lines.join("\n"));
+}
+
+function nameOf(step) {
+  return /^ {6}- name: (.*)$/m.exec(step)?.[1] ?? /uses: (\S+)/.exec(step)?.[1] ?? step;
+}
+
+/** The script of each `run:` of a text: a block (`run: |`) or one line. */
+function runScripts(text) {
+  const lines = text.split("\n");
+  const scripts = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const match = /^(\s*)(?:- )?run: (.*)$/.exec(lines[index]);
+    if (match === null) {
+      continue;
+    }
+    if (match[2] !== "|") {
+      scripts.push(match[2]);
+      continue;
+    }
+    const indent = match[1].length;
+    const body = [];
+    for (index += 1; index < lines.length; index += 1) {
+      const line = lines[index];
+      if (line.trim() !== "" && line.length - line.trimStart().length <= indent) {
+        index -= 1;
+        break;
+      }
+      body.push(line);
+    }
+    scripts.push(body.join("\n"));
+  }
+  return scripts;
+}
+
+const jobs = jobsOf(workflow);
+const job = (name) => {
+  const lines = jobs.get(name);
+  expect(lines, `the job ${name}`).toBeDefined();
+  return lines;
+};
+const allSteps = [...jobs.entries()].flatMap(([name, lines]) =>
+  stepsOf(lines).map((step) => ({ job: name, step })),
+);
+
+describe("the job sign", () => {
+  const sign = job("sign");
+  const text = sign.join("\n");
+
+  test("only one step names a secret of the key, and it is the key step of sign", () => {
+    const withKey = allSteps.filter(({ step }) => /secrets\.TAURI_SIGNING_/.test(step));
+    expect(withKey.map(({ job: name, step }) => `${name}: ${nameOf(step)}`)).toEqual([
+      "sign: Sign the three update files",
+    ]);
+    const lines = withKey[0].step.split("\n").filter((line) => line.includes("secrets."));
+    expect(lines.map((line) => line.trim())).toEqual([
+      "TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}",
+      "TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}",
+    ]);
+  });
+
+  test("no permission, the environment release-signing, and only for a draft from a tag v*", () => {
+    expect(sign).toContain("    permissions: {}");
+    expect(sign).toContain("    environment: release-signing");
+    const condition = /^ {4}if: >-\n((?: {6}.*\n)+)/m.exec(`${text}\n`)?.[1] ?? "";
+    expect(condition).toContain("needs.version.outputs.sign == 'true'");
+    expect(condition).toContain("inputs.draft_release");
+    expect(condition).toContain("startsWith(github.ref, 'refs/tags/v')");
+  });
+
+  test("no checkout, no npm, no cargo, and no other secret", () => {
+    for (const forbidden of [
+      /actions\/checkout/,
+      /setup-node/,
+      /pnpm/,
+      /\bnpm\b/,
+      /\bnpx\b/,
+      /\bcargo (?!-)/,
+      /\bcargo$/m,
+      /rustup/,
+    ]) {
+      expect(text).not.toMatch(forbidden);
+    }
+    const secrets = text.match(/secrets\.\w+/g) ?? [];
+    expect([...new Set(secrets)].sort()).toEqual([
+      "secrets.TAURI_SIGNING_PRIVATE_KEY",
+      "secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD",
+    ]);
+  });
+
+  test("the key step runs the checked CLI by its absolute path with only the key variables", () => {
+    const step = stepsOf(sign).find((one) => nameOf(one) === "Sign the three update files");
+    const [script] = runScripts(step);
+    expect(script).toContain('tool="$RUNNER_TEMP/cargo-tauri/cargo-tauri"');
+    expect(script).toMatch(
+      /\/usr\/bin\/env -i \\\n\s+TAURI_SIGNING_PRIVATE_KEY="\$TAURI_SIGNING_PRIVATE_KEY" \\\n\s+TAURI_SIGNING_PRIVATE_KEY_PASSWORD="\$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" \\\n\s+"\$tool" signer sign --app-version "\$VERSION" "\$file" > \/dev\/null/,
+    );
+    expect(script).toMatch(/-z "\$TAURI_SIGNING_PRIVATE_KEY"/);
+    expect(script).toMatch(/-z "\$TAURI_SIGNING_PRIVATE_KEY_PASSWORD"/);
+    expect(script).not.toMatch(/set -x|printenv|\benv\s*$|echo "\$TAURI/m);
+  });
+
+  test("the Tauri CLI is the file of the design, checked by its SHA-256", () => {
+    const hash =
+      /`cargo-tauri-x86_64-unknown-linux-gnu\.tgz` of the release `tauri-cli-v2\.13\.0` and checks its SHA-256 \(`([0-9a-f]{64})`/.exec(
+        design,
+      )?.[1];
+    expect(hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(text).toContain(`CARGO_TAURI_SHA256: ${hash}`);
+    expect(text).toContain(
+      "CARGO_TAURI_URL: https://github.com/tauri-apps/tauri/releases/download/tauri-cli-v2.13.0/cargo-tauri-x86_64-unknown-linux-gnu.tgz",
+    );
+    expect(text).toContain("sha256sum --check --strict -");
+  });
+
+  test("no step before the key step writes to GITHUB_PATH or GITHUB_ENV", () => {
+    expect(text).not.toMatch(/GITHUB_PATH|GITHUB_ENV/);
+    expect(job("sign_proof").join("\n")).not.toMatch(/GITHUB_PATH|GITHUB_ENV/);
+  });
+
+  test("each action of sign and sign_proof is pinned by its commit hash", () => {
+    for (const name of ["sign", "sign_proof"]) {
+      const uses = job(name).filter((line) => /^\s+(?:- )?uses: /.test(line));
+      expect(uses.length).toBeGreaterThan(0);
+      for (const line of uses) {
+        expect(line).toMatch(
+          /uses: actions\/(download|upload)-artifact@[0-9a-f]{40} # v\d+\.\d+\.\d+$/,
+        );
+      }
+    }
+  });
+});
+
+describe("the job sign_proof", () => {
+  const proof = job("sign_proof");
+
+  test("no environment, no secret, no permission, and never with a draft or from a tag", () => {
+    const text = proof.join("\n");
+    expect(text).not.toMatch(/environment:|secrets\./);
+    expect(proof).toContain("    permissions: {}");
+    expect(text).toContain("inputs.signing_proof && !inputs.draft_release");
+    expect(text).toContain("!startsWith(github.ref, 'refs/tags/')");
+  });
+
+  test("has the steps of sign, with a throwaway key in place of the secrets", () => {
+    const placeholder = (step) =>
+      step.replace(
+        /^( +TAURI_SIGNING_PRIVATE_KEY(?:_PASSWORD)?: )\$\{\{ .* \}\}$/gm,
+        "$1<the key>",
+      );
+    const sign = stepsOf(job("sign")).map(placeholder);
+    const proofSteps = stepsOf(proof)
+      .filter((step) => nameOf(step) !== "Make a throwaway key")
+      .map(placeholder);
+    expect(proofSteps).toEqual(sign);
+    const key = stepsOf(proof).find((step) => nameOf(step) === "Sign the three update files");
+    expect(key).toContain("TAURI_SIGNING_PRIVATE_KEY: ${{ steps.throwaway.outputs.key }}");
+    expect(key).toContain(
+      "TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ steps.throwaway.outputs.password }}",
+    );
+  });
+
+  test("masks the throwaway key and its password", () => {
+    const step = stepsOf(proof).find((one) => nameOf(one) === "Make a throwaway key");
+    const [script] = runScripts(step);
+    expect(script).toContain('echo "::add-mask::$password"');
+    expect(script).toContain('echo "::add-mask::$key"');
+    expect(script.indexOf('::add-mask::$key"')).toBeLessThan(script.indexOf('echo "key=$key"'));
+  });
+});
+
+describe("the whole workflow", () => {
+  test("each action is pinned by its commit hash", () => {
+    const uses = workflow.split("\n").filter((line) => /^\s+(?:- )?uses: /.test(line));
+    expect(uses.length).toBeGreaterThan(0);
+    for (const line of uses) {
+      expect(line).toMatch(/uses: [\w.-]+\/[\w.-]+@[0-9a-f]{40} # v\d+(\.\d+)*$/);
+    }
+  });
+
+  test("no run script has ${{ }}: each value goes through env", () => {
+    for (const script of runScripts(workflow)) {
+      expect(script).not.toContain("${{");
+    }
+  });
+
+  test("attest and release need sign and verify when the job version says so", () => {
+    for (const name of ["attest", "release"]) {
+      const text = job(name).join("\n");
+      expect(text).toContain("needs.version.outputs.sign != 'true' ||");
+      expect(text).toContain(
+        "(needs.sign.result == 'success' && needs.verify.result == 'success')",
+      );
+      expect(text).toContain(
+        "(needs.sign.result != 'success' || needs.verify.result == 'success')",
+      );
+      expect(text).toContain("!cancelled()");
+    }
+    expect(job("release").join("\n")).toContain("needs.sign_proof.result == 'skipped'");
+  });
+
+  test("verify takes the throwaway public key only when sign did not pass", () => {
+    const text = job("verify").join("\n");
+    expect(text).toContain(
+      "PROOF: ${{ needs.sign.result != 'success' && needs.sign_proof.result == 'success' }}",
+    );
+    expect(text).not.toMatch(/secrets\./);
+  });
+});
+
+// A syntax check of each script with `bash -n`. Not on Windows: the `bash` of
+// the path there can be the stub of WSL.
+describe.runIf(process.platform !== "win32")("the scripts", () => {
+  test("each run script is valid bash", () => {
+    const scripts = runScripts(workflow);
+    expect(scripts.length).toBeGreaterThan(20);
+    for (const script of scripts) {
+      const result = spawnSync("bash", ["-n"], { input: script, encoding: "utf8" });
+      expect(result.status, `${result.stderr}\n${script}`).toBe(0);
+    }
+  });
+});
