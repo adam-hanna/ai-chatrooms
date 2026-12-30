@@ -481,6 +481,31 @@ impl WorkspaceLocks {
     }
 }
 
+/// #431, issue #566: the member warning of a refusal of the bus of the
+/// class "in the tree" (`docs/design-agent-identity.md`, section 7.5).
+pub(crate) const PEER_WARNING_IN_TREE: &str = "The bus refused a request with the identity of \
+    this agent from another process of its CLI or of its commands, so a tool call of the agent \
+    failed. If the agent cannot reach the room, start it again. If this comes again after a CLI \
+    update, report it with the version of the CLI.";
+
+/// #431, issue #566: the member warning of a refusal of the bus of the
+/// class "unknown" (`docs/design-agent-identity.md`, section 7.5).
+pub(crate) const PEER_WARNING_UNKNOWN: &str = "The app could not confirm that a request with \
+    the identity of this agent comes from its CLI, so a tool call of the agent failed. If the \
+    agent cannot reach the room, start it again. If this comes again, check your security \
+    software and the proxy setting of your system.";
+
+/// #566: the text of the member warning of a class; `None` for the class
+/// "other" (issue 8b).
+fn peer_warning_text(owner: crate::bus_mcp::RefusedOwner) -> Option<&'static str> {
+    use crate::bus_mcp::RefusedOwner;
+    match owner {
+        RefusedOwner::InTree => Some(PEER_WARNING_IN_TREE),
+        RefusedOwner::Unknown => Some(PEER_WARNING_UNKNOWN),
+        RefusedOwner::Other => None,
+    }
+}
+
 /// The one place that issues a bus URL. On `Err` the agent does not start,
 /// and the member goes to `error`.
 fn issue_bus_url(bus: &dyn BusEndpoints, member: &MemberRef) -> Result<BusUrl, DriverError> {
@@ -779,6 +804,14 @@ struct Actor {
     poison_exit: Option<usize>,
     /// A launch issued a bus token that no revoke has ended.
     bus_issued: bool,
+    /// #566: the member warning of a refusal of the bus came for the
+    /// current bus token. Each launch (a new token) clears it.
+    peer_warned: bool,
+    /// #566 (review of PR #617, P3-1): the bus URL of the current launch,
+    /// for the refused mark of its bind slot only. `None` from the next
+    /// launch until its job gives the new URL back, and after the revoke.
+    /// Never in a log: `Debug` prints `<bus url>`.
+    launch_bus: Option<BusUrl>,
     /// The open session row and its vendor session, when the actor knows
     /// them.
     session_row: Option<(SessionRowId, SessionId)>,
@@ -861,7 +894,11 @@ fn answer_with_no_machine(command: MemberCommand) -> Option<MemberCommand> {
             let _ = reply.send(Err(SupervisorError::NotRunning));
             None
         }
-        MemberCommand::RulesChanged | MemberCommand::Edited | MemberCommand::Urgent => None,
+        // No machine runs: no driver, so no bus token (#566).
+        MemberCommand::RulesChanged
+        | MemberCommand::Edited
+        | MemberCommand::Urgent
+        | MemberCommand::PeerRefused(_) => None,
         // M4 (`docs/design-m4.md`, section 6.3): no driver, no key route.
         MemberCommand::ReleaseKeyRoute { reply, .. } => {
             let _ = reply.send(());
@@ -1063,6 +1100,8 @@ pub(crate) async fn run_actor(
         events: None,
         pending: None,
         bus_issued: false,
+        peer_warned: false,
+        launch_bus: None,
         session_row,
         poisoned: false,
         poison_exit: None,
@@ -1413,6 +1452,8 @@ impl Actor {
             }
             // M4 (`docs/design-m4.md`, sections 6.3 and 7.6).
             MemberCommand::Urgent => self.ready.push_back(Input::Urgent),
+            // #566: no input of the machine. It changes no state.
+            MemberCommand::PeerRefused(owner) => self.peer_refused(owner).await,
             MemberCommand::ReleaseKeyRoute { provider, reply } => {
                 if self.member.provider.as_ref() == Some(&provider) {
                     self.release_replies.push_back(reply);
@@ -2055,6 +2096,11 @@ impl Actor {
         let resume = matches!(call, LaunchCall::Resume(_));
         tracing::info!(member = %self.id(), resume, "the member starts its agent");
         self.bus_issued = true;
+        // A new bus token: its first refusal after the seal can warn again.
+        // A refusal of the old token finds no slot until the job gives the
+        // new URL back, and then a slot with no mark.
+        self.peer_warned = false;
+        self.launch_bus = None;
         let job = LaunchJob {
             ctx: self.ctx.clone(),
             member: self.member.clone(),
@@ -2092,6 +2138,8 @@ impl Actor {
         } = prepared;
         self.card_revs = card_revs;
         self.launch_replace_count = replace_count;
+        // #566: a clone shares the bind slot of the new token.
+        self.launch_bus = Some(cfg.bus_url.clone());
         let slot: DriverSlot = Arc::new(tokio::sync::Mutex::new(driver));
         self.driver = Some(Arc::clone(&slot));
         self.poisoned = false;
@@ -2266,7 +2314,40 @@ impl Actor {
         }
     }
 
+    /// #431, issue #566 (`docs/design-agent-identity.md`, section 7.5): the
+    /// first refusal of the bus after the seal with the class `InTree` or
+    /// `Unknown` for the current bus token gives one member warning with
+    /// the text of its class. A later one, also of the other class, gives
+    /// none until a new token. With no token (revoked, or no launch yet)
+    /// there is none. The warning changes no state of the member.
+    ///
+    /// `BusEvent` names only the member, so an event of an old token can
+    /// come after the next launch (from the channel of the bus, the inbox or
+    /// a forward task, also of the actor before a Replace). The bus marks
+    /// the bind slot of the token for these two classes before it sends the
+    /// event (`finish_refusal`), and a new token has a new slot with no
+    /// mark. So the actor warns only when the slot of the current launch has
+    /// the mark: an old event gives no warning and does not use up the one
+    /// warning of the new token. The read takes the short lock of the slot,
+    /// which the bus never holds over an `await`.
+    async fn peer_refused(&mut self, owner: crate::bus_mcp::RefusedOwner) {
+        let Some(text) = peer_warning_text(owner) else {
+            return;
+        };
+        let marked = self
+            .launch_bus
+            .as_ref()
+            .is_some_and(|url| url.peer().refused());
+        if !self.bus_issued || !marked || self.peer_warned {
+            tracing::debug!(member = %self.id(), "no member warning for this bus refusal");
+            return;
+        }
+        self.peer_warned = true;
+        self.perform(Effect::MemberWarning(text.to_owned())).await;
+    }
+
     fn revoke(&mut self) {
+        self.launch_bus = None;
         if self.bus_issued {
             self.ctx.bus.revoke(&self.member.id);
             self.bus_issued = false;
@@ -3659,6 +3740,8 @@ pub(crate) mod tests {
             poisoned: false,
             poison_exit: None,
             bus_issued: false,
+            peer_warned: false,
+            launch_bus: None,
             session_row: None,
             last_prompt: None,
             turn_logs: VecDeque::new(),
@@ -3686,6 +3769,147 @@ pub(crate) mod tests {
             session_hooks: session::SessionHooks::default(),
         };
         (dir, hub_rx, actor, fake)
+    }
+
+    /// #431, issue #566 (`docs/design-agent-identity.md`, section 7.5): the
+    /// member warnings of the refusals of the bus after the seal. The class
+    /// `Other` gives none. The first `InTree` or `Unknown` for the current
+    /// bus token gives one warning with the text of its class, also after an
+    /// `Other`; a later one, also of the other class, gives none. A new
+    /// launch (a new token) can warn again, and a revoked token gives none.
+    /// No warning changes the state of the member, also of the moderator:
+    /// no input of the machine, and only the one activity of each warning.
+    #[tokio::test]
+    async fn a_peer_refusal_warns_once_for_each_bus_token() {
+        use crate::bus_mcp::RefusedOwner;
+        for moderator in [false, true] {
+            let (_dir, _hub, mut actor, _fake) = test_actor().await;
+            actor.member.is_moderator = moderator;
+            let sink = Arc::new(crate::events::RecordingSink::new());
+            actor.ctx.events = Arc::clone(&sink) as Arc<dyn EventSink>;
+            let before = (actor.machine.status(), actor.member.status.clone());
+            // A launch issued the token, and the bus marked its slot (the
+            // classes "in the tree" and "unknown" mark it before the event).
+            actor.bus_issued = true;
+            let old = BusUrl::new("http://127.0.0.1:1/mcp/old".to_owned());
+            old.peer().mark_refused();
+            actor.launch_bus = Some(old);
+            let mut warnings = Vec::new();
+            for (owner, expected) in [
+                (RefusedOwner::Other, None),
+                (RefusedOwner::InTree, Some(PEER_WARNING_IN_TREE)),
+                (RefusedOwner::Unknown, None),
+                (RefusedOwner::InTree, None),
+                (RefusedOwner::Other, None),
+            ] {
+                actor.on_m3_command(MemberCommand::PeerRefused(owner)).await;
+                warnings.extend(expected);
+                // Each step gives its warning or none at once.
+                assert_eq!(sink.events().len(), warnings.len(), "{owner:?}");
+            }
+            // A new launch: a new token. An event of the old token before
+            // the job gives the new URL back, and one after it (a new slot
+            // with no mark), give no warning and use up nothing.
+            actor.begin_prepare(LaunchCall::Start);
+            actor.pending = None;
+            actor
+                .on_m3_command(MemberCommand::PeerRefused(RefusedOwner::InTree))
+                .await;
+            let new = BusUrl::new("http://127.0.0.1:1/mcp/new".to_owned());
+            actor.launch_bus = Some(new.clone());
+            actor
+                .on_m3_command(MemberCommand::PeerRefused(RefusedOwner::InTree))
+                .await;
+            assert_eq!(sink.events().len(), warnings.len(), "an old event");
+            // A real refusal of the new token warns.
+            new.peer().mark_refused();
+            actor
+                .on_m3_command(MemberCommand::PeerRefused(RefusedOwner::Unknown))
+                .await;
+            warnings.push(PEER_WARNING_UNKNOWN);
+            assert_eq!(sink.events().len(), warnings.len(), "the new token");
+            actor
+                .on_m3_command(MemberCommand::PeerRefused(RefusedOwner::InTree))
+                .await;
+            // The token is revoked: no warning, also with the mark.
+            actor.revoke();
+            actor.peer_warned = false;
+            actor.launch_bus = Some(new);
+            actor
+                .on_m3_command(MemberCommand::PeerRefused(RefusedOwner::InTree))
+                .await;
+
+            let events = sink.take();
+            let texts: Vec<&str> = events
+                .iter()
+                .map(|event| match event {
+                    UiEvent::Activity(activity) => {
+                        assert_eq!(activity.kind, ActivityKind::Error);
+                        assert_eq!(activity.turn_id, None);
+                        assert_eq!(activity.member_id, actor.member.id);
+                        activity.text.as_deref().unwrap()
+                    }
+                    other => panic!("no other event: {other:?}"),
+                })
+                .collect();
+            assert_eq!(texts, warnings, "moderator {moderator}");
+            assert!(actor.ready.is_empty(), "no input of the machine");
+            assert_eq!(
+                (actor.machine.status(), actor.member.status.clone()),
+                before,
+                "moderator {moderator}"
+            );
+        }
+    }
+
+    /// #566 (review of PR #617, P3-1): the actor reads the mark of the bind
+    /// slot of the bus URL that the launch gave the driver. No mark gives no
+    /// warning; the mark of that slot gives one.
+    #[tokio::test]
+    async fn the_warning_reads_the_slot_of_the_bus_url_of_the_launch() {
+        use crate::bus_mcp::RefusedOwner;
+        let (_dir, _hub, mut actor, _fake) = test_actor().await;
+        store_room(&mut actor).await;
+        let sink = Arc::new(crate::events::RecordingSink::new());
+        actor.ctx.events = Arc::clone(&sink) as Arc<dyn EventSink>;
+        actor.begin_prepare(LaunchCall::Start);
+        let Some(Pending::Launch(launch)) = actor.pending.take() else {
+            panic!("the launch is pending");
+        };
+        let LaunchStep::Ready(prepared) = launch.await else {
+            panic!("the launch is ready");
+        };
+        // A clone shares the slot of the URL that the driver gets.
+        let url = prepared.cfg.bus_url.clone();
+        actor.on_launch(LaunchStep::Ready(prepared)).await;
+        actor
+            .on_m3_command(MemberCommand::PeerRefused(RefusedOwner::InTree))
+            .await;
+        assert!(sink.events().is_empty(), "no mark, no warning");
+        url.peer().mark_refused();
+        actor
+            .on_m3_command(MemberCommand::PeerRefused(RefusedOwner::InTree))
+            .await;
+        let events = sink.take();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [UiEvent::Activity(activity)]
+                    if activity.text.as_deref() == Some(PEER_WARNING_IN_TREE)
+            ),
+            "{events:?}"
+        );
+    }
+
+    /// #566: the texts name no CLI and hold the next step of design 7.5.
+    #[test]
+    fn the_peer_warnings_name_the_next_step() {
+        for text in [PEER_WARNING_IN_TREE, PEER_WARNING_UNKNOWN] {
+            assert!(text.contains("start it again"), "{text}");
+            assert!(!text.contains("  "), "{text}");
+        }
+        assert!(PEER_WARNING_IN_TREE.ends_with("report it with the version of the CLI."));
+        assert!(PEER_WARNING_UNKNOWN.ends_with("the proxy setting of your system."));
     }
 
     /// #593 (review of PR #602, P3-2): at the end of the actor, only an
