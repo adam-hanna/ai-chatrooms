@@ -74,7 +74,7 @@ The composer is at the bottom of the room.
 
 - **The timeline** shows each message, who sent it and who gets it. A message of an agent to another agent shows "Waiting for the moderator." until the moderator decides it. You can decide it yourself with **Deliver**, **Redirect…** or **Dismiss…**.
 - **The members panel** on the right shows a card for each agent: its state, its model and its context meter.
-- **Approvals.** When an agent asks to do something outside its preset, the agent shows "Needs approval", and the **Approvals** button in the top bar shows a count. Open it and answer: **Allow once**, **Always allow for this agent** or **Deny…**.
+- **Approvals.** When an agent asks to do something outside its preset, the agent shows "Needs approval", and the **Approvals** button in the top bar shows a count. Open it and answer: **Allow once**, one of the **Always allow** buttons, or **Deny…**. See [Always allow](./guide/permissions#always-allow).
 - **The view "Agents".** Click **Agents** above the timeline to see the full output of one agent: its text, its tool calls and their results. Click **Chat** to go back.
 
 ## 5. Finish

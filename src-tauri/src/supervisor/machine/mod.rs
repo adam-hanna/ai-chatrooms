@@ -10306,6 +10306,13 @@ mod tests {
                 }
             }
 
+            /// #547: the open row of the store is the row of the session
+            /// that the machine has open. Only then can `EndSessionWithNote`
+            /// write (the actor gives `NotFound` else).
+            fn handoff_row_open(&self) -> bool {
+                self.store_row.is_some() && self.store_row == self.store_session
+            }
+
             /// #286: the handoff note is in the store and no new session
             /// completed its first turn.
             fn note_owed(&self) -> bool {
@@ -10334,7 +10341,7 @@ mod tests {
                     self.status_route,
                     self.m
                 );
-                if self.pending == Some(Pending::EndHandoff) && commit {
+                if self.pending == Some(Pending::EndHandoff) && commit && self.handoff_row_open() {
                     self.store_row = None;
                     self.ended_note = self.pending_note.take();
                     // #311: a new handoff note is in the store.
@@ -10734,7 +10741,11 @@ mod tests {
                         Input::Resumed(Ok(())) => self.driver_ready = true,
                         // #279: one write ended the old row with the note.
                         Input::HandoffEnded(Ok(())) => {
-                            self.store_session = None;
+                            // The actor: the owed mark of the session ends
+                            // with its row. A failed write keeps it (#547).
+                            if let Some(vendor) = self.store_session.take() {
+                                self.ready_owed.remove(&vendor);
+                            }
                             self.store_row = None;
                             self.ended_note = self.pending_note.take();
                             // #311: a new handoff note is in the store.
@@ -11690,7 +11701,8 @@ mod tests {
                     }
                     Effect::EndSessionWithNote { vendor, note } => {
                         assert_eq!(Some(vendor), self.store_session.as_ref());
-                        self.ready_owed.remove(vendor);
+                        // The actor forgets the owed mark only when the
+                        // write succeeds (`HandoffEnded(Ok)`, issue #547).
                         self.pending = Some(Pending::EndHandoff);
                         self.pending_note = Some(note.clone());
                     }
@@ -12394,7 +12406,14 @@ mod tests {
                         }
                         self.give(Input::CompactDone(Ok(())));
                     }
-                    Some(Pending::EndHandoff) => self.give(Input::HandoffEnded(Ok(()))),
+                    // The store writes the note only into the open row of
+                    // the session (`end_session_with_note`); else `NotFound`.
+                    Some(Pending::EndHandoff) if self.handoff_row_open() => {
+                        self.give(Input::HandoffEnded(Ok(())));
+                    }
+                    Some(Pending::EndHandoff) => self.give(Input::HandoffEnded(Err(
+                        StoreError::NotFound("no open row".to_owned()),
+                    ))),
                     Some(Pending::Apply) => self.give(Input::Applied(Ok(()))),
                     None => {}
                 }
@@ -12537,6 +12556,60 @@ mod tests {
             for turn in &world.begun {
                 assert!(world.ended.contains(turn), "{turn} did not end");
             }
+        }
+
+        /// Issue #547: the shrunk case of
+        /// `a_good_driver_brings_the_member_back_to_idle` (one case in
+        /// 200 000). The setup: a handoff note of an earlier core, no open
+        /// row, the policy Restart and no `compact`. The events:
+        ///
+        /// 1. The session writes fail. The new session of the handoff starts,
+        ///    and its first turn begins: its `OpenSession` fails and waits
+        ///    for its retry.
+        /// 2. The human asks for a compaction; with no `compact` it is a
+        ///    restart, and it waits.
+        /// 3. The first turn completes: `MarkReady` finds no open row, so the
+        ///    actor owes the mark. The restart runs its handoff turn.
+        /// 4. The handoff turn completes: `EndSessionWithNote`. With no open
+        ///    row the write fails, and the session stays (section 8.6).
+        /// 5. The retry of `OpenSession` succeeds.
+        ///
+        /// Before the fix the actor forgot the owed mark at step 4 also when
+        /// the write failed. The row then opened not ready, so the next start
+        /// of the app sent the old handoff note again as a first turn.
+        #[test]
+        fn a_failed_write_of_a_handoff_note_keeps_the_owed_mark() {
+            let mut world = World::with(false, Setup(73));
+            world.give(Input::Begin);
+            // The actions as `action % 31`.
+            for (action, choice) in [
+                (7, 0),
+                (0, 0),
+                (0, 0),
+                (17, 0),
+                (4, 0),
+                (0, 0),
+                (4, 0),
+                (0, 0),
+                (11, 108),
+                (23, 0),
+                (12, 44),
+                (7, 0),
+                (4, 62),
+                (11, 3),
+                (7, 0),
+                (7, 0),
+                (6, 0),
+            ] {
+                world.act(action, choice);
+            }
+            world.settle(&[]);
+            assert_eq!(world.m.state(), MemberState::Idle);
+            // The row of the session is open and ready: no note waits.
+            assert_eq!(world.store_row.as_ref(), world.m.open_session());
+            assert!(world.store_ready);
+            assert!(!world.note_owed(), "the handoff note waits: {:?}", world.m);
+            world.finish();
         }
 
         /// #286: the count of cases of each machine property. A case takes
