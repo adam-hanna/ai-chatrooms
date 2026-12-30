@@ -13,6 +13,7 @@ use tauri::State;
 
 use super::support::{ready, store_error};
 use crate::error::{CommandError, ErrorKind};
+use crate::events::DataPart;
 use crate::model::RepoTrustInfo;
 use crate::state::{Core, CoreState};
 use crate::worktree::trust::{scan_down, trust_root};
@@ -89,6 +90,7 @@ pub async fn set_repo_trust_with(
         .set_repo_trust(root, trusted)
         .await
         .map_err(|error| store_error(COMMAND, error))?;
+    core.data_changed(DataPart::RepoTrust);
     tracing::info!(
         command = COMMAND,
         trusted,

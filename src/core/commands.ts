@@ -17,6 +17,8 @@ import type { DataInfo } from "../bindings/DataInfo";
 import type { DecisionDraft } from "../bindings/DecisionDraft";
 import type { ExportFormat } from "../bindings/ExportFormat";
 import type { ExportReceipt } from "../bindings/ExportReceipt";
+import type { FolderPage } from "../bindings/FolderPage";
+import type { FolderQuery } from "../bindings/FolderQuery";
 import type { MemberId } from "../bindings/MemberId";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageDraft } from "../bindings/MessageDraft";
@@ -30,6 +32,8 @@ import type { PostReceipt } from "../bindings/PostReceipt";
 import type { ProviderId } from "../bindings/ProviderId";
 import type { ProviderSettings } from "../bindings/ProviderSettings";
 import type { ProviderStatus } from "../bindings/ProviderStatus";
+import type { RemoteAccessChange } from "../bindings/RemoteAccessChange";
+import type { RemoteAccessView } from "../bindings/RemoteAccessView";
 import type { RepoInfo } from "../bindings/RepoInfo";
 import type { RepoTrustInfo } from "../bindings/RepoTrustInfo";
 import type { RoomAction } from "../bindings/RoomAction";
@@ -61,6 +65,8 @@ export const COMMANDS = {
   answerApproval: "answer_approval",
   answerClose: "answer_close",
   appInfo: "app_info",
+  beginPairing: "begin_pairing",
+  cancelPairing: "cancel_pairing",
   cancelUpdate: "cancel_update",
   checkForUpdate: "check_for_update",
   chooseCliPath: "choose_cli_path",
@@ -84,6 +90,7 @@ export const COMMANDS = {
   getMemberSettings: "get_member_settings",
   getNotificationSettings: "get_notification_settings",
   getProviderSettings: "get_provider_settings",
+  getRemoteAccess: "get_remote_access",
   getRepoTrust: "get_repo_trust",
   getRoom: "get_room",
   getRoomDefaults: "get_room_defaults",
@@ -92,6 +99,7 @@ export const COMMANDS = {
   inspectRepo: "inspect_repo",
   listApprovalRules: "list_approval_rules",
   listApprovals: "list_approvals",
+  listFolders: "list_folders",
   listModels: "list_models",
   listProviders: "list_providers",
   listRooms: "list_rooms",
@@ -110,6 +118,7 @@ export const COMMANDS = {
   retryMember: "retry_member",
   revealDataDir: "reveal_data_dir",
   revokeApprovalRule: "revoke_approval_rule",
+  revokePhone: "revoke_phone",
   roomTemplate: "room_template",
   saveTemplate: "save_template",
   sendOpenPart: "send_open_part",
@@ -119,6 +128,7 @@ export const COMMANDS = {
   setModerator: "set_moderator",
   setNotificationSettings: "set_notification_settings",
   setProviderSettings: "set_provider_settings",
+  setRemoteAccess: "set_remote_access",
   setRepoTrust: "set_repo_trust",
   setRoomDefaults: "set_room_defaults",
   setRoomFullAuto: "set_room_full_auto",
@@ -412,13 +422,23 @@ export function describeSession(
   return call<SessionOption>(COMMANDS.describeSession, { provider, sessionId });
 }
 
-/** Returns the last turns of a member before `beforeTurnId`, newest last. */
+/**
+ * Returns the last turns of a member before `beforeTurnId`, newest last.
+ * `resultPreviewBytes` (at most 16 KiB, the default) cuts each tool result of
+ * the page (docs/design-phone.md, section 6.5).
+ */
 export function readTranscript(
   memberId: MemberId,
   beforeTurnId: TurnId | null,
   limit: number | null,
+  resultPreviewBytes?: number,
 ): Promise<TranscriptTurn[]> {
-  return call<TranscriptTurn[]>(COMMANDS.readTranscript, { memberId, beforeTurnId, limit });
+  return call<TranscriptTurn[]>(COMMANDS.readTranscript, {
+    memberId,
+    beforeTurnId,
+    limit,
+    ...(resultPreviewBytes === undefined ? {} : { resultPreviewBytes }),
+  });
 }
 
 /** An agent and its room (docs/design-agent-view.md, section 4.1). */
@@ -428,14 +448,20 @@ export function getAgent(memberId: MemberId): Promise<AgentHeader> {
 
 /**
  * One turn of a member with only the rows with `idx > afterIdx` (each
- * row when `afterIdx` is `null`).
+ * row when `afterIdx` is `null`). `resultPreviewBytes` as in `readTranscript`.
  */
 export function readTurn(
   memberId: MemberId,
   turnId: TurnId,
   afterIdx: number | null,
+  resultPreviewBytes?: number,
 ): Promise<TranscriptTurn> {
-  return call<TranscriptTurn>(COMMANDS.readTurn, { memberId, turnId, afterIdx });
+  return call<TranscriptTurn>(COMMANDS.readTurn, {
+    memberId,
+    turnId,
+    afterIdx,
+    ...(resultPreviewBytes === undefined ? {} : { resultPreviewBytes }),
+  });
 }
 
 /**
@@ -626,4 +652,37 @@ export async function openReleasePage(): Promise<void> {
 /** The switch "Check for updates". */
 export async function setUpdateSettings(autoCheck: boolean): Promise<void> {
   await call<null>(COMMANDS.setUpdateSettings, { autoCheck });
+}
+
+// Remote access (docs/design-phone.md, sections 5.4 and 9.1). Each command is
+// desktop only. `remote://changed` gives each change of the state.
+
+/** Returns the state of remote access. Does not wait for the core. */
+export function getRemoteAccess(): Promise<RemoteAccessView> {
+  return call<RemoteAccessView>(COMMANDS.getRemoteAccess);
+}
+
+/** One change of the settings of remote access. Returns the new state. */
+export function setRemoteAccess(change: RemoteAccessChange): Promise<RemoteAccessView> {
+  return call<RemoteAccessView>(COMMANDS.setRemoteAccess, { change });
+}
+
+/** Starts a pairing: a new code for 5 minutes. */
+export function beginPairing(): Promise<RemoteAccessView> {
+  return call<RemoteAccessView>(COMMANDS.beginPairing);
+}
+
+/** Ends the live pairing. Call it when the page closes. */
+export function cancelPairing(): Promise<RemoteAccessView> {
+  return call<RemoteAccessView>(COMMANDS.cancelPairing);
+}
+
+/** Removes a paired phone by its short key. */
+export function revokePhone(key: string): Promise<RemoteAccessView> {
+  return call<RemoteAccessView>(COMMANDS.revokePhone, { key });
+}
+
+/** The folders of a folder, or the roots (docs/design-phone.md, section 15). */
+export function listFolders(query: FolderQuery): Promise<FolderPage> {
+  return call<FolderPage>(COMMANDS.listFolders, { query });
 }

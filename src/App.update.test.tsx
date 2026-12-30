@@ -1,0 +1,169 @@
+// The updater in the shell (docs/design-updater.md, section 9.1): the state
+// of the core reaches the sidebar line, the dialog, the line after a
+// restart, the settings group and the page of `Installing`. The calls go to
+// the update API that the app gets.
+
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import { App } from "./App";
+import type { UpdateStatus } from "./bindings/UpdateStatus";
+import type { UpdateApi } from "./features/update/api";
+import { FakeCore, INFO, UPDATE_STATUS } from "./state/fakeCore";
+import { flushPromises, provider } from "./state/testing";
+import { failOnConsoleErrors, settle } from "./state/testingDom";
+
+failOnConsoleErrors();
+
+afterEach(async () => {
+  cleanup();
+  await flushPromises();
+});
+
+const OFFERED: UpdateStatus = {
+  ...UPDATE_STATUS,
+  configured: true,
+  currentVersion: "1.2.3",
+  offer: {
+    version: "1.3.0",
+    date: null,
+    notes: null,
+    action: { kind: "install" },
+    skipped: false,
+    path: null,
+  },
+};
+
+function fakeApi() {
+  const done = () => Promise.resolve();
+  return {
+    checkForUpdate: vi.fn<UpdateApi["checkForUpdate"]>(done),
+    startUpdate: vi.fn<UpdateApi["startUpdate"]>(done),
+    confirmUpdate: vi.fn<UpdateApi["confirmUpdate"]>(done),
+    cancelUpdate: vi.fn<UpdateApi["cancelUpdate"]>(done),
+    skipUpdate: vi.fn<UpdateApi["skipUpdate"]>(done),
+    dismissUpdateResult: vi.fn<UpdateApi["dismissUpdateResult"]>(done),
+    openReleasePage: vi.fn<UpdateApi["openReleasePage"]>(done),
+    setUpdateSettings: vi.fn<UpdateApi["setUpdateSettings"]>(done),
+  };
+}
+
+async function start(): Promise<{ core: FakeCore; api: ReturnType<typeof fakeApi> }> {
+  const core = new FakeCore();
+  const api = fakeApi();
+  render(<App api={core.api} updateApi={api} />);
+  await settle(() => core.listen());
+  await settle(() => {
+    core.resolve("appInfo", INFO);
+    core.resolve("listProviders", [provider("a")]);
+    core.resolve("listRooms", []);
+  });
+  return { core, api };
+}
+
+async function changed(core: FakeCore, status: UpdateStatus): Promise<void> {
+  await settle(() => core.emit({ name: "update://changed", payload: status }));
+}
+
+/** The column of the sidebar: the list of rooms, and below it the line of the updater. */
+function sidebar(): HTMLElement {
+  const column = screen.getByRole("navigation", { name: "Rooms" }).parentElement;
+  if (column === null) throw new Error("no sidebar column");
+  return column;
+}
+
+describe("the updater in the app", () => {
+  test("an offer shows the sidebar line, and the line opens the dialog", async () => {
+    const { core, api } = await start();
+    expect(within(sidebar()).queryByRole("button", { name: /is available/ })).toBeNull();
+    await changed(core, OFFERED);
+    const line = within(sidebar()).getByRole("button", { name: "Version 1.3.0 is available" });
+    // The line is outside the scrolling list of rooms (section 9.1).
+    expect(screen.getByRole("navigation", { name: "Rooms" }).contains(line)).toBe(false);
+    fireEvent.click(line);
+    const dialog = screen.getByRole("dialog");
+    expect(within(dialog).getByRole("heading", { name: "Version 1.3.0" })).toBeTruthy();
+    await settle(() =>
+      fireEvent.click(within(dialog).getByRole("button", { name: "Update and restart" })),
+    );
+    expect(api.startUpdate).toHaveBeenCalledTimes(1);
+    // The core gives the progress: the dialog and the line show it.
+    await changed(core, {
+      ...OFFERED,
+      phase: { kind: "downloading", done: 5_000_000, total: 10_000_000 },
+    });
+    expect(within(screen.getByRole("dialog")).getByText("Downloading 5 of 10 MB")).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(within(sidebar()).getByRole("button", { name: "Downloading 5 of 10 MB" })).toBeTruthy();
+  });
+
+  test("the end of the download opens the dialog by itself", async () => {
+    const { core } = await start();
+    await changed(core, { ...OFFERED, phase: { kind: "downloading", done: 1, total: 2 } });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await changed(core, { ...OFFERED, phase: { kind: "confirm", working: [] } });
+    const dialog = screen.getByRole("dialog");
+    expect(
+      within(dialog).getByText("The update is ready. The app restarts to install it."),
+    ).toBeTruthy();
+  });
+
+  test("the dialog that opens by itself never puts the focus on a restart button", async () => {
+    const { core } = await start();
+    const working = [{ room: "billing", member: "impl", state: "running" as const }];
+    for (const [list, expected] of [
+      [[], "Later"],
+      [working, "Version 1.3.0"],
+    ] as const) {
+      // The user types in a field of the window.
+      const field = document.createElement("textarea");
+      document.body.appendChild(field);
+      field.focus();
+      await changed(core, { ...OFFERED, phase: { kind: "downloading", done: 1, total: 2 } });
+      await changed(core, { ...OFFERED, phase: { kind: "confirm", working: [...list] } });
+      const dialog = screen.getByRole("dialog");
+      const focused = document.activeElement;
+      expect(dialog.contains(focused)).toBe(true);
+      expect(focused?.textContent).toBe(expected);
+      expect(focused?.textContent).not.toMatch(/Restart/);
+      fireEvent.keyDown(dialog, { key: "Escape" });
+      await changed(core, OFFERED);
+      field.remove();
+    }
+  });
+
+  test("Installing covers the window: no sidebar, no header, no button", async () => {
+    const { core } = await start();
+    await changed(core, { ...OFFERED, phase: { kind: "installing" } });
+    expect(screen.getByText("Installing. The app restarts by itself.")).toBeTruthy();
+    expect(screen.queryByRole("navigation")).toBeNull();
+    expect(screen.queryAllByRole("button")).toHaveLength(0);
+  });
+
+  test("the line after a restart, and Close", async () => {
+    const { core, api } = await start();
+    await changed(core, {
+      ...OFFERED,
+      lastInstall: { kind: "updated", from: "1.2.2", to: "1.2.3" },
+    });
+    const line = screen.getByRole("status");
+    expect(line.textContent).toContain("Updated to 1.2.3");
+    await settle(() => fireEvent.click(within(line).getByRole("button", { name: "Close" })));
+    expect(api.dismissUpdateResult).toHaveBeenCalledTimes(1);
+  });
+
+  test("the settings page has the group Updates with the state of the core", async () => {
+    const { core, api } = await start();
+    await changed(core, OFFERED);
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Settings" })));
+    const group = screen.getByRole("group", { name: "Updates" });
+    await settle(() =>
+      fireEvent.click(within(group).getByRole("checkbox", { name: "Check for updates" })),
+    );
+    expect(api.setUpdateSettings).toHaveBeenCalledWith(false);
+    fireEvent.click(within(group).getByRole("button", { name: "Show update" }));
+    expect(
+      within(screen.getByRole("dialog")).getByRole("heading", { name: "Version 1.3.0" }),
+    ).toBeTruthy();
+  });
+});

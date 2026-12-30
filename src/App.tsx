@@ -3,13 +3,24 @@ import type { AgentDefaults } from "./bindings/AgentDefaults";
 import type { MemberView } from "./bindings/MemberView";
 import type { NewRoom } from "./bindings/NewRoom";
 import type { RoomSettings } from "./bindings/RoomSettings";
+import { COMMANDS } from "./core/commands";
 import { errorText } from "./core/coreText";
 import type { CoreError } from "./core/errors";
+import { platform } from "./core/platform";
 import type { AgentViewApi } from "./features/agentView/controller";
 import { ApprovalsTray } from "./features/approvals/ApprovalsTray";
 import { type RoomCalls, RoomView } from "./features/room/RoomView";
 import { SettingsPage, type SettingsPageProps } from "./features/settings/SettingsPage";
 import { Sidebar } from "./features/sidebar/Sidebar";
+import { type UpdateApi, updateApi } from "./features/update/api";
+import { currentFacts } from "./features/update/facts";
+import { UpdateDialog } from "./features/update/UpdateDialog";
+import {
+  UpdateCover,
+  UpdateResultLine,
+  UpdateSidebarLine,
+  useUpdateDialog,
+} from "./features/update/UpdateParts";
 import { Wizard, type WizardProps } from "./features/wizard/Wizard";
 import type { CoreActions, CoreApi } from "./state/controller";
 import type { UiState } from "./state/reducer";
@@ -23,10 +34,24 @@ import "./App.css";
  *
  * M3 (docs/design-m3.md, section 13.4): the header holds the approvals tray
  * (the open requests of each room) and the Settings button.
+ *
+ * The updater (docs/design-updater.md, section 9.1): the line at the bottom
+ * of the sidebar, the dialog "Update", the line after a restart, the group
+ * "Updates" of the settings, and the page that covers the window during
+ * `Installing` and in `Broken`. Only the desktop window shows them: each
+ * update command is desktop only (section 4.2).
  */
-export function App(props: { api?: CoreApi; agentApi?: AgentViewApi }): JSX.Element {
+export function App(props: {
+  api?: CoreApi;
+  agentApi?: AgentViewApi;
+  updateApi?: UpdateApi;
+}): JSX.Element {
   const { state, actions } = useCore(props.api);
   const appName = state.core.state === "ready" ? state.core.info.name : null;
+  const update = platform.canRun(COMMANDS.getUpdateStatus) ? (state.update ?? null) : null;
+  const updateCalls = props.updateApi ?? updateApi;
+  const updateDialog = useUpdateDialog(update);
+  const updateFacts = useMemo(() => currentFacts(update, appName ?? ""), [update, appName]);
   const roomId = state.activeRoomId;
   const calls = useMemo(
     () => (roomId === null ? null : roomCalls(actions, roomId)),
@@ -63,6 +88,16 @@ export function App(props: { api?: CoreApi; agentApi?: AgentViewApi }): JSX.Elem
     [actions],
   );
 
+  if (update !== null && (update.phase.kind === "installing" || update.phase.kind === "broken")) {
+    // The page covers the window; no other part, and no error of another
+    // command, shows (section 9.2).
+    return (
+      <div className="app">
+        <UpdateCover status={update} api={updateCalls} />
+      </div>
+    );
+  }
+
   return (
     <div className="app">
       <header className="app-bar">
@@ -91,6 +126,7 @@ export function App(props: { api?: CoreApi; agentApi?: AgentViewApi }): JSX.Elem
         error={state.readErrors.approvals}
         onRetry={actions.reload}
       />
+      <UpdateResultLine status={update} api={updateCalls} onOpen={updateDialog.show} />
       <div className="app-body">
         {showSidebar && (
           <div className="app-sidebar">
@@ -101,10 +137,21 @@ export function App(props: { api?: CoreApi; agentApi?: AgentViewApi }): JSX.Elem
               onNewRoom={() => openWizard("room")}
               onTemplates={() => openWizard("templates")}
             />
+            {/* Outside the list of rooms, so that it stays in view (section 9.1). */}
+            <UpdateSidebarLine status={update} onOpen={updateDialog.show} />
           </div>
         )}
         <main className="app-main">{renderMain()}</main>
       </div>
+      {updateDialog.open && update !== null && (
+        <UpdateDialog
+          status={update}
+          facts={updateFacts}
+          api={updateCalls}
+          returnFocus={[updateDialog.opener]}
+          onClose={updateDialog.close}
+        />
+      )}
     </div>
   );
 
@@ -242,6 +289,16 @@ export function App(props: { api?: CoreApi; agentApi?: AgentViewApi }): JSX.Elem
           providers={state.providers}
           loadModels={(provider) => actions.listModels(provider, false)}
           {...settingsGroups(state, actions)}
+          updatesGroup={
+            update === null
+              ? null
+              : {
+                  status: update,
+                  onSetAutoCheck: updateCalls.setUpdateSettings,
+                  onCheck: updateCalls.checkForUpdate,
+                  onOpen: updateDialog.show,
+                }
+          }
         />
       </div>
     );

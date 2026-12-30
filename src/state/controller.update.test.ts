@@ -101,6 +101,67 @@ describe("the controller", () => {
   });
 });
 
+describe("the reads of U7 (section 16, U7)", () => {
+  async function started(): Promise<{
+    core: FakeCore;
+    controller: ReturnType<typeof createCoreController>;
+  }> {
+    const core = new FakeCore();
+    core.manual("getUpdateStatus");
+    const controller = createCoreController(core.api);
+    stops.push(controller.start());
+    core.listen();
+    await flush();
+    core.resolve("appInfo", INFO);
+    await flush();
+    return { core, controller };
+  }
+
+  const reads = (core: FakeCore) => core.log.filter((step) => step === "getUpdateStatus").length;
+
+  test("a resync reads the state again: a build with no plugins.updater sends no event", async () => {
+    const { core, controller } = await started();
+    core.resolve("getUpdateStatus", UPDATE_STATUS);
+    await flush();
+    expect(reads(core)).toBe(1);
+    // The other reads of the resync wait for the test; only this one matters.
+    void controller.resync();
+    await flush();
+    expect(reads(core)).toBe(2);
+    core.resolve("getUpdateStatus", DOWNLOADING);
+    await flush();
+    expect(controller.getState().update).toEqual(DOWNLOADING);
+  });
+
+  test("reload reads the state again only while it is missing", async () => {
+    const { core, controller } = await started();
+    core.reject("getUpdateStatus", { kind: "internal", message: "no" });
+    await flush();
+    expect(controller.getState().update).toBeNull();
+    const reload = controller.reload();
+    await flush();
+    expect(reads(core)).toBe(2);
+    core.resolve("getUpdateStatus", UPDATE_STATUS);
+    await reload;
+    expect(controller.getState().update).toEqual(UPDATE_STATUS);
+    // With a state, reload does not read it.
+    await controller.reload();
+    expect(reads(core)).toBe(2);
+  });
+
+  test("a resync before the start of the core does not read the state", async () => {
+    const core = new FakeCore();
+    const controller = createCoreController(core.api);
+    stops.push(controller.start());
+    core.listen();
+    await flush();
+    void controller.resync();
+    void controller.reload();
+    await flush();
+    expect(reads(core)).toBe(0);
+  });
+});
+
 describe("delete the database copies (section 8.3)", () => {
   async function started(): Promise<{
     core: FakeCore;

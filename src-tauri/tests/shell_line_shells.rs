@@ -39,7 +39,7 @@
 mod unix {
     use std::collections::BTreeMap;
     use std::fs;
-    use std::io::Read;
+    use std::io::{ErrorKind, Read};
     use std::os::fd::OwnedFd;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixDatagram;
@@ -49,6 +49,7 @@ mod unix {
 
     use ai_chatrooms::shell_line::split;
     use regex::Regex;
+    use socket2::{Domain, SockRef, Socket, Type};
 
     /// The fixed seed of CI.
     const SEED: u64 = 499;
@@ -427,10 +428,179 @@ mod unix {
         errors: Vec<String>,
     }
 
+    /// Linux: the standard error is a `SOCK_SEQPACKET` socket. Other
+    /// systems (macOS has no such Unix socket): a `SOCK_DGRAM` socket.
+    const SEQPACKET: bool = cfg!(target_os = "linux");
+
+    /// The socket of the standard error: the end of the test and the end of
+    /// the child. Both kinds keep each write of each process as one record.
+    /// Two processes of one line (a pipeline, a command in the background)
+    /// can write at the same time, and their texts then do not mix inside a
+    /// write. Each shell writes a "not found" message, or at least its part
+    /// with the name, in one write (checked for zsh, bash 3.2 and 5.3, sh
+    /// and dash).
+    fn error_socket() -> (UnixDatagram, OwnedFd) {
+        if SEQPACKET {
+            let (ours, child) = Socket::pair(Domain::UNIX, Type::SEQPACKET, None).unwrap();
+            // The calls of `UnixDatagram` used here (`recv`, `send`, the
+            // buffer sizes) are plain socket calls that work on each kind.
+            (
+                UnixDatagram::from(OwnedFd::from(ours)),
+                OwnedFd::from(child),
+            )
+        } else {
+            let (ours, child) = UnixDatagram::pair().unwrap();
+            (ours, OwnedFd::from(child))
+        }
+    }
+
+    /// The size of each buffer of the socket of the standard error. macOS
+    /// gives a datagram socket 4 KiB for its queue and refuses a write of
+    /// more than 2 KiB. A burst of about 30 short writes, or one long
+    /// write, would then be lost, with no sign to the test.
+    const BUFFER: usize = 1 << 20;
+
+    /// The most writes to the standard error in one run. With the buffers
+    /// of `BUFFER`, macOS refuses a write only after about 8000 short
+    /// writes in the queue. Linux never refuses one: a write waits for
+    /// space.
+    const MOST_WRITES: usize = 1000;
+
+    /// The end of the test of the socket of the standard error, and what it
+    /// read.
+    struct Errors {
+        socket: UnixDatagram,
+        buffer: Vec<u8>,
+        /// Each write that is not empty, as one text.
+        texts: Vec<String>,
+        writes: usize,
+        bytes: usize,
+        /// Linux: no process holds the end of the child any more.
+        gone: bool,
+    }
+
+    impl Errors {
+        fn new(socket: UnixDatagram) -> Self {
+            socket.set_nonblocking(true).unwrap();
+            Self {
+                socket,
+                buffer: vec![0u8; BUFFER],
+                texts: Vec::new(),
+                writes: 0,
+                bytes: 0,
+                gone: false,
+            }
+        }
+
+        fn keep(&mut self, size: usize) {
+            self.writes += 1;
+            self.bytes += size;
+            if size > 0 {
+                self.texts
+                    .push(String::from_utf8_lossy(&self.buffer[..size]).into_owned());
+            }
+        }
+
+        /// Reads each record that is in the queue now.
+        fn take(&mut self) {
+            loop {
+                match self.socket.recv(&mut self.buffer) {
+                    // Linux: `recv` gives 0 at the end of file (no process
+                    // holds the end of the child, and the queue is empty) or
+                    // for a write of zero bytes. While a process holds the
+                    // end of the child, an empty queue gives `WouldBlock`.
+                    Ok(0) if SEQPACKET => {
+                        if self.peer_gone() {
+                            self.gone = true;
+                            return;
+                        }
+                        self.keep(0);
+                    }
+                    Ok(size) => self.keep(size),
+                    // Once, after the last write of a closed peer: macOS
+                    // always; Linux when the end of the child closed with a
+                    // byte of `peer_gone` in its own queue.
+                    Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
+                    Err(error) if error.kind() == ErrorKind::WouldBlock => return,
+                    Err(error) => panic!("a read of the standard error: {error}"),
+                }
+            }
+        }
+
+        /// Linux: a send to the end of the child fails with `EPIPE` (or
+        /// `ECONNRESET`, see `take`) only when no process holds it. A send
+        /// to a `SOCK_SEQPACKET` socket never removes a record from the
+        /// queue of the end of the test.
+        fn peer_gone(&self) -> bool {
+            match self.socket.send(&[0]) {
+                Ok(_) => false,
+                Err(error) if error.kind() == ErrorKind::WouldBlock => false,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::BrokenPipe | ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    true
+                }
+                Err(error) => panic!("a send to the end of the child: {error}"),
+            }
+        }
+
+        /// No process holds the end of the child: then no process can write
+        /// to it, and each write is in the queue of the end of the test.
+        fn closed(&self) -> bool {
+            if SEQPACKET {
+                return self.gone;
+            }
+            // macOS: when the last process that holds the end of the child
+            // closes it, the end of the test has no peer any more.
+            match self.socket.peer_addr() {
+                Ok(_) => false,
+                Err(error) if error.kind() == ErrorKind::NotConnected => true,
+                Err(error) => panic!("the peer of the standard error: {error}"),
+            }
+        }
+
+        /// Reads the rest of the queue after `closed`. `records` is the most
+        /// records that the queue can then hold.
+        fn rest(&mut self, records: usize) {
+            if !SEQPACKET {
+                // macOS: an empty queue gives `WouldBlock`.
+                self.take();
+                return;
+            }
+            // Linux: the queue does not change any more, and `recv` gives 0
+            // for each read after the last record. A write of zero bytes
+            // also gives 0, so the read goes on until more zeros in a row
+            // than the queue can hold records: one of them is then the end
+            // of file.
+            let mut zeros = 0;
+            while zeros <= records {
+                match self.socket.recv(&mut self.buffer) {
+                    Ok(0) => zeros += 1,
+                    Ok(size) => {
+                        zeros = 0;
+                        self.keep(size);
+                    }
+                    Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
+                    Err(error) => panic!("a read of the standard error: {error}"),
+                }
+            }
+        }
+    }
+
     /// Runs `line` in `shell`, in the folder `work`, with the stub log
     /// `log`. A program that the line starts in the background can write to
     /// the log after the shell ends, so the caller reads the logs only after
     /// each run ended.
+    ///
+    /// A run ends only when no process of the line holds the standard error.
+    /// A process that keeps it open for the time limit makes the run fail at
+    /// the time limit; the test then stops only the shell. A stub in the
+    /// background that moves both its standard output and its standard
+    /// error holds neither, so the run can end before the stub writes its
+    /// log. Only the wait of one second after all runs covers such a stub.
     fn run(
         shell: &(String, Vec<&'static str>),
         line: &str,
@@ -441,14 +611,30 @@ mod unix {
         fs::create_dir_all(log).unwrap();
         fs::create_dir_all(work).unwrap();
         fs::write(work.join("in"), "input\n").unwrap();
-        // The standard error is a datagram socket: the kernel keeps each
-        // write of each process as one datagram. Two processes of one line
-        // (a pipeline, a command in the background) can write at the same
-        // time, and their texts then do not mix inside a write. Each shell
-        // writes a "not found" message, or at least its part with the name,
-        // in one write (checked for zsh, bash 3.2 and 5.3, sh and dash).
-        let (errors, errors_for_child) = UnixDatagram::pair().unwrap();
-        errors.set_nonblocking(true).unwrap();
+        let (ours, errors_for_child) = error_socket();
+        SockRef::from(&ours).set_recv_buffer_size(BUFFER).unwrap();
+        SockRef::from(&errors_for_child)
+            .set_send_buffer_size(BUFFER)
+            .unwrap();
+        // Linux can give less than `BUFFER` (its limits `rmem_max` and
+        // `wmem_max`), and it gives the value that it uses, which is twice
+        // the value that it permits.
+        let room = SockRef::from(&ours).recv_buffer_size().unwrap();
+        let most = SockRef::from(&errors_for_child).send_buffer_size().unwrap();
+        // A message of a shell holds at most the line and a short prefix,
+        // so no write is too long for the buffer.
+        assert!(line.len() * 16 <= room.min(most), "{room} {most}");
+        // Linux: each record in the queue counts against the send buffer of
+        // the end of the child until the test reads it, and a write waits
+        // while the buffer is full. A record counts with its kernel header,
+        // which is more than 512 bytes. Each process that writes at the same
+        // time can pass the limit by one record: 64 is more than the
+        // processes of a line.
+        let records = most / 512 + 64;
+        let mut errors = Errors::new(ours);
+        // macOS: the test of the end must see the end of the child before
+        // the start, else it would end each run at once.
+        assert!(!errors.closed(), "the end of the child looks closed");
         let mut command = Command::new(&shell.0);
         command
             .args(&shell.1)
@@ -459,11 +645,10 @@ mod unix {
             .env("HOME", work)
             .current_dir(work)
             .stdin(Stdio::null())
-            // A pipe: its end of file comes when each process of the line
-            // that holds it ended, also a process in the background. A
-            // datagram socket gives no end of file on Linux.
+            // A pipe that the test reads to its end, so that no process of
+            // the line waits for space in it.
             .stdout(Stdio::piped())
-            .stderr(Stdio::from(OwnedFd::from(errors_for_child)));
+            .stderr(Stdio::from(errors_for_child));
         for (name, value) in HOSTILE {
             command.env(name, value);
         }
@@ -475,28 +660,26 @@ mod unix {
             let mut sink = Vec::new();
             let _ = output.read_to_end(&mut sink);
         });
-        let mut texts = Vec::new();
-        let take = |texts: &mut Vec<String>| {
-            let mut buffer = [0u8; 65536];
-            while let Ok(size) = errors.recv(&mut buffer) {
-                texts.push(String::from_utf8_lossy(&buffer[..size]).into_owned());
-            }
-        };
         let started = Instant::now();
         let mut status = None;
         loop {
-            take(&mut texts);
+            errors.take();
             if status.is_none() {
                 status = child
                     .try_wait()
                     .unwrap()
                     .map(|done| done.code().unwrap_or(-1));
             }
-            if status.is_some() && reader.is_finished() {
+            // A process in the background can hold the standard error and
+            // not the standard output (`(aa; bb) >/dev/null &`). The run
+            // ends only when no process holds the socket.
+            if status.is_some() && reader.is_finished() && errors.closed() {
                 break;
             }
             if started.elapsed() > LIMIT {
-                // Our own child: its pid is known.
+                // Our own child: its pid is known. A process in the
+                // background that still holds the socket also comes here,
+                // and the time limit fails the line.
                 let _ = child.kill();
                 let _ = child.wait();
                 status = None;
@@ -506,10 +689,22 @@ mod unix {
         }
         // The status is known: this returns at once and reaps the child.
         let _ = child.wait();
-        take(&mut texts);
+        if status.is_some() {
+            // No process holds the socket: each write is in the queue.
+            errors.rest(records);
+        }
+        // The queue never held more than all writes of the run, so it never
+        // came near its limit: the kernel refused no write.
+        assert!(
+            errors.writes <= MOST_WRITES && errors.bytes * 4 <= room,
+            "{line:?} in {}: {} writes, {} bytes; the socket can lose a write",
+            shell.0,
+            errors.writes,
+            errors.bytes
+        );
         Run {
             status,
-            errors: texts,
+            errors: errors.texts,
         }
     }
 
@@ -724,6 +919,88 @@ mod unix {
             wrong.is_empty(),
             "a shell did what the split does not show:\n{}",
             wrong.join("\n")
+        );
+    }
+
+    /// The count of runs of the line of `a_late_message_is_read` in each
+    /// shell.
+    const LATE_RUNS: usize = 800;
+
+    /// A command in the background that moves its standard output does not
+    /// hold the pipe of the standard output. Its message can come after the
+    /// shell ended and after the end of file of that pipe. `run` must read
+    /// it in each run (#549). The stub `slow` makes the message late.
+    #[test]
+    fn a_late_message_is_read() {
+        let shells = shells();
+        let dir = tempfile::tempdir().unwrap();
+        let stubs = dir.path().join("stubs");
+        fs::create_dir_all(&stubs).unwrap();
+        // A stub that takes some time and runs no other program: `[` is a
+        // builtin of each `sh`.
+        let slow = stubs.join("slow");
+        fs::write(
+            &slow,
+            "#!/bin/sh\ni=0\nwhile [ \"$i\" -lt 2000 ]; do i=$((i + 1)); done\n",
+        )
+        .unwrap();
+        fs::set_permissions(&slow, fs::Permissions::from_mode(0o755)).unwrap();
+        let line = "(slow; zz) >/dev/null &";
+        let patterns = not_found_patterns();
+        let check = |place: usize, index: usize| -> Option<String> {
+            let key = format!("{place}-{index}");
+            let result = run(
+                &shells[place],
+                line,
+                &dir.path().join("work").join(&key),
+                &stubs,
+                &dir.path().join("logs").join(&key),
+            );
+            let (names, unknown) = not_found(&result.errors, &patterns);
+            (result.status != Some(0) || names != ["zz"] || !unknown.is_empty()).then(|| {
+                format!(
+                    "{} run {index}: status {:?}, writes {:?}",
+                    shells[place].0, result.status, result.errors
+                )
+            })
+        };
+        // One run in each shell first: a fault of the end of a run then
+        // fails at once, not after the time limit of each run.
+        for place in 0..shells.len() {
+            if let Some(fault) = check(place, 0) {
+                panic!("the message of the line is lost: {fault}");
+            }
+        }
+        let jobs: Vec<(usize, usize)> = (0..shells.len())
+            .flat_map(|place| (1..LATE_RUNS).map(move |index| (place, index)))
+            .collect();
+        let workers = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(2)
+            .clamp(1, 8);
+        let faults: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = jobs
+                .chunks(jobs.len().div_ceil(workers).max(1))
+                .map(|part| {
+                    let check = &check;
+                    scope.spawn(move || {
+                        part.iter()
+                            .filter_map(|(place, index)| check(*place, *index))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| handle.join().unwrap())
+                .collect()
+        });
+        assert!(
+            faults.is_empty(),
+            "the message of the line is lost in {} of {} runs:\n{}",
+            faults.len(),
+            shells.len() * LATE_RUNS,
+            faults[..faults.len().min(10)].join("\n")
         );
     }
 
