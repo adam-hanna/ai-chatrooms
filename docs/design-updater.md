@@ -408,11 +408,11 @@ pub struct ServiceParts { pub current_version: String, pub configured: bool,
     pub place: PlaceFn, pub opener: Arc<dyn OpenUrl>, pub hold: UpdateHold,
     pub clock: Arc<dyn WallClock>, pub emit: EmitFn, pub timing: Timing, pub update_now: bool }
 pub struct Timing { first_check, interval, wake, poll, second_ask, progress_gap,
-    hold_off_wait, hold_off_retry }              // Timing::default(): the times of sections 5.1 and 7
+    hold_off_wait, hold_off_retry, install_exit_limit }   // Timing::default(): the times of sections 5.1 and 7
 pub enum ServiceError { Unavailable(String), Invalid(String), Internal(String) }   // the kinds of the commands
-// UpdateService: new, start(Arc<dyn UpdateCore>), status, configured, set_last_install,
-// check_now, start_update, confirm(ConfirmWhen), cancel, skip(core, version),
-// set_auto_check(core, on), dismiss, open_release_page
+// UpdateService: new, start(Arc<dyn UpdateCore>), status, configured, holds_exit,
+// set_last_install, check_now, start_update, confirm(ConfirmWhen), cancel,
+// skip(core, version), set_auto_check(core, on), dismiss, open_release_page
 
 #[async_trait] pub trait UpdateCore: Send + Sync {          // Core implements it (state.rs)
     async fn update_settings(&self) -> Result<UpdateSettings, String>;
@@ -442,11 +442,16 @@ pub enum InstallStep { Installing, Installed, Failed }
 pub struct InstallRecord { pub from, pub to, pub step, pub error, pub at, pub seen }
 pub struct StartFacts { pub result: Option<InstallResult>, pub after_update: bool, pub wait_for_lock: bool }
 pub fn start_facts(record: Option<&InstallRecord>, version: &str) -> StartFacts;
-pub fn read(data_dir) -> Option<InstallRecord>;  // a damaged file is deleted, with a warning
+pub fn read(data_dir) -> Option<InstallRecord>;            // changes nothing (before the lock)
+pub fn read_and_clean(data_dir) -> Option<InstallRecord>;  // under the lock: a damaged file is deleted, with a warning
 pub fn write(data_dir, &InstallRecord) -> io::Result<()>;   // private file, then a rename
 pub fn mark_seen(data_dir, &InstallRecord);  pub fn delete(data_dir);
 // state.rs
 CoreConfig::with_hub_start(HubStart)             // the start of the hub (section 7.1)
+pub struct UpdateAtStart;                        // the steps of update.json at a start (section 7.4):
+// lock_wait(data_dir, version) -> Duration       before the lock; reads, changes nothing
+// under_lock(data_dir, version) -> Self          reads again, deletes a damaged file, marks a first start seen
+// hub_start() -> HubStart, result(), focus_window(), after_complete_start(data_dir)
 pub struct StopLimits { pub remote, pub shutdown, pub watchdog }   // 500 ms, CORE_SHUTDOWN_LIMIT + 1 s, 3 s
 pub async fn stop_core_for_update(core: &Core, remote: &dyn RemoteAccess, limits: StopLimits)
     -> Result<(), StopError>;                    // section 7.2, steps 3 and 4
@@ -456,6 +461,7 @@ pub struct RestartAtExit;                        // the AppImage that RunEvent::
 pub async fn claim_with_wait(data_dir, on_focus, wait: Duration) -> Result<Claim, InstanceError>;
 // process/manager.rs
 pub fn recorded_alive(&self) -> usize;           // the recorded processes that still live (section 7.2, step 4)
+pub fn record_stop_for_tests(&self, pid: u32) -> bool;   // cfg(test) or the feature test-support
 // process/watchdog.rs
 pub fn close_and_wait(&self, limit: Duration) -> bool;   // WatchdogLink: the end of the input, then the exit
 pub fn open_targets(&self) -> Vec<StopTarget>;
@@ -463,12 +469,13 @@ pub fn open_targets(&self) -> Vec<StopTarget>;
 
 More rules of U5:
 
-- `lib.rs` registers the plugin only with `plugins.updater`, manages `UpdateService` in `setup`, and `state::launch` starts it after `core://ready`. `state::start` reads `update.json` before the lock and before the database (section 7.4).
+- `lib.rs` registers the plugin only with `plugins.updater`, manages `UpdateService` in `setup`, and `state::launch` starts it after `core://ready`. `state::start` reads `update.json` before the lock, only for the wait for the lock, and changes nothing then: a second copy of the app never changes the files of the first copy. Under the lock it reads the file again, before the database (section 7.4).
 - Each change of the state sends `update://changed` with the full status, in the order of the changes. A refusal of a command changes nothing and sends no event.
-- The hold: the service sets `UpdateHold` and then sends "on"; a step that a cancel ended sends no late "on". "Off" goes in a task that sends it again (250 ms, doubled up to 5 s) until the hub answers with no error or the hub stopped; only then the service clears `UpdateHold`. A cancel waits for it at most 5 s.
+- The hold: the service sets `UpdateHold` and then sends "on"; a step that a cancel ended sends no late "on". "Off" goes in a task that sends it again (250 ms, doubled up to 5 s) until the hub answers with no error or the hub stopped; only then the service clears `UpdateHold`. A cancel waits for it at most 5 s. The task holds the turn of the hold only for each call, not in the pause between two calls. A read of the list waits for its turn at most 2 s and then keeps the last list.
+- A failed step always waits before the next try: a check that panics counts as a failed check (`last_check` with `ok: false`), and the schedule then waits for its next wake.
 - `Waiting` asks the hub each 2 s (`SetUpdateHold { on: true }` again). It goes on only after two empty answers, the second about 2 s after the first. An answer that is an error is not empty.
 - A failure after the stop of the core (also a panic) writes `failed` and restarts in the old version, except `PreviousAppNotRestored` (`Broken`).
-- No log line above debug level holds the path of the app.
+- No log line of the updater above debug level holds a path: the path of the app, the reason of a shared place (it names the path and can name another account), the text of an install error and of a failed start of the AppImage go only to debug level. A test of the source text (`update::tests::no_log_line_above_debug_holds_a_path`) checks the files of the updater and `lib.rs`.
 
 ## 5. The check
 
@@ -610,10 +617,10 @@ One self-made code-signing certificate signs the app of each macOS release, in p
 | 4 | `Downloading` | Failure, a bad signature, or the switch goes off | `Idle` with `error`. The core did not change |
 | 5 | `Downloading` | `cancel_update` | `Idle` |
 | 6 | `Downloading` | Done. The place is not good any more | `Idle` with the new action and its reason |
-| 7 | `Downloading` | Done | `Confirm`, with the agents that work now (the list can be empty) |
+| 7 | `Downloading` | Done | `Confirm`, with the agents that work now (the list can be empty). U5: a failed read of the list keeps `Downloading`, and the service asks again each 2 s; an unknown list never shows as "no agent works" |
 | 8 | `Confirm` | `confirm_update(now)` | Hold on, then `Installing` |
 | 9 | `Confirm` | `confirm_update(when_idle)` (refused when remote access is on, section 7.6) | Hold on, then `Waiting`. `Installing` at once when no agent works |
-| 10 | `Confirm`, `Waiting` | `cancel_update` | Hold off, then `Idle`. The package is dropped |
+| 10 | `Downloading`, `Confirm`, `Waiting` | `cancel_update` | Hold off, then `Idle` and its event. The package is dropped. While the hold goes off (at most 5 s), the phase stays, and the service refuses each other command |
 | 11 | `Waiting` | The answer of the hub is empty | Remote access off: `Installing`. Remote access on: hold off, then `Confirm` with an empty list (section 7.6) |
 | 12 | `Waiting` | `confirm_update(now)` | `Installing` |
 | 13 | `Installing` | Success | The app starts again in the new version |
@@ -624,6 +631,8 @@ The app never restarts with no click after the download. A text in the composer 
 Only one step runs at a time: one lock holds the state and the package. Each step runs in a task, and a second task waits for its end. When a step panics, the second task removes the hold and sets `Idle` with an error.
 
 `Waiting` asks the hub for the list each 2 s (`SetUpdateHold { on: true }` again; it changes nothing the second time). `Waiting` has no time limit: a permission request can wait for the user. The UI names the agents that still work and what they wait for.
+
+`Confirm` also reads the list again each 2 s (U5, review of PR #579), with no change of the hold (`SetUpdateHold { on: false }` while the hold is off; it changes nothing). The dialog can stay open for hours, and an agent can start work in that time: the dialog then offers "Restart when they finish" (owner decision D2). A failed read keeps the last list.
 
 ### 7.1 The hold on new work
 
@@ -708,6 +717,8 @@ The limit of `docs/design.md`, section 4.5 (#454) applies: a tool command in a n
 - Changes in the worktree stay. The agent can thus do a part of the work two times.
 - An open permission request closes. The agent asks again.
 
+**No exit during the install** (U5, review of PR #579). While the phase is `Installing`, the app holds back an exit that it did not ask for: `RunEvent::ExitRequested` gets `prevent_exit`, and a close of the main window gets `prevent_close` (`lib.rs`, `UpdateService::holds_exit`). An AppImage moves its old file away before it writes the new one, so an exit in that time (the close button, a quit from the menu, a signal) could leave no file at the place of the app. The restart of the service (`request_restart`, or `exit(0)` of the AppImage path) is never held back, and the hold ends after `Timing::install_exit_limit` (2 minutes), so that an install that does not end does not keep the app open for ever. A signal still ends the app after the limit of the signal thread (`docs/design.md`, section 4.5), and a stop of the computer is not held back (section 6.3). U8 tests the real install and a quit during it on each system.
+
 **The one failure with no restart.** `Error::PreviousAppNotRestored` (macOS): the plugin could neither install the new app nor put the old one back. A restart would find no app. The window stays open in the state `Broken` and shows the path of the old app and the release page.
 
 ### 7.3 The restart
@@ -725,7 +736,7 @@ A file in the data directory, mode 0600, written with a rename. The new version 
 { "from": "0.2.0", "to": "0.3.0", "step": "installing", "error": null, "at": 1798561091280, "seen": false }
 ```
 
-The key `seen` (U5) is `false` when the install writes the file. The first start after the install sets it to `true` before it opens the database, and gives the hub `HubStart { after_update: true }` (section 7.1). A later start that finds the file (the first start did not complete) gives the result to the UI again, but starts the hub with `after_update: false`. A file with no `seen` key counts as `false`. A start that finds `installing` or `installed` waits up to 15 s for the lock (section 7.3, `instance::claim_with_wait`).
+The key `seen` (U5) is `false` when the install writes the file. The first start after the install sets it to `true` under the lock and before it opens the database, and gives the hub `HubStart { after_update: true }` (section 7.1). A later start that finds the file (the first start did not complete) gives the result to the UI again, but starts the hub with `after_update: false`. A file with no `seen` key counts as `false`. A start that finds `installing` or `installed` waits up to 15 s for the lock (section 7.3, `instance::claim_with_wait`).
 
 At a start:
 
@@ -736,7 +747,7 @@ At a start:
 | `from`, another step | `Failed`: "The update was not installed." (for example when the user closed the Windows installer) |
 | Another version | None |
 
-The core deletes the file when the start is complete, and keeps the result in memory until the user closes it. A file that cannot be read is deleted, with a warning.
+The core deletes the file when the start is complete, and keeps the result in memory until the user closes it. A file that cannot be read is deleted, with a warning, only by the copy that holds the lock (U5).
 
 ### 7.5 When the new version does not start
 
@@ -1243,7 +1254,7 @@ These are drafts. They are not on GitHub. Common rules for each issue:
   - After a failed "off" (`SetUpdateHold { on: false }` answers an error), the flag of the hub is already off, but the wakes wait. Send "off" again until it answers `Ok`; a second "off" sends the wakes that the first one could not send.
   - One answer costs one read of the rooms and two reads for each room that is not closed. A call every 2 s is acceptable; do not ask more often.
 - **Acceptance.** The service, order, restart-process and record tests of 12.1. With the switch off, a test counts zero requests at the server of U3. A cancel works in each state that permits it. No path leaves the hold on without an install.
-- **Built (PR for #508).** The contracts that U5 added are in section 4.3. The additions to the types of section 4.1 for the UI (U7): `UpdateOffer.path`, `UpdateStatus.system` (`UpdateSystem`) and `UpdatePhase::Broken { text, previous_app }`; the row `UnknownPackage` of section 9.2. `update.json` got the key `seen` (section 7.4). `skip_update` does not wait for the core; with no core it answers `unavailable`. Not verified: a real install, a real restart and the Windows and AppImage paths (each needs a release build; U8 and the proof of section 12.4).
+- **Built (PR #579).** The contracts that U5 added are in section 4.3. The additions to the types of section 4.1 for the UI (U7): `UpdateOffer.path`, `UpdateStatus.system` (`UpdateSystem`) and `UpdatePhase::Broken { text, previous_app }`; the row `UnknownPackage` of section 9.2. `update.json` got the key `seen` (section 7.4). `skip_update` does not wait for the core; with no core it answers `unavailable`. The review of PR #579 added: the list of `Confirm` read again each 2 s, the order of row 10, no exit during the install (section 7.2), the read of `update.json` under the lock, and the log rule of section 4.3. Not verified: a real install, a real restart, a quit during the install, and the Windows and AppImage paths (each needs a release build; U8 and the proof of section 12.4).
 - **For the phone issue 2.2.** `UpdateStatus` does not hold the state of remote access or the ad-hoc signature of the build, which the row "`Confirm`, remote access on" of section 9.2 needs: issue 2.2 feeds these two facts to the UI (and gives `RemoteService` to the update service as its `RemoteAccess`). Until then the UI takes both as "off".
 - **Wave 3, size L, high risk. Live: no.** For a smaller first version, "Restart when they finish" (rows 9, 11 and 12) can be a PR of its own.
 
@@ -1265,7 +1276,7 @@ These are drafts. They are not on GitHub. Common rules for each issue:
 - **Ready from U1.** `UiState.update`, `onUpdateChanged` and the wrappers of `src/core/commands.ts`. The controller reads `get_update_status` one time, after `app_info`. **Add the read to `resync` and `reload`** too: after a failed read `state.update` stays `null` until the next event, and a build with no `plugins.updater` sends no event.
 - **Acceptance.** Each row of 9.2 has a test. Keyboard and focus work as in the other dialogs. No inline style, no `window.confirm`. `pnpm bundle` passes.
 - **Wave 3, size M. Live: no.**
-- **Built (PR #578).** `src/features/update/`: the logic in `updateText.ts`, the dialog, the sidebar line, the line after a restart, the page of `Installing` and `Broken`; `src/features/settings/UpdatesGroup.tsx`. The facts that the bindings of `develop` do not hold yet are in one adapter, `src/features/update/facts.ts`: `UpdateStatus.system`, `UpdateOffer.path` and `Broken.previousApp` of U5 (stand-in types that read the field when the core sends it; else a guess of the system from the user agent, and no path), and remote access and the ad-hoc signature of phone issue 2.2 (off). After the merge of U5, delete the guesses and read the fields. The controller reads `get_update_status` at the start, at each resync and at `reload` while it is `null`, and never on a phone.
+- **Built (PR #578).** `src/features/update/`: the logic in `updateText.ts`, the dialog, the sidebar line, the line after a restart, the page of `Installing` and `Broken`; `src/features/settings/UpdatesGroup.tsx`. The facts that the bindings of `develop` do not hold yet are in one adapter, `src/features/update/facts.ts`: `UpdateStatus.system`, `UpdateOffer.path` and `Broken.previousApp` of U5 (stand-in types that read the field when the core sends it; else a guess of the system from the user agent, and no path), and remote access and the ad-hoc signature of phone issue 2.2 (off). After the merge of U5, delete the guesses and read the fields. The controller reads `get_update_status` at the start, at each resync and at `reload` while it is `null`, and never on a phone. The merge of U5 (PR #579) deleted the guesses of `system`, `path` and `previousApp`: `facts.ts` reads the fields. The facts of phone issue 2.2 stay guesses (`TODO(phone 2.2)`).
 
 ### U8 The update smoke test
 

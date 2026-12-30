@@ -1826,9 +1826,30 @@ mod tests {
         for file in files {
             let text = std::fs::read_to_string(src.join(file)).unwrap();
             for level in ["info!(", "warn!(", "error!("] {
-                for (start, _) in text.match_indices(&format!("tracing::{level}")) {
-                    let call = &text[start..];
-                    let end = call.find(");").unwrap_or(call.len());
+                let needle = format!("tracing::{level}");
+                for (start, _) in text.match_indices(&needle) {
+                    let call = &text[start + needle.len()..];
+                    // The end of the call: the bracket that closes the
+                    // first one, outside strings.
+                    let (mut depth, mut in_text, mut escaped) = (1_usize, false, false);
+                    let mut end = call.len();
+                    for (index, c) in call.char_indices() {
+                        match (in_text, c) {
+                            (true, '\\') if !escaped => escaped = true,
+                            (true, '"') if !escaped => in_text = false,
+                            (true, _) => escaped = false,
+                            (false, '"') => in_text = true,
+                            (false, '(') => depth += 1,
+                            (false, ')') => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    end = index;
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     let call = &call[..end];
                     // The text of the message may say "path"; only the
                     // fields count. The message is the last string.

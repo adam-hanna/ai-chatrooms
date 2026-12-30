@@ -201,6 +201,14 @@ describe("after the download", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  test("an agent that starts work while the dialog is open brings Restart when they finish", () => {
+    // The core reads the list of `Confirm` again each 2 s (review of PR #579).
+    const { rerender } = show(status({ phase: { kind: "confirm", working: [] } }));
+    expect(labels()).toEqual(["Restart now", "Later"]);
+    rerender(status({ phase: { kind: "confirm", working: WORKING } }));
+    expect(labels()).toEqual(["Restart when they finish", "Restart now", "Cancel"]);
+  });
+
   test("no agent works: Later in focus, and Later closes with no call", async () => {
     const { api } = show(status({ phase: { kind: "confirm", working: [] } }));
     expect(labels()).toEqual(["Restart now", "Later"]);
