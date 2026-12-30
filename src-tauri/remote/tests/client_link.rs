@@ -623,6 +623,70 @@ async fn after_five_minutes_with_no_connection_an_open_change_is_not_sent_again(
     rig.link.stop().await;
 }
 
+/// Lets the open change of `change` run out with each dial hanging until
+/// its time limit, and gives the monotonic time from `lost_at` to its end.
+async fn mono_until_the_end(
+    rig: &mut Rig,
+    change: &tokio::task::JoinHandle<Result<Value, CallError>>,
+    lost_at: i64,
+) -> i64 {
+    guard("the end of the change", async {
+        while !change.is_finished() {
+            rig.sleepers(1).await;
+            let next = rig.clock.waits()[0];
+            rig.clock.advance(next);
+            turns(20).await;
+        }
+    })
+    .await;
+    rig.clock.mono_ms() - lost_at
+}
+
+/// Issue #599 (review of PR #600, P3 1): the wall clock of the phone goes
+/// back 10 minutes while a change is open and the link is down. The life
+/// of the change still ends 5 minutes after its first send, by the
+/// monotonic clock: the phone never sends it after the computer forgot it.
+#[tokio::test]
+async fn a_wall_clock_that_goes_back_does_not_make_the_life_of_a_change_longer() {
+    let mut rig = rig(None, vec![Plan::Accept]);
+    let mut session = rig.connect("boot-1").await;
+    let change = rig.spawn_call(change_request());
+    let _ = session.next_call().await;
+    let lost_at = rig.clock.mono_ms();
+    session.computer.lose();
+    rig.clock.shift_wall(-600_000);
+    let lived = mono_until_the_end(&mut rig, &change, lost_at).await;
+    assert_eq!(
+        guard("the change", change).await.unwrap(),
+        Err(CallError::OutcomeUnknown)
+    );
+    assert!(lived >= 300_000, "{lived}");
+    // At most the two dials and the Hello after the end of the life.
+    assert!(lived <= 300_000 + 35_000, "{lived}");
+    rig.link.stop().await;
+}
+
+/// Issue #599: the earlier of the two clocks ends the life. A wall clock
+/// that jumps 10 minutes forward ends the open change at the next look,
+/// long before 5 minutes of the monotonic clock.
+#[tokio::test]
+async fn a_wall_clock_that_jumps_forward_ends_the_life_of_a_change_early() {
+    let mut rig = rig(None, vec![Plan::Accept]);
+    let mut session = rig.connect("boot-1").await;
+    let change = rig.spawn_call(change_request());
+    let _ = session.next_call().await;
+    let lost_at = rig.clock.mono_ms();
+    session.computer.lose();
+    rig.clock.shift_wall(600_000);
+    let lived = mono_until_the_end(&mut rig, &change, lost_at).await;
+    assert_eq!(
+        guard("the change", change).await.unwrap(),
+        Err(CallError::OutcomeUnknown)
+    );
+    assert!(lived < 300_000, "{lived}");
+    rig.link.stop().await;
+}
+
 #[tokio::test]
 async fn events_come_in_order_and_the_interest_goes_again_after_each_welcome() {
     let mut rig = rig(None, vec![Plan::Accept]);

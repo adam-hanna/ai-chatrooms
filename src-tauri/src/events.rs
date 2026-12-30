@@ -1588,6 +1588,8 @@ mod tests {
     fn remote_off() -> UiEvent {
         UiEvent::RemoteChanged(Box::new(RemoteAccessView {
             state: aichatrooms_remote::view::RemoteState::Off,
+            checked: false,
+            system_warning: None,
             start_at_login: false,
             stay_awake: aichatrooms_remote::view::StayAwake::default(),
             own_relay: None,

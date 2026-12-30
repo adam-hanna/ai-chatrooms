@@ -805,6 +805,7 @@ impl FakeProvider {
             fallback_models: Vec::new(),
             texts: Default::default(),
             moderator_default: None,
+            remote_note: None,
         }
     }
 

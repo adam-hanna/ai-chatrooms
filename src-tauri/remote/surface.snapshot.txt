@@ -84,7 +84,7 @@ binding.ProviderTexts.ts b520252fbcfeee4b1730908f2ed1d491a88afc48f41ff8a07c3961e
 binding.QueuedContext.ts cc7a6d2c8e067319edfe5befbd556b4cd1b02fbd62ad92c8f0c84d76a9deb772
 binding.Reason.ts f49d63085a31931d3d799de88f023c2a309cdd93b7012be0770fcdb6e02e185d
 binding.RemoteAccessChange.ts 9c737587a68e9f058ff0579397265f7b9d1b47c07a11c04f46ac084aac1d3411
-binding.RemoteAccessView.ts f5d443568d3b7bcc000f024bd6f407afb7edf0b228aa5c5be77602fa015fdb93
+binding.RemoteAccessView.ts caaa5088cfaf2603c6e208dce0a94762de9c489ba14e4c3ee9fae39fcd86ad42
 binding.RemoteState.ts b77b384b9463112849b2db9879e1e333597a296cc603de56f88e16e98342f04e
 binding.RepoInfo.ts 36bf98b04657f2253e6505b8f220f5a79676d91766ea59c57aa7f40d340af809
 binding.RepoTrustInfo.ts 4d94118d356e6250c50760719ee5bd7b4e0dfb0dcf5730535fc2f674c626d998
@@ -329,10 +329,10 @@ wire.frame.PairRefusal.wrongCode {"kind":"wrongCode"}
 wire.frame.Push.event {"name":"room://changed","payload":{"id":"r"},"seq":1,"type":"event"}
 wire.frame.Push.event.max {"name":"room://changed","payload":{"id":"r"},"seq":18446744073709551615,"type":"event"}
 wire.frame.Push.event.unknownName {"name":"zz://unknown","payload":{"id":"r"},"seq":1,"type":"event"}
-wire.frame.Push.notice {"count":1,"kind":"approval","memberName":"Agent","roomName":"Room","seq":2,"type":"notice"}
-wire.frame.Push.notice.max {"count":4294967295,"kind":"approval","memberName":"Agent","roomName":"Room","seq":18446744073709551615,"type":"notice"}
-wire.frame.Push.notice.noMember {"count":1,"kind":"approval","memberName":null,"roomName":"Room","seq":2,"type":"notice"}
-wire.frame.Push.notice.unknownKind {"count":1,"kind":"zz_unknown_kind","memberName":"Agent","roomName":"Room","seq":2,"type":"notice"}
+wire.frame.Push.notice {"count":1,"kind":"approval","memberName":"Agent","roomId":"room-1","roomName":"Room","seq":2,"type":"notice"}
+wire.frame.Push.notice.max {"count":4294967295,"kind":"approval","memberName":"Agent","roomId":"room-1","roomName":"Room","seq":18446744073709551615,"type":"notice"}
+wire.frame.Push.notice.noMember {"count":1,"kind":"approval","memberName":null,"roomId":"room-1","roomName":"Room","seq":2,"type":"notice"}
+wire.frame.Push.notice.unknownKind {"count":1,"kind":"zz_unknown_kind","memberName":"Agent","roomId":null,"roomName":"Room","seq":2,"type":"notice"}
 wire.frame.Reply.done {"type":"done","value":{"ok":true}}
 wire.frame.Reply.failed {"kind":"invalid","message":"m","type":"failed"}
 wire.frame.Reply.failed.unknownKind {"kind":"zz_unknown_kind","message":"m","type":"failed"}
@@ -373,7 +373,7 @@ wire.nullable.PairRefusal.tooManyPhones -
 wire.nullable.PairRefusal.version -
 wire.nullable.PairRefusal.wrongCode -
 wire.nullable.Push.event payload
-wire.nullable.Push.notice memberName
+wire.nullable.Push.notice memberName,roomId
 wire.nullable.Reply.done value
 wire.nullable.Reply.failed -
 wire.pair.codeDomain aichatrooms-pair-code/1

@@ -54,6 +54,7 @@ impl Rig {
                 app_version: APP.to_owned(),
                 computer_name: "Desk".to_owned(),
                 os: os.map(|os| os as Arc<dyn ai_chatrooms::remote::notices::RemoteOs>),
+                system_warning: None,
             },
             settings,
         );
@@ -86,10 +87,13 @@ async fn off_means_no_endpoint_and_no_socket() {
     for socket in sockets {
         std::net::UdpSocket::bind(socket).unwrap();
     }
+    assert!(service.view().checked);
     // The file says off, and a restart stays off.
     let service = rig.start().await;
     assert_eq!(service.state(), RemoteState::Off);
     assert!(!service.has_endpoint());
+    // Issue #599: a file that this run did not check: not `checked`.
+    assert!(!service.view().checked);
 }
 
 #[tokio::test]
@@ -103,6 +107,7 @@ async fn the_settings_of_the_stub_and_a_timeout_are_off() {
             app_version: APP.to_owned(),
             computer_name: "Desk".to_owned(),
             os: Some(rig.os.clone()),
+            system_warning: None,
         },
         RemoteSettings::OFF,
     );
@@ -129,6 +134,42 @@ async fn only_an_allow_in_the_question_of_the_os_turns_it_on() {
     // No key and no file: the keys are made only at the first turn on.
     assert_eq!(rig.store.get(Entry::DeviceKey), None);
     assert!(!rig.dir.path().join("remote.json").exists());
+}
+
+/// Issue #598: the view and the question "Turn on remote access?" give the
+/// one warning of section 19.3 of the service (`notices::system_warning`
+/// builds it, with its own tests). Issue #599: with no settings file the
+/// view says `checked`, and its values are the ones in memory.
+#[tokio::test]
+async fn the_view_and_the_question_give_the_same_warning() {
+    use ai_chatrooms::remote::notices::other_system_warning;
+    let rig = Rig::new();
+    let expected = Some(other_system_warning(&[
+        "each allowed command of a test agent".to_owned(),
+    ]));
+    let settings = settings_with(rig.dir.path(), rig.store.clone()).await;
+    let service = RemoteService::start_with(
+        Parts {
+            events: rig.sink.clone(),
+            net: NetConfig::loopback(),
+            limits: Limits::default(),
+            app_version: APP.to_owned(),
+            computer_name: "Desk".to_owned(),
+            os: Some(rig.os.clone()),
+            system_warning: expected.clone(),
+        },
+        settings,
+    );
+    service.settled(WAIT).await;
+    let view = service.view();
+    assert_eq!(view.system_warning, expected);
+    assert!(
+        view.checked,
+        "no settings file: the values in memory are the stored ones"
+    );
+    rig.os.answer_turn_on(Answer::DoNotAllow);
+    service.change(RemoteAccessChange::TurnOn).await.unwrap();
+    assert_eq!(rig.os.turn_on_warnings(), [expected]);
 }
 
 #[tokio::test]

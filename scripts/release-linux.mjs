@@ -14,9 +14,12 @@
 //    `tauri build --bundles deb,appimage` for x64 with the overlay that puts
 //    the file in the resources of both packages.
 // 3. Removes the libraries in PRUNE from the AppDir that Tauri leaves next to
-//    the AppImage, checks that the AppDir holds the library of the tray
-//    (TRAY_LIBRARY), and packs the AppImage again with the checked tool and
-//    the checked runtime.
+//    the AppImage, and the files that the app does not need (UNUSED_FOLDERS,
+//    the files of LOADERS that gdk-pixbuf cannot load), checks that the AppDir
+//    holds the library of the tray (TRAY_LIBRARY), adds the notices of the
+//    files of other projects in the AppDir to its notices file
+//    (scripts/appimage-notices.mjs, #607), and packs the AppImage again with
+//    the checked tool and the checked runtime.
 //
 // The tray of remote access (docs/design-phone.md, section 13.1; phone issue
 // 2.3) loads `libayatana-appindicator3` at run time. Because the app crate
@@ -59,6 +62,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { writeAppImageNotices } from "./appimage-notices.mjs";
 
 const TARGET = "x86_64-unknown-linux-gnu";
 const DOWNLOAD_LIMIT_MS = 120_000;
@@ -66,6 +70,19 @@ const DOWNLOAD_TRIES = 3;
 
 // The libraries that must agree with the graphics driver of the system.
 const PRUNE = ["libwayland-client.so", "libwayland-cursor.so", "libwayland-egl.so"];
+
+// The folders of the AppDir that the app does not need (#607). The GTK
+// plugin of linuxdeploy copies the whole folder of the GObject typelibs of
+// the build machine. Only libgirepository reads a typelib (for a language
+// binding), and the AppImage holds no libgirepository: no library of the
+// app links it. The files of these folders thus have no use, and some of
+// them come from packages with a GPL licence.
+const UNUSED_FOLDERS = ["usr/lib/girepository-1.0"];
+
+// The folder of the gdk-pixbuf loaders. The plugin copies it whole, so it
+// can hold a file that gdk-pixbuf cannot load (io-wmf.a, a static archive of
+// libwmf-dev): gdk-pixbuf loads only a shared object (*.so).
+const LOADERS = "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders";
 
 // The library of the tray that the AppImage must hold (see the header).
 const TRAY_LIBRARY = "libayatana-appindicator3.so.1";
@@ -246,12 +263,44 @@ async function main() {
     rmSync(join(libraries, name));
   }
   console.log(`release-linux: removed ${pruned.join(", ")}`);
+  // The files that the app does not need (see UNUSED_FOLDERS and LOADERS).
+  // With no such folder, the build changed and the rule needs a new look.
+  for (const folder of UNUSED_FOLDERS) {
+    if (!existsSync(join(appDir, folder))) fail(`the AppDir has no ${folder}`);
+    rmSync(join(appDir, folder), { recursive: true });
+    console.log(`release-linux: removed ${folder}`);
+  }
+  if (!existsSync(join(appDir, LOADERS))) fail(`the AppDir has no ${LOADERS}`);
+  for (const name of readdirSync(join(appDir, LOADERS))) {
+    if (!name.endsWith(".so")) {
+      rmSync(join(appDir, LOADERS, name), { recursive: true });
+      console.log(`release-linux: removed ${LOADERS}/${name}: gdk-pixbuf cannot load it`);
+    }
+  }
   // With no library of the tray, the tray of remote access is not made on a
   // system that lacks it, and a close only minimizes the window.
   if (!existsSync(join(libraries, TRAY_LIBRARY))) {
     fail(`${libraries} has no ${TRAY_LIBRARY}: the tray of remote access needs it`);
   }
   console.log(`release-linux: the AppDir holds ${TRAY_LIBRARY}`);
+  // The notices of the system libraries in the AppImage (#607). The Debian
+  // package keeps the notices file with no such section.
+  const config = JSON.parse(readFileSync(join(root, "src-tauri", "tauri.conf.json"), "utf8"));
+  try {
+    writeAppImageNotices({
+      appDir,
+      productName: config.productName,
+      log: (line) => console.log(`release-linux: ${line}`),
+      warn: (line) => {
+        console.log(`release-linux: WARNING: ${line}`);
+        if (process.env.GITHUB_ACTIONS === "true") {
+          console.log(`::warning title=AppImage notices::${line}`);
+        }
+      },
+    });
+  } catch (error) {
+    fail(error.message);
+  }
 
   const packed = `${appImage}.new`;
   run(

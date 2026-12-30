@@ -2755,6 +2755,8 @@ fn one_event_of_each_kind(harness: &Harness) -> Vec<UiEvent> {
 fn remote_off() -> aichatrooms_remote::view::RemoteAccessView {
     aichatrooms_remote::view::RemoteAccessView {
         state: aichatrooms_remote::view::RemoteState::Off,
+        checked: false,
+        system_warning: None,
         start_at_login: false,
         stay_awake: aichatrooms_remote::view::StayAwake::default(),
         own_relay: None,
