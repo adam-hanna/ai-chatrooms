@@ -63,7 +63,7 @@ The app downloaded an update and waits until the agents finish ("Restart when th
 
 The dialog shows "The update failed:" with the error, and "The app did not change." Click **Try again**, or install the new version by hand from **Release page**. After a failed install, the app starts the earlier version again and shows "The update to 0.3.0 failed" (the new version) with the error.
 
-When the dialog shows no **Update and restart**, the app does not update itself in its place, and the dialog says why. See [Which packages update themselves](../install#update-packages).
+When the dialog shows no **Update and restart**, the switch "Check for updates" is off ([Turn the check off](../install#update-off)), or the app does not update itself in its place, and the dialog says why ([Which packages update themselves](../install#update-packages)).
 
 On macOS, a rare failure can leave no app at the place of the app. The window then shows "The update failed, and the app could not be put back. Your data is safe." and the path of the earlier app. Quit the app. Then install the new version from the release page.
 

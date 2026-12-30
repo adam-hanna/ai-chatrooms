@@ -857,7 +857,7 @@ A test on this Mac: a WAL file of 303 MB with 100 MB of deleted rows gave a copy
 
 Only by hand, with the steps on the documentation site (`site/`): quit the app; install the earlier version; in the data directory, delete `ai-chatrooms.db-wal` and `ai-chatrooms.db-shm` when they exist, and move the copy to the place of `ai-chatrooms.db`. The messages after the update are lost.
 
-Move the copy, do not copy it. A copy that stays in `backups/` belongs to its target version (section 8.1): a later start of that version then makes no new copy, and the messages that the earlier version wrote would be in no copy.
+Move the copy, do not duplicate it, so that `backups/` does not keep a second, older file of the same data. The keep rules of section 8.3 delete such a file only 30 days after it was made, and `v0.1.0` never deletes it. (A later start of the target version still makes a new copy: `holds_the_state` in `store/copy.rs` compares the key `app.completeStartId`, or for a database of `v0.1.0` the migrations, and the earlier version changed them.)
 
 ## 9. The UI
 

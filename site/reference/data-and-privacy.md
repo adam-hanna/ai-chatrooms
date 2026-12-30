@@ -12,7 +12,7 @@
 
 ## What can leave your computer {#what-can-leave}
 
-The app itself sends only the requests of the [update check](#update-check) to another computer. Each CLI sends the text of its turns to its provider. That text can hold each file that the agent reads.
+The app itself sends only the requests of the updater to another computer: the [update check](#update-check) and, after your click, the download. Each CLI sends the text of its turns to its provider. That text can hold each file that the agent reads.
 
 - The app sets no read limit for an agent. A Codex agent on Ask or Edit in worktree runs a command that only reads with no request, also for a file outside its working folder, for example in your home folder. For Claude Code such a read on Edit in worktree was not tested. See [What an agent can read](../guide/permissions#reads).
 - On the API-key route, a command of the agent can read the key from its environment.
@@ -24,12 +24,13 @@ Put an agent only on a computer and in a user account where you accept that its 
 
 From version 0.2.0, the app checks for a new version 10 seconds after it starts, then each 6 hours, and when you click **Check now** ([Updates](./settings#updates)).
 
-- **The request.** One HTTPS `GET` of a public file of the latest release on GitHub: `https://github.com/adam-hanna/ai-chatrooms/releases/latest/download/latest.json`. It has the headers `User-Agent: tauri-plugin-updater/<version>` (the name and the version of the update component, today 2.14.1) and `Accept: application/json`. It holds no identifier, no version of the app, no account and no data of your rooms. GitHub sees the IP address of your computer and the time of the request.
-- **The download.** Only after you click **Update and restart**: one `GET` of the package of your system from the same release, with the same `User-Agent`. GitHub can send the request on to another host of GitHub. The app follows such a redirect only to an `https` address.
+- **The check.** One HTTPS `GET` of a public file: `https://github.com/adam-hanna/ai-chatrooms/releases/latest/download/latest.json`. GitHub answers with redirects (today two: to the file of the newest release, then to a download host of GitHub), and the app follows them. So one check is at most three requests, to two hosts today. Each request has the headers `Host`, `User-Agent: tauri-plugin-updater/<version>` (the name and the version of the update component, today 2.14.1) and `Accept: application/json`. A request after a redirect also has `Referer`, with the public address of the request before it.
+- **The download.** Only after you click **Update and restart**: one HTTPS `GET` of the package of your system from the same release, and the requests of its redirects. They have the same headers, but `Accept: application/octet-stream`.
+- No request holds an identifier, the version of the app, an account or data of your rooms. The app sends no cookie. It follows a redirect only to an `https` address. GitHub sees the IP address of your computer and the time of each request.
 - **The install.** The app installs only a package with a signature of the update key of this repository, for a version newer than the installed one. A changed or damaged package is refused. The notes of a release show as plain text, with no link.
-- **Off.** Settings, group "Updates", switch "Check for updates". When it is off, the app sends no update request at all. **Release page** still opens the release page in your browser.
+- **Off.** Settings, group "Updates", switch "Check for updates". When it is off, the app sends no update request at all. The [Releases page](https://github.com/adam-hanna/ai-chatrooms/releases) stays open to you in your browser.
 
-No agent can start, stop or see an update: no bus tool gives access to it.
+No agent can start, stop or cancel an update: no bus tool reaches the updater. While the app waits for the agents before the restart, the moderator tools `compact` and `restart` answer "The app is about to update. Try again after the restart.", and the bus tool `members` shows the state `held` for each agent that the app holds.
 
 ## Where the app keeps its data {#data-folder}
 

@@ -1073,7 +1073,7 @@ An AppImage takes GTK 3, the graphics libraries and some base libraries from the
 - A real desktop: a graphics card, Wayland, a window manager, the start from the menu, the file panel, a notification, "Show in file manager" (one label for each system since #541), and a screen with a high resolution.
 - A real login shell with the files of a user. The probe ran with a stand-in shell in the packages, and with bash and zsh in the tests of CI.
 - An update over an older version, and arm64.
-- The update from the app (`docs/design-updater.md`, sections 6 and 6.3): the AppImage install and its restart by `platform::start_app_image`, and the `.deb` that reads the key of the AppImage and opens the release page. The only run of the updater on Linux is the install case of `tests/update_server.rs` in CI: it writes an AppImage into a temporary folder and starts nothing.
+- The update from the app (`docs/design-updater.md`, sections 6 and 6.3): the AppImage install and its restart by `platform::start_app_image`, and the `.deb` that reads the key of the AppImage and opens the release page. The only install on Linux is the install case of `tests/update_server.rs` in CI: it writes an AppImage into a temporary folder and starts nothing.
 
 ## 12. Rotating log files (#231, PRD 12)
 
