@@ -67,7 +67,10 @@ use self::bridge::{Bridge, BridgeParts, CONTROL_CHANGE_LIMIT, Link};
 use self::endpoint::{Gate, Handler, Limits, NetConfig, Slot};
 use self::notices::{Answer, RemoteOs};
 use self::pairing::Window;
-use self::phones::{NEW_PHONE_NOTICE, NOT_REMOVED_NOTICE, NOT_SAVED_NOTICE, PhoneNoticeFrame};
+use self::phones::{
+    NEW_PHONE_NOTICE, NOT_REMOVED_NOTICE, NOT_SAVED_NOTICE, PhoneNoticeFrame,
+    REMOVAL_PENDING_NOTICE, REMOVED_NOTICE,
+};
 use self::settings::{PhoneEntry, Raw, Settings};
 use crate::error::{CommandError, ErrorKind};
 use crate::events::{EventSink, UiEvent};
@@ -505,6 +508,10 @@ impl RemoteService {
             bind_hold: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(any(test, feature = "test-support"))]
             binds_waiting: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            close_hold: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(any(test, feature = "test-support"))]
+            closes_waiting: std::sync::atomic::AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
             start_notice: AtomicBool::new(false),
             next_connection: AtomicU64::new(1),
@@ -805,6 +812,15 @@ impl RemoteService {
             .and_then(|bridge| bridge.ledger_bytes(device))
     }
 
+    /// The free bytes of the call budget of the phone `device`
+    /// (`bridge::CALL_BYTES_BUDGET`), when it has one.
+    pub fn free_call_bytes(&self, device: &[u8; 32]) -> Option<usize> {
+        self.inner
+            .bridge
+            .as_ref()
+            .and_then(|bridge| bridge.free_call_bytes(device))
+    }
+
     /// The public key of the pairing key of the open pairing window. It is
     /// a secret of the window: only a test reads it, to check that no file
     /// and no log line holds it.
@@ -837,6 +853,18 @@ impl RemoteService {
     /// The count of binds that wait for [`RemoteService::hold_bind`].
     pub fn binds_waiting(&self) -> usize {
         self.inner.binds_waiting.load(Ordering::SeqCst)
+    }
+
+    /// Keeps each close of the endpoint waiting until the guard drops, as a
+    /// slow close would. `None` when a test already holds it.
+    pub fn hold_close(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        Arc::clone(&self.inner.close_hold).try_lock_owned().ok()
+    }
+
+    /// The count of closes of the endpoint that wait for
+    /// [`RemoteService::hold_close`].
+    pub fn closes_waiting(&self) -> usize {
+        self.inner.closes_waiting.load(Ordering::SeqCst)
     }
 
     /// Waits until no change holds `op`, or the time ends. `false` when the
@@ -996,6 +1024,12 @@ pub struct Service {
     bind_hold: Arc<tokio::sync::Mutex<()>>,
     #[cfg(any(test, feature = "test-support"))]
     binds_waiting: std::sync::atomic::AtomicUsize,
+    /// A test holds it to keep the close of the endpoint waiting
+    /// ([`RemoteService::hold_close`]).
+    #[cfg(any(test, feature = "test-support"))]
+    close_hold: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(any(test, feature = "test-support"))]
+    closes_waiting: std::sync::atomic::AtomicUsize,
     stopped: AtomicBool,
     /// The notification of the start is due (section 9.7).
     start_notice: AtomicBool,
@@ -1519,6 +1553,13 @@ impl Service {
             bridge.end_tasks().await;
         }
         if let Some(running) = running {
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                let _ = self.closes_waiting.fetch_add(1, Ordering::SeqCst);
+                // Bounded as the other holds of the tests.
+                let _ = tokio::time::timeout(BIND_HOLD_LIMIT, self.close_hold.lock()).await;
+                let _ = self.closes_waiting.fetch_sub(1, Ordering::SeqCst);
+            }
             running.close(code, reason, Vec::new()).await;
         }
     }
@@ -2492,41 +2533,52 @@ impl Service {
                     }
                 }
                 Ok(FromPhone::Unpair) => {
-                    let hex = aichatrooms_remote::hex::encode(key.as_bytes());
+                    let bytes = *key.as_bytes();
+                    let hex = aichatrooms_remote::hex::encode(&bytes);
                     // Take the live entry first, so that the removal does
                     // not close the connection before the answer.
-                    let live = self.lock().live.remove(key.as_bytes());
-                    let removed = self
+                    let live = self.lock().live.remove(&bytes);
+                    match self
                         .remove_in_task(move |entry| entry.key == hex, false)
-                        .await;
-                    if let Some(result) = removed {
-                        match &result {
-                            Err(error) if is_store_behind(error) => {
+                        .await
+                    {
+                        Removal::Done(Err(error)) if !is_store_behind(&error) => {
+                            // Nothing changed: the phone stays paired and
+                            // connected, and it gets no `Unpaired`.
+                            self.not_removed(&bytes, &error);
+                            if !self.restore_live(&bytes, live, connection) {
+                                return;
+                            }
+                        }
+                        Removal::Done(result) => {
+                            if result.is_err() {
                                 // The phone is out of the list for this run,
                                 // but the change is not saved (section 9.2).
-                                self.not_saved(key.as_bytes());
+                                self.not_saved(&bytes);
                             }
-                            Err(error) => {
-                                // Nothing changed: the phone stays paired and
-                                // connected, and it gets no `Unpaired`.
-                                self.not_removed(key.as_bytes(), error);
-                                if let Some(live) = live {
-                                    self.lock().live.entry(*key.as_bytes()).or_insert(live);
-                                }
-                                continue;
-                            }
-                            Ok(_) => {}
+                            let _ =
+                                write_frame(send, &FromComputer::Unpaired, CONTROL_FRAME_MAX).await;
+                            let _ = send.finish();
+                            let _ =
+                                tokio::time::timeout(pairing::LAST_FRAME_WAIT, connection.closed())
+                                    .await;
+                            close(connection, CloseCode::NotPaired, b"");
+                            return;
                         }
-                        let _ = write_frame(send, &FromComputer::Unpaired, CONTROL_FRAME_MAX).await;
-                        let _ = send.finish();
-                        let _ = tokio::time::timeout(pairing::LAST_FRAME_WAIT, connection.closed())
-                            .await;
+                        Removal::Waits(task) => {
+                            // The outcome is not known yet: no `Unpaired` and
+                            // no `NotPaired`, which the phone reads as
+                            // "unpaired". The connection goes back into the
+                            // list of connections, so a removal that ends
+                            // well closes it with `NotPaired`; another result
+                            // comes as a notice (section 6.3).
+                            self.removal_pending(&bytes);
+                            if !self.restore_live(&bytes, live, connection) {
+                                return;
+                            }
+                            self.watch_removal(bytes, task, Some(connection.clone()));
+                        }
                     }
-                    // With no answer in time, no `Unpaired`: the removal goes
-                    // on in its own task, and the phone says that it does not
-                    // know the outcome.
-                    close(connection, CloseCode::NotPaired, b"");
-                    return;
                 }
                 Ok(FromPhone::RemovePhone {
                     phone,
@@ -2535,22 +2587,17 @@ impl Service {
                     if confirmation.confirms_remove_phone(&phone)
                         && self.claim_request_id(&confirmation.request_id)
                     {
+                        let bytes = *key.as_bytes();
                         let phone = phone.to_ascii_lowercase();
-                        let removed = self
+                        match self
                             .remove_in_task(move |entry| short_of(&entry.key) == phone, true)
-                            .await;
-                        match removed {
-                            Some(Err(error)) if is_store_behind(&error) => {
-                                self.not_saved(key.as_bytes());
+                            .await
+                        {
+                            Removal::Done(result) => self.tell_removal(&bytes, &result),
+                            Removal::Waits(task) => {
+                                self.removal_pending(&bytes);
+                                self.watch_removal(bytes, task, None);
                             }
-                            Some(Err(error)) if error.kind == ErrorKind::Invalid => tracing::info!(
-                                "a phone asked to remove a phone that is not one phone of the list"
-                            ),
-                            Some(Err(error)) => self.not_removed(key.as_bytes(), &error),
-                            Some(Ok(_)) => {}
-                            None => tracing::info!(
-                                "the removal of a phone waits for another change of the settings"
-                            ),
                         }
                     } else {
                         tracing::info!("a phone sent a removal with no valid confirmation");
@@ -2589,19 +2636,108 @@ impl Service {
     /// removal runs as a task of its own ([`Service::whole`]), which a lost
     /// connection does not stop. The caller waits at most
     /// [`CONTROL_CHANGE_LIMIT`] (section 9.4): the change can wait for a
-    /// panel of the OS that another change shows. `None` when it did not end
-    /// in time; it goes on then.
+    /// panel of the OS that another change shows. [`Removal::Waits`] with
+    /// the task when it did not end in time; it goes on then.
     async fn remove_in_task(
         self: &Arc<Self>,
         select: impl Fn(&PhoneEntry) -> bool + Send + 'static,
         exactly_one: bool,
-    ) -> Option<Result<Vec<PhoneEntry>, CommandError>> {
-        tokio::time::timeout(
-            CONTROL_CHANGE_LIMIT,
-            self.remove_phones(select, exactly_one),
-        )
-        .await
-        .ok()
+    ) -> Removal {
+        let inner = Arc::clone(self);
+        let mut task = tokio::spawn(async move { inner.remove_phones(select, exactly_one).await });
+        match tokio::time::timeout(CONTROL_CHANGE_LIMIT, &mut task).await {
+            Ok(result) => Removal::Done(result.unwrap_or_else(|_| Err(removal_failed()))),
+            Err(_) => Removal::Waits(task),
+        }
+    }
+
+    /// Puts the live entry of the connection that asked for an unpair back,
+    /// after a removal that failed or did not end in time. When another
+    /// connection of the same phone came in the meantime, this one closes
+    /// with `Replaced`, so that no connection stays outside the list of
+    /// connections (a later revoke closes each connection in it). `false`
+    /// when this connection closed.
+    fn restore_live(&self, key: &[u8; 32], live: Option<Live>, connection: &Connection) -> bool {
+        let Some(live) = live else {
+            close(connection, CloseCode::Replaced, b"");
+            return false;
+        };
+        let mut st = self.lock();
+        if st.live.contains_key(key) {
+            drop(st);
+            close(connection, CloseCode::Replaced, b"");
+            return false;
+        }
+        st.live.insert(*key, live);
+        true
+    }
+
+    /// The notice of the result of a removal that the phone `key` asked for:
+    /// `removed`, `not_saved` (in effect, not saved) or `not_removed`
+    /// (nothing changed, also for a short key of no phone or of more than
+    /// one phone).
+    fn tell_removal(&self, key: &[u8; 32], result: &Result<Vec<PhoneEntry>, CommandError>) {
+        match result {
+            Ok(removed) => {
+                let name = removed.first().map(|entry| entry.name.clone());
+                self.phone_notice_to(key, REMOVED_NOTICE, name);
+            }
+            Err(error) if is_store_behind(error) => self.not_saved(key),
+            Err(error) => self.not_removed(key, error),
+        }
+    }
+
+    /// The end of a removal that passed [`CONTROL_CHANGE_LIMIT`]: its result
+    /// goes to the phone `key` as a notice. For an unpair (`asked` is the
+    /// connection that asked), a removal in effect also closes that
+    /// connection with `NotPaired`.
+    fn watch_removal(
+        self: &Arc<Self>,
+        key: [u8; 32],
+        task: JoinHandle<Result<Vec<PhoneEntry>, CommandError>>,
+        asked: Option<Connection>,
+    ) {
+        let inner = Arc::clone(self);
+        drop(tokio::spawn(async move {
+            let result = task.await.unwrap_or_else(|_| Err(removal_failed()));
+            match &asked {
+                Some(connection) => match &result {
+                    Err(error) if !is_store_behind(error) => inner.not_removed(&key, error),
+                    _ => {
+                        if result.is_err() {
+                            inner.not_saved(&key);
+                        }
+                        close(connection, CloseCode::NotPaired, b"");
+                    }
+                },
+                None => inner.tell_removal(&key, &result),
+            }
+        }));
+    }
+
+    /// Tells the phone `key` that its removal did not end yet: its result
+    /// comes later.
+    fn removal_pending(&self, key: &[u8; 32]) {
+        tracing::info!(
+            phone = %short_key(key),
+            "the removal that a phone asked for waits for another change of the settings"
+        );
+        self.phone_notice_to(key, REMOVAL_PENDING_NOTICE, None);
+    }
+
+    /// A notice of the computer to the phone `key` only.
+    fn phone_notice_to(&self, key: &[u8; 32], kind: &str, member_name: Option<String>) {
+        if let Some(bridge) = &self.bridge {
+            bridge.notice_to(
+                &PhoneNoticeFrame {
+                    kind: kind.to_owned(),
+                    room_name: self.computer_name.clone(),
+                    member_name,
+                    count: 1,
+                },
+                key,
+            );
+        }
     }
 
     /// Tells the phone `key` that its removal was not done: nothing changed.
@@ -2612,17 +2748,7 @@ impl Service {
             message = %error.message,
             "the removal that a phone asked for was not done"
         );
-        if let Some(bridge) = &self.bridge {
-            bridge.notice_to(
-                &PhoneNoticeFrame {
-                    kind: NOT_REMOVED_NOTICE.to_owned(),
-                    room_name: self.computer_name.clone(),
-                    member_name: None,
-                    count: 1,
-                },
-                key,
-            );
-        }
+        self.phone_notice_to(key, NOT_REMOVED_NOTICE, None);
     }
 
     /// Tells the phone `key` that its change is in effect but not saved
@@ -2633,17 +2759,7 @@ impl Service {
             phone = %short_key(key),
             "the change of a phone is in effect but not saved"
         );
-        if let Some(bridge) = &self.bridge {
-            bridge.notice_to(
-                &PhoneNoticeFrame {
-                    kind: NOT_SAVED_NOTICE.to_owned(),
-                    room_name: self.computer_name.clone(),
-                    member_name: None,
-                    count: 1,
-                },
-                key,
-            );
-        }
+        self.phone_notice_to(key, NOT_SAVED_NOTICE, None);
     }
 }
 
@@ -2708,6 +2824,19 @@ impl Handler for LoopHandler {
 
 /// The answer to a change that removes a phone or turns remote access off
 /// when the key store did not take the new counter (section 9.2).
+/// The result of [`Service::remove_in_task`].
+enum Removal {
+    /// The removal ended in time.
+    Done(Result<Vec<PhoneEntry>, CommandError>),
+    /// It goes on in its task after [`CONTROL_CHANGE_LIMIT`].
+    Waits(JoinHandle<Result<Vec<PhoneEntry>, CommandError>>),
+}
+
+/// The error of a removal whose task gave no result (a panic).
+fn removal_failed() -> CommandError {
+    CommandError::new(ErrorKind::Internal, "The removal failed on the computer.")
+}
+
 /// The text of [`store_behind_error`].
 const STORE_BEHIND: &str = "The change is in effect, but the key store did not save it. An older copy of the settings could undo it. Try the change again.";
 

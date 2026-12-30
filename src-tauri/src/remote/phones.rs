@@ -76,6 +76,17 @@ pub const NOT_SAVED_NOTICE: &str = "not_saved";
 /// the name of the computer.
 pub const NOT_REMOVED_NOTICE: &str = "not_removed";
 
+/// The kind of the notice "the phone was removed", the answer to a removal
+/// of another phone from this phone. Its `memberName` is the name of the
+/// removed phone.
+pub const REMOVED_NOTICE: &str = "removed";
+
+/// The kind of the notice "the removal did not end yet" (a removal or an
+/// unpair of this phone passed the limit of 5 s, for example while the
+/// computer shows a panel). The result comes later as `removed`,
+/// `not_saved` or `not_removed`, or as the close `NotPaired` of an unpair.
+pub const REMOVAL_PENDING_NOTICE: &str = "removal_pending";
+
 /// The limits of the lanes of one phone. A test gives smaller ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaneLimits {

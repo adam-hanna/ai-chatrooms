@@ -106,20 +106,27 @@ pub const CALL_READ_LIMIT: Duration = wire::READ_WITH_NO_ANSWER;
 
 /// The most time that a removal or an unpair of a phone waits for the change
 /// of the settings, which can wait for a panel of the OS (section 8.4). The
-/// change goes on in its own task after this time. Less than the 10 s that
-/// the phone waits for `Unpaired`.
+/// change goes on in its own task after this time, and the phone gets the
+/// notice `removal_pending` (section 6.3). Less than the 10 s that the phone
+/// waits for `Unpaired`.
 pub const CONTROL_CHANGE_LIMIT: Duration = Duration::from_secs(5);
 
 /// The most time that the end of the tasks of the bridge waits for them
 /// after their abort, inside the stop limit of remote access.
 pub const BRIDGE_STOP_LIMIT: Duration = Duration::from_millis(200);
 
-/// The most bytes of `Call` frames that the calls of one connection hold at
-/// the same time: two calls of the largest size. A call that does not fit
-/// gets `unavailable` with [`CALLS_TOO_LARGE`] before its frame is read. So
-/// 32 large calls of one phone cannot make the computer hold gigabytes
-/// (the parsed arguments take at most about 16 times their bytes).
+/// The most bytes of `Call` frames that the calls of one phone hold at the
+/// same time, over each connection of that phone and each change that still
+/// runs: two calls of the largest size. A call that does not fit waits for
+/// the bytes, at most [`CALL_BUDGET_WAIT`], before its body is read; then it
+/// gets `unavailable` with [`CALLS_TOO_LARGE`]. So the calls of one phone
+/// cannot make the computer hold gigabytes (the parsed arguments take at
+/// most about 16 times their bytes).
 pub const CALL_BYTES_BUDGET: usize = 2 * CALL_FRAME_MAX;
+
+/// The most time that a call waits for bytes of [`CALL_BYTES_BUDGET`],
+/// inside the 60 s of the read of a call.
+pub const CALL_BUDGET_WAIT: Duration = Duration::from_secs(30);
 
 /// The texts of the refusals of the bridge.
 pub const NEEDS_PROOF: &str = "This action needs your confirmation on the phone first.";
@@ -134,8 +141,12 @@ pub const READ_AGAIN: &str =
 pub const NO_CALL: &str = "The phone sent no call on this stream.";
 pub const NOT_AN_OBJECT: &str = "The arguments of a call must be a JSON object.";
 pub const CORE_GONE: &str = "The app on the computer stops.";
-pub const CALLS_TOO_LARGE: &str = "The phone sent too much data at the same time. \
-     The action was not done. Try again when the other actions end.";
+/// The refusal of a call that did not get its bytes in time. The bridge did
+/// not read the call, so it does not know if it is a resend of a change that
+/// ran: the text is true in both cases.
+pub const CALLS_TOO_LARGE: &str = "The computer did not read this request: the phone sent \
+     too much data at the same time. If the phone sent this action before, it can be done \
+     already. Look before you try again.";
 
 // ---------------------------------------------------------------------------
 // The arms
@@ -604,8 +615,8 @@ pub struct Link {
     id: u64,
     outbox: Arc<Outbox>,
     target: Option<TargetId>,
-    /// The bytes of `Call` frames that this connection may hold
-    /// ([`CALL_BYTES_BUDGET`]).
+    /// The bytes of `Call` frames that this phone may hold
+    /// ([`CALL_BYTES_BUDGET`]), shared by each connection of the phone.
     budget: Arc<Semaphore>,
     bridge: Weak<Bridge>,
 }
@@ -645,6 +656,8 @@ pub struct Bridge {
     fanout: Option<Arc<FanoutSink>>,
     phones: Phones,
     ledgers: Mutex<HashMap<[u8; 32], Ledger>>,
+    /// The byte budget of the calls of each phone ([`CALL_BYTES_BUDGET`]).
+    budgets: Mutex<HashMap<[u8; 32], Arc<Semaphore>>>,
     tasks: Mutex<Tasks>,
     live: Arc<AtomicUsize>,
     stopped: AtomicBool,
@@ -687,6 +700,7 @@ impl Bridge {
             fanout: parts.fanout,
             phones: Phones::new(parts.lanes),
             ledgers: Mutex::new(HashMap::new()),
+            budgets: Mutex::new(HashMap::new()),
             tasks: Mutex::new(Tasks {
                 set: JoinSet::new(),
                 stopped: false,
@@ -702,6 +716,10 @@ impl Bridge {
         self.ledgers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn budgets(&self) -> MutexGuard<'_, HashMap<[u8; 32], Arc<Semaphore>>> {
+        self.budgets.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The lanes of a new connection, before its Welcome (section 6.3).
     pub fn open(self: &Arc<Self>, key: [u8; 32], id: u64) -> Arc<Link> {
         let outbox = self.phones.open(id, key);
@@ -714,7 +732,11 @@ impl Bridge {
             id,
             outbox,
             target,
-            budget: Arc::new(Semaphore::new(CALL_BYTES_BUDGET)),
+            budget: Arc::clone(
+                self.budgets()
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(Semaphore::new(CALL_BYTES_BUDGET))),
+            ),
             bridge: Arc::downgrade(self),
         })
     }
@@ -750,6 +772,14 @@ impl Bridge {
     /// runs goes on, and its answer is not kept.
     pub fn forget(&self, key: &[u8; 32]) {
         self.ledgers().remove(key);
+        self.budgets().remove(key);
+    }
+
+    /// The bytes of the budget of the calls of `key` that are free now.
+    pub fn free_call_bytes(&self, key: &[u8; 32]) -> Option<usize> {
+        self.budgets()
+            .get(key)
+            .map(|budget| budget.available_permits())
     }
 
     /// Gives a notice to each connected phone but `except`.
@@ -882,7 +912,9 @@ impl Bridge {
         let (call, permit) = match frame {
             Ok(Ok(Read::Call(call, permit))) => (call, permit),
             Ok(Ok(Read::OverBudget)) => {
-                tracing::info!("a phone sent more call bytes than its budget; the call is refused");
+                tracing::info!(
+                    "the calls of a phone held their byte budget for too long; the call is refused"
+                );
                 return Outcome::Reply(failed(ErrorKind::Unavailable, CALLS_TOO_LARGE));
             }
             Ok(Err(error)) if error.close_code().is_some() => {
@@ -1095,8 +1127,8 @@ enum Read {
     /// A `Call`, with the bytes of its frame from the budget of the
     /// connection.
     Call(Call, OwnedSemaphorePermit),
-    /// The length of the frame does not fit in the budget now. Nothing more
-    /// of the stream was read.
+    /// The bytes of the frame did not come free in [`CALL_BUDGET_WAIT`].
+    /// Nothing more of the stream was read.
     OverBudget,
 }
 
@@ -1132,7 +1164,12 @@ async fn read_call<R: AsyncRead + Unpin>(
         });
     }
     let cost = u32::try_from(len + LENGTH_BYTES).unwrap_or(u32::MAX);
-    let Ok(permit) = Arc::clone(budget).try_acquire_many_owned(cost) else {
+    let permit = tokio::time::timeout(
+        CALL_BUDGET_WAIT,
+        Arc::clone(budget).acquire_many_owned(cost),
+    )
+    .await;
+    let Ok(Ok(permit)) = permit else {
         return Ok(Read::OverBudget);
     };
     // The frame with its length, for `wire::decode`. It grows only as the
@@ -1495,6 +1532,86 @@ mod tests {
         both.start("new", "h", rx(), past);
         assert!(!has(&both, "id5"));
         assert!(has(&both, "id3"));
+    }
+
+    /// Round 2 review of PR #600 (R2-P2-1): the pair of rules. The phone
+    /// sends a change again only within `OPEN_CHANGE_LIFE` from its first
+    /// send; the computer receives it after that send and keeps its entry
+    /// for `RESEND_WINDOW` from its end. So each resend finds the entry, also
+    /// with a full ledger of newer changes and after each sweep.
+    #[test]
+    fn each_resend_in_the_life_of_a_change_finds_its_entry() {
+        assert!(RESEND_WINDOW >= aichatrooms_remote::client::OPEN_CHANGE_LIFE);
+        assert!(LEDGER_KEEP >= RESEND_WINDOW);
+        let life = aichatrooms_remote::client::OPEN_CHANGE_LIFE;
+        let sent = Instant::now();
+        let second = Duration::from_secs(1);
+        // The computer gets the change 0 to 4 minutes after the first send
+        // (a slow link), and the body takes 0 s to 3 minutes.
+        for received in [0, 1, 60, 240] {
+            for runs in [0, 1, 180] {
+                let start = sent + second * received;
+                let end = start + second * runs;
+                let mut ledger = Ledger::default();
+                assert!(matches!(ledger.look("a", "h", start), Lookup::New));
+                ledger.start("a", "h", rx(), start);
+                ledger.finish("a", Kept::of(&reply_of(100)), end);
+                // 63 newer changes fill the ledger and end at once.
+                for n in 0..(LEDGER_ENTRIES - 1) {
+                    let id = format!("n{n}");
+                    assert!(matches!(ledger.look(&id, "h", end), Lookup::New));
+                    ledger.start(&id, "h", rx(), end);
+                    ledger.finish(&id, Kept::of(&reply_of(100)), end);
+                }
+                // Each moment in the life of the phone: a newer change comes
+                // first, then the resend of `a`.
+                let mut at = end;
+                let mut newer = 0;
+                while at < sent + life {
+                    newer += 1;
+                    let id = format!("newer{newer}");
+                    if matches!(ledger.look(&id, "h", at), Lookup::New) {
+                        ledger.start(&id, "h", rx(), at);
+                        ledger.finish(&id, Kept::of(&reply_of(100)), at);
+                    }
+                    assert!(
+                        matches!(ledger.look("a", "h", at), Lookup::Done(_)),
+                        "received {received} s, runs {runs} s, at {:?}",
+                        at - sent
+                    );
+                    at += second * 7;
+                }
+            }
+        }
+    }
+
+    /// Round 2 review of PR #600 (R2-P3-5): a `Link` that goes with no
+    /// `Bridge::close` (a session future that a stop drops) still removes
+    /// its lanes and its target of the fan-out point.
+    #[test]
+    fn a_link_that_drops_with_no_close_leaves_no_lane_and_no_target() {
+        let window = Arc::new(crate::events::RecordingSink::new());
+        let fanout = Arc::new(FanoutSink::new(window));
+        let parts = BridgeParts {
+            core: Weak::new(),
+            hold: UpdateHold::default(),
+            fanout: Some(Arc::clone(&fanout)),
+            lanes: LaneLimits::default(),
+            hook: None,
+        };
+        let bridge = Arc::new(Bridge::new(parts));
+        let link = bridge.open([7; 32], 1);
+        assert_eq!(bridge.open_lanes(), 1);
+        assert_eq!(fanout.target_count(), 1);
+        drop(link);
+        assert_eq!(bridge.open_lanes(), 0);
+        assert_eq!(fanout.target_count(), 0);
+        // A close, then the drop: nothing twice.
+        let link = bridge.open([7; 32], 2);
+        bridge.close(&link);
+        drop(link);
+        assert_eq!(bridge.open_lanes(), 0);
+        assert_eq!(fanout.target_count(), 0);
     }
 
     #[test]
