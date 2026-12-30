@@ -139,7 +139,8 @@ pub const SMALL_CALL_MAX: usize = 16 * 1024;
 /// when [`CALL_BYTES_BUDGET`] is taken or a large call waits for it. So the
 /// calls of one phone hold at most `CALL_BYTES_BUDGET + CALL_RESERVE_BYTES`
 /// bytes of call frames. A small call that does not fit in the reserve
-/// either waits, as a large call does, at most [`CALL_BUDGET_WAIT`].
+/// either waits, as a large call does, at most [`CALL_BUDGET_WAIT`], for
+/// the bytes of the main budget or of the reserve, whichever is first.
 pub const CALL_RESERVE_BYTES: usize = 4 * SMALL_CALL_MAX;
 
 /// The byte budget of the calls of one phone, shared by each connection of
@@ -159,17 +160,26 @@ impl CallBytes {
     }
 
     /// The bytes of a frame of `cost` bytes, in at most
-    /// [`CALL_BUDGET_WAIT`]. The main budget serves its calls in order, so
-    /// a small call takes the reserve when the main budget has no bytes for
-    /// it at once. `None` at the limit.
+    /// [`CALL_BUDGET_WAIT`]. A small call asks the main budget first and
+    /// the reserve second (`biased`), and takes the first bytes that come.
+    /// The main budget serves its calls in order: with a call in its queue,
+    /// the ask of the small call waits behind it, so the small call takes
+    /// the reserve when the main budget has no bytes for it at once. The
+    /// wait that loses ends, and its semaphore gets back each byte that it
+    /// gave to it. `None` at the limit.
     async fn take(&self, cost: u32) -> Option<OwnedSemaphorePermit> {
         let small = usize::try_from(cost).is_ok_and(|cost| cost <= SMALL_CALL_MAX);
         if small {
-            if let Ok(permit) = Arc::clone(&self.main).try_acquire_many_owned(cost) {
-                return Some(permit);
-            }
+            let main = Arc::clone(&self.main).acquire_many_owned(cost);
             let reserve = Arc::clone(&self.reserve).acquire_many_owned(cost);
-            return tokio::time::timeout(CALL_BUDGET_WAIT, reserve)
+            let first = async {
+                tokio::select! {
+                    biased;
+                    permit = main => permit,
+                    permit = reserve => permit,
+                }
+            };
+            return tokio::time::timeout(CALL_BUDGET_WAIT, first)
                 .await
                 .ok()
                 .and_then(Result::ok);
@@ -835,6 +845,14 @@ impl Bridge {
         self.budgets()
             .get(key)
             .map(|budget| budget.main.available_permits())
+    }
+
+    /// The free bytes of the reserve of the small calls of the phone `key`
+    /// ([`CALL_RESERVE_BYTES`]), when it has a budget.
+    pub fn free_reserve_bytes(&self, key: &[u8; 32]) -> Option<usize> {
+        self.budgets()
+            .get(key)
+            .map(|budget| budget.reserve.available_permits())
     }
 
     /// Gives a notice to each connected phone but `except`.

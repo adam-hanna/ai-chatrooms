@@ -139,7 +139,6 @@ impl Catalog {
         self.entries.get(id)
     }
 
-    /// The ID of each provider, in order.
     /// The text `remoteNote` of each entry that has one, in the order of
     /// the IDs (issue #598).
     pub fn remote_notes(&self) -> Vec<String> {
@@ -149,6 +148,7 @@ impl Catalog {
             .collect()
     }
 
+    /// The ID of each provider, in order.
     pub fn ids(&self) -> impl Iterator<Item = &ProviderId> {
         self.entries.keys()
     }

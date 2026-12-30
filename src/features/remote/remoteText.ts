@@ -141,7 +141,6 @@ export const RESET_TEXT =
 export const NOT_CONFIRMED_TEXT =
   "Not confirmed: the phone did not connect since it was paired. The entry ends after 10 minutes with no connection.";
 
-/** The state of the switch, in a few words. */
 /**
  * `stateText` as a sentence: with a period, but not after "…" (issue #598:
  * "Starting…." had two periods).
@@ -151,6 +150,7 @@ export function stateSentence(state: RemoteState): string {
   return /[.…]$/.test(text) ? text : `${text}.`;
 }
 
+/** The state of the switch, in a few words. */
 export function stateText(state: RemoteState): string {
   switch (state.kind) {
     case "off":

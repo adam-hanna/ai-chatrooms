@@ -847,6 +847,15 @@ impl RemoteService {
             .and_then(|bridge| bridge.free_call_bytes(device))
     }
 
+    /// The free bytes of the reserve of the small calls of the phone
+    /// `device` (`bridge::CALL_RESERVE_BYTES`), when it has a budget.
+    pub fn free_reserve_bytes(&self, device: &[u8; 32]) -> Option<usize> {
+        self.inner
+            .bridge
+            .as_ref()
+            .and_then(|bridge| bridge.free_reserve_bytes(device))
+    }
+
     /// The public key of the pairing key of the open pairing window. It is
     /// a secret of the window: only a test reads it, to check that no file
     /// and no log line holds it.
