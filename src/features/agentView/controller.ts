@@ -78,7 +78,8 @@ import type { MemberView } from "../../bindings/MemberView";
 import type { RoomEventView } from "../../bindings/RoomEventView";
 import type { TranscriptEvent } from "../../bindings/TranscriptEvent";
 import type { TranscriptTurn } from "../../bindings/TranscriptTurn";
-import { toCoreError } from "../../core/errors";
+import { errorText } from "../../core/coreText";
+import { CoreError, toCoreError } from "../../core/errors";
 import type { CoreEvent } from "../../core/events";
 import { EventGate } from "../../state/gate";
 import {
@@ -132,13 +133,17 @@ export type AgentViewApi = {
  * and of "Load older turns"; `follow`: the turns of a read of the newest
  * page; `previewBytes`: the preview of a tool result (`undefined`: the
  * default of the core); `shrink`: a page that the bridge refuses as too large
- * is asked again with fewer turns.
+ * is asked again with fewer turns; `waitAfterFailure`: after a failed read of
+ * the first page, the loop does not read it again by itself (a phone on a
+ * mobile network). The desktop keeps its behaviour: the loop reads the first
+ * page again while the marks wait.
  */
 export type HistoryPaging = {
   page: number;
   follow: number;
   previewBytes: number | undefined;
   shrink: boolean;
+  waitAfterFailure: boolean;
 };
 
 /** The desktop: 50 turns, each tool result up to 16 KiB (docs/design-agent-view.md, section 4.2). */
@@ -147,6 +152,7 @@ export const DESKTOP_PAGING: HistoryPaging = {
   follow: FOLLOW_PAGE,
   previewBytes: undefined,
   shrink: false,
+  waitAfterFailure: false,
 };
 
 /** The phone: 5 turns, each tool result up to 2 KiB (docs/design-phone.md, section 6.5). */
@@ -155,7 +161,11 @@ export const PHONE_PAGING: HistoryPaging = {
   follow: 5,
   previewBytes: 2048,
   shrink: true,
+  waitAfterFailure: true,
 };
+
+/** The sentence after the error of the core when one turn is too large for the phone. */
+export const TOO_LARGE_AT_ONE = "Open this agent on the computer.";
 
 /** The most room events of one `read_room_events` call (`READ_ROOM_EVENTS_LIMIT` of the core). */
 export const EVENT_PAGE = 200;
@@ -215,7 +225,10 @@ export function createHistoryController(
             : await api.readTranscript(memberId, before, ask, paging.previewBytes);
         return { page, limit: ask };
       } catch (reason: unknown) {
-        if (!paging.shrink || ask <= 1 || toCoreError(reason).kind !== "invalid") throw reason;
+        const error = toCoreError(reason);
+        if (!paging.shrink || error.kind !== "invalid") throw reason;
+        // One turn is still too large for the phone: only the computer can show it.
+        if (ask <= 1) throw new CoreError(error.kind, `${errorText(error)} ${TOO_LARGE_AT_ONE}`);
         ask = Math.max(1, Math.floor(ask / 2));
       }
     }
@@ -224,6 +237,13 @@ export function createHistoryController(
   const gate = new EventGate<CoreEvent>();
   /** The first page is in the state. */
   let loaded = false;
+  /**
+   * With `paging.waitAfterFailure`: the read of the first page failed, and
+   * nobody asked again since. The loop then stops: it does not read the first
+   * page again by itself (review of PR #594, P2-4). A refresh, "Read again"
+   * or an event asks again.
+   */
+  let firstFailed = false;
   /** `room://deleted` of the room: no more reads. */
   let deleted = false;
   /** The listeners of the current `start` exist, and it did not stop. */
@@ -288,9 +308,12 @@ export function createHistoryController(
         if (wantHeader) {
           wantHeader = false;
           await readHeader();
-        } else if (wantNewest || !loaded) {
+        } else if (wantNewest || (!loaded && !firstFailed)) {
           wantNewest = false;
           await readNewest();
+        } else if (!loaded) {
+          // The first page failed: the other reads wait for the next ask.
+          break;
         } else if (wantMarks || (wantOlderMarks && wantTurns.size === 0)) {
           // A read after the newest event also runs the older loop (review
           // of PR #475, P2-2): a resync and "Load older turns" together read
@@ -377,6 +400,7 @@ export function createHistoryController(
   }
 
   async function readNewest(): Promise<void> {
+    firstFailed = false;
     try {
       if (!loaded) {
         const seq = state.activitySeq;
@@ -396,7 +420,8 @@ export function createHistoryController(
         let seq = state.activitySeq;
         let { page, limit } = await readPage(null, paging.follow);
         if (isEnded()) return;
-        if (!joins(state.turns, page, limit)) {
+        // On the phone the follow page is the whole page: a second read gives the same turns.
+        if (!joins(state.turns, page, limit) && paging.follow !== paging.page) {
           seq = state.activitySeq;
           ({ page, limit } = await readPage(null, paging.page));
           if (isEnded()) return;
@@ -417,6 +442,7 @@ export function createHistoryController(
       }
       if (wantOpenPart && !isEnded()) askOpenPart();
     } catch (reason: unknown) {
+      if (!loaded && paging.waitAfterFailure) firstFailed = true;
       fail(reason);
     }
   }

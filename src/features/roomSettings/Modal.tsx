@@ -57,6 +57,18 @@ export const BackLayersContext = createContext<BackLayers | null>(null);
 /**
  * Makes a page or a dialog one layer of the back stack while `open`. The back
  * gesture then calls `close`. With no stack (the desktop) it does nothing.
+ *
+ * The rules of a layer (docs/design-phone.md, section 14.1):
+ *
+ * - When `close` gives `true` (or nothing), the layer must really close: the
+ *   stack removed it, so a layer that stays open has no layer, and the next
+ *   gesture closes the layer under it.
+ * - A layer with a write in flight gives `false`: it stays open, with its
+ *   history entry. A dialog uses `busy`, a page `usePageBusy`.
+ * - React runs the effects of a child before the effects of its parent. So
+ *   the layer of a page comes before the content of the page in the tree (a
+ *   sibling before it, not a parent of it). Else a dialog that mounts with
+ *   the page is under the page in the stack.
  */
 export function useBackLayer(open: boolean, close: () => boolean | undefined): void {
   const layers = useContext(BackLayersContext);
@@ -66,6 +78,30 @@ export function useBackLayer(open: boolean, close: () => boolean | undefined): v
     if (!open || layers === null) return;
     return layers.push(() => latest.current());
   }, [open, layers]);
+}
+
+/**
+ * The guard of one page of the phone: `hold` says that a write runs, and the
+ * function that it gives says that the write ended. The page refuses to
+ * close while a write runs.
+ */
+export type PageGuard = { hold(): () => void };
+
+/** The guard of the page that holds a component, or `null` (the desktop, a dialog test). */
+export const PageGuardContext = createContext<PageGuard | null>(null);
+
+/**
+ * While `busy`, the page of the phone that holds this component refuses to
+ * close: the back gesture and its Back button keep it, with its history
+ * entry (the rule of `useBackLayer`). With no page (the desktop) it does
+ * nothing.
+ */
+export function usePageBusy(busy: boolean): void {
+  const guard = useContext(PageGuardContext);
+  useEffect(() => {
+    if (!busy || guard === null) return;
+    return guard.hold();
+  }, [busy, guard]);
 }
 
 /** The class of the box of a dialog in the phone form: a sheet from the bottom. */
@@ -92,6 +128,11 @@ export type ModalProps = {
    * agent dialog of docs/design-m5.md, section 15.2: `agentForm/agentDialog.css`).
    */
   className?: string | undefined;
+  /**
+   * Closes the dialog: Escape, and the back gesture of the phone. It must
+   * really close it (the rule of `useBackLayer`): the stack removed its
+   * layer already.
+   */
   onClose: () => void;
   children: ReactNode;
 };

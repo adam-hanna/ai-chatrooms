@@ -245,6 +245,18 @@ export type RoomViewProps = {
    * the page of the room. The desktop has none.
    */
   onBack?: () => void;
+  /**
+   * The phone form: `false` while another page lies over the page of the
+   * room. The page stays mounted, so the draft, the view and the place in
+   * the timeline stay; the chat does not show, so the room is not marked
+   * read. The desktop gives none (`true`).
+   */
+  shown?: boolean;
+  /**
+   * The phone form: the open approval requests of all rooms, for the line of
+   * the header that stays in view on a phone on its side (section 14.2).
+   */
+  requests?: { count: number; onOpen: () => void };
 };
 
 /**
@@ -456,9 +468,10 @@ export function RoomView(props: RoomViewProps): JSX.Element {
   // and an open close proposal. The core sends no desktop notice while the
   // window has the focus, so this button is the only sign.
   const { onChatShown } = props;
+  const pageShown = props.shown !== false;
   useEffect(() => {
-    onChatShown?.(summary.id, middle === "chat");
-  }, [middle, onChatShown, summary.id]);
+    onChatShown?.(summary.id, pageShown && middle === "chat");
+  }, [middle, onChatShown, summary.id, pageShown]);
   const waiting = waitingCount(summary);
   const signs: ChatSign[] = [];
   if (middle !== "chat") {
@@ -574,7 +587,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
         <Timeline
           messages={room.messages}
           members={room.members}
-          active={middle === "chat"}
+          active={pageShown && middle === "chat"}
           {...paging}
           {...timelineRoom}
         />
@@ -595,7 +608,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
     <div className="room-view" hidden={middle !== "agents"}>
       <AgentView
         members={members}
-        active={middle === "agents"}
+        active={pageShown && middle === "agents"}
         selected={agentId}
         onSelect={setAgentId}
         focusKey={agentFocus}
@@ -633,6 +646,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
         summary={summary}
         heading={heading}
         onBack={props.onBack}
+        requests={props.requests}
         middle={middle}
         onMiddle={(view) => (view === "agents" ? showAgents() : setMiddle(view))}
         signs={signs}
@@ -965,6 +979,7 @@ function PhoneRoom(props: {
   summary: RoomSummary;
   heading: RefObject<HTMLHeadingElement | null>;
   onBack: (() => void) | undefined;
+  requests: { count: number; onOpen: () => void } | undefined;
   middle: MiddleView;
   onMiddle: (view: MiddleView) => void;
   signs: ChatSign[];
@@ -997,6 +1012,25 @@ function PhoneRoom(props: {
           <h1 ref={props.heading} tabIndex={-1}>
             {summary.name}
           </h1>
+          {/*
+           * A phone on its side: this line stays in view (room.phone.css), so
+           * it has the signs too. The CSS shows them only there. The facts
+           * row below has the tap form of Full auto for a screen reader.
+           */}
+          {summary.fullAuto && (
+            <span className="badge badge-warning room-phone-side-sign" aria-hidden="true">
+              Full auto
+            </span>
+          )}
+          {props.requests !== undefined && props.requests.count > 0 && (
+            <button
+              type="button"
+              className="room-phone-side-sign room-phone-requests"
+              onClick={props.requests.onOpen}
+            >
+              {openRequestsText(props.requests.count)}
+            </button>
+          )}
           <button
             type="button"
             className="room-phone-menu-button"
@@ -1142,4 +1176,14 @@ function FullAutoSign(props: {
       </div>
     </>
   );
+}
+
+/** The count of the open approval requests, in words: the bar of the phone. */
+export function approvalsWaitText(count: number): string {
+  return count === 1 ? "1 approval waits" : `${count} approvals wait`;
+}
+
+/** The count of the open approval requests in the line of a room on a phone on its side. */
+export function openRequestsText(count: number): string {
+  return count === 1 ? "1 open request" : `${count} open requests`;
 }

@@ -176,6 +176,39 @@ describe("Full auto in the header (design 16.3)", () => {
   });
 });
 
+describe("the line that stays in view on a phone on its side (P2-1)", () => {
+  test("has Back, the name, Full auto and the count of the open requests", async () => {
+    const onOpen = vi.fn();
+    renderRoom({ fullAuto: true }, { requests: { count: 2, onOpen } });
+    const top = element(header().querySelector(".room-phone-top"));
+    const line = within(top);
+    line.getByRole("button", { name: "Back" });
+    line.getByRole("heading", { name: "Review loop", level: 1 });
+    expect(top.querySelector(".room-phone-side-sign.badge")?.textContent).toBe("Full auto");
+    await settle(() => fireEvent.click(line.getByRole("button", { name: "2 open requests" })));
+    expect(onOpen).toHaveBeenCalledOnce();
+    // The facts, with the tap form of Full auto, are not in this line.
+    expect(top.contains(screen.getByRole("button", { name: FULL_AUTO_SIGN }))).toBe(false);
+  });
+
+  test("has no count with no open request, and no Full auto when the switch is off", () => {
+    renderRoom({}, { requests: { count: 0, onOpen: vi.fn() } });
+    const top = element(header().querySelector(".room-phone-top"));
+    expect(top.querySelector(".room-phone-side-sign")).toBeNull();
+  });
+});
+
+describe("the page under another page (P1-1)", () => {
+  test("shown false: the chat does not show, so the room is not marked read; true again marks it", async () => {
+    const onChatShown = vi.fn();
+    const props = renderRoom({}, { onChatShown, shown: false });
+    expect(onChatShown).toHaveBeenLastCalledWith(props.summary.id, false);
+    cleanup();
+    renderRoom({}, { onChatShown, shown: true });
+    expect(onChatShown).toHaveBeenLastCalledWith(props.summary.id, true);
+  });
+});
+
 describe("the switch Chat, Agents, Members (design 14.2)", () => {
   test("has three buttons under the header, and Members shows the members panel", async () => {
     renderRoom();

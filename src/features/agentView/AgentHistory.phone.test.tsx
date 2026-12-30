@@ -19,7 +19,24 @@ failOnConsoleErrors();
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
 });
+
+/**
+ * Gives the history box a height, and puts each block in the visible area.
+ * jsdom has no layout: with no height the view reads nothing near the view
+ * on any form, so a test with no layout cannot see the rule of the phone.
+ */
+function layout(): void {
+  const element = screen.getByRole("region", { name: "History of impl" });
+  Object.defineProperties(element, {
+    clientHeight: { configurable: true, get: () => 500 },
+    scrollHeight: { configurable: true, get: () => 500 },
+  });
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(
+    () => ({ top: 0, bottom: 100, height: 100 }) as DOMRect,
+  );
+}
 
 const IMPL = member(MEMBER_ID, { name: "impl" });
 const OUTPUT = "ok 1 - parses the date\n".repeat(2000);
@@ -40,6 +57,9 @@ test("the first page is 5 turns with a preview; Show all reads the whole result 
   const read = core.answer("readTranscript", [turn("t1", { events: [preview(0)] })]);
   expect(read.args).toEqual([MEMBER_ID, null, 5, PREVIEW]);
   await settle();
+  // The result is in the visible area: the desktop reads it now by itself (M6).
+  layout();
+  await settle(() => fireEvent.scroll(screen.getByRole("region", { name: "History of impl" })));
   const button = screen.getByRole("button", { name: `Show all (${wholeSizeText(OUTPUT.length)})` });
   expect(screen.getByText(/^This result has [\d,]+ bytes more\./)).toBeTruthy();
   // No read of the whole result before the tap.

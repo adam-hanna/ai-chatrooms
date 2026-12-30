@@ -19,7 +19,7 @@ import { platform } from "../../core/platform";
 import { isRemoved } from "../../state/members";
 import { textsOf } from "../markdown/pipeline";
 import { useDraftOutcome } from "../markdown/runner";
-import { Modal } from "../roomSettings/Modal";
+import { Modal, usePageBusy } from "../roomSettings/Modal";
 import {
   ALL_MENTION,
   completeMention,
@@ -174,6 +174,8 @@ export function Composer(props: {
   const [urgentOn, setUrgentOn] = useState(false);
   const [caret, setCaret] = useState(0);
   const [sending, setSending] = useState(false);
+  // The phone: a send in flight keeps the page of the room (its outcome shows here).
+  usePageBusy(sending);
   const [error, setError] = useState<string | null>(null);
   const [timedOut, setTimedOut] = useState(false);
   const [active, setActive] = useState(0);
@@ -184,7 +186,8 @@ export function Composer(props: {
   const phone = platform.form === "phone";
   const [optionsOpen, setOptionsOpen] = useState(false);
   const optionsButton = useRef<HTMLButtonElement>(null);
-  const optionsDone = useRef<HTMLButtonElement>(null);
+  // The title of the sheet takes the focus, so that the sheet opens at its top.
+  const optionsTitle = useRef<HTMLHeadingElement>(null);
   const inFlight = useRef(false);
   // The number of the newest send. An answer of an older send changes nothing.
   const sendNumber = useRef(0);
@@ -659,9 +662,9 @@ export function Composer(props: {
               disabled={sending}
               onClick={() => setOptionsOpen(true)}
             >
+              {PHONE_OPTIONS_LABEL}
               {HUMAN_KIND_LABELS[kind]}
               {urgent ? " · Urgent" : ""}
-              <span className="composer-sr-only">: recipients, kind and urgent</span>
             </button>
             <p id={ids.keys} className="hint composer-keys">
               {PHONE_KEYS_TEXT}
@@ -682,12 +685,14 @@ export function Composer(props: {
       {phone && optionsOpen && (
         <Modal
           titleId={`${id}-options`}
-          initialFocus={optionsDone}
+          initialFocus={optionsTitle}
           returnFocus={[optionsButton, textBox]}
           busy={false}
           onClose={() => setOptionsOpen(false)}
         >
-          <h2 id={`${id}-options`}>Recipients, kind and urgent</h2>
+          <h2 id={`${id}-options`} ref={optionsTitle} tabIndex={-1}>
+            Recipients, kind and urgent
+          </h2>
           <p className="composer-to">{route}</p>
           <fieldset className="composer-phone-names">
             <legend>Name a recipient in the message</legend>
@@ -707,12 +712,7 @@ export function Composer(props: {
           {urgentField}
           {urgentHelp}
           <div className="composer-phone-done">
-            <button
-              ref={optionsDone}
-              type="button"
-              className="primary"
-              onClick={() => setOptionsOpen(false)}
-            >
+            <button type="button" className="primary" onClick={() => setOptionsOpen(false)}>
               Done
             </button>
           </div>
@@ -724,6 +724,9 @@ export function Composer(props: {
 
 /** The phone form: the keys of the text box (docs/design-phone.md, section 14.2). */
 export const PHONE_KEYS_TEXT = "Enter adds a line. Only the Send button sends.";
+
+/** The phone form: the start of the button that opens the sheet of the recipients, the kind and urgent. */
+export const PHONE_OPTIONS_LABEL = "To, kind: ";
 
 /**
  * The help of the Urgent toggle (section 7.1). The owner chose a text that

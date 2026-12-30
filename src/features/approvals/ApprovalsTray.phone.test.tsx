@@ -82,6 +82,24 @@ describe("the approvals page", () => {
     expect(onAnswer).toHaveBeenCalledWith("a", { kind: "always_allow", choice: "c-git" });
   });
 
+  test("the page opens at its top: the heading has the focus, not the first request", () => {
+    setup([GIT], (id) => MEMBERS[id as "impl"] ?? null);
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Open requests" }));
+  });
+
+  test("the sheet repeats the note of the core about the request (P3-7)", async () => {
+    const note = "An allowed command runs with no sandbox.";
+    const exactOnly = {
+      ...GIT,
+      note,
+      choices: [{ id: "c-exact", kind: "exact" as const, starts: [], proposal: true }],
+    };
+    setup([exactOnly], (id) => MEMBERS[id as "impl"] ?? null);
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Always allow…" })));
+    const sheet = screen.getByRole("dialog");
+    expect(within(sheet).getByText(note)).toBeTruthy();
+  });
+
   test("Cancel closes the sheet and sends nothing", async () => {
     const { onAnswer } = setup([GIT], (id) => MEMBERS[id as "impl"] ?? null);
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Always allow…" })));

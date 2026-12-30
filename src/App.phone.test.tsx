@@ -3,12 +3,12 @@
 // and the approvals of all rooms as a bar at the top.
 
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { type JSX, useRef, useState } from "react";
+import { type JSX, type ReactNode, useRef, useState } from "react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { App } from "./App";
 import type { RoomSummary } from "./bindings/RoomSummary";
 import { resetSeen } from "./features/room/testDoubles";
-import { BackLayersContext, Modal, SHEET_CLASS } from "./features/roomSettings/Modal";
+import { BackLayersContext, Modal, SHEET_CLASS, useBackLayer } from "./features/roomSettings/Modal";
 import { ROOM_DELETED } from "./features/roomSettings/RoomDeletedNotice";
 import { createBackStack } from "./phone/nav";
 import { type CommandName, FakeCore, INFO } from "./state/fakeCore";
@@ -256,5 +256,60 @@ describe("dialogs (design 14.2, Dialogs)", () => {
     await settle(() => stack.back());
     expect(screen.getByRole("dialog", { name: "A question" })).toBeTruthy();
     expect(stack.depth()).toBe(1);
+  });
+});
+
+/** A layer of the test that writes its name when the stack closes it. */
+function Layer(props: { name: string; order: string[]; children?: ReactNode }): JSX.Element {
+  useBackLayer(true, () => {
+    props.order.push(props.name);
+    return true;
+  });
+  return <>{props.children}</>;
+}
+
+describe("the rules of a layer (useBackLayer, design 14.1)", () => {
+  test("the layer of a page before its content: a dialog that mounts with the page is on top", () => {
+    const stack = createBackStack(null);
+    const order: string[] = [];
+    render(
+      <BackLayersContext.Provider value={stack}>
+        <Layer name="page" order={order} />
+        <div>
+          <Layer name="dialog" order={order} />
+        </div>
+      </BackLayersContext.Provider>,
+    );
+    stack.back();
+    expect(order).toEqual(["dialog"]);
+  });
+
+  test("the layer of a page as a parent of its content is under the dialog: the rule forbids it", () => {
+    const stack = createBackStack(null);
+    const order: string[] = [];
+    render(
+      <BackLayersContext.Provider value={stack}>
+        <Layer name="page" order={order}>
+          <Layer name="dialog" order={order} />
+        </Layer>
+      </BackLayersContext.Provider>,
+    );
+    stack.back();
+    // React ran the effect of the dialog first: the page is on top.
+    expect(order).toEqual(["page"]);
+  });
+
+  test("a close that gives true removes the layer: the component must really close", () => {
+    const stack = createBackStack(null);
+    const order: string[] = [];
+    render(
+      <BackLayersContext.Provider value={stack}>
+        <Layer name="stays" order={order} />
+      </BackLayersContext.Provider>,
+    );
+    stack.back();
+    // The component still renders, with no layer: the rule of `onClose`.
+    expect(order).toEqual(["stays"]);
+    expect(stack.depth()).toBe(0);
   });
 });

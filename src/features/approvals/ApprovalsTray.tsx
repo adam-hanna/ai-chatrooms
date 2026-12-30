@@ -20,7 +20,7 @@ import type { RuleChoice } from "../../bindings/RuleChoice";
 import { errorKey, errorText, shortenHome } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { platform } from "../../core/platform";
-import { Modal } from "../roomSettings/Modal";
+import { Modal, usePageBusy } from "../roomSettings/Modal";
 import { boxText, type InputView, inputView, lastLine, lineCount, visibleText } from "./inputView";
 import "./approvals.css";
 import "./approvals.phone.css";
@@ -284,6 +284,8 @@ export function ApprovalsTray(props: ApprovalsTrayProps): JSX.Element {
   const [openState, setOpen] = useState(false);
   const open = phone || openState;
   const [rows, setRows] = useState<Record<string, RowState>>({});
+  // The phone: an answer in flight keeps the approvals page (its outcome shows here).
+  usePageBusy(Object.values(rows).some((row) => row.phase === "sending"));
   const [notes, setNotes] = useState<TrayNote[]>([]);
   const panelId = useId();
   const button = useRef<HTMLButtonElement>(null);
@@ -419,15 +421,16 @@ export function ApprovalsTray(props: ApprovalsTrayProps): JSX.Element {
   }
 
   // The tray opens: the focus goes to the first request, or to the heading.
+  // The page of the phone opens at its top: the focus goes to the heading.
   const wasOpen = useRef(false);
   useEffect(() => {
     if (open && !wasOpen.current) {
-      const first = approvals[0];
+      const first = phone ? undefined : approvals[0];
       const element = first === undefined ? null : items.current.get(first.id);
       focusByItself(movingFocus, element ?? heading.current);
     }
     wasOpen.current = open;
-  }, [open, approvals]);
+  }, [open, approvals, phone]);
 
   function close(): void {
     heldKeys.current.clear();
@@ -737,6 +740,7 @@ function ApprovalItem(props: ItemProps): JSX.Element {
           busy={busy}
           shown={row.phase !== "reason"}
           prefix={prefix}
+          note={note}
           hint={`${hints.join(" ")}${commandHint}`}
           onAnswer={props.onAnswer}
         />
@@ -802,6 +806,8 @@ function PhoneAlwaysAllow(props: {
   /** `false` while the reason field of Deny is open. */
   shown: boolean;
   prefix: boolean;
+  /** The note of the core about this request (`noteOf`): the sheet covers the note of the row. */
+  note: string | null;
   hint: string;
   onAnswer: (answer: ApprovalAnswer) => void;
 }): JSX.Element | null {
@@ -864,6 +870,11 @@ function PhoneAlwaysAllow(props: {
               </button>
             ))}
           </fieldset>
+          {props.note !== null && (
+            <p className="approval-note">
+              <strong>Warning:</strong> {visibleText(props.note)}
+            </p>
+          )}
           {props.prefix && approval.unsandboxed && (
             <p className="approval-note">
               <strong>Warning:</strong> {UNSANDBOXED_RULE_WARNING}

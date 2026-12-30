@@ -956,6 +956,7 @@ The setting "Keep the computer awake" has three values: "While agents work" (def
 - A target for a finger is at least 44 px. Text fields have a font of at least 16 px, or iOS zooms in.
 - The page respects the safe areas and the keyboard: the composer stays above the keyboard. `env(safe-area-inset-*)` is 0 until `index.html` has `viewport-fit=cover` in its `viewport` tag. Issue 3.2 (#528), the first issue that needs the safe areas, adds it; `src/phone/phone.phone.css` (issue 0.3) already uses the insets.
 - The back gesture of Android closes the top dialog, then the room, then the app. One stack in `src/phone/` has the order.
+- The rules of the back stack (`src/phone/nav.ts`; `useBackLayer`, `usePageBusy` and `Modal` in `src/features/roomSettings/Modal.tsx`; issue 3.2). Each page and each dialog is one layer. Each `onClose` of a layer must really close it: the stack removed the layer already, so a layer that stays open has no layer, and the next gesture closes the layer under it. A dialog or a page with a write in flight refuses to close: a dialog sets `busy`, and a page calls `usePageBusy(true)` while the write runs; the gesture and the Back button then keep it, with its history entry. The layer of a page comes before the content of the page in the tree (a sibling before it, not a parent), because React runs the effects of a child before the effects of its parent. A page under another page stays mounted, `inert` and not visible, so that its draft, its view and its scroll place stay.
 - No inline style. The strict policy of the bundle applies.
 - Long code and tables scroll inside their own box. The page itself never scrolls to the side.
 
@@ -972,7 +973,7 @@ The setting "Keep the computer awake" has three values: "While agents work" (def
 | Members panel | A list. A tap opens the card of the agent as a page, with its actions |
 | Agent form, moderator form, existing session | One column. The help texts are open, not on hover |
 | Wizard | One step for each page, "Back" and "Next" at the bottom, the folder browser (section 15) |
-| Approvals tray | A page. The whole input is there to read before the buttons. "Always allow" opens a sheet with the choices of the core (section 16.2), and the text "Allow once is wide on Codex" (PRD 12) |
+| Approvals tray | A page. The whole input is there to read before the buttons. "Always allow" opens a sheet with the choices of the core (section 16.2). The row and the sheet show the note of the core about the request (`approval.note`, for example that Allow once is wide on a CLI with no sandbox for a command; PRD 12). The UI has no text of a provider |
 | Room settings, guardrails | One column |
 | Settings | A list of the groups, then one page for each. Actions that work only at the computer do not show |
 | Templates | A list with a menu for each one |

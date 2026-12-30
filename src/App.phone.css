@@ -17,8 +17,31 @@
 }
 
 [data-form="phone"] .phone-app {
+  position: relative;
   height: 100%;
   overflow: hidden;
+}
+
+/* One page of the stack (App.tsx, `PageSlot`). */
+[data-form="phone"] .phone-slot {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+/*
+ * A page under another page stays in the layout, so that its scroll places
+ * stay. It is not visible and gets no pointer; `inert` keeps the focus and
+ * the screen reader out.
+ */
+[data-form="phone"] .phone-slot.phone-slot-under {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
 }
 
 /* A page fills the height of the screen; its main part scrolls, or holds a part that scrolls. */
@@ -101,9 +124,15 @@
     overflow-y: auto;
   }
 
+  [data-form="phone"] .phone-app-room .phone-slot,
   [data-form="phone"] .phone-app-room .phone-page,
   [data-form="phone"] .phone-app-room .phone-main {
     flex: none;
     overflow: visible;
+  }
+
+  /* The line at the top of the room has the count of the open requests (room.phone.css). */
+  [data-form="phone"] .phone-app-room > .phone-approvals-bar {
+    display: none;
   }
 }

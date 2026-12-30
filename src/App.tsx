@@ -1,4 +1,4 @@
-import { type JSX, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type JSX, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AgentDefaults } from "./bindings/AgentDefaults";
 import type { MemberView } from "./bindings/MemberView";
 import type { NewRoom } from "./bindings/NewRoom";
@@ -9,8 +9,8 @@ import type { CoreError } from "./core/errors";
 import { platform } from "./core/platform";
 import type { AgentViewApi } from "./features/agentView/controller";
 import { ApprovalsTray } from "./features/approvals/ApprovalsTray";
-import { type RoomCalls, RoomView } from "./features/room/RoomView";
-import { useBackLayer } from "./features/roomSettings/Modal";
+import { approvalsWaitText, type RoomCalls, RoomView } from "./features/room/RoomView";
+import { type PageGuard, PageGuardContext, useBackLayer } from "./features/roomSettings/Modal";
 import { RoomDeletedNotice } from "./features/roomSettings/RoomDeletedNotice";
 import { SettingsPage, type SettingsPageProps } from "./features/settings/SettingsPage";
 import { Sidebar } from "./features/sidebar/Sidebar";
@@ -106,6 +106,7 @@ export function App(props: {
         createRoom={createRoom}
         templateNames={templateNames}
         renderMain={renderMain}
+        roomRenders={rendersRoomView(state)}
       />
     );
   }
@@ -282,7 +283,9 @@ export function App(props: {
         agentDefaults={state.agentDefaults}
         agentDefaultsFailed={state.readErrors.agentDefaults !== null}
         {...(props.agentApi === undefined ? {} : { agentApi: props.agentApi })}
-        {...(phone === undefined ? {} : { onBack: phone.onBack })}
+        {...(phone === undefined
+          ? {}
+          : { onBack: phone.onBack, shown: phone.shown, requests: phone.requests })}
       />
     );
   }
@@ -485,7 +488,29 @@ function Notice(props: {
 }
 
 /** What the main part of the app needs in the phone form: the Back of its page. */
-type PhoneMain = { onBack: () => void };
+/**
+ * `renderMain` gives the `RoomView` of the active room: the core is ready,
+ * and the rooms and the room are read. The page bar of the phone gives Back
+ * in each other state (the room has its own Back).
+ */
+export function rendersRoomView(state: UiState): boolean {
+  const roomId = state.activeRoomId;
+  return (
+    state.core.state === "ready" &&
+    state.roomsLoaded &&
+    state.view === "room" &&
+    roomId !== null &&
+    state.room !== null &&
+    state.rooms[roomId] !== undefined
+  );
+}
+
+/** The phone: the Back of the page, if the page shows, and the open requests (`RoomView`). */
+type PhoneMain = {
+  onBack: () => void;
+  shown: boolean;
+  requests: { count: number; onOpen: () => void };
+};
 
 /**
  * The pages of the phone over the list of rooms (docs/design-phone.md,
@@ -509,6 +534,14 @@ export type PhonePage = "main" | "approvals";
  *
  * The page of a room goes back to the list when the room goes: another
  * screen deleted it (`roomDeleted`), or this screen deleted it.
+ *
+ * A page under another page stays mounted (`PageSlot`): its draft, its view,
+ * its open filters and its scroll place stay. It is `inert` and not visible,
+ * and the room under the approvals page is not marked read (`shown`).
+ *
+ * A page with a write in flight refuses to close (`usePageBusy`). The layer
+ * of each page (`PageLayer`) comes before the pages in the tree (the rule of
+ * `useBackLayer`).
  */
 function PhoneShell(props: {
   state: UiState;
@@ -520,8 +553,12 @@ function PhoneShell(props: {
   createRoom: (spec: NewRoom) => Promise<void>;
   templateNames: readonly string[];
   renderMain: (phone: PhoneMain) => JSX.Element;
+  /** `renderMain` gives a `RoomView`: it has its own Back. */
+  roomRenders: boolean;
 }): JSX.Element {
   const { state, actions } = props;
+  // The guard of each page: the count of the writes that run in it.
+  const [guards] = useState(() => ({ main: createPageGuard(), approvals: createPageGuard() }));
   const [pages, setPages] = useState<PhonePage[]>([]);
   const top = pages.at(-1) ?? null;
   const mainOpen = pages.includes("main");
@@ -532,7 +569,9 @@ function PhoneShell(props: {
   view.current = state.view;
 
   const closePage = useCallback(
-    (page: PhonePage) => {
+    (page: PhonePage): boolean => {
+      // A write runs in the page: it stays, with its outcome (usePageBusy).
+      if (guards[page].busy()) return false;
       if (page === "main") {
         if (view.current === "wizard") actions.closeWizard();
         if (view.current === "settings") actions.closeSettings();
@@ -542,8 +581,9 @@ function PhoneShell(props: {
         const index = current.lastIndexOf(page);
         return index === -1 ? current : current.slice(0, index);
       });
+      return true;
     },
-    [actions],
+    [actions, guards],
   );
   const openPage = useCallback((page: PhonePage) => {
     setPages((current) => [...current.filter((item) => item !== page), page]);
@@ -578,8 +618,9 @@ function PhoneShell(props: {
     if (shownRoom.current === null) {
       shownRoom.current = activeRoomId;
     } else if (shownRoom.current !== activeRoomId || state.roomDeleted !== null) {
+      // Only the page of the room goes: an approvals page over it stays.
       shownRoom.current = null;
-      setPages([]);
+      setPages((current) => current.filter((page) => page !== "main"));
     }
   }, [mainOpen, state.view, activeRoomId, state.roomDeleted]);
 
@@ -591,10 +632,11 @@ function PhoneShell(props: {
   }, [roomShows, activeRoomId, actions]);
 
   const count = state.approvals.length;
+  const openApprovals = useCallback(() => openPage("approvals"), [openPage]);
   const approvalsBar =
     state.core.state === "ready" && count > 0 && top !== "approvals" ? (
-      <button type="button" className="phone-approvals-bar" onClick={() => openPage("approvals")}>
-        {count === 1 ? "1 approval waits" : `${count} approvals wait`}
+      <button type="button" className="phone-approvals-bar" onClick={openApprovals}>
+        {approvalsWaitText(count)}
         <span className="phone-approvals-bar-open"> · Open</span>
       </button>
     ) : null;
@@ -611,14 +653,23 @@ function PhoneShell(props: {
 
   return (
     <div className={roomShows ? "app phone-app phone-app-room" : "app phone-app"}>
+      {/* The layers come before the pages (the rule of `useBackLayer`). */}
       {pages.map((page) => (
         <PageLayer key={page} onClose={() => closePage(page)} />
       ))}
       {notices}
       {approvalsBar}
-      {top === null && renderList()}
-      {top === "main" && renderMainPage()}
-      {top === "approvals" && renderApprovals()}
+      <PageSlot shown={top === null}>{renderList()}</PageSlot>
+      {mainOpen && (
+        <PageSlot shown={top === "main"} guard={guards.main}>
+          {renderMainPage()}
+        </PageSlot>
+      )}
+      {pages.includes("approvals") && (
+        <PageSlot shown={top === "approvals"} guard={guards.approvals}>
+          {renderApprovals()}
+        </PageSlot>
+      )}
     </div>
   );
 
@@ -645,23 +696,44 @@ function PhoneShell(props: {
             />
           </div>
         ) : (
-          <main className="app-main">{props.renderMain({ onBack: () => undefined })}</main>
+          <main className="app-main">
+            {props.renderMain({
+              onBack: () => undefined,
+              shown: top === null,
+              requests: { count, onOpen: openApprovals },
+            })}
+          </main>
         )}
       </div>
     );
   }
 
   function renderMainPage(): JSX.Element {
-    const back = () => closePage("main");
-    const room = state.view === "room";
+    const back = () => {
+      closePage("main");
+    };
+    // A room page has the Back of `RoomView`. While the room is read, after a
+    // failed read and while the core starts, `RoomView` does not render: the
+    // page bar gives Back.
     return (
       <div className="phone-page">
-        {!room && (
-          <PageBar title={state.view === "wizard" ? "New room" : "Settings"} onBack={back} />
-        )}
-        <main className="app-main phone-main">{props.renderMain({ onBack: back })}</main>
+        {!props.roomRenders && <PageBar title={mainTitle()} onBack={back} />}
+        <main className="app-main phone-main">
+          {props.renderMain({
+            onBack: back,
+            shown: top === "main",
+            requests: { count, onOpen: openApprovals },
+          })}
+        </main>
       </div>
     );
+  }
+
+  function mainTitle(): string {
+    if (state.view === "wizard") return "New room";
+    if (state.view === "settings") return "Settings";
+    const id = state.activeRoomId;
+    return (id === null ? undefined : state.rooms[id]?.name) ?? "Room";
   }
 
   function renderApprovals(): JSX.Element {
@@ -682,13 +754,47 @@ function PhoneShell(props: {
   }
 }
 
-/** One page of the phone over the list of rooms: a layer of the back stack. */
-function PageLayer(props: { onClose: () => void }): null {
-  useBackLayer(true, () => {
-    props.onClose();
-    return true;
-  });
+/**
+ * One page of the phone over the list of rooms: a layer of the back stack.
+ * `onClose` gives `false` when the page stays (a write runs in it).
+ */
+function PageLayer(props: { onClose: () => boolean }): null {
+  useBackLayer(true, () => props.onClose());
   return null;
+}
+
+/** The guard of one page (`usePageBusy`): the count of the writes that run in it. */
+function createPageGuard(): PageGuard & { busy(): boolean } {
+  let writes = 0;
+  return {
+    hold() {
+      writes += 1;
+      let held = true;
+      return () => {
+        if (held) writes -= 1;
+        held = false;
+      };
+    },
+    busy: () => writes > 0,
+  };
+}
+
+/**
+ * One page of the stack. A page under another page stays mounted, so that
+ * the state that the user made stays (a draft, a view, a scroll place). It
+ * is `inert` (no focus, no screen reader) and not visible (App.phone.css).
+ */
+function PageSlot(props: { shown: boolean; guard?: PageGuard; children: ReactNode }): JSX.Element {
+  return (
+    <PageGuardContext.Provider value={props.guard ?? null}>
+      <div
+        className={props.shown ? "phone-slot" : "phone-slot phone-slot-under"}
+        inert={!props.shown}
+      >
+        {props.children}
+      </div>
+    </PageGuardContext.Provider>
+  );
 }
 
 /** The bar at the top of a page of the phone: Back and the title. */

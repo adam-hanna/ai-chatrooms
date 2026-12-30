@@ -8,7 +8,7 @@ import type { MessageDraft } from "../../bindings/MessageDraft";
 import { HUMAN, member } from "../../state/testing";
 import { chooseOption, failOnConsoleErrors, settle } from "../../state/testingDom";
 import { SHEET_CLASS } from "../roomSettings/Modal";
-import { Composer, PHONE_KEYS_TEXT } from "./Composer";
+import { Composer, PHONE_KEYS_TEXT, PHONE_OPTIONS_LABEL } from "./Composer";
 
 vi.mock("../../core/platform", async (original) => {
   const real = await original<typeof import("../../core/platform")>();
@@ -50,7 +50,7 @@ function type(value: string): void {
 }
 
 function optionsButton(): HTMLElement {
-  return screen.getByRole("button", { name: /recipients, kind and urgent$/ });
+  return screen.getByRole("button", { name: new RegExp(`^${PHONE_OPTIONS_LABEL}`) });
 }
 
 describe("the keys", () => {
@@ -79,6 +79,12 @@ describe("the keys", () => {
 });
 
 describe("the sheet of the recipients, the kind and urgent", () => {
+  test("the button says what it opens, and shows the kind", () => {
+    renderComposer();
+    expect(optionsButton().textContent).toBe(`${PHONE_OPTIONS_LABEL}Message`);
+    expect(optionsButton().getAttribute("aria-haspopup")).toBe("dialog");
+  });
+
   test("opens as a sheet; a name button adds the mention; the kind and urgent go into the draft", async () => {
     const { onSend } = renderComposer();
     // The desktop row of the kind and urgent is not on the page.
@@ -86,6 +92,10 @@ describe("the sheet of the recipients, the kind and urgent", () => {
     await settle(() => fireEvent.click(optionsButton()));
     const sheet = screen.getByRole("dialog", { name: "Recipients, kind and urgent" });
     expect(sheet.classList.contains(SHEET_CLASS)).toBe(true);
+    // The sheet opens at its top: the title has the focus.
+    expect(document.activeElement).toBe(
+      within(sheet).getByRole("heading", { name: "Recipients, kind and urgent" }),
+    );
     const names = within(sheet).getByRole("group", { name: "Name a recipient in the message" });
     await settle(() => fireEvent.click(within(names).getByRole("button", { name: "@impl" })));
     expect(textBox().value).toMatch(/^@impl\s*$/);
@@ -96,7 +106,7 @@ describe("the sheet of the recipients, the kind and urgent", () => {
     await settle(() => fireEvent.click(within(sheet).getByRole("button", { name: "Done" })));
     expect(screen.queryByRole("dialog")).toBeNull();
     // The button shows the choice.
-    expect(optionsButton().textContent).toMatch(/^Task · Urgent/);
+    expect(optionsButton().textContent).toBe(`${PHONE_OPTIONS_LABEL}Task · Urgent`);
     type(`${textBox().value}look at the parser`);
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Send" })));
     expect(onSend.mock.calls[0]?.[0]).toMatchObject({ kind: "task", urgent: true });
