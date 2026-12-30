@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Merged into the Info.plist that `tauri ios` makes (docs/design-phone.md, sections 16.1 and 20.2). -->
+<plist version="1.0">
+<dict>
+  <key>NSCameraUsageDescription</key>
+  <string>AI Chatrooms uses the camera to read the pairing code that your computer shows.</string>
+  <key>NSFaceIDUsageDescription</key>
+  <string>AI Chatrooms asks for Face ID to unlock the app and before risky actions.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>AI Chatrooms connects directly to your computer on the same network. Without this, it uses a relay.</string>
+</dict>
+</plist>

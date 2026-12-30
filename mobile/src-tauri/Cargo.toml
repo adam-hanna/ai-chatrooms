@@ -1,0 +1,123 @@
+[package]
+name = "aichatrooms-phone"
+# The version of the desktop app (docs/design-phone.md, section 20.1). A test
+# (`tests::the_version_is_the_version_of_the_desktop_app` in `src/lib.rs`)
+# compares it with `src-tauri/Cargo.toml`.
+version = "0.1.0"
+description = "The phone app of AI Chatrooms: a second screen that reaches the running desktop app through remote access."
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Not a member of the workspace of `src-tauri/Cargo.toml` (docs/design-phone.md,
+# section 4.1): this crate has its own lock file and its own build folder
+# (`mobile/src-tauri/target`), so the desktop build and `pnpm check` do not
+# get slower. The empty table makes Cargo stop here and not look for a
+# workspace above this folder.
+[workspace]
+
+[lib]
+# Tauri loads a mobile app as a library: a `cdylib` on Android and a
+# `staticlib` on iOS. `rlib` for the host tests and `main.rs`.
+name = "aichatrooms_phone"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+# The mock computer (docs/design-phone.md, section 20.3): recorded answers in
+# the app, so that a start on an emulator or a simulator contacts no relay
+# and no computer. Only a debug build can have it: a release build with the
+# feature does not compile (`src/lib.rs`), and a test checks the guard.
+mock-computer = []
+
+[build-dependencies]
+# Keep the Tauri crates on the minor versions of the desktop app
+# (`src-tauri/Cargo.toml`).
+tauri-build = { version = "~2.8.0", features = [] }
+
+[dependencies]
+# The shared crate: the frames, the surface, the client of the phone, the
+# list of computers and the rule of a key store (docs/design-phone.md,
+# section 4.1). The phone crate depends only on it, never on the desktop
+# crate.
+aichatrooms-remote = { path = "../../src-tauri/remote" }
+# The type of a pairing key in the trait `client::Network` of the shared
+# crate, for the computer in memory (`src/standin.rs`). The version and the
+# features are those of the shared crate: no other crate comes with it.
+iroh = { version = "=1.7.0", default-features = false, features = [
+  "tls-ring-ml-kem",
+] }
+serde ={ version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.154"
+tauri = { version = "~2.13.0", features = [] }
+# Local notifications from the phone Rust (docs/design-phone.md, section 17).
+# The webview gets no permission of the plugin (`capabilities/default.json`).
+tauri-plugin-notification = "~2.8.1"
+# The runtime of the client of the shared crate. Tauri runs on tokio.
+tokio = { version = "1.54.1", default-features = false, features = [
+  "io-util",
+  "macros",
+  "rt",
+  "sync",
+  "time",
+] }
+# The log of the phone: lines in memory only, never in a file
+# (docs/design-phone.md, section 19.4). `iroh` and its parts are capped at WARN
+# (section 24: `iroh` logs endpoint IDs in full below INFO).
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = [
+  "env-filter",
+  "fmt",
+  "std",
+] }
+
+# The plugins that only a phone has. The phone Rust calls them; the webview
+# gets no permission of them (docs/design-phone.md, sections 16.1 and 19.4).
+[target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
+# The camera, for the pairing code (section 8.1).
+tauri-plugin-barcode-scanner = "~2.5.3"
+# Face ID, Touch ID, fingerprint or the PIN of the phone (section 16.1).
+tauri-plugin-biometric = "~2.5.0"
+# The key store of the phone, behind one API (sections 9.3 and 9.4).
+keyring-core = "1.1.1"
+
+# Android: an AES key in the Android Keystore wraps the device key, as in
+# `vibe-code` (section 9.4; not verified, section 24).
+[target.'cfg(target_os = "android")'.dependencies]
+android-native-keyring-store = "2.0.0"
+
+# iOS: the data protection Keychain, with "this device only" (section 20.1).
+[target.'cfg(target_os = "ios")'.dependencies]
+apple-native-keyring-store = { version = "1.0.3", features = ["protected"] }
+
+[dev-dependencies]
+# The key store in memory and the clock of the tests of the shared crate.
+aichatrooms-remote = { path = "../../src-tauri/remote", features = ["test-support"] }
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", default-features = false, features = [
+  "io-util",
+  "macros",
+  "rt",
+  "rt-multi-thread",
+  "sync",
+  "time",
+] }
+
+[lints.rust]
+# The phone app gives no `unsafe` (docs/design-phone.md, section 19.4).
+unsafe_code = "forbid"
+
+[lints.clippy]
+# The rules of the desktop crate (`clippy.toml` permits them in tests).
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"
+
+[profile.dev]
+# As the desktop crate: no debug info for the dependencies, line tables for
+# this crate, so that the build folder stays small.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

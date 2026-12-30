@@ -552,13 +552,21 @@ enum CallFault {
     BadFrame,
 }
 
-/// One call on its own stream: one frame out, one frame back.
-async fn call_on(session: &Session, call: &Call) -> Result<Reply, CallFault> {
+/// One call on its own stream: one frame out, one frame back. `written`
+/// hears when the frame is out (or when the call ends before that).
+async fn call_on(
+    session: &Session,
+    call: &Call,
+    written: Option<oneshot::Sender<()>>,
+) -> Result<Reply, CallFault> {
     let (mut send, mut recv) = session.conn.open_bi().await.map_err(|_| CallFault::Lost)?;
     wire::write_frame(&mut send, call, CALL_FRAME_MAX)
         .await
         .map_err(|_| CallFault::Lost)?;
     let _ = send.shutdown().await;
+    if let Some(written) = written {
+        let _ = written.send(());
+    }
     match wire::read_frame::<Reply, _>(&mut recv, REPLY_FRAME_MAX).await {
         Ok(reply) => Ok(reply),
         Err(error) if error.close_code().is_some() => Err(CallFault::BadFrame),
@@ -946,6 +954,37 @@ async fn begin(
         tracing::info!("remote link: the app on the computer restarted");
     }
     Shared::fail_open(stale);
+    // Each open change goes again first, and the app hears the `Welcome` only
+    // after its frame is out (or after a short limit). The app gives its UI a
+    // `core://resync` for the `Welcome`, and the reads of the UI then come
+    // after the changes on the computer (review of the phone design, P2-1).
+    let again: Vec<String> = {
+        let mut inner = shared.inner();
+        inner
+            .open
+            .iter_mut()
+            .filter(|(_, change)| change.on_session != Some(session.id))
+            .map(|(id, change)| {
+                change.on_session = Some(session.id);
+                id.clone()
+            })
+            .collect()
+    };
+    let mut written = Vec::with_capacity(again.len());
+    for id in again {
+        tracing::debug!("remote link: an open change goes again with its request ID");
+        let (out, heard) = oneshot::channel();
+        written.push(heard);
+        shared.spawn(run_change(shared.clone(), session.clone(), id, Some(out)));
+    }
+    if !written.is_empty() {
+        let all_out = async {
+            for heard in written {
+                let _ = heard.await;
+            }
+        };
+        let _ = within(&*shared.clock, CONTROL_WRITE_LIMIT, all_out).await;
+    }
     shared.set_state(LinkState::Connected {
         relayed: session.conn.relayed(),
     });
@@ -961,22 +1000,6 @@ async fn begin(
     shared.spawn(read_events(shared.clone(), session.clone()));
     if let Some(interest) = interest {
         let _ = session.send_control(&*shared.clock, &interest).await;
-    }
-    let again: Vec<String> = {
-        let mut inner = shared.inner();
-        inner
-            .open
-            .iter_mut()
-            .filter(|(_, change)| change.on_session != Some(session.id))
-            .map(|(id, change)| {
-                change.on_session = Some(session.id);
-                id.clone()
-            })
-            .collect()
-    };
-    for id in again {
-        tracing::debug!("remote link: an open change goes again with its request ID");
-        shared.spawn(run_change(shared.clone(), session.clone(), id));
     }
 }
 
@@ -1011,7 +1034,12 @@ async fn read_events(shared: Arc<Shared>, session: Arc<Session>) {
     }
 }
 
-async fn run_change(shared: Arc<Shared>, session: Arc<Session>, id: String) {
+async fn run_change(
+    shared: Arc<Shared>,
+    session: Arc<Session>,
+    id: String,
+    written: Option<oneshot::Sender<()>>,
+) {
     let Some(call) = shared
         .inner()
         .open
@@ -1024,7 +1052,7 @@ async fn run_change(shared: Arc<Shared>, session: Arc<Session>, id: String) {
         let Ok(_permit) = shared.calls.acquire().await else {
             return;
         };
-        call_on(&session, &call).await
+        call_on(&session, &call, written).await
     };
     match outcome {
         Ok(reply) => shared.resolve(&id, reply_result(reply)),
@@ -1052,7 +1080,7 @@ async fn run_read(shared: &Shared, session: &Session, call: &Call) -> Result<Val
     let Ok(_permit) = shared.calls.acquire().await else {
         return Err(CallError::Lost);
     };
-    let work = call_on(session, call);
+    let work = call_on(session, call, None);
     let outcome = if OWN_LIMIT_READS.contains(&call.command.as_str()) {
         Some(work.await)
     } else {
@@ -1235,6 +1263,13 @@ impl Link {
             request_id,
             confirmation,
         };
+        // The arguments alone have a limit of 4 MiB (`wire::CALL_ARGS_MAX`),
+        // not only the frame: a larger call never leaves the phone (review of
+        // the phone design, P3-2).
+        let args_len = serde_json::to_vec(&call.args).map_or(usize::MAX, |bytes| bytes.len());
+        if args_len > wire::CALL_ARGS_MAX {
+            return Err(CallError::TooLarge);
+        }
         wire::encode(&call, CALL_FRAME_MAX).map_err(|_| CallError::TooLarge)?;
         if is_change {
             self.change(call).await
@@ -1284,7 +1319,7 @@ impl Link {
             session
         };
         self.shared
-            .spawn(run_change(self.shared.clone(), session, id));
+            .spawn(run_change(self.shared.clone(), session, id, None));
         answer.await.unwrap_or(Err(CallError::OutcomeUnknown))
     }
 

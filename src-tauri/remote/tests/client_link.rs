@@ -1197,3 +1197,80 @@ async fn a_poke_or_a_network_change_during_a_failed_dial_tries_again_at_once() {
     ));
     link.stop().await;
 }
+
+#[tokio::test]
+async fn an_open_change_is_out_again_before_the_app_hears_the_welcome() {
+    // Review of the phone design, P2-1: the app gives its UI a
+    // `core://resync` for the `Welcome`, so each open change must be on the
+    // wire again first. Else a read of the UI can come before the change.
+    let mut rig = rig(None, vec![Plan::Accept]);
+    let mut session = rig.connect("boot-1").await;
+    let request = change_request();
+    let change = rig.spawn_call(request);
+    let (first, _stream) = session.next_call().await;
+    session.computer.lose();
+    rig.state("retrying", |state| {
+        matches!(state, LinkState::Retrying { .. })
+    })
+    .await;
+    rig.net.plan([Plan::Accept]);
+    rig.sleepers(2).await;
+    rig.clock.advance(wire::RETRY_FIRST);
+    let mut computer = rig.accepted.next().await;
+    let (_control, _events) = computer.welcome("boot-1").await;
+    rig.welcome_event().await;
+    let mut stream = computer
+        .try_accept_bi()
+        .expect("the open change is out before the Welcome event");
+    let again: Call = read(&mut stream, CALL_FRAME_MAX).await;
+    assert_eq!(again, first);
+    write(
+        &mut stream,
+        &Reply::Done {
+            value: json!("done"),
+        },
+        REPLY_FRAME_MAX,
+    )
+    .await;
+    assert_eq!(
+        guard("the change", change).await.unwrap(),
+        Ok(json!("done"))
+    );
+    rig.link.stop().await;
+}
+
+#[tokio::test]
+async fn arguments_over_four_mib_never_leave_the_phone() {
+    // Review of the phone design, P3-2: the limit is on the arguments
+    // (`wire::CALL_ARGS_MAX`), not only on the frame.
+    let mut rig = rig(None, vec![Plan::Accept]);
+    let mut session = rig.connect("boot-1").await;
+    // The JSON of the arguments is the text and 11 bytes: `{"text":"…"}`.
+    let over = "a".repeat(wire::CALL_ARGS_MAX - 11 + 1);
+    let args = json!({ "text": over });
+    assert_eq!(
+        serde_json::to_vec(&args).unwrap().len(),
+        wire::CALL_ARGS_MAX + 1
+    );
+    let request = CallRequest::new(phone_command(Effect::Change, &[], &args), args).unwrap();
+    assert_eq!(
+        guard("the refusal", rig.link.call(request)).await,
+        Err(CallError::TooLarge)
+    );
+    turns(50).await;
+    assert!(session.computer.try_accept_bi().is_none());
+    // At the limit, the call goes.
+    let at = "a".repeat(wire::CALL_ARGS_MAX - 11);
+    let args = json!({ "text": at });
+    let request = CallRequest::new(phone_command(Effect::Change, &[], &args), args).unwrap();
+    let call = rig.spawn_call(request);
+    let (_sent, mut stream) = session.next_call().await;
+    write(
+        &mut stream,
+        &Reply::Done { value: json!(null) },
+        REPLY_FRAME_MAX,
+    )
+    .await;
+    assert_eq!(guard("the call", call).await.unwrap(), Ok(json!(null)));
+    rig.link.stop().await;
+}
