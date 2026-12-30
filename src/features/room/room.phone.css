@@ -1,0 +1,210 @@
+/*
+ * The phone form of a room (RoomView.tsx, `PhoneRoom`; docs/design-phone.md,
+ * section 14.2): a full page. The header on top, the switch of Chat, Agents
+ * and Members under it, and the view with the whole width below. The page
+ * never scrolls to the side (section 14.1).
+ */
+
+[data-form="phone"] .room.room-phone {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow: hidden;
+}
+
+[data-form="phone"] .room-phone .room-header {
+  position: relative;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: var(--space-1);
+  max-height: 60%;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding: var(--space-1) var(--space-3) var(--space-2);
+}
+
+[data-form="phone"] .room-phone-top {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+[data-form="phone"] .room-phone-top h1 {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 1.15rem;
+}
+
+[data-form="phone"] .room-phone-back,
+[data-form="phone"] .room-phone-menu-button {
+  flex: none;
+}
+
+/* The state and the signs of the room; a text that a tap opens takes its own line. */
+[data-form="phone"] .room-phone-facts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+}
+
+/* The tap form of a hover text (TapHint.tsx), also in the timeline. */
+[data-form="phone"] .tap-hint-text,
+[data-form="phone"] .room-phone-full-auto-text {
+  flex-basis: 100%;
+  margin: 0;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background: var(--color-surface);
+  font-size: 0.87rem;
+  overflow-wrap: anywhere;
+}
+
+[data-form="phone"] .room-phone-full-auto-text {
+  border-color: var(--color-warning-border);
+  background: var(--color-warning-bg);
+}
+
+[data-form="phone"] .room-phone-full-auto-text p {
+  margin: 0 0 var(--space-2);
+}
+
+[data-form="phone"] .tap-hint-text[hidden],
+[data-form="phone"] .room-phone-full-auto-text[hidden] {
+  display: none;
+}
+
+/* A badge as a control: the same look, the height of a finger. */
+[data-form="phone"] .room-phone-full-auto,
+[data-form="phone"] .badge-hint,
+[data-form="phone"] .room-phone-facts .repo-trust-indicator {
+  min-height: 44px;
+  padding: 0 var(--space-2);
+  border-radius: 999px;
+  font-size: 0.87rem;
+}
+
+[data-form="phone"] .badge-hint {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+[data-form="phone"] .room-phone-facts .tap-hint.repo-trust-indicator {
+  border: 1px solid var(--color-border);
+  background: transparent;
+  color: var(--color-muted);
+}
+
+/* The menu of the room actions: one column. */
+[data-form="phone"] .room-phone-menu {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--color-border);
+}
+
+[data-form="phone"] .room-phone-menu[hidden] {
+  display: none;
+}
+
+[data-form="phone"] .room-phone-menu .room-controls {
+  margin-left: 0;
+}
+
+[data-form="phone"] .room-phone-menu .room-cost {
+  margin: 0;
+}
+
+[data-form="phone"] .room-phone-menu .room-settings-slot {
+  max-height: none;
+  overflow: visible;
+}
+
+[data-form="phone"] .room-phone .room-timeline {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* The switch stays under the header: three buttons with the same width. */
+[data-form="phone"] .room-phone .room-switch {
+  padding: var(--space-1) var(--space-3) 0;
+}
+
+[data-form="phone"] .room-phone .room-switch button {
+  flex: 1 1 0;
+  min-height: 44px;
+  padding-block: 0;
+  font-size: 1rem;
+}
+
+[data-form="phone"] .room-phone .room-switch button + button {
+  border-inline-start: 0;
+}
+
+[data-form="phone"] .room-phone .room-switch button:last-child {
+  border-start-end-radius: var(--radius);
+  border-end-end-radius: var(--radius);
+}
+
+[data-form="phone"] .room-phone-signs {
+  flex: none;
+  margin: var(--space-1) var(--space-3) 0;
+  color: var(--color-warning);
+  font-size: 0.87rem;
+  font-weight: 600;
+}
+
+[data-form="phone"] .room-phone .room-composer {
+  flex: none;
+  max-height: none;
+  min-height: 0;
+  padding: var(--space-2) var(--space-3) max(var(--space-2), env(safe-area-inset-bottom));
+}
+
+[data-form="phone"] .room-phone .room-gate-banner {
+  max-height: 30%;
+}
+
+/* The members: a list with the whole width that scrolls. */
+[data-form="phone"] .room-phone-members {
+  position: relative;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding: var(--space-2) var(--space-3);
+}
+
+[data-form="phone"] .room-phone .notice {
+  margin: var(--space-1) var(--space-3) 0;
+}
+
+/*
+ * A phone on its side has a low screen: the header, the switch and the
+ * composer would leave no place for the timeline. Then the page of the room
+ * scrolls as a whole: the header goes up out of view, and the switch, the
+ * view and the composer fill the height of the screen.
+ */
+@media (max-height: 520px) {
+  [data-form="phone"] .room.room-phone {
+    height: auto;
+    overflow: visible;
+  }
+
+  [data-form="phone"] .room-phone .room-header {
+    max-height: none;
+    overflow: visible;
+  }
+
+  [data-form="phone"] .room-phone .room-timeline {
+    flex: none;
+    height: 100dvh;
+  }
+}

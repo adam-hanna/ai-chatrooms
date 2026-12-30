@@ -50,8 +50,15 @@ export function roomEvent(id: number, createdAt: number, kind: RoomEventKind): R
 
 export type Call =
   | { name: "getAgent"; args: [string] }
-  | { name: "readTranscript"; args: [string, string | null, number | null] }
-  | { name: "readTurn"; args: [string, string, number | null] }
+  | {
+      name: "readTranscript";
+      // The phone form adds the preview of a tool result (phone issue 3.2).
+      args: [string, string | null, number | null] | [string, string | null, number | null, number];
+    }
+  | {
+      name: "readTurn";
+      args: [string, string, number | null] | [string, string, number | null, number];
+    }
   | { name: "readTurnRow"; args: [string, string, number] };
 
 type Waiting = { call: Call; resolve: (value: unknown) => void; reject: (reason: unknown) => void };
@@ -86,8 +93,20 @@ export class FakeAgentCore {
       });
     },
     getAgent: (...args) => this.wait({ name: "getAgent", args }),
-    readTranscript: (...args) => this.wait({ name: "readTranscript", args }),
-    readTurn: (...args) => this.wait({ name: "readTurn", args }),
+    readTranscript: (memberId, before, limit, preview) =>
+      this.wait({
+        name: "readTranscript",
+        args:
+          preview === undefined ? [memberId, before, limit] : [memberId, before, limit, preview],
+      }),
+    readTurn: (memberId, turnId, afterIdx, preview) =>
+      this.wait({
+        name: "readTurn",
+        args:
+          preview === undefined
+            ? [memberId, turnId, afterIdx]
+            : [memberId, turnId, afterIdx, preview],
+      }),
     readTurnRow: (...args) => this.wait({ name: "readTurnRow", args }),
     readRoomEvents: async (roomId, afterId, beforeId, limit) => {
       this.eventReads.push([roomId, afterId, beforeId, limit]);

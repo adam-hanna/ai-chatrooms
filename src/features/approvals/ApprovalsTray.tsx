@@ -19,8 +19,11 @@ import type { RoomSummary } from "../../bindings/RoomSummary";
 import type { RuleChoice } from "../../bindings/RuleChoice";
 import { errorKey, errorText, shortenHome } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
+import { platform } from "../../core/platform";
+import { Modal } from "../roomSettings/Modal";
 import { boxText, type InputView, inputView, lastLine, lineCount, visibleText } from "./inputView";
 import "./approvals.css";
+import "./approvals.phone.css";
 
 export type ApprovalsTrayProps = {
   /** The open requests of each room. */
@@ -268,10 +271,18 @@ function whoOf(props: ApprovalsTrayProps, approval: ApprovalView): string {
  * note about it. When the core refuses an answer and the request is still in
  * `approvals`, the request stays with the error text, and the human can
  * answer again.
+ *
+ * The phone form (docs/design-phone.md, sections 14.2 and 16.2; phone issue
+ * 3.2): the tray is a page, always open, with no button and no keys. The
+ * whole input is there to read before the buttons. "Always allow" opens a
+ * sheet with the choices of the core, in its order and with its words; the
+ * UI makes no rule and sends only the ID of a choice.
  */
 export function ApprovalsTray(props: ApprovalsTrayProps): JSX.Element {
   const { approvals, onAnswer } = props;
-  const [open, setOpen] = useState(false);
+  const phone = platform.form === "phone";
+  const [openState, setOpen] = useState(false);
+  const open = phone || openState;
   const [rows, setRows] = useState<Record<string, RowState>>({});
   const [notes, setNotes] = useState<TrayNote[]>([]);
   const panelId = useId();
@@ -428,17 +439,19 @@ export function ApprovalsTray(props: ApprovalsTrayProps): JSX.Element {
   const count = approvals.length;
 
   return (
-    <div className="approvals">
-      <button
-        ref={button}
-        type="button"
-        className={count > 0 ? "approvals-button approvals-waiting" : "approvals-button"}
-        aria-expanded={open}
-        aria-controls={panelId}
-        onClick={toggle}
-      >
-        Approvals <span className="badge approvals-count">{count}</span>
-      </button>
+    <div className={phone ? "approvals approvals-page" : "approvals"}>
+      {!phone && (
+        <button
+          ref={button}
+          type="button"
+          className={count > 0 ? "approvals-button approvals-waiting" : "approvals-button"}
+          aria-expanded={open}
+          aria-controls={panelId}
+          onClick={toggle}
+        >
+          Approvals <span className="badge approvals-count">{count}</span>
+        </button>
+      )}
       {open && (
         <section
           id={panelId}
@@ -459,9 +472,11 @@ export function ApprovalsTray(props: ApprovalsTrayProps): JSX.Element {
             <h2 ref={heading} tabIndex={-1}>
               Open requests
             </h2>
-            <button type="button" onClick={close}>
-              Close
-            </button>
+            {!phone && (
+              <button type="button" onClick={close}>
+                Close
+              </button>
+            )}
           </div>
           {notes.length > 0 && (
             <ul className="approvals-notes" aria-label="Requests that ended">
@@ -484,10 +499,12 @@ export function ApprovalsTray(props: ApprovalsTrayProps): JSX.Element {
             <p className="muted">No request waits for an answer.</p>
           ) : (
             <>
-              <p className="hint">
-                Keys on a request: A allows once, D opens the reason field and Enter denies, the
-                arrow keys move.
-              </p>
+              {!phone && (
+                <p className="hint">
+                  Keys on a request: A allows once, D opens the reason field and Enter denies, the
+                  arrow keys move.
+                </p>
+              )}
               <ul className="approvals-list">
                 {approvals.map((approval, index) => (
                   <li key={approval.id}>
@@ -712,33 +729,48 @@ function ApprovalItem(props: ItemProps): JSX.Element {
           </button>
         </div>
       )}
-      {row.phase !== "reason" && approval.choices.length > 0 && (
-        <fieldset className="approval-rules" aria-describedby={`${id}-always`}>
-          <legend>Always allow for {agent}</legend>
-          {approval.choices.map((choice) => (
-            <button
-              key={choice.id}
-              type="button"
-              className={choice.proposal ? "approval-proposal" : undefined}
-              disabled={busy || !agentKnown}
-              aria-label={choiceName(choice, approval.choices.length)}
-              onClick={() => props.onAnswer({ kind: "always_allow", choice: choice.id })}
-            >
-              <ChoiceText choice={choice} />
-            </button>
-          ))}
-        </fieldset>
+      {platform.form === "phone" ? (
+        <PhoneAlwaysAllow
+          approval={approval}
+          agent={agent}
+          agentKnown={agentKnown}
+          busy={busy}
+          shown={row.phase !== "reason"}
+          prefix={prefix}
+          hint={`${hints.join(" ")}${commandHint}`}
+          onAnswer={props.onAnswer}
+        />
+      ) : (
+        <>
+          {row.phase !== "reason" && approval.choices.length > 0 && (
+            <fieldset className="approval-rules" aria-describedby={`${id}-always`}>
+              <legend>Always allow for {agent}</legend>
+              {approval.choices.map((choice) => (
+                <button
+                  key={choice.id}
+                  type="button"
+                  className={choice.proposal ? "approval-proposal" : undefined}
+                  disabled={busy || !agentKnown}
+                  aria-label={choiceName(choice, approval.choices.length)}
+                  onClick={() => props.onAnswer({ kind: "always_allow", choice: choice.id })}
+                >
+                  <ChoiceText choice={choice} />
+                </button>
+              ))}
+            </fieldset>
+          )}
+          {agentKnown && prefix && approval.unsandboxed && (
+            <p className="approval-note">
+              <strong>Warning:</strong> {UNSANDBOXED_RULE_WARNING}
+            </p>
+          )}
+          <p className="hint" id={`${id}-always`}>
+            {agentKnown
+              ? `${hints.join(" ")}${commandHint}`
+              : "Always allow is off: the app does not know the name of this agent."}
+          </p>
+        </>
       )}
-      {agentKnown && prefix && approval.unsandboxed && (
-        <p className="approval-note">
-          <strong>Warning:</strong> {UNSANDBOXED_RULE_WARNING}
-        </p>
-      )}
-      <p className="hint" id={`${id}-always`}>
-        {agentKnown
-          ? `${hints.join(" ")}${commandHint}`
-          : "Always allow is off: the app does not know the name of this agent."}
-      </p>
       {row.phase === "sending" && (
         <p className="muted" role="status">
           Sending the answer…
@@ -750,6 +782,104 @@ function ApprovalItem(props: ItemProps): JSX.Element {
         </p>
       )}
     </article>
+  );
+}
+
+/**
+ * The phone form of Always allow (docs/design-phone.md, section 16.2): one
+ * button that opens a sheet with the choices of the core, in its order, with
+ * the exact words of each rule, the proposal of the core marked, the warning
+ * of a command with no sandbox, and the hints. The sheet sends the ID of the
+ * choice, as the tray of the desktop does. The phone Rust asks for the proof
+ * of the user after the tap (section 16.1): the webview writes no text of
+ * that question.
+ */
+function PhoneAlwaysAllow(props: {
+  approval: ApprovalView;
+  agent: string;
+  agentKnown: boolean;
+  busy: boolean;
+  /** `false` while the reason field of Deny is open. */
+  shown: boolean;
+  prefix: boolean;
+  hint: string;
+  onAnswer: (answer: ApprovalAnswer) => void;
+}): JSX.Element | null {
+  const { approval, agent } = props;
+  const [open, setOpen] = useState(false);
+  const button = useRef<HTMLButtonElement>(null);
+  // The title takes the focus, so that the sheet opens at its top.
+  const title = useRef<HTMLHeadingElement>(null);
+  const id = useId();
+  if (!props.agentKnown) {
+    return (
+      <p className="hint">Always allow is off: the app does not know the name of this agent.</p>
+    );
+  }
+  if (approval.choices.length === 0) {
+    return props.hint.trim().length === 0 ? null : <p className="hint">{props.hint.trim()}</p>;
+  }
+  return (
+    <>
+      {props.shown && (
+        <div className="approval-actions">
+          <button
+            ref={button}
+            type="button"
+            aria-haspopup="dialog"
+            disabled={props.busy}
+            onClick={() => setOpen(true)}
+          >
+            Always allow…
+          </button>
+        </div>
+      )}
+      {open && (
+        <Modal
+          titleId={`${id}-title`}
+          describedBy={`${id}-hint`}
+          initialFocus={title}
+          returnFocus={[button]}
+          busy={false}
+          onClose={() => setOpen(false)}
+        >
+          <h2 id={`${id}-title`} ref={title} tabIndex={-1}>
+            Always allow for {agent}
+          </h2>
+          <fieldset className="approval-rules approval-sheet-rules">
+            <legend className="approval-sr-only">The rules that the app offers</legend>
+            {approval.choices.map((choice) => (
+              <button
+                key={choice.id}
+                type="button"
+                className={choice.proposal ? "approval-proposal" : undefined}
+                disabled={props.busy}
+                aria-label={choiceName(choice, approval.choices.length)}
+                onClick={() => {
+                  setOpen(false);
+                  props.onAnswer({ kind: "always_allow", choice: choice.id });
+                }}
+              >
+                <ChoiceText choice={choice} />
+              </button>
+            ))}
+          </fieldset>
+          {props.prefix && approval.unsandboxed && (
+            <p className="approval-note">
+              <strong>Warning:</strong> {UNSANDBOXED_RULE_WARNING}
+            </p>
+          )}
+          <p className="hint" id={`${id}-hint`}>
+            {props.hint.trim()}
+          </p>
+          <div className="approval-sheet-buttons">
+            <button type="button" onClick={() => setOpen(false)}>
+              Cancel
+            </button>
+          </div>
+        </Modal>
+      )}
+    </>
   );
 }
 

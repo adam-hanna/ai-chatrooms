@@ -1,0 +1,30 @@
+/*
+ * The phone form of the list of rooms (Sidebar.tsx; docs/design-phone.md,
+ * section 14.2): the first page, with the whole width. A row is a target for
+ * a finger (at least 44 px, section 14.1).
+ */
+
+[data-form="phone"] .sidebar {
+  padding: var(--space-3) max(var(--space-3), env(safe-area-inset-right)) var(--space-3)
+    max(var(--space-3), env(safe-area-inset-left));
+  border-right: 0;
+}
+
+[data-form="phone"] .sidebar-actions button {
+  flex: 1 1 auto;
+}
+
+[data-form="phone"] .sidebar-room {
+  min-height: 56px;
+  padding: var(--space-2) var(--space-3);
+  border-color: var(--color-border);
+  background: var(--color-surface);
+}
+
+[data-form="phone"] .sidebar-room-name {
+  font-size: 1.05rem;
+}
+
+[data-form="phone"] .sidebar-rooms {
+  gap: var(--space-2);
+}

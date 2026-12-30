@@ -15,19 +15,61 @@
 //
 // M5 (docs/design-m5.md, section 15.2): the agent dialog uses it too, with
 // its own class for a wider box.
+//
+// The phone form (docs/design-phone.md, section 14.2, "Dialogs"; phone issue
+// 3.2): the same dialog is a sheet from the bottom, with the same buttons and
+// the same focus rules. It needs no prop: `platform.form` decides, and
+// `Modal.phone.css` has the layout. The back gesture of the phone closes the
+// top dialog as Escape does (`onClose`, not while `busy`). The stack of the
+// back gesture comes through `BackLayersContext`; the phone build gives it
+// (`src/phone/boot.tsx`, `src/phone/nav.ts`).
 
 import {
+  createContext,
   type FocusEvent,
   type JSX,
   type KeyboardEvent,
   type ReactNode,
   type RefObject,
+  useContext,
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
 } from "react";
 import { createPortal } from "react-dom";
+import { platform } from "../../core/platform";
+import "./Modal.phone.css";
+
+/**
+ * The layers that the back gesture of the phone closes, the top one first
+ * (docs/design-phone.md, section 14.1). `push` adds a layer and returns the
+ * function that removes it. The close function of a layer gives `false` when
+ * the layer stays open (a dialog that is busy).
+ */
+export type BackLayers = {
+  push(close: () => boolean | undefined): () => void;
+};
+
+/** The back stack of the phone build, or `null` (the desktop, and most tests). */
+export const BackLayersContext = createContext<BackLayers | null>(null);
+
+/**
+ * Makes a page or a dialog one layer of the back stack while `open`. The back
+ * gesture then calls `close`. With no stack (the desktop) it does nothing.
+ */
+export function useBackLayer(open: boolean, close: () => boolean | undefined): void {
+  const layers = useContext(BackLayersContext);
+  const latest = useRef(close);
+  latest.current = close;
+  useEffect(() => {
+    if (!open || layers === null) return;
+    return layers.push(() => latest.current());
+  }, [open, layers]);
+}
+
+/** The class of the box of a dialog in the phone form: a sheet from the bottom. */
+export const SHEET_CLASS = "room-actions-sheet";
 
 export type ModalProps = {
   /** The ID of the title element. */
@@ -87,6 +129,13 @@ export function Modal(props: ModalProps): JSX.Element {
   const focusTarget = props.initialFocus;
   const returnFocus = useRef(props.returnFocus);
   returnFocus.current = props.returnFocus;
+  const phone = platform.form === "phone";
+  // The back gesture of the phone: as Escape.
+  useBackLayer(phone, () => {
+    if (props.busy) return false;
+    props.onClose();
+    return true;
+  });
   // The host of the portal: one element on the body for each open dialog.
   const [host] = useState(() => document.createElement("div"));
 
@@ -173,11 +222,9 @@ export function Modal(props: ModalProps): JSX.Element {
     >
       <div
         ref={box}
-        className={
-          props.className === undefined
-            ? "room-actions-dialog"
-            : `room-actions-dialog ${props.className}`
-        }
+        className={["room-actions-dialog", phone ? SHEET_CLASS : null, props.className ?? null]
+          .filter((name) => name !== null)
+          .join(" ")}
         role="dialog"
         aria-modal="true"
         aria-labelledby={props.titleId}

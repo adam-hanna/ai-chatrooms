@@ -1,0 +1,99 @@
+// The approvals in the phone form (docs/design-phone.md, sections 14.2
+// "Approvals tray" and 16.2; phone issue 3.2): a page with each request
+// open, and "Always allow" as a sheet with the choices of the core. The UI
+// sends only the ID of a choice: it has no rule logic.
+
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, describe, expect, test, vi } from "vitest";
+import type { ApprovalAnswer } from "../../bindings/ApprovalAnswer";
+import type { ApprovalView } from "../../bindings/ApprovalView";
+import { approval, member, ROOM_ID, summary } from "../../state/testing";
+import { failOnConsoleErrors, settle } from "../../state/testingDom";
+import { SHEET_CLASS } from "../roomSettings/Modal";
+import { ApprovalsTray } from "./ApprovalsTray";
+
+vi.mock("../../core/platform", async (original) => {
+  const real = await original<typeof import("../../core/platform")>();
+  return { ...real, platform: { ...real.platform, form: "phone" } };
+});
+
+failOnConsoleErrors();
+
+afterEach(() => {
+  cleanup();
+});
+
+const MEMBERS = { impl: member("impl") };
+
+function setup(list: ApprovalView[], members: (id: string) => ReturnType<typeof member> | null) {
+  const onAnswer = vi.fn((_id: string, _answer: ApprovalAnswer) => Promise.resolve());
+  render(
+    <ApprovalsTray
+      approvals={list}
+      rooms={{ [ROOM_ID]: summary() }}
+      members={members}
+      onAnswer={onAnswer}
+    />,
+  );
+  return { onAnswer };
+}
+
+const GIT = approval("a", {
+  input: JSON.stringify({ command: "git commit -m x" }),
+  choices: [
+    { id: "c-commit", kind: "prefix", starts: [["git", "commit"]], proposal: true },
+    { id: "c-git", kind: "prefix", starts: [["git"]], proposal: false },
+    { id: "c-exact", kind: "exact", starts: [], proposal: false },
+  ],
+});
+
+describe("the approvals page", () => {
+  test("shows each request open, with no toggle and no Close", () => {
+    setup([GIT, approval("b", { createdAt: 101 })], (id) => MEMBERS[id as "impl"] ?? null);
+    expect(screen.queryByRole("button", { name: /^Approvals/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Close" })).toBeNull();
+    expect(screen.getAllByRole("article")).toHaveLength(2);
+    // The whole input is there to read before the buttons (design 14.2).
+    const first = screen.getAllByRole("article")[0];
+    if (first === undefined) throw new Error("no request");
+    const text = first.textContent ?? "";
+    expect(text.indexOf("git commit -m x")).toBeLessThan(text.indexOf("Allow once"));
+  });
+
+  test("Always allow opens a sheet with the choices of the core, and a choice sends its ID", async () => {
+    const { onAnswer } = setup([GIT], (id) => MEMBERS[id as "impl"] ?? null);
+    const open = screen.getByRole("button", { name: "Always allow…" });
+    expect(open.getAttribute("aria-haspopup")).toBe("dialog");
+    // No choice is on the page before the sheet opens.
+    expect(screen.queryByRole("button", { name: /^Always allow each/ })).toBeNull();
+    await settle(() => fireEvent.click(open));
+    const sheet = screen.getByRole("dialog", { name: "Always allow for impl" });
+    expect(sheet.classList.contains(SHEET_CLASS)).toBe(true);
+    const choices = within(sheet).getAllByRole("button", { name: /^Always allow/ });
+    expect(choices.map((button) => button.getAttribute("aria-label"))).toEqual([
+      "Always allow each git commit command (proposed)",
+      "Always allow each git command",
+      "Always allow this exact input",
+    ]);
+    await settle(() =>
+      fireEvent.click(within(sheet).getByRole("button", { name: "Always allow each git command" })),
+    );
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(onAnswer).toHaveBeenCalledWith("a", { kind: "always_allow", choice: "c-git" });
+  });
+
+  test("Cancel closes the sheet and sends nothing", async () => {
+    const { onAnswer } = setup([GIT], (id) => MEMBERS[id as "impl"] ?? null);
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Always allow…" })));
+    const sheet = screen.getByRole("dialog");
+    await settle(() => fireEvent.click(within(sheet).getByRole("button", { name: "Cancel" })));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(onAnswer).not.toHaveBeenCalled();
+  });
+
+  test("an agent that the app does not know gets no Always allow", () => {
+    setup([{ ...GIT, memberName: null }], () => null);
+    expect(screen.queryByRole("button", { name: "Always allow…" })).toBeNull();
+    expect(screen.getByText(/^Always allow is off/)).toBeTruthy();
+  });
+});

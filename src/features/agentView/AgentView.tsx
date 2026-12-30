@@ -21,6 +21,7 @@ import { ERROR_TEXT_LIMIT, firstChars, stateLabel } from "../members/memberText"
 import { AgentHistory } from "./AgentHistory";
 import type { AgentViewApi } from "./controller";
 import "./agentView.css";
+import "./agentView.phone.css";
 
 /**
  * The agents of the select, in the order of the members panel: the moderator,
