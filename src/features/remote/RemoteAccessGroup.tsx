@@ -43,6 +43,8 @@ import {
   endedText,
   failedText,
   IN_EFFECT_START,
+  LOGIN_UNKNOWN_TEXT,
+  LOGIN_WHILE_OFF_TEXT,
   LOOKUP_TEXT,
   NOT_CONFIRMED_TEXT,
   networkText,
@@ -403,6 +405,10 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
   // The stored values of these two are known only after the check of the
   // file, or when no file exists: the core says so in `checked` (issue #599).
   const settingsKnown = view.checked;
+  // The switch shows what the OS says (design 13.2, issue #624). While
+  // remote access is off, it shows only when the OS still has the login
+  // item, so that the user can remove it here.
+  const loginWhileOff = state.kind === "off" && view.startAtLogin && !view.startAtLoginUnknown;
 
   return (
     <fieldset className="settings-group remote-group" aria-describedby={`${id}-preview`}>
@@ -520,7 +526,7 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
         onRemove={setRemoving}
       />
 
-      {state.kind === "on" && (
+      {(state.kind === "on" || loginWhileOff) && (
         <div className="settings-field">
           <label className="settings-check">
             <input
@@ -536,8 +542,9 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
             Start at login
           </label>
           <p className="hint" id={`${id}-login`}>
-            {START_AT_LOGIN_TEXT}
+            {loginWhileOff ? LOGIN_WHILE_OFF_TEXT : START_AT_LOGIN_TEXT}
           </p>
+          {view.startAtLoginUnknown && <p className="hint">{LOGIN_UNKNOWN_TEXT}</p>}
           {outcomeLine("login")}
         </div>
       )}

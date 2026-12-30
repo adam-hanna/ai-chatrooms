@@ -44,9 +44,15 @@ pub struct RemoteAccessView {
     /// question "Turn on remote access?": `None` on macOS. The core builds it
     /// from the catalog, so the page has no provider name (issue #598).
     pub system_warning: Option<String>,
-    /// Shown only while remote access is on (section 13.2). The value is what
-    /// the OS says, not what the app wrote.
+    /// What the OS says about the login item of the app, not what the app
+    /// wrote (section 13.2; issue #624). The core reads the OS at each read
+    /// of this view by the page and after each change. When the OS did not
+    /// answer ([`RemoteAccessView::start_at_login_unknown`]), and before the
+    /// first read, it is the last value that the app knows.
     pub start_at_login: bool,
+    /// `true` when the last read of the login item got no answer from the
+    /// OS. The page then says so, and the switch still works.
+    pub start_at_login_unknown: bool,
     pub stay_awake: StayAwake,
     /// One `https` URL, or `None` for the public relays (section 18).
     pub own_relay: Option<String>,
@@ -392,6 +398,7 @@ mod tests {
             checked: true,
             system_warning: Some("On this system".into()),
             start_at_login: false,
+            start_at_login_unknown: true,
             stay_awake: StayAwake::default(),
             own_relay: None,
             phones: vec![PairedPhone {
@@ -418,6 +425,7 @@ mod tests {
                 "checked": true,
                 "systemWarning": "On this system",
                 "startAtLogin": false,
+                "startAtLoginUnknown": true,
                 "stayAwake": "while_agents_work",
                 "ownRelay": null,
                 "phones": [{ "key": "0011aabb", "name": "Pixel", "pairedAt": 1, "lastSeen": null,

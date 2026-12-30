@@ -2751,6 +2751,7 @@ fn remote_off() -> aichatrooms_remote::view::RemoteAccessView {
         checked: false,
         system_warning: None,
         start_at_login: false,
+        start_at_login_unknown: false,
         stay_awake: aichatrooms_remote::view::StayAwake::default(),
         own_relay: None,
         phones: Vec::new(),

@@ -87,6 +87,17 @@ export const STAY_AWAKE_LABELS: Record<StayAwake, string> = {
 export const START_AT_LOGIN_TEXT =
   "The app starts with no window when you log in. It turns off when remote access turns off.";
 
+/** Section 13.2, issue #624: the OS did not answer the read of the login item. */
+export const LOGIN_UNKNOWN_TEXT =
+  "Your computer did not say if the app starts at login. The switch shows the last state that the app knows.";
+
+/**
+ * Section 13.2, issue #624: the OS still has the login item while remote
+ * access is off (a phone turned it off, or a removal failed).
+ */
+export const LOGIN_WHILE_OFF_TEXT =
+  "Remote access is off, but the app still starts at login. Turn the switch off to stop it.";
+
 /** Section 18. */
 export const OWN_RELAY_TEXT =
   "One https URL of a relay that you run. Leave it empty to use the public relays. The QR code gives it to the phone, and a paired phone finds a new relay through the lookup.";

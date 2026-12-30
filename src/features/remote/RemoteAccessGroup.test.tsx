@@ -20,6 +20,8 @@ import {
   ADDRESS_TEXT,
   ASKING_TEXT,
   failedText,
+  LOGIN_UNKNOWN_TEXT,
+  LOGIN_WHILE_OFF_TEXT,
   LOOKUP_TEXT,
   LOST_PHONE_TEXT,
   OWN_RELAY_TEXT,
@@ -50,6 +52,7 @@ const OFF: RemoteAccessView = {
   checked: false,
   systemWarning: null,
   startAtLogin: false,
+  startAtLoginUnknown: false,
   stayAwake: "while_agents_work",
   ownRelay: null,
   phones: [],
@@ -257,6 +260,52 @@ describe("each state of the switch", () => {
     expect(login.checked).toBe(false);
     await settle(() => fireEvent.click(login));
     expect(core.api.setRemoteAccess).toHaveBeenCalledWith({ kind: "start_at_login", on: true });
+  });
+
+  test("Start at login shows what the OS says: off while the app wrote on (issue #624)", async () => {
+    const core = fakeCore({ ...ON, startAtLogin: false });
+    const { group } = await show(core);
+    const login = within(group()).getByRole<HTMLInputElement>("checkbox", {
+      name: "Start at login",
+    });
+    expect(login.checked).toBe(false);
+    expect(within(group()).queryByText(LOGIN_UNKNOWN_TEXT)).toBeNull();
+  });
+
+  test("the OS cannot answer: the page says so, and the switch still works (issue #624)", async () => {
+    const core = fakeCore({ ...ON, startAtLogin: true, startAtLoginUnknown: true });
+    const { group } = await show(core);
+    expect(within(group()).getByText(LOGIN_UNKNOWN_TEXT)).toBeTruthy();
+    const login = within(group()).getByRole<HTMLInputElement>("checkbox", {
+      name: "Start at login",
+    });
+    expect(login.checked).toBe(true);
+    expect(login.getAttribute("aria-disabled")).toBe("false");
+    await settle(() => fireEvent.click(login));
+    expect(core.api.setRemoteAccess).toHaveBeenCalledWith({ kind: "start_at_login", on: false });
+  });
+
+  test("off while the OS still has the login item: the switch shows, to remove it (issue #624)", async () => {
+    const core = fakeCore({ ...OFF, checked: true, startAtLogin: true });
+    const { group } = await show(core);
+    expect(within(group()).getByText(LOGIN_WHILE_OFF_TEXT)).toBeTruthy();
+    const login = within(group()).getByRole<HTMLInputElement>("checkbox", {
+      name: "Start at login",
+    });
+    expect(login.checked).toBe(true);
+    await settle(() => fireEvent.click(login));
+    expect(core.api.setRemoteAccess).toHaveBeenCalledWith({ kind: "start_at_login", on: false });
+  });
+
+  test("off with no answer of the OS: no switch (issue #624)", async () => {
+    const core = fakeCore({
+      ...OFF,
+      checked: true,
+      startAtLogin: true,
+      startAtLoginUnknown: true,
+    });
+    const { group } = await show(core);
+    expect(within(group()).queryByRole("checkbox", { name: "Start at login" })).toBeNull();
   });
 
   test("a Turn off that takes a moment shows the switch on and Turning off… until the core says off", async () => {

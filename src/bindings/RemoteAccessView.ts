@@ -23,10 +23,18 @@ checked: boolean,
  */
 systemWarning: string | null, 
 /**
- * Shown only while remote access is on (section 13.2). The value is what
- * the OS says, not what the app wrote.
+ * What the OS says about the login item of the app, not what the app
+ * wrote (section 13.2; issue #624). The core reads the OS at each read
+ * of this view by the page and after each change. When the OS did not
+ * answer ([`RemoteAccessView::start_at_login_unknown`]), and before the
+ * first read, it is the last value that the app knows.
  */
-startAtLogin: boolean, stayAwake: StayAwake, 
+startAtLogin: boolean, 
+/**
+ * `true` when the last read of the login item got no answer from the
+ * OS. The page then says so, and the switch still works.
+ */
+startAtLoginUnknown: boolean, stayAwake: StayAwake, 
 /**
  * One `https` URL, or `None` for the public relays (section 18).
  */

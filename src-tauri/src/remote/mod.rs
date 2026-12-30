@@ -36,6 +36,7 @@
 pub mod bridge;
 pub mod endpoint;
 pub mod identity;
+pub mod login;
 pub mod notices;
 pub mod pairing;
 pub mod phones;
@@ -328,11 +329,25 @@ impl RemoteAccess {
                 // words of section 19.3.
                 system_warning: notices::system_warning(std::env::consts::OS, &[]),
                 start_at_login: false,
+                start_at_login_unknown: false,
                 stay_awake: StayAwake::default(),
                 own_relay: None,
                 phones: Vec::new(),
                 pairing: None,
             },
+        }
+    }
+
+    /// [`RemoteAccess::view`] for a read of the page: first it reads the
+    /// login item from the OS, so the switch "Start at login" shows what
+    /// the OS says (section 13.2; issue #624). The read writes nothing.
+    pub async fn read_view(&self) -> RemoteAccessView {
+        match self.service() {
+            Some(service) => {
+                service.inner.read_login().await;
+                service.view()
+            }
+            None => self.view(),
         }
     }
 
@@ -955,6 +970,11 @@ pub(crate) struct State {
     /// with the count `n` does nothing when this is `n` or more: a "Turn
     /// on" came after that "Turn off".
     last_on: Option<u64>,
+    /// What the OS said of the login item at the last read (issue #624).
+    login: login::LoginSeen,
+    /// The count of the changes of the login item by the user. A read that
+    /// began before a change keeps nothing ([`Service::read_login`]).
+    login_epoch: u64,
 }
 
 impl Default for State {
@@ -975,6 +995,8 @@ impl Default for State {
             turned_off: false,
             on_in_file: false,
             last_on: None,
+            login: login::LoginSeen::NotRead,
+            login_epoch: 0,
         }
     }
 }
@@ -1140,11 +1162,14 @@ impl Service {
         } else {
             Vec::new()
         };
+        let (start_at_login, start_at_login_unknown) =
+            Self::login_view(st.login, checked, st.settings.start_at_login);
         RemoteAccessView {
             state: st.remote.clone(),
             checked,
             system_warning: self.system_warning.clone(),
-            start_at_login: checked && st.settings.start_at_login,
+            start_at_login,
+            start_at_login_unknown,
             stay_awake: if checked {
                 st.settings.stay_awake
             } else {
@@ -1643,6 +1668,11 @@ impl Service {
     /// once.
     async fn turn_off(self: &Arc<Self>, by: OffBy) -> Result<(), CommandError> {
         let (known, count) = self.off_now();
+        // The switch "Start at login" turns off with remote access (section
+        // 13.2). A phone does not change the login item (issue #624).
+        if matches!(by, OffBy::User) {
+            self.remove_login_after_off();
+        }
         let marked = self.mark_off().await;
         self.pairing_changed();
         self.shut(CloseCode::RemoteOff).await;
@@ -1769,6 +1799,7 @@ impl Service {
             return Ok(());
         }
         self.off_now();
+        self.remove_login_after_off();
         let marked = self.mark_off().await;
         self.lock().pairing = None;
         self.pairing_changed();
@@ -1821,6 +1852,10 @@ impl Service {
         Ok(())
     }
 
+    /// The switch "Start at login": the only change that adds the login
+    /// item (section 13.2; issue #624). It writes the OS first, then the
+    /// settings, then reads the OS again for the view. When the OS does not
+    /// take the change, the settings do not change.
     async fn set_start_at_login(self: &Arc<Self>, on: bool) -> Result<(), CommandError> {
         let _op = self.op.lock().await;
         // The state is read under `op`: a "Turn off" cannot come between the
@@ -1831,11 +1866,17 @@ impl Service {
                 "Start at login works only while remote access is on.",
             ));
         }
-        self.edit_locked(|settings| {
-            settings.start_at_login = on;
-            Ok(())
-        })
-        .await
+        let written = self.write_login(on).await?;
+        let saved = self
+            .edit_locked(|settings| {
+                settings.start_at_login = on;
+                Ok(())
+            })
+            .await;
+        if written {
+            self.read_login().await;
+        }
+        saved
     }
 
     async fn set_own_relay(self: &Arc<Self>, url: Option<String>) -> Result<(), CommandError> {

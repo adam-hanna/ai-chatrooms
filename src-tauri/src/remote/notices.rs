@@ -17,9 +17,13 @@
 //!
 //! No text of this module holds a key, a secret or a pairing text.
 
+use std::sync::Arc;
+
 use tauri::{AppHandle, Runtime};
 use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_notification::NotificationExt as _;
+
+use crate::background::autostart::{LoginWorker, PluginLoginItem};
 
 /// The answer of a panel. Each fault, a closed panel and a panel that the
 /// app cannot open are [`Answer::DoNotAllow`]: fail closed.
@@ -47,6 +51,21 @@ pub trait RemoteOs: Send + Sync + 'static {
 
     /// One desktop notification (section 9.7). A failure is only logged.
     fn notify(&self, text: &str);
+
+    /// What the OS says about the login item of the app (section 13.2;
+    /// issue #624). `None`: this side has no login item (a test of another
+    /// subject). `Some(Err)`: the OS did not answer.
+    fn login_item(&self) -> Option<Result<bool, String>> {
+        None
+    }
+
+    /// Adds (`true`) or removes the login item. Only a change of the user
+    /// at the computer calls it: the switch "Start at login", "Turn off" and
+    /// "Reset". `None`: this side has no login item.
+    fn set_login_item(&self, on: bool) -> Option<Result<(), String>> {
+        let _ = on;
+        None
+    }
 }
 
 /// The title of each panel.
@@ -181,15 +200,20 @@ pub fn date_of(millis: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
-/// The OS side of the app: the dialog plugin and the notification plugin.
-/// The webview has no permission of either plugin.
+/// The OS side of the app: the dialog plugin, the notification plugin and
+/// the login item (`crate::background::autostart`). The webview has no
+/// permission of these plugins.
 pub struct TauriOs<R: Runtime> {
     app: AppHandle<R>,
+    login: LoginWorker,
 }
 
 impl<R: Runtime> TauriOs<R> {
     pub fn new(app: AppHandle<R>) -> Self {
-        Self { app }
+        Self {
+            login: LoginWorker::new(Arc::new(PluginLoginItem(app.clone()))),
+            app,
+        }
     }
 
     fn ask(&self, text: String, kind: MessageDialogKind) -> Answer {
@@ -244,13 +268,21 @@ impl<R: Runtime> RemoteOs for TauriOs<R> {
             tracing::warn!(%error, "the notification of remote access was not shown");
         }
     }
+
+    fn login_item(&self) -> Option<Result<bool, String>> {
+        Some(self.login.read())
+    }
+
+    fn set_login_item(&self, on: bool) -> Option<Result<(), String>> {
+        Some(self.login.write(on).map(|_| ()))
+    }
 }
 
 // ---------------------------------------------------------------------------
 // The stand-in of the tests
 
 #[cfg(any(test, feature = "test-support"))]
-pub use stand_in::{OsCall, ScriptedOs};
+pub use stand_in::{LoginCall, OsCall, ScriptedOs};
 
 /// The OS of a test: scripted answers, and a record of each call. No test
 /// opens a real panel (section 8.2).
@@ -269,6 +301,26 @@ mod stand_in {
         AskReset,
         Tell(String),
         Notify(String),
+    }
+
+    /// One call of the login item (section 13.2). Apart from [`OsCall`], so
+    /// that a test of the panels sees the same calls as before issue #624.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum LoginCall {
+        Read,
+        Write(bool),
+    }
+
+    /// The login item of a test: no test touches a login item of the
+    /// machine.
+    #[derive(Debug, Default)]
+    struct Login {
+        on: bool,
+        /// The OS does not answer a read.
+        fails: bool,
+        /// The OS does not answer a write; a read still answers.
+        refuses_writes: bool,
+        calls: Vec<LoginCall>,
     }
 
     #[derive(Debug)]
@@ -294,6 +346,7 @@ mod stand_in {
         wake: Condvar,
         calls: Mutex<Vec<OsCall>>,
         turn_on_warnings: Mutex<Vec<Option<String>>>,
+        login: Mutex<Login>,
     }
 
     /// The most time that a held pairing question waits. Then it answers
@@ -315,6 +368,7 @@ mod stand_in {
                 wake: Condvar::new(),
                 calls: Mutex::new(Vec::new()),
                 turn_on_warnings: Mutex::new(Vec::new()),
+                login: Mutex::new(Login::default()),
             }
         }
     }
@@ -374,6 +428,48 @@ mod stand_in {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .clone()
+        }
+
+        /// The login item as the user left it in the settings of the OS.
+        pub fn set_login_item_by_hand(&self, on: bool) {
+            self.login_lock().on = on;
+        }
+
+        /// The login item as the OS has it now.
+        pub fn login_item_now(&self) -> bool {
+            self.login_lock().on
+        }
+
+        /// While set, the OS answers no read of the login item.
+        pub fn fail_login_item(&self, fails: bool) {
+            self.login_lock().fails = fails;
+        }
+
+        /// While set, the OS refuses each write of the login item; a read
+        /// still answers.
+        pub fn refuse_login_writes(&self, refuses: bool) {
+            self.login_lock().refuses_writes = refuses;
+        }
+
+        /// Each call of the login item so far.
+        pub fn login_calls(&self) -> Vec<LoginCall> {
+            self.login_lock().calls.clone()
+        }
+
+        /// Each write of the login item so far.
+        pub fn login_writes(&self) -> Vec<bool> {
+            self.login_lock()
+                .calls
+                .iter()
+                .filter_map(|call| match call {
+                    LoginCall::Write(on) => Some(*on),
+                    LoginCall::Read => None,
+                })
+                .collect()
+        }
+
+        fn login_lock(&self) -> std::sync::MutexGuard<'_, Login> {
+            self.login.lock().unwrap_or_else(PoisonError::into_inner)
         }
 
         /// Each call so far.
@@ -449,6 +545,27 @@ mod stand_in {
 
         fn notify(&self, text: &str) {
             self.record(OsCall::Notify(text.to_owned()));
+        }
+
+        fn login_item(&self) -> Option<Result<bool, String>> {
+            let mut login = self.login_lock();
+            login.calls.push(LoginCall::Read);
+            Some(if login.fails {
+                Err("no answer".to_owned())
+            } else {
+                Ok(login.on)
+            })
+        }
+
+        fn set_login_item(&self, on: bool) -> Option<Result<(), String>> {
+            let mut login = self.login_lock();
+            login.calls.push(LoginCall::Write(on));
+            Some(if login.refuses_writes {
+                Err("refused".to_owned())
+            } else {
+                login.on = on;
+                Ok(())
+            })
         }
     }
 }

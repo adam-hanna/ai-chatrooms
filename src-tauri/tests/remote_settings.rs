@@ -16,10 +16,11 @@ use std::time::Duration;
 use ai_chatrooms::events::RecordingSink;
 use ai_chatrooms::remote::endpoint::{Limits, NetConfig, loopback_builder};
 use ai_chatrooms::remote::identity::{self, StoreKind, fault};
+use ai_chatrooms::remote::login::NOT_CHANGED;
 use ai_chatrooms::remote::notices::{self, Answer, OsCall, ScriptedOs};
 use ai_chatrooms::remote::pairing::test_phone;
 use ai_chatrooms::remote::settings::{self as file, Settings};
-use ai_chatrooms::remote::{Parts, RemoteService, settings_with};
+use ai_chatrooms::remote::{Parts, RemoteAccess, RemoteService, settings_with};
 use aichatrooms_remote::hex;
 use aichatrooms_remote::identity::{
     Entry, KeyStore, MemoryStore, StoreError, StoreFault, read_file_key,
@@ -1653,4 +1654,197 @@ async fn turn_off_during_the_write_of_turn_on_keeps_the_mark() {
     assert_eq!(error.kind, ai_chatrooms::error::ErrorKind::Conflict);
     wait_until(|| !rig.settings().on).await;
     off_now_and_at_the_next_start(&rig, &service).await;
+}
+
+// ---------------------------------------------------------------------------
+// Start at login: the OS is the record (section 13.2; issue #624). The login
+// item is the one of `ScriptedOs`: no test touches a login item of the
+// machine.
+
+/// The handle of the page for `service`: its read of the view reads the OS.
+fn page(service: &Arc<RemoteService>) -> RemoteAccess {
+    let access = RemoteAccess::default();
+    access.attach(Arc::clone(service)).unwrap();
+    access
+}
+
+/// A service that is on, with the switch "Start at login" turned on by the
+/// user: the one write of the login item.
+async fn on_with_start_at_login(rig: &Rig) -> Arc<RemoteService> {
+    rig.turned_on().await;
+    let service = rig.start().await;
+    assert_eq!(service.state(), RemoteState::On);
+    let view = service
+        .change(RemoteAccessChange::StartAtLogin { on: true })
+        .await
+        .unwrap();
+    assert!(view.start_at_login && !view.start_at_login_unknown);
+    assert!(rig.os.login_item_now());
+    assert_eq!(rig.os.login_writes(), [true]);
+    service
+}
+
+/// The user removed the login item in the settings of the OS: the page shows
+/// it off, the settings of the app follow, and the app does not add it
+/// again (not at a read, not at a change of another setting).
+#[tokio::test]
+async fn the_os_says_off_while_the_record_says_on() {
+    let rig = Rig::new();
+    let service = on_with_start_at_login(&rig).await;
+    rig.os.set_login_item_by_hand(false);
+    let view = page(&service).read_view().await;
+    assert!(
+        !view.start_at_login && !view.start_at_login_unknown,
+        "{view:?}"
+    );
+    service
+        .change(RemoteAccessChange::StayAwake {
+            value: StayAwake::Never,
+        })
+        .await
+        .unwrap();
+    assert!(!rig.settings().start_at_login, "the file follows the OS");
+    assert!(!page(&service).read_view().await.start_at_login);
+    assert_eq!(rig.os.login_writes(), [true], "no write but the switch");
+    assert!(!rig.os.login_item_now());
+    service.stop().await;
+}
+
+/// The OS has the login item while the settings of the app say off: the
+/// page shows it on, and the settings follow. Nothing is written.
+#[tokio::test]
+async fn the_os_says_on_while_the_record_says_off() {
+    let rig = Rig::new();
+    rig.turned_on().await;
+    let service = rig.start().await;
+    assert!(!service.view().start_at_login);
+    rig.os.set_login_item_by_hand(true);
+    let view = page(&service).read_view().await;
+    assert!(
+        view.start_at_login && !view.start_at_login_unknown,
+        "{view:?}"
+    );
+    service
+        .change(RemoteAccessChange::StayAwake {
+            value: StayAwake::Never,
+        })
+        .await
+        .unwrap();
+    assert!(rig.settings().start_at_login, "the file follows the OS");
+    assert!(rig.os.login_writes().is_empty());
+    service.stop().await;
+}
+
+/// The OS does not answer: the page says so and shows the last value that
+/// the app knows; nothing is written for it; the switch still works.
+#[tokio::test]
+async fn the_os_cannot_answer() {
+    let rig = Rig::new();
+    let service = on_with_start_at_login(&rig).await;
+    rig.os.fail_login_item(true);
+    let view = page(&service).read_view().await;
+    assert!(
+        view.start_at_login && view.start_at_login_unknown,
+        "{view:?}"
+    );
+    assert_eq!(
+        rig.os.login_writes(),
+        [true],
+        "a failed read writes nothing"
+    );
+    let view = service
+        .change(RemoteAccessChange::StartAtLogin { on: false })
+        .await
+        .unwrap();
+    assert!(!view.start_at_login, "{view:?}");
+    assert!(view.start_at_login_unknown, "{view:?}");
+    assert_eq!(rig.os.login_writes(), [true, false]);
+    assert!(!rig.os.login_item_now());
+    rig.os.fail_login_item(false);
+    let view = page(&service).read_view().await;
+    assert!(
+        !view.start_at_login && !view.start_at_login_unknown,
+        "{view:?}"
+    );
+    service.stop().await;
+}
+
+/// A start of the app and a "Turn on" write nothing to the OS, also when
+/// the file says "start at login" and the user removed the item.
+#[tokio::test]
+async fn a_start_and_a_turn_on_write_nothing() {
+    let rig = Rig::new();
+    let service = on_with_start_at_login(&rig).await;
+    service.stop().await;
+    rig.os.set_login_item_by_hand(false);
+    assert!(rig.settings().start_at_login && rig.settings().on);
+
+    // A start with remote access on.
+    let service = rig.start().await;
+    assert_eq!(service.state(), RemoteState::On);
+    assert!(!page(&service).read_view().await.start_at_login);
+    service.stop().await;
+
+    // A start with remote access off, then "Turn on", with a file that
+    // still says "start at login".
+    let mut settings = rig.settings();
+    settings.on = false;
+    settings.start_at_login = true;
+    rig.write_signed(&settings);
+    let service = rig.start().await;
+    assert_eq!(service.state(), RemoteState::Off);
+    service.change(RemoteAccessChange::TurnOn).await.unwrap();
+    assert_eq!(service.state(), RemoteState::On);
+    assert!(!page(&service).read_view().await.start_at_login);
+    assert_eq!(rig.os.login_writes(), [true], "only the switch wrote");
+    assert!(!rig.os.login_item_now());
+    service.stop().await;
+}
+
+/// Only a change of the user writes: the switch, and "Turn off" at the
+/// computer, which turns the switch off with remote access. A refused write
+/// answers an error, and the settings do not change.
+#[tokio::test]
+async fn only_a_change_of_the_user_writes() {
+    let rig = Rig::new();
+    let service = on_with_start_at_login(&rig).await;
+    rig.os.refuse_login_writes(true);
+    let error = service
+        .change(RemoteAccessChange::StartAtLogin { on: false })
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ai_chatrooms::error::ErrorKind::Io);
+    assert_eq!(error.message, NOT_CHANGED);
+    assert!(rig.settings().start_at_login, "the settings did not change");
+    let view = page(&service).read_view().await;
+    assert!(
+        view.start_at_login && !view.start_at_login_unknown,
+        "{view:?}"
+    );
+    rig.os.refuse_login_writes(false);
+    service.change(RemoteAccessChange::TurnOff).await.unwrap();
+    wait_until(|| !rig.os.login_item_now()).await;
+    wait_until(|| !service.view().start_at_login).await;
+    assert_eq!(rig.os.login_writes(), [true, false, false]);
+    service.stop().await;
+}
+
+/// Before the check of the file (a key store that does not answer), the
+/// page still shows what the OS says, and the start writes nothing.
+#[tokio::test]
+async fn the_os_answers_before_the_check_of_the_file() {
+    let rig = Rig::new();
+    rig.turned_on().await;
+    rig.os.set_login_item_by_hand(true);
+    rig.store.fail_reads(Some(fault(StoreFault::Locked)));
+    let service = rig.start().await;
+    let view = page(&service).read_view().await;
+    assert!(!view.checked, "{view:?}");
+    assert!(
+        view.start_at_login && !view.start_at_login_unknown,
+        "{view:?}"
+    );
+    assert!(rig.os.login_writes().is_empty());
+    rig.store.fail_reads(None);
+    service.stop().await;
 }

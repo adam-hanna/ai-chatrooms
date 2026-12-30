@@ -19,6 +19,7 @@ const SHOWING: RemoteAccessView = {
   checked: true,
   systemWarning: null,
   startAtLogin: false,
+  startAtLoginUnknown: false,
   stayAwake: "while_agents_work",
   ownRelay: null,
   phones: [],
