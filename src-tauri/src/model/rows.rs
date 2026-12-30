@@ -46,6 +46,11 @@ pub struct Room {
     /// M5: the counted delivery turns of the moderator since M5
     /// (`docs/design-m5.md`, section 8.1). They also count in `turns_used`.
     pub moderator_turns: u32,
+    /// Issue #500 (`docs/design-m3.md`, section 19): the room switch "Full
+    /// auto for every agent". Each active agent that is not the moderator
+    /// then runs on Full auto ([`Member::effective_preset`]). Only the hub
+    /// writes it.
+    pub full_auto: bool,
 }
 
 /// A member of a room: an agent or the human.
@@ -157,6 +162,15 @@ pub struct MemberStatus {
     /// M3: a compaction or a restart waits for idle (section 8.2).
     #[serde(default)]
     pub queued: Option<QueuedContext>,
+    /// Issue #500 (`docs/design-m3.md`, section 19.4): the preset that the
+    /// process of the agent has now, as the supervisor knows it. It differs
+    /// from the effective preset of the row between an Edit or a change of
+    /// the room switch and the step that applies it (at the end of the
+    /// running turn, or at the reload of the process). `None` with no
+    /// process that can run a turn (`stopped`, `error`), and in a status of
+    /// an earlier version.
+    #[serde(default)]
+    pub process_preset: Option<PermissionPreset>,
 }
 
 impl Member {
@@ -169,6 +183,23 @@ impl Member {
     pub fn launch_preset(&self) -> PermissionPreset {
         self.permission_preset
             .unwrap_or(PermissionPreset::EditWorktree)
+    }
+
+    /// The preset that this member runs with (issue #500;
+    /// `docs/design-m3.md`, section 19.2). The moderator always runs on Ask
+    /// (`docs/design-m5.md`, section 10.1). Another agent runs on Full auto
+    /// while the room switch is on, else on its own preset
+    /// ([`Self::launch_preset`]). The row keeps its own preset, so the switch
+    /// off gives it back. Each reader of a preset that decides how an agent
+    /// runs, or shows how it runs, uses this function.
+    pub fn effective_preset(&self, room_full_auto: bool) -> PermissionPreset {
+        if self.is_moderator {
+            PermissionPreset::Ask
+        } else if room_full_auto {
+            PermissionPreset::FullAuto
+        } else {
+            self.launch_preset()
+        }
     }
 
     /// The settings of an agent (`docs/design-m3.md`, section 3.2). A row
@@ -197,6 +228,7 @@ impl MemberStatus {
             hold: None,
             context: None,
             queued: None,
+            process_preset: None,
         }
     }
 }
@@ -319,5 +351,64 @@ impl std::fmt::Debug for Approval {
             .field("remember", &self.remember)
             .field("revoked_at", &self.revoked_at)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn agent(preset: Option<PermissionPreset>, is_moderator: bool) -> Member {
+        Member {
+            id: MemberId::from("m"),
+            room_id: RoomId::from("r"),
+            name: "a".to_owned(),
+            kind: MemberKind::Agent,
+            role: String::new(),
+            about: String::new(),
+            is_moderator,
+            provider: None,
+            model: None,
+            effort: None,
+            prompt: String::new(),
+            permission_preset: preset,
+            launch_env: LaunchEnv::Native,
+            cwd: None,
+            status: MemberStatus::new(MemberState::Idle),
+            joined_seq: 0,
+            removed_at: None,
+            worktree_path: None,
+            branch: None,
+            catch_up: CatchUp::default(),
+            seen: ContextRevs::default(),
+            context_policy: ContextPolicy::default(),
+            compact_threshold: 75,
+            prompt_rev: 0,
+            adopt_session: None,
+            roster_at: 0,
+            replace_count: 0,
+        }
+    }
+
+    /// Issue #500 (`docs/design-m3.md`, section 19.2): the room switch gives
+    /// each agent Full auto, never the moderator; off gives the own preset,
+    /// and a row with no preset "Edit in worktree" (#361).
+    #[test]
+    fn the_effective_preset_follows_the_room_switch_but_not_for_the_moderator() {
+        use PermissionPreset::{Ask, EditWorktree, FullAuto};
+        for own in [Some(Ask), Some(EditWorktree), Some(FullAuto), None] {
+            let member = agent(own, false);
+            assert_eq!(member.effective_preset(true), FullAuto, "{own:?}");
+            assert_eq!(member.effective_preset(false), member.launch_preset());
+            // The switch never changes the row or its settings.
+            assert_eq!(
+                member.agent_settings().permission_preset,
+                member.launch_preset()
+            );
+            let moderator = agent(own, true);
+            assert_eq!(moderator.effective_preset(true), Ask, "{own:?}");
+            assert_eq!(moderator.effective_preset(false), Ask, "{own:?}");
+        }
+        assert_eq!(agent(None, false).effective_preset(false), EditWorktree);
     }
 }

@@ -235,6 +235,18 @@ impl MarkdownWriter {
                 }
                 Some(text)
             }
+            // Issue #500 (`docs/design-m3.md`, section 19.2).
+            RoomEventKind::FullAutoSwitched { on: true, .. } => Some(
+                "The human turned on \"Full auto for every agent\": from here on, each agent \
+                 that is not the moderator runs on full_auto, also an agent that joins later. \
+                 The moderator stays on ask."
+                    .to_owned(),
+            ),
+            RoomEventKind::FullAutoSwitched { on: false, .. } => Some(
+                "The human turned off \"Full auto for every agent\": from here on, each agent \
+                 runs on its own preset again (the column \"preset\" of the member table)."
+                    .to_owned(),
+            ),
             _ => None,
         }
     }
@@ -401,6 +413,13 @@ impl Writer for MarkdownWriter {
                  agent waits for the human.\n",
             ),
         }
+        // Issue #500 (`docs/design-m3.md`, section 19.2).
+        out.push_str(if room.full_auto {
+            "- Full auto for every agent: on. Each agent that is not the moderator runs on \
+             full_auto; the member table gives the own preset of each agent after it.\n"
+        } else {
+            "- Full auto for every agent: off\n"
+        });
         let _ = writeln!(
             out,
             "- Turns: {}, of them {} turns of the moderator",
@@ -437,7 +456,7 @@ impl Writer for MarkdownWriter {
             "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
         );
         for member in &export.members {
-            out.push_str(&member_row(member));
+            out.push_str(&member_row(member, room.full_auto));
         }
         out.push('\n');
         prompts(&mut out, &export.members);
@@ -548,7 +567,7 @@ fn prompts(out: &mut String, members: &[Member]) {
 
 /// One row of the member table. Each text is a quoted string with `|`
 /// escaped; no token hash, session ID or status (section 8.1).
-fn member_row(member: &Member) -> String {
+fn member_row(member: &Member, room_full_auto: bool) -> String {
     let text = |value: Option<&str>| value.map_or_else(|| "-".to_owned(), |v| inline(&quote(v)));
     let cells = [
         inline(&quote(&member.name)),
@@ -570,9 +589,7 @@ fn member_row(member: &Member) -> String {
         member
             .effort
             .map_or_else(|| "-".to_owned(), |effort| effort.as_str().to_owned()),
-        member
-            .permission_preset
-            .map_or_else(|| "-".to_owned(), |preset| preset.as_str().to_owned()),
+        preset_cell(member, room_full_auto),
         text(member.branch.as_deref()),
         text(member.worktree_path.as_deref()),
         format!("#{}", member.joined_seq),
@@ -581,6 +598,30 @@ fn member_row(member: &Member) -> String {
             .map_or_else(|| "-".to_owned(), super::utc_time),
     ];
     format!("| {} |\n", cells.join(" | "))
+}
+
+/// The preset cell of a member row (issue #500; `docs/design-m3.md`,
+/// section 19.2): the own preset of the row, and the preset that the agent
+/// runs with when the room switch changes it. `-` for the human. A removed
+/// member does not run, and the switch never applies to the moderator, so
+/// both show their own preset (review of PR #516).
+fn preset_cell(member: &Member, room_full_auto: bool) -> String {
+    let Some(own) = member.permission_preset else {
+        return "-".to_owned();
+    };
+    if member.kind == MemberKind::Human || member.removed_at.is_some() || member.is_moderator {
+        return own.as_str().to_owned();
+    }
+    let effective = member.effective_preset(room_full_auto);
+    if room_full_auto && effective != own {
+        format!(
+            "{} (room switch; own preset {})",
+            effective.as_str(),
+            own.as_str()
+        )
+    } else {
+        own.as_str().to_owned()
+    }
 }
 
 /// `text` in a fenced block with the info string `info`. The fence is one

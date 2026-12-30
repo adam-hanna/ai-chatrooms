@@ -31,6 +31,12 @@ import { Composer } from "../composer/Composer";
 import { MembersPanel, type ModeratorDialogProps } from "../members/MembersPanel";
 import { PresetWarningBadge } from "../members/PresetWarningBadge";
 import { roomWarnings } from "../members/presetWarning";
+import {
+  FULL_AUTO_OFF_TIMING,
+  FULL_AUTO_SWITCH_LABEL,
+  FULL_AUTO_TIMING,
+  FullAutoSwitch,
+} from "../roomSettings/FullAutoSwitch";
 import { RoomActions } from "../roomSettings/RoomActions";
 import { RoomSettings } from "../roomSettings/RoomSettings";
 import { activeModerator, waitingCount, waitingCountText } from "../timeline/describe";
@@ -138,6 +144,8 @@ export type ComposerM3Props = { mention: { name: string; key: number } | null };
 export type RoomCalls = {
   setRoomState: (action: RoomAction) => Promise<void>;
   updateRoom: (patch: RoomPatch) => Promise<void>;
+  /** #500: the room switch. `expected` is the value that the form loaded. Rejects with a `CoreError`. */
+  setRoomFullAuto: (on: boolean, expected: boolean) => Promise<void>;
   decide: (seq: number, decision: DecisionDraft) => Promise<void>;
   continueMessage: (seq: number) => Promise<void>;
   answerClose: (accept: boolean) => Promise<void>;
@@ -297,7 +305,21 @@ export function RoomView(props: RoomViewProps): JSX.Element {
   // The safety badges of the room. The rule fails closed: an agent with no
   // preset or an unknown preset shows "Safety unknown" (`roomWarnings`, the
   // same rule as the member cards).
-  const warnings = useMemo(() => roomWarnings(members), [members]);
+  // #500: with the room switch on, the badge of the switch takes the place
+  // of the badge "Full auto" of the agents: it says the same, and more.
+  const fullAuto = summary.fullAuto;
+  // The agents that the switch changes: each active agent but the moderator.
+  const switchedAgents = useMemo(
+    () =>
+      activeMembers
+        .filter((member) => member.kind === "agent" && !member.isModerator)
+        .map((member) => member.name),
+    [activeMembers],
+  );
+  const warnings = useMemo(() => {
+    const found = roomWarnings(members, fullAuto);
+    return fullAuto ? found.filter((warning) => warning !== "full_auto") : found;
+  }, [members, fullAuto]);
   // The first `seq` is 1 and the log has no gap, so a first cached `seq`
   // above 1 means that older messages exist.
   const paging: TimelinePaging = {
@@ -436,6 +458,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
             Moderator turns: {summary.moderatorTurns}. {moderatorTurnsTitle(summary.turnsUsed)}
           </span>
         </span>
+        {fullAuto && <PresetWarningBadge warning="room" />}
         {warnings.map((warning) => (
           <PresetWarningBadge key={warning} warning={warning} />
         ))}
@@ -488,6 +511,16 @@ export function RoomView(props: RoomViewProps): JSX.Element {
               onSave={calls.updateRoom}
               onClose={() => setSettingsOpen(false)}
             />
+            {/* #500: its own command, apart from the save of the form. */}
+            <section className="room-full-auto" aria-label={FULL_AUTO_SWITCH_LABEL}>
+              <FullAutoSwitch
+                on={summary.fullAuto}
+                agentNames={switchedAgents}
+                timing={FULL_AUTO_TIMING}
+                offTiming={FULL_AUTO_OFF_TIMING}
+                onChange={calls.setRoomFullAuto}
+              />
+            </section>
             {folders.map((folder) => (
               <RepoTrustPanel
                 key={folder.path}

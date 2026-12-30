@@ -27,6 +27,8 @@
     "needsApproval": 0,
     "waiting": 0,
     "moderatorTurns": 0,
+    "fullAuto": false,
+    "fullAutoEnding": false,
     "turnsUsed": 0
   },
   {
@@ -57,6 +59,8 @@
     "needsApproval": 0,
     "waiting": 0,
     "moderatorTurns": 0,
+    "fullAuto": false,
+    "fullAutoEnding": false,
     "turnsUsed": 0
   }
 ]

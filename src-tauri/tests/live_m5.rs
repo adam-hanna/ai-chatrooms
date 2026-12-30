@@ -7122,6 +7122,7 @@ async fn run(test: &'static str, setup: Setup, dry_case: Option<DryCase>) -> Out
             }
         };
         let spec = NewRoom {
+            full_auto: false,
             name: "m5".to_owned(),
             brief: BRIEF.to_owned(),
             repo_path: repo.to_string_lossy().into_owned(),

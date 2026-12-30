@@ -30,6 +30,7 @@ fn prompt_of(name: &str) -> String {
 
 fn room() -> Room {
     Room {
+        full_auto: false,
         id: RoomId::from("room-1"),
         name: "Billing \"v2\"\nnext".to_owned(),
         brief: "Fix the invoice export.".to_owned(),
@@ -1129,4 +1130,74 @@ fn the_export_writes_the_thinking_summary() {
         value["transcripts"][0]["turns"][0]["events"],
         json!([{ "kind": "thinking", "text": "**Reading**\n\nI check `a`." }])
     );
+}
+
+/// Issue #500 (`docs/design-m3.md`, section 19.2): the room switch in both
+/// formats. The own preset of each agent stays in the file, next to the
+/// preset that the agent runs on. The moderator stays on Ask.
+#[test]
+fn both_formats_give_the_room_switch_and_the_effective_preset() {
+    let mut export = export();
+    export.room.full_auto = true;
+    for member in &mut export.members {
+        if member.id.as_str() == "m-impl" {
+            member.permission_preset = Some(PermissionPreset::Ask);
+        }
+        if member.id.as_str() == "m-review" {
+            member.is_moderator = true;
+            member.permission_preset = Some(PermissionPreset::Ask);
+        }
+    }
+    export.events.push(room_event(
+        3,
+        2,
+        RoomEventKind::FullAutoSwitched {
+            on: true,
+            members: vec![MemberId::from("m-impl")],
+        },
+    ));
+
+    let markdown = render(ExportFormat::Markdown, &export, &[]);
+    assert!(
+        markdown.contains("- Full auto for every agent: on."),
+        "{markdown}"
+    );
+    assert!(
+        markdown.contains("full_auto (room switch; own preset ask)"),
+        "{markdown}"
+    );
+    assert!(
+        markdown.contains("turned on \"Full auto for every agent\""),
+        "{markdown}"
+    );
+
+    let value: Value = serde_json::from_str(&render(ExportFormat::Json, &export, &[])).unwrap();
+    assert_eq!(value["room"]["fullAuto"], true);
+    let impl_member = &value["members"][1];
+    assert_eq!(impl_member["permissionPreset"], "ask");
+    assert_eq!(impl_member["effectivePreset"], "full_auto");
+    let moderator = &value["members"][2];
+    assert_eq!(moderator["effectivePreset"], "ask");
+    assert_eq!(value["members"][0]["effectivePreset"], Value::Null);
+    // A removed agent does not run (review of PR #516).
+    assert_eq!(value["members"][3]["name"], "old");
+    assert_eq!(value["members"][3]["effectivePreset"], Value::Null);
+    // The moderator and the removed agent show their own preset in Markdown:
+    // only `impl` has the text of the switch.
+    assert_eq!(
+        markdown.matches("room switch; own preset").count(),
+        1,
+        "{markdown}"
+    );
+
+    // Off: the room line says so, and each agent runs on its own preset.
+    export.room.full_auto = false;
+    let markdown = render(ExportFormat::Markdown, &export, &[]);
+    assert!(
+        markdown.contains("- Full auto for every agent: off"),
+        "{markdown}"
+    );
+    assert!(!markdown.contains("room switch; own preset"), "{markdown}");
+    let value: Value = serde_json::from_str(&render(ExportFormat::Json, &export, &[])).unwrap();
+    assert_eq!(value["members"][1]["effectivePreset"], "ask");
 }

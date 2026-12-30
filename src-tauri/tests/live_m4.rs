@@ -2812,6 +2812,7 @@ impl Run<'_> {
         }
         let names: Vec<String> = agents.iter().map(|agent| agent.name.clone()).collect();
         let spec = NewRoom {
+            full_auto: false,
             name: "m4".to_owned(),
             brief: BRIEF.to_owned(),
             repo_path: self.repo.to_string_lossy().into_owned(),
@@ -3384,6 +3385,7 @@ impl Run<'_> {
     /// `error` (only when `error_ok` names it).
     async fn open_sec_room(&mut self, name: &'static str, agent: NewAgent) -> bool {
         let spec = NewRoom {
+            full_auto: false,
             name: name.to_owned(),
             brief: BRIEF.to_owned(),
             repo_path: self.repo.to_string_lossy().into_owned(),

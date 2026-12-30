@@ -33,6 +33,11 @@ import { agentErrors, hasErrors, providerError } from "../agentForm/validate";
 import { BUILT_IN_DEFAULTS, withPolicy } from "../members/agentSettings";
 import { effortLabel } from "../members/memberText";
 import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningBadge";
+import {
+  FULL_AUTO_SWITCH_HELP,
+  FULL_AUTO_SWITCH_LABEL,
+  FullAutoConfirm,
+} from "../roomSettings/FullAutoSwitch";
 import { ROOM_SETTING_FIELDS } from "../roomSettings/form";
 import { GuardrailField } from "../roomSettings/GuardrailField";
 import { SaveTemplateDialog, templateNameKey } from "../templates/SaveTemplateDialog";
@@ -77,6 +82,9 @@ import "./wizard.css";
 /** The hint of the moderator step (design-m5 15.1). */
 export const MODERATOR_STEP_HINT =
   "Each room has one moderator. It decides each message that an agent sends to another agent: it allows it, sends it to another agent, or refuses it. It does no work in the repository.";
+
+/** #500: the note of the room switch in the wizard. */
+export const WIZARD_CONFIRM_NOTE = "Start asks you to confirm it.";
 
 /** The line of the agent step with no agent (a text of issue 4.2). */
 export const NO_AGENTS_TEXT = "No agents yet. Add one agent or more.";
@@ -340,6 +348,9 @@ export function Wizard(props: WizardProps): JSX.Element {
   const pressed = useRef<PathState | null>(null);
   // The check at Start took values away: Start waits for a second click.
   const [held, setHeld] = useState(false);
+  // #500: the room that waits for the confirmation of the switch.
+  const [confirmFullAuto, setConfirmFullAuto] = useState<NewRoom | null>(null);
+  const startButton = useRef<HTMLButtonElement>(null);
 
   // The room defaults can arrive after the wizard. They fill the guardrails
   // until the user changes one or applies a template (docs/design-m4.md,
@@ -584,6 +595,8 @@ export function Wizard(props: WizardProps): JSX.Element {
       settings: settingsDraft(spec.settings),
       agents,
       moderator,
+      // #500: a template holds the switch. Start asks the confirmation.
+      fullAuto: spec.fullAuto,
     });
     setStartRun((count) => count + 1);
     setChecked(false);
@@ -684,19 +697,42 @@ export function Wizard(props: WizardProps): JSX.Element {
       return;
     }
     setChecked("room");
+    // The policy of each role comes from the defaults (section 12), and the
+    // core gets it explicitly, also for the moderator (review of PR #413).
+    const spec: NewRoom = {
+      ...found.spec,
+      agents: found.spec.agents.map((agent) => withPolicy(agent, defaults)),
+      moderator: moderatorForCreate(found.spec.moderator, defaults),
+    };
+    if (spec.fullAuto) {
+      // #500: the one confirmation of the switch, also for a template with
+      // the switch on (the warning comes at the create, not at the save).
+      done();
+      setConfirmFullAuto(spec);
+      return;
+    }
+    await create(spec, done);
+  }
+
+  async function create(spec: NewRoom, done: () => void): Promise<void> {
     try {
-      // The policy of each role comes from the defaults (section 12), and the
-      // core gets it explicitly, also for the moderator (review of PR #413).
-      await props.onCreate({
-        ...found.spec,
-        agents: found.spec.agents.map((agent) => withPolicy(agent, defaults)),
-        moderator: moderatorForCreate(found.spec.moderator, defaults),
-      });
+      await props.onCreate(spec);
       // The app shows the room. The wizard goes away.
     } catch (reason: unknown) {
       setSubmitError(toCoreError(reason));
       done();
     }
+  }
+
+  function confirmCreate(spec: NewRoom): void {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setBusy("start");
+    void create(spec, () => {
+      busyRef.current = false;
+      setBusy(null);
+      setConfirmFullAuto(null);
+    });
   }
 
   const list = checked !== false ? errorList(draft, errors) : [];
@@ -909,6 +945,7 @@ export function Wizard(props: WizardProps): JSX.Element {
                       !item.agent.worktree
                     }
                     index={index}
+                    roomFullAuto={draft.fullAuto}
                     providers={providers}
                     hasError={errors.agent[item.key] !== undefined}
                     editRef={(button) => {
@@ -944,6 +981,24 @@ export function Wizard(props: WizardProps): JSX.Element {
               </p>
             )}
             {errors.prompts !== undefined && <p className="field-error">{errors.prompts}</p>}
+            {/* #500: Start asks the one confirmation (docs/design-m3.md, section 19.7). */}
+            <div className="full-auto-switch wizard-room-full-auto">
+              <label className="full-auto-switch-label">
+                <input
+                  type="checkbox"
+                  checked={draft.fullAuto}
+                  aria-describedby={`${id}-full-auto-help`}
+                  onChange={(event) => {
+                    const on = event.target.checked;
+                    setDraft((current) => ({ ...current, fullAuto: on }));
+                  }}
+                />
+                {FULL_AUTO_SWITCH_LABEL}
+              </label>
+              <p className="hint" id={`${id}-full-auto-help`}>
+                {FULL_AUTO_SWITCH_HELP} {WIZARD_CONFIRM_NOTE}
+              </p>
+            </div>
           </section>
 
           <section className="wizard-card" aria-labelledby={`${id}-guardrails-title`}>
@@ -979,14 +1034,16 @@ export function Wizard(props: WizardProps): JSX.Element {
           </section>
         </fieldset>
 
-        {fullAuto.length > 0 && (
+        {(fullAuto.length > 0 || draft.fullAuto) && (
           <aside className="wizard-warning wizard-full-auto" aria-label="Full auto warning">
             <p>
-              <PresetWarningBadge warning="full_auto" />{" "}
+              <PresetWarningBadge warning={draft.fullAuto ? "room" : "full_auto"} />{" "}
               <strong>
-                {fullAuto.length === draft.agents.length
-                  ? "Each agent runs on Full auto."
-                  : `${fullAuto.length} of ${draft.agents.length} agents run on Full auto.`}
+                {draft.fullAuto
+                  ? "Full auto for every agent is on: each agent runs on Full auto, also an agent that you add later. The moderator stays on Ask."
+                  : fullAuto.length === draft.agents.length
+                    ? "Each agent runs on Full auto."
+                    : `${fullAuto.length} of ${draft.agents.length} agents run on Full auto.`}
               </strong>
             </p>
             <p>{FULL_AUTO_WARNING}</p>
@@ -1020,6 +1077,7 @@ export function Wizard(props: WizardProps): JSX.Element {
               {busy === "save" ? "Checking the folder…" : "Save as template"}
             </button>
             <button
+              ref={startButton}
               type="submit"
               className="primary"
               disabled={submitting}
@@ -1032,6 +1090,15 @@ export function Wizard(props: WizardProps): JSX.Element {
           </div>
         </div>
       </form>
+      {confirmFullAuto !== null && (
+        <FullAutoConfirm
+          agentNames={confirmFullAuto.agents.map((agent) => agent.name)}
+          busy={busy === "start"}
+          returnFocus={startButton}
+          onConfirm={() => confirmCreate(confirmFullAuto)}
+          onCancel={() => setConfirmFullAuto(null)}
+        />
+      )}
       {saving && (
         <SaveTemplateDialog
           initialName={draft.name.trim()}
@@ -1089,6 +1156,8 @@ export function Wizard(props: WizardProps): JSX.Element {
             providers,
             repo,
             roomHasModerator: true,
+            // #500: the note of the room switch, as in Add agent.
+            roomFullAuto: draft.fullAuto,
             listModels: api.listModels,
             onChange: (value) => changeAgent(dialog, value),
             takenNames: otherNames(draft, dialog.key),
@@ -1196,6 +1265,8 @@ function AgentRow(props: {
   /** The agent wants a worktree, and the folder has no repository. */
   noWorktree: boolean;
   index: number;
+  /** #500: the room switch "Full auto for every agent" is on. */
+  roomFullAuto: boolean;
   providers: ProviderStatus[];
   hasError: boolean;
   editRef: (button: HTMLButtonElement | null) => void;
@@ -1215,7 +1286,7 @@ function AgentRow(props: {
           <span id={`${id}-name`} className="wizard-summary-name wizard-untrusted">
             {name.length > 0 ? name : "(no name)"}
           </span>
-          {agent.permissionPreset === "full_auto" && (
+          {(props.roomFullAuto || agent.permissionPreset === "full_auto") && (
             <>
               {" "}
               <PresetWarningBadge warning="full_auto" />

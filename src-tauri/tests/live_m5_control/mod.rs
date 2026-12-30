@@ -1724,6 +1724,7 @@ async fn run_case(
     );
     worker.effort = effort;
     let spec = NewRoom {
+        full_auto: false,
         name: format!("control-{}", case.name),
         brief: BRIEF.to_owned(),
         repo_path: repo.to_string_lossy().into_owned(),

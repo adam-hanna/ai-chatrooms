@@ -223,6 +223,7 @@ impl Harness {
         let log = Arc::new(Log::default());
         let (hub, task) = spawn(&store, &clock, &log, writer);
         let spec = NewRoom {
+            full_auto: false,
             name: "room".into(),
             brief: String::new(),
             repo_path: dir.path().to_string_lossy().into_owned(),

@@ -83,6 +83,17 @@ pub struct RoomSummary {
     /// counter of the turn budget).
     #[serde(default)]
     pub turns_used: u32,
+    /// Issue #500 (`docs/design-m3.md`, section 19): the room switch "Full
+    /// auto for every agent" is on. `room://changed` carries it to the list
+    /// of rooms.
+    #[serde(default)]
+    pub full_auto: bool,
+    /// Issue #500 (`docs/design-m3.md`, section 19.4): an active agent
+    /// still runs on a process with Full auto, but its effective preset is
+    /// not Full auto any more (the room switch went off, or an Edit). The
+    /// change applies when its turn ends. The list of rooms says so.
+    #[serde(default)]
+    pub full_auto_ending: bool,
 }
 
 impl RoomSummary {
@@ -113,6 +124,8 @@ impl RoomSummary {
             waiting: 0,
             moderator_turns: room.moderator_turns,
             turns_used: room.turns_used,
+            full_auto: room.full_auto,
+            full_auto_ending: full_auto_ending(room, members),
         }
     }
 
@@ -123,6 +136,19 @@ impl RoomSummary {
         self.waiting = waiting;
         self
     }
+}
+
+/// Issue #500 (`docs/design-m3.md`, section 19.4): an active agent whose
+/// process still has Full auto while its effective preset is another one.
+/// The supervisor reports the preset of the process
+/// (`MemberStatus::process_preset`).
+pub fn full_auto_ending(room: &Room, members: &[Member]) -> bool {
+    members.iter().any(|member| {
+        member.kind == MemberKind::Agent
+            && member.removed_at.is_none()
+            && member.status.process_preset == Some(PermissionPreset::FullAuto)
+            && member.effective_preset(room.full_auto) != PermissionPreset::FullAuto
+    })
 }
 
 /// The count of active agents in `needs_approval` (`docs/design-m3.md`,
@@ -198,6 +224,12 @@ pub struct MemberView {
     /// (`docs/design-m5.md`, section 6.3).
     #[serde(default)]
     pub prompt_bytes: u32,
+    /// Issue #500 (`docs/design-m3.md`, section 19.4): the preset of the
+    /// process of the agent now (`MemberStatus::process_preset`). The UI
+    /// shows Full auto while the process still has it, also after the
+    /// effective preset changed. `None`: no process that can run a turn.
+    #[serde(default)]
+    pub process_preset: Option<PermissionPreset>,
 }
 
 impl MemberView {
@@ -231,6 +263,7 @@ impl MemberView {
             queued: member.status.queued,
             adopted: member.adopt_session.is_some(),
             prompt_bytes: u32::try_from(member.prompt.len()).unwrap_or(u32::MAX),
+            process_preset: member.status.process_preset,
         }
     }
 }
@@ -351,6 +384,11 @@ pub struct NewRoom {
     /// only in a template of an earlier version.
     #[serde(default)]
     pub moderator: Option<NewModerator>,
+    /// Issue #500 (`docs/design-m3.md`, section 19): the room switch "Full
+    /// auto for every agent". A template holds it. Absent in the JSON of an
+    /// earlier version: off.
+    #[serde(default)]
+    pub full_auto: bool,
 }
 
 impl NewRoom {
@@ -949,6 +987,7 @@ mod tests {
             launch_env: LaunchEnv::Native,
             cwd: Some("/repo".into()),
             status: MemberStatus {
+                process_preset: None,
                 state: MemberState::Error,
                 error: Some(MemberError {
                     kind: MemberErrorKind::LoginNeeded,
@@ -988,7 +1027,8 @@ mod tests {
                 "isModerator": false, "hold": null, "cwd": "/repo",
                 "worktreePath": null, "branch": null, "joinedSeq": 0,
                 "contextPolicy": "compact", "compactThreshold": 75, "context": null,
-                "queued": null, "adopted": false, "promptBytes": 1
+                "queued": null, "adopted": false, "promptBytes": 1,
+                "processPreset": null
             })
         );
     }
@@ -1004,6 +1044,7 @@ mod tests {
     #[test]
     fn room_summary_gives_the_last_seq() {
         let room = Room {
+            full_auto: false,
             id: RoomId::from("r1"),
             name: "n".into(),
             brief: String::new(),
@@ -1031,13 +1072,15 @@ mod tests {
                     "settings": serde_json::to_value(RoomSettings::default()).unwrap(),
                     "pauseReason": null, "quiet": false, "needsRouting": 3,
                     "readSeq": 0, "closeProposal": null, "hasModerator": false,
-                    "needsApproval": 0, "waiting": 0, "moderatorTurns": 0, "turnsUsed": 0 })
+                    "needsApproval": 0, "waiting": 0, "moderatorTurns": 0, "turnsUsed": 0,
+                    "fullAuto": false, "fullAutoEnding": false })
         );
     }
 
     #[test]
     fn room_summary_counts_the_active_agents_that_need_an_approval() {
         let room = Room {
+            full_auto: false,
             id: RoomId::from("r1"),
             name: "n".into(),
             brief: String::new(),
@@ -1085,6 +1128,7 @@ mod tests {
     #[test]
     fn room_summary_has_a_moderator_only_when_one_is_active() {
         let room = Room {
+            full_auto: false,
             id: RoomId::from("r1"),
             name: "n".into(),
             brief: String::new(),
@@ -1233,6 +1277,7 @@ mod tests {
 
     fn new_room(agents: Vec<NewAgent>, moderator: Option<NewModerator>) -> NewRoom {
         NewRoom {
+            full_auto: false,
             name: "n".into(),
             brief: "b".into(),
             repo_path: "/repo".into(),
@@ -1309,6 +1354,20 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(spec.moderator, None);
+        // Issue #500: a template of an earlier version has the switch off.
+        assert!(!spec.full_auto);
+    }
+
+    /// Issue #500 (`docs/design-m3.md`, section 19.8): a template holds the
+    /// switch as `fullAuto`, and the JSON goes back to the same spec.
+    #[test]
+    fn a_spec_holds_the_room_switch() {
+        let mut spec = new_room(vec![new_agent("one", false)], None);
+        spec.full_auto = true;
+        let value = serde_json::to_value(&spec).unwrap();
+        assert_eq!(value["fullAuto"], json!(true));
+        let back: NewRoom = serde_json::from_value(value).unwrap();
+        assert_eq!(back, spec);
     }
 
     #[test]
@@ -1387,6 +1446,7 @@ mod tests {
     #[test]
     fn room_summary_copies_the_m5_counts_of_the_room() {
         let room = Room {
+            full_auto: false,
             id: RoomId::from("r1"),
             name: "n".into(),
             brief: String::new(),

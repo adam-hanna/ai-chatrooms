@@ -216,6 +216,7 @@ impl Harness {
     /// once, so that the message is pending before the first turn ends.
     async fn room_with_message(&self, core: &Core) -> (RoomId, MemberId) {
         let spec = NewRoom {
+            full_auto: false,
             name: "billing".to_owned(),
             brief: String::new(),
             repo_path: self.path("repo").to_string_lossy().into_owned(),

@@ -21,4 +21,10 @@ baseBranch: string | null, settings: RoomSettings, agents: Array<NewAgent>,
  * `create_room` refuses `None` (`ModeratorRequired`). `None` occurs
  * only in a template of an earlier version.
  */
-moderator: NewModerator | null, };
+moderator: NewModerator | null, 
+/**
+ * Issue #500 (`docs/design-m3.md`, section 19): the room switch "Full
+ * auto for every agent". A template holds it. Absent in the JSON of an
+ * earlier version: off.
+ */
+fullAuto: boolean, };

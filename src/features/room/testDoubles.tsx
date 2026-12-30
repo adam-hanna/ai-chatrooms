@@ -105,6 +105,7 @@ export function fakeRoomCalls(change: Partial<RoomCalls> = {}): RoomCalls {
   return {
     setRoomState: () => Promise.resolve(),
     updateRoom: () => Promise.resolve(),
+    setRoomFullAuto: () => Promise.resolve(),
     decide: () => Promise.resolve(),
     continueMessage: () => Promise.resolve(),
     answerClose: () => Promise.resolve(),
