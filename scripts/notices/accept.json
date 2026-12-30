@@ -43,6 +43,15 @@
     },
     {
       "kind": "crate",
+      "name": "crossbeam-channel",
+      "version": "0.5.17",
+      "path": "LICENSE-THIRD-PARTY",
+      "licence": "CC-BY-3.0 AND BSD-3-Clause AND MIT AND Apache-2.0",
+      "notInProgram": true,
+      "reason": "The licences of code that the crate copied. CC-BY-3.0 covers matching.go, which is examples/matching.rs (an [[example]] target of Cargo.toml). BSD-3-Clause covers the Go code of tests/golang.rs (a test target). The library target (src/) compiles neither file, and no file of src/ names them. The Rust parts are under MIT or Apache-2.0, as the crate. The text stays in the notices. CC-BY-3.0 is not on the allow list."
+    },
+    {
+      "kind": "crate",
       "name": "gdk",
       "version": "0.19.0",
       "path": "COPYRIGHT",
@@ -97,6 +106,22 @@
     },
     {
       "kind": "crate",
+      "name": "iroh",
+      "version": "1.7.0",
+      "path": "LICENSE-BSD3",
+      "licence": "BSD-3-Clause",
+      "reason": "Parts of the code (src/socket*, src/net_report.rs) are derived from tailscale under the BSD 3-Clause licence. The program holds that code, so the licence applies in addition to MIT OR Apache-2.0. BSD-3-Clause is on the allow list."
+    },
+    {
+      "kind": "crate",
+      "name": "iroh-relay",
+      "version": "1.7.0",
+      "path": "LICENSE-BSD3",
+      "licence": "BSD-3-Clause",
+      "reason": "As iroh: parts of the code are derived from tailscale under the BSD 3-Clause licence. The program holds that code, so the licence applies in addition to MIT OR Apache-2.0. BSD-3-Clause is on the allow list."
+    },
+    {
+      "kind": "crate",
       "name": "jiff",
       "version": "1.1.0",
       "path": "COPYING",
@@ -138,6 +163,23 @@
     },
     {
       "kind": "crate",
+      "name": "ring",
+      "version": "0.17.14",
+      "path": "LICENSE-BoringSSL",
+      "licence": "Apache-2.0",
+      "mentions": ["BSD-3-Clause"],
+      "reason": "The licence of the BoringSSL code in ring (Apache-2.0, in the package data). The file also gives the Go licence (BSD-3-Clause) for parts of the TLS test suite, and says: \"This code is not included in BoringSSL (i.e. libcrypto and libssl) when compiled\". The crate holds no Go file, so that licence is only a mention."
+    },
+    {
+      "kind": "crate",
+      "name": "rmcp",
+      "version": "3.12.1",
+      "path": "LICENSE",
+      "licence": "Apache-2.0 AND MIT",
+      "reason": "The MCP project moves from MIT to Apache-2.0. Contributions with no consent to relicense stay under MIT, so the program can hold code under both licences. Both are on the allow list, and the text of both is in the notices. The documentation (CC-BY-4.0) is not in the program."
+    },
+    {
+      "kind": "crate",
       "name": "same-file",
       "version": "1.0.6",
       "path": "COPYING",
@@ -152,6 +194,14 @@
       "licence": "APSL-2.0",
       "notInProgram": true,
       "reason": "The file says: \"This project contains documentation adapted from Apple Inc.'s Security Framework under the following license:\" and then gives the Apple Public Source License 2.0. It covers documentation comments, and no such code is in the program. The owner hears about it (#607)."
+    },
+    {
+      "kind": "crate",
+      "name": "sha1_smol",
+      "version": "1.0.1",
+      "path": "LICENSE",
+      "licence": "BSD-3-Clause AND MIT",
+      "reason": "The file says: \"src/simd.rs is licensed under the MIT license\". src/lib.rs compiles that module, so the program holds MIT code in addition to the BSD-3-Clause code. Both are on the allow list."
     },
     {
       "kind": "crate",
