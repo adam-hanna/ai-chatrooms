@@ -5,7 +5,7 @@
 # pnpm --dir <worktree> remote:snapshot
 # After a merge conflict in this file: keep the lines of develop in each
 # conflict, then run the script, so that it compares with develop.
-binding.ActivityEvent.ts eccb220f05b8e7c07cc3e97b9fdb85611e426cf26abed1f56a44c0789f699e9b
+binding.ActivityEvent.ts 69ecec2f12573b0668bff0bf7b3373df06275f8284858de4968613cc090e3f72
 binding.ActivityKind.ts 982fd6bacb13b4b41d910062bad9cf796cbce6b2da62d9fb438badfb3890fa6e
 binding.AdoptSession.ts 931846d918f6c0adf73da90dc35893889d9b64e388ec766c37ae2653d7e915bc
 binding.AgentDefaults.ts 1170359c0bf6cd1a3dc27728cc8e0f70d1fd5abe1c9afc16d41543fd6b180181
