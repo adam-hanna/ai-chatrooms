@@ -241,19 +241,19 @@ pub fn set_room_full_auto_is_risky(args: &Value) -> bool {
 const APPROVAL_CHANGED: &str = "approval://changed";
 const CORE_READY: &str = "core://ready";
 const CORE_RESYNC: &str = "core://resync";
+const DATA_CHANGED: &str = "data://changed";
 const MEMBER_ACTIVITY: &str = "member://activity";
 const MEMBER_CHANGED: &str = "member://changed";
 const MESSAGE_APPENDED: &str = "message://appended";
 const PROVIDERS_CHANGED: &str = "providers://changed";
+const REMOTE_CHANGED: &str = "remote://changed";
 const ROOM_CHANGED: &str = "room://changed";
 const ROOM_DELETED: &str = "room://deleted";
 const ROOM_EVENT: &str = "room://event";
 const UPDATE_CHANGED: &str = "update://changed";
 
-/// The text of a change whose event `data://changed` comes with issue 0.2
-/// (section 11.1). Issue 0.2 replaces each use with the event.
-pub const DATA_EVENT_IN_0_2: &str =
-    "no event yet: issue 0.2 adds data://changed for this part (design-phone 11.1)";
+/// The reason of each command of remote access (section 5.4).
+const REMOTE: &str = "a phone cannot let in another phone, turn remote access on or change its settings; it takes rights away only with the control frames of section 8.4";
 
 /// The reason of each command of the updater (`docs/design-updater.md`,
 /// section 4.2, and design-phone 5.4).
@@ -315,11 +315,19 @@ pub const COMMANDS: &[CommandRule] = &[
     ),
     change(
         "answer_approval",
-        &[APPROVAL_CHANGED, MEMBER_CHANGED, ROOM_CHANGED],
+        &[APPROVAL_CHANGED, DATA_CHANGED, MEMBER_CHANGED, ROOM_CHANGED],
         Confirm::When(answer_approval_is_risky),
     ),
     change("answer_close", &[ROOM_CHANGED, ROOM_EVENT], Confirm::Never),
     read("app_info"),
+    desktop(
+        change("begin_pairing", &[REMOTE_CHANGED], Confirm::Never),
+        REMOTE,
+    ),
+    desktop(
+        change("cancel_pairing", &[REMOTE_CHANGED], Confirm::Never),
+        REMOTE,
+    ),
     desktop(
         change("cancel_update", &[UPDATE_CHANGED], Confirm::Never),
         UPDATER,
@@ -369,8 +377,8 @@ pub const COMMANDS: &[CommandRule] = &[
         UPDATER,
     ),
     change("delete_room", &[ROOM_DELETED], Confirm::Always),
-    silent("delete_template", DATA_EVENT_IN_0_2, Confirm::Never),
-    silent("delete_worktree", DATA_EVENT_IN_0_2, Confirm::Always),
+    change("delete_template", &[DATA_CHANGED], Confirm::Never),
+    change("delete_worktree", &[DATA_CHANGED], Confirm::Always),
     read("describe_session"),
     desktop(
         change("dismiss_update_result", &[UPDATE_CHANGED], Confirm::Never),
@@ -391,6 +399,7 @@ pub const COMMANDS: &[CommandRule] = &[
     read("get_member_settings"),
     read("get_notification_settings"),
     read("get_provider_settings"),
+    desktop(read("get_remote_access"), REMOTE),
     read("get_repo_trust"),
     read("get_room"),
     read("get_room_defaults"),
@@ -399,6 +408,8 @@ pub const COMMANDS: &[CommandRule] = &[
     read("inspect_repo"),
     read("list_approval_rules"),
     read("list_approvals"),
+    // Section 15: the folder browser of the wizard on the phone.
+    read("list_folders"),
     read("list_models"),
     read("list_providers"),
     read("list_rooms"),
@@ -428,9 +439,13 @@ pub const COMMANDS: &[CommandRule] = &[
     ),
     change("retry_member", &[MEMBER_CHANGED], Confirm::Never),
     desktop(read("reveal_data_dir"), "it opens a folder on the computer"),
-    silent("revoke_approval_rule", DATA_EVENT_IN_0_2, Confirm::Never),
+    change("revoke_approval_rule", &[DATA_CHANGED], Confirm::Never),
+    desktop(
+        change("revoke_phone", &[REMOTE_CHANGED], Confirm::Never),
+        REMOTE,
+    ),
     read("room_template"),
-    silent("save_template", DATA_EVENT_IN_0_2, Confirm::Never),
+    change("save_template", &[DATA_CHANGED], Confirm::Never),
     // #493: the actor sends the open text of the member as one
     // `member://activity`. It changes no state.
     read("send_open_part"),
@@ -438,14 +453,14 @@ pub const COMMANDS: &[CommandRule] = &[
         read("send_test_notification"),
         "it shows a notification on the computer; the phone has its own test",
     ),
-    silent(
+    change(
         "set_agent_defaults",
-        DATA_EVENT_IN_0_2,
+        &[DATA_CHANGED],
         Confirm::When(set_agent_defaults_is_risky),
     ),
     change(
         "set_api_key_fallback",
-        &[PROVIDERS_CHANGED],
+        &[DATA_CHANGED, PROVIDERS_CHANGED],
         Confirm::When(set_api_key_fallback_is_risky),
     ),
     change(
@@ -453,22 +468,22 @@ pub const COMMANDS: &[CommandRule] = &[
         &[MEMBER_CHANGED, MESSAGE_APPENDED, ROOM_CHANGED, ROOM_EVENT],
         Confirm::Never,
     ),
-    silent(
-        "set_notification_settings",
-        DATA_EVENT_IN_0_2,
-        Confirm::Never,
-    ),
+    change("set_notification_settings", &[DATA_CHANGED], Confirm::Never),
     change(
         "set_provider_settings",
-        &[PROVIDERS_CHANGED],
+        &[DATA_CHANGED, PROVIDERS_CHANGED],
         Confirm::When(set_provider_settings_is_risky),
     ),
-    silent(
+    desktop(
+        change("set_remote_access", &[REMOTE_CHANGED], Confirm::Never),
+        REMOTE,
+    ),
+    change(
         "set_repo_trust",
-        DATA_EVENT_IN_0_2,
+        &[DATA_CHANGED],
         Confirm::When(set_repo_trust_is_risky),
     ),
-    silent("set_room_defaults", DATA_EVENT_IN_0_2, Confirm::Never),
+    change("set_room_defaults", &[DATA_CHANGED], Confirm::Never),
     change(
         "set_room_full_auto",
         &[MEMBER_CHANGED, ROOM_CHANGED, ROOM_EVENT],
@@ -512,10 +527,18 @@ pub const EVENTS: &[(&str, EventRule)] = &[
     ),
     // The bridge also makes its own for a phone (section 6.3).
     (CORE_RESYNC, EventRule::Forward),
+    // Section 11.1: a part of the data that has no event of its own.
+    (DATA_CHANGED, EventRule::Forward),
     (MEMBER_ACTIVITY, EventRule::ForwardForOpenRoom),
     (MEMBER_CHANGED, EventRule::Forward),
     (MESSAGE_APPENDED, EventRule::Forward),
     (PROVIDERS_CHANGED, EventRule::Forward),
+    (
+        REMOTE_CHANGED,
+        EventRule::DesktopOnly(
+            "it holds the live pairing code; FanoutSink gives it to the window only",
+        ),
+    ),
     (ROOM_CHANGED, EventRule::Forward),
     (ROOM_DELETED, EventRule::Forward),
     (ROOM_EVENT, EventRule::Forward),
@@ -571,6 +594,7 @@ macro_rules! with_phone_commands {
             inspect_repo,
             list_approval_rules,
             list_approvals,
+            list_folders,
             list_models,
             list_providers,
             list_rooms,

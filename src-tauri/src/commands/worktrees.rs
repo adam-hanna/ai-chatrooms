@@ -12,6 +12,7 @@ use tauri::State;
 
 use super::support::{ready, store_error};
 use crate::error::{CommandError, ErrorKind};
+use crate::events::DataPart;
 use crate::model::{MemberId, RepoInfo, RoomState, WorktreeStatus};
 use crate::state::{Core, CoreState};
 use crate::store::StoreError;
@@ -118,7 +119,9 @@ pub async fn delete_worktree_with(
     git_of(core)?
         .remove(&plan, force)
         .await
-        .map_err(|error| worktree_error(COMMAND, error))
+        .map_err(|error| worktree_error(COMMAND, error))?;
+    core.data_changed(DataPart::Worktrees);
+    Ok(())
 }
 
 /// The error for a repository path that is not a folder that exists.

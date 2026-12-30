@@ -14,7 +14,9 @@ import {
   answerApproval,
   answerClose,
   appInfo,
+  beginPairing,
   COMMANDS,
+  cancelPairing,
   cancelUpdate,
   checkForUpdate,
   chooseCliPath,
@@ -38,6 +40,7 @@ import {
   getMemberSettings,
   getNotificationSettings,
   getProviderSettings,
+  getRemoteAccess,
   getRepoTrust,
   getRoom,
   getRoomDefaults,
@@ -46,6 +49,7 @@ import {
   inspectRepo,
   listApprovalRules,
   listApprovals,
+  listFolders,
   listModels,
   listProviders,
   listRooms,
@@ -64,6 +68,7 @@ import {
   retryMember,
   revealDataDir,
   revokeApprovalRule,
+  revokePhone,
   roomTemplate,
   saveTemplate,
   sendOpenPart,
@@ -73,6 +78,7 @@ import {
   setModerator,
   setNotificationSettings,
   setProviderSettings,
+  setRemoteAccess,
   setRepoTrust,
   setRoomDefaults,
   setRoomFullAuto,
@@ -294,6 +300,15 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
   await openReleasePage();
   await setUpdateSettings(false);
   await deleteDatabaseCopies();
+  // Phone issue 0.2 (docs/design-phone.md, sections 5.4, 6.5 and 15).
+  await readTranscript("m1", null, null, 2048);
+  await readTurn("m1", "t1", null, 2048);
+  await getRemoteAccess();
+  await setRemoteAccess({ kind: "stay_awake", value: "never" });
+  await beginPairing();
+  await cancelPairing();
+  await revokePhone("k1");
+  await listFolders({ path: null });
 
   expect(calls).toEqual([
     { cmd: "list_providers", args: { refresh: true } },
@@ -369,6 +384,20 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
     { cmd: "open_release_page", args: {} },
     { cmd: "set_update_settings", args: { autoCheck: false } },
     { cmd: "delete_database_copies", args: {} },
+    {
+      cmd: "read_transcript",
+      args: { memberId: "m1", beforeTurnId: null, limit: null, resultPreviewBytes: 2048 },
+    },
+    {
+      cmd: "read_turn",
+      args: { memberId: "m1", turnId: "t1", afterIdx: null, resultPreviewBytes: 2048 },
+    },
+    { cmd: "get_remote_access", args: {} },
+    { cmd: "set_remote_access", args: { change: { kind: "stay_awake", value: "never" } } },
+    { cmd: "begin_pairing", args: {} },
+    { cmd: "cancel_pairing", args: {} },
+    { cmd: "revoke_phone", args: { key: "k1" } },
+    { cmd: "list_folders", args: { query: { path: null } } },
   ]);
   // Each command of the list has a wrapper that this test called.
   expect(new Set(calls.map((call) => call.cmd))).toEqual(

@@ -60,13 +60,19 @@ const NEVER_ON_A_PHONE: &[&str] = &[
     "set_update_settings",
     "skip_update",
     "start_update",
+    // Remote access (design-phone 5.4)
+    "begin_pairing",
+    "cancel_pairing",
+    "get_remote_access",
+    "revoke_phone",
+    "set_remote_access",
 ];
 
 /// Test 4: a phone command whose body `commands::<name>_with` comes with a
-/// later issue. Issue 0.2 adds `app_info_with` and removes the entry. The
+/// later issue. Issue 0.2 added `app_info_with` and removed its entry. The
 /// test fails when a command of this list has its body, so the list only
 /// gets shorter.
-const BODY_COMES_LATER: &[&str] = &["app_info"];
+const BODY_COMES_LATER: &[&str] = &[];
 
 fn manifest_dir() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
