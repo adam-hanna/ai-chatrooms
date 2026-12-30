@@ -720,6 +720,19 @@ async fn human_rows(core: &Core, member: &MemberId) -> Vec<String> {
         .collect()
 }
 
+/// Waits until the last state of `member` in the events is `state`.
+/// `wait_state` reads the store, and the hub writes the status before it
+/// sends its event, so a count of the events after `wait_state` alone can
+/// miss that event (review round 3 of PR #588, P1-1).
+async fn wait_state_event(sink: &Sink, member: &MemberId, state: MemberState) {
+    eventually(
+        sink,
+        &format!("the last event state is {state:?}"),
+        async || states(sink, member).last() == Some(&state),
+    )
+    .await;
+}
+
 /// The count of the `MemberChanged` events of `member`, with each repeat.
 fn member_events(sink: &Sink, member: &MemberId) -> usize {
     sink.events()
@@ -776,6 +789,7 @@ async fn a_failed_write_of_always_allow_tells_the_human_and_an_answer_at_once_ke
     let always = ApprovalAnswer::AlwaysAllow {
         choice: "exact".to_owned(),
     };
+    wait_state_event(&h.sink, a, MemberState::NeedsApproval).await;
     let before = states(&h.sink, a);
 
     for _ in 0..3 {
@@ -852,6 +866,7 @@ async fn a_failed_write_of_allow_once_or_deny_gives_the_text_with_no_rule() {
         let open = wait_open(&h.sink, &core, 1).await;
         wait_state(&h.sink, &core, &room, "a", MemberState::NeedsApproval).await;
         h.sql(&fail_answers(state)).await;
+        wait_state_event(&h.sink, a, MemberState::NeedsApproval).await;
         let before = states(&h.sink, a);
 
         for _ in 0..3 {
