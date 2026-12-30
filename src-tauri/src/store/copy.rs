@@ -89,11 +89,11 @@ pub const BACKUPS_DIR: &str = "backups";
 /// (`core://ready`, section 8.1). Plain text, for example `0.2.0`.
 pub const LAST_STARTED_KEY: &str = "app.lastStartedVersion";
 
-/// The `app_meta` key with the count of the complete starts (section 8.1).
-/// Plain text, for example `12`. `v0.1.0` does not write it. A copy holds
-/// the count of the database at the time of the copy, so a different count
-/// in the database shows a complete start after the copy.
-pub const COMPLETE_STARTS_KEY: &str = "app.completeStarts";
+/// The `app_meta` key with a random value of 128 bits (32 hex digits) that
+/// each complete start writes again (section 8.1). `v0.1.0` does not write
+/// it. A copy holds the value of the database at the time of the copy, so
+/// another value in the database shows a complete start after the copy.
+pub const COMPLETE_START_KEY: &str = "app.completeStartId";
 
 /// A copy of the running version is removed at the first complete start
 /// after this count of days (section 8.3).
@@ -176,8 +176,8 @@ pub(super) struct Source {
     pub last_migration: i64,
     /// The versions of the applied migrations.
     applied: BTreeSet<i64>,
-    /// The value of [`COMPLETE_STARTS_KEY`], `None` when it is missing.
-    starts: Option<i64>,
+    /// The value of [`COMPLETE_START_KEY`], `None` when it is missing.
+    start_id: Option<String>,
 }
 
 /// What [`need`] found.
@@ -242,13 +242,11 @@ pub(super) async fn need(
     let has_meta = tables.iter().any(|name| name == "app_meta");
     let last_started = meta_value(writer, has_meta, LAST_STARTED_KEY).await?;
     if pending || last_started.as_deref() != Some(version) {
-        let starts = meta_value(writer, has_meta, COMPLETE_STARTS_KEY)
-            .await?
-            .and_then(|value| value.parse().ok());
+        let start_id = meta_value(writer, has_meta, COMPLETE_START_KEY).await?;
         Ok(Need::Copy(Source {
             last_migration,
             applied: applied.iter().map(|(number, _, _)| *number).collect(),
-            starts,
+            start_id,
         }))
     } else {
         Ok(Need::Nothing)
@@ -273,8 +271,10 @@ async fn meta_value(
 
 /// Makes the copy of the database `database` for the target `version` at
 /// the time `now`, unless the newest copy for `version` holds the state of
-/// `source` ([`holds_the_state`], section 8.1). Returns the path of the new
-/// copy, or `None` when no copy was needed.
+/// `source` ([`holds_the_state`], section 8.1). When a new copy has the same
+/// bytes as that newest copy, the new copy is deleted before its rename
+/// (section 8.2). Returns the path of the new copy, or `None` when no copy
+/// was needed.
 ///
 /// # Errors
 ///
@@ -306,6 +306,7 @@ pub(super) async fn make_copy(
     // The list is newest first.
     let same_target = existing.iter().find(|copy| copy.target_version == version);
     let mut at = now;
+    let mut same_as = None;
     if let Some(copy) = same_target {
         let path = backups.join(copy_file_name(version, copy.made_at).unwrap_or_default());
         if holds_the_state(&path, source).await {
@@ -318,6 +319,7 @@ pub(super) async fn make_copy(
         // The new copy of the same target gets a later name time, also when
         // the clock moved back: the keep rule takes the newest of a set.
         at = at.max(copy.made_at.saturating_add(1000));
+        same_as = Some(path);
     }
     let Some(name) = copy_file_name(version, at) else {
         return Err(failure(StepError::Other(
@@ -327,9 +329,25 @@ pub(super) async fn make_copy(
 
     let target = backups.join(&name);
     let partial = backups.join(format!("{name}{PARTIAL}"));
-    let made = write_copy(writer, &backups, &partial, &target, last_migration, hook).await;
+    let made = write_copy(
+        writer,
+        &backups,
+        &partial,
+        &target,
+        last_migration,
+        same_as,
+        hook,
+    )
+    .await;
     match made {
-        Ok(()) => {}
+        Ok(Written::Renamed) => {}
+        Ok(Written::Same) => {
+            tracing::info!(
+                version,
+                "the new database copy has the same bytes as the copy for this version; no second copy"
+            );
+            return Ok(None);
+        }
         Err(error) => {
             // The partial file and its side files: each can be missing.
             let files = partial_files(&partial);
@@ -365,15 +383,26 @@ pub(super) async fn make_copy(
     Ok(Some(target))
 }
 
-/// The steps 1 to 3 of section 8.2.
+/// What [`write_copy`] did with the checked partial file.
+enum Written {
+    /// It is the new copy.
+    Renamed,
+    /// It had the same bytes as the copy `same_as`, and it is deleted.
+    Same,
+}
+
+/// The steps 1 to 3 of section 8.2. When `same_as` is a copy with the same
+/// bytes as the checked partial file, the partial file is deleted and not
+/// renamed.
 async fn write_copy(
     writer: &SqlitePool,
     backups: &Path,
     partial: &Path,
     target: &Path,
     last_migration: i64,
+    same_as: Option<PathBuf>,
     hook: Option<&CopyHook>,
-) -> Result<(), StepError> {
+) -> Result<Written, StepError> {
     let run_hook = |step: CopyStep| match hook {
         Some(hook) => hook(step).map_err(StepError::Io),
         None => Ok(()),
@@ -402,6 +431,30 @@ async fn write_copy(
     check_copy(partial, last_migration).await?;
     run_hook(CopyStep::Checked)?;
 
+    if let Some(old) = same_as {
+        let new = partial.to_path_buf();
+        // Each handle is closed when `same_bytes` returns, so Windows can
+        // delete the file.
+        match blocking(move || same_bytes(&new, &old)).await {
+            Ok(true) => {
+                let files = partial_files(partial);
+                blocking(move || {
+                    for file in files {
+                        remove_if_present(&file)?;
+                    }
+                    Ok(())
+                })
+                .await?;
+                return Ok(Written::Same);
+            }
+            Ok(false) => {}
+            // A compare that fails keeps both copies.
+            Err(error) => {
+                tracing::warn!(%error, "cannot compare the database copies; both stay");
+            }
+        }
+    }
+
     let (from, to) = (partial.to_path_buf(), target.to_path_buf());
     blocking(move || {
         // Windows: `sync_all` needs a handle with write access.
@@ -417,9 +470,36 @@ async fn write_copy(
         }
         std::fs::rename(&from, &to)?;
         sync_dir(to.parent());
-        Ok(())
+        Ok(Written::Renamed)
     })
     .await
+}
+
+/// True when the files `left` and `right` have the same size and the same
+/// bytes. Reads blocks of 64 KiB, so no file is in memory as a whole. Links
+/// are not followed.
+fn same_bytes(left: &Path, right: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let (left_meta, right_meta) = (
+        std::fs::symlink_metadata(left)?,
+        std::fs::symlink_metadata(right)?,
+    );
+    if !left_meta.is_file() || !right_meta.is_file() || left_meta.len() != right_meta.len() {
+        return Ok(false);
+    }
+    let (mut left, mut right) = (std::fs::File::open(left)?, std::fs::File::open(right)?);
+    let mut remaining = left_meta.len();
+    let (mut a, mut b) = (vec![0_u8; 65_536], vec![0_u8; 65_536]);
+    while remaining > 0 {
+        let size = usize::try_from(remaining.min(65_536)).unwrap_or(65_536);
+        left.read_exact(&mut a[..size])?;
+        right.read_exact(&mut b[..size])?;
+        if a[..size] != b[..size] {
+            return Ok(false);
+        }
+        remaining -= size as u64;
+    }
+    Ok(true)
 }
 
 /// Opens the copy without a lock, a WAL file or a write (`immutable`), and
@@ -616,21 +696,22 @@ enum Rule {
 /// True when the copy `path` holds the state of the database `source`, so
 /// that no second copy for the same target is needed (section 8.1):
 ///
-/// - Both have a count of complete starts, and it is the same: no complete
+/// - Both have [`COMPLETE_START_KEY`], with the same value: no complete
 ///   start came after the copy. Only starts that did not complete changed
 ///   the database (for example migration 1 of 2).
-/// - Neither has a count (the last complete start was by `v0.1.0`, which
-///   writes no count), and the database has each migration of the copy and
+/// - Neither has it (the last complete start was by `v0.1.0`, which
+///   writes no value), and the database has each migration of the copy and
 ///   more: a start that did not complete applied them, and `v0.1.0` cannot
 ///   open such a database, so it did not run after the copy.
 ///
 /// Else (also when the copy cannot be read, or it has no migration) a new
 /// copy is made. With a database of `v0.1.0` and the same migrations, the
-/// app cannot know if `v0.1.0` ran after the copy, so it makes a new copy.
+/// app cannot know if `v0.1.0` ran after the copy, so it makes a new copy;
+/// [`write_copy`] deletes it again when it has the same bytes.
 async fn holds_the_state(path: &Path, source: &Source) -> bool {
     match facts_of(path).await {
-        Ok(copy) if !copy.applied.is_empty() => match (copy.starts, source.starts) {
-            (Some(copy), Some(database)) => copy == database,
+        Ok(copy) if !copy.applied.is_empty() => match (copy.start_id, &source.start_id) {
+            (Some(copy), Some(database)) => copy == *database,
             (None, None) => {
                 source.applied.is_superset(&copy.applied) && source.applied != copy.applied
             }
@@ -650,9 +731,9 @@ struct CopyFacts {
     base: Option<String>,
     /// The versions of the applied migrations.
     applied: BTreeSet<i64>,
-    /// The key [`COMPLETE_STARTS_KEY`] in the copy, `None` when it is
+    /// The key [`COMPLETE_START_KEY`] in the copy, `None` when it is
     /// missing.
-    starts: Option<i64>,
+    start_id: Option<String>,
 }
 
 /// The index in `copies` (the time in the name and the path of each copy)
@@ -728,9 +809,9 @@ async fn facts_of(path: &Path) -> Result<CopyFacts, sqlx::Error> {
         .bind(LAST_STARTED_KEY)
         .fetch_optional(&mut connection)
         .await;
-    let starts: Result<Option<String>, _> =
+    let start_id: Result<Option<String>, _> =
         sqlx::query_scalar("SELECT value FROM app_meta WHERE key = ?")
-            .bind(COMPLETE_STARTS_KEY)
+            .bind(COMPLETE_START_KEY)
             .fetch_optional(&mut connection)
             .await;
     let applied = sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success = 1")
@@ -739,13 +820,13 @@ async fn facts_of(path: &Path) -> Result<CopyFacts, sqlx::Error> {
     // Windows: the file must be closed before a delete.
     let closed = connection.close().await;
     let base = base?;
-    let starts = starts?;
+    let start_id = start_id?;
     let applied: Vec<i64> = applied?;
     closed?;
     Ok(CopyFacts {
         base,
         applied: applied.into_iter().collect(),
-        starts: starts.and_then(|value| value.parse().ok()),
+        start_id,
     })
 }
 
@@ -2054,7 +2135,7 @@ mod tests {
     /// P2-H of the third review (probe N1): 0.2.0 runs; 0.3.0 makes copy A
     /// and its start does not complete, with no migration; the user goes
     /// back to 0.2.0, which writes new rows; the same 0.3.0 again. The count
-    /// of complete starts in A is not the count of the database, so 0.3.0
+    /// value of the complete start in A is not the value of the database, so 0.3.0
     /// makes a second copy with those rows, and the keep rule deletes A.
     #[tokio::test]
     async fn the_same_version_again_after_going_back_makes_a_new_copy() {
@@ -2141,6 +2222,142 @@ mod tests {
         rig.clock.advance(60_000);
         assert!(rig.open("0.2.0", &broken).await.is_err());
         assert_eq!(rig.copies().len(), 1);
+    }
+
+    /// Writes a probe row as `v0.1.0` would: a plain connection, no copy,
+    /// no key.
+    async fn write_as_v0_1_0(rig: &Rig, value: &str) {
+        let mut connection =
+            SqliteConnection::connect_with(&SqliteConnectOptions::new().filename(rig.database()))
+                .await
+                .unwrap();
+        sqlx::query("INSERT OR REPLACE INTO app_meta (key, value) VALUES ('probe', ?)")
+            .bind(value.to_owned())
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        connection.close().await.unwrap();
+    }
+
+    /// The steps of section 8.4: delete the side files of the database,
+    /// then move `from` to its place.
+    fn restore(rig: &Rig, from: &Path) {
+        for suffix in ["-wal", "-shm"] {
+            let mut name = rig.database().into_os_string();
+            name.push(suffix);
+            let _ = std::fs::remove_file(PathBuf::from(name));
+        }
+        std::fs::rename(from, rig.database()).unwrap();
+    }
+
+    /// P2-M of the fourth review: after `v0.1.0`, five starts of the same
+    /// new version that fail at their first migration make one copy. Each
+    /// new copy has the same bytes as the copy before it, so it is deleted
+    /// before its rename. After a change by `v0.1.0`, the bytes differ, and
+    /// a second copy stays.
+    #[tokio::test]
+    async fn failed_starts_after_v0_1_0_with_no_change_add_no_copy() {
+        let rig = Rig::new();
+        rig.open("0.1.0", &v010()).await.unwrap().close().await;
+        let fails_at_once = v010_and(&[(ADDED_1, "CREATE TABLE app_meta (x INTEGER);")]);
+        for _ in 0..5 {
+            rig.clock.advance(60_000);
+            assert!(rig.open("0.2.0", &fails_at_once).await.is_err());
+        }
+        assert_eq!(rig.copies().len(), 1);
+        assert_eq!(rig.backup_names().len(), 1, "no partial file stays");
+        write_as_v0_1_0(&rig, "a change").await;
+        rig.clock.advance(60_000);
+        assert!(rig.open("0.2.0", &fails_at_once).await.is_err());
+        let two = rig.copies();
+        assert_eq!(two.len(), 2);
+        assert_eq!(
+            facts(&rig.copy_path(&two[0])).await,
+            (V010_LAST, Some("a change".to_owned()))
+        );
+    }
+
+    /// P2-O of the fourth review: the start compares the database with the
+    /// newest copy for the version, not the oldest one.
+    #[tokio::test]
+    async fn repeated_failed_starts_after_two_copies_add_no_copy() {
+        let rig = Rig::new();
+        rig.start("0.2.0", &v010()).await;
+        rig.clock.advance(60_000);
+        rig.open("0.3.0", &v010()).await.unwrap().close().await;
+        rig.clock.advance(60_000);
+        rig.start("0.2.0", &v010()).await;
+        let fails_at_once = v010_and(&[(ADDED_1, "CREATE TABLE app_meta (x INTEGER);")]);
+        for _ in 0..3 {
+            rig.clock.advance(60_000);
+            assert!(rig.open("0.3.0", &fails_at_once).await.is_err());
+        }
+        assert_eq!(rig.copies().len(), 2);
+    }
+
+    /// P2-O of the fourth review: a copy with the value of a complete start
+    /// and a database with none give a new copy. `v0.1.0`, then 0.2.0 (its
+    /// copy A has no value); 0.3.0 fails (copy T1 has the value of 0.2.0);
+    /// the user moves A back, and `v0.1.0` writes rows; 0.3.0 again.
+    #[tokio::test]
+    async fn a_value_on_one_side_only_gives_a_new_copy() {
+        let rig = Rig::new();
+        rig.open("0.1.0", &v010()).await.unwrap().close().await;
+        rig.clock.advance(60_000);
+        rig.start("0.2.0", &one_added()).await;
+        let a = rig.copies().remove(0);
+        let fails = v010_and(&[
+            (ADDED_1, "CREATE TABLE upd_one (x INTEGER);"),
+            (ADDED_2, "CREATE TABLE app_meta (x INTEGER);"),
+        ]);
+        rig.clock.advance(60_000);
+        assert!(rig.open("0.3.0", &fails).await.is_err());
+        restore(&rig, &rig.copy_path(&a));
+        write_as_v0_1_0(&rig, "written by 0.1.0 after going back").await;
+        rig.clock.advance(60_000);
+        assert!(rig.open("0.3.0", &fails).await.is_err());
+        let copies = rig.copies();
+        assert_eq!(copies.len(), 2);
+        assert!(copies.iter().all(|copy| copy.target_version == "0.3.0"));
+        assert_eq!(
+            facts(&rig.copy_path(&copies[0])).await,
+            (
+                V010_LAST,
+                Some("written by 0.1.0 after going back".to_owned())
+            )
+        );
+    }
+
+    /// P3-P of the fourth review: after the restore of the older of two
+    /// copies, a count of complete starts could be equal again. A random
+    /// value of each complete start is not.
+    #[tokio::test]
+    async fn a_restore_of_an_older_copy_then_a_complete_start_gives_a_new_copy() {
+        let rig = Rig::new();
+        rig.start("0.2.0", &v010()).await;
+        let fails_at_once = v010_and(&[(ADDED_1, "CREATE TABLE app_meta (x INTEGER);")]);
+        rig.clock.advance(60_000);
+        assert!(rig.open("0.3.0", &fails_at_once).await.is_err());
+        let t1 = rig.copies().remove(0);
+        rig.clock.advance(60_000);
+        rig.start("0.2.0", &v010()).await;
+        rig.clock.advance(60_000);
+        assert!(rig.open("0.3.0", &fails_at_once).await.is_err());
+        assert_eq!(rig.copies().len(), 2, "T1 and T2");
+        restore(&rig, &rig.copy_path(&t1));
+        rig.clock.advance(60_000);
+        let store = rig.open("0.2.0", &v010()).await.unwrap();
+        write_probe(&store, "written after the restore").await;
+        store.complete_start().await.unwrap();
+        store.close().await;
+        rig.clock.advance(60_000);
+        assert!(rig.open("0.3.0", &fails_at_once).await.is_err());
+        let copies = rig.copies();
+        assert_eq!(copies.len(), 2, "T2 and T3");
+        assert_eq!(
+            facts(&rig.copy_path(&copies[0])).await,
+            (V010_LAST, Some("written after the restore".to_owned()))
+        );
     }
 
     /// P2-I of the third review: the first upgrade path of each user of

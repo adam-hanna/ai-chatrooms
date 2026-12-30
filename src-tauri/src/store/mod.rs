@@ -385,7 +385,7 @@ impl Store {
     /// The updater (`docs/design-updater.md`, sections 8.1 and 8.3): the
     /// start of the core is complete (`core://ready`). Reads the version of
     /// the complete start before this one, writes `app.lastStartedVersion`
-    /// with the version of this binary and one more `app.completeStarts`, then removes the copies by the rules
+    /// with the version of this binary and a new random `app.completeStartId`, then removes the copies by the rules
     /// of [`copy::remove_after_start`]: each partial copy, each copy older
     /// than 30 days, and after a change of the version each copy but the way
     /// back. Returns what it removed.
@@ -404,18 +404,19 @@ impl Store {
                 .bind(copy::LAST_STARTED_KEY)
                 .fetch_optional(&self.reader)
                 .await?;
-        // One statement: the version and the count of the complete starts
-        // change together (section 8.1).
+        // One statement: the version and the random value of this complete
+        // start change together (section 8.1).
+        let mut id = [0_u8; 16];
+        getrandom::fill(&mut id).map_err(|error| std::io::Error::other(error.to_string()))?;
+        let id: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
         let written = sqlx::query(
-            "INSERT INTO app_meta (key, value) VALUES \
-             (?1, ?2), \
-             (?3, CAST(COALESCE((SELECT CAST(value AS INTEGER) FROM app_meta \
-                                 WHERE key = ?3), 0) + 1 AS TEXT)) \
+            "INSERT INTO app_meta (key, value) VALUES (?, ?), (?, ?) \
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
         )
         .bind(copy::LAST_STARTED_KEY)
         .bind(&self.place.version)
-        .bind(copy::COMPLETE_STARTS_KEY)
+        .bind(copy::COMPLETE_START_KEY)
+        .bind(id)
         .execute(&self.writer)
         .await;
         let removed = copy::remove_after_start(
