@@ -21,7 +21,8 @@ use std::time::{Duration, Instant};
 
 use ai_chatrooms::update::place::PackageType;
 use ai_chatrooms::update::source::{
-    Endpoint, Limits, MAX_REDIRECTS, PluginSource, SourceSettings, UrlRules, manifest_key, plugin,
+    Endpoint, Limits, MAX_MANIFEST_BYTES, MAX_REDIRECTS, PluginSource, SourceSettings, UrlRules,
+    manifest_key, plugin,
 };
 use ai_chatrooms::update::{Package, Release, UpdateError, UpdateSource};
 use axum::body::Body;
@@ -468,6 +469,54 @@ async fn a_newer_version_is_an_offer_with_its_date_and_notes() {
     );
     // A check downloads nothing.
     assert_eq!(server.count("/package"), 0);
+    // Review of PR #580, P2-1: the check installed a crypto provider for
+    // `rustls`. No other code of this test binary installs one, and the
+    // download of the plugin needs it in a release build.
+    assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+}
+
+/// Review of PR #580, P3-1: the rule of the plugin for more than one
+/// endpoint. A status that is not a success and JSON that is not a release
+/// let the next endpoint answer; a body that is not JSON stops the check.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_endpoint_answers_by_the_rule_of_the_plugin() {
+    let key = TestKey::new();
+    let server = good_offer(&key, &package_bytes()).await;
+    server.route(
+        "/error.json",
+        Reply::Status(StatusCode::INTERNAL_SERVER_ERROR),
+    );
+    server.route("/no-release.json", Reply::json(&json!({ "platforms": {} })));
+    server.route(
+        "/text.json",
+        Reply::Body {
+            content_type: "application/json",
+            bytes: b"<html>not json</html>".to_vec(),
+            length: Length::Exact,
+        },
+    );
+    let check = |first: &str| {
+        let endpoints = [server.url(first), server.url("/latest.json")];
+        let app = app_with(&key, INSTALLED, &endpoints);
+        let mut settings = settings(&server.url("/latest.json"));
+        settings.endpoint = Endpoint::Configured;
+        async move { source(&app, settings).check().await }
+    };
+    for first in ["/error.json", "/no-release.json", "/missing.json"] {
+        let release = check(first).await.unwrap().expect("an offer");
+        assert_eq!(release.version, OFFERED, "{first}");
+    }
+    assert_eq!(server.count("/latest.json"), 3);
+    let error = check("/text.json").await.unwrap_err();
+    assert!(
+        matches!(&error, UpdateError::Check(text) if text.contains("not valid JSON")),
+        "{error:?}"
+    );
+    assert_eq!(
+        server.count("/latest.json"),
+        3,
+        "the second endpoint is not asked"
+    );
 }
 
 /// Section 5.3: a request holds no identifier, no app version and no room
@@ -603,6 +652,82 @@ async fn a_server_that_never_answers_ends_the_check_at_its_time_limit() {
         "{:?}",
         started.elapsed()
     );
+}
+
+/// A good manifest with an extra field, of exactly `size` bytes.
+fn padded_manifest(key: &TestKey, server: &Server, size: usize) -> Vec<u8> {
+    let bytes = package_bytes();
+    let mut value = manifest(
+        OFFERED,
+        &native_key(),
+        &server.url("/package"),
+        &key.sign(&bytes, Some(OFFERED)),
+    );
+    value["pad"] = json!("");
+    let short = value.to_string().len();
+    value["pad"] = json!("x".repeat(size - short));
+    let text = value.to_string().into_bytes();
+    assert_eq!(text.len(), size);
+    text
+}
+
+/// Issue #571: the check reads at most `MAX_MANIFEST_BYTES` of
+/// `latest.json`, with a `Content-Length`, with none, and from a body with
+/// no end. A manifest of exactly the limit is an offer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manifest_over_the_size_limit_is_a_failed_check() {
+    let key = TestKey::new();
+    let server = Server::start().await;
+    let app = app(&key);
+    let limit = MAX_MANIFEST_BYTES;
+    for length in [Length::Exact, Length::None] {
+        let name = match length {
+            Length::Exact => "exact",
+            _ => "none",
+        };
+        server.route(
+            "/latest.json",
+            Reply::Body {
+                content_type: "application/json",
+                bytes: padded_manifest(&key, &server, limit),
+                length: length.clone(),
+            },
+        );
+        let source = source(&app, settings(&server.url("/latest.json")));
+        assert_eq!(checked(&source).await.version, OFFERED, "{name}");
+
+        server.route(
+            "/latest.json",
+            Reply::Body {
+                content_type: "application/json",
+                bytes: padded_manifest(&key, &server, limit + 1),
+                length,
+            },
+        );
+        let error = source.check().await.unwrap_err();
+        assert!(
+            matches!(&error, UpdateError::Check(text) if text.contains("larger than the limit")),
+            "{name}: {error:?}"
+        );
+    }
+    // A body with no length and no end stops at the limit, long before the
+    // time limit of the check.
+    server.route("/latest.json", Reply::Endless);
+    let started = Instant::now();
+    let error = source(&app, settings(&server.url("/latest.json")))
+        .check()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, UpdateError::Check(text) if text.contains("larger than the limit")),
+        "{error:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(server.count("/package"), 0);
 }
 
 /// The rule of section 5.2 and 3 for the source: a debug build with no
