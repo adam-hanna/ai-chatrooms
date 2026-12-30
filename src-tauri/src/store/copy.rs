@@ -561,6 +561,11 @@ async fn check_copy(partial: &Path, last_migration: i64) -> Result<(), StepError
 /// does not answer in this time shows no base version.
 const BASE_READ_LIMIT: Duration = Duration::from_secs(2);
 
+/// The time limit of all the reads of the base versions in one
+/// [`list_copies`] (review of PR #580, P3-6): many slow copies cannot hold
+/// the settings page longer. A copy after the limit gets no read.
+const BASE_READS_TOTAL_LIMIT: Duration = Duration::from_secs(5);
+
 /// Each database copy in the data directory `data_dir`, newest first
 /// (`DataInfo.copies`). Only regular files with the name form
 /// `before-<version>-<YYYYMMDDTHHMMSSZ>.db` count. A partial copy does not.
@@ -568,8 +573,9 @@ const BASE_READ_LIMIT: Duration = Duration::from_secs(2);
 /// The base version of each copy (`DatabaseCopy::base_version`, issue #574)
 /// comes from one read of the copy with [`facts_of`]: read-only and
 /// `immutable`, so the read changes no file and makes no side file. Each
-/// read has the time limit [`BASE_READ_LIMIT`]. A copy that cannot be read
-/// in time gets `None`, and the list goes on.
+/// read has the time limit [`BASE_READ_LIMIT`], and all the reads together
+/// [`BASE_READS_TOTAL_LIMIT`]. A copy that cannot be read in time gets
+/// `None`, and the list goes on.
 ///
 /// # Errors
 ///
@@ -581,8 +587,15 @@ pub async fn list_copies(data_dir: &Path) -> std::io::Result<Vec<DatabaseCopy>> 
         .await
         .map_err(std::io::Error::other)??;
     let mut copies = Vec::with_capacity(found.len());
+    let end = tokio::time::Instant::now() + BASE_READS_TOTAL_LIMIT;
     for (mut copy, path) in found {
-        copy.base_version = match tokio::time::timeout(BASE_READ_LIMIT, facts_of(&path)).await {
+        let limit = BASE_READ_LIMIT.min(end.saturating_duration_since(tokio::time::Instant::now()));
+        if limit.is_zero() {
+            tracing::warn!("the reads of the base versions of the database copies took too long");
+            copies.push(copy);
+            continue;
+        }
+        copy.base_version = match tokio::time::timeout(limit, facts_of(&path)).await {
             Ok(Ok(facts)) => facts.base,
             Ok(Err(error)) => {
                 tracing::warn!(error = %StepError::Sql(error), "cannot read the base version of a database copy");

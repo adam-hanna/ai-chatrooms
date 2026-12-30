@@ -60,15 +60,14 @@ export function dateText(at: number): string {
 /**
  * One line of the list of the copies (design-updater 8.3, issue #574): the
  * update that the copy came before, and the version that opens the copy (its
- * base version). With no base version (a copy of `v0.1.0`, or a copy that the
- * core cannot read), the line names the version before the update.
+ * base version). With no base version (a copy of `v0.1.0`, a copy that the
+ * core cannot read, or a copy from an older core with no such field) the line
+ * names no version: a damaged copy opens with no version.
  */
 export function copyText(copy: DatabaseCopy): string {
-  const opens =
-    copy.baseVersion === null
-      ? `The version before ${copy.targetVersion} opens this copy.`
-      : `Version ${copy.baseVersion} opens this copy.`;
-  return `Before the update to ${copy.targetVersion}, made ${dateText(copy.madeAt)} (${sizeText(copy.bytes)}). ${opens}`;
+  const line = `Before the update to ${copy.targetVersion}, made ${dateText(copy.madeAt)} (${sizeText(copy.bytes)}).`;
+  // `== null`: an older core sends no field at all (review of PR #580, P3-5).
+  return copy.baseVersion == null ? line : `${line} Version ${copy.baseVersion} opens this copy.`;
 }
 
 /** What a copy is for (design-updater 8, 8.3 and 8.4). */

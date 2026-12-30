@@ -3044,6 +3044,22 @@ mod tests {
         assert!(mac_entry_reason(&admin, &root_folder, &linux).is_some());
     }
 
+    /// Review of PR #580, P3-2: a list that cannot be read is a reason (the
+    /// safe answer). A path with a NUL byte makes the read fail.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_list_that_cannot_be_read_is_a_reason() {
+        let account = Account {
+            me: 501,
+            private_group: None,
+            mac: true,
+        };
+        let bad = std::path::Path::new("/tmp/with\0nul");
+        assert!(mac_list(bad).is_err());
+        let shown = mac_list_reason(bad, &private_part(0, 501), &account).unwrap();
+        assert!(shown.contains("cannot be read"), "{shown}");
+    }
+
     /// Issue #572: the macOS check reads the access control list of each
     /// part of the path. The test sets each list with `/bin/chmod +a` on its
     /// own temporary folder; `everyone` needs no other account.
@@ -3068,6 +3084,21 @@ mod tests {
             assert!(status.success(), "chmod {args:?}");
         };
         let reason = |path: &std::path::Path| others_can_change(path).unwrap();
+        // Review of PR #580, P3-3: a deny entry for `delete` also stops the
+        // owner, so the guard removes each list before the temporary folder
+        // goes, also when an assertion fails. It drops before `_dir`.
+        struct NoLists(Vec<std::path::PathBuf>);
+        impl Drop for NoLists {
+            fn drop(&mut self) {
+                for path in &self.0 {
+                    let _ = std::process::Command::new("/bin/chmod")
+                        .arg("-N")
+                        .arg(path)
+                        .status();
+                }
+            }
+        }
+        let _no_lists = NoLists(vec![file.clone(), folder.clone(), top.clone()]);
 
         // No list.
         assert!(mac_list(&file).unwrap().is_empty());

@@ -37,7 +37,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use tauri::{AppHandle, Runtime, Url};
-use tauri_plugin_updater::{Error as PluginError, Update, UpdaterExt};
+use tauri_plugin_updater::{Error as PluginError, RemoteRelease, Update, UpdaterExt};
 
 use super::place::{PackageType, mac_bundle};
 use super::{
@@ -345,9 +345,12 @@ impl<R: Runtime> PluginSource<R> {
         Ok((builder.build().map_err(check)?, endpoints))
     }
 
-    /// Reads `latest.json` from the first endpoint that gives one, with the
-    /// rules of the check of the plugin: `204 No Content` is no offer, and
-    /// a failed endpoint lets the next one answer. `None`: no offer.
+    /// Reads `latest.json` from the first endpoint that gives a release,
+    /// with the rules of the check of the plugin 2.14.1 (issue #571, review
+    /// P3-1): `204 No Content` is no offer; a failed request, a status that
+    /// is not a success, and JSON that is not a release let the next
+    /// endpoint answer; a body that fails (its read, its size, or its JSON)
+    /// stops the check at once. `None`: no offer.
     async fn manifest(&self, endpoints: &[Url]) -> Result<Option<serde_json::Value>, UpdateError> {
         let mut client = reqwest::ClientBuilder::new()
             .user_agent(MANIFEST_USER_AGENT)
@@ -356,20 +359,27 @@ impl<R: Runtime> PluginSource<R> {
         if endpoints.iter().all(is_loopback) {
             client = client.no_proxy();
         }
+        // A release build panics in `build` without a provider (see
+        // `install_tls_provider`).
         install_tls_provider();
         let client = client_rules(client, self.settings.rules)
             .build()
             .map_err(|error| UpdateError::Check(error_text(&error)))?;
         let mut last_error = "no endpoint".to_owned();
         for url in endpoints {
-            match read_manifest(&client, url, MAX_MANIFEST_BYTES).await {
+            let error = match read_manifest(&client, url, MAX_MANIFEST_BYTES).await {
                 Ok(Manifest::NoContent) => return Ok(None),
-                Ok(Manifest::Json(value)) => return Ok(Some(value)),
-                Err(error) => {
-                    tracing::warn!(%url, %error, "the check of updates failed at this endpoint");
-                    last_error = error;
+                Ok(Manifest::Json(value)) => {
+                    match serde_json::from_value::<RemoteRelease>(value.clone()) {
+                        Ok(_) => return Ok(Some(value)),
+                        Err(error) => format!("latest.json is not a release: {error}"),
+                    }
                 }
-            }
+                Err(Failure::Request(error)) => error,
+                Err(Failure::Body(error)) => return Err(UpdateError::Check(error)),
+            };
+            tracing::warn!(%url, %error, "the check of updates failed at this endpoint");
+            last_error = error;
         }
         Err(UpdateError::Check(last_error))
     }
@@ -447,11 +457,16 @@ fn client_rules(client: reqwest::ClientBuilder, rules: UrlRules) -> reqwest::Cli
         }))
 }
 
-/// The client of the plugin uses rustls with no crypto provider of its own:
-/// the check of the plugin installs `ring` before it makes a client, and a
-/// download makes its client with no such step. The source makes the client
-/// of the manifest, and so it installs the provider in the same way. A
-/// provider that is already there stays.
+/// Installs the `rustls` crypto provider `ring` when no provider is
+/// installed, as the check of the plugin does; a provider that is already
+/// there stays. The plugin builds `reqwest` with `rustls-no-provider`, and a
+/// release build has no other provider, so `ClientBuilder::build` panics
+/// when no provider is installed (review of PR #580, P2-1). The download of
+/// the plugin makes its client with no such step: it relies on this call
+/// (formerly on the check of the plugin). A test build also has `aws-lc-rs`
+/// from the dev dependencies, so there `reqwest` has a fallback, and no
+/// test runs the release case; the update smoke test (U8) is its first run
+/// in a release build.
 ///
 /// rustls 0.23.48 marks the `ring` provider as deprecated (no post-quantum
 /// key exchange). It is the provider that the check of the plugin installs,
@@ -462,6 +477,24 @@ fn install_tls_provider() {
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         // An error means that another thread installed a provider first.
         let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+}
+
+/// Why the read of one endpoint failed, by the rule of the plugin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Failure {
+    /// The request or its status failed: the next endpoint may answer.
+    Request(String),
+    /// The body failed (its read, its size or its JSON): the check stops.
+    Body(String),
+}
+
+impl Failure {
+    #[cfg(test)]
+    fn text(&self) -> &str {
+        match self {
+            Self::Request(text) | Self::Body(text) => text,
+        }
     }
 }
 
@@ -482,26 +515,31 @@ enum Manifest {
 ///
 /// # Errors
 ///
-/// A text that says why: the request, the status, the size or the JSON.
+/// [`Failure::Request`] for the request or the status, [`Failure::Body`]
+/// for the body, its size or its JSON.
 async fn read_manifest(
     client: &reqwest::Client,
     url: &Url,
     limit: usize,
-) -> Result<Manifest, String> {
+) -> Result<Manifest, Failure> {
     let mut response = client
         .get(url.clone())
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
-        .map_err(|error| error_text(&error))?;
+        .map_err(|error| Failure::Request(error_text(&error)))?;
     let status = response.status();
     if status == reqwest::StatusCode::NO_CONTENT {
         return Ok(Manifest::NoContent);
     }
     if !status.is_success() {
-        return Err(format!("the endpoint answered {status}"));
+        return Err(Failure::Request(format!("the endpoint answered {status}")));
     }
-    let too_large = || format!("latest.json is larger than the limit of {limit} bytes");
+    let too_large = || {
+        Failure::Body(format!(
+            "latest.json is larger than the limit of {limit} bytes"
+        ))
+    };
     let limit_u64 = u64::try_from(limit).unwrap_or(u64::MAX);
     if response
         .content_length()
@@ -510,7 +548,11 @@ async fn read_manifest(
         return Err(too_large());
     }
     let mut body = Vec::new();
-    while let Some(part) = response.chunk().await.map_err(|error| error_text(&error))? {
+    while let Some(part) = response
+        .chunk()
+        .await
+        .map_err(|error| Failure::Body(error_text(&error)))?
+    {
         if part.len() > limit.saturating_sub(body.len()) {
             return Err(too_large());
         }
@@ -518,7 +560,7 @@ async fn read_manifest(
     }
     serde_json::from_slice(&body)
         .map(Manifest::Json)
-        .map_err(|error| format!("latest.json is not valid JSON: {error}"))
+        .map_err(|error| Failure::Body(format!("latest.json is not valid JSON: {error}")))
 }
 
 /// The text of `error` with the text of each cause, so that the log and the
@@ -1010,7 +1052,11 @@ mod tests {
                 };
                 assert_eq!(value["version"], "0.3.0");
             } else {
-                let error = result.unwrap_err();
+                // Each failure of the body stops the check (the rule of
+                // the plugin): the false length gives JSON that ends early.
+                let Err(Failure::Body(error)) = result else {
+                    panic!("{length:?} {size}: {result:?}");
+                };
                 if length != Some(10) {
                     assert!(error.contains("larger than the limit"), "{error}");
                 }
@@ -1026,7 +1072,47 @@ mod tests {
         let error = read(raw_server(missing, Vec::new()).await)
             .await
             .unwrap_err();
-        assert!(error.contains("404"), "{error}");
+        assert!(matches!(error, Failure::Request(_)), "{error:?}");
+        assert!(error.text().contains("404"), "{error:?}");
+    }
+
+    /// Review of PR #580, P2-1: `install_tls_provider` installs `ring` when
+    /// no provider is installed, and changes nothing when one is. (A release
+    /// build has no other provider, so `reqwest` panics without it; a test
+    /// build has `aws-lc-rs` too, so only the update smoke test runs that
+    /// case.) No other test of this binary installs a provider.
+    #[test]
+    fn the_tls_provider_is_ring_and_a_second_call_changes_nothing() {
+        use rustls::crypto::CryptoProvider;
+        let names = |provider: &CryptoProvider| -> Vec<String> {
+            let mut names: Vec<String> = provider
+                .kx_groups
+                .iter()
+                .map(|group| format!("{:?}", group.name()))
+                .chain(
+                    provider
+                        .cipher_suites
+                        .iter()
+                        .map(|suite| format!("{:?}", suite.suite())),
+                )
+                .collect();
+            names.sort();
+            names
+        };
+        let before = CryptoProvider::get_default().cloned();
+        install_tls_provider();
+        let first = CryptoProvider::get_default().cloned().unwrap();
+        match before {
+            #[allow(deprecated)]
+            None => assert_eq!(
+                names(&first),
+                names(&rustls::crypto::ring::default_provider())
+            ),
+            Some(before) => assert!(std::sync::Arc::ptr_eq(&before, &first)),
+        }
+        install_tls_provider();
+        let second = CryptoProvider::get_default().cloned().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
     }
 
     #[test]
