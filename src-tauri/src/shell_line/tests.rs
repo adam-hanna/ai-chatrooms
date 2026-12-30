@@ -140,8 +140,47 @@ fn each_line_gives_its_commands_or_asks() {
         ),
         // A line continuation joins the words.
         ("git commit \\\n  -m x", Starts(&[&["git", "commit"]])),
-        ("git com\\\nmit -m x", Starts(&[&["git", "commit"]])),
-        ("\\\ngit status", Starts(&[&["git", "status"]])),
+        (
+            "git status && \\\n  git diff",
+            Starts(&[&["git", "status"], &["git", "diff"]]),
+        ),
+        ("git commit\t\\\n-m x", Starts(&[&["git", "commit"]])),
+        // A line continuation in any other place asks: it could join two
+        // parts that one shell keeps apart (N1 of the second review of PR
+        // #514). One line for each edge of a word or an operator.
+        ("git com\\\nmit -m x", Asks(Unsure::Continuation)),
+        ("\\\ngit status", Asks(Unsure::Continuation)),
+        ("git status \\\n", Asks(Unsure::Continuation)),
+        ("git status\\\n", Asks(Unsure::Continuation)),
+        ("git status \\\n\\\n -s", Asks(Unsure::Continuation)),
+        ("git status \\\\\\\n -s", Asks(Unsure::Continuation)),
+        ("git status\\ \\\n -s", Asks(Unsure::Continuation)),
+        ("aa &\\\n& bb", Asks(Unsure::Continuation)),
+        ("aa |\\\n| bb", Asks(Unsure::Continuation)),
+        ("aa |\\\n bb", Asks(Unsure::Continuation)),
+        ("aa\\\n; bb", Asks(Unsure::Continuation)),
+        ("aa 2>\\\n&1", Asks(Unsure::Continuation)),
+        ("aa 2>&\\\n1", Asks(Unsure::Continuation)),
+        ("aa >/dev/\\\nnull", Asks(Unsure::Continuation)),
+        ("aa >\\\n/dev/null", Asks(Unsure::Continuation)),
+        ("aa 'x'\\\ny", Asks(Unsure::Continuation)),
+        ("aa \"x\"\\\ny", Asks(Unsure::Continuation)),
+        // The twelve lines of N1: a descriptor digit, a continuation, then
+        // `<` or `>`.
+        ("0\\\n<in aa bb", Asks(Unsure::Continuation)),
+        ("1\\\n>&2 aa bb", Asks(Unsure::Continuation)),
+        ("2\\\n>&1 aa bb", Asks(Unsure::Continuation)),
+        ("2\\\n>/dev/null aa bb", Asks(Unsure::Continuation)),
+        ("2\\\n>>/dev/null aa bb", Asks(Unsure::Continuation)),
+        ("9\\\n>/dev/null aa bb", Asks(Unsure::Continuation)),
+        ("aa 0\\\n<in bb y", Asks(Unsure::Continuation)),
+        ("aa 1\\\n>&2 bb y", Asks(Unsure::Continuation)),
+        ("aa 2\\\n>&1 bb y", Asks(Unsure::Continuation)),
+        ("aa 2\\\n>/dev/null bb y", Asks(Unsure::Continuation)),
+        ("aa 2\\\n>>/dev/null bb y", Asks(Unsure::Continuation)),
+        ("aa 9\\\n>/dev/null bb y", Asks(Unsure::Continuation)),
+        // After a blank, a continuation before a redirection is certain.
+        ("aa \\\n2>/dev/null bb", Starts(&[&["aa", "bb"]])),
         // Redirections that write no file, and inputs.
         ("cargo test 2>&1", Starts(&[&["cargo", "test"]])),
         ("cargo test > /dev/null 2>&1", Starts(&[&["cargo", "test"]])),
@@ -296,7 +335,8 @@ fn each_line_gives_its_commands_or_asks() {
         ("echo \"$#HOME\"", Asks(Unsure::Parameter)),
         ("echo \"$+HOME\"", Asks(Unsure::Parameter)),
         ("echo \"$~HOME\"", Asks(Unsure::Parameter)),
-        ("echo $\\\n~_", Asks(Unsure::Parameter)),
+        ("echo $\\\n~_", Asks(Unsure::Continuation)),
+        ("echo $ \\\n~_", Asks(Unsure::Parameter)),
         ("echo $HOME", Asks(Unsure::Parameter)),
         ("echo $1", Asks(Unsure::Parameter)),
         // A `$` before the closing quote is a plain character.
@@ -306,6 +346,37 @@ fn each_line_gives_its_commands_or_asks() {
         ("read 'a[`rm x`]'", Asks(Unsure::Substitution)),
         ("test 'a[$[1]]'", Asks(Unsure::Substitution)),
         ("echo '$\\\n(rm x)'", Asks(Unsure::Substitution)),
+        // The text of a substitution made from two parts of one word (N2 of
+        // the second review of PR #514): the text that the program gets.
+        ("printf -v 'a['\\$\\('rm x)]' y", Asks(Unsure::Substitution)),
+        ("printf -v 'a[$''(rm x)]' y", Asks(Unsure::Substitution)),
+        ("printf -v 'a['\"$\"'(rm x)]' y", Asks(Unsure::Substitution)),
+        (
+            "printf -v 'a['\"\\$\"'(rm x)]' y",
+            Asks(Unsure::Substitution),
+        ),
+        ("read 'a[''$'\\('rm x)]'", Asks(Unsure::Substitution)),
+        ("test -v 'a[$''[1]]'", Asks(Unsure::Substitution)),
+        ("echo \\$\\[1]", Asks(Unsure::Substitution)),
+        ("echo a\"$\"\"((1))\"", Asks(Unsure::Substitution)),
+        // An `=` outside quotes in a first word (N3).
+        ("\"\"=aa bb", Asks(Unsure::FirstWord)),
+        ("''=aa bb", Asks(Unsure::FirstWord)),
+        ("=aa bb", Asks(Unsure::FirstWord)),
+        ("0=x aa bb", Asks(Unsure::FirstWord)),
+        ("12=x aa", Asks(Unsure::FirstWord)),
+        ("0+=x aa", Asks(Unsure::FirstWord)),
+        ("a.b=c aa", Asks(Unsure::FirstWord)),
+        ("\\=aa bb", Starts(&[&["=aa", "bb"]])),
+        ("\"=\"aa bb", Starts(&[&["=aa", "bb"]])),
+        ("cat < =aa", Asks(Unsure::Redirection)),
+        // Each shell runs these first words in the same way (checked in
+        // zsh, bash 3.2 and 5.3, sh and dash): they stay certain.
+        ("7z x", Starts(&[&["7z", "x"]])),
+        ("2 x", Starts(&[&["2", "x"]])),
+        ("\"\"aa x", Starts(&[&["aa", "x"]])),
+        ("''aa x", Starts(&[&["aa", "x"]])),
+        ("a\"\"a x", Starts(&[&["aa", "x"]])),
         // A non-ASCII byte in any place (P2-1).
         ("true \u{101}\\;echo x", Asks(Unsure::NotAscii)),
         ("echo '\u{101}'", Asks(Unsure::NotAscii)),
@@ -357,7 +428,9 @@ fn quotes_and_escapes_give_the_words_that_the_program_gets() {
             "x y"
         ]
     );
-    assert!(commands[0].words.iter().all(|word| word.literal));
+    // An `=` outside quotes makes a word not literal (`--author=…`).
+    let literal: Vec<bool> = commands[0].words.iter().map(|word| word.literal).collect();
+    assert_eq!(literal, [true, true, true, true, false, true]);
     // A variable is not literal, also in double quotes.
     let commands = split("git commit -m \"$MSG\" *.txt").unwrap();
     assert!(!commands[0].words[3].literal);

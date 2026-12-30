@@ -101,7 +101,9 @@ pub enum Unsure {
     NotAscii,
     /// A quote that does not close.
     Unclosed,
-    /// A line continuation (`\` and a line feed) in double quotes.
+    /// A line continuation (`\` and a line feed) in double quotes, or
+    /// outside quotes in a place other than directly after a blank, or at
+    /// the end of the line.
     Continuation,
     /// A form of the grammar that the module does not read: an operator
     /// with no command, a backslash at the end, a redirection with no
@@ -111,8 +113,11 @@ pub enum Unsure {
     /// `;|`, `&>`, `&|`, `&!`, `|&`.
     Operator,
     /// The text of a command substitution in any place, also in single
-    /// quotes: `$(`, `$[` or a backtick. A command such as a builtin that
-    /// reads its argument as code could run it. Also `<(` and `>(`.
+    /// quotes, and in the text of a word after the quotes are removed: `$(`,
+    /// `$[` or a backtick. A command such as a builtin that reads its
+    /// argument as code could run it. Also `<(` and `>(`. This closes only
+    /// the forms that the line holds (`docs/design-always-allow.md`,
+    /// section 12).
     Substitution,
     /// A `$` outside double quotes, or a `$` form in double quotes other
     /// than `$NAME` and `${NAME}`.
@@ -137,9 +142,9 @@ pub enum Unsure {
     /// A variable assignment before the command (`NAME=value cmd`). It can
     /// change what the command does, and the words of a rule do not show it.
     Assignment,
-    /// The first word of a command is not a literal: a pattern, a quoted
-    /// empty word, a word that starts with `-` or `%`, or a word longer
-    /// than [`MAX_FIRST_WORD_BYTES`].
+    /// The first word of a command is not a literal: a pattern, a word with
+    /// an `=` outside quotes, a quoted empty word, a word that starts with
+    /// `-` or `%`, or a word longer than [`MAX_FIRST_WORD_BYTES`].
     FirstWord,
     /// The first word of a command is a relative path (`./run.sh`,
     /// `bin/tool`): it names another file in each folder.
@@ -356,7 +361,14 @@ fn has_substitution_text(line: &str) -> bool {
 }
 
 /// The line with each line continuation outside quotes removed (`\` and a
-/// line feed: each shell joins the two lines). A continuation in double
+/// line feed: each shell joins the two lines).
+///
+/// A continuation outside quotes is certain only directly after a blank
+/// (a space or a tab that is not escaped), with more text after it, and not
+/// directly after another continuation. There it cannot join two parts of
+/// one word or of one operator: zsh, for example, ends a word at a
+/// continuation between a descriptor digit and `>`, where bash and dash
+/// join them. Each other place is not certain. A continuation in double
 /// quotes is not certain. In single quotes it stays as text.
 fn join_lines(line: &str) -> Result<String, Unsure> {
     #[derive(PartialEq)]
@@ -367,13 +379,22 @@ fn join_lines(line: &str) -> Result<String, Unsure> {
     }
     let mut out = String::with_capacity(line.len());
     let mut quote = Quote::Outside;
-    let mut chars = line.chars();
+    let mut chars = line.chars().peekable();
+    // The last character out is a blank outside quotes, not escaped.
+    let mut after_blank = false;
     while let Some(c) = chars.next() {
+        let blank = quote == Quote::Outside && matches!(c, ' ' | '\t');
         match quote {
             Quote::Outside => match c {
                 '\\' => match chars.next() {
                     None => return Err(Unsure::Syntax),
-                    Some('\n') => {}
+                    Some('\n') => {
+                        if !after_blank || chars.peek().is_none() {
+                            return Err(Unsure::Continuation);
+                        }
+                        after_blank = false;
+                        continue;
+                    }
                     Some(next) => {
                         out.push('\\');
                         out.push(next);
@@ -411,6 +432,7 @@ fn join_lines(line: &str) -> Result<String, Unsure> {
                 _ => out.push(c),
             },
         }
+        after_blank = blank;
     }
     if quote == Quote::Outside {
         Ok(out)
@@ -420,10 +442,11 @@ fn join_lines(line: &str) -> Result<String, Unsure> {
 }
 
 /// A character of a word outside quotes that the shells give to the
-/// program as it is.
+/// program as it is, and the characters of a redirection target. `=` is
+/// not one: a word reads it in its own branch, and zsh expands a target
+/// that starts with it.
 fn plain_word_char(c: char) -> bool {
-    c.is_ascii_alphanumeric()
-        || matches!(c, '_' | '-' | '.' | '/' | ',' | ':' | '@' | '%' | '+' | '=')
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | ',' | ':' | '@' | '%' | '+')
 }
 
 /// A character of a word outside quotes that makes the word not literal:
@@ -684,8 +707,11 @@ impl Parser {
                     self.at += 2;
                     name = false;
                 }
-                '=' if word.text.is_empty() && !word.quoted => {
-                    // zsh: `=cmd` is the path of `cmd`.
+                '=' => {
+                    // An `=` outside quotes that is not the `=` of an
+                    // assignment makes the word not literal: zsh reads
+                    // `=cmd` (also `""=cmd`) as the path of `cmd`, and
+                    // `0=x` as an assignment to a positional parameter.
                     word.literal = false;
                     word.text.push('=');
                     self.at += 1;
@@ -711,6 +737,12 @@ impl Parser {
                 }
                 _ => return Err(Unsure::Character),
             }
+        }
+        // The text that the program gets can hold the text of a
+        // substitution that no part of the line holds alone: `'$''('`,
+        // `\$\(`. A builtin that reads its argument as code would run it.
+        if has_substitution_text(&word.text) {
+            return Err(Unsure::Substitution);
         }
         Ok(word)
     }
