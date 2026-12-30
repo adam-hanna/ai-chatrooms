@@ -2,14 +2,14 @@
 
 This document fixes the contracts for issue #431: the bus identity of an agent (its member token) must be out of reach of the other agents, on each permission preset where that is possible. It adds to `docs/design.md` (section 5, the bus) and to the designs of M2 to M5 and of the agent view. They stay valid where this document does not change them. Section 9 names each contract that this document changes.
 
-**Scope of the release.** The work ships in v0.2.0 only when the owner accepts R1 (section 13, O1). Spike S1 comes first, costs no turn, and its result can stop the build before any product code (section 15). R2 and the member warning can wait for a later release (section 6.1).
+**Scope of the release.** The work ships in v0.2.0 only when the owner accepts R1 (section 13, O1). Spike S1 comes first (no turn; its turn group S1-T about 3 real turns), and its result can stop the build before any product code (section 15). If the owner answers O9 with no, R1 ships only on macOS in v0.2.0. R2 and the member warning can wait for a later release (section 6.1).
 
 Rules for a reader who builds from this document:
 
 - The code blocks are the contract. An issue changes a contract only with a change to this document in the same PR, and it edits only the files that it owns (`docs/design-agent-identity-issues.md`).
 - Each answer with the mark "(proposed)" is a recommendation of this design. The owner may change it. Build it as written, and tell the owner before you change it.
-- The code facts were checked against `develop` at commit `6c95d1a`. A name that does not exist yet has the mark "new".
-- Each statement about the present state has a source: **[code]** (read in the code at `6c95d1a`), **[drivers.md]** (a tested answer in `docs/drivers.md`), **[vendor]** (the current vendor documentation or source, read on 29 and 30 December 2026), **[review probe]** (the probe of the security review of PR #548 on macOS, with no real CLI), or **[not tested]**.
+- The code facts were checked against `develop` at commit `df8418c`. A name that does not exist yet has the mark "new".
+- Each statement about the present state has a source: **[code]** (read in the code at `df8418c`), **[drivers.md]** (a tested answer in `docs/drivers.md`), **[vendor]** (the current vendor documentation or source, read on 29 and 30 December 2026), **[review probe]** (the probe of the security review of PR #548 on macOS, with no real CLI), or **[not tested]**.
 - The repository is public. This document describes each weakness by what is readable or usable by whom. It gives no steps that take an identity.
 
 ## 1. Scope
@@ -40,8 +40,8 @@ Out of scope:
 | D6 | The launch file of Claude Code | Can wait (R2, section 8.1; owner decision O8) | After R1, a copied token cannot be used. R2 keeps the token out of file copies (backups, sync) and is a second layer only |
 | D7 | Token in a variable, a helper command, a pipe or a one-use exchange | Not in this design (section 5.1) | Each one keeps the token readable or adds a CLI dependency, and D1 makes them unnecessary |
 | D8 | A separate OS account or a sandbox of the app for each agent | Not in v0.2.0 (section 5.4) | Each needs admin rights or a login of each CLI for each account, or limits that the CLIs do not give for each preset |
-| D9 | A second CLI process that calls the bus for the same member (a helper process, a subagent in its own process) | Refused by design. The start check or the first tool call fails with a clear error (section 7.5) | One token, one process. The live checks of section 11.2 find such a CLI feature before a release |
-| D10 | What the user sees | A clear error on the member when the check refuses the CLI itself, with the cause and a next step; one warning in the log for each token. A member warning for a refused copy can wait (section 7.5) | The user must be able to repair a refused start. A warning for each copy is useful, not needed for the rule |
+| D9 | A second CLI process that calls the bus for the same member (a helper process, a subagent in its own process) | Refused by design. Before the seal the start check fails with a clear error; after the seal the tool call fails in the turn, and the CLI reports it (section 7.5) | One token, one process. S1 and its turn group find such a CLI feature before any product code (section 11.2) |
+| D10 | What the user sees | A member error only from the driver's own evidence: the start check fails, or the CLI itself reports the bus as not connected. A refusal that the bus sees never puts a member, also the moderator, into error. One warning in the log for each token. A member warning for a refused request can wait (section 7.5) | The user must be able to repair a refused start. A copy of a token in another process must not be able to stop a member |
 
 ## 3. The present state
 
@@ -172,7 +172,7 @@ The token is already new at each start of a process (section 3.1, with the #490 
 
 The smallest change that keeps the identity out of reach of the other agents on each preset where that is possible:
 
-1. **R1 (B1): bind each token to one process.** The bus serves a request with a valid token only when the OS shows that the client end of its TCP connection belongs to the process of the bind. The bind is the leader or one direct child of it, learned before the start check ends (D3). Fail closed, with no switch. Section 7. **v0.2.0, if the owner accepts it (O1).**
+1. **R1 (B1): bind each token to one process.** The bus serves a request with a valid token only when the OS shows that the client end of its TCP connection belongs to the process of the bind. The bind is the leader or one direct child of it, learned before the start check ends (D3). Fail closed, with no switch. Section 7. **v0.2.0, if the owner accepts it (O1), on the systems of O9.**
 2. **R3: loopback goes around a proxy.** `NO_PROXY` and `no_proxy` of each CLI hold the union of the user's two values plus loopback. Section 8.2. **v0.2.0, together with R1**: without R3, R1 refuses each agent of a user with a local proxy.
 3. **R4: the text.** PRD 9 and 12, the README "Known limits" (or the page of the documentation site that replaces it, PR #539), and `docs/drivers.md` say what is true after R1 and R3, with the qualifiers of section 6.3 (section 10). **v0.2.0.**
 4. **R5: the live checks as a release condition.** After R1 is built, a real turn of each CLI must show that each bus call passes the check: L1 and one run of the default groups of `live_m5` (section 11.2; O4). **v0.2.0.**
@@ -183,7 +183,7 @@ R1 alone stops the use of a copied token on each preset. R3 closes P13 and keeps
 
 ### 6.2 What it gives on each preset
 
-The table is for a repository that the user did not trust, with no allow rule in the user's Claude settings that permits a command, and for macOS. Section 6.3 gives each case outside it.
+The table is for a repository that the user did not trust, with no allow rule in the user's Claude settings that permits a command, and for macOS. For Codex on Edit in worktree it is not verified: the sandbox can write the temp folder (6.3, point 2). Section 6.3 gives each case outside it.
 
 | Preset | Read the token of another member | Use it from a process of the agent |
 | --- | --- | --- |
@@ -208,20 +208,24 @@ These limits stay after R1 and R3. The PRD and the README say them (section 10):
 6. **A socket that the CLI gives away.** A process that gets the open bus connection of the CLI process (an inherited or passed socket) can write on it. That needs a fault in the CLI. The review probe showed that an inherited socket shows in both processes [review probe].
 7. **Systems not verified.** The Codex sandbox on Windows is not tested. No CLI ran on Linux. The lookup on Linux needs a CLI process that the same user can inspect (section 7.3).
 
-In short, the moderator is a boundary for the bus against the other agents only for agents on Ask and Edit in worktree, in a repository that the user did not trust, with no allow rule in the user's Claude settings that permits a command, and not on Windows until it is verified there. On Full auto, and for each command that runs with no sandbox, it is not: such an agent acts with all the rights of the user. The owner approves this text (O5).
+In short, the moderator is a boundary for the bus against the other agents only for agents on Ask and Edit in worktree, in a repository that the user did not trust, with no allow rule in the user's Claude settings that permits a command. It is not verified for a Codex agent on Edit in worktree (the temp folder), on Windows, or on Linux. On Full auto, and for each command that runs with no sandbox, it is not: such an agent acts with all the rights of the user. The owner approves this text (O5).
 
 ## 7. Design of R1: the peer binding
 
 ### 7.1 The rule
 
-A request reaches `rmcp` only when all of these are true, in this order. The order keeps the rule of `docs/design.md`, section 5.1: a caller with no valid token learns nothing and makes the server wait for nothing. A request that has not passed the peer check takes no member slot, so a process with a copied token cannot keep the real member at `429`.
+**The bound process.** Before the learn step of section 7.2 has an owner, the bound process is the leader, and while the `PeerProcess` is not sealed a direct child of the leader can also pass (and becomes the learned identity). After the learn, the bound process is the learned identity. After a seal with nothing learned, it is the leader. "Bound identity" below means this one process.
+
+A request reaches `rmcp` only when all of these are true, in this order. The order keeps the rule of `docs/design.md`, section 5.1: a caller with no valid token learns nothing and makes the server wait for nothing. A request that has not passed the peer check takes no member slot.
 
 1. The path has a live token (as today). Else `404` at once, with no lookup.
-2. The pair (connection, bound process) is in the cache of the connection: go to step 6.
-3. The token has a bind. When it has none yet, the request waits at most `BIND_WAIT` (new, 2 s) for the bind (section 7.2). Then `404`. A member has at most `MAX_PEER_PENDING` (new, 2) requests in steps 3 to 5 at the same time; one more gets `404` at once. This cap is not the member slot.
+2. The pair (connection, bound identity) is in the cache of the connection: go to step 6.
+3. The request gets a place in the peer steps of its member. A member has at most `MAX_PEER_PENDING` (new, 4) requests in steps 3 to 5 at the same time. A request with no free place waits for one. Then, when the token has no bind yet, the request waits for the bind (section 7.2). The wait for a place and the wait for the bind together end at `BIND_WAIT` (new, 2 s) from the start of step 3. Then `404`. This cap is not the member slot.
 4. The bound process is alive with the same start time (`platform::check` gives `Same`). Else `404`.
-5. The client end of the connection (the remote address of the accepted socket) belongs to the bound process, or, while the bind learns, to the leader or to one direct child of the leader (section 7.2). Else `404`. On success the pair goes into the cache of the connection.
+5. The client end of the connection (the remote address of the accepted socket) belongs to the bound identity, or, while the `PeerProcess` learns, to the leader or to one direct child of the leader (section 7.2). Else `404`. On success the pair goes into the cache of the connection.
 6. The checks of today: `Host`, no `Origin`, `POST`, then the member slot (`MAX_MEMBER_REQUESTS`).
+
+**What a copied token can do to the member.** It cannot get a request through. After the bind, its lookup ends in microseconds with `404` and its connection closes, so it holds a place only for that time. It can still delay or stop the start of the member: with many parallel connections it can keep the places full, so that a new connection of the real CLI waits up to `BIND_WAIT` and then gets `404`, and the start check fails. A restart of the member gives a new token, which the copy does not have. Availability against a holder of a token is not a goal (section 1); the refusal is safe (fail closed). S1 records the largest number of parallel new connections of each CLI at its start, and issue 4 sets `MAX_PEER_PENDING` above it.
 
 The cache key is the pair (connection, bound process identity), not the member. So a proof never outlives its bind: a new bind (a new token, the #490 retry, a new app-server after a route change) needs a new lookup. A connection can carry requests of more than one member (the app-server of Codex can use one connection for two threads [not tested]); two members with the same bound process share one cache entry, which is correct because the check is about the process.
 
@@ -238,11 +242,14 @@ A `PeerProcess` has:
 Rules:
 
 - **Learn.** While the `PeerProcess` is not sealed, a connection passes step 5 when its owner is the leader, or a direct child of the leader (`platform::is_child_of`, which checks the parent pid and the start time). The first such owner becomes the learned identity, one time. From then, only the learned identity passes.
+- **One atomic state.** The learned identity and the seal are one state behind one lock (not two separate fields). The learn sets an identity only while the state is not sealed, in the same step that reads the seal. A connection passes only when the learned identity after that step is its own owner. So of two connections with different owners that learn at the same time, exactly one passes.
 - **Seal.** The driver seals the `PeerProcess` when the start check of the CLI passed, before `SessionReady` and so before the first turn of that process. When it seals with nothing learned (no connection came), only the leader can pass after the seal.
-- **Why this is safe.** A command of an agent exists only in a turn. Before the seal no turn of that CLI process has run, so no command of an agent can be a child of the leader at the time of the learn. A process of another agent is not a child of the leader. After the seal, only one exact process passes. No rule uses a process tree.
+- **Why this is safe, and its limits.** A command of an agent exists only in a turn. Before the seal no turn of that CLI process has run, so no command of an agent can be a child of the leader at the time of the learn. After the seal, only one exact process passes. No rule uses a process tree. Two limits:
+  - Before the seal, the CLI itself can start children that are not agent commands: the hooks of the user settings (on each preset), the hooks and the `env` of a trusted repository, and helper programs of the CLI. If such a child connects to the bus first, it becomes the learned identity, and the CLI's own connection is then refused: the start fails (fail closed). Only a change of what the CLI starts with could make such a child useful to an agent, and that is already limit 6.3 point 2.
+  - On macOS and Linux the parent of a process is fixed when the process starts, so a process of another agent cannot become a child of this leader. On Windows a process of the same account with enough access to the leader can start a process with the leader as its parent. That needs the same access as limit 6.3 point 1, so it adds no new limit.
 - **Why it is needed.** An npm install starts a launcher: on Windows `platform::program_command` maps the npm command script to `node.exe` with the `.js` file [code], and the vendor launcher of Codex starts the native binary as a child when Node cannot replace itself (always on Windows, on Unix with an older Node) [vendor]. Then the MCP client is a child of the leader. A native install connects from the leader itself.
 - **Claude Code.** Each CLI process gets its own `PeerProcess`. The driver binds the slot right after `spawner.spawn` returns, before its first `await` (`drivers/claude/driver.rs`, `Session::spawn`), and seals after the `mcp_status` check. The CLI connects after its own start (160 to 390 ms in the spike [drivers.md]), and `BIND_WAIT` covers a slower bind.
-- **Codex.** Each app-server process has one `PeerProcess`, shared by each token of that process. The driver binds each `BusUrl` to it before it writes `thread/start` or `thread/resume`, and seals it after the start check of the first thread on that process. The first thread of a new app-server starts before any turn on that process, so the learn happens before any command exists. Each later token of that app-server binds to the same sealed `PeerProcess`.
+- **Codex.** Each app-server process has one `PeerProcess`, shared by each token of that process. The driver binds each `BusUrl` to it before it writes `thread/start` or `thread/resume`, and seals it at the first start check that passes on that process; a later start check changes nothing. The first thread of a new app-server starts before any turn on that process, so the learn happens before any command exists. A thread whose start check fails does not seal. Each later token of that app-server binds to the same sealed `PeerProcess`.
 - **FakeDriver.** A fake bus that calls `BusServer::call` needs no bind. A fake bus over HTTP runs in the test process, so the fake binds the test process (`PeerProcess::own_process`, only with `cfg(test)` or the feature `test-support`; the call in `drivers/fake.rs` has the same `cfg`, because `fake.rs` is built in each build).
 - **A new bind (the #490 retry, P1-2 of the review).** A slot takes a second `PeerProcess` only when the leader of the first one is gone (`platform::check` is not `Same`). Else the bind is refused (`DriverError::Protocol`) and the first stays. The #490 retry passes, because the first process has exited before the second start. Two live processes never share one token.
 - A revoke drops the slot with the token. A new start gets a new token and a new slot.
@@ -270,7 +277,7 @@ pub fn loopback_connection_owner(
 | macOS | List the descriptors of each candidate (`proc_pidinfo` with `PROC_PIDLISTFDS`), then read each socket descriptor (`proc_pidfdinfo` with `PROC_PIDFDSOCKETINFO`) and compare the local and remote ports and addresses. `unsafe` FFI in `platform/unix.rs` only (`libc` first, which the project already uses) | The same user, no admin right, also with the hardened runtime and with a process that refuses a debugger; the app has no App Sandbox [review probe] | Review probe (a test program, not a real CLI) |
 | Windows | `GetExtendedTcpTable` with `TCP_TABLE_OWNER_PID_CONNECTIONS` for IPv4, then find the row with the local `client` and the remote `server`, and compare its owner pid with the candidates; hold a handle of each candidate during the read, so that its pid cannot go to a new process. `unsafe` in `platform/windows.rs` only. New `windows-sys` features: `Win32_NetworkManagement_IpHelper`, `Win32_Networking_WinSock` | Each user can read the table. Security software that sends loopback connections through its own process makes that process the owner, and the bus refuses (a later issue records the products that do this) | [not tested] |
 
-The bus binds `127.0.0.1` only (`docs/design.md`, section 5.1), so each peer is IPv4 loopback. A peer that is not IPv4 loopback is refused. The bus holds the accepted socket during the check, so no other socket can take the same address pair in that time; a client that already closed is not found, and the bus refuses it [review].
+When more than one candidate holds the socket (an inherited descriptor), the answer is "cannot tell", and the bus refuses. The bus binds `127.0.0.1` only (`docs/design.md`, section 5.1), so each peer is IPv4 loopback. A peer that is not IPv4 loopback is refused. The bus holds the accepted socket during the check, so no other socket can take the same address pair in that time; a client that already closed is not found, and the bus refuses it [review].
 
 ### 7.4 Cost
 
@@ -280,9 +287,11 @@ One lookup for each new pair of connection and bound process. A CLI keeps its co
 
 - A refused request with a valid token gets `404` with no body, as an unknown token. The caller learns nothing more.
 - The bus writes one warning for each token at the first refusal: the member ID and the kind (`not_bound`, `gone`, `other_process`, `unknown`). No token, no address, no pid of another process.
-- The bus tells the supervisor (`BusEvent::PeerRefused`, new) with `try_send` on a bounded channel, and drops the event when the channel is full: the bus never waits for the supervisor, as the hub never does.
-- **When the refused process is the CLI itself.** If the refusal comes before the seal of the `PeerProcess` (the start connection of a CLI whose connection comes from neither the leader nor a direct child), the start check of the driver fails with `StartCheck::BusConnection`, and the supervisor shows the member error with the cause and a next step (proposed): "The app could not confirm that the bus connection comes from the CLI of this agent. This can happen with a CLI that starts through another program, or with security software that sends local connections through its own process. Install the native build of the CLI, or allow local connections of the app, and start the agent again." The docs page of known limits gets one line with the same text. The same text applies when the first tool call of a running agent is refused after the seal (D9): the supervisor sees the bus tool error in the turn, and the member error names the cause.
-- **A member warning for a refused copy** (proposed; can wait): "The bus refused a request with the identity of this agent from a process that is not its CLI." At most one for each token.
+- The bus tells the supervisor (`BusEvent::PeerRefused`, new) with `try_send` on a bounded channel, and drops the event when the channel is full: the bus never waits for the supervisor, as the hub never does. The event carries `owner: RefusedOwner`: `InTree` when the owner of the connection is a descendant of the bound identity or of the leader, `Other` for each other process or when the lookup cannot tell. The bus classifies the owner only for this message, never for access.
+- **The member error comes only from the driver's own evidence, never from `PeerRefused`.** A copy of a token in another process never changes the connection of the CLI itself, so it cannot make the CLI report a failure. So a refused copy never puts a member, also the moderator, into error. The two signals of a refused CLI:
+  - **Before the seal:** the CLI's start connection is refused, the CLI reports the bus as `failed`, and the start check fails with `StartCheck::BusConnection`. The driver puts the cause in the `message` of that error (proposed): "The app could not confirm that the bus connection comes from the CLI of this agent. This can happen with a CLI that starts through another program, with security software that sends local connections through its own process, or with a proxy setting of the system. Install the native build of the CLI, or allow local connections of the app, and start the agent again." The docs page of known limits gets one line with the same text.
+  - **After the seal (D9):** a second process of the CLI calls the bus and is refused. The CLI reports a failed tool call in the turn; the transcript shows it, and the existing checks of the driver (for example the bus state in each Claude `system/init`) act as today when the CLI itself reports the bus as not connected. `PeerRefused` with `InTree` adds only a log line and, later, the warning below.
+- **A member warning for a refused request** (proposed; can wait, issue 8). For `InTree`: "The bus refused a request with the identity of this agent from another process of its CLI or of its commands." For `Other`: "The bus refused a request with the identity of this agent from a process that is not its CLI." At most one for each token. A warning never changes the state of the member.
 
 ### 7.6 Pid reuse
 
@@ -294,7 +303,7 @@ R1 binds each Codex token to the app-server that holds its thread. The check the
 
 The Codex factory can run two app-servers at the same time: a new process for a new route while the old one still serves its members (`drivers/codex/factory.rs`, `server`) [code]. Each app-server has its own `PeerProcess`, and the cache key is the bound identity (section 7.1), so a proof of one app-server never counts for the other. When an app-server exits, each Codex member on it starts again with a new token (as today), so no slot keeps the old identity.
 
-The helper process `codex-code-mode-host` runs during a turn [drivers.md]. If it calls the bus itself, R1 refuses it (D9). L1 finds this before a release (section 11.2).
+The helper process `codex-code-mode-host` runs during a turn [drivers.md]. A nested call of a code-mode script goes through the same dispatch in the core of Codex as a direct call, and an MCP call opens its item in `mcp_tool_call.rs` (`docs/drivers.md`, "Code mode"). That makes a bus call from the helper process unlikely, but it does not prove it. If it calls the bus itself, R1 refuses it (D9). The turn group of S1 and L1 find this (section 11.2).
 
 ### 7.8 Replace and revoke
 
@@ -312,7 +321,7 @@ An external member has no process that the app started, so R1 cannot apply. The 
 - A failed remove (for example a sharing violation on Windows) logs a warning and does not fail the start. A failed start removes the folder, as today.
 - `--mcp-config` keeps the path in the arguments. The path names a file that no longer exists; that holds no secret.
 - The window is the whole start check: usually less than 1 s, at most the start limit of a slow start.
-- Condition: the CLI does not read the file again after its start. Spike S1 tests one case with no turn: an MCP reconnect (section 11.2, S1 case 3). A compaction and a change of the model need a turn and a login; L1 tests them. R2 is built only when both pass.
+- Condition: the CLI does not read the file again after its start. Spike S1 tests one case with no turn: an MCP reconnect (section 11.2, S1 case 3). A compaction needs a turn and a login; the turn group of S1 and L1 test it. R2 is built only when both pass.
 - What it still protects after R1: file copies of the data directory while an agent runs (a backup, a sync), and a future fault of the check. It does not change what an agent can do on the bus.
 
 ### 8.2 R3: loopback goes around a proxy
@@ -348,7 +357,7 @@ impl BusUrl {
 
 /// New (#431): the record of one started CLI process (section 7.2).
 #[derive(Debug)]
-pub struct PeerProcess { /* leader, OnceLock<ProcessIdentity> learned, AtomicBool sealed */ }
+pub struct PeerProcess { /* leader, Mutex<LearnState>: one state for the learned identity and the seal */ }
 
 impl PeerProcess {
     /// A process that `process/` started.
@@ -407,7 +416,7 @@ pub const BIND_WAIT: Duration = Duration::from_secs(2);
 /// New (#431): the longest time of one peer lookup.
 pub const LOOKUP_LIMIT: Duration = Duration::from_secs(1);
 /// New (#431): requests of one member in the peer steps at the same time.
-pub const MAX_PEER_PENDING: usize = 2;
+pub const MAX_PEER_PENDING: usize = 4;
 
 /// New (#431): the owner check of a connection. Production uses the OS
 /// (`process::platform::loopback_connection_owner`); tests give a fake.
@@ -431,18 +440,23 @@ impl BusServer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PeerRefusal { NotBound, Gone, OtherProcess, Unknown }
 
+/// New (#431): who the refused owner is. For the message only, never for access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusedOwner { InTree, Other }
+
 // bus_mcp/tokens.rs
 // `Entry` keeps `Arc<BusPeer>` next to the hash. `resolve` returns the
 // `MemberRef` and the slot. `issue` makes the slot and puts it in the `BusUrl`.
 ```
 
-`BusEvent::PeerRefused { member: MemberId, reason: PeerRefusal, before_seal: bool }` (new) goes to the supervisor manager through one bounded channel that `state.rs` makes; the bus uses `try_send` only. The supervisor uses it for the member error of section 7.5 (and later for the member warning). No new Tauri command and no new Tauri event: the member error uses the existing `member://changed` path. No migration.
+`BusEvent::PeerRefused { member: MemberId, reason: PeerRefusal, owner: RefusedOwner, before_seal: bool }` (new) goes to the supervisor manager through one bounded channel that `state.rs` makes; the bus uses `try_send` only. In v0.2.0 the supervisor writes one log line for it; the member warning of issue 8 can come later. No `PeerRefused` changes the state of a member (section 7.5). No new Tauri command and no new Tauri event: the member error of a failed start uses the existing path of `StartCheck` errors. No migration.
 
 ### 9.4 Drivers
 
 - `drivers/claude/driver.rs`: `Session::spawn` makes a `PeerProcess` from `child.control.identity()` and binds `cfg.bus_url.peer()` to it before its first `await`. The driver seals it after the `mcp_status` check passed. The #490 retry makes a new `PeerProcess` for the second process; the bind passes because the first leader is gone.
-- `drivers/codex/`: the server keeps one `PeerProcess` for its app-server; the driver binds each `BusUrl` to it before it writes `thread/start` or `thread/resume`, and seals it after the start check of the first thread.
-- Both: `NO_PROXY` and `no_proxy` in `extra_env` (R3), with one shared helper in `drivers/mod.rs` (new: `fn loopback_no_proxy(env: &AgentEnv) -> Vec<(String, String)>`; one entry on Windows, two elsewhere).
+- `drivers/codex/`: the server keeps one `PeerProcess` for its app-server; the driver binds each `BusUrl` to it before it writes `thread/start` or `thread/resume`, and seals it at the first start check that passes on that process.
+- Both: the `message` of `StartCheck::BusConnection` holds the cause and the next step of section 7.5.
+- Both: `NO_PROXY` and `no_proxy` in `extra_env` (R3; for Claude Code the agent launch builds `extra_env` in `drivers/claude/launch.rs`), with one shared helper in `drivers/mod.rs` (new: `fn loopback_no_proxy(env: &AgentEnv) -> Vec<(String, String)>`; one entry on Windows, two elsewhere).
 - `drivers/fake.rs`: binds `PeerProcess::own_process()` at `start` and `resume`, with the same `cfg` as that function.
 
 ### 9.5 Rules that change
@@ -464,19 +478,22 @@ The owner approves this text (O5). Each claim in it is no wider than section 6.3
 
 Add after the first point:
 
-> - (v0.2.0, #431) A token is usable only by one process: the CLI process that opens the bus connection of the member. That is the program that the app started, or one direct child of it that connected before the start check ended (a CLI that starts through a launcher). For Codex it is the app-server that holds the thread. The bus serves a request only when the OS shows that the client end of its loopback connection belongs to that process, and refuses it with `404` when it cannot tell. No setting turns this check off. A second process of a CLI that calls the bus for the same member is refused. `docs/design-agent-identity.md` gives the rule.
+> - (v0.2.0, #431) A token is usable only by one process: the CLI process that opens the bus connection of the member. That is the program that the app started, or one direct child of it that connected before the start check ended (a CLI that starts through a launcher). For Codex it is the app-server that holds the thread. The bus serves a request only when the OS shows that the client end of its loopback connection belongs to that process, and refuses it with `404` when it cannot tell. No setting turns this check off. A second process of a CLI that calls the bus for the same member is refused. `docs/design-agent-identity.md` gives the rule. (If the owner answers O9 with no: "This applies on macOS. On Windows and Linux the bus does not check the process yet (PRD 12).")
 
 Change the paragraph of `aichatrooms bus-proxy`: add "Such a proxy is a child of the CLI, so the check of the bus refuses it. It needs its own binding before it can be built."
 
 ### 10.2 PRD 12, replace "The member token is not private between agents"
 
 > - **The bus identity of an agent** (issue #431). Each agent runs as the OS user of the app. The token of a member is usable only by the CLI process that the app started for that member (PRD 9). A copy of the token in another process, also in a command of an agent, gives no access. A copy can still be read: the Claude launch file holds the token while the process runs; a Codex token is in no file of the app. What stays:
->   - A program of the same OS user that can read or change the memory of the CLI process of another member, or of the app, can act as that member. Windows permits this by default; Linux when the `ptrace` setting permits it; macOS refuses it for a program with the hardened runtime.
+>   - A program of the same OS user that can read or change the memory of the CLI process of another member, or of the app, can act as that member. Windows permits this by default; Linux when the `ptrace` setting permits it; macOS refuses it for a program with the hardened runtime, and for a program without it the developer tools access of the user decides.
 >   - An agent that can run a command with no sandbox can change the programs and the settings that the other agents start with, and the database of the app. That is each agent on Full auto, a command that the user accepted ("Allow once", "Always allow", each accepted command of Codex), a command that an allow rule in the user's own Claude settings permits, and an agent in a repository that the user trusts (its hooks load at the next start).
+>   - A Codex agent on Edit in worktree can write the temp folder. If a CLI loads code or settings from there at its start is not verified.
 >   - All Codex members of a route share one app-server process, so the check proves the process, not the thread.
 >   - An agent that can read the data directory can still read each transcript.
 >
->   So the moderator is a boundary for the bus against the other agents only for agents on Ask and Edit in worktree, in a repository that the user did not trust, with no allow rule in the user's Claude settings that permits a command. The Codex sandbox on Windows and each CLI on Linux are not verified.
+>   So the moderator is a boundary for the bus against the other agents only for agents on Ask and Edit in worktree, in a repository that the user did not trust, with no allow rule in the user's Claude settings that permits a command. It is not verified for a Codex agent on Edit in worktree (the temp folder), on Windows, or on Linux.
+>
+>   (If the owner answers O9 with no, the first sentence starts: "On macOS, the token of a member ...", and a last sentence says: "On Windows and Linux the bus does not check the process yet: there, an agent that can read the data directory can act as another member, as in v0.1.0.")
 
 In "The gate (M5)", change "and with the token of the moderator an agent could decide its own messages" to "and an agent that acts with all the rights of the user could act as the moderator (see "The bus identity of an agent" above)".
 
@@ -484,8 +501,9 @@ In "The gate (M5)", change "and with the token of the moderator an agent could d
 
 Replace the point about the bus identity with:
 
-> - The bus identity of an agent works only from the program that the app started for that agent. The moderator is a boundary between agents only for agents on Ask or Edit in worktree, in a repository that you did not trust, and with no allow rule in your Claude settings that permits a command. An agent on Full auto, a command that you allowed to run with no sandbox, or the hooks of a repository that you trust act with all the rights of your user account: they can change the programs and settings that the other agents start with, and so act as another agent, also as the moderator. All Codex agents share one Codex program. On Windows, each program of your account can also read the memory of another program of your account. This is not verified on Linux, or for the Codex sandbox on Windows (issue #431).
-> - If an agent does not start with the error "The app could not confirm that the bus connection comes from the CLI of this agent", install the native build of the CLI, or allow local connections of the app in your security software.
+> - The bus identity of an agent works only from the program that the app started for that agent. The moderator is a boundary between agents only for agents on Ask or Edit in worktree, in a repository that you did not trust, and with no allow rule in your Claude settings that permits a command. An agent on Full auto, a command that you allowed to run with no sandbox, or the hooks of a repository that you trust act with all the rights of your user account: they can change the programs and settings that the other agents start with, and so act as another agent, also as the moderator. All Codex agents share one Codex program. On Windows, each program of your account can also read the memory of another program of your account. This is not verified for a Codex agent on Edit in worktree (it can write the temp folder), on Windows, or on Linux (issue #431). (If the owner answers O9 with no: "On Windows and Linux the app does not check this yet: there, an agent that can read the app's data folder can act as another agent.")
+> - If an agent does not start with the error "The app could not confirm that the bus connection comes from the CLI of this agent", install the native build of the CLI, allow local connections of the app in your security software, or check the proxy setting of your system.
+> - A proxy setting of the system (macOS network settings, Windows Internet options, a PAC file) is not changed by the app. If it sends local connections to a proxy, the agents cannot reach the room.
 
 ### 10.4 `docs/drivers.md`
 
@@ -500,14 +518,16 @@ Bus (`bus_mcp/server.rs` tests, with a fake `PeerLookup`):
 - A bound token from the bound process: the tool runs.
 - A bound token from another process: `404`, no tool runs, the hub gets no command, the member slot is not taken, one warning, one `PeerRefused`.
 - A token with no bind: the request waits, and a bind in `BIND_WAIT` lets it run; no bind gives `404` after `BIND_WAIT` (tokio time).
-- `MAX_PEER_PENDING` + 1 requests of one member in the peer steps: the last gets `404` at once; the member slots stay free for proven connections.
+- `MAX_PEER_PENDING` + 1 requests of one member in the peer steps: the last one waits for a place; it passes when a place frees in `BIND_WAIT`, and gets `404` at `BIND_WAIT` from the start of step 3 when none frees (tokio time). The member slots stay free for proven connections.
 - An unknown token: `404` at once, with no wait and no lookup.
 - A lookup error and a lookup over `LOOKUP_LIMIT`: `404` (fail closed).
 - A bound process that is gone or reused (start time differs): `404`.
-- The learn step: before the seal, a connection of the leader or of a direct child passes and is learned; a connection of another process does not; after the learn, only the learned identity passes; after the seal with nothing learned, only the leader passes.
+- The learn step: before the seal, a connection of the leader or of a direct child passes and is learned; a connection of another process does not; after the learn, only the learned identity passes; after the seal with nothing learned, only the leader passes. Two learns of different owners at the same time: exactly one passes.
+- More than one candidate holds the socket: `404`.
+- `PeerRefused` carries `InTree` for a descendant of the bound identity and `Other` for another process; no `PeerRefused` changes the state of a member (a supervisor test with the moderator).
 - The cache: one lookup for each pair of connection and bound identity; a new bind on the same connection needs a new lookup; two app-servers (two `PeerProcess`) never share a proof.
 - A revoke, then a request on an open connection that was proven: `404`.
-- `bind` of a second process while the first leader is alive: refused, and the first holds; after the first leader is gone: accepted.
+- `bind` of a second process while the first leader is alive: refused, and the first holds; after the first leader is gone, or reused (the same pid with another start time): accepted.
 - The warning comes one time for each token. A full event channel drops `PeerRefused` and the request still gets its answer at once.
 - The property test of the bus connections (`docs/design.md`, section 5.1) keeps its rules with the peer check on.
 
@@ -521,7 +541,8 @@ Drivers (fake CLIs, as in `tests/claude_driver.rs` and `tests/codex_driver.rs`):
 
 - Claude: the slot is bound to the identity of the started child before the first control request, and sealed after the start check.
 - Claude, #490: a fake CLI that refuses `--thinking-display` and exits. The second start binds a new `PeerProcess`; the bind is accepted, the agent starts, and the slot holds the second leader.
-- Codex: each slot is bound to the app-server `PeerProcess` before the `thread/start` line is written (order test on the fake server); the seal comes after the first start check.
+- Codex: each slot is bound to the app-server `PeerProcess` before the `thread/start` line is written (order test on the fake server); the seal comes at the first start check that passes; a failed first start check does not seal.
+- Both: the `message` of `StartCheck::BusConnection` holds the cause and the next step of section 7.5.
 - R3: `extra_env` holds `NO_PROXY` and `no_proxy` with the same value: the union of the user's two values and the two loopback names, each one time; one variable on Windows.
 
 Architecture (`tests/architecture.rs`):
@@ -535,67 +556,121 @@ Scenario (`tests/m5_scenario.rs`, owned by issue 4): the bus starts with `start_
 
 **S1: the bus connection of each CLI (no turn, no login).** Issue 1. A live test file `live_identity.rs` (new). It starts the real CLI through `process/` with a throwaway home folder, cache folder, `CLAUDE_CONFIG_DIR` and `CODEX_HOME` for each case (with no login a Claude process still answers control requests, and a Codex thread starts and serves `mcpServer/tool/call` [drivers.md]), and a real bus with the peer check in record mode (the test records the owner of each connection and refuses nothing). It spends no turn. Cases:
 
-1. The owner of each start connection is the leader or a direct child of it (Claude Code, Codex), and which one.
-2. Codex: one `mcpServer/tool/call` of `members` with no turn: the owner of that connection.
+1. Claude: the owner of each start connection, and of the connection after the reconnect of case 3.
+2. Codex: two threads on one app-server, and one `mcpServer/tool/call` of `members` for each thread with no turn: the owner of each connection.
 3. Claude: remove `mcp.json` after `mcp_status` shows `connected`, then make the CLI connect again (the control request `mcp_reconnect` when the CLI has it, else a bus that refuses one request). Record if it connects with no file.
 4. After each case, search the throwaway folders for the token text. Record only "found" or "not found" and the kind of file.
 5. With `HTTP_PROXY` and `http_proxy` set to a local test listener and no `NO_PROXY`: record if the CLI sends the bus request to the listener. Then the same with the R3 value.
-6. An npm install of each CLI, when the owner gives one (`AICHATROOMS_LIVE_NPM_CLAUDE`, `AICHATROOMS_LIVE_NPM_CODEX`): cases 1 and 2 again.
+6. An npm install of each CLI, when the owner gives one (`AICHATROOMS_LIVE_NPM_CLAUDE`, `AICHATROOMS_LIVE_NPM_CODEX`): cases 1 and 2 again. A version manager that starts Node through a shim can add one more level (a grandchild) [not tested]; record it.
+7. The largest number of parallel new connections of each CLI at its start (input for `MAX_PEER_PENDING`).
 
-The macOS run uses the lookup of issue 2 when it is merged, else `lsof` with no admin right (only "leader", "child" or "other" goes to the result). The Windows run (cases 1, 2, 4, 5 and 6) uses the lookup of issue 2 only. No Linux run.
+**Pass criterion of S1.** For each CLI process, each recorded connection has one and the same owner, and that owner is the leader or a direct child of it. For Codex this holds over both threads and their tool calls; for Claude over the start connections and the reconnect. R1 learns one process, so a CLI with two owners fails S1 even when each owner is a direct child.
 
-The result can stop the build cheaply: if case 1 or 2 shows an owner that is neither the leader nor a direct child, R1 as designed cannot ship for that CLI, and the owner decides before any product issue starts.
+**S1-T: the turn cases, in record mode (about 3 real turns and 1 compaction step).** Issue 1, a second group, before any product issue. The same record mode, with the real login (the test does not read or change the login: it uses the user's own CLI folders, as the other live tests do, and searches only its own throwaway folders):
 
-**L1: the tool calls of a real turn (about 4 real turns).** After issue 4 merges. A room with one Claude agent and one Codex agent on Edit in worktree, and the real moderators of `live_m5`:
+1. A Claude agent starts a subagent that calls `members` (1 turn).
+2. A Codex agent calls `members` in a turn (1 turn).
+3. A Claude agent calls `members` after a compaction (1 turn and 1 compaction step).
+
+Pass: the same criterion as S1, with these connections added. This moves the turn cases before the build, so a CLI feature that calls the bus from a second process stops the build before any product code.
+
+The macOS run uses `lsof` with no admin right (only "leader", "child", "grandchild" or "other" goes to the result). The Windows run (cases 1, 2, 4, 5, 6 and 7, issue 1b) uses the lookup of issue 2 only. No Linux run.
+
+**What S1 can stop.** If a case shows two owners for one CLI process, or an owner that is neither the leader nor a direct child, R1 as designed cannot ship for that CLI. No product issue starts until the owner decides. The options then: drop R1 for that CLI, learn a second process (a new design round), or one app-server for each member (Codex only; against PRD 2, D11).
+
+**L1: the tool calls of a real turn, with the check on (about 4 real turns and 1 compaction step, cap 5 turns).** After issue 4 merges. A room with one Claude agent and one Codex agent on Edit in worktree, and the real moderators of `live_m5`. The moderator turns count in the cap.
 
 1. The Claude agent calls `members` (1 turn).
 2. The Claude agent starts a subagent that calls `members` (1 turn).
 3. The Codex agent calls `members` (1 turn).
-4. A compaction of the Claude agent, then one more bus call (1 turn; also the second condition of R2).
+4. A compaction of the Claude agent (1 compaction step), then one more bus call (1 turn; also the second condition of R2).
 
-Pass: each bus call passes the check (no `PeerRefused`), and the result names the owner of each connection (leader or learned child).
+Pass: each bus call passes the check (no `PeerRefused`), and the result names the owner of each connection.
 
 **L2: one run of the default groups of `live_m5`** after issue 4 merges (`allow`, `refuse`, `replace`, `export`: 14 planned real turns, cap 16). Pass: as today, with no `PeerRefused`.
 
-**Release condition (O4).** L1 and L2 pass on macOS before the release PR of v0.2.0 into `main`. Cost: about 4 + 14 real turns (cap 4 + 16). On Windows the owner checks one Claude agent and one Codex agent by hand at the install step of the release (each agent answers in a room), and the result goes to `docs/windows.md`.
+**Release condition (O4).** L1 and L2 pass on macOS before the release PR of v0.2.0 into `main`. Cost: about 4 + 14 real turns and 1 compaction step (cap 5 + 16 turns). If L1 or L2 shows a refusal of a real CLI after issue 4 merged, the release holds R1: revert issue 4 on `develop` before the release PR (there is no switch, O6), and the owner decides the next step. On Windows (when O9 is yes) the owner checks one Claude agent and one Codex agent by hand at the install step of the release (each agent answers in a room); if that fails, the release does not ship R1 on Windows (revert the Windows part, or hold the release; the owner decides).
 
 No live check tries to take an identity. The refusal path is proven by the unit tests with a fake lookup and by the platform tests.
 
 ## 12. Windows and Linux
 
-- **Windows:** the lookup uses `GetExtendedTcpTable` with a handle of each candidate (section 7.3). Memory of another process of the same account is readable by default, also of the app, so limit 6.3 point 1 is wider there, and the README says so. A CLI from npm starts as `node.exe` with a script (`docs/windows.md`, "The environment and the CLI discovery"; `platform::program_command`) [code]. For Codex the native program is then a child of `node.exe` [vendor], and the learn step of section 7.2 binds it. S1 case 6 on Windows checks this. Security software can send loopback connections through its own process; then the bus refuses, and the member error of section 7.5 tells the user. A later issue records such products. `docs/windows.md`, "Not verified on Windows", gets two lines: "The owner of the bus connection of each CLI, also with an npm install (S1 of #431)" and "The Codex sandbox and the bus identity (#431)".
-- **Linux:** the lookup reads `/proc` (no `unsafe`), and needs a CLI process that the same user can inspect (dumpable). The `ptrace` setting of the distribution decides limit 6.3 point 1. An AppImage changes nothing: the lookup reads the sockets of the CLI process, which the core starts through `process/`. A later issue checks each CLI version on Linux. `docs/design-m4.md`, section 11.5, "Not verified on Linux", gets one line for S1.
+- **Windows** (R1 only when the owner answers O9 with yes): the lookup uses `GetExtendedTcpTable` with a handle of each candidate (section 7.3). Memory of another process of the same account is readable by default, also of the app, so limit 6.3 point 1 is wider there, and the README says so. A CLI from npm starts as `node.exe` with a script (`docs/windows.md`, "The environment and the CLI discovery"; `platform::program_command`) [code]. For Codex the native program is then a child of `node.exe` [vendor], and the learn step of section 7.2 binds it. S1 case 6 on Windows checks this. Security software can send loopback connections through its own process; then the bus refuses, and the member error of section 7.5 tells the user. A later issue records such products. `docs/windows.md`, "Not verified on Windows", gets two lines: "The owner of the bus connection of each CLI, also with an npm install (S1 of #431)" and "The Codex sandbox and the bus identity (#431)".
+- **Linux** (R1 only when the owner answers O9 with yes): the lookup reads `/proc` (no `unsafe`), and needs a CLI process that the same user can inspect (dumpable). The `ptrace` setting of the distribution decides limit 6.3 point 1. An AppImage changes nothing: the lookup reads the sockets of the CLI process, which the core starts through `process/`. A later issue checks each CLI version on Linux. `docs/design-m4.md`, section 11.5, "Not verified on Linux", gets one line for S1.
 - **macOS:** the lookup reads the descriptors of the candidates with `libproc` calls. The review probe showed that this works for a test program with the hardened runtime and with a refused debugger [review probe]. S1 confirms it for the real CLIs.
 
 ## 13. Decisions for the owner
 
-Each decision can be answered with yes or no.
+Each question can be answered with yes or no. "No answer" for each question: nothing of #431 is built and no live step runs until the owner answers O1 and O2.
 
-| # | Question | Recommendation | With no answer |
-| --- | --- | --- | --- |
-| O1 | Build R1 for v0.2.0: a token works only from the CLI process that the app started for that member, and the bus refuses when it cannot tell? | Yes, after S1 passed | Only S1 (issue 1) runs. No product issue of #431 starts, and v0.2.0 ships with the limit of today |
-| O2 | Run spike S1 on macOS now (no turn, no login, throwaway folders), and on Windows at your machine when you can? | Yes | Nothing of #431 is built |
-| O3 | For a CLI that starts through a launcher (an npm install), bind the one direct child that connects before the start check ends, and refuse each other case with a clear error that names the cause? | Yes | Built as written |
-| O4 | Make L1 (about 4 real turns) and one run of the default groups of `live_m5` (14 planned, cap 16) on macOS a condition of the v0.2.0 release, after R1 is built? | Yes | The release waits for the two runs |
-| O5 | Accept the qualified text of section 10 for the PRD and the README (the moderator is a boundary only on Ask and Edit in worktree, in a repository that you did not trust, with no allow rule in your Claude settings that permits a command; not verified on Linux or for the Codex sandbox on Windows)? | Yes | Section 10 is applied as written |
-| O6 | No setting, switch or variable turns R1 off? | Yes | No switch is built |
-| O7 | Set `NO_PROXY` and `no_proxy` of each agent to the union of your two values plus `127.0.0.1` and `localhost` (the commands of the agent see it too)? | Yes | Built as written, together with R1 |
-| O8 | Let R2 (remove the Claude launch file after the start) wait for a release after v0.2.0? It adds little after R1: it keeps the token out of backups and syncs of the data folder | Yes, let it wait | R2 waits |
+**O1. Do you want the app to stop other agents from using an agent's bus identity, in v0.2.0?**
+The rule (R1): a token works only from the CLI process that the app started for that member; the bus refuses when it cannot tell, and no setting turns this off.
+- Recommendation: yes, after S1 passed.
+- Yes builds: issues 2 to 6 after S1 passed, on the systems of O9.
+- No builds: nothing of R1. v0.2.0 keeps the limit of v0.1.0, and the README says so.
 
-Considered and not asked: the options of O3 that are not recommended.
+**O2. May I run the spike S1 now?**
+On macOS: real CLIs, no turn and no login for the first group; about 3 real turns and 1 compaction step for the turn group (S1-T); throwaway folders. Later on Windows at your machine (issue 1b).
+- Recommendation: yes.
+- Yes builds: issue 1 and its runs. Its result can stop the build before any product code.
+- No builds: nothing of #431; R1 is not built with no evidence.
+
+**O3. A CLI installed through npm starts through a small launcher program. Should the app accept the one program that the launcher starts directly, if it connects before the agent's first turn?**
+Each other case is refused with a clear error that names the cause.
+- Recommendation: yes.
+- Yes builds: the learn step of section 7.2 (option (b) below).
+- No builds: option (c): the app refuses each launcher install with a clear error; such users must install the native build of the CLI.
+
+**O4. Should two live runs on macOS be a condition of the v0.2.0 release, after R1 is built?**
+L1: about 4 real turns and 1 compaction step. L2: the default groups of `live_m5`, 14 planned turns (cap 16).
+- Recommendation: yes.
+- Yes builds: issue 6 is a release condition. A refusal in a run means a revert of R1 before the release.
+- No builds: R1 does not ship in v0.2.0. With no switch (O6), R1 must not ship with no proof from real turns; it waits for a release that has the runs.
+
+**O5. Do you accept the qualified limit text for the PRD and the README (section 10)?**
+It says that the moderator is a boundary between agents only on Ask and Edit in worktree, in a repository that you did not trust, with no allow rule in your Claude settings that permits a command, and that it is not verified for a Codex agent on Edit in worktree (the temp folder), on Windows or on Linux.
+- Recommendation: yes.
+- Yes builds: issue 5 applies section 10 as written.
+- No builds: issue 5 waits for your changes to the text; nothing of R1 ships without a limit text.
+
+**O6. Should there be no setting, switch or variable that turns R1 off?**
+- Recommendation: yes.
+- Yes builds: no switch. A refusal of a real CLI is fixed in the code or by a revert.
+- No builds: a hidden setting that turns the check off, with its own design round (what it shows, who can set it, and that an agent cannot set it).
+
+**O7. Should each agent get `127.0.0.1` and `localhost` added to its proxy exceptions (`NO_PROXY` and `no_proxy`, both set to the union of your two values)?**
+The agent's commands see the same values.
+- Recommendation: yes.
+- Yes builds: R3 in issue 4, together with R1.
+- No builds: no change of the proxy variables. Then R1 refuses each agent of a user whose CLI sends local requests to a local proxy, and today such a proxy can see the token; the README names it.
+
+**O8. May the removal of the Claude launch file after the start (R2) wait for a release after v0.2.0?**
+After R1 it only keeps the token out of backups and syncs of the data folder.
+- Recommendation: yes, let it wait.
+- Yes builds: nothing now; issue 7 later.
+- No builds: issue 7 in v0.2.0, after S1 case 3 and L1 step 4 show that the CLI does not read the file again.
+
+**O9. Should R1 ship on Windows and Linux in v0.2.0, with no run of a real CLI there?**
+R1 fails closed and has no switch. On Windows only issue 1b (at your machine) and the check by hand at install exist; on Linux no run exists, and the check needs a CLI that the user can inspect.
+- Recommendation: no. The risk of a yes: a lookup that fails for a real CLI on a system with no run stops each agent there, and the user has no switch to recover. The cost of a no: Windows and Linux keep the limit of v0.1.0 for one more release, and the text says so.
+- Yes builds: R1 on each system, with the Windows check at install as the only proof there.
+- No builds: R1 only on macOS in v0.2.0 (a rule of the build for each system, not a setting). Windows and Linux keep the v0.1.0 behaviour and the limit text. Windows gets R1 in a later release when issue 1b and the install check passed; Linux when a run exists.
+
+### The launcher options of O3
 
 | Launcher option | Cost | What stays open | What the user sees |
 | --- | --- | --- | --- |
 | (a) The app finds the real program in the npm package and starts it directly | Medium: provider-specific knowledge of the package layout in `drivers/` or `providers.json`, for each CLI and each system; the variables that the launcher sets are lost | A new package layout breaks the start until the app follows; the app runs a program that the user did not name | The agent works; after a CLI update it can fail to start with a "CLI not found" error |
-| (b) Bind the one direct child that connects before the start check ends (recommended) | Medium: the learn step and the seal (section 7.2) | A launcher that starts the real program as a grandchild, or that starts it again later, is refused | The agent works; a refused case shows the error of section 7.5 |
-| (c) Refuse each launcher install with a clear error | Small | Each npm install of Codex on Windows, and on Unix with an older Node, does not work | The agent does not start; the error names the cause and says to install the native build |
+| (b) Accept the one direct child that connects before the seal (recommended, O3 yes) | Medium: the learn step and the seal (section 7.2) | A launcher that starts the real program as a grandchild (for example through a version manager shim, not tested), or that starts it again later, is refused. A hook or helper of the CLI that connects first makes the start fail (section 7.2) | The agent works; a refused case shows the error of section 7.5 |
+| (c) Refuse each launcher install with a clear error (O3 no) | Small | Each npm install of Codex on Windows, and on Unix with an older Node, does not work | The agent does not start; the error names the cause and says to install the native build |
 
 ## 14. Not verified
 
 Each item is [not tested] in this project. The issues name the test or the spike that closes it.
 
-- Which process opens each bus connection of each real CLI: the start (S1), a Codex tool call with no turn (S1), a tool call in a turn, a Claude subagent, the Codex helper `codex-code-mode-host` (L1).
-- The same with an npm install, and on Windows (S1 case 6, owner step).
+- Which process opens each bus connection of each real CLI, and that it is one and the same process: the start (S1), a Codex tool call with no turn and two threads (S1), a tool call in a turn, a Claude subagent, a call after a compaction (S1-T, L1), the Codex helper `codex-code-mode-host` (S1-T, L1).
+- The largest number of parallel new connections of each CLI at its start (S1 case 7).
+- The same with an npm install, with a version manager shim, and on Windows (S1 case 6, issue 1b).
 - Claude Code does not read the MCP configuration file again after its start: at a reconnect (S1), at a compaction (L1).
 - A CLI writes the bus URL to a file of its own folders (S1 case 4).
 - A CLI sends a loopback request through a proxy of `HTTP_PROXY` (S1 case 5). A proxy setting of the system is not tested.
@@ -610,4 +685,4 @@ Each item is [not tested] in this project. The issues name the test or the spike
 
 ## 15. Issues
 
-`docs/design-agent-identity-issues.md` has the issues, with the files that each one owns. The order: S1 first (no product code, no turn), then the platform lookup and the bind slot, then the bus check with the drivers and R3, then the text, then the live checks of the release. R2 and the member warning are marked "can wait".
+`docs/design-agent-identity-issues.md` has the issues, with the files that each one owns. The order: S1 and its turn group S1-T first (no product code), then the platform lookup and the bind slot, then the bus check with the drivers and R3, then the text, then the live checks of the release. R2, the member warning and the later points of the lookup are marked "can wait".
