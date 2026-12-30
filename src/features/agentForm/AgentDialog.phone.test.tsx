@@ -42,7 +42,10 @@ const AGENT: NewAgent = {
   compactThreshold: 75,
 };
 
-function Harness(props: { onSubmit: () => Promise<void>; rules?: RulesApi | undefined }): JSX.Element {
+function Harness(props: {
+  onSubmit: () => Promise<void>;
+  rules?: RulesApi | undefined;
+}): JSX.Element {
   const mode = props.rules === undefined ? "add" : "edit";
   const [open, setOpen] = useState(false);
   const [value, setValue] = useState(AGENT);
