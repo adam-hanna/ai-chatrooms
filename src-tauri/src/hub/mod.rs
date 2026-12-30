@@ -93,6 +93,15 @@ pub enum HubCommand {
         action: RoomAction,
         reply: Reply<RoomSummary>,
     },
+    /// Issue #500 (`docs/design-m3.md`, section 19.3): the room switch
+    /// "Full auto for every agent". `expected` is the value that the form
+    /// of the caller loaded.
+    SetRoomFullAuto {
+        room: RoomId,
+        on: bool,
+        expected: bool,
+        reply: Reply<RoomSummary>,
+    },
     AddMember {
         room: RoomId,
         member: NewMember,
@@ -596,6 +605,13 @@ pub enum HubError {
         "you used {MAX_CONTROLS_PER_ROOM_HOUR} control actions in this room in the last hour; ask the human"
     )]
     RoomControlLimit,
+    // Issue #500 (`docs/design-m3.md`, section 19.3; `docs/design-phone.md`,
+    // section 11.2).
+    /// The stored value differs from the value that the form of the caller
+    /// loaded. The hub wrote nothing. The command gives the error kind
+    /// `conflict`.
+    #[error("This changed in the meantime. Look at the new values and try again.")]
+    Changed,
 }
 
 /// The handle of the hub task. Clones send to the same task.
@@ -726,6 +742,29 @@ impl HubHandle {
     ) -> Result<RoomSummary, HubError> {
         self.request(|reply| HubCommand::UpdateRoom { room, patch, reply })
             .await
+    }
+
+    /// Issue #500 (`docs/design-m3.md`, section 19.3): turns the room switch
+    /// "Full auto for every agent" on or off. `expected` is the value that
+    /// the form of the caller loaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HubError`]: [`HubError::Changed`] when the stored value
+    /// is not `expected`.
+    pub async fn set_room_full_auto(
+        &self,
+        room: RoomId,
+        on: bool,
+        expected: bool,
+    ) -> Result<RoomSummary, HubError> {
+        self.request(|reply| HubCommand::SetRoomFullAuto {
+            room,
+            on,
+            expected,
+            reply,
+        })
+        .await
     }
 
     /// Pauses, resumes, closes or reopens a room.
@@ -1154,6 +1193,8 @@ mod tests {
         let (hub, mut rx) = HubHandle::channel(8);
         let snapshot = RoomSnapshot {
             room: RoomSummary {
+                full_auto_ending: false,
+                full_auto: false,
                 id: RoomId::from("r"),
                 name: "n".into(),
                 brief: String::new(),
@@ -1210,6 +1251,7 @@ mod tests {
             seen
         });
         let spec = NewRoom {
+            full_auto: false,
             name: "n".into(),
             brief: String::new(),
             repo_path: "/repo".into(),

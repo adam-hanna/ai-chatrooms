@@ -59,4 +59,11 @@ adopted: boolean,
  * M5: the bytes of its prompt, for the size line of the dialog
  * (`docs/design-m5.md`, section 6.3).
  */
-promptBytes: number, };
+promptBytes: number, 
+/**
+ * Issue #500 (`docs/design-m3.md`, section 19.4): the preset of the
+ * process of the agent now (`MemberStatus::process_preset`). The UI
+ * shows Full auto while the process still has it, also after the
+ * effective preset changed. `None`: no process that can run a turn.
+ */
+processPreset: PermissionPreset | null, };

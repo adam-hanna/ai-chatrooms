@@ -1066,6 +1066,7 @@ impl Harness {
         };
         edit_settings(&mut settings);
         let spec = NewRoom {
+            full_auto: false,
             name: format!("room-{}", uuid_like()),
             brief: "the brief of the room".to_owned(),
             repo_path: self.repo.to_string_lossy().into_owned(),

@@ -156,6 +156,12 @@ pub fn answer_approval_is_risky(args: &Value) -> bool {
 /// `create_room`: an agent of the room has the preset Full auto. The
 /// moderator is always on Ask. #500 adds its switch to this function.
 pub fn create_room_is_risky(args: &Value) -> bool {
+    // The room switch "Full auto for every agent" (#500). Absent means off,
+    // as the serde default of `NewRoom.full_auto`.
+    let switch = args.pointer("/spec/fullAuto");
+    if !matches!(switch, None | Some(Value::Bool(false))) {
+        return true;
+    }
     match args.pointer("/spec/agents").and_then(Value::as_array) {
         Some(agents) => agents
             .iter()
@@ -194,6 +200,12 @@ pub fn set_provider_settings_is_risky(args: &Value) -> bool {
 /// `set_repo_trust`: it sets "trusted".
 pub fn set_repo_trust_is_risky(args: &Value) -> bool {
     not_false(args.get("trusted"))
+}
+
+/// `set_room_full_auto` (#500): it turns the room switch "Full auto for every
+/// agent" on.
+pub fn set_room_full_auto_is_risky(args: &Value) -> bool {
+    not_false(args.get("on"))
 }
 
 // ---------------------------------------------------------------------------
@@ -431,6 +443,11 @@ pub const COMMANDS: &[CommandRule] = &[
     ),
     silent("set_room_defaults", DATA_EVENT_IN_0_2, Confirm::Never),
     change(
+        "set_room_full_auto",
+        &[MEMBER_CHANGED, ROOM_CHANGED, ROOM_EVENT],
+        Confirm::When(set_room_full_auto_is_risky),
+    ),
+    change(
         "set_room_state",
         &[MEMBER_CHANGED, ROOM_CHANGED, ROOM_EVENT],
         Confirm::Never,
@@ -553,6 +570,7 @@ macro_rules! with_phone_commands {
             set_provider_settings,
             set_repo_trust,
             set_room_defaults,
+            set_room_full_auto,
             set_room_state,
             start_fresh,
             stop_turn,
@@ -653,6 +671,10 @@ mod tests {
         assert!(create_room_is_risky(&room(&["ask", "full_auto"])));
         assert!(!create_room_is_risky(&room(&[])));
         assert!(create_room_is_risky(&json!({ "spec": {} })));
+        let with_switch = |on: Value| json!({ "spec": { "agents": [], "fullAuto": on } });
+        assert!(create_room_is_risky(&with_switch(json!(true))));
+        assert!(!create_room_is_risky(&with_switch(json!(false))));
+        assert!(create_room_is_risky(&with_switch(json!("on"))));
 
         assert!(edit_member_is_risky(
             &json!({ "settings": { "permissionPreset": "full_auto" } })
@@ -684,6 +706,11 @@ mod tests {
             &json!({ "provider": "p", "on": false })
         ));
         assert!(set_api_key_fallback_is_risky(&json!({ "provider": "p" })));
+
+        let switch = |on: bool| json!({ "roomId": "r", "on": on, "expected": !on });
+        assert!(set_room_full_auto_is_risky(&switch(true)));
+        assert!(!set_room_full_auto_is_risky(&switch(false)));
+        assert!(set_room_full_auto_is_risky(&json!({ "roomId": "r" })));
 
         let keys =
             |a: bool, b: bool| json!({ "settings": { "apiKeyFallback": { "a": a, "b": b } } });

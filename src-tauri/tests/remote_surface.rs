@@ -296,8 +296,16 @@ fn each_confirm_rule_reads_the_json_of_the_real_types() {
             settings: RoomSettings::default(),
             agents: vec![agent(Ask), agent(preset)],
             moderator: None,
+            full_auto: false,
         };
         assert_eq!(risky("create_room", &json!({ "spec": room })), expected);
+        // The room switch of #500 alone asks, also with agents on Ask.
+        let switched = NewRoom {
+            agents: vec![agent(Ask)],
+            full_auto: true,
+            ..room.clone()
+        };
+        assert!(risky("create_room", &json!({ "spec": switched })));
 
         let settings = AgentSettings {
             permission_preset: preset,

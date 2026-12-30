@@ -36,6 +36,8 @@ export type EditAgentProps = {
   providers: ProviderStatus[];
   repo: RepoInfo | null;
   roomHasModerator: boolean;
+  /** #500: the room switch "Full auto for every agent" is on. */
+  roomFullAuto?: boolean | undefined;
   listModels: (provider: string, refresh: boolean) => Promise<ModelOptions>;
   defaults: AgentDefaults | undefined;
   rules: RulesApi | undefined;
@@ -218,6 +220,7 @@ function EditForm(props: EditAgentProps & { prompt: string }): JSX.Element {
         providers: props.providers,
         repo: props.repo,
         roomHasModerator: props.roomHasModerator,
+        roomFullAuto: props.roomFullAuto,
         listModels: props.listModels,
         onChange: change,
         takenNames: taken,

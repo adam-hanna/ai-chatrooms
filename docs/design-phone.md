@@ -197,7 +197,7 @@ pub const PHONE_COMMANDS: &[&str] = with_phone_commands!(names);
 // One pub fn for each `Confirm::When`, so that the phone Rust and the bridge use
 // the same one: add_member_is_risky, answer_approval_is_risky, create_room_is_risky,
 // edit_member_is_risky, set_agent_defaults_is_risky, set_api_key_fallback_is_risky,
-// set_provider_settings_is_risky, set_repo_trust_is_risky.
+// set_provider_settings_is_risky, set_repo_trust_is_risky, set_room_full_auto_is_risky.
 ```
 
 The tests that force a decision (`src-tauri/tests/remote_surface.rs`):
@@ -210,9 +210,9 @@ The tests that force a decision (`src-tauri/tests/remote_surface.rs`):
 
 Issue 0.1 adds two more tests to the file: the snapshot of section 7.5, and a test that calls each `Confirm::When` function with the JSON of the real Rust types (`NewMember`, `NewRoom`, `AgentSettings`, `AgentDefaults`, `ApprovalAnswer`, `ProviderSettings`), so that a renamed field fails a test and does not make each call risky in silence.
 
-### 5.2 The commands of today (72)
+### 5.2 The commands of today (73)
 
-The design was written at commit `68c3055` with 61 commands. Issue 0.1 found 72 on `develop`: `send_open_part` (#493) and the 10 commands of the updater (#485, issue U1). `src-tauri/remote/src/surface.rs` holds the rules; this section explains them.
+The design was written at commit `68c3055` with 61 commands. Issue 0.1 found 73 on `develop`: `send_open_part` (#493), the 10 commands of the updater (#485, issue U1) and `set_room_full_auto` (#500, PR #516). `src-tauri/remote/src/surface.rs` holds the rules; this section explains them.
 
 "Data" in the column "Tells" is the new event of section 11.1. The column lists each event that the command can send for a change, also one that it sends only in some cases or after the answer. Issue 0.1 checked it against the code; the corrections are in the notes below the table.
 
@@ -220,7 +220,7 @@ The design was written at commit `68c3055` with 61 commands. Issue 0.1 found 72 
 
 `send_open_part` (#493) asks the actor of a member to send its open text as one `member://activity`. It changes no state, so it is a read.
 
-**Changes (29), all allowed:**
+**Changes (30), all allowed:**
 
 | Command | Tells | Asks again on the phone (section 16) |
 | --- | --- | --- |
@@ -249,10 +249,11 @@ The design was written at commit `68c3055` with 61 commands. Issue 0.1 found 72 
 | `set_provider_settings` | `providers://changed`, Data (`providers`) | When a key is on in the new settings: the phone does not know the stored settings, so each save with a key on asks |
 | `set_repo_trust` | Data (`repo_trust`) | When it sets "trusted" |
 | `set_room_defaults` | Data (`room_defaults`) | No |
+| `set_room_full_auto` | `room://changed`, `room://event`, `member://changed` (each agent, when its new preset applies) | When it turns the switch on. It carries the value that the form loaded (`expected`, section 11.2; #500, `docs/design-m3.md`, section 19.3) |
 | `set_room_state` | `room://changed`, `room://event`; `member://changed` at a reopen | No |
 | `start_fresh` | `member://changed`, `room://event` | No (the dialog of today) |
 | `stop_turn` | `member://changed` (when the turn ends, after the answer), `approval://changed` (each open request) | No |
-| `update_room` | `room://changed`, `room://event` | No. When #500 puts its switch here: when it turns the switch on |
+| `update_room` | `room://changed`, `room://event` | No. The switch of #500 has its own command, `set_room_full_auto` |
 
 The corrections of issue 0.1 against the code: `add_member`, `answer_close`, `compact_member`, `continue_message`, `edit_member`, `remove_member`, `restart_member`, `set_moderator`, `set_room_state`, `start_fresh` and `update_room` also send `room://event`. `answer_approval`, `continue_message`, `decide_message` and `post_message` also send `member://changed`. `remove_member`, `set_moderator` and `add_member` (summary catch-up) also send `message://appended`. `stop_turn` sends no `member://changed` before its answer: the event comes when the stopped turn ends. An edit, a patch or a read mark that changes nothing sends no event. `retry_member` sends its event after the answer.
 
@@ -290,7 +291,7 @@ The events of `data://changed` do not exist before issue 0.2. Until then, the en
 | `list_folders` | Allowed, a read (section 15) |
 | The commands of the in-app update (#485) | Only at the computer: a check, an install and a restart. After an update, the OS can ask a question at the computer (section 9.5), and nobody is there to answer. U1 merged first; issue 0.1 wrote the entries of its 10 commands (section 5.2) |
 | The wide rule of #499 | No new command is expected: the choice is a part of the answer in `answer_approval` (section 16.2) |
-| The switch of #500 | Allowed. The phone asks again when it turns the switch on, not when it turns it off (section 16.3). The issue #500 chooses the command |
+| The switch of #500 | Allowed. The phone asks again when it turns the switch on, not when it turns it off (section 16.3). The command is `set_room_full_auto` (#500, `docs/design-m3.md`, section 19.3) |
 
 No command answers a pairing question (section 8.2).
 
@@ -665,7 +666,7 @@ The command sends it after its write. It holds no value: a screen that shows the
 ### 11.2 The rules
 
 - The last write wins, as today with one window, with one exception: the permission preset.
-- **The preset is compared before the write** (decided by the owner on 29 December 2026: the fix of the review of PR #502 is accepted). `edit_member` and `set_agent_defaults` write the whole `AgentSettings` and `AgentDefaults`, the preset too. So a form that was open while another screen changed the preset could write the old preset back, also Full auto. Thus each of these two commands gets an argument with the preset that the form loaded (`expectedPreset`, for `set_agent_defaults` also for each role). The core compares it with the stored preset in the same write. When they differ, the core writes nothing and gives the new error kind `conflict` with "This changed on another device. Look at the new values and save again." The switch of #500 has the same rule (section 16.3). This also holds for two forms on the desktop alone: for example the switch of #500 turns off while the edit form of an agent is open. Issue 1.3 owns this rule, in the core and in the UI.
+- **The preset is compared before the write** (decided by the owner on 29 December 2026: the fix of the review of PR #502 is accepted). `edit_member` and `set_agent_defaults` write the whole `AgentSettings` and `AgentDefaults`, the preset too. So a form that was open while another screen changed the preset could write the old preset back, also Full auto. Thus each of these two commands gets an argument with the preset that the form loaded (`expectedPreset`, for `set_agent_defaults` also for each role). The core compares it with the stored preset in the same write. When they differ, the core writes nothing and gives the new error kind `conflict` with "This changed in the meantime. Look at the new values and try again." (the review of PR #516 changed the text of "This changed on another device. Look at the new values and save again.", because the conflict also comes on one desktop with no phone) The switch of #500 has the same rule (section 16.3). This also holds for two forms on the desktop alone: for example the switch of #500 turns off while the edit form of an agent is open. Issue 1.3 owns this rule, in the core and in the UI.
 - A page that shows a value reads it again at its event and at `core://resync`.
 - A form that the user changed keeps the text of the user. It shows "This changed on another device." with "Use the new values". A save writes only what the form writes today.
 - An approval, a decision and a question of a closed room are decided one time by the core. The second screen gets the error of today and shows the result.

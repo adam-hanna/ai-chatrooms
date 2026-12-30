@@ -99,6 +99,7 @@ async fn live_thinking_each_cli_gives_a_thinking_row() {
     .unwrap();
     let _guard = ChildGuard(Arc::clone(core.processes().unwrap()));
     let spec = NewRoom {
+        full_auto: false,
         name: "live".to_owned(),
         brief: "Answer one question.".to_owned(),
         repo_path: repo.path().to_string_lossy().into_owned(),

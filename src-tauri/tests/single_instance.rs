@@ -102,6 +102,7 @@ async fn a_second_core_on_the_same_directory_changes_nothing_of_the_first() {
     let snapshot = core
         .hub()
         .create_room(NewRoom {
+            full_auto: false,
             name: "room".into(),
             brief: String::new(),
             repo_path: repo.to_string_lossy().into_owned(),

@@ -138,6 +138,7 @@ impl Harness {
     ) -> (RoomId, HashMap<String, MemberId>) {
         let names: Vec<String> = agents.iter().map(|agent| agent.name.clone()).collect();
         let spec = NewRoom {
+            full_auto: false,
             name: "sessions".to_owned(),
             brief: "The brief.".to_owned(),
             repo_path: self.repo_text(),

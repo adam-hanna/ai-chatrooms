@@ -37,7 +37,7 @@ import {
   stateTone,
 } from "./memberText";
 import { PresetWarningBadge } from "./PresetWarningBadge";
-import { presetWarning } from "./presetWarning";
+import { memberWarning } from "./presetWarning";
 import type { WorktreeRead } from "./useWorktreeStatus";
 
 /** How long Retry stays busy after a reply with no error, when no new member value comes. */
@@ -54,6 +54,8 @@ export type MemberCardProps = {
    * already came before the reply (then the card does not wait for it).
    */
   onRetry: (memberId: string) => Promise<boolean>;
+  /** The room switch "Full auto for every agent" is on (#500). */
+  roomFullAuto: boolean;
   /** The turn limit of the room, for the text of a `turn_limit` hold. */
   turnLimit: number | null;
   /** The last worktree status of the member. `undefined` before the first answer. */
@@ -119,7 +121,7 @@ export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.
   const card = useRef<HTMLElement>(null);
   const tone = stateTone(member.state);
   const route = routeLabel(member.route);
-  const warning = presetWarning(member.permissionPreset, member.kind);
+  const warning = memberWarning(member, props.roomFullAuto);
   const line = member.state === "running" ? activityLine(activity) : null;
   const providerName = provider?.displayName ?? member.provider ?? "Unknown";
   const error = member.error;

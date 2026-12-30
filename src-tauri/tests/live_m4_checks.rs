@@ -3373,6 +3373,7 @@ impl L5 {
             .collect();
         let snapshot = hub
             .create_room(NewRoom {
+                full_auto: false,
                 name: "l5".to_owned(),
                 brief: "The live check L5.".to_owned(),
                 repo_path: work.to_string_lossy().into_owned(),

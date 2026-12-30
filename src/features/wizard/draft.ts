@@ -261,6 +261,11 @@ export type WizardDraft = {
   agents: AgentDraft[];
   /** M5: the moderator of the room. A room is never created without it. */
   moderator: ModeratorDraft;
+  /**
+   * #500: the room switch "Full auto for every agent". Start asks one
+   * confirmation when it is on (docs/design-m3.md, section 19.7).
+   */
+  fullAuto: boolean;
 };
 
 /** M5: the default name of the moderator (`DEFAULT_MODERATOR_NAME` of the core). */
@@ -409,6 +414,7 @@ export function emptyDraft(
     settings: settingsDraft(DEFAULT_ROOM_SETTINGS),
     agents: [],
     moderator: startModerator(providers, defaults),
+    fullAuto: false,
   };
 }
 
@@ -601,6 +607,7 @@ export function checkDraft(
       settings: settings.settings,
       agents: draft.agents.map((item) => agentOf(item.agent)),
       moderator: moderatorOf(draft.moderator.value),
+      fullAuto: draft.fullAuto,
     },
   };
 }

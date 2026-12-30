@@ -769,6 +769,7 @@ async fn delete_room_refuses_a_room_that_is_not_closed() {
     let sink = Arc::new(Sink::default());
     let (core, fake) = fixture.start_full(sink.clone() as Arc<dyn EventSink>).await;
     let spec = NewRoom {
+        full_auto: false,
         name: "running".to_owned(),
         brief: String::new(),
         repo_path: fixture
@@ -1069,6 +1070,7 @@ async fn an_aborted_actor_leaves_no_working_token_and_no_child_process() {
     let core = Core::start_with(config).await.unwrap();
 
     let spec = NewRoom {
+        full_auto: false,
         name: "abort".to_owned(),
         brief: String::new(),
         repo_path: repo.to_string_lossy().into_owned(),
@@ -1280,6 +1282,7 @@ mod m5 {
 
     fn spec(dir: &Path, agents: Vec<NewAgent>, moderator: Option<NewModerator>) -> NewRoom {
         NewRoom {
+            full_auto: false,
             name: "Gate room".to_owned(),
             brief: String::new(),
             repo_path: dir.to_string_lossy().into_owned(),

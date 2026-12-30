@@ -575,6 +575,7 @@ type SupervisorAnswer = Box<dyn FnMut(SupervisorCommand) + Send + 'static>;
 
 fn room_row(id: &str, name: &str, brief: &str, repo: Option<&str>, created_at: i64) -> Room {
     Room {
+        full_auto: false,
         id: RoomId::from(id),
         name: name.into(),
         brief: brief.into(),
@@ -708,6 +709,7 @@ async fn fail_deliveries(writer: &mut HubWriter, member: &str) {
 /// deliveries, and the reviewer one.
 async fn seed(writer: &mut HubWriter) {
     let reviewer_status = MemberStatus {
+        process_preset: None,
         state: MemberState::Error,
         error: Some(MemberError {
             kind: MemberErrorKind::LoginNeeded,
@@ -992,6 +994,8 @@ fn valid_args(command: &str) -> Value {
         "save_template" => json!({ "name": "t", "spec": new_room_spec(), "replace": false }),
         "set_room_state" => json!({ "roomId": ROOM, "action": "pause" }),
         "update_room" => json!({ "roomId": ROOM, "patch": { "brief": "b", "settings": null } }),
+        // #500 (`docs/design-m3.md`, section 19).
+        "set_room_full_auto" => json!({ "roomId": ROOM, "on": true, "expected": false }),
         // M3 (`docs/design-m3.md`, section 13.1).
         "answer_approval" => json!({ "approvalId": "a1", "answer": { "kind": "allow_once" } }),
         "compact_member" => json!({ "memberId": REVIEWER, "keep": null }),
@@ -2968,6 +2972,8 @@ impl Gate {
     /// it. Each later event waits in the queue.
     fn close(&self, sink: &dyn EventSink) {
         let room = RoomSummary {
+            full_auto_ending: false,
+            full_auto: false,
             id: RoomId::from(GATE_ROOM),
             name: GATE_ROOM.into(),
             brief: String::new(),

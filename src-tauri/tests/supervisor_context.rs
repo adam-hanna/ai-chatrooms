@@ -113,6 +113,7 @@ impl Harness {
     async fn room(&self, core: &Core, names: &[&str]) -> (RoomId, HashMap<String, MemberId>) {
         let agents = names.iter().map(|name| agent(name)).collect();
         let spec = NewRoom {
+            full_auto: false,
             name: "context".to_owned(),
             brief: "The brief.".to_owned(),
             repo_path: self.repo.to_string_lossy().into_owned(),
@@ -1025,6 +1026,7 @@ async fn the_requests_of_the_moderator_run_on_the_policy_manual() {
     );
     let core = h.start().await;
     let spec = NewRoom {
+        full_auto: false,
         name: "manual".to_owned(),
         brief: String::new(),
         repo_path: h.repo.to_string_lossy().into_owned(),
