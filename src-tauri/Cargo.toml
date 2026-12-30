@@ -108,6 +108,11 @@ tauri-plugin-updater = { version = "~2.14.1", default-features = false, features
 # `update/source.rs` gives the client of the plugin a redirect policy. The
 # plugin uses this version; this line adds no crate and no feature.
 reqwest = { version = "0.13.5", default-features = false }
+# `update/source.rs` reads `latest.json` with its own client (issue #571),
+# and installs the crypto provider `ring` first, as the plugin does. The
+# plugin (feature `rustls-tls`) has this crate with this feature; this line
+# adds no crate and no feature.
+rustls = { version = "0.23.48", default-features = false, features = ["ring"] }
 thiserror = "2.0.17"
 tokio = { version = "1.54.1", features = [
   "fs",
