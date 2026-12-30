@@ -66,11 +66,11 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use crate::cli_env::AgentEnv;
 use crate::model::{
@@ -78,7 +78,7 @@ use crate::model::{
     ProjectFile, ProviderId, Route, SessionId, TurnId, UnixMillis,
 };
 pub use crate::model::{CompactionCause, CredentialState, RepoTrust, StopReason};
-use crate::process::{ProcessError, ProcessSpawner};
+use crate::process::{IdentityCheck, ProcessError, ProcessIdentity, ProcessSpawner, platform};
 
 pub mod claude;
 pub mod codex;
@@ -656,22 +656,49 @@ impl fmt::Display for StartCheck {
     }
 }
 
-/// A URL that holds a member token. `Debug` and `Display` print `<bus url>`.
-/// It never goes in the arguments of a process or in a log (PRD 9, PRD 12).
-#[derive(Clone, PartialEq, Eq)]
-pub struct BusUrl(String);
+/// A URL that holds a member token, with its bind slot (#431;
+/// `docs/design-agent-identity.md`, sections 7.2 and 9.1). `Debug` and
+/// `Display` print `<bus url>`. It never goes in the arguments of a process
+/// or in a log (PRD 9, PRD 12). `PartialEq` and `Eq` compare the URL only, so
+/// `LaunchConfig` keeps `#[derive(Debug, Clone, PartialEq, Eq)]`. A clone
+/// shares the slot.
+#[derive(Clone)]
+pub struct BusUrl {
+    url: String,
+    slot: Arc<BusPeer>,
+}
 
 impl BusUrl {
-    /// Wraps a URL. Only the bus makes one.
+    /// Wraps a URL, with a new slot. Only the bus makes one with a shared
+    /// slot ([`BusUrl::with_peer`], from `TokenTable::issue`). Tests make one
+    /// with a slot that nobody reads.
     pub fn new(url: String) -> Self {
-        Self(url)
+        Self::with_peer(url, Arc::new(BusPeer::default()))
+    }
+
+    /// New (#431): wraps a URL with the slot that the token table keeps.
+    pub(crate) fn with_peer(url: String, slot: Arc<BusPeer>) -> Self {
+        Self { url, slot }
     }
 
     /// The URL itself. Use it only to give it to the CLI.
     pub fn expose(&self) -> &str {
-        &self.0
+        &self.url
+    }
+
+    /// New (#431): the slot that the driver binds.
+    pub fn peer(&self) -> &BusPeer {
+        &self.slot
     }
 }
+
+impl PartialEq for BusUrl {
+    fn eq(&self, other: &Self) -> bool {
+        self.url == other.url
+    }
+}
+
+impl Eq for BusUrl {}
 
 impl fmt::Debug for BusUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -682,6 +709,210 @@ impl fmt::Debug for BusUrl {
 impl fmt::Display for BusUrl {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("<bus url>")
+    }
+}
+
+/// New (#431): the process that a [`PeerProcess`] accepts now
+/// (`docs/design-agent-identity.md`, section 7.1, "The bound process").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerState {
+    /// Not sealed, and nothing learned: the leader or one direct child of
+    /// the leader can pass, and the first one that passes is learned.
+    Learning,
+    /// Only this process passes: the learned identity, or the leader after a
+    /// seal with nothing learned.
+    Bound(ProcessIdentity),
+}
+
+/// The learned identity and the seal: one state behind one lock
+/// (`docs/design-agent-identity.md`, section 7.2, "One atomic state").
+#[derive(Debug, Default)]
+struct LearnState {
+    learned: Option<ProcessIdentity>,
+    sealed: bool,
+}
+
+/// New (#431): the record of one started CLI process
+/// (`docs/design-agent-identity.md`, section 7.2). It identifies a process by
+/// its pid and its start time only, never by the path or the image of its
+/// program: an npm launcher can replace itself with the native program at
+/// the same pid (`docs/drivers.md`, "The npm launcher of Codex and O3").
+/// `Debug` shows the leader and the state: the CLI process of the member
+/// itself, no token and no URL.
+#[derive(Debug)]
+pub struct PeerProcess {
+    leader: ProcessIdentity,
+    state: Mutex<LearnState>,
+}
+
+impl PeerProcess {
+    /// A process that `process/` started.
+    pub fn new(leader: ProcessIdentity) -> Arc<Self> {
+        Arc::new(Self {
+            leader,
+            state: Mutex::new(LearnState::default()),
+        })
+    }
+
+    /// The test process. Tests and the `FakeDriver` only. If the OS does not
+    /// give the start time of the test process, the identity has the start
+    /// time 0: each check of it then fails (fail closed).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn own_process() -> Arc<Self> {
+        let pid = std::process::id();
+        let leader = platform::facts(pid).map_or(
+            ProcessIdentity {
+                pid,
+                started_at_us: 0,
+            },
+            |facts| facts.identity(),
+        );
+        Self::new(leader)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, LearnState> {
+        // Each change is one assignment of a field, so a panic while the lock
+        // is held cannot leave a half-written state.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The identity of the process that `process/` started.
+    pub fn leader(&self) -> ProcessIdentity {
+        self.leader
+    }
+
+    /// The process that passes now.
+    pub fn state(&self) -> PeerState {
+        let state = self.lock();
+        match (state.learned, state.sealed) {
+            (Some(learned), _) => PeerState::Bound(learned),
+            (None, true) => PeerState::Bound(self.leader),
+            (None, false) => PeerState::Learning,
+        }
+    }
+
+    /// `true` after [`PeerProcess::seal`].
+    pub fn is_sealed(&self) -> bool {
+        self.lock().sealed
+    }
+
+    /// The learn step for the owner of one connection. Give only an owner
+    /// that is the leader or a direct child of the leader
+    /// (`platform::is_child_of`); the bus checks that before the call. In one
+    /// step under the lock: while nothing is learned and the state is not
+    /// sealed, `owner` becomes the learned identity. Returns `true` when
+    /// `owner` is the bound process after that step. Thus of two owners that
+    /// learn at the same time, exactly one gets `true`. After the seal this
+    /// sets nothing.
+    pub fn learn(&self, owner: ProcessIdentity) -> bool {
+        let mut state = self.lock();
+        match (state.learned, state.sealed) {
+            (Some(learned), _) => learned == owner,
+            (None, true) => owner == self.leader,
+            (None, false) => {
+                state.learned = Some(owner);
+                true
+            }
+        }
+    }
+
+    /// Ends the learn step. The driver calls it when the start check passed.
+    /// A second call changes nothing.
+    pub fn seal(&self) {
+        self.lock().sealed = true;
+    }
+}
+
+/// The state of a [`BusPeer`] behind its lock.
+#[derive(Debug, Default)]
+struct SlotState {
+    process: Option<Arc<PeerProcess>>,
+    refused: bool,
+}
+
+/// New (#431): the bind slot of one token (`docs/design-agent-identity.md`,
+/// section 7.2). `Debug` shows the bound process and the mark, no token and
+/// no URL.
+#[derive(Debug, Default)]
+pub struct BusPeer {
+    state: Mutex<SlotState>,
+    bound: Notify,
+}
+
+impl BusPeer {
+    fn lock(&self) -> MutexGuard<'_, SlotState> {
+        // Each change is one assignment of a field.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Binds the token to `process`. A slot that holds another process takes
+    /// the new one only when the leader of the old one is gone
+    /// (`platform::check` is not `Same`: also when its pid now belongs to
+    /// another process). A new bind clears the mark of
+    /// [`BusPeer::mark_refused`]. A bind of the process that the slot holds
+    /// already changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// `DriverError::Protocol` when the slot holds another live process.
+    /// Then the slot keeps it.
+    pub fn bind(&self, process: Arc<PeerProcess>) -> DriverResult<()> {
+        {
+            let mut state = self.lock();
+            if let Some(old) = &state.process {
+                if Arc::ptr_eq(old, &process) {
+                    return Ok(());
+                }
+                // A short read of the OS under the lock, so that the check
+                // and the change are one step. No `await` here.
+                if platform::check(&old.leader) == IdentityCheck::Same {
+                    return Err(DriverError::Protocol(
+                        "the bus token is bound to another live process".to_owned(),
+                    ));
+                }
+            }
+            state.process = Some(process);
+            state.refused = false;
+        }
+        self.bound.notify_waiters();
+        Ok(())
+    }
+
+    /// The bound process, if any.
+    pub fn bound(&self) -> Option<Arc<PeerProcess>> {
+        self.lock().process.clone()
+    }
+
+    /// Waits at most `limit` (tokio time) for a bind. The bus calls it.
+    /// `None` when no bind came in that time.
+    pub async fn wait_bound(&self, limit: Duration) -> Option<Arc<PeerProcess>> {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let notified = self.bound.notified();
+            tokio::pin!(notified);
+            // Register before the read, so that a bind between the read and
+            // the wait is not lost.
+            notified.as_mut().enable();
+            if let Some(process) = self.bound() {
+                return Some(process);
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.bound();
+            }
+        }
+    }
+
+    /// New (#431): the bus refused a connection of the class "in the tree"
+    /// or "unknown" for this token (`docs/design-agent-identity.md`, section
+    /// 7.5). The bus calls it.
+    pub fn mark_refused(&self) {
+        self.lock().refused = true;
+    }
+
+    /// True after [`BusPeer::mark_refused`] and before the next bind. The
+    /// driver reads it to name the cause in a bus error.
+    pub fn refused(&self) -> bool {
+        self.lock().refused
     }
 }
 
@@ -727,6 +958,245 @@ mod tests {
             error.to_string(),
             "start check failed: MCP isolation: two servers"
         );
+    }
+
+    /// #431: `PartialEq` compares the URL only, a clone shares the slot, and
+    /// `Debug` of the slot and of the process holds no URL.
+    #[test]
+    fn bus_url_compares_the_url_only_and_a_clone_shares_the_slot() {
+        let first = BusUrl::new(URL.to_owned());
+        let second = BusUrl::new(URL.to_owned());
+        assert_eq!(first, second, "two slots, one URL: equal");
+        assert!(!std::ptr::eq(first.peer(), second.peer()));
+        assert_ne!(first, BusUrl::new(format!("{URL}0")));
+        let clone = first.clone();
+        assert!(std::ptr::eq(first.peer(), clone.peer()));
+        first.peer().bind(PeerProcess::own_process()).unwrap();
+        first.peer().mark_refused();
+        for text in [
+            format!("{first:?}"),
+            format!("{:?}", first.peer()),
+            format!("{:#?}", first.peer()),
+            format!("{:?}", first.peer().bound().unwrap()),
+        ] {
+            assert!(!text.contains("0123456789abcdef"), "{text}");
+            assert!(!text.contains("127.0.0.1"), "{text}");
+        }
+    }
+
+    /// The test process: a leader that is alive.
+    fn live() -> Arc<PeerProcess> {
+        let process = PeerProcess::own_process();
+        assert_eq!(platform::check(&process.leader()), IdentityCheck::Same);
+        process
+    }
+
+    /// A leader that is gone: no process has this pid.
+    fn gone() -> Arc<PeerProcess> {
+        let leader = ProcessIdentity {
+            pid: 0x7fff_fff0,
+            started_at_us: 1,
+        };
+        assert_eq!(platform::check(&leader), IdentityCheck::Gone);
+        PeerProcess::new(leader)
+    }
+
+    /// A leader whose pid belongs to another process now: the pid of the
+    /// test process with another start time.
+    fn reused() -> Arc<PeerProcess> {
+        let own = PeerProcess::own_process().leader();
+        let leader = ProcessIdentity {
+            pid: own.pid,
+            started_at_us: own.started_at_us - 1,
+        };
+        assert_eq!(platform::check(&leader), IdentityCheck::Reused);
+        PeerProcess::new(leader)
+    }
+
+    fn identity(pid: u32) -> ProcessIdentity {
+        ProcessIdentity {
+            pid,
+            started_at_us: 1_000 + i64::from(pid),
+        }
+    }
+
+    #[test]
+    fn one_bind_holds_the_process() {
+        let slot = BusPeer::default();
+        assert!(slot.bound().is_none());
+        let process = live();
+        slot.bind(Arc::clone(&process)).unwrap();
+        assert!(Arc::ptr_eq(&slot.bound().unwrap(), &process));
+        // A bind of the same process again changes nothing.
+        slot.bind(Arc::clone(&process)).unwrap();
+        assert!(Arc::ptr_eq(&slot.bound().unwrap(), &process));
+    }
+
+    #[test]
+    fn a_second_bind_while_the_first_leader_lives_is_refused() {
+        let slot = BusPeer::default();
+        let first = live();
+        slot.bind(Arc::clone(&first)).unwrap();
+        // Another record, also one of the same live process.
+        for second in [gone(), live()] {
+            let error = slot.bind(second).unwrap_err();
+            assert!(matches!(error, DriverError::Protocol(_)), "{error:?}");
+            assert!(
+                Arc::ptr_eq(&slot.bound().unwrap(), &first),
+                "the first holds"
+            );
+        }
+    }
+
+    #[test]
+    fn a_second_bind_after_the_first_leader_is_gone_or_reused_is_accepted() {
+        for first in [gone(), reused()] {
+            let slot = BusPeer::default();
+            slot.bind(first).unwrap();
+            let second = live();
+            slot.bind(Arc::clone(&second)).unwrap();
+            assert!(Arc::ptr_eq(&slot.bound().unwrap(), &second));
+        }
+    }
+
+    #[test]
+    fn refused_is_true_after_the_mark_and_false_after_the_next_bind() {
+        let slot = BusPeer::default();
+        assert!(!slot.refused());
+        slot.mark_refused();
+        assert!(slot.refused());
+        slot.bind(gone()).unwrap();
+        assert!(!slot.refused(), "a bind clears the mark");
+        slot.mark_refused();
+        assert!(slot.refused());
+        slot.bind(live()).unwrap();
+        assert!(!slot.refused(), "the next bind clears the mark");
+        // A refused bind is no bind: the mark stays.
+        slot.mark_refused();
+        assert!(slot.bind(live()).is_err());
+        assert!(slot.refused());
+    }
+
+    #[test]
+    fn the_learn_step_takes_one_identity_and_the_seal_ends_it() {
+        let leader = identity(10);
+        let (child, other) = (identity(11), identity(12));
+        let process = PeerProcess::new(leader);
+        assert_eq!(process.state(), PeerState::Learning);
+        assert!(!process.is_sealed());
+        assert!(process.learn(child), "the first owner is learned");
+        assert_eq!(process.state(), PeerState::Bound(child));
+        assert!(process.learn(child), "the learned identity passes again");
+        assert!(!process.learn(other), "a second owner does not pass");
+        assert!(
+            !process.learn(leader),
+            "after the learn, the leader does not pass"
+        );
+        process.seal();
+        assert!(process.is_sealed());
+        assert_eq!(process.state(), PeerState::Bound(child));
+        assert!(process.learn(child));
+        assert!(!process.learn(other));
+    }
+
+    #[test]
+    fn a_learn_after_the_seal_sets_nothing() {
+        let leader = identity(20);
+        let process = PeerProcess::new(leader);
+        process.seal();
+        process.seal();
+        assert_eq!(process.state(), PeerState::Bound(leader));
+        assert!(!process.learn(identity(21)), "a child after the seal");
+        assert_eq!(process.state(), PeerState::Bound(leader));
+        assert!(process.learn(leader), "the leader passes after the seal");
+        // The learn of the leader set nothing: a child still does not pass.
+        assert!(!process.learn(identity(21)));
+        assert_eq!(process.state(), PeerState::Bound(leader));
+    }
+
+    /// Two learns of different owners at the same time from two threads:
+    /// exactly one passes, and a learn after the seal sets nothing.
+    #[test]
+    fn two_learns_at_the_same_time_give_exactly_one_pass() {
+        for round in 0..500_u32 {
+            let process = PeerProcess::new(identity(1));
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let threads: Vec<_> = [identity(2), identity(3)]
+                .into_iter()
+                .map(|owner| {
+                    let process = Arc::clone(&process);
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        (owner, process.learn(owner))
+                    })
+                })
+                .collect();
+            let results: Vec<(ProcessIdentity, bool)> =
+                threads.into_iter().map(|t| t.join().unwrap()).collect();
+            let passed: Vec<ProcessIdentity> = results
+                .iter()
+                .filter(|(_, passed)| *passed)
+                .map(|(owner, _)| *owner)
+                .collect();
+            assert_eq!(passed.len(), 1, "round {round}: {results:?}");
+            assert_eq!(process.state(), PeerState::Bound(passed[0]));
+            process.seal();
+            assert!(!process.learn(identity(4)));
+            assert_eq!(process.state(), PeerState::Bound(passed[0]));
+        }
+        // The same race with the seal: a learn that loses to the seal sets
+        // nothing, and one that wins is the bound process.
+        for round in 0..500_u32 {
+            let process = PeerProcess::new(identity(1));
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let learner = {
+                let (process, barrier) = (Arc::clone(&process), Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    process.learn(identity(2))
+                })
+            };
+            barrier.wait();
+            process.seal();
+            let passed = learner.join().unwrap();
+            let expected = if passed { identity(2) } else { identity(1) };
+            assert_eq!(process.state(), PeerState::Bound(expected), "round {round}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_bound_returns_at_the_bind() {
+        let slot = Arc::new(BusPeer::default());
+        let waiter = tokio::spawn({
+            let slot = Arc::clone(&slot);
+            async move {
+                let start = tokio::time::Instant::now();
+                let bound = slot.wait_bound(Duration::from_secs(2)).await;
+                (bound, start.elapsed())
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let process = live();
+        slot.bind(Arc::clone(&process)).unwrap();
+        let (bound, waited) = waiter.await.unwrap();
+        assert!(Arc::ptr_eq(&bound.unwrap(), &process));
+        assert_eq!(waited, Duration::from_millis(500));
+        // A slot that is bound already returns at once.
+        let start = tokio::time::Instant::now();
+        assert!(slot.wait_bound(Duration::from_secs(2)).await.is_some());
+        assert_eq!(start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_bound_gives_none_at_the_limit() {
+        let slot = BusPeer::default();
+        let start = tokio::time::Instant::now();
+        assert!(slot.wait_bound(Duration::from_secs(2)).await.is_none());
+        assert_eq!(start.elapsed(), Duration::from_secs(2));
+        // A mark is no bind.
+        slot.mark_refused();
+        assert!(slot.wait_bound(Duration::from_millis(10)).await.is_none());
     }
 
     /// Compiles only when the two traits are object safe and the futures are

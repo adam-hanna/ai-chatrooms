@@ -357,10 +357,24 @@ impl BusUrl {
     /// Wraps a URL. Only the bus makes one with a shared slot
     /// (`TokenTable::issue`). Tests make one with a slot that nobody reads.
     pub fn new(url: String) -> Self;
+    /// New (#431, issue #562): the URL with the slot of the token table.
+    pub(crate) fn with_peer(url: String, slot: Arc<BusPeer>) -> Self;
     /// The URL itself. Use it only to give it to the CLI.
     pub fn expose(&self) -> &str;
     /// New (#431): the slot that the driver binds.
     pub fn peer(&self) -> &BusPeer;
+}
+
+/// New (#431, issue #562): the process that a `PeerProcess` accepts now
+/// (section 7.1, "The bound process").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerState {
+    /// Not sealed, and nothing learned: the leader or one direct child of the
+    /// leader can pass, and the first one that passes is learned.
+    Learning,
+    /// Only this process passes: the learned identity, or the leader after a
+    /// seal with nothing learned.
+    Bound(ProcessIdentity),
 }
 
 /// New (#431): the record of one started CLI process (section 7.2).
@@ -370,6 +384,18 @@ pub struct PeerProcess { /* leader, Mutex<LearnState>: one state for the learned
 impl PeerProcess {
     /// A process that `process/` started.
     pub fn new(leader: ProcessIdentity) -> Arc<Self>;
+    /// Issue #562: the identity of the started process.
+    pub fn leader(&self) -> ProcessIdentity;
+    /// Issue #562: the process that passes now.
+    pub fn state(&self) -> PeerState;
+    /// Issue #562: true after `seal` (for `before_seal` of `PeerRefused`).
+    pub fn is_sealed(&self) -> bool;
+    /// Issue #562: the learn step for the owner of one connection, in one
+    /// step under the lock. The bus gives only the leader or a direct child
+    /// of the leader. While nothing is learned and the state is not sealed,
+    /// `owner` becomes the learned identity. True when `owner` is the bound
+    /// process after that step. After the seal it sets nothing.
+    pub fn learn(&self, owner: ProcessIdentity) -> bool;
     /// Ends the learn step. The driver calls it when the start check passed.
     pub fn seal(&self);
     /// The test process. Tests and the FakeDriver only.
@@ -383,7 +409,9 @@ pub struct BusPeer { /* Mutex<Option<Arc<PeerProcess>>>, tokio::sync::Notify */ 
 
 impl BusPeer {
     /// Binds the token to `process`. A slot that holds another process takes
-    /// the new one only when the leader of the old one is gone.
+    /// the new one only when the leader of the old one is gone. A bind of the
+    /// process that the slot holds already (the same `Arc`) is `Ok` and
+    /// changes nothing, also not the mark.
     ///
     /// # Errors
     ///
@@ -391,7 +419,8 @@ impl BusPeer {
     pub fn bind(&self, process: Arc<PeerProcess>) -> DriverResult<()>;
     /// The bound process, if any.
     pub fn bound(&self) -> Option<Arc<PeerProcess>>;
-    /// Waits at most `limit` for a bind. The bus calls it.
+    /// Waits at most `limit` (tokio time) for a bind. The bus calls it.
+    /// `None` when no bind came in that time.
     pub async fn wait_bound(&self, limit: Duration) -> Option<Arc<PeerProcess>>;
     /// New (#431): the bus refused a connection of the class "in the tree"
     /// or "unknown" for this token (section 7.5). The bus calls it.
@@ -468,6 +497,8 @@ pub enum RefusedOwner { InTree, Unknown, Other }
 // bus_mcp/tokens.rs
 // `Entry` keeps `Arc<BusPeer>` next to the hash. `resolve` returns the
 // `MemberRef` and the slot. `issue` makes the slot and puts it in the `BusUrl`.
+// Issue #562: `pub fn resolve(&self, token: &str) -> Option<(MemberRef, Arc<BusPeer>)>`;
+// `resolve_url` (and so `BusServer::resolve`) keeps `Option<MemberRef>`.
 ```
 
 `BusEvent::PeerRefused { member: MemberId, reason: PeerRefusal, owner: RefusedOwner, before_seal: bool }` (new) goes to the supervisor manager through one bounded channel that `state.rs` makes; the bus uses `try_send` only. In v0.2.0 the supervisor writes one log line for it, and shows the member warning of issue 8 for the classes "in the tree" and "unknown" after the seal; the class "other" can wait (issue 8b). No `PeerRefused` changes the state of a member (section 7.5). No new Tauri command and no new Tauri event: the member error of a failed start uses the existing path of `StartCheck` errors. No migration.
