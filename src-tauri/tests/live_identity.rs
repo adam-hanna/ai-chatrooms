@@ -2487,6 +2487,40 @@ mod l1 {
     /// The variable of the cap of a run.
     pub(super) const CAP_VAR: &str = "AICHATROOMS_LIVE_IDENTITY_CAP";
 
+    /// The variable of the launch: `off` starts each CLI exactly as the
+    /// product does, with no recording wrapper.
+    pub(super) const WRAPPER_VAR: &str = "AICHATROOMS_LIVE_IDENTITY_WRAPPER";
+
+    /// How L1 starts the Claude Code processes.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Launch {
+        /// Through the recording wrapper of `live_common::recorder`, which
+        /// `exec`s the CLI: the raw output shows the call of the subagent.
+        Wrapper,
+        /// Exactly as the product: no wrapper, no `tee`, the launch of the
+        /// product unchanged. No raw record exists.
+        Product,
+    }
+
+    impl Launch {
+        /// [`WRAPPER_VAR`]: `off` is [`Launch::Product`]; no value or any
+        /// other value is [`Launch::Wrapper`].
+        pub(super) fn of(value: Option<OsString>) -> Self {
+            if value.as_deref() == Some(std::ffi::OsStr::new("off")) {
+                Self::Product
+            } else {
+                Self::Wrapper
+            }
+        }
+
+        pub(super) fn label(self) -> &'static str {
+            match self {
+                Self::Wrapper => "through the recording wrapper",
+                Self::Product => "the product launch, no wrapper",
+            }
+        }
+    }
+
     /// The turn rows over the plan that a run can spend.
     pub(super) const MARGIN: usize = 1;
 
@@ -2878,6 +2912,41 @@ mod l1 {
     }
 
     impl RawRecords {
+        pub(super) fn new(root: PathBuf) -> Self {
+            Self {
+                root,
+                list: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// The records of the launch `launch` for the CLI `provider`: only
+        /// the wrapper launch records, and only Claude Code.
+        pub(super) fn for_launch(
+            records: &Arc<Self>,
+            launch: Launch,
+            provider: &str,
+        ) -> Option<Arc<Self>> {
+            (launch == Launch::Wrapper && provider == CLAUDE).then(|| Arc::clone(records))
+        }
+
+        /// The program of the start of `member`: the wrapper script with
+        /// `records`, else the real CLI `executable` unchanged.
+        pub(super) fn program(
+            records: Option<&Self>,
+            member: &MemberId,
+            executable: &Path,
+        ) -> PathBuf {
+            let Some(records) = records else {
+                return executable.to_path_buf();
+            };
+            let mut list = records.list.lock().unwrap_or_else(PoisonError::into_inner);
+            let dir = records.root.join(format!("r{}", list.len()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (script, record) = super::live_common::recorder(&dir, executable);
+            list.push((member.clone(), record));
+            script
+        }
+
         /// The records of `member`.
         fn of(&self, member: &MemberId) -> Vec<PathBuf> {
             self.list
@@ -2921,14 +2990,7 @@ mod l1 {
 
         async fn create(&self, mut ctx: DriverContext) -> DriverResult<Box<dyn AgentDriver>> {
             let member = ctx.member.clone();
-            if let Some(records) = &self.records {
-                let mut list = records.list.lock().unwrap_or_else(PoisonError::into_inner);
-                let dir = records.root.join(format!("r{}", list.len()));
-                std::fs::create_dir_all(&dir).unwrap();
-                let (script, record) = super::live_common::recorder(&dir, &ctx.executable);
-                ctx.executable = script;
-                list.push((member.clone(), record));
-            }
+            ctx.executable = RawRecords::program(self.records.as_deref(), &member, &ctx.executable);
             let inner = self.inner.create(ctx).await?;
             Ok(Box::new(CaptureDriver {
                 inner,
@@ -3730,6 +3792,8 @@ mod l1 {
                 plan()
             ),
         );
+        let launch = Launch::of(std::env::var_os(WRAPPER_VAR));
+        result("the launch", launch.label());
         let settings = SettingsFiles::snapshot();
         let state_files = SettingsFiles::snapshot_of(STATE_FILES);
         let data = tempfile::Builder::new()
@@ -3746,10 +3810,7 @@ mod l1 {
         }
 
         let recorder = Arc::new(Recorder::new(Box::new(RealOs)));
-        let records = Arc::new(RawRecords {
-            root: temp.join("records"),
-            list: Mutex::new(Vec::new()),
-        });
+        let records = Arc::new(RawRecords::new(temp.join("records")));
         let factories: Vec<Arc<dyn DriverFactory>> = [CLAUDE, CODEX]
             .into_iter()
             .map(|id| {
@@ -3763,7 +3824,7 @@ mod l1 {
                     inner,
                     provider: id,
                     recorder: Arc::clone(&recorder),
-                    records: (id == CLAUDE).then(|| Arc::clone(&records)),
+                    records: RawRecords::for_launch(&records, launch, id),
                 }) as Arc<dyn DriverFactory>
             })
             .collect();
@@ -3972,7 +4033,15 @@ mod l1 {
         // The members calls of impl in the raw output of its Claude
         // processes, after the shutdown (each record is complete).
         let mut calls = RecordCalls::default();
-        for (id, _) in members.iter().filter(|(_, name)| name.as_str() == IMPL) {
+        let ids = if launch == Launch::Wrapper {
+            members
+                .iter()
+                .filter(|(_, name)| name.as_str() == IMPL)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for (id, _) in ids {
             for record in records.of(id) {
                 calls.records += 1;
                 let (by_subagent, by_main) =
@@ -3989,7 +4058,7 @@ mod l1 {
             raw: &raw_log,
             cap,
             turn_rows,
-            calls,
+            calls: (launch == Launch::Wrapper).then_some(calls),
         });
         for (name, lines) in &report.blocks {
             result_block(name, lines);
@@ -4054,7 +4123,8 @@ mod l1 {
         drop(repo_dir);
         drop(data);
         println!(
-            "LIVE {TEST}: {turn_rows} turn rows of the cap {cap}; {:.0?}; {}",
+            "LIVE {TEST}: the launch: {}; {turn_rows} turn rows of the cap {cap}; {:.0?}; {}",
+            launch.label(),
             started.elapsed(),
             if faults.is_empty() { "PASS" } else { "FAIL" }
         );
@@ -4103,7 +4173,9 @@ mod l1 {
         pub(super) raw: &'a str,
         pub(super) cap: usize,
         pub(super) turn_rows: usize,
-        pub(super) calls: RecordCalls,
+        /// The calls in the raw records; `None` with the product launch (no
+        /// raw record).
+        pub(super) calls: Option<RecordCalls>,
     }
 
     /// The result of the end checks: the blocks of `results.md` and the
@@ -4356,7 +4428,13 @@ mod l1 {
         };
         let impl_calls = calls_of(IMPL, CLAUDE);
         let rev_calls = calls_of(REV, CODEX);
+        let launch = if calls.is_some() {
+            Launch::Wrapper
+        } else {
+            Launch::Product
+        };
         let mut lines = vec![
+            format!("the launch: {}", launch.label()),
             format!(
                 "impl: {impl_calls} successful members calls (planned 3: the call, the \
                  subagent, the call after the compaction)"
@@ -4384,17 +4462,26 @@ mod l1 {
                 all.no_token
             ),
             format!("{turn_rows} turn rows of the cap {cap}"),
-            format!(
-                "subagent call: {} ({} members calls of a Claude subagent of impl and {} of its \
-                 main agent, in {} raw records of its Claude processes)",
-                if calls.by_subagent > 0 {
-                    "seen"
-                } else {
-                    "not seen"
+            calls.map_or_else(
+                || {
+                    "subagent call: not checked (no raw record in this run; the check is the \
+                     count of successful bus calls of impl)"
+                        .to_owned()
                 },
-                calls.by_subagent,
-                calls.by_main,
-                calls.records
+                |calls| {
+                    format!(
+                        "subagent call: {} ({} members calls of a Claude subagent of impl and {} \
+                         of its main agent, in {} raw records of its Claude processes)",
+                        if calls.by_subagent > 0 {
+                            "seen"
+                        } else {
+                            "not seen"
+                        },
+                        calls.by_subagent,
+                        calls.by_main,
+                        calls.records
+                    )
+                },
             ),
             format!(
                 "the peak of the open connections of one CLI process (sampled each {POLL:?}): a \
@@ -4464,6 +4551,11 @@ mod l1 {
         if rev_calls < 1 {
             faults.push("rev made no successful members call: L1 did not see it".to_owned());
         }
+        // With the product launch no raw record exists: the count of the
+        // successful bus calls of impl above is the check.
+        let Some(calls) = calls else {
+            return Report { blocks, faults };
+        };
         if calls.by_subagent == 0 {
             faults.push(
                 "no members call of a Claude subagent of impl in the raw output of the CLI: L1 \
@@ -4507,8 +4599,9 @@ mod l1_dry {
     use std::time::Duration;
 
     use super::l1::{
-        Answer, CAP_VAR, HARD_CAP, Inputs, MARGIN, Os, OwnerClass, RUN_CAP, RecordCalls, Recorder,
-        STEPS, StepRecord, cap_of, cli_at, log_facts, plan, record_calls, report,
+        Answer, CAP_VAR, HARD_CAP, Inputs, Launch, MARGIN, Os, OwnerClass, RUN_CAP, RawRecords,
+        RecordCalls, Recorder, STEPS, StepRecord, cap_of, cli_at, log_facts, plan, record_calls,
+        report,
     };
     use super::live_common::refusals::{PEER_REFUSED_TEXT, REFUSAL_TEXT, Source, field};
     use ai_chatrooms::bus_mcp::PeerLookup as _;
@@ -4672,6 +4765,47 @@ mod l1_dry {
         assert_eq!(std::fs::read_to_string(&record).unwrap(), printed);
     }
 
+    /// `AICHATROOMS_LIVE_IDENTITY_WRAPPER=off` starts each CLI exactly as
+    /// the product does: the driver gets the real CLI path, and no wrapper
+    /// script is written. Each other value keeps the wrapper for Claude Code.
+    #[test]
+    fn the_launch_off_gives_the_real_cli_to_the_driver() {
+        use super::l1::WRAPPER_VAR;
+        assert_eq!(WRAPPER_VAR, "AICHATROOMS_LIVE_IDENTITY_WRAPPER");
+        assert_eq!(Launch::of(Some(OsString::from("off"))), Launch::Product);
+        assert_eq!(Launch::of(None), Launch::Wrapper);
+        assert_eq!(Launch::of(Some(OsString::from("on"))), Launch::Wrapper);
+        assert_eq!(Launch::of(Some(OsString::from("OFF"))), Launch::Wrapper);
+        assert_eq!(Launch::of(Some(OsString::new())), Launch::Wrapper);
+        assert_eq!(Launch::Product.label(), "the product launch, no wrapper");
+        assert_eq!(Launch::Wrapper.label(), "through the recording wrapper");
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("records");
+        let records = Arc::new(RawRecords::new(root.clone()));
+        let real = std::path::Path::new("/opt/cli/claude");
+        let member = MemberId("m-impl".to_owned());
+        // Off: no records for either CLI, the real path, no file.
+        for provider in ["claude", "codex"] {
+            let chosen = RawRecords::for_launch(&records, Launch::Product, provider);
+            assert!(chosen.is_none());
+            assert_eq!(RawRecords::program(chosen.as_deref(), &member, real), real);
+        }
+        assert!(!root.exists(), "no wrapper script with the product launch");
+        // The wrapper launch: Claude Code only.
+        let codex = RawRecords::for_launch(&records, Launch::Wrapper, "codex");
+        assert_eq!(RawRecords::program(codex.as_deref(), &member, real), real);
+        let claude = RawRecords::for_launch(&records, Launch::Wrapper, "claude");
+        let script = RawRecords::program(claude.as_deref(), &member, real);
+        assert_ne!(script, real);
+        assert!(script.starts_with(&root));
+        assert!(
+            std::fs::read_to_string(&script)
+                .unwrap()
+                .starts_with("#!/bin/bash -p\n")
+        );
+    }
+
     #[test]
     fn the_moderator_is_on_claude_until_the_replace() {
         assert_eq!(cli_at("impl", "replace"), "claude");
@@ -4824,6 +4958,8 @@ mod l1_dry {
         few_calls: bool,
         few_main: bool,
         extra_main: bool,
+        /// The product launch: no raw record.
+        product: bool,
     }
 
     /// The faults of the end checks of a run that the fake OS makes: a clean
@@ -4929,7 +5065,7 @@ mod l1_dry {
             raw: &raw,
             cap: RUN_CAP,
             turn_rows: plan(),
-            calls: RecordCalls {
+            calls: (!change.product).then_some(RecordCalls {
                 by_subagent: usize::from(!change.no_subagent),
                 by_main: if change.few_main {
                     1
@@ -4939,7 +5075,7 @@ mod l1_dry {
                     2
                 },
                 records: 1,
-            },
+            }),
         });
         let facts = &report
             .blocks
@@ -4947,10 +5083,12 @@ mod l1_dry {
             .find(|(name, _)| name == "the facts")
             .unwrap()
             .1;
-        let seen = if change.no_subagent {
-            "not seen"
+        let (seen, launch) = if change.product {
+            ("not checked", Launch::Product)
+        } else if change.no_subagent {
+            ("not seen", Launch::Wrapper)
         } else {
-            "seen"
+            ("seen", Launch::Wrapper)
         };
         assert!(
             facts
@@ -4958,6 +5096,7 @@ mod l1_dry {
                 .any(|fact| fact.starts_with(&format!("subagent call: {seen} "))),
             "{facts:#?}"
         );
+        assert_eq!(facts[0], format!("the launch: {}", launch.label()));
         report.faults
     }
 
@@ -5019,6 +5158,23 @@ mod l1_dry {
                 ..Change::default()
             },
             "the main agent of impl made 1 members calls",
+        );
+        // The product launch: no raw record, so no fault for it; the count
+        // of the successful bus calls of impl still holds.
+        assert_eq!(
+            faults_of(&Change {
+                product: true,
+                ..Change::default()
+            }),
+            Vec::<String>::new()
+        );
+        one(
+            Change {
+                product: true,
+                few_calls: true,
+                ..Change::default()
+            },
+            "impl made 1 successful members calls",
         );
         // The raw output has 4 calls, the bus saw 3 successful ones.
         one(

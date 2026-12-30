@@ -6303,7 +6303,7 @@ L1 of design section 11.2: real turns of each CLI on the real bus with the peer 
 
 **Status: L1 and L2 passed on 30 December 2026, one run each, on macOS ("The runs of 30 December 2026" below). The release condition of O4 is met.**
 
-**The rig.** The real core (`Core::start_with`) with the product drivers and the subscription login. Each Claude Code process (of `impl` and of the Claude Code moderator) starts through the recording wrapper of `live_common::recorder`, as in S1-T: only the raw output of the CLI tells a call of a subagent from a call of the main agent (`parent_tool_use_id`). The wrapper `exec`s the real CLI, so the CLI keeps the pid, the start time and the process group of the start, and the leader of the record is the CLI. The wrapper adds one `tee` child, which opens no connection. The records stay in the temporary folder of the run, and the test writes only counts from them. A room with the Claude agent `impl` and the Codex agent `rev` on Edit in worktree, in a throwaway repository, and a real moderator: Claude Code first, Codex after a Replace (as in `live_m5`). Each member uses the model of `moderatorDefault` of `providers.json` at its effort (low); `AICHATROOMS_LIVE_MODEL_CLAUDE` and `AICHATROOMS_LIVE_MODEL_CODEX` choose another model for an agent, at the effort low. The test denies each permission request, but the subagent tool of `impl` in the step `calls`. The prompts tell each agent to use no tool but `members`, and never `send`: a message of an agent to another agent would make a gate item and a turn of the moderator.
+**The rig.** The real core (`Core::start_with`) with the product drivers and the subscription login. Each Claude Code process (of `impl` and of the Claude Code moderator) starts through the recording wrapper of `live_common::recorder`, as in S1-T: only the raw output of the CLI tells a call of a subagent from a call of the main agent (`parent_tool_use_id`). The wrapper `exec`s the real CLI, so the CLI keeps the pid, the start time and the process group of the start, and the leader of the record is the CLI. The wrapper adds one `tee` child, which opens no connection. The records stay in the temporary folder of the run, and the test writes only counts from them. With `AICHATROOMS_LIVE_IDENTITY_WRAPPER=off` (no value or any other value: the wrapper), L1 starts each CLI exactly as the product does: no wrapper, no `tee`, the launch of the product unchanged. Then no raw record exists, and criterion 7 falls back to criterion 6 (the successful bus calls of `impl`). `results.md` and the last line name the launch: "the launch: through the recording wrapper" or "the launch: the product launch, no wrapper". A room with the Claude agent `impl` and the Codex agent `rev` on Edit in worktree, in a throwaway repository, and a real moderator: Claude Code first, Codex after a Replace (as in `live_m5`). Each member uses the model of `moderatorDefault` of `providers.json` at its effort (low); `AICHATROOMS_LIVE_MODEL_CLAUDE` and `AICHATROOMS_LIVE_MODEL_CODEX` choose another model for an agent, at the effort low. The test denies each permission request, but the subagent tool of `impl` in the step `calls`. The prompts tell each agent to use no tool but `members`, and never `send`: a message of an agent to another agent would make a gate item and a turn of the moderator.
 
 **What the test records.** The bus has the lookup of the OS through the test hook `CoreConfig::with_bus_peer_lookup`. The recorder gives the answer of the OS to the bus and changes nothing. For each lookup it records:
 
@@ -6337,6 +6337,13 @@ AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_IDENTITY_CAP=8 \
   pnpm --dir <worktree> test:rust --test live_identity l1_turns -- --nocapture --test-threads=1
 ```
 
+The second run of L1, with the product launch (the same plan and cap: 7 turn rows and 1 compaction step, cap 8):
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_IDENTITY_CAP=8 AICHATROOMS_LIVE_IDENTITY_WRAPPER=off \
+  pnpm --dir <worktree> test:rust --test live_identity l1_turns -- --nocapture --test-threads=1
+```
+
 **Pass criteria.** Each one must hold:
 
 1. No `PeerRefused` for either CLI: no line "supervisor: the bus refused a request of the member (peer check)" in the core log.
@@ -6345,7 +6352,7 @@ AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_IDENTITY_CAP=8 \
 4. Each slot is bound, has learned a process, is sealed, and `refused()` is false at the end. This holds for `impl`, `rev`, the Claude Code moderator and the Codex moderator.
 5. Each CLI process has at least one checked connection, and the app-server of `rev` has one in the step `replace` (the check of the Codex moderator).
 6. The bus saw 3 successful `members` calls of `impl` (the call, the subagent, the call after the compaction) and 1 of `rev`.
-7. The raw output of the Claude Code processes of `impl` has at least one `members` call of a subagent (its `parent_tool_use_id` is the ID of an Agent or Task call of the main agent), and 2 of the main agent. `results.md` says "subagent call: seen" or "subagent call: not seen", with the counts.
+7. The raw output of the Claude Code processes of `impl` has at least one `members` call of a subagent (its `parent_tool_use_id` is the ID of an Agent or Task call of the main agent), and 2 of the main agent. `results.md` says "subagent call: seen" or "subagent call: not seen", with the counts. With the product launch, `results.md` says "subagent call: not checked (no raw record in this run; ...)", and criterion 6 is the check.
 8. The Codex moderator ran on the app-server of `rev`.
 9. No process is left, the settings files of the CLIs did not change, and the output folder holds no data to remove.
 
@@ -6360,7 +6367,7 @@ The peak of the open connections of each CLI process is a fact in the table of t
 1. Unset `AICHATROOMS_LIVE_MODEL_CLAUDE`, `AICHATROOMS_LIVE_MODEL_CODEX` and `RUST_LOG` in the shell of the run: `unset AICHATROOMS_LIVE_MODEL_CLAUDE AICHATROOMS_LIVE_MODEL_CODEX RUST_LOG`. Then each member uses the cheap model of `moderatorDefault`, and the core log of L2 has the debug lines of the bus. L1 sets its own log filter.
 2. Check the shell: `echo "${BASH_ENV-unset}"` prints `unset`, and `env | grep -c '^BASH_FUNC_'` prints 0. The recording wrappers run `bash -p`, which reads no `BASH_ENV` file and imports no shell function, but keep this check: a wrapper of an older head has no `-p`.
 3. Use a head with the dry tests green (`live_identity` and `live_m5` with no live variable), and CI green.
-4. Run L1 first (with `AICHATROOMS_LIVE_IDENTITY_CAP=8`), then L2, one at a time, each with its command.
+4. Run L1 first (with `AICHATROOMS_LIVE_IDENTITY_CAP=8`), then L2, one at a time, each with its command. The second run of L1 adds `AICHATROOMS_LIVE_IDENTITY_WRAPPER=off` (the product launch); run it alone, with the same checks.
 
 **After the run (L1).**
 
@@ -6368,11 +6375,12 @@ The peak of the open connections of each CLI process is a fact in the table of t
 2. The turn rows: the last line `LIVE l1_turns: <n> turn rows of the cap 8` gives the count. The plan is 7.
 3. The faults: the block "the faults" of `results.md` is empty, and the last line says PASS.
 4. The owner classes: each connection in the tables of the steps and of the processes has the class "leader" or "child of the leader". Write the classes in the table of the results below.
-5. The subagent call: the facts say "subagent call: seen" (1 call of a Claude subagent of `impl` and 2 of its main agent).
-6. The count check: the successful bus calls of `impl` (3) equal the subagent count plus the main agent count. The test fails when they are fewer.
-7. The settings check: the line "processes and files" says 0 processes left, and no fault says that a settings file of a CLI changed.
-8. The leak check: no fault names a token in the core log or data to remove in the output folder.
-9. If the run stopped by Ctrl-C or a kill, delete the folder `aichatrooms-live-l1-*` in `$TMPDIR`. It holds the raw output of the CLI (text, and paths in the home folder). Never copy it into the repository.
+5. The launch: the line "the launch" of `results.md` and the last line name the launch of the run (the recording wrapper, or the product launch with no wrapper).
+6. The subagent call: with the wrapper, the facts say "subagent call: seen" (1 call of a Claude subagent of `impl` and 2 of its main agent). With the product launch they say "subagent call: not checked", and `impl` has 3 successful `members` calls.
+7. The count check (the wrapper only): the successful bus calls of `impl` (3) equal the subagent count plus the main agent count. The test fails when they are fewer.
+8. The settings check: the line "processes and files" says 0 processes left, and no fault says that a settings file of a CLI changed.
+9. The leak check: no fault names a token in the core log or data to remove in the output folder.
+10. If the run stopped by Ctrl-C or a kill, delete the folder `aichatrooms-live-l1-*` in `$TMPDIR`. It holds the raw output of the CLI (text, and paths in the home folder). Never copy it into the repository.
 
 **After the run (L2).**
 
@@ -6395,7 +6403,8 @@ The orchestrator ran L1 and then L2 on macOS, from the worktree of the branch at
 
 | Run | Head | CLI versions | Turn rows (cap) | Refusals | Owner classes | Slots bound, sealed, not refused | Peak (Claude, Codex) | Spawn to first connection (Claude, Codex) | Result |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| L1 | `f9609c69` | claude 2.1.358, codex-cli 0.177.4 | 7 (8), 1 compaction step, 63 s | 0 | leader (each of 9 connections) | 4 of 4 | 1, 1 | 144 ms (moderator) and 169 ms (`impl`), 659 ms | PASS |
+| L1 (the recording wrapper) | `f9609c69` | claude 2.1.358, codex-cli 0.177.4 | 7 (8), 1 compaction step, 63 s | 0 | leader (each of 9 connections) | 4 of 4 | 1, 1 | 144 ms (moderator) and 169 ms (`impl`), 659 ms | PASS |
+| L1 (the product launch, `AICHATROOMS_LIVE_IDENTITY_WRAPPER=off`) | | | | | | | | | not run yet |
 | L2 | `f9609c69` | claude 2.1.358, codex-cli 0.177.4 | 14 real turns of the plan 14 (16), 30 s | 0 | not recorded (L2 has no recorder) | not recorded | not recorded | not recorded | PASS |
 
 **L1** (`l1_turns`; the output folder `live_identity-<unix seconds>/`, with `results.md` and `core-l1_turns.log`):
