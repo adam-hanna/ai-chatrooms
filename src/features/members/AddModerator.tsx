@@ -67,6 +67,8 @@ export function newModerator(
 
 export function AddModerator(props: {
   members: readonly MemberView[];
+  /** The room: the key and the room of the notice of a late failure (the phone). */
+  roomId?: string | undefined;
   providers: ProviderStatus[];
   listModels: (provider: string, refresh: boolean) => Promise<ModelOptions>;
   defaults: AgentDefaults | undefined;
@@ -90,12 +92,12 @@ export function AddModerator(props: {
   });
   opener.current = openerAtOpen;
 
-  async function submit(): Promise<void> {
+  async function submit(close: () => void): Promise<void> {
     // The model as `null`, never "", and the policy and the threshold of the
     // user's defaults, explicitly: `None` gives the built-in defaults of the
     // core (review of PR #418, as the wizard does).
     await props.onSetModerator(moderatorForCreate(moderatorOf(value), props.defaults));
-    props.onClose();
+    close();
   }
 
   return (
@@ -111,6 +113,11 @@ export function AddModerator(props: {
       onChange={setValue}
       onSubmit={submit}
       onClose={props.onClose}
+      item={
+        props.roomId === undefined
+          ? undefined
+          : { key: `agent-dialog:moderator:${props.roomId}`, roomId: props.roomId }
+      }
       returnFocus={[opener, ...props.returnFocus]}
       takenNames={takenNames(props.members)}
       fillOnOpen={fill}

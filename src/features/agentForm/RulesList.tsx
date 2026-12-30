@@ -9,6 +9,12 @@ import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { useDataRevision } from "../../state/dataSignals";
 import { Confirm } from "../members/MemberActions";
+import { LateLine } from "../roomSettings/LateLine";
+import { pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
+import { useDialogWrite } from "./dialogWrite";
+
+/** The phone: why Back waits while a rule is removed. */
+export const RULE_REMOVE_REASON = pageWriteReason("Removing the rule.");
 
 /** The "Always allow" rules of the Edit dialog (section 13.5). */
 export type RulesApi = {
@@ -37,6 +43,12 @@ export function RulesList(props: { memberId: string; rules: RulesApi }): JSX.Ele
   const id = useId();
   const [rules, setRules] = useState<Rules>({ state: "loading" });
   const [removing, setRemoving] = useState<string | null>(null);
+  // The dialog and its page wait for the Remove, at most 30 s on the phone.
+  const write = usePageWrite(removing !== null, RULE_REMOVE_REASON, {
+    key: `rule-remove:${memberId}`,
+    what: "An Always allow rule was not removed",
+  });
+  useDialogWrite(write.holding);
   // The rule whose Remove asks for a confirmation.
   const [asking, setAsking] = useState<string | null>(null);
   // After Cancel, the focus goes back to the Remove button of the rule.
@@ -94,8 +106,10 @@ export function RulesList(props: { memberId: string; rules: RulesApi }): JSX.Ele
     setRemoveError(null);
     try {
       await api.current.revokeRule(ruleId);
+      write.succeeded();
     } catch (reason: unknown) {
       setRemoveError(toCoreError(reason));
+      write.failed(reason);
     }
     // Read the list again also after a failure: the rule can be gone.
     await load();
@@ -166,7 +180,7 @@ export function RulesList(props: { memberId: string; rules: RulesApi }): JSX.Ele
                     if (event.key === "Escape") {
                       event.preventDefault();
                       event.stopPropagation();
-                      if (removing === null) cancel(rule.id);
+                      if (!write.holding) cancel(rule.id);
                     }
                   }}
                 >
@@ -174,7 +188,8 @@ export function RulesList(props: { memberId: string; rules: RulesApi }): JSX.Ele
                     label="Remove the rule"
                     question="Remove this rule? The agent then asks again before this action."
                     confirmLabel="Remove rule"
-                    busy={removing !== null}
+                    busy={write.holding}
+                    late={write.late}
                     focusCancel
                     onConfirm={() => void remove(rule.id)}
                     onCancel={() => cancel(rule.id)}
@@ -190,6 +205,7 @@ export function RulesList(props: { memberId: string; rules: RulesApi }): JSX.Ele
           The rule was not removed: {errorText(removeError)}
         </p>
       )}
+      <LateLine late={write.late} />
     </section>
   );
 }

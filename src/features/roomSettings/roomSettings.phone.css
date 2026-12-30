@@ -1,0 +1,25 @@
+/*
+ * The phone form of the room settings, the switch "Full auto for every
+ * agent" and the room actions (docs/design-phone.md, sections 14.2 and 16.3;
+ * phone issue 3.3): one column. Each rule starts with [data-form="phone"]
+ * (section 14.1).
+ */
+
+[data-form="phone"] .room-settings-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+[data-form="phone"] .room-settings-field {
+  min-width: 0;
+}
+
+[data-form="phone"] .room-settings-actions,
+[data-form="phone"] .room-actions-buttons,
+[data-form="phone"] .room-actions-dialog-buttons {
+  flex-wrap: wrap;
+}
+
+[data-form="phone"] .room-actions-path,
+[data-form="phone"] .room-settings-untrusted {
+  overflow-wrap: anywhere;
+}

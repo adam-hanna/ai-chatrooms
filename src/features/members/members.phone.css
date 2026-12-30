@@ -1,0 +1,55 @@
+/*
+ * The phone form of the members panel (docs/design-phone.md, section 14.2,
+ * "Members panel"; phone issue 3.3): a list of rows, and the card of one
+ * agent as a page (`SubPage`). Each rule starts with [data-form="phone"]
+ * (section 14.1).
+ */
+
+[data-form="phone"] .members-panel {
+  padding: var(--space-3);
+}
+
+[data-form="phone"] .members-panel-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+[data-form="phone"] .members-phone-row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-1);
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 44px;
+  padding: var(--space-2) var(--space-3);
+  text-align: start;
+}
+
+[data-form="phone"] .members-phone-row-name {
+  font-weight: 600;
+}
+
+[data-form="phone"] .members-phone-row-facts {
+  color: var(--color-muted);
+  overflow-wrap: anywhere;
+}
+
+[data-form="phone"] .members-phone-row-warning {
+  color: var(--color-warning);
+}
+
+/* The page of a card: one column with the whole width. */
+[data-form="phone"] .phone-sub > .members-card-warning {
+  margin: var(--space-3) var(--space-3) 0;
+}
+
+[data-form="phone"] .phone-sub > .member-card {
+  margin: var(--space-3);
+}
+
+[data-form="phone"] .member-card .member-actions,
+[data-form="phone"] .member-card .member-context-actions {
+  flex-wrap: wrap;
+}

@@ -62,6 +62,16 @@ const BADGES = {
   room: { text: "Full auto", name: ROOM_FULL_AUTO_NAME, title: ROOM_FULL_AUTO_WARNING },
 } satisfies Record<BadgeKind, { text: string; name: string; title: string }>;
 
+/** The full warning of a badge: its hover text on the desktop, a text of the page on the phone. */
+export function badgeWarning(kind: BadgeKind): string {
+  return BADGES[kind].title;
+}
+
+/** The visible words of a badge. */
+export function badgeText(kind: BadgeKind): string {
+  return BADGES[kind].text;
+}
+
 /**
  * The safety badge. It does not depend on hover or on colour: it has a warning
  * icon, a visible text, and a text for a screen reader that says what it

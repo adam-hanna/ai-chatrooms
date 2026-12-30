@@ -131,6 +131,16 @@
   overflow: visible;
 }
 
+/*
+ * The room settings as a sub page of the shell (phone issue 3.3; review of
+ * PR #608, decision 3): the page scrolls as a whole, not a box in it.
+ */
+[data-form="phone"] .phone-sub > .room-settings-slot {
+  max-height: none;
+  overflow: visible;
+  padding: var(--space-3) var(--space-4);
+}
+
 [data-form="phone"] .room-phone .room-timeline {
   display: flex;
   flex: 1 1 auto;
