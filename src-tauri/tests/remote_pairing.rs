@@ -79,6 +79,7 @@ async fn start(
             app_version: APP.to_owned(),
             computer_name: "Desk".to_owned(),
             os: Some(os.clone()),
+            system_warning: None,
         },
         settings,
     )
@@ -602,6 +603,56 @@ async fn a_direct_connection_is_retried_before_it_is_accepted() {
     assert!(after.retried > before.retried, "{after:?}");
     assert_eq!(after.accepted, before.accepted + 1, "{after:?}");
     assert_eq!(after.ignored, before.ignored, "{after:?}");
+}
+
+/// Issue #599: a phone whose short key (the first 8 hex characters of its
+/// key) another paired phone has is refused with `BadDeviceKey`, at the
+/// pairing and at the write, so that the page and a phone can name each
+/// phone by its short key. The same phone pairs again as before.
+#[tokio::test]
+async fn a_phone_with_the_short_key_of_another_phone_is_refused() {
+    let rig = rig().await;
+    let phone = SecretKey::generate();
+    let mut twin = *phone.public().as_bytes();
+    for byte in &mut twin[4..] {
+        *byte ^= 0xff;
+    }
+    rig.service.add_phone_for_test(&twin, "Twin").await.unwrap();
+    // At the pairing: refused before the question of the computer.
+    let text = rig.code().await;
+    assert_eq!(
+        rig.pair_with(&text, &hello_for(&text, &phone, "Same short key"))
+            .await,
+        vec![PairFromComputer::Refused {
+            reason: PairRefusal::BadDeviceKey
+        }]
+    );
+    assert!(
+        !rig.os
+            .calls()
+            .iter()
+            .any(|call| matches!(call, OsCall::AskPairing { .. }))
+    );
+    // At the write too.
+    assert_eq!(
+        rig.service
+            .add_phone_for_test(phone.public().as_bytes(), "Same short key")
+            .await,
+        Err(Reason::BadDeviceKey)
+    );
+    // The phone with the same full key replaces its own entry.
+    rig.service
+        .add_phone_for_test(&twin, "Twin again")
+        .await
+        .unwrap();
+    let names: Vec<String> = rig
+        .service
+        .view()
+        .phones
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    assert_eq!(names, ["Twin again"]);
 }
 
 #[tokio::test]

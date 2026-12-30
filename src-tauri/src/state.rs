@@ -1983,7 +1983,10 @@ async fn start_remote(
     settings: RemoteSettings,
     hold: UpdateHold,
 ) -> bool {
-    let service = RemoteService::start(core, settings, hold);
+    // Issue #598: the warning of section 19.3 names the CLIs by the texts
+    // `remoteNote` of the catalog; `src/remote/` never reads the catalog.
+    let notes = core.providers().catalog().remote_notes();
+    let service = RemoteService::start(core, settings, hold, notes);
     let hook = Arc::new(PhoneNoticeHook(Arc::downgrade(&service)));
     match access.attach(service) {
         Err(service) => {
@@ -2012,6 +2015,7 @@ impl PhoneNotices for PhoneNoticeHook {
         if let Some(service) = self.0.upgrade() {
             service.phone_notice(
                 notice_kind_text(notice.kind),
+                notice.room.as_str(),
                 &notice.room_name,
                 notice.member_name.as_deref(),
                 notice.count,
@@ -2514,6 +2518,7 @@ mod tests {
                 &core,
                 RemoteSettings::OFF,
                 UpdateHold::default(),
+                Vec::new(),
             ))
             .unwrap();
         assert!(access.service().is_some());
@@ -2524,7 +2529,8 @@ mod tests {
                 .attach(RemoteService::start(
                     &core,
                     RemoteSettings::OFF,
-                    UpdateHold::default()
+                    UpdateHold::default(),
+                    Vec::new()
                 ))
                 .is_err()
         );
@@ -2587,6 +2593,7 @@ mod tests {
                 &core,
                 RemoteSettings::OFF,
                 UpdateHold::default(),
+                Vec::new(),
             ))
             .unwrap();
         core.abort().await;
@@ -2596,7 +2603,8 @@ mod tests {
                 .attach(RemoteService::start(
                     &core,
                     RemoteSettings::OFF,
-                    UpdateHold::default()
+                    UpdateHold::default(),
+                    Vec::new()
                 ))
                 .is_err()
         );

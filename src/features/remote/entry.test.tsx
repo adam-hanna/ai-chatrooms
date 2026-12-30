@@ -16,6 +16,8 @@ const TEXT = `aichatrooms-pair:1?id=${"0".repeat(64)}&s=${"e".repeat(64)}&n=Test
 
 const SHOWING: RemoteAccessView = {
   state: { kind: "on" },
+  checked: true,
+  systemWarning: null,
   startAtLogin: false,
   stayAwake: "while_agents_work",
   ownRelay: null,

@@ -493,6 +493,12 @@ pub enum Push {
     Notice {
         seq: u64,
         kind: String,
+        /// The ID of the room of the notice (issue #599): the phone decides
+        /// "this room is in front" by it, not by the name, because two rooms
+        /// can have one name. `None` for a notice of the computer (a new
+        /// phone, a removal), whose `roomName` is the name of the computer.
+        #[serde(default)]
+        room_id: Option<String>,
         room_name: String,
         member_name: Option<String>,
         count: u32,
@@ -984,14 +990,20 @@ mod tests {
             serde_json::to_value(Push::Notice {
                 seq: 3,
                 kind: "approval".into(),
+                room_id: Some("room-1".into()),
                 room_name: "r".into(),
                 member_name: None,
                 count: 1,
             })
             .unwrap(),
-            json!({ "type": "notice", "seq": 3, "kind": "approval", "roomName": "r",
-                    "memberName": null, "count": 1 })
+            json!({ "type": "notice", "seq": 3, "kind": "approval", "roomId": "room-1",
+                    "roomName": "r", "memberName": null, "count": 1 })
         );
+        // A frame with no `roomId` (an earlier build) still reads.
+        let old: Push = serde_json::from_value(json!({ "type": "notice", "seq": 3,
+            "kind": "approval", "roomName": "r", "memberName": null, "count": 1 }))
+        .unwrap();
+        assert!(matches!(old, Push::Notice { room_id: None, .. }));
     }
 
     #[test]
@@ -1204,6 +1216,7 @@ mod tests {
             Push::Notice {
                 seq: 2,
                 kind: "approval".into(),
+                room_id: Some("secret-id".into()),
                 room_name: "secret room".into(),
                 member_name: Some("secret agent".into()),
                 count: 1,
