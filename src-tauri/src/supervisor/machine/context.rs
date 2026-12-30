@@ -1819,6 +1819,10 @@ mod tests {
             (HoldReason::RoomPaused, ContextTrigger::Human, true),
             (HoldReason::RoomBusy, ContextTrigger::Human, true),
             (HoldReason::TurnLimit, ContextTrigger::Human, true),
+            // The updater (`docs/design-updater.md`, section 7.1): a request
+            // that the command accepted before the hold still runs; the
+            // update waits for `compacting`.
+            (HoldReason::AppUpdate, ContextTrigger::Human, true),
             (HoldReason::RateLimited, ContextTrigger::Human, false),
             (HoldReason::RoomPaused, ContextTrigger::Moderator, false),
             (HoldReason::RoomPaused, ContextTrigger::Threshold, false),

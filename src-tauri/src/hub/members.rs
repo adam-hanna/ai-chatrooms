@@ -645,13 +645,19 @@ impl Hub {
     /// `finish_revs` writes nothing for the input: the revisions reach the
     /// agent in its next delivery turn (design-m2 7.1). No step that can
     /// fail comes between the commit of the claim and the answer.
+    ///
+    /// The updater (`docs/design-updater.md`, section 7.1): during the hold
+    /// on new work the urgent claim takes nothing (`Nothing`), so that the
+    /// running turn gets no new work. The urgent delivery stays `pending`.
+    /// The next claim of the member is held, and the wake of "off" delivers
+    /// it in a normal turn, one time.
     pub(super) async fn claim_urgent(
         &mut self,
         member: &MemberId,
         input: &InputId,
     ) -> Result<(Claim, Option<UiEvent>, After), HubError> {
         let recipient = self.member_row(member).await?;
-        if recipient.removed_at.is_some() {
+        if recipient.removed_at.is_some() || self.update_hold {
             return Ok((Claim::Nothing, None, After::default()));
         }
         let room = self.room_row(&recipient.room_id).await?;
@@ -735,6 +741,8 @@ impl Hub {
         self.slot_waiters.remove(room);
         self.deadlines
             .retain(|(_, deadline_room, _)| deadline_room != room);
+        self.parked
+            .retain(|(deadline_room, _), _| deadline_room != room);
         for input in &inputs {
             self.input_revs.remove(input);
         }

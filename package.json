@@ -8,7 +8,9 @@
   },
   "scripts": {
     "dev": "vite",
+    "dev:phone": "vite --mode phone-browser",
     "build": "pnpm typecheck && vite build && node scripts/check-parse-worker.mjs",
+    "build:phone": "pnpm typecheck && vite build --mode phone && node scripts/check-parse-worker.mjs mobile/dist",
     "typecheck": "tsc -b",
     "lint": "biome check .",
     "format": "biome check --write .",
