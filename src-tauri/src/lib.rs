@@ -66,6 +66,7 @@ pub fn run() {
     // refused call at each page load. The UI must not use these three names.
     // The opener does not open the links of the webview by itself.
     let context = tauri::generate_context!();
+    let product = context.package_info().name.clone();
     let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -73,7 +74,11 @@ pub fn run() {
             tauri_plugin_opener::Builder::new()
                 .open_js_links_on_click(false)
                 .build(),
-        );
+        )
+        // Phone issue 2.3 (`docs/design-phone.md`, section 13.2): the login
+        // item that starts the app with `--hidden`. Only `background/`
+        // calls it, from Rust; the webview gets no permission of it.
+        .plugin(background::autostart::plugin(&product));
     // The updater plugin (`docs/design-updater.md`, section 4), only when
     // `tauri.conf.json` has `plugins.updater` (section 3). Only
     // `update/source.rs` names it, and only the update service calls it:
@@ -104,9 +109,9 @@ pub fn run() {
 
     match app {
         Ok(app) => app.run(|app, event| {
-            // Phone issue 0.2 (`docs/design-phone.md`, section 13.1): each run
+            // Phone issue 2.3 (`docs/design-phone.md`, section 13.1): each run
             // event goes to `background`, for the click on the icon in the
-            // Dock. The stub does nothing.
+            // Dock.
             background::on_run_event(app, &event);
             // The updater (`docs/design-updater.md`, section 7.2, "No exit
             // during the install"): an exit that the app did not ask for
@@ -122,6 +127,9 @@ pub fn run() {
                 return;
             }
             if ends_core(&event) {
+                // The tray, the login item and the sleep lock act no more:
+                // the end of the app is not a "Turn off".
+                background::on_end(app);
                 shutdown(app);
             }
             if matches!(event, RunEvent::Exit) {
@@ -147,9 +155,10 @@ pub fn ends_core(event: &RunEvent) -> bool {
     matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit)
 }
 
-/// Phone issue 0.2 (`docs/design-phone.md`, section 13.1): a close request
-/// of the main window asks `background::on_close`. The stub says "close", so
-/// the close ends the app as today.
+/// Phone issue 2.3 (`docs/design-phone.md`, section 13.1): a close request
+/// of the main window asks `background::on_close`. With remote access off it
+/// says "close", and the close ends the app as today. With remote access on
+/// it puts the window away itself (hide, or minimize) and says "hide".
 fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
     // The updater: the window that shows "Installing" stays open until the
     // app starts again (section 7.2, "No exit during the install").
@@ -165,9 +174,6 @@ fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
         && background::on_close(window) == background::CloseAction::Hide
     {
         api.prevent_close();
-        if let Err(error) = window.hide() {
-            tracing::warn!(%error, "cannot hide the window");
-        }
     }
 }
 
@@ -186,8 +192,9 @@ fn setup<R: Runtime>(app: &App<R>) {
     // of its own, next to `CoreState`. `state::launch` starts it after
     // `core://ready`.
     app.manage(update_service(app));
-    // Phone issue 0.2: the tray and the start at login. The stub does
-    // nothing.
+    // Phone issue 2.3 (`docs/design-phone.md`, section 13): the window by the
+    // argument `--hidden` (the window starts hidden in `tauri.conf.json`),
+    // the tray, the login item and the stay awake.
     background::on_setup(app);
     // Phone issue 1.1: the panels and the notifications of remote access
     // (`docs/design-phone.md`, sections 8.2 and 9.7), before the core starts.

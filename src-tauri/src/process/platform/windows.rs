@@ -1723,6 +1723,14 @@ pub fn git_stub_without_tools(stderr: &str) -> bool {
     false
 }
 
+// The tray of remote access (`docs/design-phone.md`, section 13.1; phone
+// issue 2.3).
+
+/// Tells if the tray can load its library. Windows has its tray in the OS.
+pub fn tray_library_loads() -> bool {
+    true
+}
+
 // File and byte helpers of `cli_env`.
 
 /// An `OsString` from raw bytes. On Windows the bytes must be UTF-8: each
