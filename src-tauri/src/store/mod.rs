@@ -102,6 +102,7 @@ use crate::error::Result;
 use crate::model::UnixMillis;
 
 mod approvals;
+pub mod copy;
 pub mod hub;
 pub mod process;
 mod read;

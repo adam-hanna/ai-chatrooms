@@ -23,13 +23,14 @@ pub mod process;
 pub mod state;
 pub mod store;
 pub mod supervisor;
+pub mod update;
 pub mod worktree;
 
 use tauri::{App, AppHandle, Manager, RunEvent, Runtime};
 
 pub use error::{Error, Result};
 
-use crate::state::CoreState;
+use crate::state::{CoreState, UpdateHold};
 
 /// The label of the main window in `tauri.conf.json`.
 pub const MAIN_WINDOW: &str = "main";
@@ -62,6 +63,12 @@ pub fn run() {
                 .build(),
         )
         .manage(CoreState::new())
+        // The hold on new work of the updater (`docs/design-updater.md`,
+        // section 7.1). It lives longer than the core. The updater plugin
+        // is not registered: only `update/source.rs` (issue U3) names it,
+        // and the build has no `plugins.updater` until the key commit of
+        // issue U6 (section 3). So the app sends no request.
+        .manage(UpdateHold::default())
         .invoke_handler(commands::handler())
         .setup(|app| {
             setup(app);

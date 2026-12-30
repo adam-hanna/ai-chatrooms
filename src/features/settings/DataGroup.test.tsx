@@ -26,6 +26,7 @@ function renderGroup(change: Partial<DataGroupProps> = {}) {
       databasePath: "/Users/someone/Library/Application Support/app/aichatrooms.sqlite",
       logDir: "/Users/someone/Library/Application Support/app/logs",
       databaseBytes: 5 * 1024 * 1024,
+      copies: [],
     },
     rooms: ROOMS,
     onReveal: vi.fn(() => Promise.resolve()),

@@ -502,6 +502,15 @@ impl Hub {
                 let result = self.moderator_control(&caller, &target, action).await;
                 self.answer("moderator_control", reply, result);
             }
+            // The updater (`docs/design-updater.md`, section 7.1): issue U4
+            // builds the hold.
+            HubCommand::SetUpdateHold { on: _, reply } => {
+                self.answer(
+                    "set_update_hold",
+                    reply,
+                    Err(HubError::NotImplemented("set_update_hold")),
+                );
+            }
         }
         None
     }
@@ -1348,7 +1357,8 @@ impl Hub {
                     self.room_event(&room.id, kind, &mut after).await?;
                 }
             }
-            HoldReason::RoomPaused | HoldReason::RateLimited => {}
+            // `AppUpdate`: issue U4 (`docs/design-updater.md`, section 7.1).
+            HoldReason::RoomPaused | HoldReason::RateLimited | HoldReason::AppUpdate => {}
         }
         Ok(after)
     }

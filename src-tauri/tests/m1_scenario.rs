@@ -1189,6 +1189,7 @@ fn no_code_outside_tests_makes_a_not_implemented_value() {
                 .chain(M3_STUB_FILES)
                 .chain(M4_STUB_FILES)
                 .chain(M5_STUB_FILES)
+                .chain(UPDATER_STUB_FILES)
                 .flat_map(|files| files.iter())
                 .any(|stub| file == Path::new(stub))
         }) {
@@ -1331,7 +1332,22 @@ const STUBS_M5_3_1: &[&str] = &[];
 /// `ModeratorControl` (issue 1 adds the stub).
 const STUBS_459_4: &[&str] = &[];
 
-/// Each file of a non-empty M4 or M5 stub list exists and still has a stub,
+/// The files with the stubs of the updater (`docs/design-updater.md`,
+/// section 16; issue U1, #504), one list for each issue that builds them.
+/// An issue makes only its own list empty (`&[]`). It does not delete its
+/// `const` or edit [`UPDATER_STUB_FILES`].
+const UPDATER_STUB_FILES: &[&[&str]] = &[STUBS_UPD_U2, STUBS_UPD_U4, STUBS_UPD_U5];
+
+/// Issue U2: `store::copy::{list_copies, delete_copies}`.
+const STUBS_UPD_U2: &[&str] = &["store/copy.rs"];
+
+/// Issue U4: the hub step `SetUpdateHold`.
+const STUBS_UPD_U4: &[&str] = &["hub/actor.rs"];
+
+/// Issue U5: `ProcessManager::end_watchdog`.
+const STUBS_UPD_U5: &[&str] = &["process/manager.rs"];
+
+/// Each file of a non-empty M4, M5 or updater stub list exists and still has a stub,
 /// so that the issue that builds it also empties its list.
 #[test]
 fn each_m4_stub_file_still_has_a_stub() {
@@ -1339,6 +1355,7 @@ fn each_m4_stub_file_still_has_a_stub() {
     for file in M4_STUB_FILES
         .iter()
         .chain(M5_STUB_FILES)
+        .chain(UPDATER_STUB_FILES)
         .flat_map(|files| files.iter())
     {
         let text = std::fs::read_to_string(src.join(file)).unwrap();

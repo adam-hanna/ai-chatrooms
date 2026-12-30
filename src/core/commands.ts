@@ -13,6 +13,7 @@ import type { ApprovalAnswer } from "../bindings/ApprovalAnswer";
 import type { ApprovalId } from "../bindings/ApprovalId";
 import type { ApprovalRuleView } from "../bindings/ApprovalRuleView";
 import type { ApprovalView } from "../bindings/ApprovalView";
+import type { ConfirmWhen } from "../bindings/ConfirmWhen";
 import type { DataInfo } from "../bindings/DataInfo";
 import type { DecisionDraft } from "../bindings/DecisionDraft";
 import type { ExportFormat } from "../bindings/ExportFormat";
@@ -47,6 +48,7 @@ import type { TemplateSummary } from "../bindings/TemplateSummary";
 import type { TranscriptEvent } from "../bindings/TranscriptEvent";
 import type { TranscriptTurn } from "../bindings/TranscriptTurn";
 import type { TurnId } from "../bindings/TurnId";
+import type { UpdateStatus } from "../bindings/UpdateStatus";
 import type { WorktreeStatus } from "../bindings/WorktreeStatus";
 import { toCoreError } from "./errors";
 
@@ -59,16 +61,21 @@ export const COMMANDS = {
   answerApproval: "answer_approval",
   answerClose: "answer_close",
   appInfo: "app_info",
+  cancelUpdate: "cancel_update",
+  checkForUpdate: "check_for_update",
   chooseCliPath: "choose_cli_path",
   clearCliPath: "clear_cli_path",
   compactMember: "compact_member",
+  confirmUpdate: "confirm_update",
   continueMessage: "continue_message",
   createRoom: "create_room",
   decideMessage: "decide_message",
+  deleteDatabaseCopies: "delete_database_copies",
   deleteRoom: "delete_room",
   deleteTemplate: "delete_template",
   deleteWorktree: "delete_worktree",
   describeSession: "describe_session",
+  dismissUpdateResult: "dismiss_update_result",
   editMember: "edit_member",
   exportRoom: "export_room",
   getAgent: "get_agent",
@@ -81,6 +88,7 @@ export const COMMANDS = {
   getRoom: "get_room",
   getRoomDefaults: "get_room_defaults",
   getTemplate: "get_template",
+  getUpdateStatus: "get_update_status",
   inspectRepo: "inspect_repo",
   listApprovalRules: "list_approval_rules",
   listApprovals: "list_approvals",
@@ -90,6 +98,7 @@ export const COMMANDS = {
   listSessions: "list_sessions",
   listTemplates: "list_templates",
   markRoomRead: "mark_room_read",
+  openReleasePage: "open_release_page",
   postMessage: "post_message",
   readMessages: "read_messages",
   readRoomEvents: "read_room_events",
@@ -114,7 +123,10 @@ export const COMMANDS = {
   setRoomDefaults: "set_room_defaults",
   setRoomFullAuto: "set_room_full_auto",
   setRoomState: "set_room_state",
+  setUpdateSettings: "set_update_settings",
+  skipUpdate: "skip_update",
   startFresh: "start_fresh",
+  startUpdate: "start_update",
   stopTurn: "stop_turn",
   updateRoom: "update_room",
   worktreeStatus: "worktree_status",
@@ -538,6 +550,14 @@ export function getDataInfo(): Promise<DataInfo> {
   return call<DataInfo>(COMMANDS.getDataInfo);
 }
 
+/**
+ * Deletes each database copy that the updater made (docs/design-updater.md,
+ * section 8.3). It takes no name and no path.
+ */
+export async function deleteDatabaseCopies(): Promise<void> {
+  await call<null>(COMMANDS.deleteDatabaseCopies);
+}
+
 /** The folders that `revealDataDir` can show. */
 export type DataDirKind = "database" | "logs";
 
@@ -558,4 +578,52 @@ export function exportRoom(roomId: RoomId, format: ExportFormat): Promise<Export
 /** Deletes a closed room and its rows. The worktrees stay on disk. */
 export async function deleteRoom(roomId: RoomId): Promise<void> {
   await call<null>(COMMANDS.deleteRoom, { roomId });
+}
+
+// The updater (docs/design-updater.md, section 4.2). Each command is
+// desktop only. `update://changed` gives each change of the state.
+
+/** Returns the state of the updater. Does not wait for the core. */
+export function getUpdateStatus(): Promise<UpdateStatus> {
+  return call<UpdateStatus>(COMMANDS.getUpdateStatus);
+}
+
+/** A check now. Refused when the switch is off or the build is not configured. */
+export async function checkForUpdate(): Promise<void> {
+  await call<null>(COMMANDS.checkForUpdate);
+}
+
+/** Starts the download of the offer. */
+export async function startUpdate(): Promise<void> {
+  await call<null>(COMMANDS.startUpdate);
+}
+
+/** The answer after the download: restart now, or when no agent works. */
+export async function confirmUpdate(when: ConfirmWhen): Promise<void> {
+  await call<null>(COMMANDS.confirmUpdate, { when });
+}
+
+/** Back to idle from a download, the question or the wait. The offer stays. */
+export async function cancelUpdate(): Promise<void> {
+  await call<null>(COMMANDS.cancelUpdate);
+}
+
+/** Hides the notice for this version. */
+export async function skipUpdate(version: string): Promise<void> {
+  await call<null>(COMMANDS.skipUpdate, { version });
+}
+
+/** Removes the result of the last install and the last error. */
+export async function dismissUpdateResult(): Promise<void> {
+  await call<null>(COMMANDS.dismissUpdateResult);
+}
+
+/** Opens the release page in the browser. The core has the URL. */
+export async function openReleasePage(): Promise<void> {
+  await call<null>(COMMANDS.openReleasePage);
+}
+
+/** The switch "Check for updates". */
+export async function setUpdateSettings(autoCheck: boolean): Promise<void> {
+  await call<null>(COMMANDS.setUpdateSettings, { autoCheck });
 }

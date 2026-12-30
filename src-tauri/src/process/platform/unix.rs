@@ -1483,6 +1483,40 @@ pub fn exit_signal_pipe() -> std::io::Result<std::fs::File> {
     Ok(std::fs::File::from(read))
 }
 
+/// The updater (`docs/design-updater.md`, section 6): `Ok(true)` when the
+/// user can write `path` (`access(W_OK)`), `Ok(false)` when the system
+/// refuses it. Issue U3 builds it.
+///
+/// # Errors
+///
+/// Returns another error of the system call. Until issue U3: an error of
+/// the kind `Unsupported`.
+pub fn can_write(path: &std::path::Path) -> std::io::Result<bool> {
+    let _ = path;
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "not implemented: can_write",
+    ))
+}
+
+/// The updater (`docs/design-updater.md`, sections 6.3 and 6.4): starts the
+/// new AppImage at `path` after the core stopped. The process outlives the
+/// core (owner decision D9): it has no record and no watchdog entry. It gets
+/// [`environment_for_programs`](super::environment_for_programs), and each
+/// descriptor from 3 up is close-on-exec. Issue U3 builds it.
+///
+/// # Errors
+///
+/// Returns the error of the start. Until issue U3: an error of the kind
+/// `Unsupported`.
+pub fn start_app_image(path: &std::path::Path) -> std::io::Result<()> {
+    let _ = path;
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "not implemented: start_app_image",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;

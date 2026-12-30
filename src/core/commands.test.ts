@@ -15,16 +15,21 @@ import {
   answerClose,
   appInfo,
   COMMANDS,
+  cancelUpdate,
+  checkForUpdate,
   chooseCliPath,
   clearCliPath,
   compactMember,
+  confirmUpdate,
   continueMessage,
   createRoom,
   decideMessage,
+  deleteDatabaseCopies,
   deleteRoom,
   deleteTemplate,
   deleteWorktree,
   describeSession,
+  dismissUpdateResult,
   editMember,
   exportRoom,
   getAgent,
@@ -37,6 +42,7 @@ import {
   getRoom,
   getRoomDefaults,
   getTemplate,
+  getUpdateStatus,
   inspectRepo,
   listApprovalRules,
   listApprovals,
@@ -46,6 +52,7 @@ import {
   listSessions,
   listTemplates,
   markRoomRead,
+  openReleasePage,
   postMessage,
   readMessages,
   readRoomEvents,
@@ -70,7 +77,10 @@ import {
   setRoomDefaults,
   setRoomFullAuto,
   setRoomState,
+  setUpdateSettings,
+  skipUpdate,
   startFresh,
+  startUpdate,
   stopTurn,
   updateRoom,
   worktreeStatus,
@@ -273,6 +283,17 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
   await readTurn("m1", "t1", 4);
   await readTurnRow("m1", "t1", 2);
   await sendOpenPart("m1");
+  // The updater (docs/design-updater.md, section 4.2).
+  await getUpdateStatus();
+  await checkForUpdate();
+  await startUpdate();
+  await confirmUpdate("when_idle");
+  await cancelUpdate();
+  await skipUpdate("0.3.0");
+  await dismissUpdateResult();
+  await openReleasePage();
+  await setUpdateSettings(false);
+  await deleteDatabaseCopies();
 
   expect(calls).toEqual([
     { cmd: "list_providers", args: { refresh: true } },
@@ -338,6 +359,16 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
     { cmd: "read_turn", args: { memberId: "m1", turnId: "t1", afterIdx: 4 } },
     { cmd: "read_turn_row", args: { memberId: "m1", turnId: "t1", idx: 2 } },
     { cmd: "send_open_part", args: { memberId: "m1" } },
+    { cmd: "get_update_status", args: {} },
+    { cmd: "check_for_update", args: {} },
+    { cmd: "start_update", args: {} },
+    { cmd: "confirm_update", args: { when: "when_idle" } },
+    { cmd: "cancel_update", args: {} },
+    { cmd: "skip_update", args: { version: "0.3.0" } },
+    { cmd: "dismiss_update_result", args: {} },
+    { cmd: "open_release_page", args: {} },
+    { cmd: "set_update_settings", args: { autoCheck: false } },
+    { cmd: "delete_database_copies", args: {} },
   ]);
   // Each command of the list has a wrapper that this test called.
   expect(new Set(calls.map((call) => call.cmd))).toEqual(

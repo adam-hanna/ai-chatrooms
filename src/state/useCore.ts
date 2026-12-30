@@ -10,6 +10,7 @@ import {
   continueMessage,
   createRoom,
   decideMessage,
+  deleteDatabaseCopies,
   deleteRoom,
   deleteTemplate,
   deleteWorktree,
@@ -25,6 +26,7 @@ import {
   getRoom,
   getRoomDefaults,
   getTemplate,
+  getUpdateStatus,
   inspectRepo,
   listApprovalRules,
   listApprovals,
@@ -126,6 +128,9 @@ export const coreApi: CoreApi = {
   // Issue #370 (docs/design-m4.md, section 20.5).
   getRepoTrust,
   setRepoTrust,
+  // The updater (docs/design-updater.md, sections 4.2 and 8.3).
+  getUpdateStatus,
+  deleteDatabaseCopies,
 };
 
 /**

@@ -463,12 +463,17 @@ pub enum HoldReason {
     TurnLimit,
     /// The provider gave a rate or usage limit.
     RateLimited,
+    /// The app is about to update: no new turn starts until the restart
+    /// (`docs/design-updater.md`, section 7.1). In memory only: `recover`
+    /// gives a member with this stored reason its start status.
+    AppUpdate,
 }
 text_enum!(HoldReason {
     RoomPaused => "room_paused",
     RoomBusy => "room_busy",
     TurnLimit => "turn_limit",
     RateLimited => "rate_limited",
+    AppUpdate => "app_update",
 });
 
 /// The action of a routing decision: the column `routing_decisions.action`.

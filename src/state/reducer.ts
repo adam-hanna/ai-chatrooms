@@ -26,6 +26,7 @@ import type { RoomSettings } from "../bindings/RoomSettings";
 import type { RoomSnapshot } from "../bindings/RoomSnapshot";
 import type { RoomSummary } from "../bindings/RoomSummary";
 import type { TemplateSummary } from "../bindings/TemplateSummary";
+import type { UpdateStatus } from "../bindings/UpdateStatus";
 import { shortenHomePaths } from "../core/coreText";
 import type { CoreError } from "../core/errors";
 import type { CoreEvent } from "../core/events";
@@ -155,6 +156,12 @@ export type UiState = {
    * it or starts the next change.
    */
   providerChange: ProviderChangeState;
+  /**
+   * The state of the updater (docs/design-updater.md, section 4.1).
+   * `get_update_status` gives it, and `update://changed` replaces it in
+   * full. `null` until the first value.
+   */
+  update: UpdateStatus | null;
 };
 
 /** The kind of one change of the provider settings (issue 5.1). */
@@ -240,7 +247,9 @@ export type Action =
       error: CoreError | null;
     }
   /** The user dismisses the result of a provider. */
-  | { type: "providerChangeDismiss"; provider: string };
+  | { type: "providerChangeDismiss"; provider: string }
+  /** The result of `get_update_status`: it replaces the state of the updater. */
+  | { type: "update"; status: UpdateStatus };
 
 /** One value of an M4 settings read, with its name. */
 export type SettingsValue = {
@@ -282,6 +291,7 @@ export const initialState: UiState = {
     dataInfo: null,
   },
   providerChange: { running: null, results: {} },
+  update: null,
 };
 
 export function reduce(state: UiState, action: Action): UiState {
@@ -357,6 +367,8 @@ export function reduce(state: UiState, action: Action): UiState {
       const { [action.provider]: _gone, ...results } = state.providerChange.results;
       return { ...state, providerChange: { ...state.providerChange, results } };
     }
+    case "update":
+      return { ...state, update: action.status };
   }
 }
 
@@ -669,6 +681,8 @@ function reduceEvent(state: UiState, event: CoreEvent): UiState {
       return reduceApprovalChanged(state, event.payload);
     case "room://deleted":
       return reduceRoomDeleted(state, event.payload.roomId);
+    case "update://changed":
+      return { ...state, update: event.payload };
   }
 }
 

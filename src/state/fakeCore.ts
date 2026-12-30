@@ -42,6 +42,7 @@ import type { RoomSummary } from "../bindings/RoomSummary";
 import type { RoomTemplate } from "../bindings/RoomTemplate";
 import type { SessionOption } from "../bindings/SessionOption";
 import type { TemplateSummary } from "../bindings/TemplateSummary";
+import type { UpdateStatus } from "../bindings/UpdateStatus";
 import type { WorktreeStatus } from "../bindings/WorktreeStatus";
 import type { CoreEvent } from "../core/events";
 import { DEFAULT_ROOM_SETTINGS } from "../features/roomSettings/limits";
@@ -73,6 +74,18 @@ export const DATA_INFO: DataInfo = {
   databasePath: "/data/aichatrooms.sqlite",
   logDir: "/data/logs",
   databaseBytes: 4096,
+  copies: [],
+};
+/** The updater of a build with no public key (docs/design-updater.md, section 3). */
+export const UPDATE_STATUS: UpdateStatus = {
+  currentVersion: "1.2.3",
+  configured: false,
+  autoCheck: true,
+  lastCheck: null,
+  offer: null,
+  phase: { kind: "idle" },
+  error: null,
+  lastInstall: null,
 };
 
 type Calls = {
@@ -138,6 +151,8 @@ type Calls = {
   revealDataDir: [which: "database" | "logs"];
   exportRoom: [roomId: string, format: ExportFormat];
   deleteRoom: [roomId: string];
+  getUpdateStatus: [];
+  deleteDatabaseCopies: [];
 };
 
 type Results = {
@@ -198,6 +213,8 @@ type Results = {
   revealDataDir: undefined;
   exportRoom: ExportReceipt | null;
   deleteRoom: undefined;
+  getUpdateStatus: UpdateStatus;
+  deleteDatabaseCopies: undefined;
 };
 
 export type CommandName = keyof Calls;
@@ -214,6 +231,8 @@ const AUTO_ANSWERS: { [Name in CommandName]?: () => Results[Name] } = {
   getRoomDefaults: () => DEFAULT_ROOM_SETTINGS,
   getNotificationSettings: () => NOTIFICATION_SETTINGS,
   getDataInfo: () => DATA_INFO,
+  // The updater: the controller reads it after the start of the core.
+  getUpdateStatus: () => UPDATE_STATUS,
 };
 
 type Pending<Name extends CommandName> = { args: Calls[Name]; reply: Deferred<Results[Name]> };
@@ -285,6 +304,8 @@ export class FakeCore {
     revealDataDir: [],
     exportRoom: [],
     deleteRoom: [],
+    getUpdateStatus: [],
+    deleteDatabaseCopies: [],
   };
   /** The commands that answer at once. */
   private readonly auto = new Set<CommandName>(Object.keys(AUTO_ANSWERS) as CommandName[]);
@@ -355,6 +376,8 @@ export class FakeCore {
     revealDataDir: (which) => this.call("revealDataDir", which),
     exportRoom: (roomId, format) => this.call("exportRoom", roomId, format),
     deleteRoom: (roomId) => this.call("deleteRoom", roomId),
+    getUpdateStatus: () => this.call("getUpdateStatus"),
+    deleteDatabaseCopies: () => this.call("deleteDatabaseCopies"),
   };
 
   /** The command waits for the test from now on, as each other command does. */
