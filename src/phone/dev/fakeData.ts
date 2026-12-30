@@ -11,11 +11,13 @@ import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { AppInfo } from "../../bindings/AppInfo";
 import type { ApprovalView } from "../../bindings/ApprovalView";
 import type { DataInfo } from "../../bindings/DataInfo";
+import type { FolderPage } from "../../bindings/FolderPage";
 import type { MemberView } from "../../bindings/MemberView";
 import type { MessageView } from "../../bindings/MessageView";
 import type { NotificationSettings } from "../../bindings/NotificationSettings";
 import type { ProviderSettings } from "../../bindings/ProviderSettings";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
+import type { RepoInfo } from "../../bindings/RepoInfo";
 import type { RoomSnapshot } from "../../bindings/RoomSnapshot";
 import type { RoomSummary } from "../../bindings/RoomSummary";
 import type { TranscriptTurn } from "../../bindings/TranscriptTurn";
@@ -410,4 +412,74 @@ export function sampleTurns(previewBytes: number): TranscriptTurn[] {
       ],
     },
   ];
+}
+
+/**
+ * Phone issue 3.3: an invented folder tree for the folder browser of the
+ * wizard. The roots are the home folder and the folders of the two rooms.
+ */
+const FOLDERS: Record<string, string[]> = {
+  "/home/demo": ["archive", "notes", "projects"],
+  "/home/demo/projects": ["parser", "website", "a-folder-with-a-very-long-name-for-the-layout"],
+  "/home/demo/projects/parser": ["docs", "src", "tests"],
+  "/work/sample-repo": ["docs", "src"],
+  "/work/sample-docs": [],
+};
+
+const GIT_FOLDERS = new Set([
+  "/home/demo/projects/parser",
+  "/home/demo/projects/website",
+  "/work/sample-repo",
+  "/work/sample-docs",
+]);
+
+const FOLDER_ROOTS = ["/home/demo", "/work/sample-repo", "/work/sample-docs"];
+
+/** The page of `list_folders` for `path` (`null`: the roots). */
+export function sampleFolders(path: string | null): FolderPage {
+  const item = (name: string, full: string) => ({
+    name,
+    path: full,
+    isGitRepo: GIT_FOLDERS.has(full),
+  });
+  if (path === null) {
+    return {
+      path: null,
+      parent: null,
+      folders: FOLDER_ROOTS.map((root) =>
+        item(root === "/home/demo" ? "Home" : (root.split("/").pop() ?? root), root),
+      ),
+      more: false,
+    };
+  }
+  const inRoot = FOLDER_ROOTS.find((root) => path === root || path.startsWith(`${root}/`));
+  if (inRoot === undefined) {
+    throw {
+      kind: "invalid",
+      message:
+        "the folder is not inside your home folder or the folder of a room; choose another folder",
+    };
+  }
+  const parent = path === inRoot ? null : path.slice(0, path.lastIndexOf("/"));
+  return {
+    path,
+    parent,
+    folders: (FOLDERS[path] ?? []).map((name) => item(name, `${path}/${name}`)),
+    more: false,
+  };
+}
+
+/** The answer of `inspect_repo` for an invented folder. */
+export function sampleRepo(path: string): RepoInfo {
+  const git = GIT_FOLDERS.has(path);
+  return {
+    path,
+    isGit: git,
+    missing: false,
+    toplevel: git ? path : null,
+    branch: git ? "main" : null,
+    branches: git ? ["main", "next"] : [],
+    dirty: false,
+    error: null,
+  };
 }

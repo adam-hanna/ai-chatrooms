@@ -3,4 +3,8 @@
 /**
  * One folder of a [`FolderPage`].
  */
-export type FolderItem = { name: string, path: string, isGitRepo: boolean, };
+export type FolderItem = { name: string, 
+/**
+ * The real path: for a link, the path of its target.
+ */
+path: string, isGitRepo: boolean, };

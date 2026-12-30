@@ -6,11 +6,13 @@ import type { FolderItem } from "./FolderItem";
  */
 export type FolderPage = { 
 /**
- * The folder of the page. `None`: the list of the roots.
+ * The real path of the folder of the page. `None`: the list of the
+ * roots.
  */
 path: string | null, 
 /**
- * The folder above, when it is inside a root.
+ * The folder above, when it is inside a root. `None` on a root and on
+ * the list of the roots: the step up then goes to the list of the roots.
  */
 parent: string | null, folders: Array<FolderItem>, 
 /**

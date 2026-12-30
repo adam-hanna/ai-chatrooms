@@ -25,6 +25,8 @@ import {
   SAMPLE_ROOM,
   SECOND_ROOM,
   SECOND_ROOM_ID,
+  sampleFolders,
+  sampleRepo,
   sampleTurns,
   UPDATE_STATUS,
 } from "./fakeData";
@@ -105,6 +107,13 @@ const ANSWERS: { [Name in CommandName]?: (args: InvokeArgs) => unknown } = {
       : { room, members: SAMPLE_MEMBERS },
   get_room_defaults: () => SAMPLE_ROOM.settings,
   get_update_status: () => UPDATE_STATUS,
+  // Phone issue 3.3: the folder browser and the repository line of the wizard.
+  inspect_repo: (args) => sampleRepo(String(args.path)),
+  list_folders: (args) => {
+    const query = args.query as { path: string | null } | undefined;
+    return sampleFolders(query?.path ?? null);
+  },
+  list_models: () => ({ models: [], fromFallback: false }),
   list_approvals: () => SAMPLE_APPROVALS,
   list_approval_rules: () => [],
   list_providers: () => SAMPLE_PROVIDERS,
@@ -136,7 +145,11 @@ export const transport: Transport = {
         message: `The phone preview in a browser has no core for "${command}".`,
       });
     }
-    return Promise.resolve(answer(args) as T);
+    try {
+      return Promise.resolve(answer(args) as T);
+    } catch (error: unknown) {
+      return Promise.reject(error);
+    }
   },
   listen: (event, handler): Promise<UnlistenFn> => {
     let set = listeners.get(event);
