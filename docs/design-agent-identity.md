@@ -2,7 +2,7 @@
 
 This document fixes the contracts for issue #431: the bus identity of an agent (its member token) must be out of reach of the other agents, on each permission preset where that is possible. It adds to `docs/design.md` (section 5, the bus) and to the designs of M2 to M5 and of the agent view. They stay valid where this document does not change them. Section 9 names each contract that this document changes.
 
-**The decisions are made.** The owner answered O1 to O9 on 30 December 2026, each one as recommended (section 13). R1 ships in v0.2.0 on macOS only (O9 no): Windows and Linux keep the behaviour and the limit text of v0.1.0. R2 waits until after v0.2.0 (O8). Spike S1 came first (no turn; its turn group S1-T 3 real turns), because its result could stop the build before any product code (section 15). **S1 and S1-T passed on macOS on 30 December 2026** for claude 2.1.358 and codex-cli 0.177.4 (native programs), and S1 case 6 passed for the npm packages of claude 2.1.358 and codex-cli 0.180.0: each connection of each CLI process had one owner, the leader (`docs/drivers.md`, "The bus identity (#431)"). So R1 is built for v0.2.0 on macOS (O1 yes, O9 no). The learn step of a direct child (O3) did not run with a real CLI (section 11.2, "The result of S1"). The member warning of the class "other" can wait (section 6.1).
+**The decisions are made.** The owner answered O1 to O9 on 30 December 2026, each one as recommended (section 13). R1 ships in v0.2.0 on macOS only (O9 no): Windows and Linux keep the behaviour and the limit text of v0.1.0. R2 waits until after v0.2.0 (O8). Spike S1 came first (no turn; its turn group S1-T 3 real turns), because its result could stop the build before any product code (section 15). **S1 and S1-T passed on macOS on 30 December 2026** for claude 2.1.358 and codex-cli 0.177.4 (native programs), and S1 case 6 passed for the npm packages of claude 2.1.358 and codex-cli 0.180.0: each connection of each CLI process had one owner, the leader (`docs/drivers.md`, "The bus identity (#431)"). So R1 is built for v0.2.0 on macOS (O1 yes, O9 no). The learn step of a direct child (O3) did not run with a real CLI (section 11.2, "The result of S1"). The member warning of the class "other" can wait (section 6.1). **The live checks of the release (O4) passed on macOS on 30 December 2026:** L1 with the recording wrapper, L1 with the product launch, and L2 (`docs/drivers.md`, "The runs of 30 December 2026", which also lists what they do not prove). PR #620 (issue #564) applied the text of section 10.
 
 Rules for a reader who builds from this document:
 
@@ -575,7 +575,7 @@ pub fn spawn_supervisor_with_bus_events(
 | `docs/design.md`, section 5.4 | The Claude launch file is removed when the process exits | Only when R2 ships: after the start check, and the folder when the process exits |
 | PRD 9, PRD 12 | Section 10 | Proposed text |
 
-## 10. PRD and README text (proposed, not applied)
+## 10. PRD and README text (applied by PR #620, issue #564)
 
 The owner approved this text on 30 December 2026 (O5), with the variant for O9 no applied. Each claim in it is no wider than section 6.3.
 
@@ -697,7 +697,7 @@ The macOS run uses `lsof` with no admin right (only "leader", "child", "grandchi
 - The npm launcher of Codex: the owner of each connection had the pid and the start time of the started process. With a Node that has `process.execve`, the launcher replaces itself with the native program at the same pid [vendor]. So the learn step of a direct child (section 7.2, O3) did not run with a real CLI. The identity of a bind stays the pid and the start time only, so that a bind stays valid after such an `exec`. Issues 3 and 4 test the learn step with a fake launcher (`docs/drivers.md`, "The npm launcher of Codex and O3").
 - Not tested: a child of a launcher with a real CLI (Windows, or a Node with no `process.execve`), a version manager shim, and S1-T with an npm install. On Windows, issue 1b owns case 6. Each later version of a CLI needs S1 and S1-T again. The release condition (L1 and L2, O4) stays.
 
-**L1: the tool calls of a real turn, with the check on (about 4 real turns and 1 compaction step, cap 5 turns).** After issue 4 merges. A room with one Claude agent and one Codex agent on Edit in worktree, and the real moderators of `live_m5`. The moderator turns count in the cap.
+**L1: the tool calls of a real turn, with the check on (7 turn rows and 1 compaction step, cap 8).** After issue 4 merges. A room with one Claude agent and one Codex agent on Edit in worktree, and the real moderators of `live_m5`. The moderator turns count in the cap. The first text of this section said about 4 turns and a cap of 5. But each new session has a first turn, and the first turn text of the product forbids a bus call: the four sessions (two agents, the Claude Code moderator, and the Codex moderator after the Replace) add 4 turns with no bus call, and steps 1 and 2 share one turn (#565; `docs/drivers.md`, "L1: the real bus with the check on (#565)").
 
 1. The Claude agent calls `members` (1 turn).
 2. The Claude agent starts a subagent that calls `members` (1 turn).
@@ -708,7 +708,7 @@ Pass: each bus call passes the check (no `PeerRefused`), and the result names th
 
 **L2: one run of the default groups of `live_m5`** after issue 4 merges (`allow`, `refuse`, `replace`, `export`: 14 planned real turns, cap 16). Pass: as today, with no `PeerRefused`.
 
-**Release condition (O4).** L1 and L2 pass on macOS before the release PR of v0.2.0 into `main`. Cost: about 4 + 14 real turns and 1 compaction step (cap 5 + 16 turns). If L1 or L2 shows a refusal of a real CLI after issue 4 merged, the release holds R1: revert issue 4 on `develop` before the release PR (there is no switch, O6), and the owner decides the next step. R1 is not on Windows and Linux in v0.2.0 (O9 no), so this release has no Windows or Linux step for R1. The later release that turns R1 on there (issue 9) has its own condition: issue 1b, and on Windows one Claude agent and one Codex agent that answer in a room at the install step.
+**Release condition (O4).** L1 and L2 pass on macOS before the release PR of v0.2.0 into `main`. **Met on 30 December 2026:** three runs passed on macOS with claude 2.1.358 and codex-cli 0.177.4 (L1 with the recording wrapper, L1 with the product launch, and L2), with no refusal of the bus peer check (`docs/drivers.md`, "The runs of 30 December 2026"). Cost: 7 turn rows of L1 and 14 planned real turns of L2, and 1 compaction step (cap 8 + 16). If L1 or L2 shows a refusal of a real CLI after issue 4 merged, the release holds R1: revert issue 4 on `develop` before the release PR (there is no switch, O6), and the owner decides the next step. R1 is not on Windows and Linux in v0.2.0 (O9 no), so this release has no Windows or Linux step for R1. The later release that turns R1 on there (issue 9) has its own condition: issue 1b, and on Windows one Claude agent and one Codex agent that answer in a room at the install step.
 
 No live check tries to take an identity. The refusal path is proven by the unit tests with a fake lookup and by the platform tests.
 
@@ -764,6 +764,8 @@ Each other process is refused. At the start of an agent, a refusal stops the sta
 **O4. Should two live runs on macOS be a condition of the v0.2.0 release, after R1 is built?**
 L1: about 4 real turns and 1 compaction step. L2: the default groups of `live_m5`, 14 planned turns (cap 16).
 - **Owner, 30 December 2026: yes.**
+- Note (#565, after the decision): the built L1 plans 7 turn rows and 1 compaction step, cap 8, not about 4 turns (section 11.2 gives the reason).
+- Met on 30 December 2026: L1 (with the recording wrapper and with the product launch) and L2 passed on macOS (section 11.2).
 - Recommendation: yes.
 - Yes builds: issue 6 is a release condition. A refusal in a run means a revert of R1 before the release.
 - No builds: R1 does not ship in v0.2.0. With no switch (O6), R1 must not ship with no proof from real turns; it waits for a release that has the runs.
@@ -814,7 +816,7 @@ R1 fails closed and has no switch. On Windows only issue 1b (at your machine) an
 
 Each item is [not tested] in this project. The issues name the test or the spike that closes it.
 
-- Which process opens each bus connection of each real CLI, and that it is one and the same process. Tested on macOS on 30 December 2026 for claude 2.1.358 and codex-cli 0.177.4 (section 11.2, "The result of S1"): the start, a Codex tool call with no turn and two threads, a tool call in a turn, a Claude subagent and a call after a compaction. Still not tested: other CLI versions, the real bus with the check on (L1), and the Codex helper `codex-code-mode-host` (S1-T does not record if it ran; L1).
+- Which process opens each bus connection of each real CLI, and that it is one and the same process. Tested on macOS on 30 December 2026 for claude 2.1.358 and codex-cli 0.177.4 (section 11.2, "The result of S1"): the start, a Codex tool call with no turn and two threads, a tool call in a turn, a Claude subagent and a call after a compaction. The real bus with the check on: L1 (with the recording wrapper and with the product launch) and L2 passed on macOS on 30 December 2026 with the same versions, with no refusal of a request of a real CLI. In L1 the helper `codex-code-mode-host` ran in the step `calls`, and each bus connection had the leader as its owner (`docs/drivers.md`, "The runs of 30 December 2026"). These runs were on macOS only, in a test build of the core, with no start of the built app, and not on Windows or Linux. Still not tested: other CLI versions, a resume of a session, and a bus call of the helper `codex-code-mode-host` itself (no run showed one).
 - The largest number of parallel new connections of each CLI at its start on the real bus (S1 case 7 gave 1 for Claude Code and 2 for Codex on the recording bus, which closes no idle connection).
 - The same with a version manager shim, and on Windows (issue 1b). An npm install on macOS passed S1 case 6 on 30 December 2026 (claude 2.1.358, codex-cli 0.180.0), but the Codex launcher replaced itself at the same pid, so a child of a launcher that connects is not tested with a real CLI (section 11.2).
 - A CLI lists the bus as missing in a later `system/init` after a refused connection (section 7.5).

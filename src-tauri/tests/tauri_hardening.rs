@@ -190,3 +190,125 @@ fn the_checks_find_the_changes_of_the_review() {
         .push(Value::String("opener:default".to_owned()));
     assert_ne!(main_permissions(&capability), MAIN_PERMISSIONS);
 }
+
+// ---------------------------------------------------------------------------
+// The phone app (`mobile/src-tauri`, `docs/design-phone.md`, sections 4.1 and
+// 16.1; issue 3.1). The phone crate is not in the workspace, so these checks
+// read its files from here. The webview of the phone gets the commands of
+// its own `command_list.rs` and the two events of Tauri, and no permission of
+// a plugin: only the Rust of the phone calls the biometric, notification and
+// camera plugins.
+
+fn phone_path(relative: &str) -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../mobile/src-tauri")
+        .join(relative)
+}
+
+fn read_phone_json(relative: &str) -> Value {
+    let text = std::fs::read_to_string(phone_path(relative)).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// The commands of `mobile/src-tauri/src/command_list.rs`, in its order.
+fn phone_commands() -> Vec<String> {
+    let text = std::fs::read_to_string(phone_path("src/command_list.rs")).unwrap();
+    let body = text
+        .split_once("command_list! {")
+        .expect("command_list.rs calls command_list! { ... }")
+        .1;
+    let body = body.split_once('}').expect("the list ends with }").0;
+    body.split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn the_phone_csp_is_the_fixed_policy_of_the_bundle() {
+    let security = read_phone_json("tauri.conf.json")["app"]["security"].clone();
+    let csp = directives(&security["csp"]);
+    let expected: BTreeMap<String, String> = BUNDLE_CSP
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect();
+    assert_eq!(
+        csp, expected,
+        "the CSP of the phone app changed: it is the CSP of the desktop bundle"
+    );
+    assert_eq!(csp_problems(&csp), Vec::<String>::new());
+    let mut keys: Vec<&str> = security
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["capabilities", "csp", "devCsp"]);
+    assert_eq!(security["capabilities"], serde_json::json!(["default"]));
+    let config = read_phone_json("tauri.conf.json");
+    assert!(
+        config["app"].get("withGlobalTauri").is_none(),
+        "the phone app does not put the Tauri API on window"
+    );
+    assert!(
+        config.get("plugins").is_none(),
+        "no plugin configuration of the phone widens a scope"
+    );
+}
+
+#[test]
+fn the_phone_window_gets_its_commands_and_no_plugin_permission() {
+    let capability = read_phone_json("capabilities/default.json");
+    let granted = main_permissions(&capability);
+    let mut expected: Vec<String> = MAIN_PERMISSIONS.iter().map(|&p| p.to_owned()).collect();
+    expected.extend(
+        phone_commands()
+            .iter()
+            .map(|name| format!("allow-{}", name.replace('_', "-"))),
+    );
+    assert_eq!(
+        granted, expected,
+        "the capability of the phone changed. It holds the two events of Tauri and one \
+         permission for each command of mobile/src-tauri/src/command_list.rs, and nothing else"
+    );
+    assert!(phone_commands().contains(&"remote_call".to_owned()));
+    for permission in &granted {
+        let plugin = permission.split_once(':').map(|(name, _)| name);
+        assert!(
+            plugin.is_none() || permission.starts_with("core:event:"),
+            "the phone webview must not get a plugin permission: {permission}"
+        );
+    }
+    assert_eq!(capability["windows"], serde_json::json!(["main"]));
+    assert!(capability.get("remote").is_none());
+    assert!(capability.get("platforms").is_none());
+    let mut files: Vec<String> = std::fs::read_dir(phone_path("capabilities"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    assert_eq!(files, ["default.json"]);
+}
+
+/// A plugin permission in the phone capability fails the check.
+#[test]
+fn the_phone_check_finds_a_plugin_permission() {
+    for plugin in [
+        "biometric:default",
+        "notification:default",
+        "barcode-scanner:allow-scan",
+        "core:default",
+    ] {
+        let mut capability = read_phone_json("capabilities/default.json");
+        capability["permissions"]
+            .as_array_mut()
+            .unwrap()
+            .push(Value::String(plugin.to_owned()));
+        let found = main_permissions(&capability).into_iter().any(|permission| {
+            permission.split_once(':').is_some() && !permission.starts_with("core:event:")
+        });
+        assert!(found, "{plugin}");
+    }
+}
