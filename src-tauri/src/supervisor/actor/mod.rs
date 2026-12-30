@@ -807,6 +807,11 @@ struct Actor {
     /// #566: the member warning of a refusal of the bus came for the
     /// current bus token. Each launch (a new token) clears it.
     peer_warned: bool,
+    /// #566 (review of PR #617, P3-1): the bus URL of the current launch,
+    /// for the refused mark of its bind slot only. `None` from the next
+    /// launch until its job gives the new URL back, and after the revoke.
+    /// Never in a log: `Debug` prints `<bus url>`.
+    launch_bus: Option<BusUrl>,
     /// The open session row and its vendor session, when the actor knows
     /// them.
     session_row: Option<(SessionRowId, SessionId)>,
@@ -1096,6 +1101,7 @@ pub(crate) async fn run_actor(
         pending: None,
         bus_issued: false,
         peer_warned: false,
+        launch_bus: None,
         session_row,
         poisoned: false,
         poison_exit: None,
@@ -2091,7 +2097,10 @@ impl Actor {
         tracing::info!(member = %self.id(), resume, "the member starts its agent");
         self.bus_issued = true;
         // A new bus token: its first refusal after the seal can warn again.
+        // A refusal of the old token finds no slot until the job gives the
+        // new URL back, and then a slot with no mark.
         self.peer_warned = false;
+        self.launch_bus = None;
         let job = LaunchJob {
             ctx: self.ctx.clone(),
             member: self.member.clone(),
@@ -2129,6 +2138,8 @@ impl Actor {
         } = prepared;
         self.card_revs = card_revs;
         self.launch_replace_count = replace_count;
+        // #566: a clone shares the bind slot of the new token.
+        self.launch_bus = Some(cfg.bus_url.clone());
         let slot: DriverSlot = Arc::new(tokio::sync::Mutex::new(driver));
         self.driver = Some(Arc::clone(&slot));
         self.poisoned = false;
@@ -2309,12 +2320,26 @@ impl Actor {
     /// the text of its class. A later one, also of the other class, gives
     /// none until a new token. With no token (revoked, or no launch yet)
     /// there is none. The warning changes no state of the member.
+    ///
+    /// `BusEvent` names only the member, so an event of an old token can
+    /// come after the next launch (from the channel of the bus, the inbox or
+    /// a forward task, also of the actor before a Replace). The bus marks
+    /// the bind slot of the token for these two classes before it sends the
+    /// event (`finish_refusal`), and a new token has a new slot with no
+    /// mark. So the actor warns only when the slot of the current launch has
+    /// the mark: an old event gives no warning and does not use up the one
+    /// warning of the new token. The read takes the short lock of the slot,
+    /// which the bus never holds over an `await`.
     async fn peer_refused(&mut self, owner: crate::bus_mcp::RefusedOwner) {
         let Some(text) = peer_warning_text(owner) else {
             return;
         };
-        if !self.bus_issued || self.peer_warned {
-            tracing::debug!(member = %self.id(), "no second member warning of a bus refusal");
+        let marked = self
+            .launch_bus
+            .as_ref()
+            .is_some_and(|url| url.peer().refused());
+        if !self.bus_issued || !marked || self.peer_warned {
+            tracing::debug!(member = %self.id(), "no member warning for this bus refusal");
             return;
         }
         self.peer_warned = true;
@@ -2322,6 +2347,7 @@ impl Actor {
     }
 
     fn revoke(&mut self) {
+        self.launch_bus = None;
         if self.bus_issued {
             self.ctx.bus.revoke(&self.member.id);
             self.bus_issued = false;
@@ -3715,6 +3741,7 @@ pub(crate) mod tests {
             poison_exit: None,
             bus_issued: false,
             peer_warned: false,
+            launch_bus: None,
             session_row: None,
             last_prompt: None,
             turn_logs: VecDeque::new(),
@@ -3761,8 +3788,12 @@ pub(crate) mod tests {
             let sink = Arc::new(crate::events::RecordingSink::new());
             actor.ctx.events = Arc::clone(&sink) as Arc<dyn EventSink>;
             let before = (actor.machine.status(), actor.member.status.clone());
-            // A launch issued the token.
+            // A launch issued the token, and the bus marked its slot (the
+            // classes "in the tree" and "unknown" mark it before the event).
             actor.bus_issued = true;
+            let old = BusUrl::new("http://127.0.0.1:1/mcp/old".to_owned());
+            old.peer().mark_refused();
+            actor.launch_bus = Some(old);
             let mut warnings = Vec::new();
             for (owner, expected) in [
                 (RefusedOwner::Other, None),
@@ -3776,19 +3807,34 @@ pub(crate) mod tests {
                 // Each step gives its warning or none at once.
                 assert_eq!(sink.events().len(), warnings.len(), "{owner:?}");
             }
-            // A new launch: a new token.
+            // A new launch: a new token. An event of the old token before
+            // the job gives the new URL back, and one after it (a new slot
+            // with no mark), give no warning and use up nothing.
             actor.begin_prepare(LaunchCall::Start);
             actor.pending = None;
+            actor
+                .on_m3_command(MemberCommand::PeerRefused(RefusedOwner::InTree))
+                .await;
+            let new = BusUrl::new("http://127.0.0.1:1/mcp/new".to_owned());
+            actor.launch_bus = Some(new.clone());
+            actor
+                .on_m3_command(MemberCommand::PeerRefused(RefusedOwner::InTree))
+                .await;
+            assert_eq!(sink.events().len(), warnings.len(), "an old event");
+            // A real refusal of the new token warns.
+            new.peer().mark_refused();
             actor
                 .on_m3_command(MemberCommand::PeerRefused(RefusedOwner::Unknown))
                 .await;
             warnings.push(PEER_WARNING_UNKNOWN);
+            assert_eq!(sink.events().len(), warnings.len(), "the new token");
             actor
                 .on_m3_command(MemberCommand::PeerRefused(RefusedOwner::InTree))
                 .await;
-            // The token is revoked: no warning.
+            // The token is revoked: no warning, also with the mark.
             actor.revoke();
             actor.peer_warned = false;
+            actor.launch_bus = Some(new);
             actor
                 .on_m3_command(MemberCommand::PeerRefused(RefusedOwner::InTree))
                 .await;
@@ -3814,6 +3860,45 @@ pub(crate) mod tests {
                 "moderator {moderator}"
             );
         }
+    }
+
+    /// #566 (review of PR #617, P3-1): the actor reads the mark of the bind
+    /// slot of the bus URL that the launch gave the driver. No mark gives no
+    /// warning; the mark of that slot gives one.
+    #[tokio::test]
+    async fn the_warning_reads_the_slot_of_the_bus_url_of_the_launch() {
+        use crate::bus_mcp::RefusedOwner;
+        let (_dir, _hub, mut actor, _fake) = test_actor().await;
+        store_room(&mut actor).await;
+        let sink = Arc::new(crate::events::RecordingSink::new());
+        actor.ctx.events = Arc::clone(&sink) as Arc<dyn EventSink>;
+        actor.begin_prepare(LaunchCall::Start);
+        let Some(Pending::Launch(launch)) = actor.pending.take() else {
+            panic!("the launch is pending");
+        };
+        let LaunchStep::Ready(prepared) = launch.await else {
+            panic!("the launch is ready");
+        };
+        // A clone shares the slot of the URL that the driver gets.
+        let url = prepared.cfg.bus_url.clone();
+        actor.on_launch(LaunchStep::Ready(prepared)).await;
+        actor
+            .on_m3_command(MemberCommand::PeerRefused(RefusedOwner::InTree))
+            .await;
+        assert!(sink.events().is_empty(), "no mark, no warning");
+        url.peer().mark_refused();
+        actor
+            .on_m3_command(MemberCommand::PeerRefused(RefusedOwner::InTree))
+            .await;
+        let events = sink.take();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [UiEvent::Activity(activity)]
+                    if activity.text.as_deref() == Some(PEER_WARNING_IN_TREE)
+            ),
+            "{events:?}"
+        );
     }
 
     /// #566: the texts name no CLI and hold the next step of design 7.5.
