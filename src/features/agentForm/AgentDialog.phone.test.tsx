@@ -13,6 +13,7 @@ import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { BackLayersContext, type PageGuard, PageGuardContext } from "../roomSettings/Modal";
 import { PAGE_WRITE_LATE_TEXT, PAGE_WRITE_LIMIT_MS } from "../roomSettings/pageWrite";
 import { AGENT_DIALOG_REASON, AgentDialog, DISCARD_QUESTION } from "./AgentDialog";
+import { RULE_REMOVE_REASON, type RulesApi } from "./RulesList";
 
 vi.mock("../../core/platform", async (original) => {
   const real = await original<typeof import("../../core/platform")>();
@@ -41,7 +42,8 @@ const AGENT: NewAgent = {
   compactThreshold: 75,
 };
 
-function Harness(props: { onSubmit: () => Promise<void> }): JSX.Element {
+function Harness(props: { onSubmit: () => Promise<void>; rules?: RulesApi | undefined }): JSX.Element {
+  const mode = props.rules === undefined ? "add" : "edit";
   const [open, setOpen] = useState(false);
   const [value, setValue] = useState(AGENT);
   const opener = useRef<HTMLButtonElement>(null);
@@ -53,7 +55,7 @@ function Harness(props: { onSubmit: () => Promise<void> }): JSX.Element {
       {open && (
         <AgentDialog
           kind="agent"
-          mode="add"
+          mode={mode}
           title="Add agent"
           roomPromptBytes={0}
           onSubmit={props.onSubmit}
@@ -66,8 +68,10 @@ function Harness(props: { onSubmit: () => Promise<void> }): JSX.Element {
             roomHasModerator: true,
             listModels: () => Promise.resolve({ models: [], fromFallback: false }),
             onChange: setValue,
-            mode: "add",
+            mode,
             defaults: AGENT_DEFAULTS,
+            rules: props.rules,
+            memberId: props.rules === undefined ? undefined : "m-1",
           }}
         />
       )}
@@ -75,12 +79,16 @@ function Harness(props: { onSubmit: () => Promise<void> }): JSX.Element {
   );
 }
 
-async function openDialog(onSubmit: () => Promise<void>, guard: PageGuard | null = null) {
+async function openDialog(
+  onSubmit: () => Promise<void>,
+  guard: PageGuard | null = null,
+  rules?: RulesApi | undefined,
+) {
   const stack = createBackStack(null);
   render(
     <BackLayersContext.Provider value={stack}>
       <PageGuardContext.Provider value={guard}>
-        <Harness onSubmit={onSubmit} />
+        <Harness onSubmit={onSubmit} rules={rules} />
       </PageGuardContext.Provider>
     </BackLayersContext.Provider>,
   );
@@ -132,4 +140,40 @@ test("a save keeps the dialog and its page for at most 30 s", async () => {
   await settle(() => stack.back());
   expect(screen.queryByRole("dialog")).toBeNull();
   await settle(() => save.resolve());
+});
+
+test("the Remove of a rule keeps the dialog and its page while it runs", async () => {
+  const holds: string[] = [];
+  const guard: PageGuard = {
+    hold(reason) {
+      holds.push(reason);
+      return () => holds.splice(holds.indexOf(reason), 1);
+    },
+  };
+  const revoke = deferred<void>();
+  const rule = {
+    id: "r-1",
+    memberId: "m-1",
+    tool: "Shell",
+    input: '{"command":"make test"}',
+    createdAt: 1,
+    kind: "exact" as const,
+    starts: [],
+    unsandboxed: false,
+  };
+  const { stack, dialog } = await openDialog(() => Promise.resolve(), guard, {
+    listRules: () => Promise.resolve([rule]),
+    revokeRule: () => revoke.promise,
+  });
+  await settle();
+  const remove = within(dialog).getByRole("button", { name: /^Remove the rule for Shell/ });
+  await settle(() => fireEvent.click(remove));
+  await settle(() => fireEvent.click(within(dialog).getByRole("button", { name: "Remove rule" })));
+  expect(holds).toEqual([RULE_REMOVE_REASON]);
+  await settle(() => stack.back());
+  expect(screen.getByRole("dialog", { name: "Add agent" })).toBeTruthy();
+  await settle(() => revoke.resolve());
+  expect(holds).toEqual([]);
+  await settle(() => stack.back());
+  expect(screen.queryByRole("dialog")).toBeNull();
 });
