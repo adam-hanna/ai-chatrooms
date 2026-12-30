@@ -342,6 +342,87 @@ describe("a view that opens in the middle of a part", () => {
   });
 });
 
+// #515: the activity lane of the core is full. It drops the oldest
+// activities, and the last dropped one of the member comes as a mark with
+// `lost` and no text (`events.rs`, `Lanes::mark_lost`).
+describe("a full activity lane", () => {
+  const running = (events: TranscriptEvent[] = []) =>
+    turn("t1", { endedAt: null, state: "running", events });
+  const DELTAS = Array.from({ length: 8 }, (_, index) => `w${index} `);
+  const delta = (text: string) => activity(MEMBER_ID, "text", { turnId: "t1", text });
+  /** The lane output when it dropped the deltas `from` to `to` (not included). */
+  const laneOutput = (from: number, to: number): ActivityEvent[] =>
+    DELTAS.flatMap((text, index) => {
+      if (index < from || index >= to) return [delta(text)];
+      if (index < to - 1) return [];
+      return [activity(MEMBER_ID, "text", { turnId: "t1", text: null, lost: to - from })];
+    });
+
+  test("the live text never has a gap with no words, and the part comes whole again", async () => {
+    for (let from = 0; from < DELTAS.length; from += 1) {
+      for (let to = from + 1; to <= DELTAS.length; to += 1) {
+        const { core, controller } = await started([running()]);
+        core.answer("readTurn", running());
+        await flushPromises();
+        const asked = core.openPartAsks.length;
+        const where = `deltas ${from} to ${to - 1} lost`;
+        const check = (sent: string) => {
+          const tails = controller.getState().liveTails;
+          const shown = tails.map((tail) => tail.text).join("");
+          const gap = tails.some((tail) => tail.gap);
+          expect(shown === sent || gap, `${where}: "${shown}" for "${sent}"`).toBe(true);
+        };
+        for (const event of laneOutput(from, to)) {
+          core.emit({ name: "member://activity", payload: event });
+          const index = event.text === null ? to - 1 : DELTAS.indexOf(event.text);
+          check(DELTAS.slice(0, index + 1).join(""));
+        }
+        // The view reads the newest page and turn, then asks for the open part.
+        core.answer("readTranscript", [running()]);
+        await flushPromises();
+        core.answer("readTurn", running());
+        await flushPromises();
+        expect(core.openPartAsks.length, where).toBe(asked + 1);
+        core.emit({
+          name: "member://activity",
+          payload: activity(MEMBER_ID, "text", {
+            turnId: "t1",
+            text: DELTAS.join(""),
+            whole: true,
+          }),
+        });
+        const tails = controller.getState().liveTails;
+        expect(
+          tails.map((tail) => [tail.text, tail.gap]),
+          where,
+        ).toEqual([[DELTAS.join(""), false]]);
+      }
+    }
+  });
+
+  test("a lost row signal still reads the turn: the text row comes, and the words go", async () => {
+    const { core, controller } = await started([running()]);
+    core.answer("readTurn", running());
+    await flushPromises();
+    core.emit({ name: "member://activity", payload: delta("one ") });
+    // "two" and the tool call are lost: the mark has the kind of the tool call.
+    core.emit({
+      name: "member://activity",
+      payload: activity(MEMBER_ID, "tool_call", { turnId: "t1", tool: "Bash", lost: 2 }),
+    });
+    expect(controller.getState().liveTails.map((tail) => [tail.text, tail.gap])).toEqual([
+      ["one ", true],
+    ]);
+    const rows = [textRow(0, "one two"), row(1, "tool_call", { id: "c", name: "Bash", input: {} })];
+    core.answer("readTranscript", [running(rows)]);
+    await flushPromises();
+    core.answer("readTurn", running(rows));
+    await flushPromises();
+    expect(controller.getState().liveTails).toEqual([]);
+    expect(core.openPartAsks).toEqual([MEMBER_ID, MEMBER_ID]);
+  });
+});
+
 describe("the live follow", () => {
   test("a tool call of a known turn reads the rows after its last row", async () => {
     const { core } = await started([

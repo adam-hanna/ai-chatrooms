@@ -39,4 +39,13 @@ whole: boolean,
  * them). The core sends at most the last [`OPEN_PART_MAX_BYTES`] of a
  * part. Absent: `text` is the part from its start.
  */
-skipped?: number, };
+skipped?: number, 
+/**
+ * #515: the activity lane of the core was full, and it dropped this
+ * many activity events of the member here. This event takes the place
+ * of the last one of them: it has its kind, its turn and its other
+ * fields, but no `text` and no `whole`. A reader that shows live text
+ * asks for the open part again (`docs/design-agent-view.md`, section
+ * 4.2). Only the event sink sets it. Absent: no event was dropped.
+ */
+lost?: number, };

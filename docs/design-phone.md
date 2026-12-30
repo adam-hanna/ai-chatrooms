@@ -136,7 +136,7 @@ src/
 ### 4.2 Rules for the new modules
 
 - `hub/`, `supervisor/`, `drivers/`, `bus_mcp/`, `store/`, `worktree/`, `catalog/`, `export/` do not use `crate::remote`, `crate::background` or the crate `aichatrooms_remote`. `tests/architecture.rs` checks it. `remote/`, `src/remote/` and `src/background/` have no provider name. The crate `remote/` has no name of Tauri or of `ai_chatrooms` in its code, no such dependency, and the lint `unsafe_code = "forbid"`.
-- `remote/` never writes to the store and never calls the hub or the supervisor. It calls the bodies of the commands (`commands::<name>_with(&Core, …)`), as the window does. `app_info` gets such a body too. `tests/architecture.rs` refuses each path `crate::store`, `crate::hub` and `crate::supervisor` in `src/remote/`. It also refuses each accessor of `Core` (each `pub fn` of `impl Core` that gives a reference, as a method, a field or a path), except those in its allow list `REMOTE_MAY_CALL`: `events()` (section 6.2) and `data_dir()` (a path, for `remote.json`). So `store()`, `hub()`, `supervisors()`, `processes()`, `bus()`, `providers()`, `git()`, `notices()` and each new accessor are refused. A macro that builds the call from its parts is not found.
+- `remote/` never writes to the store and never calls the hub or the supervisor. It calls the bodies of the commands (`commands::<name>_with(&Core, …)`), as the window does. `app_info` gets such a body too. The hold on new work of the updater is not in these bodies: before the bodies of `compact_member`, `restart_member`, `edit_member`, `retry_member`, `start_fresh` and `set_moderator`, the bridge reads `UpdateHold` and refuses with the text of `HubError::AppUpdating`, as the Tauri command wrappers do (`docs/design-updater.md`, section 7.1). `tests/architecture.rs` refuses each path `crate::store`, `crate::hub` and `crate::supervisor` in `src/remote/`. It also refuses each accessor of `Core` (each `pub fn` of `impl Core` that gives a reference, as a method, a field or a path), except those in its allow list `REMOTE_MAY_CALL`: `events()` (section 6.2) and `data_dir()` (a path, for `remote.json`). So `store()`, `hub()`, `supervisors()`, `processes()`, `bus()`, `providers()`, `git()`, `notices()` and each new accessor are refused. A macro that builds the call from its parts is not found.
 - Remote access starts after the core is ready. A failure of remote access never fails the start of the core.
 - Each new process rule of `AGENTS.md` stays: this feature starts no program.
 
@@ -151,7 +151,7 @@ export type Transport = {
 };
 ```
 
-The phone build exchanges four modules by name in the Vite configuration, and a test compares the list with the files:
+The phone build exchanges four modules by name. The list is in `src/phone/modules.ts`, the Vite configuration reads it, and a test compares the list with the files and with this table:
 
 | Module | Desktop | Phone |
 | --- | --- | --- |
@@ -163,6 +163,16 @@ The phone build exchanges four modules by name in the Vite configuration, and a 
 `src/core/platform.ts` gives the surface to the UI: a button of a desktop-only command does not show on the phone. The table comes from Rust (a generated binding), so the UI and the bridge cannot differ.
 
 **The data source (issue 0.1).** `pnpm bindings` also writes `src/bindings/RemoteSurface.json`: the JSON of `aichatrooms_remote::view::surface_view()` (type `SurfaceView`), one command on each line. The test `export_bindings_remote_surface_json` of the crate writes it in the same run as the `.ts` files, so `bindings:check` in CI fails when it differs from the Rust table. Issue 0.3 imports this file in `src/core/platform.ts` (it owns `tsconfig*.json`, and turns on `resolveJsonModule` for it). No command returns the table, and the phone build in a browser needs no core for it.
+
+**Built in issue 0.3.**
+
+- `src/core/transport.ts` exports `transport: Transport`, and the types `Transport`, `InvokeArgs` (`Record<string, unknown>`) and `UnlistenFn` (`() => void`). `commands.ts`, `events.ts` and `features/agentView/api.ts` use only it. `src/core/transport.test.ts` fails on a literal with `@tauri-apps/`, and on the name `__TAURI` (the globals of Tauri), in each other script file of `src/` that is not a test; the phone transport is the second allowed file. `src/phone/core/transport.test.ts` pins the call and the event names of the phone transport.
+- `src/core/platform.ts` exports `platform: Platform` (`form`, `surface`, `canRun(command)`) and `SURFACE`. The desktop runs each command. The phone gives `canRun` true only for a command with `phone: true` in `RemoteSurface.json`. `src/main.tsx` writes `platform.form` to `data-form` on `<html>`, so each build sets its own form. `src/boot.tsx` exports `Boot`, and `src/features/remote/entry.tsx` exports `RemoteSettingsGroup` (empty until issues 2.2 and 4.1).
+- The list of exchanged modules is in `src/phone/modules.ts`, and `vite.config.ts` reads it. The file imports nothing, so the Node configuration and the tests read the same list. A phone module has the path of its desktop module under `src/phone/` (`src/phone/core/transport.ts`, `src/phone/boot.tsx`, ...), and exports the same names with the same types. `src/phone/modules.test.ts` checks this (the types with `pnpm typecheck`), reads the table above from this file, and fails for a file of `src/phone/` that has the path of a desktop module that the list does not name.
+- Vite modes: `phone` (`pnpm build:phone`; the configuration sets the output folder `mobile/dist/`, which git ignores, so the phone build never writes into `dist/` of the desktop) and `phone-browser` (`pnpm dev:phone`). The mode `phone-browser` also takes `src/phone/dev/transport.ts` in place of the transport: a fake core that answers from the invented data of `src/phone/dev/fakeData.ts`. The tests of the UI (`src/state/fakeCore.ts`) take their default values from the same file.
+- The phone transport calls `invoke("remote_call", { command, args })`, and listens with Tauri for each event under its desktop name. Issue 3.1 gives each event of the computer to the webview with the same name and the same payload, or changes this file and this text.
+- Each build checks its output: a plugin in `vite.config.ts` (`output-check`) reads the module IDs of each chunk (also of the worker) and fails the build on a module of `forbiddenModulesIn` (`src/phone/modules.ts`). The desktop build refuses each module of `src/phone/`. A phone build refuses each desktop module of its list, because the build did not exchange it. The phone build also refuses `src/phone/dev/`, the fake core and its invented data. The check ignores the case of letters. `pnpm build`, `pnpm bundle` and `pnpm build:phone` run it. `src/phone/viteConfig.test.ts` fails when a mode loses the check.
+- A rule of a `*.phone.css` file starts with `[data-form="phone"]` (section 14.1). `src/phone/phoneCss.test.ts` reads each such file and also refuses each at-rule other than `@media`, `@supports`, `@container` and `@layer`.
 
 ## 5. The surface: a decision for each command and each event
 
@@ -331,7 +341,7 @@ Two events do not pass `FanoutSink`: `core://ready` (sent before the core exists
 Each phone has the two lanes of `Lanes` in `events.rs` (state: 1024 entries; activity: 256 entries), with the same rules: a full state lane becomes one `core://resync`, a full activity lane drops the oldest entry. The lanes of one phone also have a limit of 8 MiB together. When the bytes pass it, the lanes are emptied and the phone gets one `core://resync`. So 8 phones hold at most 64 MiB, and a phone that never sends an `Ack` cannot hold more. Changes for a slow link:
 
 - **Credit.** At most 256 KiB of events are on the way. The phone sends `Ack { seq }` after it gave an event to its UI. With no credit left, events wait in the lanes. An event that is larger than 256 KiB goes out alone.
-- **Join.** Two live texts of the same turn that are next to each other in the activity lane become one before the send.
+- **Join.** Two live texts of the same turn that are next to each other in the activity lane become one before the send. A mark of dropped activities (`lost`, #515; `docs/design-agent-view.md`, section 4.2) is never joined with a text, and an empty of the lanes at the byte limit never drops a mark without the `core://resync` that follows it.
 - **Interest.** The phone says which room it shows and if it is in front. It gets `member://activity` only for that room, and none in the background or while it is locked.
 - **Start.** The lanes begin at the moment of the connection, before the Welcome. The Rust of the phone gives its UI one `core://resync` after each Welcome and after each unlock. The UI reads again as today, and `EventGate` applies the held events after the read result. This works also when an answer and an event arrive in another order, because they use different streams.
 
@@ -791,7 +801,7 @@ The setting "Keep the computer awake" has three values: "While agents work" (def
 - The phone build sets `<html data-form="phone">`. Each rule of the narrow layout starts with this attribute, never with a width. So a change for the phone cannot change the desktop layout, and a phone on its side does not change to the desktop layout.
 - No hover. Each text that is today only in a `title` needs a form for a tap. These are the known ones: the turns of the moderator, the two texts of the trust state, the Full auto warning badge, the full path of a folder, the signs at the room switch, and the count of approvals in the sidebar.
 - A target for a finger is at least 44 px. Text fields have a font of at least 16 px, or iOS zooms in.
-- The page respects the safe areas and the keyboard: the composer stays above the keyboard.
+- The page respects the safe areas and the keyboard: the composer stays above the keyboard. `env(safe-area-inset-*)` is 0 until `index.html` has `viewport-fit=cover` in its `viewport` tag. Issue 3.2 (#528), the first issue that needs the safe areas, adds it; `src/phone/phone.phone.css` (issue 0.3) already uses the insets.
 - The back gesture of Android closes the top dialog, then the room, then the app. One stack in `src/phone/` has the order.
 - No inline style. The strict policy of the bundle applies.
 - Long code and tables scroll inside their own box. The page itself never scrolls to the side.
