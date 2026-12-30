@@ -49,14 +49,15 @@ use std::time::Duration;
 
 use aichatrooms_remote::surface::{self, Effect};
 use aichatrooms_remote::wire::{
-    self, CALL_ARGS_MAX, CALL_FRAME_MAX, Call, CloseCode, Confirmation, FrameError,
+    self, CALL_ARGS_MAX, CALL_FRAME_MAX, Call, CloseCode, Confirmation, FrameError, LENGTH_BYTES,
     REPLY_FRAME_MAX, REPLY_VALUE_MAX, Reply,
 };
 use futures::FutureExt as _;
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use tokio::sync::watch;
+use tokio::io::{AsyncRead, AsyncReadExt as _};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -90,7 +91,15 @@ pub const LEDGER_ANSWER_MAX: usize = 16 * KIB;
 pub const LEDGER_ENTRY_BYTES: usize = 256;
 
 /// The most bytes of the ledger of one phone: about 1 MiB (section 6.4).
+/// The count of entries holds it: each entry counts at most
+/// [`LEDGER_ENTRY_BYTES`] and [`LEDGER_ANSWER_MAX`].
 pub const LEDGER_BYTES: usize = LEDGER_ENTRIES * (LEDGER_ANSWER_MAX + LEDGER_ENTRY_BYTES);
+
+/// How long the phone can send an open change again after it lost its
+/// connection (the link of the phone, `client::OPEN_CHANGE_LIFE`). An entry
+/// that ended less than this before never goes: the same change could come
+/// back and run a second time (section 6.4).
+pub const RESEND_WINDOW: Duration = aichatrooms_remote::client::OPEN_CHANGE_LIFE;
 
 /// The most time from the open of a call stream to its whole `Call` frame.
 pub const CALL_READ_LIMIT: Duration = wire::READ_WITH_NO_ANSWER;
@@ -105,19 +114,28 @@ pub const CONTROL_CHANGE_LIMIT: Duration = Duration::from_secs(5);
 /// after their abort, inside the stop limit of remote access.
 pub const BRIDGE_STOP_LIMIT: Duration = Duration::from_millis(200);
 
+/// The most bytes of `Call` frames that the calls of one connection hold at
+/// the same time: two calls of the largest size. A call that does not fit
+/// gets `unavailable` with [`CALLS_TOO_LARGE`] before its frame is read. So
+/// 32 large calls of one phone cannot make the computer hold gigabytes
+/// (the parsed arguments take at most about 16 times their bytes).
+pub const CALL_BYTES_BUDGET: usize = 2 * CALL_FRAME_MAX;
+
 /// The texts of the refusals of the bridge.
 pub const NEEDS_PROOF: &str = "This action needs your confirmation on the phone first.";
 pub const NEEDS_REQUEST_ID: &str = "A change from the phone needs a request ID.";
 pub const BAD_REQUEST_ID: &str = "The request ID of the call is not valid.";
 pub const OTHER_CONTENT: &str = "This request ID belongs to another action.";
 pub const USED_REQUEST_ID: &str = "This request ID was used before.";
-pub const TOO_MANY_CHANGES: &str =
-    "Too many actions of this phone run at the same time. Try again soon.";
+pub const TOO_MANY_CHANGES: &str = "This phone sent too many actions in the last 5 minutes. \
+     The action was not done. Wait a few minutes, then try again.";
 pub const READ_AGAIN: &str =
     "The action was done, but its answer is too large to keep. Read the state again.";
 pub const NO_CALL: &str = "The phone sent no call on this stream.";
 pub const NOT_AN_OBJECT: &str = "The arguments of a call must be a JSON object.";
 pub const CORE_GONE: &str = "The app on the computer stops.";
+pub const CALLS_TOO_LARGE: &str = "The phone sent too much data at the same time. \
+     The action was not done. Try again when the other actions end.";
 
 // ---------------------------------------------------------------------------
 // The arms
@@ -397,7 +415,8 @@ pub enum Lookup {
     Done(Reply),
     /// The same ID with another command or other arguments.
     OtherContent,
-    /// Each entry runs: the phone waits (it has at most 64 open changes).
+    /// The ledger has [`LEDGER_ENTRIES`] entries, and each one runs or
+    /// ended less than [`RESEND_WINDOW`] before: the new change is refused.
     Full,
 }
 
@@ -444,24 +463,30 @@ impl Ledger {
                 state: State::Done { kept, .. },
                 ..
             }) => Lookup::Done(kept.reply()),
-            None if self.entries.len() >= LEDGER_ENTRIES
-                && self
-                    .entries
-                    .iter()
-                    .all(|entry| matches!(entry.state, State::Running(_))) =>
-            {
+            None if self.entries.len() >= LEDGER_ENTRIES && self.first_ended(now).is_none() => {
                 Lookup::Full
             }
             None => Lookup::New,
         }
     }
 
-    /// Adds a running change. The oldest ended entry goes when the ledger is
-    /// full. The caller looked it up first ([`Lookup::New`]).
-    pub fn start(&mut self, id: &str, hash: &str, rx: watch::Receiver<Option<Arc<Reply>>>) {
+    /// Adds a running change. When the ledger is full, the entry that ended
+    /// first goes, but only one that ended at least [`RESEND_WINDOW`] before
+    /// `now`. The caller looked it up first ([`Lookup::New`]), so such an
+    /// entry exists.
+    pub fn start(
+        &mut self,
+        id: &str,
+        hash: &str,
+        rx: watch::Receiver<Option<Arc<Reply>>>,
+        now: Instant,
+    ) {
         while self.entries.len() >= LEDGER_ENTRIES {
-            if !self.drop_oldest_ended() {
-                break;
+            match self.first_ended(now) {
+                Some(index) => {
+                    let _ = self.entries.remove(index);
+                }
+                None => break,
             }
         }
         self.entries.push_back(Entry {
@@ -471,28 +496,30 @@ impl Ledger {
         });
     }
 
-    /// The change `id` ended with `kept`. Then the oldest ended entries go
-    /// while the ledger is over [`LEDGER_BYTES`].
+    /// The change `id` ended with `kept`. No entry goes here: the count of
+    /// entries holds the bytes under [`LEDGER_BYTES`].
     pub fn finish(&mut self, id: &str, kept: Kept, now: Instant) {
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
             entry.state = State::Done { kept, ended: now };
         }
-        while self.bytes() > LEDGER_BYTES {
-            if !self.drop_oldest_ended() {
-                break;
-            }
-        }
     }
 
-    fn drop_oldest_ended(&mut self) -> bool {
-        match self
-            .entries
+    /// The place of the entry that ended first among those that ended at
+    /// least [`RESEND_WINDOW`] before `now`.
+    fn first_ended(&self, now: Instant) -> Option<usize> {
+        self.entries
             .iter()
-            .position(|entry| matches!(entry.state, State::Done { .. }))
-        {
-            Some(index) => self.entries.remove(index).is_some(),
-            None => false,
-        }
+            .enumerate()
+            .filter_map(|(index, entry)| match &entry.state {
+                State::Done { ended, .. }
+                    if now.saturating_duration_since(*ended) >= RESEND_WINDOW =>
+                {
+                    Some((index, *ended))
+                }
+                _ => None,
+            })
+            .min_by_key(|(_, ended)| *ended)
+            .map(|(index, _)| index)
     }
 }
 
@@ -512,6 +539,8 @@ pub fn content_hash(command: &str, args: &Value) -> String {
 #[cfg(any(test, feature = "test-support"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
+    /// The bridge read the `Call` frame, before its checks.
+    Received,
     /// Before the body of a call runs.
     BeforeBody,
     /// After the body of a call ran, before its `Reply`.
@@ -567,12 +596,26 @@ impl BridgeParts {
     }
 }
 
-/// One connection of a phone, as the bridge sees it.
+/// One connection of a phone, as the bridge sees it. Its lanes and its
+/// target of the fan-out point go at [`Bridge::close`], and at the latest
+/// when the last reference goes.
 pub struct Link {
     key: [u8; 32],
     id: u64,
     outbox: Arc<Outbox>,
     target: Option<TargetId>,
+    /// The bytes of `Call` frames that this connection may hold
+    /// ([`CALL_BYTES_BUDGET`]).
+    budget: Arc<Semaphore>,
+    bridge: Weak<Bridge>,
+}
+
+impl Drop for Link {
+    fn drop(&mut self) {
+        if let Some(bridge) = self.bridge.upgrade() {
+            bridge.release(self.id, self.target);
+        }
+    }
 }
 
 impl Link {
@@ -660,7 +703,7 @@ impl Bridge {
     }
 
     /// The lanes of a new connection, before its Welcome (section 6.3).
-    pub fn open(&self, key: [u8; 32], id: u64) -> Arc<Link> {
+    pub fn open(self: &Arc<Self>, key: [u8; 32], id: u64) -> Arc<Link> {
         let outbox = self.phones.open(id, key);
         let target = self
             .fanout
@@ -671,15 +714,21 @@ impl Bridge {
             id,
             outbox,
             target,
+            budget: Arc::new(Semaphore::new(CALL_BYTES_BUDGET)),
+            bridge: Arc::downgrade(self),
         })
     }
 
-    /// The lanes of a connection go at its end.
+    /// The lanes of a connection go at its end. Safe to call twice.
     pub fn close(&self, link: &Link) {
-        if let (Some(fanout), Some(target)) = (&self.fanout, link.target) {
+        self.release(link.id, link.target);
+    }
+
+    fn release(&self, id: u64, target: Option<TargetId>) {
+        if let (Some(fanout), Some(target)) = (&self.fanout, target) {
             fanout.remove_target(target);
         }
-        self.phones.close(link.id);
+        self.phones.close(id);
     }
 
     /// Starts the send loop and the calls of a connection after its
@@ -829,13 +878,13 @@ impl Bridge {
         service: &Weak<Service>,
         recv: &mut RecvStream,
     ) -> Outcome {
-        let frame = tokio::time::timeout(
-            CALL_READ_LIMIT,
-            wire::read_frame::<Call, _>(recv, CALL_FRAME_MAX),
-        )
-        .await;
-        let call = match frame {
-            Ok(Ok(call)) => call,
+        let frame = tokio::time::timeout(CALL_READ_LIMIT, read_call(recv, &link.budget)).await;
+        let (call, permit) = match frame {
+            Ok(Ok(Read::Call(call, permit))) => (call, permit),
+            Ok(Ok(Read::OverBudget)) => {
+                tracing::info!("a phone sent more call bytes than its budget; the call is refused");
+                return Outcome::Reply(failed(ErrorKind::Unavailable, CALLS_TOO_LARGE));
+            }
             Ok(Err(error)) if error.close_code().is_some() => {
                 tracing::info!(%error, "a phone sent a call that does not read; the connection closes");
                 return Outcome::Close(CloseCode::BadFrame);
@@ -845,6 +894,10 @@ impl Bridge {
             }
             Ok(Err(_)) => return Outcome::Close(CloseCode::BadFrame),
         };
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(hook) = &self.hook {
+            hook(Step::Received, &call.command).await;
+        }
         if json_bytes(&call.args) > CALL_ARGS_MAX {
             tracing::info!("a phone sent arguments over their limit; the connection closes");
             return Outcome::Close(CloseCode::BadFrame);
@@ -856,11 +909,17 @@ impl Bridge {
             return Outcome::Close(CloseCode::NotPaired);
         }
         let _ = connection;
-        Outcome::Reply(self.decide(link, &service, call).await)
+        Outcome::Reply(self.decide(link, &service, call, permit).await)
     }
 
     /// The steps 2 to 5 of section 6.1.
-    async fn decide(self: &Arc<Self>, link: &Link, service: &Arc<Service>, call: Call) -> Reply {
+    async fn decide(
+        self: &Arc<Self>,
+        link: &Link,
+        service: &Arc<Service>,
+        call: Call,
+        permit: OwnedSemaphorePermit,
+    ) -> Reply {
         let Call {
             command,
             args,
@@ -899,7 +958,14 @@ impl Bridge {
                 let Some(id) = request_id else {
                     return invalid(NEEDS_REQUEST_ID);
                 };
-                self.change(link, service, id, command, args, proof).await
+                let change = Change {
+                    id,
+                    command,
+                    args,
+                    proof,
+                    permit,
+                };
+                self.change(link, service, change).await
             }
         }
     }
@@ -909,11 +975,15 @@ impl Bridge {
         self: &Arc<Self>,
         link: &Link,
         service: &Arc<Service>,
-        id: String,
-        command: String,
-        args: Value,
-        proof: bool,
+        change: Change,
     ) -> Reply {
+        let Change {
+            id,
+            command,
+            args,
+            proof,
+            permit,
+        } = change;
         let hash = content_hash(&command, &args);
         let now = Instant::now();
         let mut wait = {
@@ -931,9 +1001,9 @@ impl Bridge {
                         return invalid(USED_REQUEST_ID);
                     }
                     let (tx, rx) = watch::channel(None);
-                    ledger.start(&id, &hash, rx.clone());
+                    ledger.start(&id, &hash, rx.clone(), now);
                     drop(ledgers);
-                    self.start_change(link.key, id, command, args, tx);
+                    self.start_change(link.key, id, command, args, tx, permit);
                     rx
                 }
             }
@@ -956,9 +1026,12 @@ impl Bridge {
         command: String,
         args: Value,
         tx: watch::Sender<Option<Arc<Reply>>>,
+        permit: OwnedSemaphorePermit,
     ) {
         let bridge = Arc::clone(self);
         self.spawn(async move {
+            // The bytes of the call count until its arguments are gone.
+            let _permit = permit;
             let reply = AssertUnwindSafe(bridge.run(&command, args))
                 .catch_unwind()
                 .await
@@ -1004,6 +1077,86 @@ impl Bridge {
             Err(error) => failed(error.kind, error.message),
         }
     }
+}
+
+/// A change that passed the checks of [`Bridge::decide`].
+struct Change {
+    id: String,
+    command: String,
+    args: Value,
+    /// The call needed a proof, and it was valid.
+    proof: bool,
+    /// The bytes of its `Call` frame ([`CALL_BYTES_BUDGET`]).
+    permit: OwnedSemaphorePermit,
+}
+
+/// What [`read_call`] read.
+enum Read {
+    /// A `Call`, with the bytes of its frame from the budget of the
+    /// connection.
+    Call(Call, OwnedSemaphorePermit),
+    /// The length of the frame does not fit in the budget now. Nothing more
+    /// of the stream was read.
+    OverBudget,
+}
+
+/// Reads one `Call` frame, as [`wire::read_frame`] does, but takes the
+/// bytes of the frame from `budget` after the length and before the body.
+async fn read_call<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    budget: &Arc<Semaphore>,
+) -> Result<Read, FrameError> {
+    let io = |error: std::io::Error| FrameError::Io(error.kind());
+    let mut header = [0u8; LENGTH_BYTES];
+    let mut got = 0;
+    while got < LENGTH_BYTES {
+        let Some(slot) = header.get_mut(got..) else {
+            break;
+        };
+        match reader.read(slot).await.map_err(io)? {
+            0 if got == 0 => return Err(FrameError::Ended),
+            0 => {
+                return Err(FrameError::Cut {
+                    got,
+                    wanted: LENGTH_BYTES,
+                });
+            }
+            n => got += n,
+        }
+    }
+    let len = usize::try_from(u32::from_be_bytes(header)).unwrap_or(usize::MAX);
+    if len > CALL_FRAME_MAX {
+        return Err(FrameError::TooLarge {
+            len,
+            max: CALL_FRAME_MAX,
+        });
+    }
+    let cost = u32::try_from(len + LENGTH_BYTES).unwrap_or(u32::MAX);
+    let Ok(permit) = Arc::clone(budget).try_acquire_many_owned(cost) else {
+        return Ok(Read::OverBudget);
+    };
+    // The frame with its length, for `wire::decode`. It grows only as the
+    // bytes arrive, as in `wire::read_frame`.
+    let whole = LENGTH_BYTES + len;
+    let mut frame = header.to_vec();
+    while frame.len() < whole {
+        let start = frame.len();
+        let step = (whole - start).min(64 * 1024);
+        frame.resize(start + step, 0);
+        let read = match frame.get_mut(start..) {
+            Some(slot) => reader.read(slot).await.map_err(io)?,
+            None => 0,
+        };
+        if read == 0 {
+            return Err(FrameError::Cut {
+                got: start - LENGTH_BYTES,
+                wanted: len,
+            });
+        }
+        frame.truncate(start + read);
+    }
+    let call = wire::decode::<Call>(&frame, CALL_FRAME_MAX)?;
+    Ok(Read::Call(call, permit))
 }
 
 /// `true` when `confirmation` names this request ID, this command and the
@@ -1231,6 +1384,8 @@ mod tests {
         assert_eq!(LEDGER_ENTRIES, 64);
         assert_eq!(LEDGER_KEEP, Duration::from_secs(600));
         assert_eq!(LEDGER_ANSWER_MAX, 16 * 1024);
+        assert_eq!(RESEND_WINDOW, aichatrooms_remote::client::OPEN_CHANGE_LIFE);
+        assert!(RESEND_WINDOW < LEDGER_KEEP);
         const { assert!(LEDGER_BYTES <= 1024 * 1024 + 64 * 1024, "about 1 MiB") };
         assert_eq!(CALL_READ_LIMIT, Duration::from_secs(60));
         assert!(CONTROL_CHANGE_LIMIT < wire::HELLO_TO_WELCOME);
@@ -1268,7 +1423,7 @@ mod tests {
         let mut ledger = Ledger::default();
         let hash = content_hash("post_message", &json!({ "a": 1 }));
         assert!(matches!(ledger.look("id1", &hash, now), Lookup::New));
-        ledger.start("id1", &hash, rx());
+        ledger.start("id1", &hash, rx(), now);
         assert!(matches!(ledger.look("id1", &hash, now), Lookup::Running(_)));
         let other = content_hash("post_message", &json!({ "a": 2 }));
         assert!(matches!(
@@ -1289,48 +1444,95 @@ mod tests {
         assert!(ledger.is_empty());
     }
 
-    #[test]
-    fn the_ledger_keeps_at_most_64_entries_and_the_oldest_ended_goes_first() {
-        let now = Instant::now();
+    /// Fills a ledger with 64 running entries `id0` to `id63`.
+    fn full(now: Instant) -> Ledger {
         let mut ledger = Ledger::default();
         for n in 0..LEDGER_ENTRIES {
             let id = format!("id{n}");
-            ledger.start(&id, "h", rx());
+            assert!(matches!(ledger.look(&id, "h", now), Lookup::New));
+            ledger.start(&id, "h", rx(), now);
         }
-        // Each entry runs: a new change waits in the phone.
+        ledger
+    }
+
+    #[test]
+    fn a_full_ledger_drops_only_an_entry_past_the_resend_window_the_first_ended_first() {
+        let now = Instant::now();
+        let mut ledger = full(now);
+        // Each entry runs: the new change is refused.
         assert!(matches!(ledger.look("new", "h", now), Lookup::Full));
+        // `id5` ends first, `id3` one second later: the end order, not the
+        // start order, decides.
         ledger.finish("id5", Kept::of(&reply_of(100)), now);
-        ledger.finish(
-            "id3",
-            Kept::of(&reply_of(100)),
-            now + Duration::from_secs(1),
-        );
-        assert!(matches!(ledger.look("new", "h", now), Lookup::New));
-        ledger.start("new", "h", rx());
+        let one = Duration::from_secs(1);
+        ledger.finish("id3", Kept::of(&reply_of(100)), now + one);
+        // Inside the resend window nothing goes: the phone can still send
+        // `id5` or `id3` again.
+        let inside = now + RESEND_WINDOW - one;
+        assert!(matches!(ledger.look("new", "h", inside), Lookup::Full));
+        // At the end of the window of `id5` only: `id5` goes, `id3` stays.
+        let at = now + RESEND_WINDOW;
+        assert!(matches!(ledger.look("new", "h", at), Lookup::New));
+        ledger.start("new", "h", rx(), at);
         assert_eq!(ledger.len(), LEDGER_ENTRIES);
-        // The oldest ended entry in the order went: id3 came before id5.
-        assert!(matches!(ledger.look("id3", "h", now), Lookup::New));
-        assert!(matches!(ledger.look("id5", "h", now), Lookup::Done(_)));
+        assert!(matches!(ledger.look("id3", "h", at), Lookup::Done(_)));
+        let has = |ledger: &Ledger, id: &str| ledger.entries.iter().any(|entry| entry.id == id);
+        assert!(!has(&ledger, "id5"));
+        // Now `id3` is past its window too, and it goes next.
+        let later = now + RESEND_WINDOW + one;
+        assert!(matches!(ledger.look("next", "h", later), Lookup::New));
+        ledger.start("next", "h", rx(), later);
+        assert!(!has(&ledger, "id3"));
+        assert!(has(&ledger, "new"));
+        assert_eq!(ledger.len(), LEDGER_ENTRIES);
+        // Both past the window: the one that ended first goes, not the one
+        // that started first.
+        let mut both = full(now);
+        both.finish("id5", Kept::of(&reply_of(100)), now);
+        both.finish("id3", Kept::of(&reply_of(100)), now + one);
+        let past = now + RESEND_WINDOW + one;
+        assert!(matches!(both.look("new", "h", past), Lookup::New));
+        both.start("new", "h", rx(), past);
+        assert!(!has(&both, "id5"));
+        assert!(has(&both, "id3"));
     }
 
     #[test]
     fn the_ledger_stays_inside_its_byte_limit() {
-        let now = Instant::now();
+        let start = Instant::now();
         let mut ledger = Ledger::default();
+        // A change each 6 s: after 50 changes the first passes its window.
+        let step = Duration::from_secs(6);
+        let mut now = start;
         for n in 0..(LEDGER_ENTRIES * 3) {
             let id = format!("id{n}");
-            ledger.start(&id, &"h".repeat(64), rx());
-            ledger.finish(&id, Kept::of(&reply_of(LEDGER_ANSWER_MAX)), now);
+            match ledger.look(&id, &"h".repeat(64), now) {
+                Lookup::New => {
+                    ledger.start(&id, &"h".repeat(64), rx(), now);
+                    ledger.finish(&id, Kept::of(&reply_of(LEDGER_ANSWER_MAX)), now);
+                }
+                Lookup::Full => {}
+                _ => panic!("a new ID"),
+            }
             assert!(ledger.bytes() <= LEDGER_BYTES, "{}", ledger.bytes());
             assert!(ledger.len() <= LEDGER_ENTRIES);
+            now += step;
         }
         // At the limit: 64 entries with the largest kept answer fit.
-        assert_eq!(ledger.len(), LEDGER_ENTRIES);
-        // One byte over the limit: the oldest ended entry goes.
+        let mut at = full(start);
+        for n in 0..LEDGER_ENTRIES {
+            at.finish(
+                &format!("id{n}"),
+                Kept::of(&reply_of(LEDGER_ANSWER_MAX)),
+                start,
+            );
+        }
+        assert_eq!(at.bytes(), LEDGER_BYTES);
+        // One byte over the kept limit: the answer is "read again".
         let mut small = Ledger::default();
-        small.start("a", "h", rx());
-        small.finish("a", Kept::of(&reply_of(LEDGER_ANSWER_MAX)), now);
-        assert_eq!(small.bytes(), LEDGER_ENTRY_BYTES + LEDGER_ANSWER_MAX);
+        small.start("a", "h", rx(), start);
+        small.finish("a", Kept::of(&reply_of(LEDGER_ANSWER_MAX + 1)), start);
+        assert_eq!(small.bytes(), LEDGER_ENTRY_BYTES + READ_AGAIN.len());
     }
 
     #[test]

@@ -315,3 +315,53 @@ async fn a_large_answer_does_not_hold_up_an_event() {
     raw.close().await;
     rig.stop().await;
 }
+
+/// Round 1 review of PR #600 (mutation R12): an answer over
+/// `REPLY_VALUE_MAX` is refused with `ANSWER_TOO_LARGE`, and a smaller page
+/// of the same read works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_over_the_value_limit_is_refused_and_a_smaller_page_works() {
+    let rig = Rig::start(Options::default()).await;
+    let (room, members) = rig
+        .room("too-large", &[("a", PermissionPreset::Ask, "p")])
+        .await;
+    rig.wait_state(&room, &members[0], MemberState::Idle).await;
+    set_room_state_with(&rig.core, room.clone(), RoomAction::Pause)
+        .await
+        .unwrap();
+    // Each body is 32 KiB of `"`: 64 KiB in JSON. 140 of them are over
+    // 8 MiB.
+    let quotes = "\"".repeat(ai_chatrooms::model::MAX_BODY_BYTES - 4);
+    for n in 0..140 {
+        let body = format!("{n:04}{quotes}");
+        post_message_with(&rig.core, room.clone(), draft("a", body))
+            .await
+            .unwrap();
+    }
+    let phone = rig.add_phone("Pixel").await;
+    let raw = rig.raw(&phone).await;
+    let reply = guard(
+        "the large read",
+        raw.call(&call_of(
+            "read_messages",
+            json!({ "roomId": room.as_str(), "limit": 200 }),
+        )),
+    )
+    .await;
+    match reply {
+        Ok(Reply::Failed { kind, message }) => {
+            assert_eq!(kind, "invalid");
+            assert_eq!(message, wire::ANSWER_TOO_LARGE);
+        }
+        other => panic!("{other:?}"),
+    }
+    let reply = raw
+        .call(&call_of(
+            "read_messages",
+            json!({ "roomId": room.as_str(), "limit": 10 }),
+        ))
+        .await;
+    assert!(matches!(reply, Ok(Reply::Done { .. })), "{reply:?}");
+    raw.close().await;
+    rig.stop().await;
+}

@@ -1927,22 +1927,38 @@ async fn launch_with_remote<R: Runtime>(
             .try_state::<UpdateHold>()
             .map(|hold| hold.inner().clone())
             .unwrap_or_default();
-        let service = RemoteService::start(&core, settings, hold);
-        let hook = Arc::new(PhoneNoticeHook(Arc::downgrade(&service)));
-        if let Err(service) = access.attach(service) {
-            // The core stops already: remote access stops at once.
-            remote::stop_service(&service).await;
-        } else {
-            // Issue 2.1 (`docs/design-phone.md`, section 17, the first way):
-            // `state.rs` sets the hook of the notifier; `src/remote/` never
-            // gets the `Notices` object.
-            core.notices().set_phone_notices(Some(hook));
-        }
+        start_remote(&core, &access, settings, hold).await;
     }
     // The updater starts after `core://ready` (`docs/design-updater.md`,
     // section 4). It does not start when the start of the core failed.
     if let Some(service) = app.try_state::<UpdateService>() {
         service.start(core as Arc<dyn UpdateCore>).await;
+    }
+}
+
+/// Starts remote access in its place `access`, and gives the notifier its
+/// hook for the phones. `false` when the core stops already: then remote
+/// access stops at once and the notifier gets no hook.
+async fn start_remote(
+    core: &Arc<Core>,
+    access: &RemoteAccess,
+    settings: RemoteSettings,
+    hold: UpdateHold,
+) -> bool {
+    let service = RemoteService::start(core, settings, hold);
+    let hook = Arc::new(PhoneNoticeHook(Arc::downgrade(&service)));
+    match access.attach(service) {
+        Err(service) => {
+            remote::stop_service(&service).await;
+            false
+        }
+        Ok(()) => {
+            // Issue 2.1 (`docs/design-phone.md`, section 17, the first way):
+            // `state.rs` sets the hook of the notifier; `src/remote/` never
+            // gets the `Notices` object.
+            core.notices().set_phone_notices(Some(hook));
+            true
+        }
     }
 }
 
@@ -2473,6 +2489,48 @@ mod tests {
                     UpdateHold::default()
                 ))
                 .is_err()
+        );
+    }
+
+    /// Round 1 review of PR #600 (mutation R19): the start of remote access
+    /// gives the notifier its hook for the phones, and a core that stops
+    /// already gives none.
+    #[tokio::test]
+    async fn the_start_of_remote_access_gives_the_notifier_its_phone_hook() {
+        #[derive(Default)]
+        struct Recording(std::sync::Mutex<Vec<bool>>);
+        #[async_trait::async_trait]
+        impl Notices for Recording {
+            async fn send_test(&self) -> std::result::Result<(), crate::notify::NotifyError> {
+                Ok(())
+            }
+            fn set_phone_notices(&self, phones: Option<Arc<dyn PhoneNotices>>) {
+                self.0.lock().unwrap().push(phones.is_some());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let base = base(dir.path()).await;
+        let recording = Arc::new(Recording::default());
+        let access = RemoteAccess::default();
+        let core = Arc::new(Core::from_parts(
+            parts(&base)
+                .with_remote_access(access.clone())
+                .with_notices(Arc::clone(&recording) as Arc<dyn Notices>),
+        ));
+        assert!(start_remote(&core, &access, RemoteSettings::OFF, UpdateHold::default()).await);
+        assert_eq!(*recording.0.lock().unwrap(), vec![true]);
+        core.shutdown().await;
+        // After the shutdown the place is closed: no hook.
+        assert!(!start_remote(&core, &access, RemoteSettings::OFF, UpdateHold::default()).await);
+        assert_eq!(
+            recording
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|set| **set)
+                .count(),
+            1
         );
     }
 

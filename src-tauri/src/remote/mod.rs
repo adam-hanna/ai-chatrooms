@@ -67,7 +67,7 @@ use self::bridge::{Bridge, BridgeParts, CONTROL_CHANGE_LIMIT, Link};
 use self::endpoint::{Gate, Handler, Limits, NetConfig, Slot};
 use self::notices::{Answer, RemoteOs};
 use self::pairing::Window;
-use self::phones::{NEW_PHONE_NOTICE, NOT_SAVED_NOTICE, PhoneNoticeFrame};
+use self::phones::{NEW_PHONE_NOTICE, NOT_REMOVED_NOTICE, NOT_SAVED_NOTICE, PhoneNoticeFrame};
 use self::settings::{PhoneEntry, Raw, Settings};
 use crate::error::{CommandError, ErrorKind};
 use crate::events::{EventSink, UiEvent};
@@ -561,10 +561,9 @@ impl RemoteService {
             st.remote = RemoteState::Off;
         }
         self.inner.pairing_changed();
-        self.inner.shut_with(CloseCode::Stopping, reason).await;
-        if let Some(bridge) = &self.inner.bridge {
-            bridge.end_tasks().await;
-        }
+        self.inner
+            .shut_with(CloseCode::Stopping, reason, true)
+            .await;
     }
 
     /// One notice of the rules of `notify/` for each connected phone
@@ -1290,23 +1289,27 @@ impl Service {
     /// Takes the endpoint and each phone connection, and closes them with
     /// `code`.
     async fn shut(&self, code: CloseCode) {
-        self.shut_with(code, b"").await;
+        self.shut_with(code, b"", false).await;
     }
 
-    /// [`Service::shut`] with the reason bytes of the close.
-    async fn shut_with(&self, code: CloseCode, reason: &[u8]) {
+    /// [`Service::shut`] with the reason bytes of the close. With
+    /// `end_bridge` (a stop), the tasks of the bridge end after the close of
+    /// each connection and before the wait for the endpoint: so they end
+    /// also when that wait uses the whole stop limit (section 7.4).
+    async fn shut_with(&self, code: CloseCode, reason: &[u8], end_bridge: bool) {
         let (running, live) = {
             let mut st = self.lock();
             let live: Vec<Connection> = st.live.drain().map(|(_, live)| live.connection).collect();
             (st.running.take(), live)
         };
-        match running {
-            Some(running) => running.close(code, reason, live).await,
-            None => {
-                for connection in &live {
-                    close(connection, code, reason);
-                }
-            }
+        for connection in &live {
+            close(connection, code, reason);
+        }
+        if end_bridge && let Some(bridge) = &self.bridge {
+            bridge.end_tasks().await;
+        }
+        if let Some(running) = running {
+            running.close(code, reason, Vec::new()).await;
         }
     }
 
@@ -2148,15 +2151,27 @@ impl Service {
                     let hex = aichatrooms_remote::hex::encode(key.as_bytes());
                     // Take the live entry first, so that the removal does
                     // not close the connection before the answer.
-                    self.lock().live.remove(key.as_bytes());
+                    let live = self.lock().live.remove(key.as_bytes());
                     let removed = self
                         .remove_in_task(move |entry| entry.key == hex, false)
                         .await;
                     if let Some(result) = removed {
-                        if matches!(&result, Err(error) if error.kind == ErrorKind::Io) {
-                            // The phone is out of the list for this run, but
-                            // the change is not saved (section 9.2).
-                            self.not_saved(key.as_bytes());
+                        match &result {
+                            Err(error) if is_store_behind(error) => {
+                                // The phone is out of the list for this run,
+                                // but the change is not saved (section 9.2).
+                                self.not_saved(key.as_bytes());
+                            }
+                            Err(error) => {
+                                // Nothing changed: the phone stays paired and
+                                // connected, and it gets no `Unpaired`.
+                                self.not_removed(key.as_bytes(), error);
+                                if let Some(live) = live {
+                                    self.lock().live.entry(*key.as_bytes()).or_insert(live);
+                                }
+                                continue;
+                            }
+                            Ok(_) => {}
                         }
                         let _ = write_frame(send, &FromComputer::Unpaired, CONTROL_FRAME_MAX).await;
                         let _ = send.finish();
@@ -2181,12 +2196,13 @@ impl Service {
                             .remove_in_task(move |entry| short_of(&entry.key) == phone, true)
                             .await;
                         match removed {
-                            Some(Err(error)) if error.kind == ErrorKind::Io => {
+                            Some(Err(error)) if is_store_behind(&error) => {
                                 self.not_saved(key.as_bytes());
                             }
-                            Some(Err(_)) => tracing::info!(
+                            Some(Err(error)) if error.kind == ErrorKind::Invalid => tracing::info!(
                                 "a phone asked to remove a phone that is not one phone of the list"
                             ),
+                            Some(Err(error)) => self.not_removed(key.as_bytes(), &error),
                             Some(Ok(_)) => {}
                             None => tracing::info!(
                                 "the removal of a phone waits for another change of the settings"
@@ -2243,8 +2259,30 @@ impl Service {
         }
     }
 
+    /// Tells the phone `key` that its removal was not done: nothing changed.
+    fn not_removed(&self, key: &[u8; 32], error: &CommandError) {
+        tracing::warn!(
+            phone = %short_key(key),
+            kind = ?error.kind,
+            message = %error.message,
+            "the removal that a phone asked for was not done"
+        );
+        if let Some(bridge) = &self.bridge {
+            bridge.notice_to(
+                &PhoneNoticeFrame {
+                    kind: NOT_REMOVED_NOTICE.to_owned(),
+                    room_name: self.computer_name.clone(),
+                    member_name: None,
+                    count: 1,
+                },
+                key,
+            );
+        }
+    }
+
     /// Tells the phone `key` that its change is in effect but not saved
-    /// (an `io` answer of section 9.2). The computer does not try again.
+    /// (the error of [`store_behind_error`], section 9.2). The computer does
+    /// not try again.
     fn not_saved(&self, key: &[u8; 32]) {
         tracing::warn!(
             phone = %short_key(key),
@@ -2325,11 +2363,18 @@ impl Handler for LoopHandler {
 
 /// The answer to a change that removes a phone or turns remote access off
 /// when the key store did not take the new counter (section 9.2).
+/// The text of [`store_behind_error`].
+const STORE_BEHIND: &str = "The change is in effect, but the key store did not save it. An older copy of the settings could undo it. Try the change again.";
+
 fn store_behind_error() -> CommandError {
-    CommandError::new(
-        ErrorKind::Io,
-        "The change is in effect, but the key store did not save it. An older copy of the settings could undo it. Try the change again.",
-    )
+    CommandError::new(ErrorKind::Io, STORE_BEHIND)
+}
+
+/// `true` for the error of [`store_behind_error`]: the change is in effect
+/// in memory, but not saved. Each other error of a change means that
+/// nothing changed.
+fn is_store_behind(error: &CommandError) -> bool {
+    error.kind == ErrorKind::Io && error.message == STORE_BEHIND
 }
 
 fn close(connection: &Connection, code: CloseCode, reason: &[u8]) {

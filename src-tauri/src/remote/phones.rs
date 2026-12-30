@@ -65,9 +65,16 @@ pub const ENTRY_BYTES: usize = 128;
 pub const NEW_PHONE_NOTICE: &str = "new_phone";
 
 /// The kind of the notice "the change is in effect, but it is not saved"
-/// (an `io` answer of a removal of a phone, section 9.2). Its `roomName` is
-/// the name of the computer.
+/// (a removal or an unpair of this phone: the phone is out of the list in
+/// memory, but the key store did not take the new counter, section 9.2).
+/// Its `roomName` is the name of the computer.
 pub const NOT_SAVED_NOTICE: &str = "not_saved";
+
+/// The kind of the notice "the removal was not done" (a removal or an
+/// unpair of this phone failed before any change, for example because
+/// `remote.json` was not written). The list is as before. Its `roomName` is
+/// the name of the computer.
+pub const NOT_REMOVED_NOTICE: &str = "not_removed";
 
 /// The limits of the lanes of one phone. A test gives smaller ones.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -985,6 +992,24 @@ mod tests {
             names(&drain(&mut lanes, &seq)),
             ["a:a", "a:w", "a:b", "a:k", "a:o"]
         );
+    }
+
+    /// Round 1 review of PR #600 (mutation R20): two live texts join up to
+    /// [`JOIN_MAX`] bytes together, and not one byte over.
+    #[test]
+    fn two_live_texts_join_at_the_join_limit_and_not_one_byte_over() {
+        let seq = AtomicU64::new(1);
+        let half = "x".repeat(JOIN_MAX / 2);
+        let mut at = lanes();
+        at.push(&activity(text("r", "m", "t", &half)));
+        at.push(&activity(text("r", "m", "t", &half)));
+        let pushes = drain(&mut at, &seq);
+        assert_eq!(pushes.len(), 1, "at the limit the texts join");
+        let mut over = lanes();
+        over.push(&activity(text("r", "m", "t", &half)));
+        over.push(&activity(text("r", "m", "t", &format!("{half}y"))));
+        let pushes = drain(&mut over, &seq);
+        assert_eq!(pushes.len(), 2, "one byte over the limit: no join");
     }
 
     #[test]

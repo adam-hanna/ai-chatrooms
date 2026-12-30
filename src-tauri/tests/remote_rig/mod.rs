@@ -337,6 +337,8 @@ impl Rig {
             0,
             "a task of the bridge is left"
         );
+        // No lane and no target of the fan-out point is left.
+        until("each lane goes", || self.service.open_lanes() == 0).await;
         tokio::time::timeout(CORE_SHUTDOWN_LIMIT, self.core.shutdown())
             .await
             .expect("the shutdown returns in its limit");
