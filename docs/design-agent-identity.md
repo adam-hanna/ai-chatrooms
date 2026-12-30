@@ -279,9 +279,16 @@ pub fn loopback_connection_owner(
 
 When more than one candidate holds the socket (an inherited descriptor), the answer is "cannot tell", and the bus refuses. The bus binds `127.0.0.1` only (`docs/design.md`, section 5.1), so each peer is IPv4 loopback. A peer that is not IPv4 loopback is refused. The bus holds the accepted socket during the check, so no other socket can take the same address pair in that time; a client that already closed is not found, and the bus refuses it [review].
 
+The build of #561 on macOS:
+
+- One public function in `process/platform.rs` removes duplicate candidates, checks each candidate with `check` before and after its read, and counts the holders. Each system file gives `PEER_CHECK_ON` and a private read of one process. This split is not a contract: issue 9 can change it for the Windows form.
+- A socket of the IPv6 family that connected to `::ffff:127.0.0.1` is an IPv4 connection for the system, and the bus sees an IPv4 peer, so it matches. A connection that the system reports as IPv6 never matches. Only a TCP socket counts: a connected UDP socket with the same address pair never matches.
+- A `client` or a `server` that is not IPv4 loopback gives `ErrorKind::InvalidInput`.
+- A candidate that does not pass `check` before or after its read is skipped, and the other candidates decide (spike S1). On macOS the system gives no facts of a process of another user: `all_processes` does not list it, `check` gives `Gone`, and the lookup skips it. When the read of a candidate fails and the candidate still passes `check`, the answer is an error.
+
 ### 7.4 Cost
 
-One lookup for each new pair of connection and bound process. A CLI keeps its connection open between requests (`IDLE_LIMIT` 30 s), so a busy agent makes few new connections. On macOS one lookup took about 5 µs [review probe]. The Linux form reads one `proc` table and the links of a few processes. The Windows form reads one table of the system. The lookup runs on a blocking thread (`spawn_blocking`) with a time limit (`LOOKUP_LIMIT`, new, 1 s), so it never holds the serve loop. A lookup over the limit counts as "cannot tell" (refuse).
+One lookup for each new pair of connection and bound process. A CLI keeps its connection open between requests (`IDLE_LIMIT` 30 s), so a busy agent makes few new connections. On macOS: the review probe of this design (a test program with one candidate) took about 5 µs for one lookup [review probe]; the product lookup of #561 took 5 to 11 µs with 2 candidates and about 65 µs with 65 candidates (debug build, the test `the_time_of_one_lookup`). Each socket descriptor of a candidate costs about 1 µs. The Linux form reads one `proc` table and the links of a few processes. The Windows form reads one table of the system. The lookup runs on a blocking thread (`spawn_blocking`) with a time limit (`LOOKUP_LIMIT`, new, 1 s), so it never holds the serve loop. A lookup over the limit counts as "cannot tell" (refuse).
 
 ### 7.5 What the user and the log see
 
@@ -304,6 +311,8 @@ One lookup for each new pair of connection and bound process. A CLI keeps its co
 ### 7.6 Pid reuse
 
 A pid can go to a new process after the bound process exits. Step 4 checks the start time first. The lookup checks each candidate again after the read of its sockets on macOS and Linux, and holds a process handle during the read on Windows, so that the owner that the read found is the bound process and not a new process with the same pid. The window without these steps is small; the steps are cheap.
+
+A candidate that does not pass `check` before or after its read is skipped, and the other candidates decide (spike S1). On macOS the system gives no facts of a process of another user: `all_processes` does not list it, `check` gives `Gone`, and the lookup skips it. When the read of a candidate fails and the candidate still passes `check`, the answer is an error.
 
 ### 7.7 Codex: one process for each route
 
@@ -466,6 +475,8 @@ pub fn loopback_connection_owner(
 
 The learn step builds its candidates with the existing `platform::all_processes` and `platform::is_child_of`, through `PeerProcess::candidates` (issue #562): the bus reads the process table once and gives the snapshot to `candidates` and to `learn`, so the rule "the leader or a direct child" stays in one place.
 
+One public function in `process/platform.rs` removes duplicate candidates, checks each candidate with `check` before and after its read, and counts the holders. Each system file gives `PEER_CHECK_ON` and a private read of one process. This split is not a contract: issue 9 can change it for the Windows form. `LoopbackChild` (feature `test-support`) is in each system file; the Windows form answers `ErrorKind::Unsupported` for each start.
+
 ### 9.3 `bus_mcp/`
 
 ```rust
@@ -601,6 +612,9 @@ Platform (`process/platform/*` tests; in v0.2.0 the macOS form, and on the other
 - The test process opens a loopback connection: `loopback_connection_owner` finds its own identity.
 - `None` for a wrong port, a wrong remote address, a dead identity and a reused pid (start time differs).
 - A child process (a test helper of `test-support`) opens the connection: the parent is not the owner, the child is.
+- A connected UDP socket with the same address pair as a TCP connection is never a holder; the real info of a connection with one field changed (the kind, the protocol, the family, the IPv4 and IPv6 flags) never matches.
+- A holder with more than 256 descriptors (its socket at descriptor 400) is found: the second read of a full descriptor list.
+- The shared body with fakes, on each system: a read error of a live candidate is an error; a read error of a candidate that ended, a failed check before or after the read, and a read that finds the process gone are skips.
 
 Drivers (fake CLIs, as in `tests/claude_driver.rs` and `tests/codex_driver.rs`):
 
