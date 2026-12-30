@@ -40,10 +40,20 @@ impl Ui for TauriUi {
         }
     }
 
+    // Not in a debug build with the mock computer: it holds only the invented
+    // data of the recorded answers, and mobile.yml must take its screenshots
+    // (design 20.3 and 21.3). With FLAG_SECURE, Android gives an empty
+    // screenshot (the first run of mobile.yml with this flag, PR #612).
     fn hide_snapshots(&self, on: bool) {
-        #[cfg(target_os = "android")]
+        #[cfg(all(
+            target_os = "android",
+            not(all(feature = "mock-computer", debug_assertions))
+        ))]
         crate::screen::hide_snapshots(&self.0, on);
-        #[cfg(not(target_os = "android"))]
+        #[cfg(not(all(
+            target_os = "android",
+            not(all(feature = "mock-computer", debug_assertions))
+        )))]
         let _ = on;
     }
 }
