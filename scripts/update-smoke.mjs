@@ -1588,6 +1588,7 @@ async function caseQuit(ctx) {
       ? old.child.exitCode === null && old.child.signalCode === null
       : stillRuns(old.core);
   let windowsAnswer;
+  let windowsSent = false;
   if (runsAtQuit) {
     if (process.platform === "win32") {
       const result = spawnSync("taskkill", ["/PID", String(old.core.pid)], {
@@ -1595,6 +1596,7 @@ async function caseQuit(ctx) {
         timeout: 10_000,
       });
       windowsAnswer = `taskkill status ${result.status}: ${`${result.stdout ?? ""}${result.stderr ?? ""}`.trim()}`;
+      windowsSent = result.status === 0;
     } else {
       process.kill(old.core.pid, "SIGTERM");
     }
@@ -1613,15 +1615,29 @@ async function caseQuit(ctx) {
   );
   const lines = logLines(ctx, old.offset);
   const afterStops = lines.slice(lines.indexOf(stopsLine));
+  // The lines of 0.0.1 from the install to its end, for the report.
+  const oldEnd = afterStops.indexOf(fresh.lines.start);
+  say('quit: the log of 0.0.1 from the line "the core stops for the install":');
+  for (const line of afterStops.slice(0, oldEnd < 0 ? 25 : Math.min(oldEnd, 25))) {
+    say(`  ${line}`);
+  }
   if (process.platform === "win32") {
     // Section 6.2: the plugin starts the installer and ends the process at
-    // once. A quit can reach the app only in the milliseconds before that.
-    const held = linesOf(afterStops, HOLD_LINE)[0];
-    say(
-      runsAtQuit && held
-        ? `quit: the close request reached 0.0.1 during the install, and the app held it: ${held}`
-        : "NOT TESTED (quit): on Windows the close request did not reach 0.0.1 during the install. The app ends at once after it starts the installer (section 6.2), so no time is left for a quit.",
-    );
+    // once, so a quit can reach the app only in the milliseconds before. A
+    // close of the window that the app holds back (`prevent_close`) writes
+    // no log line, so the script cannot see if the app held it or had
+    // already passed the point of no return. It sees that the request went
+    // to the running process and that the install and the restart are whole.
+    if (runsAtQuit && windowsSent) {
+      check(ctx, "quit: the close request went to 0.0.1 while it ran", true, windowsAnswer);
+      say(
+        "NOT PROVEN (quit): that the app held the close back on Windows. The hold of a window close writes no log line.",
+      );
+    } else {
+      say(
+        "NOT TESTED (quit): on Windows the close request did not reach 0.0.1 during the install. The app ends at once after it starts the installer (section 6.2), so no time is left for a quit.",
+      );
+    }
   } else {
     check(ctx, "quit: the request to end reached 0.0.1 while it ran", runsAtQuit);
     const signal = linesOf(afterStops, "exit signal: the app ends gracefully")[0];
