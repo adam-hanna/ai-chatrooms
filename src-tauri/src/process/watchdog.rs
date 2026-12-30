@@ -162,6 +162,9 @@ struct State {
     /// The link was dropped. The writer writes the last changes, closes the
     /// pipe and ends. The monitor does not start a new watchdog.
     closing: bool,
+    /// The monitor ended: no watchdog of this link runs, and none starts
+    /// again ([`WatchdogLink::close_and_wait`]).
+    monitor_done: bool,
 }
 
 impl Shared {
@@ -230,6 +233,40 @@ impl WatchdogLink {
     /// The pid of the watchdog process that runs now, if one runs.
     pub fn pid(&self) -> Option<u32> {
         self.shared.state().pid
+    }
+
+    /// The entries that are open now: the children that the watchdog stops
+    /// at the end of its input.
+    pub fn open_targets(&self) -> Vec<StopTarget> {
+        self.shared.state().open.values().cloned().collect()
+    }
+
+    /// The updater (`docs/design-updater.md`, section 7.2, step 4): closes
+    /// the pipe after the last entries and waits until the watchdog exited
+    /// and no new one can start, at most `limit`. At the end of its input
+    /// the watchdog stops each open entry. It blocks the thread. `true` when
+    /// the watchdog ended in time.
+    ///
+    /// A watchdog that does not read its pipe (stopped by a debugger) never
+    /// sees the end of its input: then the result is `false`.
+    pub fn close_and_wait(&self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        let mut state = self.shared.state();
+        state.closing = true;
+        self.shared.wake.notify_all();
+        while !state.monitor_done {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            state = self
+                .shared
+                .wake
+                .wait_timeout(state, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        true
     }
 }
 
@@ -366,7 +403,15 @@ fn spawn_watchdog(
 
 /// The monitor thread: it waits for the watchdog and starts a new one when it
 /// dies while the link lives. The writer then sends the full state to it.
-fn monitor(shared: &Shared, mut child: std::process::Child) {
+/// At its end it sets `monitor_done` and wakes each waiter.
+fn monitor(shared: &Shared, child: std::process::Child) {
+    watch(shared, child);
+    shared.state().monitor_done = true;
+    shared.wake.notify_all();
+}
+
+/// The loop of [`monitor`]. It returns when the link closes.
+fn watch(shared: &Shared, mut child: std::process::Child) {
     let mut delay = RESTART_DELAY;
     let mut started = Instant::now();
     loop {

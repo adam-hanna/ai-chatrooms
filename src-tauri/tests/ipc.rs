@@ -97,6 +97,113 @@ fn is_acl_rejection(name: &str, error: &Value) -> bool {
     })
 }
 
+/// The update service of the test app (`docs/design-updater.md`, section
+/// 4): a build that is not configured, a source that counts its calls (each
+/// test expects none), a life that stops and starts nothing, and an opener
+/// that only keeps the URL. No test sends a request or opens a browser.
+mod update_stand_ins {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use ai_chatrooms::clock::SystemClock;
+    use ai_chatrooms::events;
+    use ai_chatrooms::state::UpdateHold;
+    use ai_chatrooms::update::{
+        AppLife, NoRemoteAccess, OpenPageReason, OpenUrl, Package, PlaceFacts, ProgressFn, Release,
+        ServiceParts, StopError, Timing, UpdateAction, UpdateError, UpdateService, UpdateSource,
+    };
+    use tauri::test::MockRuntime;
+    use tauri::{AppHandle, Manager};
+
+    /// The calls of the source and the opened URLs. Tauri state of the test
+    /// app.
+    #[derive(Debug, Clone, Default)]
+    pub(super) struct Calls {
+        pub(super) source: Arc<AtomicUsize>,
+        pub(super) opened: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Calls {
+        pub(super) fn source_calls(&self) -> usize {
+            self.source.load(Ordering::SeqCst)
+        }
+
+        pub(super) fn opened(&self) -> Vec<String> {
+            self.opened.lock().unwrap().clone()
+        }
+    }
+
+    struct CountingSource(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl UpdateSource for CountingSource {
+        async fn check(&self) -> Result<Option<Release>, UpdateError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(UpdateError::NotConfigured)
+        }
+
+        async fn download(&self, _: &Release, _: ProgressFn) -> Result<Package, UpdateError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(UpdateError::NotConfigured)
+        }
+
+        fn install(&self, _: &Release, _: Package) -> Result<(), UpdateError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(UpdateError::NotConfigured)
+        }
+    }
+
+    struct NoLife;
+
+    #[async_trait::async_trait]
+    impl AppLife for NoLife {
+        async fn stop_core(&self) -> Result<(), StopError> {
+            Err(StopError::Other("a test stops no core".to_owned()))
+        }
+
+        fn restart(&self) {}
+    }
+
+    struct KeepUrl(Arc<Mutex<Vec<String>>>);
+
+    impl OpenUrl for KeepUrl {
+        fn open(&self, url: &str) -> Result<(), String> {
+            self.0.lock().unwrap().push(url.to_owned());
+            Ok(())
+        }
+    }
+
+    /// Manages the service, the hold and the calls, as `lib.rs` manages the
+    /// real ones.
+    pub(super) fn manage(app: &AppHandle<MockRuntime>) {
+        let calls = Calls::default();
+        let hold = app.state::<UpdateHold>().inner().clone();
+        let emit_app = app.clone();
+        let service = UpdateService::new(ServiceParts {
+            current_version: app.package_info().version.to_string(),
+            configured: false,
+            source: Arc::new(CountingSource(Arc::clone(&calls.source))),
+            life: Arc::new(NoLife),
+            remote: Arc::new(NoRemoteAccess),
+            place: Arc::new(|| {
+                PlaceFacts::of(UpdateAction::OpenPage {
+                    reason: OpenPageReason::UnknownPackage,
+                })
+            }),
+            opener: Arc::new(KeepUrl(Arc::clone(&calls.opened))),
+            hold,
+            clock: Arc::new(SystemClock),
+            emit: Arc::new(move |status| {
+                let _ = events::emit_update_changed(&emit_app, status);
+            }),
+            timing: Timing::default(),
+            update_now: false,
+        });
+        app.manage(service);
+        app.manage(calls);
+    }
+}
+
 fn app_with<F>(handler: F) -> App<MockRuntime>
 where
     F: Fn(Invoke<MockRuntime>) -> bool + Send + Sync + 'static,
@@ -104,8 +211,13 @@ where
     mock_builder()
         .manage(CoreState::new())
         // The state of the app that `lib.rs` also manages: the hold of the
-        // updater (`docs/design-updater.md`, section 7.1), which commands read.
+        // updater (`docs/design-updater.md`, section 7.1), which commands
+        // read, and the update service (section 4), with stand-ins.
         .manage(UpdateHold::default())
+        .setup(|app| {
+            update_stand_ins::manage(app.handle());
+            Ok(())
+        })
         .invoke_handler(handler)
         // `test = true` stops a second copy of the macOS Info.plist symbol, which
         // the library already embeds.
@@ -1069,8 +1181,7 @@ fn valid_args(command: &str) -> Value {
 
 /// The updater (`docs/design-updater.md`, section 4): the commands that do
 /// not wait for the core. The update service is Tauri state of its own and
-/// works also when the core did not start or stopped. Issue U1: each of
-/// them but `get_update_status` is a stub that answers `internal`.
+/// works also when the core did not start or stopped.
 const UPDATE_COMMANDS_WITHOUT_CORE: &[&str] = &[
     "cancel_update",
     "check_for_update",
@@ -1083,16 +1194,26 @@ const UPDATE_COMMANDS_WITHOUT_CORE: &[&str] = &[
 ];
 
 /// Checks the answer of a command of [`UPDATE_COMMANDS_WITHOUT_CORE`] when
-/// the core did not start: a status, or the error of a stub (issue U1).
+/// the core did not start (issue U5): the status, a command that needs no
+/// core, or a refusal (`unavailable`: no core or not configured; `invalid`:
+/// not in this state). Never `startup` or `internal`.
 fn assert_update_answer_without_core(name: &str, answer: Result<Value, Value>) {
-    match answer {
-        Ok(status) => {
-            assert_eq!(name, "get_update_status", "{name}: {status}");
+    match (name, answer) {
+        ("get_update_status", Ok(status)) => {
             assert_command_result(name, &status);
             // The switch cannot be read with no core: no request.
             assert_eq!(status["autoCheck"], false, "{status}");
         }
-        Err(error) => assert_eq!(error_kind(&error), "internal", "{name}: {error}"),
+        ("dismiss_update_result" | "open_release_page", Ok(value)) => {
+            assert_eq!(value, Value::Null, "{name}");
+        }
+        ("check_for_update" | "start_update" | "skip_update", Err(error)) => {
+            assert_eq!(error_kind(&error), "unavailable", "{name}: {error}");
+        }
+        ("confirm_update" | "cancel_update", Err(error)) => {
+            assert_eq!(error_kind(&error), "invalid", "{name}: {error}");
+        }
+        (name, answer) => panic!("{name}: an answer that no rule permits: {answer:?}"),
     }
 }
 
@@ -1188,12 +1309,13 @@ fn app_info_returns_a_startup_error_when_the_store_does_not_open() {
     assert!(error["message"].as_str().unwrap().contains("did not start"));
 }
 
-/// The updater, issue U1 (`docs/design-updater.md`, sections 3, 4.2 and
-/// 5.2): the status says that the build is not configured, the switch is
-/// real and sends `update://changed`, and each other command is a stub that
-/// answers `internal` ("not implemented"). No command sends a request.
+/// The updater, issues U1 and U5 (`docs/design-updater.md`, sections 3,
+/// 4.2 and 5.2): the status says that the build is not configured, the
+/// switch is real and sends `update://changed` with the state of the
+/// service, and each other command answers from the service. No command
+/// sends a request or opens a browser.
 #[test]
-fn the_update_commands_give_the_status_the_switch_and_the_stubs() {
+fn the_update_commands_give_the_status_the_switch_and_the_refusals() {
     let early = Unstarted::new();
     let data_dir = tempfile::tempdir().unwrap();
     let changed = listen(&early, UPDATE_CHANGED);
@@ -1209,7 +1331,16 @@ fn the_update_commands_give_the_status_the_switch_and_the_stubs() {
         ProviderOptions::for_fake_providers(BTreeMap::new(), &[]),
     ));
 
+    // The service starts after `core://ready`: it reads the switch and
+    // sends its state.
+    let started = changed.recv_timeout(LIMIT).unwrap();
+    assert_eq!(
+        started["autoCheck"],
+        ai_chatrooms::model::DEFAULT_UPDATE_AUTO_CHECK,
+        "{started}"
+    );
     let status = invoke(&window, "get_update_status").unwrap();
+    assert_eq!(status, started);
     assert_command_result("get_update_status", &status);
     assert_eq!(
         status,
@@ -1222,7 +1353,12 @@ fn the_update_commands_give_the_status_the_switch_and_the_stubs() {
             "phase": { "kind": "idle" },
             "error": null,
             "lastInstall": null,
+            "system": status["system"],
         })
+    );
+    assert!(
+        ["macos", "windows", "linux", "other"].contains(&status["system"].as_str().unwrap()),
+        "{status}"
     );
 
     // The switch keeps the skipped version (section 4.2).
@@ -1253,22 +1389,32 @@ fn the_update_commands_give_the_status_the_switch_and_the_stubs() {
         );
     }
 
-    for name in UPDATE_COMMANDS_WITHOUT_CORE
-        .iter()
-        .copied()
-        .filter(|name| *name != "get_update_status")
-    {
+    // With the core: a build that is not configured refuses a check and a
+    // download; with no offer and no download the other steps are refused.
+    for (name, kind) in [
+        ("check_for_update", "unavailable"),
+        ("start_update", "unavailable"),
+        ("confirm_update", "invalid"),
+        ("cancel_update", "invalid"),
+        ("skip_update", "invalid"),
+    ] {
         let error = invoke_with(&window, name, valid_args(name)).unwrap_err();
-        assert_eq!(error_kind(&error), "internal", "{name}: {error}");
-        assert!(
-            error["message"]
-                .as_str()
-                .unwrap()
-                .contains("not implemented"),
-            "{name}: {error}"
-        );
+        assert_eq!(error_kind(&error), kind, "{name}: {error}");
     }
-    assert!(changed.try_recv().is_err(), "a stub sent update://changed");
+    assert!(
+        changed.try_recv().is_err(),
+        "a refusal sent update://changed"
+    );
+    assert_eq!(invoke(&window, "dismiss_update_result"), Ok(Value::Null));
+    let dismissed = changed.recv_timeout(LIMIT).unwrap();
+    assert_eq!(dismissed["lastInstall"], Value::Null, "{dismissed}");
+    assert_eq!(invoke(&window, "open_release_page"), Ok(Value::Null));
+    let calls = app.state::<update_stand_ins::Calls>();
+    assert_eq!(
+        calls.opened(),
+        vec![ai_chatrooms::update::RELEASE_PAGE_URL.to_owned()]
+    );
+    assert_eq!(calls.source_calls(), 0, "the source got a call");
 }
 
 #[test]

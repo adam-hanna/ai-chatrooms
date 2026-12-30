@@ -36,12 +36,12 @@ use crate::data_dir::{self, Build};
 use crate::drivers::DriverFactory;
 use crate::error::{Error, Result};
 use crate::events::{self, EventSink, TauriSink};
-use crate::hub::{HubHandle, HubOptions, SupervisorLink, spawn_hub_with};
+use crate::hub::{HubError, HubHandle, HubOptions, HubStart, SupervisorLink, spawn_hub_with_start};
 use crate::instance::{
     self, Claim, FOCUS_FILE, FocusServer, InstanceError, InstanceLock, LOCK_FILE,
 };
 use crate::logging::shown_path;
-use crate::model::{MemberId, ProviderId};
+use crate::model::{MemberId, ProviderId, UpdateSettings, WorkingMember};
 use crate::notify::{
     Desktop, NoNotices, Notices, Notifier, NotifierOptions, StartState, TauriDesktop,
 };
@@ -49,6 +49,11 @@ use crate::process::{ProcessManager, ProcessSpawner, QUIT_GRACE, platform};
 use crate::store::{DATABASE_FILE, Store};
 use crate::supervisor::manager::{SupervisorOptions, spawn_supervisor_with};
 use crate::supervisor::{SupervisorDeps, SupervisorError, SupervisorHandle, supervisor_channel};
+use crate::update::place::PackageType;
+use crate::update::{
+    AppLife, HoldError, REMOTE_STOP_LIMIT, RemoteAccess, StopError, UpdateCore, UpdateService,
+    WATCHDOG_END_LIMIT, record,
+};
 use crate::worktree::Git;
 
 /// The limit of [`Core::shutdown`] (`docs/design.md`, section 4.4).
@@ -346,6 +351,10 @@ pub struct CoreConfig {
     pub desktop: Option<Arc<dyn Desktop>>,
     /// The limits of the notifier. The default: the limits of section 10.
     pub notifier_options: NotifierOptions,
+    /// The updater (`docs/design-updater.md`, section 7.5): the facts of the
+    /// start of the hub. `after_update` is `true` only at the first start
+    /// after an install.
+    pub hub_start: HubStart,
 }
 
 impl fmt::Debug for CoreConfig {
@@ -384,7 +393,16 @@ impl CoreConfig {
             focus_server: None,
             desktop: None,
             notifier_options: NotifierOptions::default(),
+            hub_start: HubStart::default(),
         }
+    }
+
+    /// The updater (section 7.5): the facts of the start of the hub, from
+    /// `update.json`.
+    #[must_use]
+    pub fn with_hub_start(mut self, start: HubStart) -> Self {
+        self.hub_start = start;
+        self
     }
 
     /// M4: the notices of section 10 on `desktop`.
@@ -483,6 +501,7 @@ impl Core {
             focus_server,
             desktop,
             notifier_options,
+            hub_start,
         } = config;
         // An app that Finder starts runs in `/`: each path is absolute.
         if !data_dir.is_absolute() {
@@ -549,6 +568,7 @@ impl Core {
                 processes,
                 supervisor,
                 desktop.map(|desktop| (desktop, notifier_options)),
+                hub_start,
             )
             .await
             {
@@ -597,6 +617,7 @@ impl Core {
         processes: ProcessMode,
         supervisor: SupervisorOptions,
         notifier: Option<(Arc<dyn Desktop>, NotifierOptions)>,
+        hub_start: HubStart,
     ) -> Result<Self> {
         // 2. The process manager and the sweep, before any agent starts.
         let manager = match &processes {
@@ -695,7 +716,9 @@ impl Core {
         // The app gives the system clock to both. A test that gives a manual
         // wall clock thus moves the time limit of the gate (PRD 7.3) and the
         // windows of PRD 7.5 (issue 5.1 of M5, `tests/m5_scenario.rs`).
-        let (hub, hub_task) = spawn_hub_with(
+        // The updater (`docs/design-updater.md`, section 7.5): `hub_start`
+        // tells the hub if this is the first start after an install.
+        let (hub, hub_task) = spawn_hub_with_start(
             writer,
             store.clone(),
             link,
@@ -703,6 +726,7 @@ impl Core {
             HubOptions {
                 clock: Arc::clone(&supervisor.wall),
             },
+            hub_start,
         );
         // M5 (`docs/design-m5.md`, section 13.6, "When"): the hub upgrades
         // each room before it answers its first command. The manager starts
@@ -1222,6 +1246,205 @@ impl UpdateHold {
     }
 }
 
+/// The parts of the core that the update service uses
+/// (`docs/design-updater.md`, section 4): the switch in the store, the hold
+/// of the hub, and the data directory for `update.json`.
+#[async_trait::async_trait]
+impl UpdateCore for Core {
+    async fn update_settings(&self) -> std::result::Result<UpdateSettings, String> {
+        self.store
+            .update_settings()
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn save_update_settings(
+        &self,
+        settings: &UpdateSettings,
+    ) -> std::result::Result<(), String> {
+        self.store
+            .set_update_settings(settings)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn set_update_hold(
+        &self,
+        on: bool,
+    ) -> std::result::Result<Vec<WorkingMember>, HoldError> {
+        self.hub
+            .set_update_hold(on)
+            .await
+            .map_err(|error| match error {
+                HubError::Stopped => HoldError::Stopped,
+                other => HoldError::Failed(other.to_string()),
+            })
+    }
+
+    fn data_dir(&self) -> Option<PathBuf> {
+        self.data_dir.clone()
+    }
+}
+
+/// The limits of [`stop_core_for_update`] (`docs/design-updater.md`,
+/// section 7.2, steps 3 and 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StopLimits {
+    /// The stop of remote access: 500 ms.
+    pub remote: Duration,
+    /// `Core::shutdown`: it keeps its own limit of 5 s; this outer limit
+    /// adds 1 s for the close of the store.
+    pub shutdown: Duration,
+    /// The end of the watchdog: 3 s.
+    pub watchdog: Duration,
+}
+
+impl Default for StopLimits {
+    fn default() -> Self {
+        Self {
+            remote: REMOTE_STOP_LIMIT,
+            shutdown: CORE_SHUTDOWN_LIMIT + Duration::from_secs(1),
+            watchdog: WATCHDOG_END_LIMIT,
+        }
+    }
+}
+
+/// The updater (`docs/design-updater.md`, section 7.2, steps 3 and 4): stops
+/// remote access with the reason "update", runs [`Core::shutdown`], ends the
+/// watchdog, and reads the process list. After `Ok` no recorded child lives,
+/// and the install can replace the program files.
+///
+/// A late stop of remote access and a late step inside the shutdown are a
+/// warning only: the check of the children decides.
+///
+/// # Errors
+///
+/// [`StopError::ShutdownLate`] when the shutdown did not return in time,
+/// [`StopError::WatchdogLate`] when the watchdog did not end in time, and
+/// [`StopError::ChildrenAlive`] when a recorded child still lives.
+pub async fn stop_core_for_update(
+    core: &Core,
+    remote: &dyn RemoteAccess,
+    limits: StopLimits,
+) -> std::result::Result<(), StopError> {
+    if tokio::time::timeout(limits.remote, remote.stop_for_update())
+        .await
+        .is_err()
+    {
+        tracing::warn!("remote access did not stop in time; the core stops");
+    }
+    let report = tokio::time::timeout(limits.shutdown, core.shutdown())
+        .await
+        .map_err(|_| StopError::ShutdownLate)?;
+    if !report.in_time {
+        tracing::warn!("a step of the shutdown was late; the app checks the child processes");
+    }
+    let Some(processes) = core.processes() else {
+        return Ok(());
+    };
+    if let Err(error) = processes.end_watchdog(limits.watchdog).await {
+        tracing::error!(%error, "the watchdog did not end");
+        return Err(StopError::WatchdogLate);
+    }
+    let processes = Arc::clone(processes);
+    let alive = tokio::task::spawn_blocking(move || processes.recorded_alive())
+        .await
+        .map_err(|error| StopError::Other(error.to_string()))?;
+    if alive > 0 {
+        return Err(StopError::ChildrenAlive { count: alive });
+    }
+    Ok(())
+}
+
+/// The path of an AppImage that the app starts at `RunEvent::Exit`
+/// (`docs/design-updater.md`, section 6.3). Tauri state of the app.
+#[derive(Debug, Default)]
+pub struct RestartAtExit(std::sync::Mutex<Option<PathBuf>>);
+
+impl RestartAtExit {
+    /// Keeps `path` for the end of the app.
+    pub fn set(&self, path: PathBuf) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path);
+    }
+
+    /// The kept path, one time.
+    pub fn take(&self) -> Option<PathBuf> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
+/// The real [`AppLife`] of the app (`docs/design-updater.md`, sections 6.4
+/// and 7.3).
+pub struct TauriLife<R: Runtime> {
+    app: AppHandle<R>,
+    remote: Arc<dyn RemoteAccess>,
+    package: PackageType,
+    /// The AppImage that the restart starts: `executable_path` of the
+    /// source settings, the path that the install wrote.
+    app_image: Option<PathBuf>,
+    limits: StopLimits,
+}
+
+impl<R: Runtime> TauriLife<R> {
+    /// The life of this app. `executable` is `SourceSettings::executable_path`.
+    pub fn new(
+        app: AppHandle<R>,
+        remote: Arc<dyn RemoteAccess>,
+        package: PackageType,
+        executable: Option<PathBuf>,
+    ) -> Self {
+        let app_image = if package == PackageType::AppImage {
+            executable
+        } else {
+            None
+        };
+        Self {
+            app,
+            remote,
+            package,
+            app_image,
+            limits: StopLimits::default(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl<R: Runtime> AppLife for TauriLife<R> {
+    async fn stop_core(&self) -> std::result::Result<(), StopError> {
+        let core = self
+            .app
+            .try_state::<CoreState>()
+            .and_then(|state| state.current())
+            .ok_or_else(|| StopError::Other("the core is not running".to_owned()))?;
+        stop_core_for_update(&core, self.remote.as_ref(), self.limits).await
+    }
+
+    /// macOS, and Windows after a failed install: `request_restart` (Tauri
+    /// starts the app at its exit). AppImage: the app starts the file itself
+    /// at `RunEvent::Exit` (`lib.rs`), with `platform::start_app_image`.
+    fn restart(&self) {
+        if self.package != PackageType::AppImage {
+            tracing::info!("the app starts again");
+            self.app.request_restart();
+            return;
+        }
+        match (&self.app_image, self.app.try_state::<RestartAtExit>()) {
+            (Some(path), Some(slot)) => {
+                tracing::info!("the app starts the AppImage again at its exit");
+                slot.set(path.clone());
+            }
+            _ => tracing::error!("no AppImage to start again; the app only exits"),
+        }
+        self.app.exit(0);
+    }
+}
+
 /// Runs `startup` in its own task. If the task panics before it sets the
 /// status, the status becomes failed, so that commands do not wait forever.
 pub async fn run_guarded<R, F>(app: AppHandle<R>, startup: F)
@@ -1274,8 +1497,26 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
     // window of the first copy to the front and exits (issue #78). When the
     // first copy does not answer (it stops, or it is busy), this copy shows a
     // status and opens nothing (issue #167).
+    // The updater (`docs/design-updater.md`, section 7.4): read
+    // `update.json` before the lock and before the database. After an
+    // install the old copy can still end: wait for its lock.
+    let version = app.package_info().version.to_string();
+    let last_record = {
+        let dir = dir.clone();
+        tokio::task::spawn_blocking(move || record::read(&dir))
+            .await
+            .unwrap_or_default()
+    };
+    let facts = record::start_facts(last_record.as_ref(), &version);
+    let lock_wait = if facts.wait_for_lock {
+        record::LOCK_WAIT_AFTER_UPDATE
+    } else {
+        Duration::ZERO
+    };
     let window_app = app.clone();
-    let (lock, focus) = match instance::claim(&dir, move || focus_main_window(&window_app)).await {
+    let claimed =
+        instance::claim_with_wait(&dir, move || focus_main_window(&window_app), lock_wait).await;
+    let (lock, focus) = match claimed {
         Ok(Claim::First { lock, focus }) => (lock, focus),
         Ok(Claim::Second { focused: true }) => {
             app.exit(0);
@@ -1290,6 +1531,19 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
     // section 12). Only the first copy gets here: a second copy never writes
     // to the file of the first copy.
     crate::logging::attach_file(&dir);
+    // The first start after an install (section 7.1): mark the record, so
+    // that a second start (after a crash of this one) is a normal start.
+    if let Some(seen) = last_record.as_ref().filter(|_| facts.after_update) {
+        record::mark_seen(&dir, seen);
+    }
+    if let Some(result) = &facts.result {
+        // The text of a failure can hold a path: debug level only.
+        tracing::info!("the last start installed an update");
+        tracing::debug!(?result, "the last update");
+    }
+    if let Some(service) = app.try_state::<UpdateService>() {
+        service.set_last_install(facts.result.clone());
+    }
     // The watchdog is this binary with `--watchdog` (`main.rs`).
     let executable = match std::env::current_exe() {
         Ok(executable) => executable,
@@ -1314,12 +1568,30 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
     )
     .with_watchdog(executable)
     .with_instance_lock(lock)
-    .with_notifier(Arc::new(TauriDesktop::new(app.clone())));
+    .with_notifier(Arc::new(TauriDesktop::new(app.clone())))
+    .with_hub_start(HubStart {
+        after_update: facts.after_update,
+    });
     let config = match focus {
         Some(focus) => config.with_focus_server(focus),
         None => config,
     };
+    let record_dir = config.data_dir.clone();
     launch(app, config).await;
+    let ready = app
+        .try_state::<CoreState>()
+        .and_then(|state| state.current())
+        .is_some();
+    if ready && last_record.is_some() {
+        // The start is complete: the result stays in the memory of the
+        // update service until the user closes it (section 7.4).
+        let _ = tokio::task::spawn_blocking(move || record::delete(&record_dir)).await;
+        if facts.after_update && facts.result.is_some() {
+            // macOS opens the window of the new version behind the other
+            // windows (section 7.3).
+            focus_main_window(app);
+        }
+    }
 }
 
 /// The factory of each provider of the build, each with its catalog entry
@@ -1423,7 +1695,7 @@ pub async fn launch<R: Runtime>(app: &AppHandle<R>, config: CoreConfig) {
         core.shutdown().await;
         return;
     };
-    state.set_ready(core);
+    state.set_ready(Arc::clone(&core));
     // The smoke test of the release reads the pid from this line
     // (`docs/design-m4.md`, section 11.3).
     tracing::info!(
@@ -1434,6 +1706,11 @@ pub async fn launch<R: Runtime>(app: &AppHandle<R>, config: CoreConfig) {
 
     if let Err(error) = events::emit_core_ready(app, &info) {
         tracing::error!(%error, "cannot send the core ready event");
+    }
+    // The updater starts after `core://ready` (`docs/design-updater.md`,
+    // section 4). It does not start when the start of the core failed.
+    if let Some(service) = app.try_state::<UpdateService>() {
+        service.start(core as Arc<dyn UpdateCore>).await;
     }
 }
 
