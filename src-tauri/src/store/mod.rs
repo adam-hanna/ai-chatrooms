@@ -330,12 +330,12 @@ impl Store {
         // open, so no second copy of the app reads or copies at the same
         // time.
         match copy::need(&writer, plan.version, plan.migrator).await {
-            Ok(copy::Need::Copy { last_migration }) => {
+            Ok(copy::Need::Copy(source)) => {
                 let made = copy::make_copy(
                     &writer,
                     path,
                     plan.version,
-                    last_migration,
+                    &source,
                     clock.now(),
                     plan.copy_hook,
                 )
@@ -385,7 +385,7 @@ impl Store {
     /// The updater (`docs/design-updater.md`, sections 8.1 and 8.3): the
     /// start of the core is complete (`core://ready`). Reads the version of
     /// the complete start before this one, writes `app.lastStartedVersion`
-    /// with the version of this binary, then removes the copies by the rules
+    /// with the version of this binary and one more `app.completeStarts`, then removes the copies by the rules
     /// of [`copy::remove_after_start`]: each partial copy, each copy older
     /// than 30 days, and after a change of the version each copy but the way
     /// back. Returns what it removed.
@@ -404,9 +404,20 @@ impl Store {
                 .bind(copy::LAST_STARTED_KEY)
                 .fetch_optional(&self.reader)
                 .await?;
-        let written = self
-            .set_setting_text(copy::LAST_STARTED_KEY, &self.place.version)
-            .await;
+        // One statement: the version and the count of the complete starts
+        // change together (section 8.1).
+        let written = sqlx::query(
+            "INSERT INTO app_meta (key, value) VALUES \
+             (?1, ?2), \
+             (?3, CAST(COALESCE((SELECT CAST(value AS INTEGER) FROM app_meta \
+                                 WHERE key = ?3), 0) + 1 AS TEXT)) \
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(copy::LAST_STARTED_KEY)
+        .bind(&self.place.version)
+        .bind(copy::COMPLETE_STARTS_KEY)
+        .execute(&self.writer)
+        .await;
         let removed = copy::remove_after_start(
             &self.place.data_dir,
             &self.place.version,

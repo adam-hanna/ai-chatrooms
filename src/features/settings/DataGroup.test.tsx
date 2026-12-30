@@ -155,7 +155,9 @@ describe("Database copies", () => {
     );
     expect(screen.queryByText("No database copy.")).toBeNull();
     expect(screen.queryByRole("button", { name: "Delete…" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Show the database in the file manager" })).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: "Show the database in the file manager" }),
+    ).toBeTruthy();
     expect(screen.getByRole("button", { name: "Export room…" })).toBeTruthy();
   });
 
