@@ -1012,7 +1012,12 @@ async fn m4_scenario() {
             effort: None,
         },
     )]);
-    set_agent_defaults_with(&core, defaults.clone())
+    // The form loaded the stored preset (phone issue 1.3).
+    let loaded = get_agent_defaults_with(&core)
+        .await
+        .unwrap()
+        .permission_preset;
+    set_agent_defaults_with(&core, defaults.clone(), loaded)
         .await
         .unwrap();
     assert_eq!(get_agent_defaults_with(&core).await.unwrap(), defaults);
@@ -1079,7 +1084,9 @@ async fn m4_scenario() {
         roles: BTreeMap::new(),
         ..defaults
     };
-    set_agent_defaults_with(&core, new_defaults).await.unwrap();
+    set_agent_defaults_with(&core, new_defaults, PermissionPreset::Ask)
+        .await
+        .unwrap();
     let new_room_defaults = RoomSettings {
         depth_cap: Some(7),
         ..RoomSettings::default()

@@ -109,10 +109,13 @@ dependencies = [
  "aichatrooms-remote",
  "getrandom 0.4.3",
  "hkdf",
+ "iroh",
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "tokio",
+ "tracing",
  "ts-rs",
 ]
 
