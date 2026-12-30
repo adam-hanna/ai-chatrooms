@@ -35,7 +35,7 @@ Use the Debian package on Debian 12 or later and Ubuntu 22.04 or later, and the 
 ## Privacy
 
 - The app keeps its data on your computer. It has no account and no telemetry.
-- From version 0.2.0, the app asks GitHub for one public file to find a new version. The request holds no identifier and no data of your rooms. The switch "Check for updates" in the settings turns it off.
+- From version 0.2.0, the app asks GitHub for one public file to find a new version. The requests hold no identifier and no data of your rooms. The switch "Check for updates" in the settings turns it off.
 - Agents run on your subscription login. The app needs no API key and stores no credential.
 - The agent CLIs send your prompts and the files that the agents read to their providers, as they do in a terminal.
 - An export and a debug log can hold secrets. Check them before you share them.

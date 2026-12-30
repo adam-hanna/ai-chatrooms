@@ -154,18 +154,19 @@ The copy needs free disk space of about the size of the database. When the copy 
 
 ### When the new version does not work {#update-go-back}
 
-The app does not go back to the earlier version by itself. A version that does not start cannot update itself: install a later release by hand. To go back by hand, do these steps. They were not tested with a real release. Do not start the app before step 6.
+The app does not go back to the earlier version by itself. A version that does not start cannot update itself: install a later release by hand. To go back by hand, do these steps. They were not tested with a real release. Do not start the app before step 7.
 
 1. Quit the app.
-2. Make a duplicate of the whole data folder in another place ([Where the app keeps its data](./reference/data-and-privacy#data-folder)).
-3. In the data folder, move `ai-chatrooms.db` to another folder, together with `ai-chatrooms.db-wal` and `ai-chatrooms.db-shm` when they exist. Never leave an `ai-chatrooms.db-wal` or `ai-chatrooms.db-shm` file beside the database copy that you put in place: SQLite would apply it to the copy and damage it. The messages after the update are not in the database copy, so they are lost from the app. Keep the moved files until the earlier version works and a fixed release comes: a later version can open them, with the messages after the update.
-4. Move the database copy from `backups` to the data folder, and rename it to `ai-chatrooms.db`. Move it, do not duplicate it, so that `backups` does not keep a second, older file of the same data. While you use the earlier version, the app deletes such a file only 30 days after it was made, and version 0.1.0 never deletes it.
-5. Install the earlier version from the [Releases page](https://github.com/adam-hanna/ai-chatrooms/releases):
+2. Make a duplicate of the whole data folder in another place ([Where the app keeps its data](./reference/data-and-privacy#data-folder)). The duplicate holds the text of each room: keep it in a place that only your account can read, not in a synced or shared folder. Delete it when the earlier version works.
+3. Look in the folder `backups` of the data folder. It must hold a database copy, a file with a name such as `before-0.3.0-20270115T101530Z.db`. The new version deletes this copy at its first start 30 days or more after the update. When `backups` holds no such file, stop here and change nothing: you cannot go back, and your rooms are only in the database of the new version. Install a later release by hand when one comes.
+4. In the data folder, move `ai-chatrooms.db` to another folder, together with `ai-chatrooms.db-wal` and `ai-chatrooms.db-shm` when they exist. Never leave an `ai-chatrooms.db-wal` or `ai-chatrooms.db-shm` file beside the database copy that you put in place: SQLite would apply it to the copy and damage it. The messages after the update are not in the database copy, so they are lost from the app. Keep the moved files until the earlier version works and a fixed release comes: a later version can open them, with the messages after the update.
+5. Move the database copy from `backups` to the data folder, and rename it to `ai-chatrooms.db`. Move it, do not duplicate it, so that `backups` does not keep a second, older file of the same data. While you use the earlier version, the app deletes such a file only 30 days after it was made, and version 0.1.0 never deletes it.
+6. Install the earlier version from the [Releases page](https://github.com/adam-hanna/ai-chatrooms/releases):
    - **macOS:** delete **AI Chatrooms** from Applications, then drag the earlier version from its DMG. Do the steps of [The first start](#first-start) again.
-   - **Windows:** uninstall the app in Settings, Apps, Installed apps. Do not select "Delete the application data". Then run the installer of the earlier version. When the installer starts the app at its end, that is the earlier version, and the steps 3 and 4 are already done.
+   - **Windows:** uninstall the app in Settings, Apps, Installed apps. Do not select "Delete the application data". Then run the installer of the earlier version. When the installer starts the app at its end, that is the earlier version, and the steps 4 and 5 are already done.
    - **Debian package:** run `sudo apt remove ai-chatrooms`, then `sudo apt install ./AI-Chatrooms_<earlier version>_amd64.deb`.
    - **AppImage:** replace the file with the AppImage of the earlier version, and run `chmod +x` on it.
-6. Start the earlier version. It can show "The update to 0.3.0 failed" with "The update was not installed.": close the line. When the app offers the new version again, click **Skip this version**.
+7. Start the earlier version. It can show "The update to 0.3.0 failed" with "The update was not installed.": close the line. When the app offers the new version again, click **Skip this version**.
 
 Usually `backups` holds one database copy. When it holds more, Settings, group "Data", of the new version tells which version opens each copy. When you cannot open the settings, use the newest copy first. When the earlier version refuses it with a startup error, quit, move that copy away together with its `-wal` and `-shm` files, and use the next older copy.
 
