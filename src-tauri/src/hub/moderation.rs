@@ -387,6 +387,10 @@ impl Hub {
             .collect();
         let deadlines = self.room_deadlines(room, has_moderator, &undecided).await;
         self.deadlines.retain(|(_, room_id, _)| *room_id != room.id);
+        // The updater (`docs/design-updater.md`, section 7.1): the new
+        // deadlines replace the parked items of the room. A new deadline
+        // that passed during the hold is parked again at the next timer step.
+        self.parked.retain(|(room_id, _), _| *room_id != room.id);
         for (at, seq) in deadlines {
             self.deadlines.insert((at, room.id.clone(), seq));
         }
@@ -498,6 +502,14 @@ impl Hub {
     /// It removes each due deadline, so that the loop does not call it again
     /// at once. A message whose escalation fails with a store error gets a
     /// new deadline after [`ESCALATION_RETRY_MILLIS`].
+    ///
+    /// The updater (`docs/design-updater.md`, section 7.1): while the hold
+    /// on new work is on, a due item of a room with an active moderator is
+    /// not escalated: the moderator is held, not slow. The item goes to
+    /// `parked` ([`Self::park_deadline`]), and at "off" it gets a new
+    /// deadline that starts at "off" (`hold.rs`). A room with no moderator
+    /// (a room of an earlier version) sends its items to the human at once,
+    /// also during the hold: no agent works for that.
     pub(super) async fn on_deadline(&mut self) {
         let now = self.clock.now();
         let mut due = Vec::new();
@@ -507,6 +519,9 @@ impl Hub {
             }
         }
         for (_, room, seq) in due {
+            if self.update_hold && self.park_deadline(&room, seq).await {
+                continue;
+            }
             let mut after = After::default();
             match self.escalate(&room, seq, &mut after).await {
                 Ok(()) => {}
@@ -575,6 +590,35 @@ impl Hub {
         Ok(())
     }
 
+    /// The updater (`docs/design-updater.md`, section 7.1): parks a due
+    /// gate item during the hold. `true` when it parked the item: its room
+    /// is not closed and has an active moderator. The timeout of the room
+    /// goes with the item, so that "off" needs no read: a change of the
+    /// timeout arms the room again ([`Self::rearm_room`]) and drops its
+    /// parked items. A failed read parks nothing: the item goes to
+    /// [`Self::escalate`], which reads again and, on a failure, tries again
+    /// later.
+    async fn park_deadline(&mut self, room: &RoomId, seq: Seq) -> bool {
+        let read = async {
+            let row = self.room_row(room).await?;
+            let roster = self.store.members(room).await?;
+            Ok::<_, HubError>((row, moderator_of(&roster).is_some()))
+        };
+        match read.await {
+            Ok((row, true)) if row.state != RoomState::Closed => {
+                tracing::debug!(room = %room, seq, "the hold on new work keeps a gate item at its time limit");
+                self.parked
+                    .insert((room.clone(), seq), timeout_millis(&row));
+                true
+            }
+            Ok(_) => false,
+            Err(error) => {
+                tracing::warn!(room = %room, seq, %error, "cannot read the room of a gate item during the hold");
+                false
+            }
+        }
+    }
+
     // ----- Reads and helpers -----
 
     /// One message of the room, or `UnknownSeq`.
@@ -634,10 +678,11 @@ impl Hub {
         Ok(())
     }
 
-    /// Removes the deadline of a decided message.
+    /// Removes the deadline of a decided message, also a parked one.
     pub(super) fn forget_deadline(&mut self, room: &RoomId, seq: Seq) {
         self.deadlines
             .retain(|(_, room_id, at_seq)| !(room_id == room && *at_seq == seq));
+        self.parked.remove(&(room.clone(), seq));
     }
 
     /// Writes a room event after a commit. A failure is logged: the event is
@@ -1231,7 +1276,7 @@ fn is_undecided(state: RoutingState) -> bool {
 }
 
 /// The routing timeout of a room in milliseconds (PRD 7.5).
-fn timeout_millis(room: &Room) -> UnixMillis {
+pub(super) fn timeout_millis(room: &Room) -> UnixMillis {
     UnixMillis::from(room.settings.routing_timeout_secs).saturating_mul(1000)
 }
 

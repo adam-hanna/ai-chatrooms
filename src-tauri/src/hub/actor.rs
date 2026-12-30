@@ -12,7 +12,9 @@
 //!   the hub tables, so these reads are current. The four values in memory
 //!   are derived, and a restart loses no message by their loss
 //!   (`docs/design-m2.md`, section 5.1): `last_turn_depths`, `slot_waiters`,
-//!   `deadlines` and `input_revs`.
+//!   `deadlines` and `input_revs`. The updater adds the hold on new work
+//!   (`update_hold`, `parked` and `wake_after_hold`, `hold.rs`): a restart
+//!   ends the hold, and the start arms each deadline again from the store.
 //! - A command writes in as few transactions as it can. After its last
 //!   commit the command does no step that can fail. It emits the UI events,
 //!   then signals the supervisor, then answers the caller, with the values
@@ -43,7 +45,7 @@
 //!
 //! Message bodies are not logged.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot};
@@ -224,6 +226,16 @@ pub(super) struct Hub {
     /// The parts of the context that each claimed input carries
     /// (`docs/design-m2.md`, section 7.1; `docs/design-m3.md`, section 8.5).
     pub(super) input_revs: HashMap<InputId, PartialRevs>,
+    /// The updater (`docs/design-updater.md`, section 7.1): the hold on new
+    /// work is on. In memory only: a new hub task starts with no hold.
+    pub(super) update_hold: bool,
+    /// The gate items whose time limit passed during the hold, with the
+    /// timeout of their room in milliseconds (`hold.rs`). At "off" each one
+    /// gets a new deadline that starts at "off".
+    pub(super) parked: BTreeMap<(RoomId, Seq), UnixMillis>,
+    /// The wakes of an "off" could not be sent (a failed read): the next
+    /// "off" tries them again.
+    pub(super) wake_after_hold: bool,
 }
 
 impl Hub {
@@ -244,6 +256,9 @@ impl Hub {
             slot_waiters: HashMap::new(),
             deadlines: BTreeSet::new(),
             input_revs: HashMap::new(),
+            update_hold: false,
+            parked: BTreeMap::new(),
+            wake_after_hold: false,
         }
     }
 
@@ -502,14 +517,10 @@ impl Hub {
                 let result = self.moderator_control(&caller, &target, action).await;
                 self.answer("moderator_control", reply, result);
             }
-            // The updater (`docs/design-updater.md`, section 7.1): issue U4
-            // builds the hold.
-            HubCommand::SetUpdateHold { on: _, reply } => {
-                self.answer(
-                    "set_update_hold",
-                    reply,
-                    Err(HubError::NotImplemented("set_update_hold")),
-                );
+            // The updater (`docs/design-updater.md`, section 7.1): `hold.rs`.
+            HubCommand::SetUpdateHold { on, reply } => {
+                let result = self.set_update_hold(on).await;
+                self.answer("set_update_hold", reply, result);
             }
         }
         None
@@ -774,6 +785,9 @@ impl Hub {
 
     /// `CreateRoom`: a running room with the agents and one human member.
     async fn create_room(&mut self, spec: NewRoom) -> Result<(RoomSnapshot, After), HubError> {
+        // The updater (`docs/design-updater.md`, section 7.1): a new room
+        // starts its agents, so the hold refuses it.
+        self.refuse_during_hold("create_room")?;
         // The names of each room, also the closed ones: `rooms.name` is unique.
         let existing: Vec<String> = self
             .store
@@ -1261,6 +1275,8 @@ impl Hub {
             // moderator, and no slot for it.
             is_moderator: recipient.is_moderator,
             moderator,
+            // The updater (`docs/design-updater.md`, section 7.1).
+            update_hold: self.update_hold,
         };
         match guardrails::claim_gate(member, &facts, &room.settings, now) {
             ClaimGate::Open => {
@@ -1357,8 +1373,11 @@ impl Hub {
                     self.room_event(&room.id, kind, &mut after).await?;
                 }
             }
-            // `AppUpdate`: issue U4 (`docs/design-updater.md`, section 7.1).
-            HoldReason::RoomPaused | HoldReason::RateLimited | HoldReason::AppUpdate => {}
+            // The updater (`docs/design-updater.md`, section 7.1): the hold
+            // writes no room event and keeps no queue. The member waits for
+            // the wake of "off", which goes to each active agent.
+            HoldReason::AppUpdate => {}
+            HoldReason::RoomPaused | HoldReason::RateLimited => {}
         }
         Ok(after)
     }

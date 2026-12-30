@@ -467,18 +467,25 @@ HubCommand::SetUpdateHold { on: bool, reply: Reply<Vec<WorkingMember>> }
 HoldReason::AppUpdate    // "app_update"
 // state.rs: one value; Tauri state of the app (lib.rs), next to CoreState
 pub struct UpdateHold(Arc<AtomicBool>);   // Clone, Default; is_on(), set(on)
+// hub/mod.rs (U4): the error of each refusal, kind `invalid` for the UI
+HubError::AppUpdating    // its text is UPDATE_HOLD_TEXT
+pub const UPDATE_HOLD_TEXT: &str = "The app is about to update. Try again after the restart.";
+// hub/guardrails.rs (U4)
+ClaimFacts { /* ... */ pub update_hold: bool }
 ```
+
+U4 keeps the hold in `hub/hold.rs`: the flag `Hub::update_hold`, the parked gate items `Hub::parked` (below), and `Hub::wake_after_hold`. A new hub task starts with none of them, so a restart, also a crash, ends the hold.
 
 Who refuses which path of the table below:
 
-- **The commands that read `State<'_, UpdateHold>`:** `compact_member` and `restart_member` (`commands/context.rs`), `edit_member`, `retry_member` and `set_moderator` (`commands/members.rs`). U4 owns these two files. Each test app that calls them manages an `UpdateHold`, as `lib.rs` does (`tests/ipc.rs` and `tests/agent_view.rs` do it since U1).
-- **The hub, by its own flag:** Start room, Resume room and Add agent (`hub/lifecycle.rs`, `hub/members.rs`), whatever command sends them (`create_room`, `set_room_state` and `add_member`, in `commands/rooms.rs` and `commands/lifecycle.rs`, which do not change), and the moderator tools `compact` and `restart`: they go through `HubCommand::ModeratorControl`, so `bus_mcp` needs no `UpdateHold`.
+- **The commands that read `State<'_, UpdateHold>`:** `compact_member` and `restart_member` (`commands/context.rs`), `edit_member`, `retry_member`, `start_fresh` and `set_moderator` (`commands/members.rs`). U4 added `start_fresh`: it starts a new session, as `retry_member` does. Each one reads the flag before it waits for the core, and answers `invalid` with the text of `HubError::AppUpdating`. U4 owns these two files. Each test app that calls them manages an `UpdateHold`, as `lib.rs` does (`tests/ipc.rs` and `tests/agent_view.rs` do it since U1).
+- **The hub, by its own flag** (`HubError::AppUpdating`, before each other check of the command): Start room, Resume room, Reopen room (it starts the agents of the room, as Start room does) and Add agent (`hub/lifecycle.rs`, `hub/members.rs`), whatever command sends them (`create_room`, `set_room_state` and `add_member`, in `commands/rooms.rs` and `commands/lifecycle.rs`, which do not change), and the moderator tools `compact` and `restart`: they go through `HubCommand::ModeratorControl`, so `bus_mcp` needs no `UpdateHold`.
 
 The service sets `UpdateHold` before it sends `SetUpdateHold { on: true }`, and clears it after `SetUpdateHold { on: false }`.
 
 **The claims.**
 
-- `ClaimDeliveries` answers `Held(AppUpdate)` for a member with a `pending` delivery. `ClaimUrgent` answers `Nothing`. The rule is the first one of `guardrails::claim_gate` after "no pending delivery", so that the hold does not pause a room for its budget.
+- `ClaimDeliveries` answers `Held(AppUpdate)` for a member with a `pending` delivery. `ClaimUrgent` answers `Nothing`. The rule is the first one of `guardrails::claim_gate` after "no pending delivery" and "a closed room" (a closed room still answers `Nothing`), so that the hold does not pause a room for its budget. The held claim writes no room event and counts no turn. The urgent delivery stays `pending`; after "off" a normal turn delivers it one time.
 - The supervisor then sets the member status `held` with the reason `app_update`, and the hub writes it to `members.status_json`, as for each other hold reason. **So the hold writes the status of the members that it holds.** It writes no message, no delivery and no room.
 - At the next start, `recover` gives such a member its start status. A stored `app_update` reason never stays after a restart. U4 tests it.
 
@@ -488,17 +495,17 @@ The service sets `UpdateHold` before it sends `SetUpdateHold { on: true }`, and 
 
 | Path | During the hold |
 | --- | --- |
-| The commands `compact_member`, `restart_member`, `edit_member` and `retry_member` | Refused: "The app is about to update. Try again after the restart." |
-| Start room, Resume room, Add agent, Replace moderator | Refused with the same text |
+| The commands `compact_member`, `restart_member`, `edit_member`, `retry_member` and `start_fresh` | Refused: "The app is about to update. Try again after the restart." |
+| Start room, Resume room, Reopen room, Add agent, Replace moderator | Refused with the same text |
 | The moderator tools `compact` and `restart` | Refused with a tool error of the same text |
 | `stop_turn` (command and moderator tool), `read_turns`, approvals, Pause | Permitted: they stop work or read |
 | An automatic compaction or an automatic restart with handoff after a turn | Permitted. It ends the work of that turn. The member shows `compacting`, and `Waiting` waits for it. "Restart now" stops it, and it comes again after the restart, as after a quit |
 
 A command that read `UpdateHold` just before it was set can still start its work. The member then shows a working state, and `Waiting` waits for it as for the automatic paths.
 
-**The time limit of the gate.** While the hold is on, the hub does not escalate a gate item at its time limit (`docs/design-m5.md`, section 4.3): the moderator is held, not slow. At "off", each gate item whose limit passed gets a new limit that starts at "off". U4 tests it.
+**The time limit of the gate.** While the hold is on, the hub does not escalate a gate item at its time limit (`docs/design-m5.md`, section 4.3): the moderator is held, not slow. At "off", each gate item whose limit passed gets a new limit that starts at "off". U4 tests it. U4: the timer step moves a due item of a room that is not closed and has an active moderator to `Hub::parked`, with the timeout of the room. A decision, a new moderator, a Close, a Delete room and a new timeout drop the parked items that they concern, as they drop deadlines. A room with no moderator (a room of an earlier version) sends its items to the human at once, also during the hold: no agent works for that. A limit that passed while the app did not run escalates at the next start, as after each quit.
 
-**Off:** the hub wakes each active agent of each running room.
+**Off:** the hub wakes each active agent of each room that is not closed. U4: also of a paused room, so that a member whose stored hold is `app_update` claims again and shows its real reason. A second "on" or "off" changes nothing and answers the list again. "Off" clears the flag first; when the read for the wakes fails, the answer is the error, and the next "off" sends the wakes.
 
 Messages, gate decisions and approvals work on. A post is stored, and its delivery stays `pending`. After a restart the hold is gone.
 
@@ -969,6 +976,7 @@ These are drafts. They are not on GitHub. Common rules for each issue:
 - **Owns.** `tests/m1_scenario.rs` (only `STUBS_UPD_U4`), `hub/actor.rs`, `hub/guardrails.rs`, `hub/members.rs`, `hub/lifecycle.rs`, `hub/control.rs`, `hub/moderation.rs` (the time limit), `hub/mod.rs`, `commands/context.rs` and `commands/members.rs` (the refusals), `bus_mcp/**` (the refusal of the two moderator tools), `supervisor/machine/**` (only where a match on `HoldReason` needs it), `tests/hub_property.rs`.
 - **Acceptance.** The hold tests of 12.1. A moderator with a gate item is held too. The state machine tests with 200 000 cases pass one time locally.
 - **Wave 2, size M, high risk. Live: no.**
+- **Built (U4).** The hub tests are in `hub/hold.rs`, the command tests in `tests/update_hold.rs`, the tool test in `bus_mcp/control.rs`, and the property test has the operation `Op2::Hold` with a fixed case. The contract changes are in section 7.1: `HubError::AppUpdating` and `UPDATE_HOLD_TEXT`, `ClaimFacts::update_hold`, `start_fresh` in the commands that read the flag, Reopen with Start room, the order "closed room, then hold" in `claim_gate`, the parked gate items, and the wake of a paused room at "off".
 
 ### U5 The state machine and the install
 

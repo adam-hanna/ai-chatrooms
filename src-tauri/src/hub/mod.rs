@@ -14,7 +14,9 @@
 //! commands (`docs/design-m3.md`, section 11) and the M4 commands
 //! `ClaimUrgent` and `DeleteRoom` (`docs/design-m4.md`, sections 7.4 and
 //! 8.3). `control.rs` holds `ModeratorControl`, the control tools of the
-//! moderator (#459, `docs/design-agent-view.md`, section 6.3). The hub never
+//! moderator (#459, `docs/design-agent-view.md`, section 6.3). `hold.rs`
+//! holds `SetUpdateHold`, the hold on new work of the updater
+//! (`docs/design-updater.md`, section 7.1). The hub never
 //! waits for the supervisor (section 8.3). Provider names stay out of this
 //! module.
 
@@ -36,6 +38,7 @@ pub mod actor;
 pub mod batch;
 pub mod control;
 pub mod guardrails;
+mod hold;
 pub mod lifecycle;
 pub mod members;
 pub mod moderation;
@@ -214,13 +217,14 @@ pub enum HubCommand {
         action: ControlAction,
         reply: Reply<ControlReceipt>,
     },
-    // The updater (`docs/design-updater.md`, section 7.1). Issue U1 gives
-    // the contract; issue U4 builds it.
-    /// Turns the hold on new work on or off. The flag is in memory only.
-    /// The answer is each active agent, also the moderator, that still
-    /// works: an `in_turn` delivery, or the state `starting`, `running`,
-    /// `needs_approval` or `compacting`. A second `on` changes nothing and
-    /// gives the list again.
+    // The updater (`docs/design-updater.md`, section 7.1): `hold.rs`.
+    /// Turns the hold on new work on or off. The flag is in memory only, so
+    /// a restart of the app always starts with no hold. The answer is each
+    /// active agent, also the moderator, that still works: an `in_turn`
+    /// delivery, or the state `starting`, `running`, `needs_approval` or
+    /// `compacting`. A second `on` or a second `off` changes nothing and
+    /// gives the list again. The change from on to off wakes each active
+    /// agent of each room that is not closed.
     SetUpdateHold {
         on: bool,
         reply: Reply<Vec<WorkingMember>>,
@@ -612,7 +616,18 @@ pub enum HubError {
     /// `conflict`.
     #[error("This changed in the meantime. Look at the new values and try again.")]
     Changed,
+    // The updater (`docs/design-updater.md`, section 7.1).
+    /// The hold on new work is on: the app installs an update and starts
+    /// again. The hub refuses Start room (`CreateRoom`), Resume and Reopen,
+    /// Add agent and the moderator tools `compact` and `restart`. The
+    /// commands of section 7.1 that read `UpdateHold` give the same text.
+    #[error("{UPDATE_HOLD_TEXT}")]
+    AppUpdating,
 }
+
+/// The updater (`docs/design-updater.md`, section 7.1): the text of each
+/// refusal of the hold on new work, for the UI and for a tool error.
+pub const UPDATE_HOLD_TEXT: &str = "The app is about to update. Try again after the restart.";
 
 /// The handle of the hub task. Clones send to the same task.
 #[derive(Debug, Clone)]
@@ -1056,8 +1071,8 @@ impl HubHandle {
     ///
     /// # Errors
     ///
-    /// Returns a [`HubError`]. Until issue U4:
-    /// [`HubError::NotImplemented`].
+    /// Returns a [`HubError`]: [`HubError::Store`] when the read of the
+    /// list fails. The flag changed also then.
     pub async fn set_update_hold(&self, on: bool) -> Result<Vec<WorkingMember>, HubError> {
         self.request(|reply| HubCommand::SetUpdateHold { on, reply })
             .await

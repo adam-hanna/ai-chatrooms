@@ -2436,6 +2436,7 @@ fn error_name(error: &HubError) -> String {
         HubError::WaitingLimit { .. } => "WaitingLimit".to_owned(),
         HubError::RefusedBefore { seq } => format!("RefusedBefore({seq})"),
         HubError::SessionReplaced => "SessionReplaced".to_owned(),
+        HubError::AppUpdating => "AppUpdating".to_owned(),
         HubError::Store(_) => "Store".to_owned(),
         other => format!("another error: {other:?}"),
     }
@@ -5416,6 +5417,11 @@ enum Op2 {
     Delete {
         close: bool,
     },
+    /// The updater (`docs/design-updater.md`, section 7.1): the update
+    /// service turns the hold on new work on or off (`SetUpdateHold`).
+    Hold {
+        on: bool,
+    },
     // M5 (issue 5.2; `docs/design-m5.md`, section 19.1). The test plays the
     // moderator, the human and the supervisor of a replace.
     /// An agent that is not the moderator sends to agents, to nobody, or to
@@ -5736,6 +5742,8 @@ fn op2() -> impl Strategy<Value = Op2> {
         2 => any::<u8>().prop_map(Op2::Advance),
         1 => Just(Op2::Crash),
         1 => Just(Op2::Split(Split::ProposeClose)),
+        // The updater (`docs/design-updater.md`, section 7.1).
+        2 => any::<bool>().prop_map(|on| Op2::Hold { on }),
     ]
 }
 
@@ -6069,6 +6077,9 @@ enum Gate {
     Busy,
     TurnLimit(UnixMillis),
     Open,
+    /// The updater (`docs/design-updater.md`, section 7.1): the hold on new
+    /// work holds the claim (`Held(AppUpdate)`).
+    AppUpdate,
 }
 
 #[derive(Debug)]
@@ -6085,6 +6096,13 @@ struct Model2 {
     turns: Vec<Turn2>,
     events: Vec<RoomEv>,
     deadlines: BTreeMap<Seq, UnixMillis>,
+    /// The updater (`docs/design-updater.md`, section 7.1): the hold on new
+    /// work of the hub is on. Only the hub memory has it: a crash ends it.
+    hold: bool,
+    /// The gate items whose time limit passed during the hold, with the
+    /// timeout of the room at that time. At "off" each one gets the deadline
+    /// "off plus the timeout".
+    parked: BTreeMap<Seq, UnixMillis>,
     /// `slot_waiters` of the hub, in order.
     waiters: VecDeque<usize>,
     /// The state of each agent row.
@@ -6194,6 +6212,9 @@ impl Model2 {
         }
         match self.state {
             RoomState::Closed => return Gate::Nothing,
+            // The updater: the hold on new work comes before each other rule
+            // of a room that is not closed.
+            _ if self.hold => return Gate::AppUpdate,
             RoomState::Paused => return Gate::Paused,
             RoomState::Running => {}
         }
@@ -6275,6 +6296,9 @@ impl Model2 {
     /// The deadlines of the room again: each `needs_routing` message. With
     /// no active moderator each one is due now.
     fn rearm(&mut self) {
+        // The updater: the new deadlines replace the parked items. A new
+        // deadline that passed is parked again at the next timer step.
+        self.parked.clear();
         let has_moderator = self.gate.active_moderator().is_some();
         let seqs: Vec<Seq> = (1..=self.gate.len())
             .filter(|seq| self.gate.msg(*seq).routing == RoutingState::NeedsRouting)
@@ -6306,9 +6330,39 @@ impl Model2 {
         for seq in due {
             self.deadlines.remove(&seq);
             if self.state != RoomState::Closed {
+                // The updater (`docs/design-updater.md`, section 7.1): during
+                // the hold the moderator is held, so its item does not go to
+                // the human. A room with no moderator escalates as before.
+                if self.hold && self.gate.active_moderator().is_some() {
+                    self.parked.insert(seq, self.timeout());
+                    continue;
+                }
                 self.gate.escalate(seq, true);
             }
         }
+    }
+
+    /// The updater (`docs/design-updater.md`, section 7.1): the answer of
+    /// `SetUpdateHold` for this room, as (member, state): each active agent
+    /// with an `in_turn` delivery or a working stored state. An agent with
+    /// only `in_turn` rows shows `running`.
+    fn working(&self, names: &[String]) -> Vec<(String, String)> {
+        let slots = self.slots();
+        let mut working: Vec<(String, String)> = self
+            .active_agents()
+            .into_iter()
+            .filter_map(|agent| {
+                let state = self.agent_state[agent].as_str();
+                let works =
+                    ["starting", "running", "needs_approval", "compacting"].contains(&state);
+                (works || slots.contains(&agent)).then(|| {
+                    let shown = if works { state } else { "running" };
+                    (names[agent].clone(), shown.to_owned())
+                })
+            })
+            .collect();
+        working.sort();
+        working
     }
 
     fn event(&mut self, kind: Ev) {
@@ -6590,6 +6644,8 @@ impl Runner2 {
             turns: Vec::new(),
             events: Vec::new(),
             deadlines: BTreeMap::new(),
+            hold: false,
+            parked: BTreeMap::new(),
             waiters: VecDeque::new(),
             agent_state: vec![String::new(); n],
             // The supervisor starts each actor, and each one claims.
@@ -7157,7 +7213,8 @@ impl Runner2 {
             let ok = match gate {
                 Gate::Open | Gate::PauseRoom | Gate::TurnLimit(_) => claims,
                 Gate::Busy => claims || self.model.waiters.contains(&agent),
-                Gate::Nothing | Gate::Paused => true,
+                // The updater: the wake of "off" makes it claim.
+                Gate::Nothing | Gate::Paused | Gate::AppUpdate => true,
             };
             assert!(
                 ok,
@@ -7425,6 +7482,7 @@ impl Runner2 {
                     .await;
             }
             Op2::Delete { close } => self.delete(*close).await,
+            Op2::Hold { on } => self.update_hold(*on).await,
             Op2::GatedSend { from, to, reply_to } => {
                 let from = self.not_moderator(*from);
                 self.send(Who::Agent(from), to, false, *reply_to, false)
@@ -7893,6 +7951,8 @@ impl Runner2 {
                 model.waiters.retain(|waiter| *waiter != agent);
                 None
             }
+            // The updater: no room event, no queue, no change of the room.
+            Gate::AppUpdate => Some(held(HoldReason::AppUpdate, None)),
         };
         // M5 (section 10.2): the claim of a session that was replaced passes
         // the gate and takes no row.
@@ -8356,6 +8416,7 @@ impl Runner2 {
         }
         let model = &mut self.model;
         model.deadlines.remove(&seq);
+        model.parked.remove(&seq);
         // Each recipient and the sender of a delivered notice get one wake.
         let mut wakes = decided.recipients.clone();
         if decided.notice_delivered
@@ -8525,11 +8586,61 @@ impl Runner2 {
         model.pause_reason = None;
         model.waiters.clear();
         model.deadlines.clear();
+        model.parked.clear();
         model.event(Ev::Closed);
+    }
+
+    /// The updater (`docs/design-updater.md`, section 7.1): `SetUpdateHold`.
+    /// "On" changes no row. "Off" gives each parked gate item the deadline
+    /// "now plus the timeout" and wakes each active agent of a room that is
+    /// not closed. A second "on" or "off" changes nothing. Each answer is the
+    /// list of the agents that still work.
+    async fn update_hold(&mut self, on: bool) {
+        let answer = self.h.hub.set_update_hold(on).await;
+        let working = self.accepted(answer);
+        let model = &mut self.model;
+        let mut wakes = Vec::new();
+        if on {
+            model.hold = true;
+        } else if model.hold {
+            model.hold = false;
+            let now = model.now;
+            for (seq, timeout) in std::mem::take(&mut model.parked) {
+                model.deadlines.insert(seq, now + timeout);
+            }
+            if model.state != RoomState::Closed {
+                wakes = model.active_agents();
+            }
+        }
+        let mut got: Vec<(String, String)> = working
+            .iter()
+            .map(|member| {
+                assert_eq!(
+                    member.room, ROOM_NAME,
+                    "{}: the room of {member:?}",
+                    self.step
+                );
+                (member.member.clone(), member.state.as_str().to_owned())
+            })
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            self.model.working(&self.names),
+            "{}: the agents that still work",
+            self.step
+        );
+        self.check(&wakes).await;
     }
 
     async fn room_action(&mut self, action: RoomAction) {
         let answer = self.h.hub.set_room_state(self.room.clone(), action).await;
+        // The updater (`docs/design-updater.md`, section 7.1): the hold on
+        // new work refuses Resume and Reopen first.
+        if self.model.hold && matches!(action, RoomAction::Resume | RoomAction::Reopen) {
+            self.refused(answer, "AppUpdating").await;
+            return;
+        }
         let model = &self.model;
         let from_ok = match action {
             RoomAction::Pause => model.state == RoomState::Running,
@@ -8650,6 +8761,9 @@ impl Runner2 {
         }
         model.last_turn_depth.fill(None);
         model.waiters.clear();
+        // The updater: a new hub has no hold on new work.
+        model.hold = false;
+        model.parked.clear();
         if closed {
             model.deadlines.clear();
         } else {
@@ -8687,6 +8801,11 @@ impl Runner2 {
     /// message, then the supervisor claims and finishes until no agent has a
     /// reason to claim. Each step goes through the checks.
     async fn drain(&mut self) {
+        // The updater: the update service ends the hold on new work.
+        if self.model.hold {
+            self.step = "drain: the end of the hold on new work".to_owned();
+            self.update_hold(false).await;
+        }
         self.step = "drain: no limits".to_owned();
         if self.model.state == RoomState::Closed {
             self.room_action(RoomAction::Reopen).await;
@@ -9773,6 +9892,12 @@ impl Runner2 {
             }),
         };
         let answer = self.h.hub.add_member(self.room.clone(), member).await;
+        // The updater (`docs/design-updater.md`, section 7.1): the hold on
+        // new work refuses Add agent first.
+        if self.model.hold {
+            self.refused(answer, "AppUpdating").await;
+            return;
+        }
         if self.model.state == RoomState::Closed {
             self.refused(answer, "InvalidRoomState(closed)").await;
             return;
@@ -9891,22 +10016,24 @@ impl Runner2 {
             .await;
         let answer = self.accepted(answer);
         let model = &self.model;
-        let claimable: Vec<Seq> = if model.gate.removed[agent] || model.state != RoomState::Running
-        {
-            Vec::new()
-        } else {
-            model
-                .gate
-                .deliveries
-                .iter()
-                .filter(|((seq, recipient), del)| {
-                    *recipient == agent
-                        && del.state == DeliveryState::Pending
-                        && model.gate.msg(*seq).urgent
-                })
-                .map(|((seq, _), _)| *seq)
-                .collect()
-        };
+        // The updater (`docs/design-updater.md`, section 7.1): during the
+        // hold on new work the urgent claim takes nothing.
+        let claimable: Vec<Seq> =
+            if model.gate.removed[agent] || model.state != RoomState::Running || model.hold {
+                Vec::new()
+            } else {
+                model
+                    .gate
+                    .deliveries
+                    .iter()
+                    .filter(|((seq, recipient), del)| {
+                        *recipient == agent
+                            && del.state == DeliveryState::Pending
+                            && model.gate.msg(*seq).urgent
+                    })
+                    .map(|((seq, _), _)| *seq)
+                    .collect()
+            };
         match answer {
             Claim::Nothing if claimable.is_empty() => {}
             Claim::Batch(batch) if !claimable.is_empty() => {
@@ -10386,6 +10513,16 @@ impl Runner2 {
                     self.step
                 );
             }
+            Op2::Hold { on } => {
+                // No room is left: nobody works, and "off" wakes nobody.
+                let answer = self.h.hub.set_update_hold(*on).await;
+                assert!(
+                    answer.as_ref().is_ok_and(Vec::is_empty),
+                    "{}: the hold after the delete: {answer:?}",
+                    self.step
+                );
+                self.model.hold = *on;
+            }
             _ => {
                 let origin = PostOrigin::Human {
                     room: self.room.clone(),
@@ -10676,6 +10813,7 @@ impl Runner2 {
         let at = model.now + model.timeout();
         for seq in waiting {
             model.deadlines.insert(seq, at);
+            model.parked.remove(&seq);
         }
         (moderator, replace)
     }
@@ -11836,6 +11974,101 @@ fn a_crash_between_the_two_writes_of_a_command_loses_nothing() {
         start: Start5::Moderated,
     };
     run_with_limit(&case.clone(), run_case2(case));
+}
+
+/// The updater (`docs/design-updater.md`, sections 7.1 and 12.1): the hold
+/// on new work over a turn that runs, a gate item whose time limit passes, an
+/// urgent post, the refused paths, a crash during the hold, and a set and a
+/// clear done twice. The random cases seldom make these sequences.
+#[test]
+fn the_hold_on_new_work_loses_nothing_and_always_ends() {
+    let human_to = |agent: usize, urgent: bool| {
+        let to = vec![To::Agent(agent)];
+        if urgent {
+            Op2::Urgent {
+                from: None,
+                to,
+                fyi: false,
+                reply_to: None,
+            }
+        } else {
+            Op2::Send {
+                from: None,
+                to,
+                fyi: false,
+                reply_to: None,
+                repeat: false,
+            }
+        }
+    };
+    let long = Op2::Advance(3);
+    let ops = vec![
+        // A turn of agent 0 starts before the hold: the answer names it.
+        human_to(0, false),
+        Op2::Claim {
+            agent: 0,
+            start: true,
+        },
+        Op2::Hold { on: true },
+        Op2::Hold { on: true },
+        // A gate item and a post during the hold wait; the moderator and
+        // agent 1 are held.
+        agent_to_agent(),
+        human_to(1, false),
+        Op2::Claim {
+            agent: 1,
+            start: true,
+        },
+        moderator_turn(Outcome::Done),
+        // An urgent post: the urgent claim into the running turn takes
+        // nothing.
+        human_to(0, true),
+        Op2::UrgentClaim { agent: 0 },
+        // The time limit of the gate item passes: it does not escalate.
+        long.clone(),
+        // The refused paths, and the permitted Pause.
+        Op2::Room(RoomAction::Resume),
+        Op2::Room(RoomAction::Pause),
+        Op2::Room(RoomAction::Resume),
+        Op2::Adopt {
+            pick: 0,
+            known: false,
+        },
+        // The turn of agent 0 ends normally.
+        Op2::Finish {
+            agent: 0,
+            outcome: Outcome::Done,
+            picks: vec![0],
+        },
+        // "Off": a new time limit from now, and a wake for each agent.
+        Op2::Hold { on: false },
+        Op2::Hold { on: false },
+        Op2::Room(RoomAction::Resume),
+        Op2::Advance(1),
+        // A crash during the hold ends it.
+        Op2::Hold { on: true },
+        long.clone(),
+        Op2::Crash,
+        Op2::Claim {
+            agent: 1,
+            start: true,
+        },
+        // A hold over a close and a reopen.
+        Op2::Hold { on: true },
+        long,
+        Op2::Room(RoomAction::Close),
+        Op2::Room(RoomAction::Reopen),
+        Op2::Hold { on: false },
+        Op2::Room(RoomAction::Reopen),
+        Op2::Hold { on: true },
+    ];
+    let case = Case2 {
+        agents: 2,
+        settings: no_limits(),
+        ops,
+        start: Start5::Moderated,
+    };
+    run_with_limit(&case.clone(), run_case4(case));
 }
 
 /// The duplicate check and the turn rate apply after large steps of the

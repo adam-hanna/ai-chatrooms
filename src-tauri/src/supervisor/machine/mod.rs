@@ -8919,8 +8919,12 @@ mod tests {
                     self.holds_left -= 1;
                     // A turn limit has a time; a busy room waits for a wake.
                     let until = choice.is_multiple_of(2).then_some(5_000);
+                    // The updater (`docs/design-updater.md`, section 7.1):
+                    // the hold on new work waits for a wake too.
                     let reason = if until.is_some() {
                         HoldReason::TurnLimit
+                    } else if choice % 4 == 1 {
+                        HoldReason::AppUpdate
                     } else {
                         HoldReason::RoomBusy
                     };
@@ -10528,9 +10532,14 @@ mod tests {
                     return;
                 }
                 let id = self.claims.remove(usize::from(choice) % self.claims.len());
-                let hold = match choice % 3 {
+                let hold = match choice % 6 {
                     1 => Hold {
                         reason: HoldReason::RoomPaused,
+                        until: None,
+                    },
+                    // The updater (`docs/design-updater.md`, section 7.1).
+                    4 => Hold {
+                        reason: HoldReason::AppUpdate,
                         until: None,
                     },
                     _ => Hold {

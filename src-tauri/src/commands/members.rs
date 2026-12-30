@@ -4,14 +4,22 @@
 //! Each command waits for the core and calls a plain function `<name>_with`
 //! that takes the [`Core`]. Tests with no Tauri runtime (issue #75) call that
 //! function.
+//!
+//! The updater (`docs/design-updater.md`, section 7.1): while the hold on new
+//! work is on, `set_moderator`, `retry_member`, `start_fresh` and
+//! `edit_member` give `invalid` with the text of `HubError::AppUpdating`
+//! (`super::context::refuse_during_update`): each one starts a session.
+//! `stop_turn` and `get_member_settings` stop work or read, and stay
+//! permitted.
 
 use tauri::State;
 
+use super::context::refuse_during_update;
 use super::support::{hub_error, ready, store_error, supervisor_error};
 use crate::error::CommandError;
 use crate::hub::HubError;
 use crate::model::{AgentSettings, Member, MemberId, MemberKind, MemberView, NewModerator, RoomId};
-use crate::state::{Core, CoreState};
+use crate::state::{Core, CoreState, UpdateHold};
 
 /// M5 (`docs/design-m5.md`, sections 9.1 and 13.4): adds the moderator of a
 /// room that has none, or replaces the settings of the moderator.
@@ -22,9 +30,11 @@ use crate::state::{Core, CoreState};
 #[tauri::command]
 pub async fn set_moderator(
     core: State<'_, CoreState>,
+    hold: State<'_, UpdateHold>,
     room_id: RoomId,
     moderator: NewModerator,
 ) -> Result<MemberView, CommandError> {
+    refuse_during_update(&hold, "set_moderator")?;
     set_moderator_with(&*ready(&core, "set_moderator").await?, room_id, moderator).await
 }
 
@@ -70,8 +80,10 @@ pub async fn set_moderator_with(
 #[tauri::command]
 pub async fn retry_member(
     core: State<'_, CoreState>,
+    hold: State<'_, UpdateHold>,
     member_id: MemberId,
 ) -> Result<(), CommandError> {
+    refuse_during_update(&hold, "retry_member")?;
     retry_member_with(&*ready(&core, "retry_member").await?, member_id).await
 }
 
@@ -126,8 +138,10 @@ pub async fn stop_turn_with(core: &Core, member_id: MemberId) -> Result<(), Comm
 #[tauri::command]
 pub async fn start_fresh(
     core: State<'_, CoreState>,
+    hold: State<'_, UpdateHold>,
     member_id: MemberId,
 ) -> Result<(), CommandError> {
+    refuse_during_update(&hold, "start_fresh")?;
     start_fresh_with(&*ready(&core, "start_fresh").await?, member_id).await
 }
 
@@ -153,9 +167,11 @@ pub async fn start_fresh_with(core: &Core, member_id: MemberId) -> Result<(), Co
 #[tauri::command]
 pub async fn edit_member(
     core: State<'_, CoreState>,
+    hold: State<'_, UpdateHold>,
     member_id: MemberId,
     settings: AgentSettings,
 ) -> Result<MemberView, CommandError> {
+    refuse_during_update(&hold, "edit_member")?;
     edit_member_with(&*ready(&core, "edit_member").await?, member_id, settings).await
 }
 
