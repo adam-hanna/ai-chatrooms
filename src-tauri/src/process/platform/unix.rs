@@ -774,6 +774,10 @@ mod socket_info {
         assert!(size_of::<libc::vinfo_stat>() == 136);
         assert!(size_of::<SockbufInfo>() == 24);
         assert!(size_of::<InSockinfo>() == 80);
+        assert!(offset_of!(InSockinfo, insi_fport) == 0);
+        assert!(offset_of!(InSockinfo, insi_lport) == 4);
+        assert!(offset_of!(TcpSockinfo, tcpsi_ini) == 0);
+        assert!(offset_of!(SoiProto, pri_tcp) == 0);
         assert!(offset_of!(InSockinfo, insi_vflag) == 24);
         assert!(offset_of!(InSockinfo, insi_faddr) == 32);
         assert!(offset_of!(InSockinfo, insi_laddr) == 48);
@@ -1008,8 +1012,8 @@ fn port_of(value: libc::c_int) -> std::io::Result<u16> {
 /// A child process of a test that holds the client end of a loopback
 /// connection and waits (#431), for the tests of
 /// [`super::loopback_connection_owner`]. The drop ends it through its own
-/// handle (its pid) and reaps it. macOS and Linux only: the peer check runs
-/// only on macOS in v0.2.0, and no test on Windows needs it.
+/// handle (its pid) and reaps it. The Windows form answers
+/// `ErrorKind::Unsupported` for each start.
 #[derive(Debug)]
 pub struct LoopbackChild {
     child: std::process::Child,
@@ -4229,9 +4233,121 @@ mod loopback_owner {
         assert_eq!(owner(&[me(), me()], local, remote).unwrap(), Some(me()));
     }
 
+    /// The socket info of the descriptor `fd` of the test process.
+    fn own_socket_info(fd: i32) -> Box<socket_info::SocketFdinfo> {
+        let pid = libc::pid_t::try_from(std::process::id()).unwrap();
+        match socket_of(pid, fd).unwrap() {
+            SocketAnswer::Info(info) => info,
+            SocketAnswer::Closed | SocketAnswer::Gone => panic!("no socket info"),
+        }
+    }
+
+    /// P2-1 of the review: only a TCP socket that the system reports as an
+    /// IPv4 connection matches. The test reads the real info of a
+    /// connection, changes one field at a time, and expects no match. The
+    /// addresses and the ports stay right, so only the rule of that field
+    /// can refuse it.
+    #[test]
+    fn only_a_tcp_socket_of_an_ipv4_connection_matches() {
+        let listener = listener();
+        let (client, _server, local, remote) = own_connection(&listener);
+        let fd = client.as_raw_fd();
+        assert!(is_connection(&own_socket_info(fd), local, remote).unwrap());
+        type Change = fn(&mut socket_info::SocketFdinfo);
+        let changes: [(&str, Change); 8] = [
+            ("kind: generic", |info| info.psi.soi_kind = 0),
+            ("kind: IP, not TCP", |info| info.psi.soi_kind = 1),
+            ("kind: Unix", |info| info.psi.soi_kind = 3),
+            ("protocol: UDP", |info| {
+                info.psi.soi_protocol = libc::IPPROTO_UDP;
+            }),
+            ("family: Unix", |info| info.psi.soi_family = libc::AF_UNIX),
+            ("vflag: IPv6", |info| {
+                info.psi.soi_proto.pri_tcp.tcpsi_ini.insi_vflag = socket_info::INI_IPV6;
+            }),
+            ("vflag: both", |info| {
+                info.psi.soi_proto.pri_tcp.tcpsi_ini.insi_vflag =
+                    socket_info::INI_IPV4 | socket_info::INI_IPV6;
+            }),
+            ("vflag: none", |info| {
+                info.psi.soi_proto.pri_tcp.tcpsi_ini.insi_vflag = 0;
+            }),
+        ];
+        for (name, change) in changes {
+            let mut info = own_socket_info(fd);
+            change(&mut info);
+            assert!(!is_connection(&info, local, remote).unwrap(), "{name}");
+        }
+    }
+
+    /// P2-1 of the review: a connected UDP socket can have the same local
+    /// and remote pair as a live TCP connection, and the system puts its IP
+    /// part at the same place. It is never a holder: the child that holds
+    /// the TCP connection is the one owner, not "cannot tell".
+    #[test]
+    fn a_udp_socket_with_the_same_pair_is_never_the_owner() {
+        let listener = listener();
+        let (client, _server, local, remote) = own_connection(&listener);
+        let child = LoopbackChild::hold(client).unwrap();
+        let udp = std::net::UdpSocket::bind(local).unwrap();
+        udp.connect(remote).unwrap();
+        assert_eq!(v4(udp.local_addr().unwrap()), local);
+        assert_eq!(v4(udp.peer_addr().unwrap()), remote);
+        assert_eq!(owner(&[me()], local, remote).unwrap(), None);
+        assert_eq!(
+            owner(&[me(), child.identity()], local, remote).unwrap(),
+            Some(child.identity())
+        );
+    }
+
+    /// P2-3 of the review: a holder with more descriptors than the first
+    /// buffer of the list (256 entries). Its socket is at descriptor 400,
+    /// behind about 320 others, so only the second read of the list finds
+    /// it. The child (`/bin/sh`, then `sleep`) opens its descriptors itself;
+    /// they end with it.
+    #[test]
+    fn a_holder_with_more_than_256_descriptors_is_found() {
+        let listener = listener();
+        let (client, _server, local, remote) = own_connection(&listener);
+        let script = "ulimit -n 1024 && exec 400<&0 0</dev/null && i=10 && \
+            while [ $i -lt 330 ]; do eval \"exec $i</dev/null\"; i=$((i+1)); done; \
+            exec /bin/sleep 600";
+        let child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .env_clear()
+            .stdin(std::process::Stdio::from(OwnedFd::from(client)))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = LoopbackChild::started(child).unwrap();
+        let pid = libc::pid_t::try_from(child.identity().pid).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let list = descriptor_list(pid).unwrap().unwrap_or_default();
+            if list.len() > 300 && list.iter().any(|entry| entry.proc_fd == 400) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{} descriptors", list.len());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            owner(&[me(), child.identity()], local, remote).unwrap(),
+            Some(child.identity())
+        );
+        let list = descriptor_list(pid).unwrap().unwrap();
+        assert!(list.len() > 300, "{}", list.len());
+    }
+
     /// A process of another user (`launchd`, pid 1, of the root user): the
     /// system gives this user no facts of it, so it never passes `check`
-    /// and is never named. The bus then refuses (no owner).
+    /// and is never named. The bus then refuses (no owner). The identity of
+    /// the test has the start time 0, so `check` fails for each reason: the
+    /// test shows the skip of a candidate that does not pass `check`, not
+    /// the refusal of the system to read the descriptors of the process
+    /// (that needs an admin right; the fakes of `platform.rs` test the
+    /// error of a live candidate whose read fails).
     #[test]
     fn a_process_of_another_user_is_never_named() {
         let listener = listener();
