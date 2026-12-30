@@ -8,7 +8,9 @@ import { type JSX, type RefObject, useEffect, useId, useRef, useState } from "re
 import type { RepoTrustInfo } from "../../bindings/RepoTrustInfo";
 import { errorText, shortenHome } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
+import { LateLine } from "../roomSettings/LateLine";
 import { Modal } from "../roomSettings/Modal";
+import { pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
 import "../roomSettings/roomSettings.css";
 import "./trust.css";
 import { useDataRevision } from "../../state/dataSignals";
@@ -95,11 +97,16 @@ export type RepoTrustPanelProps = {
  * first in a dialog, with the focus on Cancel. A change to "not trusted"
  * needs no question.
  */
+/** The phone: why Back waits while the trust changes. */
+export const TRUST_REASON = pageWriteReason("Saving the trust of the repository.");
+
 export function RepoTrustPanel(props: RepoTrustPanelProps): JSX.Element {
   const { path, api } = props;
   const id = useId();
   const [load, setLoad] = useState<Load>({ state: "loading" });
   const [busy, setBusy] = useState(false);
+  // The phone: the page and the question wait for the change, at most 30 s.
+  const write = usePageWrite(busy, TRUST_REASON);
   const [error, setError] = useState<CoreError | null>(null);
   const [asking, setAsking] = useState(false);
   const request = useRef(0);
@@ -204,10 +211,12 @@ export function RepoTrustPanel(props: RepoTrustPanelProps): JSX.Element {
           The trust was not changed: <span className="repo-trust-text">{errorText(error)}</span>
         </p>
       )}
+      {!asking && <LateLine late={write.late} />}
       {asking && load.state === "loaded" && (
         <TrustQuestion
           root={load.info.root ?? path}
-          busy={busy}
+          busy={write.holding}
+          late={write.late}
           returnFocus={[switchRef]}
           onTrust={() => void change(true)}
           onClose={() => setAsking(false)}
@@ -303,6 +312,7 @@ function TrustBody(props: {
 function TrustQuestion(props: {
   root: string;
   busy: boolean;
+  late: boolean;
   returnFocus: RefObject<HTMLElement | null>[];
   onTrust: () => void;
   onClose: () => void;
@@ -327,6 +337,7 @@ function TrustQuestion(props: {
       <p id={`${id}-text`}>
         {TRUST_ALLOWS} {TRUST_WHICH_FILES}
       </p>
+      <LateLine late={props.late} />
       <div className="room-actions-dialog-buttons">
         {/* The second click of a double click on the switch can land here
             when the dialog opens under the pointer: it does not trust. */}

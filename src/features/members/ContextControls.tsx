@@ -4,6 +4,8 @@
 import { type JSX, useEffect, useId, useRef, useState } from "react";
 import type { CapabilityView } from "../../bindings/CapabilityView";
 import type { MemberView } from "../../bindings/MemberView";
+import { LateLine } from "../roomSettings/LateLine";
+import { pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
 import {
   contextActions,
   KEEP_NOTE,
@@ -109,6 +111,9 @@ export function ContextActionsPart(
   const allowed = contextActions(member, capabilities, props.roomClosed);
   const [open, setOpen] = useState<Open>("none");
   const [busy, setBusy] = useState<string | null>(null);
+  // The phone: an action keeps the page of the card for at most 30 s.
+  const write = usePageWrite(busy !== null, pageWriteReason(`${busy ?? "The action"} runs.`));
+  const holding = (action: string): boolean => busy === action && write.holding;
   const [failure, setFailure] = useState<Failure | null>(null);
   const running = useRef(false);
   const compactButton = useRef<HTMLButtonElement>(null);
@@ -252,7 +257,7 @@ export function ContextActionsPart(
         <CompactDialog
           member={member}
           keepTaken={capabilities?.compactKeep === true}
-          busy={busy === "Compact"}
+          busy={holding("Compact")}
           onCompact={async (keep) => {
             if (await run("Compact", () => onCompact(member.id, keep))) {
               close(backFromCompact);
@@ -273,7 +278,7 @@ export function ContextActionsPart(
           }
           confirmLabel="Restart"
           focusCancel
-          busy={busy === "Restart"}
+          busy={holding("Restart")}
           onConfirm={() =>
             void run("Restart", () => onRestart(member.id)).then((ok) => {
               if (ok) close(backFromRestart);
@@ -294,7 +299,7 @@ export function ContextActionsPart(
           }
           confirmLabel="Start fresh"
           focusCancel
-          busy={busy === "Start fresh"}
+          busy={holding("Start fresh")}
           onConfirm={() =>
             void run("Start fresh", () => onStartFresh(member.id)).then((ok) => {
               if (ok) close(backFromFresh);
@@ -311,6 +316,7 @@ export function ContextActionsPart(
           </span>
         </p>
       )}
+      <LateLine late={write.late} />
     </div>
   );
 }

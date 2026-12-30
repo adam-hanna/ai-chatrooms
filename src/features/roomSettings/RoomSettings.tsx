@@ -26,6 +26,12 @@ import {
 } from "./form";
 import { GuardrailField } from "./GuardrailField";
 import "./roomSettings.css";
+import "./roomSettings.phone.css";
+import { LateLine } from "./LateLine";
+import { pageWriteReason, usePageWrite } from "./pageWrite";
+
+/** The phone: why Back waits while the room settings save. */
+export const ROOM_SETTINGS_REASON = pageWriteReason("Saving the room settings.");
 
 export type RoomSettingsProps = {
   room: RoomSummary;
@@ -64,6 +70,8 @@ export function RoomSettings(props: RoomSettingsProps): JSX.Element {
   const [base, setBase] = useState<Loaded>(() => loadedOf(room));
   const [checked, setChecked] = useState(false);
   const [saving, setSaving] = useState(false);
+  // The phone: the page of the room waits for the save, at most 30 s.
+  const write = usePageWrite(saving, ROOM_SETTINGS_REASON);
   const [error, setError] = useState<CoreError | null>(null);
   const briefField = useRef<HTMLTextAreaElement>(null);
 
@@ -191,6 +199,7 @@ export function RoomSettings(props: RoomSettingsProps): JSX.Element {
           <span className="room-settings-untrusted">{errorText(error)}</span>
         </p>
       )}
+      <LateLine late={write.late} />
     </form>
   );
 }

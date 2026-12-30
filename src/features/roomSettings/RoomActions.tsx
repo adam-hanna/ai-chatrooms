@@ -6,11 +6,19 @@ import type { ExportFormat } from "../../bindings/ExportFormat";
 import type { ExportReceipt } from "../../bindings/ExportReceipt";
 import type { MemberView } from "../../bindings/MemberView";
 import type { RoomSummary } from "../../bindings/RoomSummary";
+import { COMMANDS } from "../../core/commands";
 import { errorText, shortenHome } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { EXPORT_WARNING } from "../../core/exportWarning";
+import { platform } from "../../core/platform";
 import { visibleText } from "../approvals/inputView";
+import { LateLine } from "./LateLine";
 import { Modal } from "./Modal";
+import { pageWriteReason, usePageWrite } from "./pageWrite";
+
+/** The phone: why Back waits while the room is deleted. */
+export const DELETE_ROOM_REASON = pageWriteReason("Deleting the room.");
+
 import "./roomSettings.css";
 
 /**
@@ -103,22 +111,31 @@ export function RoomActions(props: RoomActionsProps): JSX.Element {
   const exportButton = useRef<HTMLButtonElement>(null);
   const deleteButton = useRef<HTMLButtonElement>(null);
   const closeDialog = useCallback(() => setDialog(null), []);
+  // The phone (phone issue 3.3): the save panel of an export is at the computer.
+  const canExport = platform.canRun(COMMANDS.exportRoom);
 
   return (
     <div className="room-actions">
       {/* biome-ignore lint/a11y/useSemanticElements: a group of buttons with a name, not a form. */}
-      <div className="room-actions-buttons" role="group" aria-label="Room actions">
-        <button
-          ref={exportButton}
-          type="button"
-          aria-haspopup="dialog"
-          onClick={() => {
-            setReceipt(null);
-            setDialog("export");
-          }}
-        >
-          Export
-        </button>
+      <div
+        className="room-actions-buttons"
+        role="group"
+        aria-label="Room actions"
+        hidden={!canExport && !closed}
+      >
+        {canExport && (
+          <button
+            ref={exportButton}
+            type="button"
+            aria-haspopup="dialog"
+            onClick={() => {
+              setReceipt(null);
+              setDialog("export");
+            }}
+          >
+            Export
+          </button>
+        )}
         {closed && (
           <button
             ref={deleteButton}
@@ -270,7 +287,11 @@ function DeleteDialog(props: {
   // on the button that opened the dialog cannot confirm it.
   const cancelButton = useRef<HTMLButtonElement>(null);
   const paths = worktreePaths(props.members);
-  const busy = phase === "deleting";
+  const deleting = phase === "deleting";
+  // The phone: the dialog and its page wait at most 30 s; then Cancel and
+  // Back work, and the delete goes on in the core.
+  const write = usePageWrite(deleting, DELETE_ROOM_REASON);
+  const busy = write.holding;
   const closed = props.room.state === "closed";
   const { onClose } = props;
 
@@ -342,11 +363,12 @@ function DeleteDialog(props: {
           ))}
         </ul>
       </div>
-      {busy && (
+      {deleting && (
         <p className="muted" role="status">
           {DELETING_TEXT}
         </p>
       )}
+      <LateLine late={write.late} />
       {phase === "deleted" && (
         <p className="muted" role="status">
           The room was deleted.
@@ -362,10 +384,10 @@ function DeleteDialog(props: {
           <button
             type="button"
             className="room-actions-danger"
-            aria-disabled={busy}
+            aria-disabled={deleting}
             onClick={() => void run()}
           >
-            {busy ? "Deleting…" : "Delete room"}
+            {deleting ? "Deleting…" : "Delete room"}
           </button>
         )}
         {/* Not `disabled` while busy: a disabled control loses the focus. */}

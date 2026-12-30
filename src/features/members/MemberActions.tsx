@@ -14,6 +14,8 @@ import {
 import type { MemberView } from "../../bindings/MemberView";
 import { errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
+import { LateLine } from "../roomSettings/LateLine";
+import { pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
 import { ERROR_TEXT_LIMIT, firstChars } from "./memberText";
 import type { WorktreeRead } from "./useWorktreeStatus";
 
@@ -190,6 +192,10 @@ export async function attempt(run: () => Promise<void>): Promise<string | null> 
 /** How long Remove stays busy after a reply, when the removed member value does not come. */
 export const REMOVE_WAIT_MS = 15_000;
 
+/** The phone: why Back waits while an agent is removed or a worktree is deleted. */
+export const REMOVE_REASON = pageWriteReason("Removing the agent.");
+export const DELETE_WORKTREE_REASON = pageWriteReason("Deleting the worktree.");
+
 /**
  * Remove, with a confirmation (PRD F2, docs/design-m2.md 5.7). After a reply
  * with no error, the question stays busy until the card goes away (the core
@@ -205,6 +211,7 @@ export function RemoveControl(props: {
   const [step, setStep] = useState<Step>("idle");
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState(false);
+  const write = usePageWrite(busy, REMOVE_REASON);
   const [failure, setFailure] = useState<string | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const root = useRef<HTMLDivElement>(null);
@@ -280,11 +287,12 @@ export function RemoveControl(props: {
             </>
           }
           confirmLabel="Remove"
-          busy={busy || done}
+          busy={write.holding || done}
           onConfirm={() => void remove()}
           onCancel={cancel}
         />
       )}
+      <LateLine late={write.late} />
       {failure !== null && (
         <p className="field-error" id={`${id}-error`} role="alert">
           The agent was not removed:{" "}
@@ -313,6 +321,7 @@ export function DeleteWorktreeControl(props: {
   const { member, read } = props;
   const [step, setStep] = useState<Step>("idle");
   const [busy, setBusy] = useState(false);
+  const write = usePageWrite(busy, DELETE_WORKTREE_REASON);
   const [failure, setFailure] = useState<string | null>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const id = useId();
@@ -374,7 +383,7 @@ export function DeleteWorktreeControl(props: {
             </>
           }
           confirmLabel="Delete"
-          busy={busy}
+          busy={write.holding}
           onConfirm={() => {
             if (dirty || unknown || refused) {
               setStep("confirmDirty");
@@ -396,11 +405,12 @@ export function DeleteWorktreeControl(props: {
               : "The app cannot tell whether the worktree has uncommitted changes. Delete removes any changes for ever. Delete the worktree and its changes?"
           }
           confirmLabel="Delete with the changes"
-          busy={busy}
+          busy={write.holding}
           onConfirm={() => void remove(true)}
           onCancel={cancel}
         />
       )}
+      <LateLine late={write.late} />
       {failure !== null && (
         <p className="field-error" id={`${id}-error`} role="alert">
           The worktree was not deleted:{" "}

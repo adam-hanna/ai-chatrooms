@@ -16,9 +16,14 @@ import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { checkSettings, ROOM_SETTING_FIELDS, sameDraft, settingsDraft } from "../roomSettings/form";
 import { GuardrailField } from "../roomSettings/GuardrailField";
+import { LateLine } from "../roomSettings/LateLine";
+import { pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
 import type { SettingsDraft } from "../wizard/draft";
 import { ChangedLine } from "./ChangedLine";
 import "./settings.css";
+
+/** The phone: why Back waits while the group saves. */
+export const ROOM_DEFAULTS_REASON = pageWriteReason("Saving the defaults for new rooms.");
 
 export type RoomDefaultsGroupProps = {
   defaults: RoomSettings;
@@ -34,6 +39,7 @@ export function RoomDefaultsGroup(props: RoomDefaultsGroupProps): JSX.Element {
   const [base, setBase] = useState<SettingsDraft>(current);
   const [checked, setChecked] = useState(false);
   const [busy, setBusy] = useState(false);
+  const write = usePageWrite(busy, ROOM_DEFAULTS_REASON);
   const [failure, setFailure] = useState<CoreError | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const dirty = !sameDraft(draft, base);
@@ -118,6 +124,7 @@ export function RoomDefaultsGroup(props: RoomDefaultsGroupProps): JSX.Element {
           </div>
         </fieldset>
       </form>
+      <LateLine late={write.late} />
       <div aria-live="polite">{status !== null && <p className="hint">{status}</p>}</div>
       {failure !== null && (
         <p className="field-error" role="alert">

@@ -14,6 +14,7 @@ import { errorKey, errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
 import type { MemberActivity } from "../../state/reducer";
 import { ABOUT_LABEL } from "../agentForm/validate";
+import { pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
 import { ContextActionsPart, ContextMeter, type MemberM3Calls } from "./ContextControls";
 import {
   canDeleteWorktree,
@@ -42,6 +43,9 @@ import type { WorktreeRead } from "./useWorktreeStatus";
 
 /** How long Retry stays busy after a reply with no error, when no new member value comes. */
 export const RETRY_WAIT_MS = 15_000;
+
+/** The phone: why Back waits while Retry runs. */
+export const RETRY_REASON = pageWriteReason("Retrying the agent.");
 
 export type MemberCardProps = {
   member: MemberView;
@@ -329,6 +333,8 @@ function MemberErrorPart(props: {
   //    comes back to the front) also gives a new value.
   const running = useRef(false);
   const [pending, setPending] = useState(false);
+  // The phone: the page of the card waits for the call, at most 30 s.
+  usePageWrite(pending, RETRY_REASON);
   const [waitingOn, setWaitingOn] = useState<MemberView | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   // The newest member value, for the end of a call that started with an older one.
@@ -459,6 +465,8 @@ function HoldRetry(props: {
   const id = useId();
   const running = useRef(false);
   const [pending, setPending] = useState(false);
+  // The phone: the page of the card waits for the call, at most 30 s.
+  usePageWrite(pending, RETRY_REASON);
   const [waitingOn, setWaitingOn] = useState<MemberView | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const latest = useRef(member);

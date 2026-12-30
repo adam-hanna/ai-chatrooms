@@ -10,7 +10,13 @@ import { type JSX, type RefObject, useId, useRef, useState } from "react";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningBadge";
+import { LateLine } from "./LateLine";
 import { Modal } from "./Modal";
+import { pageWriteReason, usePageWrite } from "./pageWrite";
+
+/** The phone: why Back waits while the switch changes. */
+export const FULL_AUTO_REASON = pageWriteReason("Changing Full auto for every agent.");
+
 import "./roomSettings.css";
 
 /** The label of the switch. */
@@ -71,6 +77,8 @@ export function FullAutoSwitch(props: FullAutoSwitchProps): JSX.Element {
   // The value of the switch when the user clicked it. `null`: no dialog.
   const [asking, setAsking] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
+  // The phone: the page and the dialog wait for the change, at most 30 s.
+  const write = usePageWrite(busy, FULL_AUTO_REASON);
   const [error, setError] = useState<CoreError | null>(null);
 
   async function change(on: boolean, expected: boolean): Promise<void> {
@@ -128,7 +136,8 @@ export function FullAutoSwitch(props: FullAutoSwitchProps): JSX.Element {
         <FullAutoConfirm
           agentNames={props.agentNames}
           timing={props.timing}
-          busy={busy}
+          busy={write.holding}
+          late={write.late}
           returnFocus={box}
           onConfirm={() => void change(true, asking)}
           onCancel={() => setAsking(null)}
@@ -146,6 +155,8 @@ export function FullAutoConfirm(props: {
   agentNames: readonly string[];
   timing?: string | undefined;
   busy: boolean;
+  /** The phone: the change runs after its time limit (`usePageWrite`). Cancel works, confirm does not. */
+  late?: boolean | undefined;
   returnFocus: RefObject<HTMLElement | null>;
   onConfirm: () => void;
   onCancel: () => void;
@@ -181,8 +192,14 @@ export function FullAutoConfirm(props: {
         <strong>Full auto:</strong> {FULL_AUTO_WARNING}
       </p>
       {props.timing !== undefined && <p className="hint">{props.timing}</p>}
+      <LateLine late={props.late === true} />
       <div className="room-actions-dialog-buttons">
-        <button type="button" className="primary" disabled={props.busy} onClick={props.onConfirm}>
+        <button
+          type="button"
+          className="primary"
+          disabled={props.busy || props.late === true}
+          onClick={props.onConfirm}
+        >
           {props.busy ? "Turning on…" : "Turn on Full auto"}
         </button>
         <button ref={cancel} type="button" disabled={props.busy} onClick={props.onCancel}>
