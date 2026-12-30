@@ -7,10 +7,10 @@ Each agent has a permission preset. The preset decides what the agent can do wit
 | Preset | Meaning |
 | --- | --- |
 | **Ask** | Every file edit and command asks you. On Codex a command asks less (below). |
-| **Edit in worktree** | The agent works freely inside its working directory and asks before anything outside it. This is the default preset. |
+| **Edit in worktree** | The agent edits files in its working directory with no request, and an edit outside it asks. Claude Code asks more often than Codex: it asks before most commands. On Codex a command runs in a sandbox with no request: the sandbox stops a write outside the working directory, but a command can read each file that your user account can read ([below](#reads)). This is the default preset. |
 | **Full auto** | Nothing asks. The agent runs with the safety checks of its CLI off. |
 
-The two CLIs keep these limits in different ways. The agent form shows one line for each preset that says what the chosen provider asks for:
+The two CLIs keep these limits in different ways. Under the preset select, the agent form shows the line of the selected preset for the chosen provider:
 
 | Preset | Claude Code | Codex |
 | --- | --- | --- |
@@ -23,7 +23,15 @@ More facts:
 - The default preset for a new agent is **Edit in worktree**. Change the default in Settings, "Defaults for new agents", and the preset of one agent in its form.
 - The moderator has no preset choice. It runs on Ask, and the app denies each of its requests. See [Moderated rooms](./moderated-rooms#what-the-moderator-can-and-cannot-do).
 - A change of the preset applies at the next turn of the agent.
-- On Codex, **Allow once** runs an accepted command with no sandbox. It can write outside the working directory. The approvals tray says so on each Codex command request.
+- On Codex, each command that you allow runs with no sandbox: **Allow once**, **Always allow for this agent**, and each later request that the rule allows. Such a command can write outside the working directory. The approvals tray says so on each Codex command request.
+
+### What an agent can read {#reads}
+
+The app sets no read limit for an agent, on each preset. Only the moderator has a read limit.
+
+- **Codex.** On Ask and on Edit in worktree, the sandbox stops writes, not reads. A command that only reads runs with no request, also for a file outside the working directory, for example in your home folder.
+- **Claude Code.** On Ask, a command that only reads, such as `ls`, ran with no request in a test. A read outside the working directory on Edit in worktree was not tested. Do not count on a request before such a read.
+- What an agent reads goes to the provider of its CLI as a part of the turn. See [What can leave your computer](../reference/data-and-privacy#what-can-leave).
 
 ### Allow rules in your Claude settings
 
@@ -59,7 +67,7 @@ The **Approvals** button in the top bar shows the count of open requests of all 
 | --- | --- | --- |
 | **Allow once** | A | Allows this request. |
 | **Always allow for this agent** | | Allows this request, and each later request of this agent with the same tool and the same input. |
-| **Deny…** | D | Denies the request. You can write a reason for the agent. The turn continues. |
+| **Deny…** | D, then Enter | **D** opens the reason field. You can write a reason for the agent. **Enter** denies the request. The turn continues. |
 
 Arrow keys move between the requests.
 
@@ -73,7 +81,9 @@ The app keeps each "Always allow" rule itself. Neither CLI keeps such a rule lon
 
 - A rule matches only the same tool with the same input. The rule does not compare the description that the agent writes, the time limit of a Bash command, or the reason that the agent gives for a command. Each other change asks again.
 - A rule for a command does not check the files that the command runs. If the agent changes them later, the same command runs the changed files with no request.
-- A request with no working directory gives a rule that also allows the same command in another folder.
+- On Claude Code, a rule for a command does not hold the folder: it also allows the same command in another folder. This is also true when the tray shows a working directory for the request.
+- On Codex, a rule for a command holds the working directory of the request.
+- On Codex, a command that a rule allows runs with no sandbox, as after **Allow once**.
 - The Edit dialog of an agent lists its rules. You can remove each rule there.
 - No rule applies to the moderator.
 

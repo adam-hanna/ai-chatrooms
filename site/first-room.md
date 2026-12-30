@@ -46,7 +46,7 @@ Click **Add agent** for each agent. The dialog has these fields:
 | About this agent | "Writes the code and the tests." The other agents see this text. |
 | Prompt | The agent gets this text after the protocol card and the brief. |
 | Permission preset | **Edit in worktree** (the default) |
-| Own worktree | On: the agent works on its own branch in its own folder. |
+| Own git worktree | On: the agent works on its own branch in its own folder. |
 
 Click **Add agent** in the dialog. Then add a second agent, for example `reviewer` with the role `reviewer`.
 
@@ -81,9 +81,9 @@ The composer is at the bottom of the room.
 
 - **Stop turn** on a card stops the running turn of that agent.
 - **Pause** stops all deliveries in the room. Running turns finish. **Resume** starts them again.
-- **Close** ends the session of each agent and makes the room read-only. **Reopen** resumes each session.
+- **Close** stops each agent and makes the room read-only. The session of each agent stays, and **Reopen** resumes it.
 
-The work of each agent is on its own branch in the repository, `aichatrooms/<room>/<member>`. Merge it as you merge any branch. The app does not merge for you.
+The work of each agent is on its own branch in the repository, for example `aichatrooms/todo-app-3f9a1c/impl`. **More** on the card of the agent shows the branch, and [Worktrees](./guide/rooms-agents-messages#worktrees) tells how the app names it. Merge it as you merge any branch. The app does not merge for you.
 
 ## Next steps
 

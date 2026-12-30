@@ -6,12 +6,12 @@
 # Frontend
 node_modules/
 dist/
+*.tsbuildinfo
+*.local
 
 # The documentation site (site/): the VitePress build and its cache
 /site/.vitepress/dist/
 /site/.vitepress/cache/
-*.tsbuildinfo
-*.local
 
 # Rust core (Cargo and Tauri build output)
 src-tauri/target/

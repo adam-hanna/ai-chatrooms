@@ -18,6 +18,12 @@ For a redirect and a refusal, the moderator must give a reason. The app then sen
 - In a room that is not closed, you can decide a waiting message yourself: **Deliver**, **Redirect…** or **Dismiss…**. For you, the reason is optional. The sender is told in each case.
 - When the moderator does not decide a message in time (the room setting "Time until a waiting message asks for you", 300 seconds by default), or in two of its turns, the message shows "Waiting for a decision" and asks for you. The moderator can still decide it.
 
+## When the moderator cannot run {#when-the-moderator-cannot-run}
+
+- While the moderator cannot run, no message between agents arrives. The line of each waiting message in the timeline says why, for example "Waiting for the moderator: it is starting.".
+- When the moderator has an error, is held or is stopped, the room view also shows a banner with the count of waiting messages. The banner does not show for a pause that you started: the room header shows the pause.
+- You can deliver each waiting message yourself.
+
 ## What the moderator can and cannot do
 
 - It starts in an empty folder of the app. It gets no worktree, and the app never trusts that folder, so no settings file of a repository loads for it.

@@ -146,4 +146,4 @@ gh attestation verify AI-Chatrooms_<version>_aarch64.dmg \
    - **Linux:** run `sudo apt remove ai-chatrooms`, or delete the AppImage file. Then delete its data folder.
 
    [Where the app keeps its data](./reference/data-and-privacy#data-folder) gives the data folder of each system.
-2. The worktrees of the agents stay in each repository that a room used, in `<repository>/.aichatrooms/worktrees/`, each with a branch `aichatrooms/<room>/<member>`. Merge or keep the work that you want first. Then, in that repository, remove each worktree with `git worktree remove <path>` and its branch with `git branch -D <branch>`, and delete the folder `.aichatrooms/`. Do not delete the repository itself.
+2. The worktrees of the agents stay in each repository that a room used, in `<repository>/.aichatrooms/worktrees/`, each with a branch `aichatrooms/<slug>/<member>` ([Worktrees](./guide/rooms-agents-messages#worktrees)). Merge or keep the work that you want first. Then, in that repository, remove each worktree with `git worktree remove <path>` and its branch with `git branch -D <branch>`, and delete the folder `.aichatrooms/`. Do not delete the repository itself.

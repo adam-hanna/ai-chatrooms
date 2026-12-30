@@ -1,12 +1,19 @@
 # Builds the documentation site in site/ and deploys it to GitHub Pages
 # (issue #498).
 #
-# - A pull request that changes site/ or this file builds the site. The build
-#   fails on a dead internal link (the VitePress default, `ignoreDeadLinks:
-#   false` in site/.vitepress/config.mts).
+# - A pull request that changes site/, this file, README.md or release.yml
+#   builds the site and checks its links. The build fails on a dead link to a
+#   page (the VitePress default, `ignoreDeadLinks: false` in
+#   site/.vitepress/config.mts). `docs:check` (site/scripts/check-links.mjs)
+#   fails on a dead anchor, also for each site URL in README.md and in the
+#   release notes of release.yml.
 # - A push to main builds the site and deploys it, so the site describes the
-#   latest release and not develop. `workflow_dispatch` deploys only when it
-#   runs on main.
+#   latest release.
+# - "Run workflow" (`workflow_dispatch`) deploys from main or from develop,
+#   and from no other ref: on another ref the job "Decide the deploy" fails.
+#   The owner deploys one time from develop to make the site live before the
+#   next release (the review of PR #539). The environment `github-pages` must
+#   allow the branch.
 #
 # The build job needs no setting of the repository: it does not call
 # actions/configure-pages, which fails while Pages is off. The deploy job
@@ -24,6 +31,8 @@ on:
     paths:
       - "site/**"
       - ".github/workflows/pages.yml"
+      - ".github/workflows/release.yml"
+      - "README.md"
   workflow_dispatch:
 
 permissions:
@@ -38,7 +47,30 @@ jobs:
     name: Build the site
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      deploy: ${{ steps.decide.outputs.deploy }}
     steps:
+      # Fails closed: only the exact text "true" lets the deploy job run.
+      - name: Decide the deploy
+        id: decide
+        env:
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+        run: |
+          deploy=false
+          if [ "$EVENT" = "push" ] && [ "$REF" = "refs/heads/main" ]; then
+            deploy=true
+          elif [ "$EVENT" = "workflow_dispatch" ]; then
+            if [ "$REF" = "refs/heads/main" ] || [ "$REF" = "refs/heads/develop" ]; then
+              deploy=true
+            else
+              echo "::error::Run workflow deploys only from main or develop, not from $REF."
+              exit 1
+            fi
+          fi
+          echo "deploy=$deploy" >> "$GITHUB_OUTPUT"
+          echo "Deploy: $deploy ($EVENT on $REF)"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -56,11 +88,14 @@ jobs:
       - name: Install the site dependencies
         run: pnpm --dir site install --frozen-lockfile
 
-      - name: Build the site (fails on a dead internal link)
+      - name: Build the site (fails on a dead link to a page)
         run: pnpm --dir site docs:build
 
+      - name: Check the anchors, and the site URLs of README.md and release.yml
+        run: pnpm --dir site docs:check
+
       - name: Upload the site for the deploy
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        if: steps.decide.outputs.deploy == 'true'
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: site/.vitepress/dist
@@ -68,7 +103,7 @@ jobs:
   deploy:
     name: Deploy to GitHub Pages
     needs: build
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: needs.build.outputs.deploy == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

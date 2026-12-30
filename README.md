@@ -15,11 +15,19 @@ The specification is `docs/PRD Agent Rooms — a desktop app for multi-agent cha
 
 Download the app from the [Releases](../../releases) page:
 
-- **macOS 15 or later on Apple silicon:** the DMG file. The app has an ad-hoc signature, so the first start needs **Open Anyway** in System Settings, Privacy & Security.
-- **Windows on x64 (preview):** the installer, with no signature. It needs Git for Windows.
-- **Linux on x64 (preview):** a Debian package and an AppImage. They need git.
+- **macOS 15 or later on Apple silicon:** the DMG file. The app has an ad-hoc signature, so the first start needs **Open Anyway** in System Settings, Privacy & Security ([The first start](https://adam-hanna.github.io/ai-chatrooms/install#first-start)).
+- **Windows on x64 (preview):** the installer, with no signature. See below.
+- **Linux on x64 (preview):** a Debian package and an AppImage. See below.
 
-You also need Claude Code or Codex (or both), installed and logged in with your subscription. [Install](https://adam-hanna.github.io/ai-chatrooms/install) on the documentation site gives each step, how to check a download, and how to remove the app.
+You also need Claude Code or Codex (or both), installed and logged in with your subscription. [Install](https://adam-hanna.github.io/ai-chatrooms/install) on the documentation site gives each step and how to remove the app. [Check a download](https://adam-hanna.github.io/ai-chatrooms/install#verify) tells how to check a file with `SHA256SUMS` and `gh attestation verify`.
+
+### Install on Windows (preview)
+
+The installer has no signature, so Windows shows a warning before it runs. It needs Windows on x64 and Git for Windows. The preview has fewer tests than the macOS release. [Windows (preview)](https://adam-hanna.github.io/ai-chatrooms/install#windows) gives each step and the limits.
+
+### Install on Linux (preview)
+
+Use the Debian package on Debian 12 or later and Ubuntu 22.04 or later, and the AppImage on other distributions with glibc 2.35 or later, on x64. Both need git. The preview did not run with a real CLI. [Linux (preview)](https://adam-hanna.github.io/ai-chatrooms/install#linux) gives each step and the limits.
 
 ## Privacy
 
@@ -69,10 +77,11 @@ The user documentation is in `site/`: a [VitePress](https://vitepress.dev/) site
 ```sh
 pnpm --dir site install
 pnpm --dir site docs:dev      # a local preview
-pnpm --dir site docs:build    # the build; a dead internal link fails it
+pnpm --dir site docs:build    # the build; a dead link to a page fails it
+pnpm --dir site docs:check    # after the build: a dead anchor fails it
 ```
 
-The workflow `.github/workflows/pages.yml` builds the site for each pull request that changes `site/`, and deploys it to GitHub Pages from `main`. Write each new text for users in `site/`, not in this README.
+The workflow `.github/workflows/pages.yml` builds the site and checks its links for each pull request that changes `site/`, `README.md` or `release.yml`, and deploys it to GitHub Pages from `main`. To check the anchors and the site URLs of this README and of the release notes, run `pnpm --dir site docs:check` after the build. Write each new text for users in `site/`, not in this README.
 
 ## License
 

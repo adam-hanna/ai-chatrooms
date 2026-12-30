@@ -30,7 +30,7 @@ The app warns when it was not tested with the version of a CLI. The CLI stays us
 
 ## Defaults for new agents {#agent-defaults}
 
-- **Permission preset**, **context policy**, **compaction threshold** and **worktree** of each new agent. The start values are Edit in worktree, Compact at 75%, and worktree on. When you set Full auto as the default, the page shows a warning.
+- **Permission preset**, **When the context is full: agents**, **When the context is full: the moderator**, **Threshold (percent)** and **Own git worktree** of each new agent. The start values are Edit in worktree, Compact for agents, Restart with handoff for the moderator, 75%, and Own git worktree on. When you set Full auto as the default, the page shows a warning.
 - **Provider, model and effort for each role preset** (for example "implementer"). When you choose that role in the agent form (New room or Add agent), the form sets each of these fields that you did not change in it, and one line under the model says what it set. A model that the provider no longer offers gives the default model of the provider. A provider that cannot run an agent now is not set.
 - **Moderator (each new room).** The first row sets the provider, the model and the effort of the moderator of each new room.
 
@@ -40,7 +40,7 @@ The preset and the worktree default do not apply to the moderator.
 
 The guardrails of a new room: the depth cap, the turns for each agent in one hour, the concurrent turns, the turn budget, the duplicate window, the time until a waiting message asks for you, the moderator turns in one hour and the waiting messages for each agent. [Guardrails](../guide/rooms-agents-messages#guardrails) tells what each one does.
 
-The New room wizard starts with these values, and you can change them for one room. Each count limit (all but the duplicate window and the time limit) has a **No limit** box: the field then shows "Unlimited", and that guardrail never stops the agents. With no limit, agents can use your subscription with no stop from that guardrail.
+The New room wizard starts with these values, and you can change them for one room. Each count limit (all but the duplicate window and the time limit) has a **No limit** box. See [Guardrails](../guide/rooms-agents-messages#guardrails).
 
 ## Notifications {#notifications}
 
@@ -52,10 +52,10 @@ Five toggles:
 - a room is quiet (off by default),
 - an agent now uses your API key.
 
-The app shows a notification only when its window is not in front, about 10 seconds after the event. A notification holds only the room name, the agent name and the kind. It never holds a message, a tool input, a path or a token.
+The app shows a notification only when its window is not in front, about 10 seconds after the event. A notification holds the room name, the agent name and the kind of the event, and for some kinds a count of messages or the name of a guardrail. It never holds a message, a tool input, a path or a token.
 
 **Send a test notification** sends one notification. If nothing shows, turn on notifications for the app in the notification settings of your system.
 
 ## Data {#data}
 
-The path and the size of the database, the log folder, and **Show in Finder** for each. **Export room** exports a room: see [Export a room](../guide/templates-export-delete#export).
+The path and the size of the database, the log folder, and **Show in Finder** for each (the label is the same on Windows and Linux). **Export room…** exports a room: see [Export a room](../guide/templates-export-delete#export).

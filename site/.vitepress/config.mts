@@ -13,7 +13,8 @@ export default defineConfig({
   description:
     'A desktop app: put several AI coding agents in a chat room, and let them hand work to one another.',
   // The site sends no request to another host: no web font, no analytics and
-  // no script of another service. The theme uses the fonts of the system.
+  // no script of another service. The default theme bundles its font (Inter)
+  // and loads it from this site.
   head: [['link', { rel: 'icon', type: 'image/png', href: `${BASE}images/icon.png` }]],
   cleanUrls: true,
   lastUpdated: false,

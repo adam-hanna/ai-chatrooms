@@ -229,12 +229,12 @@ The update work (#485, PR #501) has its own wave 0: its issue U1 owns `src-tauri
 - **Acceptance.** The PR has a table: the rule, the code, the test. No fault with a high rating is open.
 - **Depends on.** Waves 0 to 4. **Size M, high risk. Live: no.**
 
-### 5.2 The guide and the README
+### 5.2 The guide and the documentation site
 
 - **Goal.** A user can install, pair and understand the limits.
 - **Read first.** design-phone 9.5, 9.6, 13, 17 to 20, 21.4.
-- **Build.** `docs/phone.md`: how it works for a developer, the scripts, the owner steps with an empty result table, what is not verified. README: install on Android and iPhone (the text of design 20.2: the 7 days, the computer on the same Wi-Fi, Developer Mode, the signing tool, the Local Network question), pair, the texts of 19.3, the relays with the vendor sentence of 18, the notifications, what to do with a lost phone, the question of macOS after an update (9.5). `AGENTS.md`: the commands and the state. The pages for the documentation site of `v0.2.0`, when that site exists.
-- **Owns.** `docs/phone.md`, `README.md`, `AGENTS.md`, the PRD (the state only).
+- **Build.** `docs/phone.md`: how it works for a developer, the scripts, the owner steps with an empty result table, what is not verified. New pages of the documentation site (`site/`; the README keeps no text for users, PR #539): install on Android and iPhone (the text of design 20.2: the 7 days, the computer on the same Wi-Fi, Developer Mode, the signing tool, the Local Network question), pair, the texts of 19.3, the relays with the vendor sentence of 18, the notifications, what to do with a lost phone, the question of macOS after an update (9.5). `AGENTS.md`: the commands and the state. Add each new page to the sidebar in `site/.vitepress/config.mts`.
+- **Owns.** `docs/phone.md`, the new pages in `site/` and their sidebar lines, `README.md` (one link only), `AGENTS.md`, the PRD (the state only).
 - **Acceptance.** Each step of the guide was checked against the code. No sentence promises what section 24 lists as not verified.
 - **Depends on.** 4.1, 4.2. **Size S. Live: no.**
 

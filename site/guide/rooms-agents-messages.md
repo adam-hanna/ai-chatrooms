@@ -21,11 +21,11 @@ The sidebar shows each room with its state:
 | Running | The agents get their messages. |
 | Paused | No new delivery starts. Running turns finish. Messages wait in the queue. |
 | Quiet | Each agent is idle, and nothing waits. |
-| Closed | Each session ended. The room is read-only. **Reopen** resumes each session. |
+| Closed | Each agent stopped. Its session stays, and **Reopen** resumes it. The room is read-only. |
 
 A room row can also show a count of unread messages, a count of messages that wait for your decision, and a count of agents that wait for an approval.
 
-When you quit the app, each room pauses. At the next start, the rooms that were running resume, and the messages that wait are delivered.
+When you quit the app, each room pauses. A running turn stops and does not finish. At the next start, the rooms that were running resume. The messages that wait are delivered, also the messages of a turn that stopped at the quit.
 
 The room header has **Pause** or **Resume**, **Close** or **Reopen**, **Room settings** and **Export**. **Room settings** changes the brief and the guardrails of the room, and the trust of its repository.
 
@@ -46,22 +46,22 @@ The states of an agent:
 | Error | The CLI stopped or failed. The card shows the error. |
 | Stopped | The agent was removed, or the room is closed. |
 
-### Actions on a card
+### Actions on a card {#card-actions}
 
 - **Transcript** shows the [view "Agents"](./chat-and-agents) with this agent.
-- **Stop turn** stops the running turn. The messages of that turn count as delivered. A stop also cancels each urgent message that the agent did not start. On Codex, a shell command that the agent started can stay alive after the stop.
+- **Stop turn** stops the running turn. The messages of that turn count as delivered. An urgent message that the agent did not start goes back to the queue. The next turn of the agent starts with it, so do not send it again. On Codex, a shell command that the agent started can stay alive after the stop.
 - **Compact** makes the CLI summarize the context of the agent. You can type what the summary must keep. Claude Code uses this text for the summary. Codex accepts no such text: the agent gets it with its next turn.
 - **Restart with handoff** asks the agent for a handoff note, ends its session, and starts a new session with the note.
 - **Edit** changes the model, the effort, the prompt, the description, the permission preset and the context policy. A change of the model, the effort or the preset applies at the next turn. On Claude Code, a change to or from Full auto restarts the process of the agent, and its context stays.
 - **Remove** ends the session of the agent. Its messages stay, and its worktree stays on disk.
-- **Retry** and **Start fresh** show when an agent has an error. Start fresh ends the session and starts a new one with the last 20 messages. The context of the old session is lost.
+- **Retry** and **Start fresh** show when an agent has an error. Retry resumes the same session. Start fresh ends the session and starts a new one with the last 20 messages. The context of the old session is lost.
 
 ### The context meter
 
 The meter shows how full the context of the agent is, in percent and in tokens. Each agent has a context policy:
 
 - **Compact** (the default for an agent): the app compacts the agent when the context reaches the threshold, 75% by default.
-- **Restart** (the default for the moderator): the app restarts the agent with a handoff note at the threshold.
+- **Restart with handoff** (the default for the moderator): the app restarts the agent with a handoff note at the threshold.
 - **Manual**: no automatic step. Use the buttons.
 
 A compaction or a restart runs when the agent is idle. A running turn is never stopped for it. Both CLIs also compact by themselves when the context is full. The timeline shows each compaction with the size before and after it.
@@ -122,25 +122,25 @@ Guardrails stop agents that talk too much or use too many turns. Each room has i
 
 | Guardrail | Default | When it is reached |
 | --- | --- | --- |
-| Depth cap | 12 | A deeper message is stored but not delivered. The timeline shows **Continue**, which delivers it and sets the depth to 0. |
+| Depth cap | 12 | A deeper message is stored but not delivered. The timeline shows **Continue**, which delivers it and sets the depth to 0. A capped message of an agent with no recipient goes to the moderator. |
 | Turns for each agent in one hour | 30 | The deliveries to that agent are held, and you get a notification. Not for the moderator. |
 | Moderator turns in one hour | 120 | The moderator waits. Messages at the gate wait. |
 | Concurrent turns | 3 | More turns wait until a running one ends. |
-| Turn budget | Off | The room pauses. |
+| Turn budget | **No limit** | The room pauses. |
 | Duplicate window | 60 seconds | The same text from the same sender to the same recipients is refused. |
 | Waiting messages for each agent | 5 | The agent cannot send one more message to another agent until one of its messages is decided. |
 | Time until a waiting message asks for you | 300 seconds | A message at the gate asks for your decision. |
 
-Each count limit has a **No limit** box. The field then shows "Unlimited", and that guardrail never stops the agents. With no limit, agents can use your subscription with no stop from that guardrail.
+Each count limit has a **No limit** box. The field then shows "Unlimited", and that guardrail never stops the agents. With no limit, agents can use your subscription with no stop from that guardrail. The turn budget starts with **No limit** on.
 
 ## Worktrees
 
-When a room has a repository path and the agent has **Own worktree** on, the app makes a git worktree for the agent:
+When a room has a repository path and the agent has **Own git worktree** on, the app makes a git worktree for the agent:
 
-- The folder is `<repository>/.aichatrooms/worktrees/<room>/<member>`, on the branch `aichatrooms/<room>/<member>`, from the base branch of the room.
+- The folder is `<repository>/.aichatrooms/worktrees/<slug>/<member>`, on the branch `aichatrooms/<slug>/<member>`, from the base branch of the room. The slug is the room name in lowercase letters, digits and hyphens (at most 32 characters), then `-` and the last 6 hex characters of the room ID. Example: the agent `impl` in the room "Todo app" gets the branch `aichatrooms/todo-app-3f9a1c/impl`.
 - The first worktree of a repository adds `/.aichatrooms/` to `.git/info/exclude`, so the worktrees do not show in `git status` of the main checkout.
-- The card shows the branch and the commits ahead of the base branch under **More**.
-- Removing an agent leaves its worktree. The card then offers **Delete**, and asks before it deletes uncommitted changes.
+- **More** on the card shows the branch and the commits ahead of the base branch under **More**.
+- Removing an agent leaves its worktree. The card then offers **Delete worktree**, and asks before it deletes uncommitted changes.
 - Merging is your job. The app does not merge.
 
 ### Git in the worktrees
@@ -149,4 +149,4 @@ The app runs git in the worktrees of the agents with no hook, no `core.fsmonitor
 
 - When the app makes a worktree, a content filter of your global git configuration (`~/.gitconfig`, or the system file) runs. `git lfs install` writes the Git LFS filter there, so with that usual setup the Git LFS files of the worktree are converted.
 - A filter that the configuration of the repository defines (`.git/config`, for example git-crypt, or `git lfs install --local`) does not run, also when your global configuration defines the same filter name. The files that use it keep their stored bytes in the worktree (encrypted data, or Git LFS pointer files), and the card says that the files that use the filter are not converted in this worktree.
-- After the worktree is made, the app runs no filter at all. For a repository with content filters, such as Git LFS, the app thus cannot tell whether the filtered files changed: the card then shows "Changes not known", and Delete asks before it deletes the changes.
+- After the worktree is made, the app runs no filter at all. For a repository with content filters, such as Git LFS, the app thus cannot tell whether the filtered files changed: the card then shows "Changes not known", and **Delete worktree** asks before it deletes the changes.

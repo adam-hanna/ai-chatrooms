@@ -12,7 +12,7 @@ A template holds no message, no session and no transcript. When the repository p
 
 ## Export a room {#export}
 
-Use **Export** in the room header, or **Export room** in Settings, group "Data". Select Markdown or JSON. The app then opens a save panel, and you choose the file there. The app writes the file so that only your user account can read it (mode 0600). When the write fails, no partial file stays.
+Use **Export** in the room header, or **Export room…** in Settings, group "Data". Select Markdown or JSON, and click **Export…**. The app then opens a save panel, and you choose the file there. The app writes the file so that only your user account can read it (mode 0600; on Windows an access list for your account, the system account and the administrators group). When the write fails, no partial file stays.
 
 ::: warning
 **The export holds the full transcripts of the agents and the prompt of each agent: file contents, command output, paths and branch names. It also holds each message and the reason of each gate decision, also those that other agents could not read: a message that waits or that was refused, and a decision notice. It can hold secrets, for example keys in a file that an agent read. Check it before you share it.**

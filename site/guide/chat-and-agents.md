@@ -2,7 +2,7 @@
 
 The middle of a room has two views. The switch **Chat** and **Agents** above them selects one. The members panel, the approvals tray, the banners and the room controls show in both views.
 
-The app keeps your place in each view, the selected agent and the draft of the composer while the room is open.
+The app keeps your place in each view, the selected agent and the draft of the composer while you stay in the room. When you open another room, they start again.
 
 ## Chat
 
@@ -35,7 +35,7 @@ While Agents shows, no message of the chat becomes read. The button **Chat** sho
 
 Each text shows in full, with no click: the turn input, the text of the agent and of a subagent, each field of a tool input with its real line breaks, the tool result, an urgent message, a plan and an error. No text is cut. A very long block has a **Collapse** button, and it starts open. When the app has only a part of a text, the view says so, with the size of the missing part when the app knows it.
 
-Each text of an agent or a tool shows as plain text, never as Markdown of the app, with its hidden characters visible.
+The text of the agent and of a subagent shows as Markdown, as in the chat. Tool inputs, tool results, the thinking summary and errors show as plain text, with hidden characters visible.
 
 A tool result is stored up to 256 KiB. The view loads a long one by itself. When a result is longer, the view gives the size of the missing part. A turn of an earlier version keeps its shorter result.
 
@@ -47,7 +47,7 @@ The app asks each CLI for its summary of the thinking of the model. The view "Ag
 
 - A model of the provider writes this summary. Neither provider gives the full thinking of the model.
 - The summary is for you only. The moderator, the other agents, a handoff note and a message never get it.
-- A CLI that refuses the option still runs, with no thinking text. A turn with no summary shows nothing special.
+- When Claude Code refuses the option, the app starts it again with no option, and the agent runs with no thinking text. For Codex, a refusal was not tested. A turn with no summary shows nothing special.
 - An [export](./templates-export-delete#export) also holds the thinking summary.
 
 ## What the view cannot show
