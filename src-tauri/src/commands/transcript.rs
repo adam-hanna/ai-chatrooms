@@ -32,17 +32,21 @@ pub async fn read_transcript(
     member_id: MemberId,
     before_turn_id: Option<TurnId>,
     limit: Option<u32>,
+    result_preview_bytes: Option<u32>,
 ) -> Result<Vec<TranscriptTurn>, CommandError> {
     read_transcript_with(
         &*ready(&core, "read_transcript").await?,
         member_id,
         before_turn_id,
         limit,
+        result_preview_bytes,
     )
     .await
 }
 
 /// The body of [`read_transcript`]. At most [`TRANSCRIPT_PAGE_LIMIT`] turns.
+/// Phone issue 0.2 (`docs/design-phone.md`, section 6.5): each tool result
+/// has at most `result_preview_bytes` bytes ([`preview_bytes`]).
 ///
 /// # Errors
 ///
@@ -52,18 +56,22 @@ pub async fn read_transcript_with(
     member_id: MemberId,
     before_turn_id: Option<TurnId>,
     limit: Option<u32>,
+    result_preview_bytes: Option<u32>,
 ) -> Result<Vec<TranscriptTurn>, CommandError> {
     const COMMAND: &str = "read_transcript";
     tracing::debug!(command = COMMAND, member = %member_id, "command");
     let limit = limit
         .unwrap_or(TRANSCRIPT_PAGE_LIMIT)
         .clamp(1, TRANSCRIPT_PAGE_LIMIT);
+    let preview = preview_bytes(result_preview_bytes);
     // #459 (`docs/design-agent-view.md`, section 4.1): the page of
     // `Store::turns_from`, with `session_start`.
     let cursor = before_turn_id.map_or(TurnCursor::Newest, TurnCursor::Before);
     let turns = core
         .store()
-        .turns_map(&member_id, &cursor, limit, 0, None, transcript_event)
+        .turns_map(&member_id, &cursor, limit, 0, None, |row| {
+            transcript_event(row, preview)
+        })
         .await
         .map_err(|error| store_error(COMMAND, error))?;
     Ok(turns.into_iter().map(transcript_turn).collect())
@@ -76,16 +84,29 @@ pub async fn read_transcript_with(
 /// [`read_turn_row`] gives the whole result.
 pub const RESULT_PREVIEW_BYTES: usize = 16 * 1024;
 
-/// The view of one row for a page: a long tool result is cut to
-/// [`RESULT_PREVIEW_BYTES`]. The supervisor redacted the stored text, so the
-/// cut can only split the mark of a token, never a token.
-fn transcript_event(mut row: TurnEventRow) -> TranscriptEvent {
+/// Phone issue 0.2 (`docs/design-phone.md`, section 6.5): the bytes of a
+/// tool result in a page for the optional argument `resultPreviewBytes` of
+/// [`read_transcript`] and [`read_turn`]. No value gives
+/// [`RESULT_PREVIEW_BYTES`], the default of today; a larger value also gives
+/// it. The phone asks for 2 KiB.
+pub fn preview_bytes(result_preview_bytes: Option<u32>) -> usize {
+    result_preview_bytes.map_or(RESULT_PREVIEW_BYTES, |bytes| {
+        usize::try_from(bytes).map_or(RESULT_PREVIEW_BYTES, |bytes| {
+            bytes.min(RESULT_PREVIEW_BYTES)
+        })
+    })
+}
+
+/// The view of one row for a page: a long tool result is cut to `preview`
+/// bytes ([`preview_bytes`]). The supervisor redacted the stored text, so
+/// the cut can only split the mark of a token, never a token.
+fn transcript_event(mut row: TurnEventRow, preview: usize) -> TranscriptEvent {
     let mut cut_bytes = None;
     if row.kind == TurnEventKind::ToolResult
         && let Some(serde_json::Value::String(summary)) = row.payload.get_mut("summary")
-        && summary.len() > RESULT_PREVIEW_BYTES
+        && summary.len() > preview
     {
-        let mut end = RESULT_PREVIEW_BYTES;
+        let mut end = preview;
         while !summary.is_char_boundary(end) {
             end -= 1;
         }
@@ -272,12 +293,14 @@ pub async fn read_turn(
     member_id: MemberId,
     turn_id: TurnId,
     after_idx: Option<u32>,
+    result_preview_bytes: Option<u32>,
 ) -> Result<TranscriptTurn, CommandError> {
     read_turn_with(
         &*ready(&core, "read_turn").await?,
         member_id,
         turn_id,
         after_idx,
+        result_preview_bytes,
     )
     .await
 }
@@ -317,7 +340,8 @@ pub async fn send_open_part_with(core: &Core, member_id: MemberId) -> Result<(),
 /// supervisor did not write yet.
 pub const NO_SUCH_TURN: &str = "this turn is not a turn of this agent";
 
-/// The body of [`read_turn`].
+/// The body of [`read_turn`]. Phone issue 0.2: each tool result has at most
+/// `result_preview_bytes` bytes ([`preview_bytes`]).
 ///
 /// # Errors
 ///
@@ -328,6 +352,7 @@ pub async fn read_turn_with(
     member_id: MemberId,
     turn_id: TurnId,
     after_idx: Option<u32>,
+    result_preview_bytes: Option<u32>,
 ) -> Result<TranscriptTurn, CommandError> {
     const COMMAND: &str = "read_turn";
     tracing::debug!(command = COMMAND, member = %member_id, turn = %turn_id, "command");
@@ -348,7 +373,7 @@ pub async fn read_turn_with(
             1,
             from_idx,
             to_idx,
-            transcript_event,
+            |row| transcript_event(row, preview_bytes(result_preview_bytes)),
         )
         .await
         .map_err(|error| match error {
@@ -363,4 +388,53 @@ pub async fn read_turn_with(
         .next()
         .map(transcript_turn)
         .ok_or_else(|| CommandError::new(ErrorKind::Invalid, NO_SUCH_TURN))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result_row(summary: &str) -> TurnEventRow {
+        TurnEventRow {
+            turn: TurnId::from("t1"),
+            idx: 3,
+            kind: TurnEventKind::ToolResult,
+            payload: serde_json::json!({ "summary": summary }),
+        }
+    }
+
+    #[test]
+    fn the_preview_is_16_kib_by_default_and_never_more() {
+        assert_eq!(preview_bytes(None), RESULT_PREVIEW_BYTES);
+        assert_eq!(preview_bytes(Some(2048)), 2048);
+        assert_eq!(preview_bytes(Some(0)), 0);
+        assert_eq!(preview_bytes(Some(u32::MAX)), RESULT_PREVIEW_BYTES);
+    }
+
+    #[test]
+    fn a_tool_result_is_cut_to_the_preview_and_says_the_missing_bytes() {
+        let long = "x".repeat(5000);
+        let cut = transcript_event(result_row(&long), preview_bytes(Some(2048)));
+        assert_eq!(cut.cut_bytes, Some(5000 - 2048));
+        let payload: serde_json::Value = serde_json::from_str(&cut.payload).unwrap();
+        let summary = payload["summary"].as_str().unwrap();
+        assert!(summary.starts_with(&"x".repeat(2048)));
+        assert!(summary.ends_with("\n[2952 more bytes]"), "{summary}");
+
+        // The default of today keeps a result of 5000 bytes whole.
+        let whole = transcript_event(result_row(&long), preview_bytes(None));
+        assert_eq!(whole.cut_bytes, None);
+        let payload: serde_json::Value = serde_json::from_str(&whole.payload).unwrap();
+        assert_eq!(payload["summary"].as_str().unwrap(), long);
+    }
+
+    #[test]
+    fn the_cut_keeps_a_whole_character() {
+        // Each "é" has 2 bytes: a preview of 3 bytes keeps one of them.
+        let text = "é".repeat(10);
+        let cut = transcript_event(result_row(&text), 3);
+        assert_eq!(cut.cut_bytes, Some(18));
+        let payload: serde_json::Value = serde_json::from_str(&cut.payload).unwrap();
+        assert!(payload["summary"].as_str().unwrap().starts_with("é\n["));
+    }
 }

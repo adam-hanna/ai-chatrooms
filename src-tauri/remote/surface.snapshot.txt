@@ -32,7 +32,9 @@ binding.ContextTrigger.ts e78f4e8c07e9942125a64c3e760bea8ebd3c50dc50cc50464bddc8
 binding.ControlKind.ts f713b636f032a71327eb6c931e7d1d865eabc2d5538ff757ecf13f362fb887da
 binding.CoreResync.ts a6ac0970b007fd277301fab38d2983df81a2628db0c4204edb9500cdc8e6d18e
 binding.CredentialState.ts 2c8bf2b51d80b38c177f6076ca5530f4896487582d70b20438359c6791253afc
+binding.DataChanged.ts 9ed8c257889179a412f87834fe86f757dd23de0b723ce26fa7804504cb8d3cf6
 binding.DataInfo.ts 85f7feba71d28d883963edb07d9c9ffb8d132b779d5010e621b5455d103583fb
+binding.DataPart.ts 7135ee1bade6f4cf885fc23b211d04f8ad800f443279ee2c0e96bf1ca4fd4ffe
 binding.DatabaseCopy.ts 6b0943784e1740fd294cf49fa07609789a3cef96fa87e1d527e1dd30094f1bb8
 binding.DecisionAction.ts 3d373f74c78c53486f31dc9423dee60a2f1b0e7e72c6e9b2e7f7f435ccd43136
 binding.DecisionDraft.ts 2f10f8c5f98a53c6297ad1720982fd3d345909841f72bad5ff16170f29495a26
@@ -40,6 +42,9 @@ binding.Effort.ts f367227a63e876b356af3cb5b0ed99e1f33d6c9b54fbf8cda6b65f31af8637
 binding.ErrorKind.ts acc1a67aa9ab9841fbff89cca09786615d6fc55698ba7c48f2486d739e406884
 binding.ExportFormat.ts e5917a814f233597462efa2a1051f72776c8243c87380f2404cc66b9d0990e48
 binding.ExportReceipt.ts 1f41d4b3df3270399844917e7b0a0c91e14af9258bec17c4d7f5cbaf771845c5
+binding.FolderItem.ts 7ebf9e1a5a69599cb1891144dd752328231db61a5fd2669204b56d025d7f337d
+binding.FolderPage.ts 8018ded6f917ba36c0462db6bd33f9c2ef97ee8a83a08c300acbbc66ac5af7eb
+binding.FolderQuery.ts 0ec4a3961af4401b60f47536564a2cf574b67b51be797fdb5159967b90d3578b
 binding.Hold.ts 0a20b40eaddecddedb1a8fbdd56946c3a9a56b1ddde5ebaef6113a273c29ec2a
 binding.HoldReason.ts 94ef4b185b796c97490da7fca64e8877d57e987646805a0df61d086d7a91d5c2
 binding.InstallResult.ts 0682fe6654cdbe8feca8c199f0be8df5eb6d386bc2550ad6e1cceedd4f0b8b8f
@@ -78,6 +83,7 @@ binding.ProviderStatus.ts 270a8ec85d7f072ff876442805f297fca8abe3bc034aba59ed2714
 binding.ProviderTexts.ts b520252fbcfeee4b1730908f2ed1d491a88afc48f41ff8a07c3961e5f3dee71d
 binding.QueuedContext.ts cc7a6d2c8e067319edfe5befbd556b4cd1b02fbd62ad92c8f0c84d76a9deb772
 binding.Reason.ts f49d63085a31931d3d799de88f023c2a309cdd93b7012be0770fcdb6e02e185d
+binding.RemoteAccessChange.ts 9c737587a68e9f058ff0579397265f7b9d1b47c07a11c04f46ac084aac1d3411
 binding.RemoteAccessView.ts f5d443568d3b7bcc000f024bd6f407afb7edf0b228aa5c5be77602fa015fdb93
 binding.RemoteState.ts b77b384b9463112849b2db9879e1e333597a296cc603de56f88e16e98342f04e
 binding.RepoInfo.ts 36bf98b04657f2253e6505b8f220f5a79676d91766ea59c57aa7f40d340af809
@@ -128,6 +134,8 @@ command.add_member phone change confirm=when
 command.answer_approval phone change confirm=when
 command.answer_close phone change confirm=never
 command.app_info phone read confirm=never
+command.begin_pairing desktop_only change confirm=never
+command.cancel_pairing desktop_only change confirm=never
 command.cancel_update desktop_only change confirm=never
 command.check_for_update desktop_only change confirm=never
 command.choose_cli_path desktop_only change confirm=never
@@ -151,6 +159,7 @@ command.get_data_info phone read confirm=never
 command.get_member_settings phone read confirm=never
 command.get_notification_settings phone read confirm=never
 command.get_provider_settings phone read confirm=never
+command.get_remote_access desktop_only read confirm=never
 command.get_repo_trust phone read confirm=never
 command.get_room phone read confirm=never
 command.get_room_defaults phone read confirm=never
@@ -159,6 +168,7 @@ command.get_update_status desktop_only read confirm=never
 command.inspect_repo phone read confirm=never
 command.list_approval_rules phone read confirm=never
 command.list_approvals phone read confirm=never
+command.list_folders phone read confirm=never
 command.list_models phone read confirm=never
 command.list_providers phone read confirm=never
 command.list_rooms phone read confirm=never
@@ -177,6 +187,7 @@ command.restart_member phone change confirm=never
 command.retry_member phone change confirm=never
 command.reveal_data_dir desktop_only read confirm=never
 command.revoke_approval_rule phone change confirm=never
+command.revoke_phone desktop_only change confirm=never
 command.room_template phone read confirm=never
 command.save_template phone change confirm=never
 command.send_open_part phone read confirm=never
@@ -186,6 +197,7 @@ command.set_api_key_fallback phone change confirm=when
 command.set_moderator phone change confirm=never
 command.set_notification_settings phone change confirm=never
 command.set_provider_settings phone change confirm=when
+command.set_remote_access desktop_only change confirm=never
 command.set_repo_trust phone change confirm=when
 command.set_room_defaults phone change confirm=never
 command.set_room_full_auto phone change confirm=when
@@ -200,10 +212,12 @@ command.worktree_status phone read confirm=never
 event.approval://changed forward
 event.core://ready desktop_only
 event.core://resync forward
+event.data://changed forward
 event.member://activity forward_for_open_room
 event.member://changed forward
 event.message://appended forward
 event.providers://changed forward
+event.remote://changed desktop_only
 event.room://changed forward
 event.room://deleted forward
 event.room://event forward

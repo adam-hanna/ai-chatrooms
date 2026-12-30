@@ -16,6 +16,7 @@ use tauri::State;
 
 use super::support::{ready, store_error};
 use crate::error::{CommandError, ErrorKind};
+use crate::events::DataPart;
 use crate::model::NotificationSettings;
 use crate::notify::NotifyError;
 use crate::state::{Core, CoreState};
@@ -77,7 +78,9 @@ pub async fn set_notification_settings_with(
     core.store()
         .set_notification_settings(&settings)
         .await
-        .map_err(|error| store_error(COMMAND, error))
+        .map_err(|error| store_error(COMMAND, error))?;
+    core.data_changed(DataPart::Notifications);
+    Ok(())
 }
 
 /// Sends one test notification, also when the window has the focus
