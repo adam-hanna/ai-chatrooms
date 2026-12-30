@@ -22,6 +22,8 @@ failOnConsoleErrors();
 function viewOf(state: RemoteState): RemoteAccessView {
   return {
     state,
+    checked: true,
+    systemWarning: null,
     startAtLogin: false,
     stayAwake: "while_agents_work",
     ownRelay: null,
@@ -123,6 +125,17 @@ describe("useRemoteOn", () => {
     await fake.emit({ kind: "off" });
     expect(result.current).toBe(false);
     await act(async () => late.resolve(viewOf({ kind: "on" })));
+    expect(result.current).toBe(false);
+  });
+
+  test("a later failed read keeps the last value off too (issue #598)", async () => {
+    const fake = fakeSource({ kind: "off" });
+    const { result } = renderHook(() => useRemoteOn(true, fake.source));
+    await act(async () => undefined);
+    expect(result.current).toBe(false);
+    fake.source.read.mockRejectedValueOnce(new CoreError("internal", "no answer"));
+    await fake.emit({ kind: "on" });
+    expect(fake.source.read).toHaveBeenCalledTimes(2);
     expect(result.current).toBe(false);
   });
 

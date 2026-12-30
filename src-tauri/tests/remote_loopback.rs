@@ -544,17 +544,47 @@ async fn a_second_connection_replaces_the_first_and_a_new_phone_is_told_to_the_o
     let notice = guard("the notice of a new phone", async {
         loop {
             if let Push::Notice {
-                kind, member_name, ..
+                kind,
+                room_id,
+                member_name,
+                ..
             } = next_push(&mut events).await
             {
-                return (kind, member_name);
+                return (kind, room_id, member_name);
+            }
+        }
+    })
+    .await;
+    // A notice of the computer has no room ID (issue #599).
+    assert_eq!(
+        notice,
+        (NEW_PHONE_NOTICE.to_owned(), None, Some("Tablet".to_owned()))
+    );
+    // A notice of a room has the ID of the room, so that the phone decides
+    // "this room is in front" by the ID, not by the name.
+    rig.service
+        .phone_notice("approval", "room-7", "Billing", Some("impl"), 1);
+    let notice = guard("the notice of a room", async {
+        loop {
+            if let Push::Notice {
+                kind,
+                room_id,
+                room_name,
+                ..
+            } = next_push(&mut events).await
+            {
+                return (kind, room_id, room_name);
             }
         }
     })
     .await;
     assert_eq!(
         notice,
-        (NEW_PHONE_NOTICE.to_owned(), Some("Tablet".to_owned()))
+        (
+            "approval".to_owned(),
+            Some("room-7".to_owned()),
+            "Billing".to_owned()
+        )
     );
     // The same phone again: the older connection closes with `Replaced`.
     let again = rig.raw(&first).await;
@@ -995,6 +1025,294 @@ async fn the_calls_of_one_phone_hold_at_most_their_byte_budget() {
     rig.stop().await;
 }
 
+/// Issue #599 (review of PR #600, P3 2): a small call (a Stop, a Deny) does
+/// not wait behind a large call of the same phone. With the budget taken
+/// and a large call that waits for it, a small read still gets its answer
+/// at once, from the reserve of the small calls. The reserve is bounded: a
+/// call one byte over the size of a small call waits for the main budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_small_call_does_not_wait_behind_a_large_call_of_the_same_phone() {
+    let (hook, permits, waiting) = gate("post_message");
+    let rig = Rig::start(Options {
+        hook: Some(hook),
+        ..Options::default()
+    })
+    .await;
+    let (room, _) = rig
+        .room("reserve", &[("a", PermissionPreset::Ask, "p")])
+        .await;
+    let phone = rig.add_phone("Pixel").await;
+    let half = bridge::CALL_BYTES_BUDGET / 2;
+    let raw = rig.raw(&phone).await;
+    // Two changes of half the budget each take the whole budget.
+    for n in 0..2 {
+        let change = call_of(
+            "post_message",
+            json!({
+                "roomId": room.as_str(),
+                "draft": { "to": ["a"], "body": format!("large {n}"), "kind": null,
+                           "replyTo": null, "urgent": false },
+            }),
+        );
+        let (mut send, _recv) = raw.connection().open_bi().await.unwrap();
+        send.write_all(&padded(&change, half)).await.unwrap();
+        send.finish().unwrap();
+    }
+    until("both bodies wait", || waiting.load(Ordering::SeqCst) == 2).await;
+    assert_eq!(rig.service.free_call_bytes(&phone.public), Some(0));
+    // A large read waits for the budget.
+    let (mut large_send, mut large_recv) = raw.connection().open_bi().await.unwrap();
+    let large = tokio::spawn(async move {
+        large_send
+            .write_all(&padded(&call_of("list_rooms", Value::Null), half))
+            .await
+            .unwrap();
+        large_send.finish().unwrap();
+        large_send
+    });
+    // A call one byte over the size of a small call waits too.
+    let (mut over_send, mut over_recv) = raw.connection().open_bi().await.unwrap();
+    over_send
+        .write_all(&padded(
+            &call_of("list_rooms", Value::Null),
+            bridge::SMALL_CALL_MAX + 1,
+        ))
+        .await
+        .unwrap();
+    over_send.finish().unwrap();
+    // A small read of the largest small size gets its answer at once.
+    let (mut send, mut recv) = raw.connection().open_bi().await.unwrap();
+    send.write_all(&padded(
+        &call_of("list_rooms", Value::Null),
+        bridge::SMALL_CALL_MAX,
+    ))
+    .await
+    .unwrap();
+    send.finish().unwrap();
+    done(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wire::read_frame::<Reply, _>(&mut recv, REPLY_FRAME_MAX),
+        )
+        .await
+        .expect("a small call waited behind a large call"),
+    );
+    assert_eq!(rig.service.free_call_bytes(&phone.public), Some(0));
+    for (name, recv) in [("large", &mut large_recv), ("over", &mut over_recv)] {
+        let early = tokio::time::timeout(
+            Duration::from_millis(500),
+            wire::read_frame::<Reply, _>(recv, REPLY_FRAME_MAX),
+        )
+        .await;
+        assert!(early.is_err(), "the {name} call did not wait: {early:?}");
+    }
+    // The bodies end: the waiting calls get their bytes and their answers.
+    permits.add_permits(2);
+    done(
+        guard(
+            "the large read",
+            wire::read_frame::<Reply, _>(&mut large_recv, REPLY_FRAME_MAX),
+        )
+        .await,
+    );
+    done(
+        guard(
+            "the read over the small size",
+            wire::read_frame::<Reply, _>(&mut over_recv, REPLY_FRAME_MAX),
+        )
+        .await,
+    );
+    drop(guard("the large write", large).await.unwrap());
+    raw.close().await;
+    rig.stop().await;
+}
+
+/// A gate for each command of `commands`: the body of each call of that
+/// command waits for a permit of its own semaphore. The counters count the
+/// bodies that came to their gate.
+fn gates(commands: &'static [&'static str]) -> (Hook, Vec<Arc<Semaphore>>, Vec<Arc<AtomicUsize>>) {
+    let permits: Vec<_> = commands
+        .iter()
+        .map(|_| Arc::new(Semaphore::new(0)))
+        .collect();
+    let waiting: Vec<_> = commands
+        .iter()
+        .map(|_| Arc::new(AtomicUsize::new(0)))
+        .collect();
+    let hook: Hook = {
+        let permits = permits.clone();
+        let waiting = waiting.clone();
+        Arc::new(move |step, name| {
+            let at = commands.iter().position(|command| *command == name);
+            let gate = at
+                .filter(|_| step == Step::BeforeBody)
+                .map(|at| (Arc::clone(&permits[at]), Arc::clone(&waiting[at])));
+            Box::pin(async move {
+                if let Some((permits, waiting)) = gate {
+                    waiting.fetch_add(1, Ordering::SeqCst);
+                    permits.acquire().await.unwrap().forget();
+                }
+            })
+        })
+    };
+    (hook, permits, waiting)
+}
+
+/// Review of PR #622 (P2-1): the reserve of the small calls is bounded, and
+/// a small call takes the main budget first. With the main budget taken by
+/// two gated changes and the reserve taken by four gated small reads, the
+/// next small read waits. It goes on when a read of the reserve ends, and
+/// also when a change ends and gives its bytes back to the main budget.
+/// With the main budget free, a small call takes its bytes from it, not
+/// from the reserve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_reserve_of_the_small_calls_is_bounded_and_the_main_budget_comes_first() {
+    const LARGE: usize = 0;
+    const SMALL: usize = 1;
+    let (hook, permits, waiting) = gates(&["post_message", "list_templates"]);
+    let rig = Rig::start(Options {
+        hook: Some(hook),
+        ..Options::default()
+    })
+    .await;
+    let (room, _) = rig
+        .room("reserve", &[("a", PermissionPreset::Ask, "p")])
+        .await;
+    let phone = rig.add_phone("Pixel").await;
+    let raw = rig.raw(&phone).await;
+    let half = bridge::CALL_BYTES_BUDGET / 2;
+    let mut held = Vec::new();
+    let send_frame = async |frame: Vec<u8>| {
+        let (mut send, recv) = raw.connection().open_bi().await.unwrap();
+        send.write_all(&frame).await.unwrap();
+        send.finish().unwrap();
+        recv
+    };
+    let small = |command: &str| padded(&call_of(command, Value::Null), bridge::SMALL_CALL_MAX);
+    // Two changes of half the budget each take the whole main budget.
+    for n in 0..2 {
+        let change = call_of(
+            "post_message",
+            json!({
+                "roomId": room.as_str(),
+                "draft": { "to": ["a"], "body": format!("large {n}"), "kind": null,
+                           "replyTo": null, "urgent": false },
+            }),
+        );
+        held.push(send_frame(padded(&change, half)).await);
+    }
+    until("both changes wait", || {
+        waiting[LARGE].load(Ordering::SeqCst) == 2
+    })
+    .await;
+    assert_eq!(rig.service.free_call_bytes(&phone.public), Some(0));
+    // Four small reads take the whole reserve.
+    let in_reserve = bridge::CALL_RESERVE_BYTES / bridge::SMALL_CALL_MAX;
+    assert_eq!(in_reserve, 4);
+    for _ in 0..in_reserve {
+        held.push(send_frame(small("list_templates")).await);
+    }
+    until("the small reads wait", || {
+        waiting[SMALL].load(Ordering::SeqCst) == in_reserve
+    })
+    .await;
+    assert_eq!(rig.service.free_reserve_bytes(&phone.public), Some(0));
+    assert_eq!(rig.service.free_call_bytes(&phone.public), Some(0));
+    // The next small read waits: the reserve has a limit.
+    let mut next = send_frame(small("list_rooms")).await;
+    let early = tokio::time::timeout(
+        Duration::from_millis(500),
+        wire::read_frame::<Reply, _>(&mut next, REPLY_FRAME_MAX),
+    )
+    .await;
+    assert!(early.is_err(), "a small call passed the reserve: {early:?}");
+    // A read of the reserve ends: the waiting read gets its bytes.
+    permits[SMALL].add_permits(1);
+    done(
+        guard(
+            "the read after a read of the reserve",
+            wire::read_frame::<Reply, _>(&mut next, REPLY_FRAME_MAX),
+        )
+        .await,
+    );
+    // The reserve is full again. A change ends: the waiting read takes the
+    // bytes of the main budget, and does not wait for the reserve.
+    held.push(send_frame(small("list_templates")).await);
+    until("the reserve is full again", || {
+        rig.service.free_reserve_bytes(&phone.public) == Some(0)
+    })
+    .await;
+    let mut next = send_frame(small("list_rooms")).await;
+    let early = tokio::time::timeout(
+        Duration::from_millis(500),
+        wire::read_frame::<Reply, _>(&mut next, REPLY_FRAME_MAX),
+    )
+    .await;
+    assert!(early.is_err(), "a small call passed the reserve: {early:?}");
+    permits[LARGE].add_permits(1);
+    done(
+        guard(
+            "the read after a change",
+            wire::read_frame::<Reply, _>(&mut next, REPLY_FRAME_MAX),
+        )
+        .await,
+    );
+    assert_eq!(
+        rig.service.free_reserve_bytes(&phone.public),
+        Some(0),
+        "the read took the reserve"
+    );
+    // Each call ends: each byte comes back.
+    permits[LARGE].add_permits(1);
+    permits[SMALL].add_permits(in_reserve);
+    until("each byte comes back", || {
+        rig.service.free_call_bytes(&phone.public) == Some(bridge::CALL_BYTES_BUDGET)
+            && rig.service.free_reserve_bytes(&phone.public) == Some(bridge::CALL_RESERVE_BYTES)
+    })
+    .await;
+    for mut recv in held {
+        done(
+            guard(
+                "each answer",
+                wire::read_frame::<Reply, _>(&mut recv, REPLY_FRAME_MAX),
+            )
+            .await,
+        );
+    }
+    // With the main budget free, a small call takes its bytes from it, not
+    // from the reserve. Eight times, so that a wait with no order between
+    // the two (a random choice) fails this test nearly always.
+    for n in 1..=8 {
+        let mut recv = send_frame(small("list_templates")).await;
+        until("the read waits", || {
+            waiting[SMALL].load(Ordering::SeqCst) == in_reserve + 1 + n
+        })
+        .await;
+        assert_eq!(
+            rig.service.free_call_bytes(&phone.public),
+            Some(bridge::CALL_BYTES_BUDGET - bridge::SMALL_CALL_MAX)
+        );
+        assert_eq!(
+            rig.service.free_reserve_bytes(&phone.public),
+            Some(bridge::CALL_RESERVE_BYTES)
+        );
+        permits[SMALL].add_permits(1);
+        done(
+            guard(
+                "the read",
+                wire::read_frame::<Reply, _>(&mut recv, REPLY_FRAME_MAX),
+            )
+            .await,
+        );
+        until("its bytes come back", || {
+            rig.service.free_call_bytes(&phone.public) == Some(bridge::CALL_BYTES_BUDGET)
+        })
+        .await;
+    }
+    raw.close().await;
+    rig.stop().await;
+}
+
 /// Holds the lock of the changes with a "Reset" whose panel waits, so that
 /// a removal from a phone passes its limit of 5 s. Release it with
 /// `rig.os.release(Answer::DoNotAllow)`.
@@ -1120,6 +1438,7 @@ async fn an_unpair_past_its_limit_stays_open_until_the_removal_ends() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_connection_during_a_failed_unpair_replaces_the_first() {
     use ai_chatrooms::remote::notices::Answer;
+    use ai_chatrooms::remote::phones::{NOT_REMOVED_NOTICE, REMOVAL_PENDING_NOTICE};
     use std::os::unix::fs::PermissionsExt;
     let rig = Rig::start(Options::default()).await;
     let a = rig.add_phone("Alpha").await;
@@ -1129,12 +1448,21 @@ async fn a_second_connection_during_a_failed_unpair_replaces_the_first() {
     // Wait until the unpair took the live entry of the first connection.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let second = rig.raw(&a).await;
+    let mut events = with_events(&rig, &second).await;
+    // The unpair passes its limit while the second connection is live.
+    let at_limit = notices_in(&mut events, Duration::from_secs(7)).await;
+    assert_eq!(at_limit, [REMOVAL_PENDING_NOTICE]);
     // The removal fails: the data folder is read-only.
     std::fs::set_permissions(&rig.data, std::fs::Permissions::from_mode(0o500)).unwrap();
     rig.os.release(Answer::DoNotAllow);
     guard("the reset", reset).await.unwrap();
+    // Issue #599 (review of PR #600, P3 3): the result of the removal still
+    // reaches the phone, on its second connection. The folder stays
+    // read-only until then, so the removal really fails.
+    let result = notices_in(&mut events, Duration::from_secs(3)).await;
     let code = first.link.closed_code(remote_rig::WAIT).await;
     std::fs::set_permissions(&rig.data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(result, [NOT_REMOVED_NOTICE]);
     assert_eq!(code, Some(u64::from(CloseCode::Replaced.code())));
     assert!(rig.service.view().phones.iter().any(|p| p.name == "Alpha"));
     done(second.call(&call_of("list_rooms", json!({}))).await);

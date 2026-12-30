@@ -78,3 +78,5 @@ The app contains code of other projects: the Rust crates of the program and the 
 - **macOS:** `AI Chatrooms.app/Contents/Resources/THIRD-PARTY-NOTICES.txt`.
 - **Windows:** in the install folder, next to the app.
 - **Linux:** `/usr/lib/AI Chatrooms/THIRD-PARTY-NOTICES.txt` for the Debian package, and the same path inside the AppImage.
+
+The AppImage also holds files of the system that built it (Ubuntu 22.04), for example the libraries of WebKitGTK, GTK and GLib. It holds the copyright file of each of these Ubuntu packages in `usr/share/doc/<package>/copyright`. Each licence text that a copyright file names in `/usr/share/common-licenses` (for example the GPL and the LGPL) is at the same path in the AppImage. Its notices thus have one more section: for each package, its version, its files, where the source of that exact version is, and the path of its copyright file in the AppImage. The section also names the tools that make the AppImage, with their licence texts, and repeats the texts of `usr/share/common-licenses`. The Debian package uses the libraries of your system, so its notices do not have this section.

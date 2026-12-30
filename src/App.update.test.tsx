@@ -26,6 +26,8 @@ let remoteState: RemoteState = { kind: "off" };
 function remoteView(): RemoteAccessView {
   return {
     state: remoteState,
+    checked: true,
+    systemWarning: null,
     startAtLogin: false,
     stayAwake: "while_agents_work",
     ownRelay: null,

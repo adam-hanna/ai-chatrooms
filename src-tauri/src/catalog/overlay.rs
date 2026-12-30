@@ -300,6 +300,7 @@ mod tests {
             fallback_models: models,
             texts: ProviderTexts::default(),
             moderator_default: None,
+            remote_note: None,
         };
         Catalog::from_entries(BTreeMap::from([
             (

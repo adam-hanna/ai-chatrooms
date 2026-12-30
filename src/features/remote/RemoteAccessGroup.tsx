@@ -43,9 +43,9 @@ import {
   endedText,
   failedText,
   IN_EFFECT_START,
+  LOOKUP_TEXT,
   NOT_CONFIRMED_TEXT,
   networkText,
-  OTHER_SYSTEM_TEXT,
   OWN_RELAY_TEXT,
   PASSWORD_TEXT,
   previewText,
@@ -57,6 +57,7 @@ import {
   STARTING_TEXT,
   STAY_AWAKE_LABELS,
   STAY_AWAKE_TEXT,
+  stateSentence,
   stateText,
   switchTexts,
   TURN_OFF_TEXT,
@@ -400,10 +401,8 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
   const switchInactive = switchedOn ? turningOff : isBusy;
   const network = networkText(system);
   // The stored values of these two are known only after the check of the
-  // file: in `on`, and in `failed` because of the own relay (the core checks
-  // the file before it reads the relay).
-  const settingsKnown =
-    state.kind === "on" || (state.kind === "failed" && state.reason.kind === "no_relay");
+  // file, or when no file exists: the core says so in `checked` (issue #599).
+  const settingsKnown = view.checked;
 
   return (
     <fieldset className="settings-group remote-group" aria-describedby={`${id}-preview`}>
@@ -434,7 +433,7 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
             <p>Turning off…</p>
           ) : action === "turn_on" && offDuringOn ? (
             <p>
-              <span className={`remote-state-${state.kind}`}>{stateText(state)}.</span>{" "}
+              <span className={`remote-state-${state.kind}`}>{stateSentence(state)}</span>{" "}
               {QUESTION_OPEN_TEXT}
             </p>
           ) : action === "turn_on" ? (
@@ -486,10 +485,10 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
             </div>
           )}
         <ul className="hint remote-texts" id={`${id}-texts`}>
-          {switchTexts(system).map((text) => (
+          {switchTexts(view.systemWarning).map((text) => (
             <li
               key={text}
-              className={text === OTHER_SYSTEM_TEXT ? "remote-system-text" : undefined}
+              className={text === view.systemWarning ? "remote-system-text" : undefined}
             >
               {text}
             </li>
@@ -857,7 +856,7 @@ function OwnRelayForm(props: {
         onChange={(event) => setDraft(event.target.value)}
       />
       <p className="hint" id={`${id}-relay-hint`}>
-        {OWN_RELAY_TEXT}
+        {OWN_RELAY_TEXT} {LOOKUP_TEXT}
       </p>
       {changed && edited && (
         <ChangedLine
