@@ -1115,6 +1115,14 @@ enum Access {
     /// a file that is not private.
     #[cfg(any(test, feature = "test-support"))]
     ReadableByAll,
+    /// The private list, and each user has full access. Only a test makes
+    /// it, for a folder that other accounts can change.
+    #[cfg(test)]
+    ChangeableByAll,
+    /// The private list, and each user can add a folder (only to this
+    /// folder, as in `C:\`). Only a test makes it.
+    #[cfg(test)]
+    AddFolderByAll,
 }
 
 /// A security descriptor with a protected access control list of the app
@@ -1135,6 +1143,10 @@ impl AccessList {
             Access::Private => String::new(),
             #[cfg(any(test, feature = "test-support"))]
             Access::ReadableByAll => format!("(A;{inherit};FR;;;WD)"),
+            #[cfg(test)]
+            Access::ChangeableByAll => format!("(A;{inherit};FA;;;WD)"),
+            #[cfg(test)]
+            Access::AddFolderByAll => "(A;;0x4;;;WD)".to_owned(),
         };
         let text = format!(
             "D:P(A;{inherit};FA;;;SY)(A;{inherit};FA;;;BA)(A;{inherit};FA;;;{sid}){others}"
@@ -2109,6 +2121,208 @@ pub fn can_write(path: &Path) -> std::io::Result<bool> {
     }
 }
 
+/// The rights that let an account rename or remove an entry, remove an
+/// entry from a folder, or change the access or the owner.
+const RENAME_RIGHTS: u32 = 0x0001_0000 // DELETE
+    | 0x0000_0040 // FILE_DELETE_CHILD
+    | 0x0004_0000 // WRITE_DAC
+    | 0x0008_0000 // WRITE_OWNER
+    | 0x1000_0000; // GENERIC_ALL
+
+/// [`RENAME_RIGHTS`], and the rights that let an account write the entry or
+/// add an entry to the folder.
+const CHANGE_RIGHTS: u32 = RENAME_RIGHTS
+    | 0x0000_0002 // FILE_WRITE_DATA, FILE_ADD_FILE
+    | 0x0000_0004 // FILE_APPEND_DATA, FILE_ADD_SUBDIRECTORY
+    | 0x4000_0000; // GENERIC_WRITE
+
+/// The security identifier of `NT SERVICE\TrustedInstaller`, the owner of
+/// the folders of the system.
+const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1851813833-2720677252";
+
+/// A security identifier that the system made from text.
+struct SidFromText(PSID);
+
+impl SidFromText {
+    #[allow(unsafe_code)]
+    fn new(text: &str) -> std::io::Result<Self> {
+        use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+        let text = wide(std::ffi::OsStr::new(text));
+        let mut sid: PSID = std::ptr::null_mut();
+        // SAFETY: `text` ends with a NUL, and `sid` is a valid place for the
+        // pointer.
+        if unsafe { ConvertStringSidToSidW(text.as_ptr(), &raw mut sid) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(sid))
+    }
+}
+
+impl Drop for SidFromText {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: the system made the identifier with `LocalAlloc`.
+        unsafe {
+            LocalFree(self.0);
+        }
+    }
+}
+
+/// The updater (`docs/design-updater.md`, section 6, "Other accounts"): why
+/// an account other than the user of the core can change the entry `path`
+/// or put another entry at its name, or `None`. The same function as in
+/// `unix.rs`. The trusted accounts are the user, the system account, the
+/// administrators group and `TrustedInstaller` (and `CREATOR OWNER` and
+/// `OWNER RIGHTS`, which stand for an owner that is itself trusted). The
+/// rules, for the entry and each folder above it:
+///
+/// - No link and no junction.
+/// - A trusted owner (an owner can always change the access list).
+/// - A list of access; no list gives access to each account.
+/// - For the entry and its folder: no allowed entry of the list gives
+///   another account a right of [`CHANGE_RIGHTS`], also an entry that only
+///   new files and folders inherit (the installer writes new files in the
+///   folder of the program).
+/// - For each higher folder: no allowed entry that applies to the folder
+///   itself gives another account a right of [`RENAME_RIGHTS`]. Another
+///   account may add a new folder there (as each user can in `C:\`), but
+///   not rename or remove the folder below.
+/// - An allowed entry of another type (an object or a callback entry) is
+///   a reason. A deny entry is ignored, so a list can be refused that a
+///   full check would permit.
+///
+/// # Errors
+///
+/// `InvalidInput` for a path that is not absolute or that has `..`. The
+/// error of the open of a part of the path.
+pub fn others_can_change(path: &Path) -> std::io::Result<Option<String>> {
+    use std::path::Component;
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the path must be absolute, with no `..`",
+        ));
+    }
+    let user = token_user()?;
+    let installer = SidFromText::new(TRUSTED_INSTALLER)?;
+    for (depth, part) in path.ancestors().enumerate() {
+        let file = open_for_security(part, false)?;
+        let shown = part.display();
+        if file.metadata()?.file_type().is_symlink() {
+            return Ok(Some(format!("{shown} is a link")));
+        }
+        let near = depth < 2;
+        let rights = if near { CHANGE_RIGHTS } else { RENAME_RIGHTS };
+        let found = untrusted_access(
+            file.as_raw_handle(),
+            user_sid(&user),
+            installer.0,
+            rights,
+            near,
+        );
+        if let Some(reason) = found {
+            return Ok(Some(format!("{shown}: {reason}")));
+        }
+    }
+    Ok(None)
+}
+
+/// Why the owner or the access list of the handle lets an account that is
+/// not trusted change the entry (the rules of [`others_can_change`]), or
+/// `None`.
+#[allow(unsafe_code)]
+fn untrusted_access(
+    handle: HANDLE,
+    user: PSID,
+    installer: PSID,
+    rights: u32,
+    inherited_too: bool,
+) -> Option<String> {
+    use windows_sys::Win32::Security::{WinCreatorOwnerRightsSid, WinCreatorOwnerSid};
+    /// `INHERIT_ONLY_ACE`: the entry applies only to new files and folders.
+    const INHERIT_ONLY: u8 = 0x08;
+    /// The types of an allowed entry, and of each deny entry.
+    const ALLOWED: u8 = 0;
+    const DENIED: [u8; 4] = [1, 6, 10, 12];
+    let mut owner: PSID = std::ptr::null_mut();
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: each pointer is valid for the call. The owner and the list
+    // point into `descriptor`, which lives until `LocalFree`.
+    let code = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &raw mut owner,
+            std::ptr::null_mut(),
+            &raw mut dacl,
+            std::ptr::null_mut(),
+            &raw mut descriptor,
+        )
+    };
+    if code != 0 {
+        return Some(format!("the system does not give its access list ({code})"));
+    }
+    // SAFETY: each identifier here is valid while `descriptor`, the token
+    // buffer of the caller and `installer` live.
+    let trusted = |sid: PSID| unsafe {
+        EqualSid(sid, user) != 0
+            || EqualSid(sid, installer) != 0
+            || IsWellKnownSid(sid, WinLocalSystemSid) != 0
+            || IsWellKnownSid(sid, WinBuiltinAdministratorsSid) != 0
+            || IsWellKnownSid(sid, WinCreatorOwnerSid) != 0
+            || IsWellKnownSid(sid, WinCreatorOwnerRightsSid) != 0
+    };
+    let mut reason = None;
+    if owner.is_null() || !trusted(owner) {
+        reason = Some("another account owns it".to_owned());
+    } else if dacl.is_null() {
+        reason = Some("it has no access list".to_owned());
+    } else {
+        // SAFETY: `dacl` is a valid list in `descriptor`.
+        let count = u32::from(unsafe { (*dacl).AceCount });
+        for index in 0..count {
+            let mut ace: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `index` is below the count of the list.
+            if unsafe { GetAce(dacl, index, &raw mut ace) } == 0 {
+                reason = Some("the system does not give an access entry".to_owned());
+                break;
+            }
+            // SAFETY: each entry starts with an `ACE_HEADER`.
+            let header = unsafe { &*ace.cast::<ACE_HEADER>() };
+            if DENIED.contains(&header.AceType) {
+                continue;
+            }
+            if header.AceType != ALLOWED {
+                reason = Some(format!("it has an access entry of type {}", header.AceType));
+                break;
+            }
+            if header.AceFlags & INHERIT_ONLY != 0 && !inherited_too {
+                continue;
+            }
+            // SAFETY: an allowed entry is an `ACCESS_ALLOWED_ACE`, and its
+            // identifier starts at `SidStart`.
+            let (mask, sid) = unsafe {
+                let allowed = ace.cast::<ACCESS_ALLOWED_ACE>();
+                (
+                    (*allowed).Mask,
+                    (&raw mut (*allowed).SidStart).cast::<c_void>(),
+                )
+            };
+            if mask & rights != 0 && !trusted(sid) {
+                reason = Some(format!("another account has the rights {mask:#x}"));
+                break;
+            }
+        }
+    }
+    // SAFETY: the system made `descriptor` with `LocalAlloc`.
+    unsafe {
+        LocalFree(descriptor);
+    }
+    reason
+}
+
 /// The updater (`docs/design-updater.md`, sections 6.3 and 6.4): Windows
 /// has no AppImage. The same function as in `unix.rs`.
 ///
@@ -2787,5 +3001,60 @@ mod tests {
     fn start_app_image_is_unsupported() {
         let error = start_app_image(Path::new("C:\\New.AppImage")).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+    }
+
+    /// Gives the folder or file `path` the list `access`.
+    fn set_access(path: &Path, access: Access, directory: bool) {
+        let list = AccessList::new(access, directory).unwrap();
+        let file = open_for_security(path, true).unwrap();
+        list.set_on(file.as_raw_handle()).unwrap();
+    }
+
+    /// Review of PR #542, P1-2: each rule of `others_can_change`.
+    #[test]
+    fn others_can_change_follows_each_rule() {
+        let temp = tempfile::tempdir().unwrap();
+        // temp / top / folder / program
+        let top = temp.path().join("top");
+        let folder = top.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        set_access(&top, Access::Private, true);
+        set_access(&folder, Access::Private, true);
+        let program = folder.join("ai-chatrooms.exe");
+        std::fs::write(&program, b"program").unwrap();
+        set_access(&program, Access::Private, false);
+        let reason = |path: &Path| others_can_change(path).unwrap();
+
+        // A private place.
+        assert_eq!(reason(&program), None);
+
+        // Each account can read: no reason.
+        set_access(&program, Access::ReadableByAll, false);
+        assert_eq!(reason(&program), None);
+
+        // Each account can change the program, or its folder.
+        set_access(&program, Access::ChangeableByAll, false);
+        assert!(reason(&program).unwrap().contains("another account has"));
+        set_access(&program, Access::Private, false);
+        set_access(&folder, Access::ChangeableByAll, true);
+        assert!(reason(&program).unwrap().contains("another account has"));
+        // Each account can add a folder to the folder of the program: a
+        // reason. Two levels up, as in `C:\`: no reason.
+        set_access(&folder, Access::AddFolderByAll, true);
+        assert!(reason(&program).unwrap().contains("another account has"));
+        set_access(&folder, Access::Private, true);
+        set_access(&top, Access::AddFolderByAll, true);
+        assert_eq!(reason(&program), None);
+        // Two levels up, a right to remove the folder below is a reason.
+        set_access(&top, Access::ChangeableByAll, true);
+        assert!(reason(&program).unwrap().contains("another account has"));
+        set_access(&top, Access::Private, true);
+
+        // A relative path, a path with `..`, a missing entry.
+        for bad in ["ai-chatrooms.exe", "C:\\Windows\\..\\Windows"] {
+            let error = others_can_change(Path::new(bad)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{bad}");
+        }
+        assert!(others_can_change(&folder.join("missing")).is_err());
     }
 }

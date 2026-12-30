@@ -140,7 +140,14 @@ enum Reply {
     Redirect(String),
     /// The server accepts the request and never answers.
     Never,
+    /// A body with no length and no end: [`ENDLESS_CHUNK`] bytes each
+    /// millisecond. The slow pace keeps the memory of a broken build small.
+    Endless,
 }
+
+/// The size of each part of [`Reply::Endless`] (16 KiB, so 16 MB each
+/// second at most).
+const ENDLESS_CHUNK: usize = 16 * 1024;
 
 impl Reply {
     fn json(value: &Value) -> Self {
@@ -257,6 +264,18 @@ async fn answer(
             (StatusCode::FOUND, [(header::LOCATION, location)]).into_response()
         }
         Some(Reply::Never) => std::future::pending().await,
+        Some(Reply::Endless) => {
+            let parts = futures::stream::unfold((), |()| async {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                Some((Ok::<_, std::io::Error>(vec![7_u8; ENDLESS_CHUNK]), ()))
+            });
+            let mut response = Response::new(Body::from_stream(parts));
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            );
+            response
+        }
         Some(Reply::Body {
             content_type,
             bytes,
@@ -350,7 +369,9 @@ fn settings(endpoint: &str) -> SourceSettings {
                 .join("ai-chatrooms"),
         ),
         PackageType::AppImage => Some(missing.join("AI-Chatrooms.AppImage")),
-        _ => None,
+        // Windows: no test installs, but a path in the temporary folder
+        // keeps the plugin away from the program of the tests.
+        _ => Some(missing.join("ai-chatrooms.exe")),
     };
     SourceSettings {
         endpoint: Endpoint::Variable(endpoint.parse().unwrap()),
@@ -570,7 +591,12 @@ async fn a_server_that_never_answers_ends_the_check_at_its_time_limit() {
     let mut settings = settings(&server.url("/latest.json"));
     settings.limits.check_timeout = Duration::from_millis(500);
     let started = Instant::now();
-    let error = source(&app, settings).check().await.unwrap_err();
+    // With no time limit the check would wait for ever: the outer limit
+    // makes such a build fail the test.
+    let error = tokio::time::timeout(Duration::from_secs(10), source(&app, settings).check())
+        .await
+        .expect("the check ended at its time limit")
+        .unwrap_err();
     assert!(matches!(error, UpdateError::Check(_)), "{error:?}");
     assert!(
         started.elapsed() < Duration::from_secs(5),
@@ -628,6 +654,43 @@ async fn the_configured_endpoint_is_checked_by_the_rules_too() {
         "{error:?}"
     );
     assert_eq!(server.count("/latest.json"), 1);
+}
+
+/// Review of PR #542, P3: a configuration that weakens a check of the
+/// plugin (a `--config` at build time, a later edit) sends no request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_configuration_that_weakens_a_check_sends_no_request() {
+    let key = TestKey::new();
+    let server = good_offer(&key, &package_bytes()).await;
+    for (name, value) in [
+        ("requireSignedVersion", json!(false)),
+        ("allowDowngrades", json!(true)),
+        ("dangerousInsecureTransportProtocol", json!(true)),
+    ] {
+        let mut context = mock_context(noop_assets());
+        let mut config = json!({
+            "pubkey": key.public_key(),
+            "endpoints": ["http://127.0.0.1:9/unused.json"],
+            "requireSignedVersion": true,
+        });
+        config[name] = value;
+        context
+            .config_mut()
+            .plugins
+            .0
+            .insert("updater".to_owned(), config);
+        context.package_info_mut().version = INSTALLED.parse().unwrap();
+        let app = mock_builder().plugin(plugin()).build(context).unwrap();
+        let error = source(&app, settings(&server.url("/latest.json")))
+            .check()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&error, UpdateError::Check(text) if text.contains("updater configuration")),
+            "{name}: {error:?}"
+        );
+    }
+    assert!(server.seen().is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -923,6 +986,39 @@ async fn a_package_over_the_limit_is_refused() {
     }
 }
 
+/// Review of PR #542, P1-1: the source stops a body over the limit while it
+/// comes in. The check after the download alone would wait for the end of
+/// the body, and this body has no end: without the early stop the download
+/// ends only at its time limit, with another error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_with_no_end_stops_at_the_size_limit() {
+    let key = TestKey::new();
+    let server = good_offer(&key, &package_bytes()).await;
+    server.route("/package", Reply::Endless);
+    let app = app(&key);
+    let settings = settings(&server.url("/latest.json"));
+    let limit = settings.limits.max_bytes;
+    assert_eq!(settings.limits.download_timeout, Duration::from_secs(5));
+    let source = source(&app, settings);
+    let release = checked(&source).await;
+    let (progress, calls) = recorder();
+    let started = Instant::now();
+    let error = tokio::time::timeout(Duration::from_secs(10), source.download(&release, progress))
+        .await
+        .expect("the download ended")
+        .unwrap_err();
+    assert_eq!(error, UpdateError::TooLarge { limit });
+    // 1 MiB comes in about 64 ms; the time limit is 5 s.
+    assert!(
+        started.elapsed() < Duration::from_millis(2500),
+        "{:?}",
+        started.elapsed()
+    );
+    let calls = calls.lock().unwrap().clone();
+    assert!(calls.iter().all(|(done, _)| *done <= limit), "{calls:?}");
+    assert!(!calls.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_download_that_never_answers_ends_at_its_time_limit() {
     let key = TestKey::new();
@@ -934,7 +1030,13 @@ async fn a_download_that_never_answers_ends_at_its_time_limit() {
     let source = source(&app, settings);
     let release = checked(&source).await;
     let started = Instant::now();
-    let error = source.download(&release, no_progress()).await.unwrap_err();
+    let error = tokio::time::timeout(
+        Duration::from_secs(10),
+        source.download(&release, no_progress()),
+    )
+    .await
+    .expect("the download ended at its time limit")
+    .unwrap_err();
     assert!(matches!(error, UpdateError::Download(_)), "{error:?}");
     assert!(
         started.elapsed() < Duration::from_secs(5),
@@ -1022,6 +1124,12 @@ async fn a_build_with_no_known_file_never_installs() {
             Some(dir.path().join("target").join("debug").join("ai-chatrooms")),
         ),
         (PackageType::MacApp, None),
+        (
+            PackageType::MacApp,
+            Some(PathBuf::from(
+                "AI Chatrooms.app/Contents/MacOS/ai-chatrooms",
+            )),
+        ),
         (PackageType::AppImage, None),
         (
             PackageType::AppImage,
@@ -1074,6 +1182,89 @@ async fn a_build_with_no_known_file_never_installs() {
 // ---------------------------------------------------------------------------
 // The install (macOS and Linux only)
 // ---------------------------------------------------------------------------
+
+/// Each file below `root` with its content.
+fn files_below(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let content = std::fs::read(&path).unwrap();
+                out.push((path, content));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Review of PR #542, P2-1: `install` itself refuses a build that cannot
+/// name the file to replace, also with a valid package of this system and
+/// a file that exists. Without the refusal the plugin would replace the
+/// folder of the program (macOS) or the file (Linux), here in a temporary
+/// folder. The download of the package comes from a source of a good build,
+/// because `download` refuses such a build too.
+#[tokio::test(flavor = "multi_thread")]
+async fn install_refuses_a_build_with_no_known_file_with_a_valid_package() {
+    let Some(installed) = installed() else {
+        return;
+    };
+    let key = TestKey::new();
+    let server = Server::start().await;
+    let signature = key.sign(&installed.package, Some(OFFERED));
+    let url = server.url("/package");
+    let platform =
+        format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH).replace("macos", "darwin");
+    server.route(
+        "/latest.json",
+        Reply::json(&json!({
+            "version": OFFERED,
+            "platforms": {
+                native_key(): { "url": url, "signature": signature },
+                platform: { "url": url, "signature": signature },
+            },
+        })),
+    );
+    server.route("/package", Reply::bytes(&installed.package));
+    let app = app(&key);
+    let mut good = settings(&server.url("/latest.json"));
+    good.executable_path = Some(installed.executable.clone());
+    let good = source(&app, good);
+    let release = checked(&good).await;
+    let package = good
+        .download(&release, no_progress())
+        .await
+        .unwrap()
+        .into_bytes();
+
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("target").join("debug").join("ai-chatrooms");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    std::fs::write(&program, b"a program outside a bundle").unwrap();
+    let mut cases = vec![(PackageType::Other, program.clone())];
+    if native_package() == PackageType::MacApp {
+        cases.push((PackageType::MacApp, program.clone()));
+    }
+    for (package_type, path) in cases {
+        let before = files_below(dir.path());
+        let mut settings = settings(&server.url("/latest.json"));
+        settings.package = package_type;
+        settings.executable_path = Some(path.clone());
+        let source = source(&app, settings);
+        assert_eq!(checked(&source).await.version, OFFERED);
+        let bytes = Package::new(package.clone());
+        let result = tokio::task::block_in_place(|| source.install(&release, bytes));
+        assert!(
+            matches!(result, Err(UpdateError::Install(_))),
+            "{package_type:?} {path:?}: {result:?}"
+        );
+        assert_eq!(files_below(dir.path()), before, "{package_type:?}");
+    }
+}
 
 /// An installed app of this system in a temporary folder, and the package
 /// of its next version.

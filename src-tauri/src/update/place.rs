@@ -6,14 +6,21 @@
 //!
 //! | Package | Condition | Action |
 //! | --- | --- | --- |
-//! | macOS app | Not translocated, and the checks of section 6.1 pass | `Install` |
+//! | macOS app | Not translocated, the checks of section 6.1 pass, and no other account can change the program | `Install` |
 //! | macOS app | A read-only or translocated place | `OpenPage(ReadOnlyPlace)` |
 //! | macOS app | A check of section 6.1 fails | `OpenPage(NoWriteAccess)` |
-//! | Windows, NSIS | - | `Install` |
-//! | AppImage | `$APPIMAGE` names a regular file, and the user can write its folder | `Install` |
-//! | AppImage | Else | `OpenPage(AppImageMissing)` or `OpenPage(NoWriteAccess)` |
+//! | macOS app | Another account can change the program or a folder above it | `OpenPage(SharedPlace)` |
+//! | Windows, NSIS | No other account can change the program or the temporary folder | `Install` |
+//! | Windows, NSIS | Else | `OpenPage(SharedPlace)`, or `OpenPage(UnknownPackage)` with no program path |
+//! | AppImage | `$APPIMAGE` names a regular file, the user can write its folder, and no other account can change the file | `Install` |
+//! | AppImage | Else | `OpenPage(AppImageMissing)`, `OpenPage(NoWriteAccess)` or `OpenPage(SharedPlace)` |
 //! | `.deb` | - | `OpenPage(DebPackage)` |
 //! | Else | - | `OpenPage(UnknownPackage)` |
+//!
+//! "Other accounts" (`platform::others_can_change`): the update writes the
+//! file and the restart starts it by name. In a folder that another account
+//! can change, that account could put its own file at the name between the
+//! install and the restart. A check that cannot tell gives `NoWriteAccess`.
 //!
 //! The checks of section 6.1 find each refusal of macOS before the download,
 //! so that the administrator dialog of the plugin never shows. None of them
@@ -100,6 +107,9 @@ pub trait PlaceChecks {
     fn open_for_write(&self, path: &Path) -> io::Result<()>;
     /// `true` when `path` names a regular file (a link to one counts).
     fn is_file(&self, path: &Path) -> bool;
+    /// `platform::others_can_change`: why another account can change the
+    /// entry `path`, or `None`.
+    fn others_can_change(&self, path: &Path) -> io::Result<Option<String>>;
 }
 
 /// The checks on the real file system.
@@ -125,6 +135,10 @@ impl PlaceChecks for SystemChecks {
     fn is_file(&self, path: &Path) -> bool {
         std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
     }
+
+    fn others_can_change(&self, path: &Path) -> io::Result<Option<String>> {
+        platform::others_can_change(path)
+    }
 }
 
 /// The action for the place of this app, with the real checks.
@@ -136,7 +150,7 @@ pub fn action(place: &Place) -> UpdateAction {
 pub fn action_with(place: &Place, checks: &dyn PlaceChecks) -> UpdateAction {
     let reason = match place.package {
         PackageType::MacApp => mac_app(&place.exe, checks),
-        PackageType::WindowsNsis => Ok(()),
+        PackageType::WindowsNsis => windows(&place.exe, &std::env::temp_dir(), checks),
         PackageType::AppImage => app_image(place.app_image.as_deref(), checks),
         PackageType::Deb => Err(OpenPageReason::DebPackage),
         PackageType::Other => Err(OpenPageReason::UnknownPackage),
@@ -175,7 +189,7 @@ fn mac_app(exe: &Path, checks: &dyn PlaceChecks) -> Result<(), OpenPageReason> {
     if is_translocated(&bundle) {
         return Err(OpenPageReason::ReadOnlyPlace);
     }
-    let result = mac_checks(&bundle, checks);
+    let result = mac_checks(exe, &bundle, checks);
     if let Err((check, reason)) = &result {
         tracing::info!(check, ?reason, "the app cannot update itself in its place");
     }
@@ -185,6 +199,7 @@ fn mac_app(exe: &Path, checks: &dyn PlaceChecks) -> Result<(), OpenPageReason> {
 /// The three checks of section 6.1, in order. The error names the check
 /// that failed, for the log.
 fn mac_checks(
+    exe: &Path,
     bundle: &Path,
     checks: &dyn PlaceChecks,
 ) -> Result<(), (&'static str, OpenPageReason)> {
@@ -198,6 +213,9 @@ fn mac_checks(
             Err(error) => return Err((check, reason_of(&error))),
         }
     }
+    // The restart after a failed install starts this program, and the swap
+    // replaces the bundle above it.
+    shared(exe, checks).map_err(|reason| ("other accounts", reason))?;
     checks
         .make_and_remove_dir(&parent.join(probe_name(bundle)))
         .map_err(|error| ("folder beside the bundle", reason_of(&error)))?;
@@ -247,8 +265,36 @@ fn app_image(path: Option<&Path>, checks: &dyn PlaceChecks) -> Result<(), OpenPa
         return Err(OpenPageReason::AppImageMissing);
     };
     match checks.can_write(folder) {
-        Ok(true) => Ok(()),
-        Ok(false) | Err(_) => Err(OpenPageReason::NoWriteAccess),
+        Ok(true) => {}
+        Ok(false) | Err(_) => return Err(OpenPageReason::NoWriteAccess),
+    }
+    shared(path, checks)
+}
+
+/// The Windows rows of section 6: the installer replaces the program, and
+/// the plugin writes the installer into a new folder in the temporary
+/// folder and starts it from there.
+fn windows(exe: &Path, temp: &Path, checks: &dyn PlaceChecks) -> Result<(), OpenPageReason> {
+    if !exe.is_absolute() {
+        return Err(OpenPageReason::UnknownPackage);
+    }
+    shared(exe, checks)?;
+    shared(temp, checks)
+}
+
+/// `SharedPlace` when another account can change the entry `path` or a
+/// folder above it; `NoWriteAccess` when the check fails.
+fn shared(path: &Path, checks: &dyn PlaceChecks) -> Result<(), OpenPageReason> {
+    match checks.others_can_change(path) {
+        Ok(None) => Ok(()),
+        Ok(Some(reason)) => {
+            tracing::info!(%reason, "another account can change the place of the app");
+            Err(OpenPageReason::SharedPlace)
+        }
+        Err(error) => {
+            tracing::info!(%error, path = %path.display(), "the app cannot check who can change its place");
+            Err(OpenPageReason::NoWriteAccess)
+        }
     }
 }
 
@@ -270,6 +316,9 @@ mod tests {
         dir: Option<io::ErrorKind>,
         open: Option<io::ErrorKind>,
         files: Vec<PathBuf>,
+        /// The answer of `others_can_change` for a path: a reason, or an
+        /// error. Each other path: `Ok(None)`.
+        shared: BTreeMap<PathBuf, Result<String, io::ErrorKind>>,
         calls: RefCell<Vec<String>>,
     }
 
@@ -301,6 +350,21 @@ mod tests {
         fn is_file(&self, path: &Path) -> bool {
             self.files.iter().any(|file| file == path)
         }
+
+        fn others_can_change(&self, path: &Path) -> io::Result<Option<String>> {
+            self.calls
+                .borrow_mut()
+                .push(format!("others {}", path.display()));
+            match self.shared.get(path) {
+                None => Ok(None),
+                Some(Ok(reason)) => Ok(Some(reason.clone())),
+                Some(Err(kind)) => Err(io::Error::from(*kind)),
+            }
+        }
+    }
+
+    fn shared_at(path: &Path) -> BTreeMap<PathBuf, Result<String, io::ErrorKind>> {
+        BTreeMap::from([(path.to_path_buf(), Ok("each account can write".to_owned()))])
     }
 
     fn open_page(reason: OpenPageReason) -> UpdateAction {
@@ -342,17 +406,18 @@ mod tests {
         let checks = FakeChecks::default();
         assert_eq!(action_with(&mac(MAC_EXE), &checks), UpdateAction::Install);
         let calls = checks.calls.borrow();
-        assert_eq!(calls.len(), 4, "{calls:?}");
+        assert_eq!(calls.len(), 5, "{calls:?}");
         let bundle = Path::new(MAC_BUNDLE);
         let probe = Path::new("/Applications").join(".AI Chatrooms.app.update-check-");
         assert_eq!(calls[0], format!("can_write {MAC_BUNDLE}"));
         assert_eq!(calls[1], "can_write /Applications");
+        assert_eq!(calls[2], format!("others {MAC_EXE}"));
         assert!(
-            calls[2].starts_with(&format!("dir {}", probe.display())),
+            calls[3].starts_with(&format!("dir {}", probe.display())),
             "{calls:?}"
         );
         assert_eq!(
-            calls[3],
+            calls[4],
             format!(
                 "open {}",
                 bundle.join("Contents").join("Info.plist").display()
@@ -439,6 +504,32 @@ mod tests {
         );
     }
 
+    /// Review of PR #542, P1-2: a macOS program that another account can
+    /// change opens the page, before the folder of check 2 is made.
+    #[test]
+    fn a_mac_app_that_another_account_can_change_opens_the_page() {
+        let shared = FakeChecks {
+            shared: shared_at(Path::new(MAC_EXE)),
+            ..FakeChecks::default()
+        };
+        assert_eq!(
+            action_with(&mac(MAC_EXE), &shared),
+            open_page(OpenPageReason::SharedPlace)
+        );
+        let calls = shared.calls.borrow();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        assert!(!calls.iter().any(|call| call.starts_with("dir ")));
+        // A check that cannot tell is a missing permission.
+        let unknown = FakeChecks {
+            shared: BTreeMap::from([(PathBuf::from(MAC_EXE), Err(io::ErrorKind::NotFound))]),
+            ..FakeChecks::default()
+        };
+        assert_eq!(
+            action_with(&mac(MAC_EXE), &unknown),
+            open_page(OpenPageReason::NoWriteAccess)
+        );
+    }
+
     #[test]
     fn a_mac_program_outside_a_bundle_is_an_unknown_package() {
         for exe in [
@@ -463,22 +554,56 @@ mod tests {
     }
 
     #[test]
-    fn windows_installs_and_a_deb_opens_the_page() {
-        let checks = FakeChecks {
-            refused: vec![PathBuf::from("/usr/bin")],
-            ..FakeChecks::default()
-        };
-        let place = |package| Place {
+    fn the_windows_rows_and_a_deb() {
+        // An absolute path on each system.
+        let exe = std::env::temp_dir()
+            .join("AI Chatrooms")
+            .join("ai-chatrooms.exe");
+        let temp = std::env::temp_dir();
+        let place = |package, exe: &Path| Place {
             package,
-            exe: PathBuf::from("/usr/bin/ai-chatrooms"),
+            exe: exe.to_path_buf(),
             app_image: Some(PathBuf::from("/home/user/AI-Chatrooms.AppImage")),
         };
+        let checks = FakeChecks {
+            refused: vec![exe.parent().unwrap().to_path_buf()],
+            ..FakeChecks::default()
+        };
+        // Windows does not ask `can_write`: the installer runs with its own
+        // rights. It checks the program and the temporary folder.
         assert_eq!(
-            action_with(&place(PackageType::WindowsNsis), &checks),
+            action_with(&place(PackageType::WindowsNsis, &exe), &checks),
             UpdateAction::Install
         );
         assert_eq!(
-            action_with(&place(PackageType::Deb), &checks),
+            checks.calls.borrow().as_slice(),
+            [
+                format!("others {}", exe.display()),
+                format!("others {}", temp.display())
+            ]
+        );
+        for shared in [shared_at(&exe), shared_at(&temp)] {
+            let checks = FakeChecks {
+                shared,
+                ..FakeChecks::default()
+            };
+            assert_eq!(
+                action_with(&place(PackageType::WindowsNsis, &exe), &checks),
+                open_page(OpenPageReason::SharedPlace)
+            );
+        }
+        // No program path: the app cannot tell what the installer replaces.
+        assert_eq!(
+            action_with(
+                &place(PackageType::WindowsNsis, Path::new("")),
+                &FakeChecks::default()
+            ),
+            open_page(OpenPageReason::UnknownPackage)
+        );
+
+        let checks = FakeChecks::default();
+        assert_eq!(
+            action_with(&place(PackageType::Deb, &exe), &checks),
             open_page(OpenPageReason::DebPackage)
         );
         assert!(checks.calls.borrow().is_empty());
@@ -505,7 +630,10 @@ mod tests {
         );
         assert_eq!(
             present.calls.borrow().as_slice(),
-            [format!("can_write {}", apps.display())]
+            [
+                format!("can_write {}", apps.display()),
+                format!("others {}", image.display())
+            ]
         );
 
         for missing in [None, Some(image_text), Some("AI-Chatrooms.AppImage")] {
@@ -526,12 +654,29 @@ mod tests {
             write: BTreeMap::from([(apps.clone(), io::ErrorKind::ReadOnlyFilesystem)]),
             ..FakeChecks::default()
         };
-        for checks in [folder_refused, folder_read_only] {
+        let check_failed = FakeChecks {
+            files: vec![image.clone()],
+            shared: BTreeMap::from([(image.clone(), Err(io::ErrorKind::PermissionDenied))]),
+            ..FakeChecks::default()
+        };
+        for checks in [folder_refused, folder_read_only, check_failed] {
             assert_eq!(
                 action_with(&place(Some(image_text)), &checks),
                 open_page(OpenPageReason::NoWriteAccess)
             );
         }
+
+        // Review of PR #542, P1-2: a folder that each account can write,
+        // also a sticky one such as /tmp, gives no install.
+        let shared = FakeChecks {
+            files: vec![image.clone()],
+            shared: shared_at(&image),
+            ..FakeChecks::default()
+        };
+        assert_eq!(
+            action_with(&place(Some(image_text)), &shared),
+            open_page(OpenPageReason::SharedPlace)
+        );
     }
 
     /// Section 12.1: an unknown build never gives `Install`, whatever its
@@ -584,10 +729,19 @@ mod tests {
 
     /// Issue U3, acceptance: the checks of section 6.1 change no file of a
     /// bundle, and they leave no folder beside it.
+    /// A new temporary folder and its path with no link (on macOS the
+    /// temporary folder is below the link `/var`; a link gives
+    /// `SharedPlace`).
+    fn real_temp_dir() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap();
+        (dir, real)
+    }
+
     #[test]
     fn the_checks_of_section_6_1_change_no_file_of_a_bundle() {
-        let root = tempfile::tempdir().unwrap();
-        let bundle = root.path().join("AI Chatrooms.app");
+        let (_dir, root) = real_temp_dir();
+        let bundle = root.join("AI Chatrooms.app");
         let macos = bundle.join("Contents").join("MacOS");
         std::fs::create_dir_all(&macos).unwrap();
         let exe = macos.join("ai-chatrooms");
@@ -603,7 +757,7 @@ mod tests {
                 .set_modified(past)
                 .unwrap();
         }
-        let before = snapshot(root.path());
+        let before = snapshot(&root);
 
         let place = Place {
             package: PackageType::MacApp,
@@ -611,13 +765,28 @@ mod tests {
             app_image: None,
         };
         assert_eq!(action(&place), UpdateAction::Install);
-        assert_eq!(snapshot(root.path()), before);
+        assert_eq!(snapshot(&root), before);
+    }
+
+    /// Gives a folder its write permission back at the end of a test, also
+    /// when an assertion fails before.
+    struct WritableAgain(PathBuf);
+
+    impl Drop for WritableAgain {
+        fn drop(&mut self) {
+            if let Ok(meta) = std::fs::metadata(&self.0) {
+                let mut open = meta.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                open.set_readonly(false);
+                let _ = std::fs::set_permissions(&self.0, open);
+            }
+        }
     }
 
     #[test]
     fn the_real_checks_find_a_folder_that_the_user_cannot_write() {
-        let root = tempfile::tempdir().unwrap();
-        let folder = root.path().join("Apps");
+        let (_dir, root) = real_temp_dir();
+        let folder = root.join("Apps");
         let bundle = folder.join("AI Chatrooms.app");
         let macos = bundle.join("Contents").join("MacOS");
         std::fs::create_dir_all(&macos).unwrap();
@@ -627,6 +796,7 @@ mod tests {
         let mut closed = std::fs::metadata(&folder).unwrap().permissions();
         closed.set_readonly(true);
         std::fs::set_permissions(&folder, closed).unwrap();
+        let _again = WritableAgain(folder.clone());
 
         // The user root and a Windows folder with the read-only mark can
         // still write the folder: then the check rightly passes.
@@ -642,11 +812,6 @@ mod tests {
             open_page(OpenPageReason::NoWriteAccess)
         };
         assert_eq!(action(&place), expected);
-
-        let mut open = std::fs::metadata(&folder).unwrap().permissions();
-        #[allow(clippy::permissions_set_readonly_false)]
-        open.set_readonly(false);
-        std::fs::set_permissions(&folder, open).unwrap();
     }
 
     #[test]

@@ -16,9 +16,17 @@
 //! - [`choose_endpoint`] reads `AICHATROOMS_UPDATE_ENDPOINT` (section 3).
 //!
 //! The plugin checks the signature after the download and again in the
-//! install. The source never weakens a setting of the plugin: no
-//! `allowDowngrades`, no `dangerous…` key, and the public key comes only
-//! from `tauri.conf.json`.
+//! install. The source never weakens a setting of the plugin, and it refuses
+//! a configuration that does ([`check_config`]): `requireSignedVersion`
+//! must be `true`, and `allowDowngrades` and each `dangerous…` key must not
+//! be `true`. It sets its own version rule ("newer only"), and the public
+//! key comes only from `tauri.conf.json`.
+//!
+//! The plugin reads the body of `latest.json` with no size limit, and it
+//! gives the source no hook to set one (reqwest has no limit for a body,
+//! and a layer of the connection cannot see the bytes). The 30 s limit of a
+//! check and the address rules (the first request goes only to the release
+//! prefix) bound it.
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
@@ -83,8 +91,16 @@ impl UrlRules {
     }
 
     /// `true` when the source may ask `url` for the manifest or the
-    /// package.
+    /// package. An address with a brace (also `%7B` or `%7D`) is refused:
+    /// the plugin replaces `{{current_version}}`, `{{target}}` and `{{arch}}`
+    /// in an endpoint, and a request must not hold the version of the app
+    /// (section 5.3).
     pub fn allows(self, url: &Url) -> bool {
+        let text = url.as_str().to_ascii_lowercase();
+        if text.contains('{') || text.contains('}') || text.contains("%7b") || text.contains("%7d")
+        {
+            return false;
+        }
         let release = url.scheme() == "https"
             && no_user(url)
             && url.host_str() == Some("github.com")
@@ -288,9 +304,10 @@ impl<R: Runtime> PluginSource<R> {
     fn updater(&self) -> Result<tauri_plugin_updater::Updater, UpdateError> {
         // The plugin is registered only with its configuration, and
         // `updater_builder` needs the plugin.
-        if self.updater_config().is_none() {
+        let Some(config) = self.updater_config() else {
             return Err(UpdateError::NotConfigured);
-        }
+        };
+        check_config(&config).map_err(UpdateError::Check)?;
         let endpoints = self.endpoints()?;
         let check = |error: PluginError| UpdateError::Check(error_text(&error));
         let rules = self.settings.rules;
@@ -298,6 +315,8 @@ impl<R: Runtime> PluginSource<R> {
             .app
             .updater_builder()
             .timeout(self.settings.limits.check_timeout)
+            // Only a newer version is an offer, whatever the configuration.
+            .version_comparator(|current, release| release.version > current)
             .configure_client(move |client| client_rules(client, rules));
         // A system proxy must not see a request to the loopback address.
         if endpoints.iter().all(is_loopback) {
@@ -331,7 +350,7 @@ impl<R: Runtime> PluginSource<R> {
                 Some("the app cannot tell how this build was installed".to_owned())
             }
             PackageType::MacApp => match &self.settings.executable_path {
-                Some(exe) if mac_bundle(exe).is_some() => None,
+                Some(exe) if exe.is_absolute() && mac_bundle(exe).is_some() => None,
                 _ => Some("the app runs outside a macOS app bundle".to_owned()),
             },
             PackageType::AppImage => match &self.settings.executable_path {
@@ -341,6 +360,32 @@ impl<R: Runtime> PluginSource<R> {
             PackageType::WindowsNsis => None,
         }
     }
+}
+
+/// Refuses a `plugins.updater` that weakens a check of the plugin: no
+/// `requireSignedVersion: true`, or `allowDowngrades` or a `dangerous…` key
+/// that is `true` (also in the other spelling of the plugin, with `-`).
+pub fn check_config(config: &serde_json::Value) -> Result<(), String> {
+    let Some(object) = config.as_object() else {
+        return Err("the updater configuration is not an object".to_owned());
+    };
+    let is_true = |names: &[&str]| {
+        names
+            .iter()
+            .any(|name| object.get(*name) == Some(&serde_json::Value::Bool(true)))
+    };
+    if !is_true(&["requireSignedVersion", "require-signed-version"]) {
+        return Err("the updater configuration must have requireSignedVersion: true".to_owned());
+    }
+    if is_true(&["allowDowngrades", "allow-downgrades"]) {
+        return Err("the updater configuration must not allow downgrades".to_owned());
+    }
+    if let Some(name) = object.iter().find_map(|(name, value)| {
+        (name.starts_with("dangerous") && value != &serde_json::Value::Bool(false)).then_some(name)
+    }) {
+        return Err(format!("the updater configuration must not set {name}"));
+    }
+    Ok(())
 }
 
 /// The rules of the client of each request: `https` only in a release
@@ -642,6 +687,104 @@ mod tests {
             manifest_key(PackageType::AppImage)
         );
         assert_eq!(manifest_key(PackageType::Other), None);
+    }
+
+    /// Review of PR #542, P3: a placeholder of the plugin in an address
+    /// would put the version of the app into the request.
+    #[test]
+    fn an_address_with_a_placeholder_is_refused() {
+        for rules in [UrlRules::Release, UrlRules::Debug] {
+            for bad in [
+                "https://github.com/adam-hanna/ai-chatrooms/releases/latest/download/{{current_version}}.json",
+                "https://github.com/adam-hanna/ai-chatrooms/releases/latest/download/latest.json?v={{current_version}}",
+                "https://github.com/adam-hanna/ai-chatrooms/releases/download/%7B%7Btarget%7D%7D/latest.json",
+                "http://127.0.0.1:8080/{{arch}}/latest.json",
+            ] {
+                assert!(!rules.allows(&url(bad)), "{bad}");
+            }
+        }
+    }
+
+    /// Review of PR #542, P3: the source refuses a configuration that
+    /// weakens a check of the plugin.
+    #[test]
+    fn a_configuration_that_weakens_a_check_is_refused() {
+        let good = serde_json::json!({
+            "pubkey": "key",
+            "endpoints": [],
+            "requireSignedVersion": true,
+            "windows": { "installMode": "passive" },
+        });
+        assert_eq!(check_config(&good), Ok(()));
+        let with = |name: &str, value: serde_json::Value| {
+            let mut config = good.clone();
+            config[name] = value;
+            config
+        };
+        let mut without = good.clone();
+        without
+            .as_object_mut()
+            .unwrap()
+            .remove("requireSignedVersion");
+        let kebab = serde_json::json!({ "pubkey": "key", "require-signed-version": true });
+        assert_eq!(check_config(&kebab), Ok(()));
+        for bad in [
+            without,
+            with("requireSignedVersion", false.into()),
+            with("requireSignedVersion", "true".into()),
+            with("allowDowngrades", true.into()),
+            with("allow-downgrades", true.into()),
+            with("dangerousInsecureTransportProtocol", true.into()),
+            with("dangerousAcceptInvalidCerts", true.into()),
+            with("dangerous-accept-invalid-hostnames", true.into()),
+            with("dangerousSomethingNew", "yes".into()),
+            serde_json::json!("not an object"),
+        ] {
+            assert!(check_config(&bad).is_err(), "{bad}");
+        }
+        assert_eq!(check_config(&with("allowDowngrades", false.into())), Ok(()));
+        assert_eq!(
+            check_config(&with("dangerousAcceptInvalidCerts", false.into())),
+            Ok(())
+        );
+    }
+
+    /// The settings of this app take the limits of sections 3 and 4.
+    #[test]
+    fn the_settings_of_this_app_have_the_default_limits() {
+        assert_eq!(SourceSettings::for_this_app().limits, Limits::default());
+    }
+
+    /// Review of PR #542, P2-2: the client of the release rules refuses a
+    /// plain `http` address before it connects; the debug client connects.
+    #[tokio::test]
+    async fn the_release_client_refuses_plain_http_before_a_connection() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}/latest.json", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let mut accepted = 0;
+            while let Ok(Ok((mut stream, _))) =
+                tokio::time::timeout(Duration::from_millis(1500), listener.accept()).await
+            {
+                accepted += 1;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n")
+                    .await;
+            }
+            accepted
+        });
+        let client = |rules| {
+            client_rules(reqwest::ClientBuilder::new().no_proxy(), rules)
+                .build()
+                .unwrap()
+        };
+        let refused = client(UrlRules::Release).get(&address).send().await;
+        assert!(refused.is_err(), "{refused:?}");
+        let control = client(UrlRules::Debug).get(&address).send().await.unwrap();
+        assert_eq!(control.status().as_u16(), 204);
+        // Only the request of the debug client reached the server.
+        assert_eq!(server.await.unwrap(), 1);
     }
 
     #[test]

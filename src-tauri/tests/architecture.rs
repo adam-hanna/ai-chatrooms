@@ -2345,3 +2345,35 @@ fn only_the_source_names_the_updater_plugin() {
     );
     assert!(source_names_it, "{source} gives the plugin");
 }
+
+/// Updater (`docs/design-updater.md`, section 4; review of PR #542, P3):
+/// `reqwest` is a direct dependency of the app only for the redirect rule
+/// of the source. Only `update/source.rs` names it in app code; test code
+/// may name it (the bus tests use it as a client).
+#[test]
+fn only_the_source_names_reqwest_in_app_code() {
+    let word = Regex::new(r"\breqwest\b").unwrap();
+    let source = "update/source.rs";
+    let files = rust_files(&src_dir());
+    let test_modules = test_module_files(&files).unwrap_or_else(|error| panic!("{error}"));
+    let mut hits = Vec::new();
+    for (file, text) in &files {
+        if file == source || test_modules.contains(file) {
+            continue;
+        }
+        let code = lex(text).code;
+        if is_test_file(file, &code) {
+            continue;
+        }
+        let tests = test_regions(&code);
+        for hit in word.find_iter(&code) {
+            if !tests.iter().any(|region| region.contains(&hit.start())) {
+                hits.push(format!("{file}: line {}", line_at(&code, hit.start())));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "only {source} may name reqwest in app code: {hits:?}"
+    );
+}
