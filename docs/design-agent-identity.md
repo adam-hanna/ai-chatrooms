@@ -2,7 +2,7 @@
 
 This document fixes the contracts for issue #431: the bus identity of an agent (its member token) must be out of reach of the other agents, on each permission preset where that is possible. It adds to `docs/design.md` (section 5, the bus) and to the designs of M2 to M5 and of the agent view. They stay valid where this document does not change them. Section 9 names each contract that this document changes.
 
-**The decisions are made.** The owner answered O1 to O9 on 30 December 2026, each one as recommended (section 13). R1 ships in v0.2.0 on macOS only (O9 no): Windows and Linux keep the behaviour and the limit text of v0.1.0. R2 waits until after v0.2.0 (O8). Spike S1 comes first (no turn; its turn group S1-T about 3 real turns), and its result can stop the build before any product code (section 15). The member warning of the class "other" can wait (section 6.1).
+**The decisions are made.** The owner answered O1 to O9 on 30 December 2026, each one as recommended (section 13). R1 ships in v0.2.0 on macOS only (O9 no): Windows and Linux keep the behaviour and the limit text of v0.1.0. R2 waits until after v0.2.0 (O8). Spike S1 came first (no turn; its turn group S1-T 3 real turns), because its result could stop the build before any product code (section 15). **S1 and S1-T passed on macOS on 30 December 2026** for claude 2.1.358 and codex-cli 0.177.4 (native programs), and S1 case 6 passed for the npm packages of claude 2.1.358 and codex-cli 0.180.0: each connection of each CLI process had one owner, the leader (`docs/drivers.md`, "The bus identity (#431)"). So R1 is built for v0.2.0 on macOS (O1 yes, O9 no). The learn step of a direct child (O3) did not run with a real CLI (section 11.2, "The result of S1"). The member warning of the class "other" can wait (section 6.1).
 
 Rules for a reader who builds from this document:
 
@@ -603,6 +603,14 @@ The macOS run uses `lsof` with no admin right (only "leader", "child", "grandchi
 
 **What S1 can stop.** If a case shows two owners for one CLI process, or an owner that is neither the leader nor a direct child, R1 as designed cannot ship for that CLI. No product issue starts until the owner decides. The options then: drop R1 for that CLI, learn a second process (a new design round), or one app-server for each member (Codex only; against PRD 2, D11).
 
+**The result of S1 (30 December 2026).** S1 (run 2) and S1-T (run 1) passed on macOS for claude 2.1.358 and codex-cli 0.177.4, both native programs. S1 run 3 added case 6 with the npm packages, and it passed: claude 2.1.358 (the link of the package points to a native program, so no launcher process starts) and codex-cli 0.180.0 (the Node launcher). Each connection of each CLI process had one owner, the leader, also for a Claude subagent, after a compaction, and for two Codex threads. R1 as designed can ship for both CLIs on macOS, so issues 2 to 6 and 8 go on (O1, O9). `docs/drivers.md`, "The bus identity (#431)", gives each case. Points for the issues:
+
+- Case 7: at most 2 parallel connections at a start (Codex, one for each thread). `MAX_PEER_PENDING` stays 4.
+- The Codex driver sends `mcpServerStatus/list` at each start and resume. For it, Codex sends `GET` requests to the bus: one to the bus URL and seven to well-known OAuth metadata paths, then a short connection with `initialize` and `tools/list`. Each came from the leader. The rule of section 7.1 needs no change: a path with no live token stops at step 1, and the `GET` of the bus URL passes steps 3 to 5 and gets `405` at step 6. Issue 4 adds a test for each (`docs/drivers.md`, "For issues #562 and #563").
+- Issue 2: a pid of the candidates can end before the lookup. The lookup skips it and decides with the other pids (`docs/drivers.md`, "For issue #561").
+- The npm launcher of Codex: the owner of each connection had the pid and the start time of the started process. With a Node that has `process.execve`, the launcher replaces itself with the native program at the same pid [vendor]. So the learn step of a direct child (section 7.2, O3) did not run with a real CLI. The identity of a bind stays the pid and the start time only, so that a bind stays valid after such an `exec`. Issues 3 and 4 test the learn step with a fake launcher (`docs/drivers.md`, "The npm launcher of Codex and O3").
+- Not tested: a child of a launcher with a real CLI (Windows, or a Node with no `process.execve`), a version manager shim, and S1-T with an npm install. On Windows, issue 1b owns case 6. Each later version of a CLI needs S1 and S1-T again. The release condition (L1 and L2, O4) stays.
+
 **L1: the tool calls of a real turn, with the check on (about 4 real turns and 1 compaction step, cap 5 turns).** After issue 4 merges. A room with one Claude agent and one Codex agent on Edit in worktree, and the real moderators of `live_m5`. The moderator turns count in the cap.
 
 1. The Claude agent calls `members` (1 turn).
@@ -720,13 +728,13 @@ R1 fails closed and has no switch. On Windows only issue 1b (at your machine) an
 
 Each item is [not tested] in this project. The issues name the test or the spike that closes it.
 
-- Which process opens each bus connection of each real CLI, and that it is one and the same process: the start (S1), a Codex tool call with no turn and two threads (S1), a tool call in a turn, a Claude subagent, a call after a compaction (S1-T, L1), the Codex helper `codex-code-mode-host` (S1-T, L1).
-- The largest number of parallel new connections of each CLI at its start (S1 case 7).
-- The same with an npm install, with a version manager shim, and on Windows (S1 case 6, issue 1b).
+- Which process opens each bus connection of each real CLI, and that it is one and the same process. Tested on macOS on 30 December 2026 for claude 2.1.358 and codex-cli 0.177.4 (section 11.2, "The result of S1"): the start, a Codex tool call with no turn and two threads, a tool call in a turn, a Claude subagent and a call after a compaction. Still not tested: other CLI versions, the real bus with the check on (L1), and the Codex helper `codex-code-mode-host` (S1-T does not record if it ran; L1).
+- The largest number of parallel new connections of each CLI at its start on the real bus (S1 case 7 gave 1 for Claude Code and 2 for Codex on the recording bus, which closes no idle connection).
+- The same with a version manager shim, and on Windows (issue 1b). An npm install on macOS passed S1 case 6 on 30 December 2026 (claude 2.1.358, codex-cli 0.180.0), but the Codex launcher replaced itself at the same pid, so a child of a launcher that connects is not tested with a real CLI (section 11.2).
 - A CLI lists the bus as missing in a later `system/init` after a refused connection (section 7.5).
-- Claude Code does not read the MCP configuration file again after its start: at a reconnect (S1), at a compaction (L1).
-- A CLI writes the bus URL to a file of its own folders (S1 case 4).
-- A CLI sends a loopback request through a proxy of `HTTP_PROXY` (S1 case 5). A proxy setting of the system is not tested.
+- Claude Code does not read the MCP configuration file again after its start: at a compaction (L1). At a reconnect, S1 case 3 showed that the CLI connects again with no file (30 December 2026).
+- A CLI writes the bus URL to a file of its own folders with a login and a turn. S1 case 4 found no token in the throwaway folders of a start with no login (30 December 2026).
+- A proxy setting of the system. S1 case 5 showed that each CLI sends the bus requests through a proxy of `HTTP_PROXY` when `NO_PROXY` is absent, and goes around it with the value of R3 (30 December 2026).
 - The lookup on Linux and on Windows (CI tests the test process only), and with a CLI that makes itself not dumpable on Linux.
 - Security software on Windows that sends loopback connections through its own process.
 - A sandboxed Codex command (`networkAccess: false`) cannot open a TCP connection to `127.0.0.1`. R1 does not depend on it.

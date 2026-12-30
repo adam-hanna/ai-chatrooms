@@ -14,6 +14,7 @@ import { deferred, summary } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import {
   COPIES_HINT,
+  copyText,
   DataGroup,
   type DataGroupProps,
   DELETE_COPIES_QUESTION,
@@ -119,8 +120,14 @@ const COPIES: DatabaseCopy[] = [
     targetVersion: "0.3.0",
     madeAt: new Date(2026, 11, 29, 10, 15).getTime(),
     bytes: 4 * 1024 * 1024,
+    baseVersion: "0.2.1",
   },
-  { targetVersion: "0.2.0-rc.1", madeAt: new Date(2026, 0, 5, 8, 0).getTime(), bytes: 900 },
+  {
+    targetVersion: "0.2.0-rc.1",
+    madeAt: new Date(2026, 0, 5, 8, 0).getTime(),
+    bytes: 900,
+    baseVersion: null,
+  },
 ];
 
 function infoWith(copies: DatabaseCopy[]): DataGroupProps["info"] {
@@ -166,7 +173,7 @@ describe("Database copies", () => {
     expect(COPIES_HINT).toContain("30 days or more after the copy was made");
   });
 
-  test("the list shows the version, the date and the size of each copy, in the order of the core", async () => {
+  test("the list shows the update, the date, the size and the version that opens each copy, in the order of the core", async () => {
     renderGroup({ info: infoWith(COPIES) });
     await settle();
     const list = screen.getByRole("list", { name: "Database copies" });
@@ -175,9 +182,16 @@ describe("Database copies", () => {
         .getAllByRole("listitem")
         .map((item) => item.textContent),
     ).toEqual([
-      "Before version 0.3.0, made Dec 29, 2026 (4.0 MB)",
-      "Before version 0.2.0-rc.1, made Jan 5, 2026 (900 bytes)",
+      "Before the update to 0.3.0, made Dec 29, 2026 (4.0 MB). Version 0.2.1 opens this copy.",
+      "Before the update to 0.2.0-rc.1, made Jan 5, 2026 (900 bytes).",
     ]);
+    // A copy from an older core has no field `baseVersion` (review of PR #580, P3-5).
+    const older = {
+      targetVersion: "0.2.0",
+      madeAt: new Date(2026, 11, 29, 10, 15).getTime(),
+      bytes: 900,
+    } as DatabaseCopy;
+    expect(copyText(older)).toBe("Before the update to 0.2.0, made Dec 29, 2026 (900 bytes).");
     expect(dateText(Number.NaN)).toBe("an unknown date");
   });
 
