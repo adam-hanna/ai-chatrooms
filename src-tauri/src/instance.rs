@@ -291,7 +291,38 @@ pub async fn claim(
     data_dir: &Path,
     on_focus: impl Fn() + Send + Sync + 'static,
 ) -> Result<Claim, InstanceError> {
-    match InstanceLock::acquire(data_dir) {
+    claim_with_wait(data_dir, on_focus, Duration::ZERO).await
+}
+
+/// The pause between two tries of the lock in [`claim_with_wait`].
+const LOCK_RETRY: Duration = Duration::from_millis(200);
+
+/// [`claim`], but when another copy holds the lock it tries again for up to
+/// `wait`, with no focus request in that time. The updater
+/// (`docs/design-updater.md`, section 7.3): the new version can start while
+/// the old one still ends (on Windows the installer starts it). Only after
+/// `wait` does this copy ask for the focus.
+///
+/// # Errors
+///
+/// [`InstanceError::Io`] when the lock file cannot be made or locked.
+pub async fn claim_with_wait(
+    data_dir: &Path,
+    on_focus: impl Fn() + Send + Sync + 'static,
+    wait: Duration,
+) -> Result<Claim, InstanceError> {
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut acquired = InstanceLock::acquire(data_dir);
+    if matches!(acquired, Err(InstanceError::AlreadyRunning)) && !wait.is_zero() {
+        tracing::info!("the data directory is still locked after an update: wait for the old copy");
+    }
+    while matches!(acquired, Err(InstanceError::AlreadyRunning))
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(LOCK_RETRY).await;
+        acquired = InstanceLock::acquire(data_dir);
+    }
+    match acquired {
         Ok(lock) => {
             let focus = match serve_focus(data_dir, on_focus).await {
                 Ok(server) => Some(server),
@@ -373,6 +404,37 @@ mod tests {
         drop(first);
         let again = InstanceLock::acquire(dir.path()).unwrap();
         assert!(again.path().is_file());
+    }
+
+    /// The updater (section 7.3): a start after an update waits for the
+    /// lock of the old copy, and gets it when the old copy ends in time.
+    #[tokio::test]
+    async fn a_claim_with_a_wait_gets_the_lock_when_the_old_copy_ends() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = InstanceLock::acquire(dir.path()).unwrap();
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            drop(old);
+        });
+        let claim = claim_with_wait(dir.path(), || {}, Duration::from_secs(10))
+            .await
+            .unwrap();
+        assert!(matches!(claim, Claim::First { .. }));
+        release.await.unwrap();
+    }
+
+    /// With no end of the old copy, the wait ends and the copy asks for the
+    /// focus (no focus server here, so no answer).
+    #[tokio::test]
+    async fn a_claim_with_a_wait_gives_second_after_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let _old = InstanceLock::acquire(dir.path()).unwrap();
+        let start = std::time::Instant::now();
+        let claim = claim_with_wait(dir.path(), || {}, Duration::from_millis(600))
+            .await
+            .unwrap();
+        assert!(matches!(claim, Claim::Second { focused: false }));
+        assert!(start.elapsed() >= Duration::from_millis(600));
     }
 
     #[test]

@@ -287,12 +287,16 @@ fn windows(exe: &Path, temp: &Path, checks: &dyn PlaceChecks) -> Result<(), Open
 fn shared(path: &Path, checks: &dyn PlaceChecks) -> Result<(), OpenPageReason> {
     match checks.others_can_change(path) {
         Ok(None) => Ok(()),
+        // The reason names the path and can name another account: only at
+        // debug level in the log (review of PR #579).
         Ok(Some(reason)) => {
-            tracing::info!(%reason, "another account can change the place of the app");
+            tracing::info!("another account can change the place of the app");
+            tracing::debug!(%reason, "the reason of the shared place");
             Err(OpenPageReason::SharedPlace)
         }
         Err(error) => {
-            tracing::info!(%error, path = %path.display(), "the app cannot check who can change its place");
+            tracing::info!(kind = ?error.kind(), "the app cannot check who can change its place");
+            tracing::debug!(%error, path = %path.display(), "the error of the check of the place");
             Err(OpenPageReason::NoWriteAccess)
         }
     }

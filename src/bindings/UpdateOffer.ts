@@ -17,4 +17,12 @@ notes: string | null, action: UpdateAction,
 /**
  * The user chose "Skip this version" for this version.
  */
-skipped: boolean, };
+skipped: boolean, 
+/**
+ * The place of the app that section 9.2 shows: the `.app` bundle on
+ * macOS, the file of `$APPIMAGE`, else the program. Only for the
+ * reasons `no_write_access`, `shared_place` and `app_image_missing`;
+ * `None` for each other action (issue U5). The status is desktop only
+ * (section 4.2), so no phone gets the path.
+ */
+path: string | null, };

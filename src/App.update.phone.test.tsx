@@ -45,6 +45,7 @@ test("no sidebar line and no page of the updater on a phone", async () => {
           notes: null,
           action: { kind: "install" },
           skipped: false,
+          path: null,
         },
       },
     }),

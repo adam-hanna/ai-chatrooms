@@ -58,6 +58,7 @@ export const UPDATE_STATUS: UpdateStatus = {
   phase: { kind: "idle" },
   error: null,
   lastInstall: null,
+  system: "macos",
 };
 
 // The recorded room of the phone build in a browser.
