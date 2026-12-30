@@ -239,7 +239,10 @@ describe("after the download", () => {
   test("the error: Try again starts the download again", async () => {
     const { api } = show(status({ error: "the download stopped" }));
     expect(within(dialog()).getByText(/^The update failed: the download stopped\./)).toBeTruthy();
-    expect(document.activeElement).toBe(button("Close"));
+    // Close removes the error in the core: the title has the first focus.
+    expect(document.activeElement).toBe(
+      within(dialog()).getByRole("heading", { name: "Version 0.3.0" }),
+    );
     await settle(() => fireEvent.click(button("Try again")));
     expect(api.startUpdate).toHaveBeenCalledTimes(1);
   });
@@ -270,6 +273,22 @@ describe("after the download", () => {
 });
 
 describe("keyboard and focus", () => {
+  test("a row change that removes the button with the focus gives the focus to the first-focus control of the new row", () => {
+    const downloading = status({ phase: { kind: "downloading", done: 1, total: 2 } });
+    const working = [{ room: "billing", member: "impl", state: "running" as const }];
+    const first = show(downloading);
+    act(() => button("Cancel").focus());
+    first.rerender(status({ phase: { kind: "confirm", working: [] } }));
+    expect(document.activeElement).toBe(button("Later"));
+    cleanup();
+    const second = show(downloading);
+    act(() => button("Close").focus());
+    second.rerender(status({ phase: { kind: "confirm", working } }));
+    expect(document.activeElement).toBe(
+      within(dialog()).getByRole("heading", { name: "Version 0.3.0" }),
+    );
+  });
+
   test("Escape closes the dialog, and the focus goes back to the opener", () => {
     render(<Harness status={status()} api={fakeApi()} startOpen={false} />);
     const opener = screen.getByRole("button", { name: "Version 0.3.0 is available" });

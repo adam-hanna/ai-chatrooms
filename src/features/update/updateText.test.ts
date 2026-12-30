@@ -411,8 +411,9 @@ describe("the first focus (section 9.2)", () => {
   test("never a button that downloads, installs or restarts", () => {
     // The offer: Close, not Update and restart.
     expect(focus(status())).toBe("Close");
-    // The error: Close, not Try again.
-    expect(focus(status({ error: "no" }))).toBe("Close");
+    // The error: the title. Try again downloads, and Close removes the error in the core.
+    expect(focus(status({ error: "no" }))).toBe("title");
+    expect(focus(status({ error: "no", autoCheck: false }))).toBe("title");
     // Confirm with no agent, and with remote access on: Later, not Restart now.
     expect(focus(status({ phase: { kind: "confirm", working: [] } }))).toBe("Later");
     const remote = { ...LINUX, remoteOn: true };

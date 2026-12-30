@@ -283,29 +283,34 @@ function remoteText(facts: UpdateFacts): string {
  * `Installing` or `Broken` in place of a dialog.
  */
 /**
- * The actions that start a download, an install or a restart. A button with
- * such an action never takes the first focus (section 9.2): the dialog can
- * open by itself while the user types, and a key press that was meant for
- * the composer must not start one.
+ * The actions that change something in the core: a download, an install, a
+ * restart, a skip, a cancel, or the removal of an error. A button with such
+ * an action never takes the first focus (section 9.2): the dialog can open
+ * by itself while the user types, and a key press that was meant for the
+ * composer must not change the core. Later and Close only close the dialog,
+ * and Open release page only opens the browser.
  */
 export const UNSAFE_ACTIONS: ReadonlySet<UpdateButtonAction> = new Set([
   "update",
   "try_again",
   "restart_now",
   "restart_when_idle",
+  "skip",
+  "cancel",
+  "dismiss",
 ]);
 
 /**
  * The button that takes the first focus, or `null` for the title of the
- * dialog: the first button of the row when it is safe, else Later, else
- * Close, else no button.
+ * dialog: the first button of the row when it is safe, else Later, else a
+ * Close that only closes the dialog, else the title.
  */
 export function firstFocus(view: DialogView): UpdateButton | null {
   const primary = view.buttons.find((item) => item.primary);
   if (primary !== undefined && !UNSAFE_ACTIONS.has(primary.action)) return primary;
   return (
     view.buttons.find((item) => item.action === "later") ??
-    view.buttons.find((item) => item.action === "close" || item.action === "dismiss") ??
+    view.buttons.find((item) => item.action === "close") ??
     null
   );
 }

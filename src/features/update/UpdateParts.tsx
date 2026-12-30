@@ -9,7 +9,7 @@ import type { UpdateStatus } from "../../bindings/UpdateStatus";
 import { errorText, shortenHome } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import type { UpdateApi } from "./api";
-import { coverView, earlierAppText, resultView, sidebarText } from "./updateText";
+import { coverView, earlierAppText, resultView, SWITCH_OFF_TEXT, sidebarText } from "./updateText";
 import "./update.css";
 
 /**
@@ -124,7 +124,8 @@ export function UpdateResultLine(props: {
     >
       <span>{view.kind === "failed" ? `${view.text}: ${view.error}` : view.text}</span>
       <span className="update-result-buttons">
-        {view.kind === "failed" && (
+        {/* With the switch off the core refuses the check and the start (5.2). */}
+        {view.kind === "failed" && status?.autoCheck === true && (
           <button type="button" aria-disabled={busy} onClick={() => void run(tryAgain)}>
             Try again
           </button>
@@ -137,6 +138,7 @@ export function UpdateResultLine(props: {
           Close
         </button>
       </span>
+      {view.kind === "failed" && status?.autoCheck === false && <span>{SWITCH_OFF_TEXT}</span>}
       {error !== null && <span className="field-error">{errorText(error)}</span>}
     </div>
   );

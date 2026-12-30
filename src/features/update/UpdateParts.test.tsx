@@ -193,6 +193,22 @@ describe("the line after a restart", () => {
     expect(api.checkForUpdate).not.toHaveBeenCalled();
   });
 
+  test("with the switch off: no Try again, and the text of the switch", () => {
+    render(
+      <UpdateResultLine
+        status={status({
+          autoCheck: false,
+          lastInstall: { kind: "failed", from: "0.2.0", to: "0.3.0", text: "no" },
+        })}
+        api={fakeApi()}
+        onOpen={vi.fn()}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Close" })).toBeTruthy();
+    expect(screen.getByText(/^Updates are off\. Turn on/)).toBeTruthy();
+  });
+
   test("a refused Try again shows its error, and the line stays", async () => {
     const api = fakeApi();
     api.checkForUpdate.mockRejectedValueOnce(new CoreError("unavailable", "Updates are off."));
