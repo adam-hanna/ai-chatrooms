@@ -188,6 +188,10 @@ impl AppParts for FakeApp {
         let _permit = self.turn_off_gate.acquire().await.unwrap();
     }
 
+    fn cancel_pairing(&self) {
+        self.calls.lock().unwrap().push("cancel_pairing");
+    }
+
     fn exit(&self) {
         self.calls.lock().unwrap().push("exit");
     }
@@ -373,6 +377,24 @@ fn row_off_close_ends_the_app() {
         );
         assert!(rig.window.calls().is_empty(), "{remote:?}");
         assert!(rig.tray_shows().is_empty(), "{remote:?}");
+        assert!(rig.app.calls().is_empty(), "{remote:?}");
+    }
+}
+
+/// Issue #599: a close that puts the window away (hide or minimize) ends
+/// the live pairing, so that no pairing code stays live with nobody to see
+/// it. The settings page stays mounted, so its own "Cancel" does not run.
+#[test]
+fn a_close_that_puts_the_window_away_ends_the_pairing() {
+    for os in ["macos", "windows", "linux"] {
+        let rig = rig(RigOptions {
+            os,
+            remote: view(RemoteState::On),
+            ..RigOptions::default()
+        });
+        rig.step();
+        assert_eq!(rig.background.close_requested(), CloseAction::Hide);
+        assert_eq!(rig.app.calls(), ["cancel_pairing"], "{os}");
     }
 }
 

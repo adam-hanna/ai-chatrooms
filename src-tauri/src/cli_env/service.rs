@@ -1425,6 +1425,7 @@ mod tests {
                 fallback_models: Vec::new(),
                 texts: Default::default(),
                 moderator_default: None,
+                remote_note: None,
             };
             self.entries
                 .lock()

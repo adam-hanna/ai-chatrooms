@@ -167,6 +167,7 @@ impl Rig {
                 app_version: APP.to_owned(),
                 computer_name: "Desk".to_owned(),
                 os: Some(self.os.clone()),
+                system_warning: None,
             },
             settings,
         )
@@ -1447,6 +1448,7 @@ async fn a_bind_that_fails_after_turn_off_leaves_the_state_off() {
             app_version: APP.to_owned(),
             computer_name: "Desk".to_owned(),
             os: Some(rig.os.clone()),
+            system_warning: None,
         },
         settings,
     );

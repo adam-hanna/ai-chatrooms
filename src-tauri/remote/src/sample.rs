@@ -278,6 +278,7 @@ fn push_samples() -> Vec<(&'static str, Push)> {
     let notice = |seq, member_name, count| Push::Notice {
         seq,
         kind: "approval".into(),
+        room_id: Some("room-1".into()),
         room_name: "Room".into(),
         member_name,
         count,
@@ -290,6 +291,7 @@ fn push_samples() -> Vec<(&'static str, Push)> {
     let unknown_notice = Push::Notice {
         seq: 2,
         kind: UNKNOWN_KIND.into(),
+        room_id: None,
         room_name: "Room".into(),
         member_name: Some("Agent".into()),
         count: 1,

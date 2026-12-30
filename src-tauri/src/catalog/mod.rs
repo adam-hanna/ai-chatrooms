@@ -85,6 +85,14 @@ pub struct ProviderEntry {
     /// new moderator (`docs/design-m5.md`, section 14). `None`: no
     /// suggestion.
     pub moderator_default: Option<ModeratorDefault>,
+    /// The text `texts.remoteNote` (issue #598): the allowed commands of
+    /// this CLI that run with no sandbox, as one case of the warning of
+    /// remote access on Windows and Linux (`docs/design-phone.md`, section
+    /// 19.3). The core puts it after "An agent is such a program when it
+    /// runs a command with no sandbox: on Full auto, after 'Allow once' or
+    /// an 'Always allow' rule,". `None`: this CLI adds no case. The UI does
+    /// not get it: the core builds the whole warning.
+    pub remote_note: Option<String>,
 }
 
 /// What happened to the user file (section 5.3).
@@ -129,6 +137,15 @@ impl Catalog {
     /// The entry of a provider.
     pub fn entry(&self, id: &ProviderId) -> Option<&ProviderEntry> {
         self.entries.get(id)
+    }
+
+    /// The text `remoteNote` of each entry that has one, in the order of
+    /// the IDs (issue #598).
+    pub fn remote_notes(&self) -> Vec<String> {
+        self.entries
+            .values()
+            .filter_map(|entry| entry.remote_note.clone())
+            .collect()
     }
 
     /// The ID of each provider, in order.
@@ -249,6 +266,8 @@ struct RawTexts {
     adopt_note: Option<String>,
     #[serde(default)]
     approval_note: Option<String>,
+    #[serde(default)]
+    remote_note: Option<String>,
 }
 
 impl RawEntry {
@@ -297,6 +316,7 @@ impl RawEntry {
             ("settingsNote", &texts.settings_note),
             ("adoptNote", &texts.adopt_note),
             ("approvalNote", &texts.approval_note),
+            ("remoteNote", &texts.remote_note),
         ] {
             if let Some(text) = text {
                 check_text(name, text)?;
@@ -315,6 +335,7 @@ impl RawEntry {
                 approval_note: texts.approval_note,
             },
             moderator_default,
+            remote_note: texts.remote_note,
         })
     }
 }

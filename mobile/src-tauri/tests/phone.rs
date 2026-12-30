@@ -318,6 +318,7 @@ async fn while_locked_no_content_reaches_the_webview_and_notices_have_no_names()
     assert!(rig.computer.push(Push::Notice {
         seq: 2,
         kind: "approval".to_owned(),
+        room_id: Some("r1".to_owned()),
         room_name: format!("Room {MARKER}"),
         member_name: Some(format!("Agent {MARKER}")),
         count: 1,
@@ -554,29 +555,34 @@ async fn notices_follow_the_switches_and_skip_the_room_in_front() {
         .interest(Some("r1".into()), Some("Billing".into()))
         .await
         .unwrap();
-    let notice = |seq, kind: &str, room: &str| Push::Notice {
+    let notice = |seq, kind: &str, id: Option<&str>, room: &str| Push::Notice {
         seq,
         kind: kind.to_owned(),
+        room_id: id.map(str::to_owned),
         room_name: room.to_owned(),
         member_name: Some("impl".to_owned()),
         count: 1,
     };
-    rig.computer.push(notice(1, "approval", "Billing"));
-    rig.computer.push(notice(2, "quiet", "Other"));
-    rig.computer.push(notice(3, "new_phone", "Billing"));
+    rig.computer
+        .push(notice(1, "approval", Some("r1"), "Billing"));
+    rig.computer.push(notice(2, "quiet", Some("r2"), "Other"));
+    rig.computer.push(notice(3, "new_phone", None, "Billing"));
+    // Issue #599: another room with the same name is not the room in front.
+    rig.computer
+        .push(notice(4, "agent_error", Some("r3"), "Billing"));
     let ui = rig.ui.clone();
-    until("three notices to the UI", || {
+    until("four notices to the UI", || {
         ui.names()
             .iter()
             .filter(|name| *name == ui::PHONE_NOTICE)
             .count()
-            == 3
+            == 4
     })
     .await;
-    // Each notification shows from its own blocking task, so the two can
-    // come in either order, and after the events of the UI.
+    // Each notification shows from its own blocking task, so they can
+    // come in any order, and after the events of the UI.
     let notifier = rig.notifier.clone();
-    until("two notifications", || notifier.shown().len() == 2).await;
+    until("three notifications", || notifier.shown().len() == 3).await;
     let mut shown = rig.notifier.shown();
     shown.sort();
     assert_eq!(
@@ -585,6 +591,7 @@ async fn notices_follow_the_switches_and_skip_the_room_in_front() {
             "A new phone connected to your computer. If it is not yours, remove it at the computer."
                 .to_owned(),
             "A room is quiet".to_owned(),
+            "An agent stopped with an error".to_owned(),
         ]
     );
 }
@@ -878,6 +885,7 @@ async fn no_room_content_goes_to_the_disk_of_the_phone() {
     rig.computer.push(Push::Notice {
         seq: 2,
         kind: "approval".to_owned(),
+        room_id: Some("r9".to_owned()),
         room_name: MARKER.to_owned(),
         member_name: Some(MARKER.to_owned()),
         count: 1,
@@ -1619,6 +1627,7 @@ async fn a_notification_that_waits_does_not_stop_the_events() {
     rig.computer.push(Push::Notice {
         seq: 1,
         kind: "approval".to_owned(),
+        room_id: Some("r2".to_owned()),
         room_name: "Other".to_owned(),
         member_name: None,
         count: 1,
@@ -2838,6 +2847,7 @@ fn a_notification_that_waits_during_start_again_does_not_show() {
         let notice = |seq, room: &str| Push::Notice {
             seq,
             kind: "quiet".to_owned(),
+            room_id: Some(room.to_owned()),
             room_name: room.to_owned(),
             member_name: None,
             count: 1,

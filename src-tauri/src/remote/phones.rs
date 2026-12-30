@@ -112,6 +112,9 @@ impl Default for LaneLimits {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PhoneNoticeFrame {
     pub kind: String,
+    /// The ID of the room, or `None` for a notice of the computer (issue
+    /// #599).
+    pub room_id: Option<String>,
     pub room_name: String,
     pub member_name: Option<String>,
     pub count: u32,
@@ -121,6 +124,7 @@ impl PhoneNoticeFrame {
     fn bytes(&self) -> usize {
         ENTRY_BYTES
             + self.kind.len()
+            + self.room_id.as_ref().map_or(0, String::len)
             + self.room_name.len()
             + self.member_name.as_ref().map_or(0, String::len)
     }
@@ -565,6 +569,7 @@ impl Lanes {
                 let push = Push::Notice {
                     seq,
                     kind: notice.kind,
+                    room_id: notice.room_id,
                     room_name: notice.room_name,
                     member_name: notice.member_name,
                     count: notice.count,
@@ -1196,6 +1201,7 @@ mod tests {
         phones.notice(
             &PhoneNoticeFrame {
                 kind: NEW_PHONE_NOTICE.into(),
+                room_id: None,
                 room_name: "Desk".into(),
                 member_name: Some("Pixel".into()),
                 count: 1,
