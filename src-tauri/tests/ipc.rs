@@ -3770,7 +3770,13 @@ fn assert_failed_write_sends_none(
     fail_writes(harness, table, true);
     let answer = harness.invoke(command, args);
     fail_writes(harness, table, false);
-    assert!(answer.is_err(), "{command} did not fail: {answer:?}");
+    // The failure must be the one of the write: an error of another kind
+    // (an argument that the command refuses first) proves nothing.
+    let error = match answer {
+        Ok(value) => panic!("{command} did not fail: {value}"),
+        Err(error) => error,
+    };
+    assert_eq!(error_kind(&error), "database", "{command}: {error}");
     assert_no_data_event(harness, received, part);
 }
 
@@ -4012,10 +4018,16 @@ fn a_new_or_revoked_approval_rule_sends_data_changed_and_a_failed_write_sends_no
 fn the_write_of_a_template_sends_data_changed_and_a_failed_write_sends_none() {
     let (harness, received) = data_harness(HubMode::Stopped, None);
     let part = DataPart::Templates;
+    // The check of a template refuses a repository path that is not
+    // absolute. `/repo` is not absolute on Windows: use the temporary folder
+    // of the harness, as the other template tests do.
+    let mut spec = new_room_spec();
+    spec["repoPath"] = json!(harness.dir.path().to_string_lossy());
+    let save = json!({ "name": "t", "spec": spec, "replace": false });
     let error = harness
         .invoke(
             "save_template",
-            json!({ "name": "  ", "spec": new_room_spec(), "replace": false }),
+            json!({ "name": "  ", "spec": spec, "replace": false }),
         )
         .unwrap_err();
     assert_eq!(error_kind(&error), "invalid", "{error}");
@@ -4026,11 +4038,9 @@ fn the_write_of_a_template_sends_data_changed_and_a_failed_write_sends_none() {
         part,
         "templates",
         "save_template",
-        valid_args("save_template"),
+        save.clone(),
     );
-    let saved = harness
-        .invoke("save_template", valid_args("save_template"))
-        .unwrap();
+    let saved = harness.invoke("save_template", save).unwrap();
     assert_data_event(&received, part, "save_template");
     let error = harness
         .invoke("delete_template", json!({ "id": "nothing" }))
