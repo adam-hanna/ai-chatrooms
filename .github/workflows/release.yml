@@ -717,9 +717,13 @@ jobs:
           echo "Version $version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
-      # The packages of ci.yml, and Xvfb and fuse3 for the smoke test on the
-      # runner. No cache (see the rules above). A slow mirror can hang, so
-      # each of two tries has a limit, as in ci.yml.
+      # The packages of ci.yml: the system packages that Tauri needs, and zsh
+      # for the differential test of the shell splitter
+      # (tests/shell_line_shells.rs, #499). Then Xvfb and fuse3 for the smoke
+      # test on the runner. scripts/release-workflow.test.mjs checks that each
+      # package of the Linux job of ci.yml is here. No cache (see the rules
+      # above). A slow mirror can hang, so each of two tries has a limit, as
+      # in ci.yml.
       - name: Install the system packages that Tauri and the smoke test need
         timeout-minutes: 19
         shell: bash
@@ -734,6 +738,7 @@ jobs:
             libssl-dev
             libayatana-appindicator3-dev
             librsvg2-dev
+            zsh
             xvfb
             fuse3
         run: |

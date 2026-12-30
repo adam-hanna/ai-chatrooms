@@ -420,6 +420,76 @@ describe("the job sign_proof", () => {
   });
 });
 
+// The build jobs run the checks of CI (`pnpm check:ci`), so each one needs
+// what the job of CI for its system sets up. A test that needs a new system
+// package then cannot break only the release.
+describe("the build jobs have what the checks of ci.yml need", () => {
+  const ci = readFileSync(join(root, ".github", "workflows", "ci.yml"), "utf8").replace(
+    /\r\n/g,
+    "\n",
+  );
+  const ciJobs = jobsOf(ci);
+  /** The packages of the folded value `APT_PACKAGES: >-` of a job. */
+  const packagesOf = (lines) => {
+    const start = lines.findIndex((line) => /^\s+APT_PACKAGES: >-$/.test(line));
+    expect(start, "the job has APT_PACKAGES").toBeGreaterThan(-1);
+    const indent = lines[start].length - lines[start].trimStart().length;
+    const packages = [];
+    for (const line of lines.slice(start + 1)) {
+      if (line.length - line.trimStart().length <= indent) {
+        break;
+      }
+      packages.push(...line.trim().split(/\s+/));
+    }
+    return packages;
+  };
+  // The packages of ci.yml that the release does not need. None today.
+  const NOT_FOR_THE_RELEASE = [];
+
+  test("each package of the Linux job of ci.yml is in the Linux build job", () => {
+    const ciPackages = packagesOf(ciJobs.get("linux"));
+    expect(ciPackages).toContain("zsh");
+    const releasePackages = packagesOf(job("linux"));
+    const missing = ciPackages.filter(
+      (name) => !releasePackages.includes(name) && !NOT_FOR_THE_RELEASE.includes(name),
+    );
+    expect(missing).toEqual([]);
+  });
+
+  test("the macOS and Windows build jobs run on the runners of ci.yml, with the same setup", () => {
+    const runner = (lines) => lines.find((line) => /^ {4}runs-on: /.test(line));
+    // The setup steps before the checks: the actions and the commands, with
+    // no cache (the release uses none) and no option of an action.
+    const setup = (lines) => {
+      const steps = stepsOf(lines);
+      const checks = steps.findIndex((step) => step.includes("run: pnpm check:ci"));
+      expect(checks).toBeGreaterThan(-1);
+      return steps
+        .slice(0, checks + 1)
+        .map((step) => /uses: ([^@\s]+)@|run: (.*)$/m.exec(step))
+        .filter((match) => match !== null)
+        .map((match) => match[1] ?? match[2])
+        .filter((name) => name !== "Swatinem/rust-cache" && !name.startsWith("|"));
+    };
+    for (const name of ["macos", "windows"]) {
+      expect(runner(job(name)), name).toBe(runner(ciJobs.get(name)));
+      expect(setup(job(name)), name).toEqual(setup(ciJobs.get(name)));
+    }
+    // The Linux build job runs on an older image on purpose (the AppImage,
+    // docs/design-m4.md, section 11.5), with the same setup.
+    expect(runner(job("linux"))).toBe("    runs-on: ubuntu-22.04");
+    expect(setup(job("linux"))).toEqual(
+      setup(ciJobs.get("linux")).filter((name) => !name.startsWith("actions/cache/")),
+    );
+  });
+
+  test("the checks get AICHATROOMS_NO_LOGIN_SHELL from scripts/check.mjs, as in ci.yml", () => {
+    expect(ci).toContain('AICHATROOMS_NO_LOGIN_SHELL: "1"');
+    const check = readFileSync(join(root, "scripts", "check.mjs"), "utf8");
+    expect(check).toContain('AICHATROOMS_NO_LOGIN_SHELL: "1"');
+  });
+});
+
 describe("the whole workflow", () => {
   test("each action is pinned by its commit hash", () => {
     const uses = workflow.split("\n").filter((line) => /^\s+(?:- )?uses: /.test(line));
