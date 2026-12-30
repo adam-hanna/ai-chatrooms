@@ -603,6 +603,519 @@ fn children_with_parent(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Issue #561 (#431): the owner of a loopback connection. Keep this block
+// together, so that a merge with other additions to this file stays simple.
+
+/// New (#431): the bus runs the peer check on macOS (owner decision O9 of
+/// `docs/design-agent-identity.md`, section 13). A rule of the build, never a
+/// setting.
+#[cfg(target_os = "macos")]
+pub const PEER_CHECK_ON: bool = true;
+
+/// New (#431): the bus runs no peer check on Linux in v0.2.0 (owner decision
+/// O9, `docs/design-agent-identity.md`, section 12). A rule of the build,
+/// never a setting.
+#[cfg(target_os = "linux")]
+pub const PEER_CHECK_ON: bool = false;
+
+/// The read of the sockets of one process for
+/// [`super::loopback_connection_owner`]. Linux has no form yet (issue 9 of
+/// `docs/design-agent-identity-issues.md`): `ErrorKind::Unsupported`.
+#[cfg(target_os = "linux")]
+pub(super) fn loopback_socket_held(
+    pid: u32,
+    client: std::net::SocketAddrV4,
+    server: std::net::SocketAddrV4,
+) -> std::io::Result<super::SocketRead> {
+    let _ = (pid, client, server);
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "this system has no peer check of the bus",
+    ))
+}
+
+/// The layout of `struct socket_fdinfo` of `<sys/proc_info.h>` (macOS SDK),
+/// down to the TCP part. `libc` declares `proc_fdinfo` and `vinfo_stat`, but
+/// not these. Each field is plain data: each bit pattern is a valid value.
+/// The assertions below compare each size and each offset that the code
+/// reads with the values that the C compiler gives for the SDK header
+/// (macOS 27 SDK, arm64; the types have fixed widths, so x86_64 is the
+/// same).
+#[cfg(target_os = "macos")]
+#[allow(
+    dead_code,
+    reason = "the fields give the layout of the C structs; the code reads only some"
+)]
+mod socket_info {
+    /// `struct proc_fileinfo`.
+    #[repr(C)]
+    pub struct ProcFileinfo {
+        pub fi_openflags: u32,
+        pub fi_status: u32,
+        pub fi_offset: libc::off_t,
+        pub fi_type: i32,
+        pub fi_guardflags: u32,
+    }
+
+    /// `struct sockbuf_info`.
+    #[repr(C)]
+    pub struct SockbufInfo {
+        pub sbi_cc: u32,
+        pub sbi_hiwat: u32,
+        pub sbi_mbcnt: u32,
+        pub sbi_mbmax: u32,
+        pub sbi_lowat: u32,
+        pub sbi_flags: libc::c_short,
+        pub sbi_timeo: libc::c_short,
+    }
+
+    /// The anonymous `insi_v6` part of `struct in_sockinfo`.
+    #[repr(C)]
+    pub struct InV6 {
+        pub in6_hlim: u8,
+        pub in6_cksum: libc::c_int,
+        pub in6_ifindex: libc::c_ushort,
+        pub in6_hops: libc::c_short,
+    }
+
+    /// `struct in_sockinfo`. `insi_faddr` and `insi_laddr` are a union of
+    /// `struct in4in6_addr` (12 bytes of padding, then the IPv4 address) and
+    /// `struct in6_addr`: 16 bytes each, in network byte order.
+    #[repr(C)]
+    pub struct InSockinfo {
+        /// The remote port, in network byte order in the low 16 bits.
+        pub insi_fport: libc::c_int,
+        /// The local port, in network byte order in the low 16 bits.
+        pub insi_lport: libc::c_int,
+        pub insi_gencnt: u64,
+        pub insi_flags: u32,
+        pub insi_flow: u32,
+        /// `INI_IPV4` and `INI_IPV6`.
+        pub insi_vflag: u8,
+        pub insi_ip_ttl: u8,
+        pub rfu_1: u32,
+        pub insi_faddr: [u8; 16],
+        pub insi_laddr: [u8; 16],
+        pub insi_v4: u8,
+        pub insi_v6: InV6,
+    }
+
+    /// `struct tcp_sockinfo`.
+    #[repr(C)]
+    pub struct TcpSockinfo {
+        pub tcpsi_ini: InSockinfo,
+        pub tcpsi_state: libc::c_int,
+        pub tcpsi_timer: [libc::c_int; 4],
+        pub tcpsi_mss: libc::c_int,
+        pub tcpsi_flags: u32,
+        pub rfu_1: u32,
+        pub tcpsi_tp: u64,
+    }
+
+    /// The union `soi_proto` of `struct socket_info`: 528 bytes (its largest
+    /// member is `struct un_sockinfo`), aligned to 8. Each member starts at
+    /// offset 0, so the TCP member is the first field here and the rest is
+    /// padding. With no Rust union, the read of the TCP part needs no
+    /// `unsafe`.
+    #[repr(C)]
+    pub struct SoiProto {
+        pub pri_tcp: TcpSockinfo,
+        pub rest: [u8; 528 - std::mem::size_of::<TcpSockinfo>()],
+    }
+
+    /// `struct socket_info`.
+    #[repr(C)]
+    pub struct SocketInfo {
+        pub soi_stat: libc::vinfo_stat,
+        pub soi_so: u64,
+        pub soi_pcb: u64,
+        pub soi_type: libc::c_int,
+        pub soi_protocol: libc::c_int,
+        pub soi_family: libc::c_int,
+        pub soi_options: libc::c_short,
+        pub soi_linger: libc::c_short,
+        pub soi_state: libc::c_short,
+        pub soi_qlen: libc::c_short,
+        pub soi_incqlen: libc::c_short,
+        pub soi_qlimit: libc::c_short,
+        pub soi_timeo: libc::c_short,
+        pub soi_error: libc::c_ushort,
+        pub soi_oobmark: u32,
+        pub soi_rcv: SockbufInfo,
+        pub soi_snd: SockbufInfo,
+        pub soi_kind: libc::c_int,
+        pub rfu_1: u32,
+        pub soi_proto: SoiProto,
+    }
+
+    /// `struct socket_fdinfo`: the answer of `PROC_PIDFDSOCKETINFO`.
+    #[repr(C)]
+    pub struct SocketFdinfo {
+        pub pfi: ProcFileinfo,
+        pub psi: SocketInfo,
+    }
+
+    /// `PROC_PIDFDSOCKETINFO` of `<sys/proc_info.h>`.
+    pub const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+    /// `SOCKINFO_TCP` of `<sys/proc_info.h>`.
+    pub const SOCKINFO_TCP: libc::c_int = 2;
+    /// `INI_IPV4` of `<sys/proc_info.h>`.
+    pub const INI_IPV4: u8 = 0x1;
+    /// `INI_IPV6` of `<sys/proc_info.h>`.
+    pub const INI_IPV6: u8 = 0x2;
+
+    // The values of the C compiler for the SDK header (`sizeof`, `offsetof`,
+    // `_Alignof`). A build with another layout fails here.
+    const _: () = {
+        use std::mem::{align_of, offset_of, size_of};
+        assert!(size_of::<libc::proc_fdinfo>() == 8);
+        assert!(size_of::<ProcFileinfo>() == 24);
+        assert!(size_of::<libc::vinfo_stat>() == 136);
+        assert!(size_of::<SockbufInfo>() == 24);
+        assert!(size_of::<InSockinfo>() == 80);
+        assert!(offset_of!(InSockinfo, insi_vflag) == 24);
+        assert!(offset_of!(InSockinfo, insi_faddr) == 32);
+        assert!(offset_of!(InSockinfo, insi_laddr) == 48);
+        assert!(offset_of!(InSockinfo, insi_v4) == 64);
+        assert!(offset_of!(InSockinfo, insi_v6) == 68);
+        assert!(size_of::<TcpSockinfo>() == 120);
+        assert!(offset_of!(TcpSockinfo, tcpsi_state) == 80);
+        assert!(offset_of!(TcpSockinfo, tcpsi_tp) == 112);
+        assert!(size_of::<SoiProto>() == 528);
+        assert!(size_of::<SocketInfo>() == 768);
+        assert!(offset_of!(SocketInfo, soi_so) == 136);
+        assert!(offset_of!(SocketInfo, soi_type) == 152);
+        assert!(offset_of!(SocketInfo, soi_protocol) == 156);
+        assert!(offset_of!(SocketInfo, soi_family) == 160);
+        assert!(offset_of!(SocketInfo, soi_oobmark) == 180);
+        assert!(offset_of!(SocketInfo, soi_rcv) == 184);
+        assert!(offset_of!(SocketInfo, soi_kind) == 232);
+        assert!(offset_of!(SocketInfo, soi_proto) == 240);
+        assert!(align_of::<SocketInfo>() == 8);
+        assert!(size_of::<SocketFdinfo>() == 792);
+        assert!(offset_of!(SocketFdinfo, psi) == 24);
+        assert!(align_of::<SocketFdinfo>() == 8);
+    };
+}
+
+/// The most descriptors of one process that the lookup reads. The open file
+/// limit of the core is 10240 (`OPEN_FILE_TARGET`); a CLI has far fewer. A
+/// process with more gives an error.
+#[cfg(target_os = "macos")]
+const MAX_DESCRIPTORS: usize = 1 << 18;
+
+/// Sets `errno` of this thread to 0, so that a 0 from a `libproc` call can
+/// tell "no data" from an error.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn clear_errno() {
+    // SAFETY: `__error` returns the address of `errno` of the calling
+    // thread. It is valid and aligned for the life of the thread.
+    unsafe { *libc::__error() = 0 };
+}
+
+/// `errno` of this thread.
+#[cfg(target_os = "macos")]
+fn errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// The read of the sockets of one process for
+/// [`super::loopback_connection_owner`]: the descriptor list
+/// (`PROC_PIDLISTFDS`), then the socket info of each socket descriptor
+/// (`PROC_PIDFDSOCKETINFO`). The caller checks the identity before and after.
+#[cfg(target_os = "macos")]
+pub(super) fn loopback_socket_held(
+    pid: u32,
+    client: std::net::SocketAddrV4,
+    server: std::net::SocketAddrV4,
+) -> std::io::Result<super::SocketRead> {
+    let Some(raw) = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 0) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "no process can have this pid",
+        ));
+    };
+    let Some(descriptors) = descriptor_list(raw)? else {
+        return Ok(super::SocketRead::Gone);
+    };
+    let socket_type = u32::try_from(libc::PROX_FDTYPE_SOCKET).unwrap_or(u32::MAX);
+    for descriptor in descriptors
+        .iter()
+        .filter(|descriptor| descriptor.proc_fdtype == socket_type)
+    {
+        match socket_of(raw, descriptor.proc_fd)? {
+            SocketAnswer::Info(info) => {
+                if is_connection(&info, client, server)? {
+                    return Ok(super::SocketRead::Held);
+                }
+            }
+            SocketAnswer::Closed => {}
+            SocketAnswer::Gone => return Ok(super::SocketRead::Gone),
+        }
+    }
+    Ok(super::SocketRead::NotHeld)
+}
+
+/// The descriptors of `pid`, or `None` when no process has the pid.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn descriptor_list(pid: libc::pid_t) -> std::io::Result<Option<Vec<libc::proc_fdinfo>>> {
+    let entry = std::mem::size_of::<libc::proc_fdinfo>();
+    let mut capacity = 256usize;
+    loop {
+        let mut list: Vec<libc::proc_fdinfo> = Vec::with_capacity(capacity);
+        let bytes = libc::c_int::try_from(capacity.saturating_mul(entry))
+            .map_err(|_| std::io::Error::other("the descriptor list is too long"))?;
+        clear_errno();
+        // SAFETY: the buffer is the spare room of `list`: `capacity` entries
+        // of `proc_fdinfo` (`bytes` bytes), aligned for that type. The call
+        // writes at most `bytes` bytes and returns the count of bytes that it
+        // wrote, or 0 with `errno` on an error.
+        let written = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                list.as_mut_ptr().cast::<libc::c_void>(),
+                bytes,
+            )
+        };
+        if written == 0 {
+            match errno() {
+                // A process with no descriptor.
+                0 => return Ok(Some(Vec::new())),
+                libc::ESRCH => return Ok(None),
+                code => return Err(std::io::Error::from_raw_os_error(code)),
+            }
+        }
+        let written = usize::try_from(written)
+            .ok()
+            .filter(|written| *written <= capacity * entry && written % entry == 0)
+            .ok_or_else(|| std::io::Error::other("the descriptor list has a wrong length"))?;
+        // A full buffer can hide more descriptors (the list grows between
+        // two calls): read again with more room.
+        if written == capacity * entry {
+            if capacity >= MAX_DESCRIPTORS {
+                return Err(std::io::Error::other(
+                    "the process has too many descriptors",
+                ));
+            }
+            capacity *= 4;
+            continue;
+        }
+        // SAFETY: the call wrote `written / entry` whole entries at the start
+        // of the buffer (checked above), and each bit pattern is a valid
+        // `proc_fdinfo` (two integers).
+        unsafe { list.set_len(written / entry) };
+        return Ok(Some(list));
+    }
+}
+
+/// The answer of one socket read.
+#[cfg(target_os = "macos")]
+enum SocketAnswer {
+    Info(Box<socket_info::SocketFdinfo>),
+    /// The descriptor is closed, or it is no socket any more.
+    Closed,
+    /// No process has the pid.
+    Gone,
+}
+
+/// The socket info of the descriptor `fd` of `pid`.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn socket_of(pid: libc::pid_t, fd: i32) -> std::io::Result<SocketAnswer> {
+    let size = std::mem::size_of::<socket_info::SocketFdinfo>();
+    let bytes = libc::c_int::try_from(size)
+        .map_err(|_| std::io::Error::other("the socket info is too large"))?;
+    // SAFETY: `SocketFdinfo` is plain data (integers and arrays of
+    // integers), so all zero bytes are a valid value.
+    let mut info: Box<socket_info::SocketFdinfo> = Box::new(unsafe { std::mem::zeroed() });
+    clear_errno();
+    // SAFETY: the buffer is one `SocketFdinfo` of `bytes` bytes, with the
+    // layout of `struct socket_fdinfo` (the assertions of `socket_info`).
+    // The call writes at most `bytes` bytes and returns the count of bytes
+    // that it wrote, or 0 with `errno` on an error.
+    let written = unsafe {
+        libc::proc_pidfdinfo(
+            pid,
+            fd,
+            socket_info::PROC_PIDFDSOCKETINFO,
+            (&raw mut *info).cast::<libc::c_void>(),
+            bytes,
+        )
+    };
+    if written == bytes {
+        return Ok(SocketAnswer::Info(info));
+    }
+    if written != 0 {
+        return Err(std::io::Error::other("the socket info has a wrong length"));
+    }
+    match errno() {
+        libc::EBADF | libc::ENOTSOCK => Ok(SocketAnswer::Closed),
+        libc::ESRCH => Ok(SocketAnswer::Gone),
+        0 => Err(std::io::Error::other("the socket info is empty")),
+        code => Err(std::io::Error::from_raw_os_error(code)),
+    }
+}
+
+/// True when `info` is a TCP socket of the IPv4 connection from `client` to
+/// `server`: the local address and port are `client`, the remote address
+/// and port are `server`, and the system reports an IPv4 connection.
+#[cfg(target_os = "macos")]
+fn is_connection(
+    info: &socket_info::SocketFdinfo,
+    client: std::net::SocketAddrV4,
+    server: std::net::SocketAddrV4,
+) -> std::io::Result<bool> {
+    let socket = &info.psi;
+    if socket.soi_kind != socket_info::SOCKINFO_TCP
+        || socket.soi_protocol != libc::IPPROTO_TCP
+        || (socket.soi_family != libc::AF_INET && socket.soi_family != libc::AF_INET6)
+    {
+        return Ok(false);
+    }
+    let ip = &socket.soi_proto.pri_tcp.tcpsi_ini;
+    // An IPv6 connection, or a socket of both families that is not
+    // connected: its addresses are no IPv4 pair.
+    if ip.insi_vflag & socket_info::INI_IPV4 == 0 || ip.insi_vflag & socket_info::INI_IPV6 != 0 {
+        return Ok(false);
+    }
+    Ok(ipv4_of(&ip.insi_laddr) == *client.ip()
+        && port_of(ip.insi_lport)? == client.port()
+        && ipv4_of(&ip.insi_faddr) == *server.ip()
+        && port_of(ip.insi_fport)? == server.port())
+}
+
+/// The IPv4 address of a `struct in4in6_addr`: its last 4 bytes.
+#[cfg(target_os = "macos")]
+fn ipv4_of(address: &[u8; 16]) -> std::net::Ipv4Addr {
+    std::net::Ipv4Addr::new(address[12], address[13], address[14], address[15])
+}
+
+/// A port of `struct in_sockinfo`: a value of 16 bits in network byte order.
+/// Another value is an error.
+#[cfg(target_os = "macos")]
+fn port_of(value: libc::c_int) -> std::io::Result<u16> {
+    u16::try_from(value)
+        .map(u16::from_be)
+        .map_err(|_| std::io::Error::other("the socket info has a wrong port"))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+/// A child process of a test that holds the client end of a loopback
+/// connection and waits (#431), for the tests of
+/// [`super::loopback_connection_owner`]. The drop ends it through its own
+/// handle (its pid) and reaps it. macOS and Linux only: the peer check runs
+/// only on macOS in v0.2.0, and no test on Windows needs it.
+#[derive(Debug)]
+pub struct LoopbackChild {
+    child: std::process::Child,
+    identity: ProcessIdentity,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl LoopbackChild {
+    /// Starts `/usr/bin/nc`, which opens a connection to `listener` and
+    /// waits for its stdin, and accepts that connection. Returns the child
+    /// and the server end. The client address of the child is the
+    /// `peer_addr` of the server end.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the start, and `TimedOut` when no connection
+    /// comes in 10 s.
+    pub fn connect(
+        listener: &std::net::TcpListener,
+    ) -> std::io::Result<(Self, std::net::TcpStream)> {
+        let server = listener.local_addr()?;
+        let child = std::process::Command::new("/usr/bin/nc")
+            .arg("-n")
+            .arg(server.ip().to_string())
+            .arg(server.port().to_string())
+            .env_clear()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        // A drop of `started` on an error below ends the child.
+        let mut started = Self::started(child)?;
+        listener.set_nonblocking(true)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let accepted = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break Ok(stream),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => break Err(error),
+            }
+            if started.child.try_wait()?.is_some() {
+                break Err(std::io::Error::other("nc ended before it connected"));
+            }
+            if std::time::Instant::now() >= deadline {
+                break Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "nc did not connect",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        listener.set_nonblocking(false)?;
+        let stream = accepted?;
+        stream.set_nonblocking(false)?;
+        Ok((started, stream))
+    }
+
+    /// Starts `/bin/sleep` with `stream` as its stdin, so that the child
+    /// holds the socket of `stream` and waits. A caller that keeps a clone
+    /// of `stream` (`try_clone`) also holds it: then two processes hold one
+    /// socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the start.
+    pub fn hold(stream: std::net::TcpStream) -> std::io::Result<Self> {
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("600")
+            .env_clear()
+            .stdin(std::process::Stdio::from(OwnedFd::from(stream)))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        Self::started(child)
+    }
+
+    /// The identity of the child.
+    pub fn identity(&self) -> ProcessIdentity {
+        self.identity
+    }
+
+    fn started(mut child: std::process::Child) -> std::io::Result<Self> {
+        match facts(child.id()) {
+            Some(facts) => Ok(Self {
+                child,
+                identity: facts.identity(),
+            }),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(std::io::Error::other("the child ended at once"))
+            }
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for LoopbackChild {
+    fn drop(&mut self) {
+        // The child of this test, through its own handle: the pid is not
+        // reaped before `wait`, so no other process can have it.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 /// This system has a fork watch: [`ForkWatch::new`] gives a watch unless the
 /// kqueue does not open.
 #[cfg(target_os = "macos")]
@@ -3055,5 +3568,331 @@ mod tests {
         assert_eq!(code, 0);
         assert!(!found.is_null());
         assert_eq!(group.gr_gid, MACOS_ADMIN_GROUP);
+    }
+}
+
+/// Issue #561 (#431): the owner of a loopback connection on macOS
+/// (`docs/design-agent-identity.md`, section 11.1, "Platform"). Each test
+/// starts only its own children and ends them through their handles.
+#[cfg(test)]
+#[cfg(target_os = "macos")]
+mod loopback_owner {
+    use std::net::{
+        Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream,
+    };
+    use std::time::{Duration, Instant};
+
+    use super::super::loopback_connection_owner as owner;
+    use super::*;
+
+    fn me() -> ProcessIdentity {
+        facts(std::process::id()).unwrap().identity()
+    }
+
+    fn v4(address: SocketAddr) -> SocketAddrV4 {
+        match address {
+            SocketAddr::V4(address) => address,
+            SocketAddr::V6(address) => panic!("not IPv4: {address}"),
+        }
+    }
+
+    fn listener() -> TcpListener {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
+    }
+
+    /// A connection of the test process: the client end, the server end,
+    /// and the two addresses of the client end (local, remote).
+    fn own_connection(
+        listener: &TcpListener,
+    ) -> (TcpStream, TcpStream, SocketAddrV4, SocketAddrV4) {
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let local = v4(client.local_addr().unwrap());
+        let remote = v4(client.peer_addr().unwrap());
+        (client, server, local, remote)
+    }
+
+    /// A child of the test that ended and was reaped: its identity is gone.
+    fn ended_identity() -> ProcessIdentity {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("600")
+            .spawn()
+            .unwrap();
+        let identity = facts(child.id()).unwrap().identity();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(check(&identity), IdentityCheck::Gone);
+        identity
+    }
+
+    /// Children of the test that only wait. The drop ends each one through
+    /// its handle.
+    struct Sleepers(Vec<std::process::Child>);
+
+    impl Sleepers {
+        fn start(count: usize) -> Self {
+            Self(
+                (0..count)
+                    .map(|_| {
+                        std::process::Command::new("/bin/sleep")
+                            .arg("600")
+                            .stdin(std::process::Stdio::null())
+                            .spawn()
+                            .unwrap()
+                    })
+                    .collect(),
+            )
+        }
+
+        fn identities(&self) -> Vec<ProcessIdentity> {
+            self.0
+                .iter()
+                .map(|child| facts(child.id()).unwrap().identity())
+                .collect()
+        }
+    }
+
+    impl Drop for Sleepers {
+        fn drop(&mut self) {
+            for child in &mut self.0 {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    #[test]
+    fn the_test_process_is_the_owner_of_its_own_connection() {
+        let listener = listener();
+        let (_client, _server, local, remote) = own_connection(&listener);
+        assert_eq!(owner(&[me()], local, remote).unwrap(), Some(me()));
+        // No candidate: no owner.
+        assert_eq!(owner(&[], local, remote).unwrap(), None);
+    }
+
+    #[test]
+    fn a_child_that_opened_the_connection_is_the_owner_and_the_parent_is_not() {
+        let listener = listener();
+        let (child, server) = LoopbackChild::connect(&listener).unwrap();
+        let client = v4(server.peer_addr().unwrap());
+        let bus = v4(listener.local_addr().unwrap());
+        assert_eq!(
+            owner(&[me(), child.identity()], client, bus).unwrap(),
+            Some(child.identity())
+        );
+        assert_eq!(
+            owner(&[child.identity(), me()], client, bus).unwrap(),
+            Some(child.identity())
+        );
+        // The test process holds only the server end: its local and remote
+        // addresses are the other way round, so it is not the owner.
+        assert_eq!(owner(&[me()], client, bus).unwrap(), None);
+    }
+
+    #[test]
+    fn a_closed_connection_has_no_owner() {
+        let listener = listener();
+        let (client, _server, local, remote) = own_connection(&listener);
+        drop(client);
+        assert_eq!(owner(&[me()], local, remote).unwrap(), None);
+
+        // A child that held the connection and ended.
+        let (child, server) = LoopbackChild::connect(&listener).unwrap();
+        let client = v4(server.peer_addr().unwrap());
+        let bus = v4(listener.local_addr().unwrap());
+        let identity = child.identity();
+        drop(child);
+        assert_eq!(check(&identity), IdentityCheck::Gone);
+        assert_eq!(owner(&[identity, me()], client, bus).unwrap(), None);
+    }
+
+    /// Spike S1, run 1: a candidate that ended between the list and the
+    /// lookup is skipped, and the others still decide.
+    #[test]
+    fn an_ended_candidate_is_skipped_and_the_others_decide() {
+        let listener = listener();
+        let (_client, _server, local, remote) = own_connection(&listener);
+        let ended = ended_identity();
+        assert_eq!(owner(&[ended, me()], local, remote).unwrap(), Some(me()));
+        assert_eq!(owner(&[me(), ended], local, remote).unwrap(), Some(me()));
+        assert_eq!(owner(&[ended], local, remote).unwrap(), None);
+    }
+
+    /// Section 7.6: a pid with another start time is another process. It is
+    /// never named, also when the process with the pid holds the socket.
+    #[test]
+    fn a_reused_pid_is_never_named() {
+        let listener = listener();
+        let (_client, _server, local, remote) = own_connection(&listener);
+        let mut wrong = me();
+        wrong.started_at_us += 1;
+        assert_eq!(check(&wrong), IdentityCheck::Reused);
+        assert_eq!(owner(&[wrong], local, remote).unwrap(), None);
+
+        let (child, server) = LoopbackChild::connect(&listener).unwrap();
+        let client = v4(server.peer_addr().unwrap());
+        let bus = v4(listener.local_addr().unwrap());
+        let mut wrong = child.identity();
+        wrong.started_at_us -= 1;
+        assert_eq!(owner(&[wrong], client, bus).unwrap(), None);
+        assert_eq!(
+            owner(&[wrong, child.identity()], client, bus).unwrap(),
+            Some(child.identity())
+        );
+    }
+
+    /// Both ends must match exactly: each wrong address or port, and a port
+    /// that nobody holds, gives no owner.
+    #[test]
+    fn a_wrong_address_or_port_gives_no_owner() {
+        let listener = listener();
+        let (_client, _server, local, remote) = own_connection(&listener);
+        let other_ip = Ipv4Addr::new(127, 0, 0, 2);
+        let cases = [
+            (SocketAddrV4::new(*local.ip(), local.port() ^ 1), remote),
+            (local, SocketAddrV4::new(*remote.ip(), remote.port() ^ 1)),
+            (SocketAddrV4::new(other_ip, local.port()), remote),
+            (local, SocketAddrV4::new(other_ip, remote.port())),
+            (remote, remote),
+            (local, local),
+        ];
+        for (client, server) in cases {
+            assert_eq!(
+                owner(&[me()], client, server).unwrap(),
+                None,
+                "{client} -> {server}"
+            );
+        }
+        // A port that nobody holds.
+        let free = v4(listener_port_nobody_holds());
+        assert_eq!(owner(&[me()], free, remote).unwrap(), None);
+        assert_eq!(owner(&[me()], local, free).unwrap(), None);
+    }
+
+    /// The bus binds `127.0.0.1` only: an address that is not loopback is
+    /// an error of the caller, never a lookup.
+    #[test]
+    fn an_address_that_is_not_loopback_is_an_error() {
+        let loopback = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40_000);
+        let other = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_001);
+        for (client, server) in [(other, loopback), (loopback, other)] {
+            let error = owner(&[me()], client, server).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
+
+    /// A loopback address with a port that no socket holds now.
+    fn listener_port_nobody_holds() -> SocketAddr {
+        let spare = listener();
+        let address = spare.local_addr().unwrap();
+        drop(spare);
+        address
+    }
+
+    /// The bus binds `127.0.0.1` only. An IPv6 loopback connection with the
+    /// same ports is no IPv4 connection, so it never matches.
+    #[test]
+    fn an_ipv6_loopback_connection_never_matches() {
+        let listener = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_server, _) = listener.accept().unwrap();
+        let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, client.local_addr().unwrap().port());
+        let remote = SocketAddrV4::new(Ipv4Addr::LOCALHOST, client.peer_addr().unwrap().port());
+        assert_eq!(owner(&[me()], local, remote).unwrap(), None);
+    }
+
+    /// A socket of the IPv6 family that connects to the mapped form of
+    /// `127.0.0.1` makes an IPv4 connection (the system says so): it
+    /// matches, and the server sees an IPv4 peer.
+    #[test]
+    fn an_ipv4_connection_from_an_ipv6_socket_matches() {
+        let listener = listener();
+        let bus = v4(listener.local_addr().unwrap());
+        let mapped = SocketAddrV6::new(Ipv4Addr::LOCALHOST.to_ipv6_mapped(), bus.port(), 0, 0);
+        let _client = TcpStream::connect(mapped).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let client = v4(server.peer_addr().unwrap());
+        assert_eq!(owner(&[me()], client, bus).unwrap(), Some(me()));
+    }
+
+    /// A socket that two candidates hold (a descriptor that a child
+    /// inherited) gives "cannot tell" (section 7.3), not the first match.
+    #[test]
+    fn a_socket_that_two_candidates_hold_cannot_tell() {
+        let listener = listener();
+        let (client, _server, local, remote) = own_connection(&listener);
+        let child = LoopbackChild::hold(client.try_clone().unwrap()).unwrap();
+        for candidates in [[me(), child.identity()], [child.identity(), me()]] {
+            let error = owner(&candidates, local, remote).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::Other, "{error}");
+        }
+        // Each one alone holds it.
+        assert_eq!(owner(&[me()], local, remote).unwrap(), Some(me()));
+        assert_eq!(
+            owner(&[child.identity()], local, remote).unwrap(),
+            Some(child.identity())
+        );
+        // When the test process closes its copy, the child alone holds it.
+        drop(client);
+        assert_eq!(
+            owner(&[me(), child.identity()], local, remote).unwrap(),
+            Some(child.identity())
+        );
+    }
+
+    #[test]
+    fn a_candidate_that_is_twice_in_the_list_counts_one_time() {
+        let listener = listener();
+        let (_client, _server, local, remote) = own_connection(&listener);
+        assert_eq!(owner(&[me(), me()], local, remote).unwrap(), Some(me()));
+    }
+
+    /// A process of another user (`launchd`, pid 1, of the root user): the
+    /// system gives this user no facts of it, so it never passes `check`
+    /// and is never named. The bus then refuses (no owner).
+    #[test]
+    fn a_process_of_another_user_is_never_named() {
+        let listener = listener();
+        let (_client, _server, local, remote) = own_connection(&listener);
+        if std::process::id() == 1 || facts(1).is_some() {
+            return;
+        }
+        let launchd = ProcessIdentity {
+            pid: 1,
+            started_at_us: 0,
+        };
+        assert_eq!(owner(&[launchd], local, remote).unwrap(), None);
+        assert_eq!(owner(&[launchd, me()], local, remote).unwrap(), Some(me()));
+    }
+
+    /// The time of one lookup, with few and with many candidates. It prints
+    /// the median and the worst of 200 lookups (run with `--nocapture`).
+    #[test]
+    fn the_time_of_one_lookup() {
+        let listener = listener();
+        let (client, _server, local, remote) = own_connection(&listener);
+        let child = LoopbackChild::hold(client).unwrap();
+        let sleepers = Sleepers::start(64);
+        let few = vec![me(), child.identity()];
+        let mut many = sleepers.identities();
+        many.push(child.identity());
+        for (name, candidates) in [("few", few), ("many", many)] {
+            let mut times = Vec::with_capacity(200);
+            for _ in 0..200 {
+                let start = Instant::now();
+                let found = owner(&candidates, local, remote).unwrap();
+                times.push(start.elapsed());
+                assert_eq!(found, Some(child.identity()));
+            }
+            times.sort();
+            let median = times[times.len() / 2];
+            let worst = times[times.len() - 1];
+            println!(
+                "lookup with {} candidates ({name}): median {median:?}, worst {worst:?}",
+                candidates.len()
+            );
+            // `LOOKUP_LIMIT` of the bus (design section 7.4) is 1 s.
+            assert!(worst < Duration::from_secs(1), "{worst:?}");
+        }
     }
 }

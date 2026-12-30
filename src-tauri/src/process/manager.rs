@@ -937,6 +937,14 @@ impl ChildControl {
         self.target.leader.pid
     }
 
+    /// New (#431): the identity of the leader that `process/` recorded at
+    /// the start: the pid and the start time from the OS. A child that was
+    /// already gone at the start has the start time 0, so it never passes
+    /// `platform::check` (fail closed).
+    pub fn identity(&self) -> ProcessIdentity {
+        self.target.leader
+    }
+
     /// Waits until the child exits. When the child does not run any more
     /// (before the reap), it stops the group of the child through the handle
     /// (I1). Then it reaps the child, stops each recorded descendant that is
@@ -1266,9 +1274,12 @@ mod tests {
         let mut lines = BufReader::new(child.stdout).lines();
         expect_ready(&mut lines, &mut child.stderr, &mut child.control).await;
         let leader = platform::facts(child.control.pid()).unwrap().identity();
+        // #431: the recorded identity is the pid and the start time of the OS.
+        assert_eq!(child.control.identity(), leader);
         let info = child.control.stop(Duration::from_millis(200)).await;
         assert_eq!((info.code, info.signal), platform::KILLED_EXIT);
         assert_eq!(platform::check(&leader), platform::IdentityCheck::Gone);
+        assert_eq!(child.control.identity(), leader);
         // A second stop is safe and returns the same value.
         assert_eq!(child.control.stop(Duration::from_millis(10)).await, info);
         assert!(manager.live_children().is_empty());

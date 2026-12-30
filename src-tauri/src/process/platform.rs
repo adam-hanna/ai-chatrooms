@@ -190,6 +190,113 @@ pub fn descendants_in(all: &[ProcessFacts], root: &ProcessIdentity) -> Vec<Proce
     parents
 }
 
+/// What the read of the sockets of one process gave (#431). Each system file
+/// gives `loopback_socket_held`, which returns it. Only the macOS form makes
+/// the values in v0.2.0; the other forms return `ErrorKind::Unsupported`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(dead_code, reason = "only the macOS form reads sockets in v0.2.0")
+)]
+enum SocketRead {
+    /// The process holds the client end of the connection.
+    Held,
+    /// The process holds no such socket.
+    NotHeld,
+    /// No process has the pid any more: the read has no answer.
+    Gone,
+}
+
+/// New (#431; `docs/design-agent-identity.md`, sections 7.3, 7.6 and 9.2):
+/// the one process of `candidates` that holds a TCP socket with the local
+/// address `client` and the remote address `server`, both IPv4 loopback, or
+/// `None`. Each candidate is checked with `check` before and after the read
+/// of its sockets. An error means "cannot tell": the bus refuses.
+///
+/// - A socket counts only when its local address and port are `client` and
+///   its remote address and port are `server`. The system must report the
+///   socket as an IPv4 connection: an IPv6 connection never matches. A
+///   socket of the IPv6 family that the system connected to the IPv4
+///   address (a mapped address) is an IPv4 connection for the system, and
+///   matches.
+/// - A candidate that does not pass `check` before or after its read (it
+///   ended, or another process has its pid) is skipped: its rows do not
+///   count. One ended candidate does not change the answer for the others
+///   (spike S1, `docs/drivers.md`, "For issue #561").
+/// - A candidate that passes `check` and whose sockets the system does not
+///   let the app read gives an error. On macOS the system gives no facts of
+///   a process of another user, so such a process never passes `check` and
+///   is never named.
+/// - More than one candidate that holds the socket (a descriptor that a
+///   child inherited, or that a process passed) gives an error ("cannot
+///   tell"). A candidate that is twice in the list counts one time.
+/// - On a system where [`PEER_CHECK_ON`] is false, the answer is
+///   `ErrorKind::Unsupported`; the bus does not call it there.
+///
+/// It starts no program. It reads only the candidates, so its time grows
+/// with the number of candidates and of their descriptors. The texts of its
+/// errors hold no address, port or pid.
+///
+/// # Errors
+///
+/// `ErrorKind::Unsupported` where the check is off, `ErrorKind::InvalidInput`
+/// for an address that is not loopback and for a pid that no process can
+/// have, and each error of the system for a
+/// read of a live candidate. `ErrorKind::Other` when more than one candidate
+/// holds the socket.
+pub fn loopback_connection_owner(
+    candidates: &[ProcessIdentity],
+    client: std::net::SocketAddrV4,
+    server: std::net::SocketAddrV4,
+) -> std::io::Result<Option<ProcessIdentity>> {
+    if !PEER_CHECK_ON {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "this system has no peer check of the bus",
+        ));
+    }
+    if !client.ip().is_loopback() || !server.ip().is_loopback() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the connection is not on IPv4 loopback",
+        ));
+    }
+    let mut read: Vec<ProcessIdentity> = Vec::with_capacity(candidates.len());
+    let mut owner: Option<ProcessIdentity> = None;
+    for candidate in candidates {
+        if read.contains(candidate) {
+            continue;
+        }
+        read.push(*candidate);
+        if check(candidate) != IdentityCheck::Same {
+            continue;
+        }
+        let held = match loopback_socket_held(candidate.pid, client, server) {
+            Ok(SocketRead::Held) => true,
+            Ok(SocketRead::NotHeld) => false,
+            Ok(SocketRead::Gone) => continue,
+            // The candidate ended during the read: the error says nothing
+            // about the socket.
+            Err(_) if check(candidate) != IdentityCheck::Same => continue,
+            Err(error) => return Err(error),
+        };
+        // After the read: the rows belong to the candidate only when it
+        // still has its pid (section 7.6).
+        if check(candidate) != IdentityCheck::Same {
+            continue;
+        }
+        if held {
+            if owner.is_some() {
+                return Err(std::io::Error::other(
+                    "more than one candidate process holds the connection",
+                ));
+            }
+            owner = Some(*candidate);
+        }
+    }
+    Ok(owner)
+}
+
 /// The soft limit of open files that the core asks for at startup. An app
 /// that Finder starts gets a soft limit of 256 on macOS, and each agent
 /// holds pipes, a bus connection and database files. 10240 is `OPEN_MAX` of
@@ -499,6 +606,26 @@ pub fn symlink_if_possible(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #431, owner decision O9: the peer check is on only on macOS in
+    /// v0.2.0. On the other systems the lookup answers `Unsupported`, also
+    /// with no candidate. The tests of the macOS form are in
+    /// `platform/unix.rs` (`loopback_owner`).
+    #[test]
+    fn the_lookup_is_unsupported_where_the_peer_check_is_off() {
+        assert_eq!(PEER_CHECK_ON, cfg!(target_os = "macos"));
+        let me = facts(std::process::id()).unwrap().identity();
+        let client = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 50_000);
+        let server = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 50_001);
+        for candidates in [&[][..], &[me][..]] {
+            let answer = loopback_connection_owner(candidates, client, server);
+            if PEER_CHECK_ON {
+                assert_eq!(answer.unwrap(), None);
+            } else {
+                assert_eq!(answer.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+            }
+        }
+    }
 
     /// Issue #451: the hooks path of a git run can hold no hook. On Unix it
     /// is the null device. On Windows it is a new, empty, private folder for
