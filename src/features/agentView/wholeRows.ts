@@ -13,6 +13,8 @@
 // - The view keeps a whole result only while its row is in the page (`retain`).
 // - An answer after `stop` (another agent, another room), or for a row that
 //   left the page, does nothing.
+// - The phone form (docs/design-phone.md, section 6.5) reads no row by
+//   itself: a tap on "Show all" reads one (`request`).
 //
 // No React and no DOM.
 
@@ -39,6 +41,8 @@ export type WholeRows = {
   want(rows: readonly RowId[]): void;
   /** Reads a row again after a failure, before the rows that wait. */
   retry(row: RowId): void;
+  /** Reads a row now, at a tap (the phone). A row that is read or loads does not change. */
+  request(row: RowId): void;
   /** Forgets each result whose row is not in the page. */
   retain(inPage: (row: RowId) => boolean): void;
   /** `undefined`: no read of the row started. */
@@ -122,6 +126,10 @@ export function createWholeRows(
     retry(row) {
       if (!active || results.get(rowIdText(row))?.value.state !== "failed") return;
       results.delete(rowIdText(row));
+      load(row);
+    },
+    request(row) {
+      if (!active || results.has(rowIdText(row))) return;
       load(row);
     },
     retain(inPage) {
