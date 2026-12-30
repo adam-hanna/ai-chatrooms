@@ -98,12 +98,13 @@ Faults and limits of `vibe-code` that this design must not repeat:
 src-tauri/
   Cargo.toml        gets [workspace] members = ["remote"]
   remote/           new crate `aichatrooms-remote`, used by the desktop app and by the phone app
-    surface.snapshot.json  the snapshot of section 7.5
+    surface.snapshot.txt   the snapshot of section 7.5, one entry on each line
     src/wire.rs       frames, framing, limits, close codes, time limits, the version range
     src/surface.rs    the rule of each command and each event (section 5)
     src/pairing.rs    the QR text, the pairing frames, the six digits, the clean-up of a name
     src/identity.rs   the trait and the rule of a key store (load, make, never replace);
                       the store in memory with the feature `test-support`
+    src/sample.rs     one sample of each frame and each constant, for the snapshot
     src/hex.rs        lowercase hex
     src/client.rs     dial, retry, call, events: the phone side
     src/paired.rs     the list of computers of a phone
@@ -161,6 +162,8 @@ The phone build exchanges four modules by name in the Vite configuration, and a 
 
 `src/core/platform.ts` gives the surface to the UI: a button of a desktop-only command does not show on the phone. The table comes from Rust (a generated binding), so the UI and the bridge cannot differ.
 
+**The data source (issue 0.1).** `pnpm bindings` also writes `src/bindings/RemoteSurface.json`: the JSON of `aichatrooms_remote::view::surface_view()` (type `SurfaceView`), one command on each line. The test `export_bindings_remote_surface_json` of the crate writes it in the same run as the `.ts` files, so `bindings:check` in CI fails when it differs from the Rust table. Issue 0.3 imports this file in `src/core/platform.ts` (it owns `tsconfig*.json`, and turns on `resolveJsonModule` for it). No command returns the table, and the phone build in a browser needs no core for it.
+
 ## 5. The surface: a decision for each command and each event
 
 ### 5.1 The contract
@@ -187,6 +190,12 @@ pub const COMMANDS: &[CommandRule] = &[/* one entry for each command, in alphabe
 pub const EVENTS: &[(&str, EventRule)] = &[/* one entry for each event, in alphabetical order */];
 pub fn command(name: &str) -> Option<&'static CommandRule>;
 pub fn event(name: &str) -> Option<EventRule>;
+// The defaults in one place (issue 0.1): a name with no entry is refused,
+// needs a proof, and is not forwarded. The bridge (2.1) and the phone (3.1)
+// use these, never their own default.
+pub fn phone_may_call(name: &str) -> bool;
+pub fn needs_proof(name: &str, args: &serde_json::Value) -> bool;
+pub fn phone_may_get(name: &str) -> bool;
 
 /// The one macro list of the phone commands (issue 0.1): calls `$callback!` with
 /// the name of each `Phone` command as an identifier. The bridge makes its arms
@@ -414,6 +423,8 @@ What issue 0.1 added to the contract of `wire.rs`:
 - The limits of a whole frame: the limit of section 6.5 for the arguments, the answer or the payload, plus 64 KiB for the rest of the frame (`ENVELOPE_MAX`): `CALL_FRAME_MAX`, `REPLY_FRAME_MAX`, `PUSH_FRAME_MAX`. `CONTROL_FRAME_MAX` and `PAIR_FRAME_MAX` are the whole frame. `MAX_CALLS` is 32 and `MAX_BIDI_STREAMS` is 33.
 - The time limits of section 7.4 are constants of `wire.rs`, so that both sides use the same keep-alive and the same end of a connection with no traffic.
 - The texts of the bridge are constants: `DESKTOP_ONLY`, `ANSWER_TOO_LARGE`, `NEEDS_NEWER_COMPUTER`.
+- `decode` gives `FrameError::Trailing { extra }` for bytes after a whole frame (a `BadFrame`).
+- **The confirmation of a control frame.** `RemovePhone` and `TurnOff` carry a `Confirmation` with the command name `remove_phone` (`REMOVE_PHONE_COMMAND`) with the arguments `{"phone": "<short key>"}`, or `turn_off_remote_access` (`TURN_OFF_COMMAND`) with the arguments `{}`. These names are not commands of `command_list.rs`. The phone makes it with `Confirmation::for_remove_phone(request_id, phone)` or `Confirmation::for_turn_off(request_id)` after the prompt of the OS; the computer checks it with `confirms_remove_phone(phone)` or `confirms_turn_off()`. A control frame has no call around it, so its `request_id` is a new random ID (`new_request_id()`). The computer refuses an ID that it saw before in this boot, also the ID of a call.
 
 ### 7.3 Close codes
 
@@ -446,7 +457,13 @@ The reason bytes of a close: for `Version`, a `ComputerVersion { oldestProtocol,
 - `PROTOCOL` starts at 1. The computer accepts each version from `OLDEST_PROTOCOL` to `PROTOCOL`. The phone sends its number, and the Welcome says the number in use.
 - A change that adds a command, an event or an optional field keeps the number. A phone does not know a new event and ignores it. An old computer answers a command that it does not know with `invalid` and "The computer needs a newer version of the app.".
 - A change that removes, renames or changes something raises `PROTOCOL`. The author then says in the PR how long the old one works.
-- A test keeps this true: `src-tauri/remote/surface.snapshot.json` holds the protocol numbers, the rule of each command and event (with no text of a reason), and the SHA-256 of each file of `src/bindings/`. When the code differs, the test fails until the author runs `pnpm remote:snapshot -- --compatible` or raises the number. **Changed in issue 0.1:** the snapshot hashes each binding type, not only the types of phone commands and events. The phone runs its own copy of the whole UI and of each of these files, and no list in the code maps a command to its types. The cost: a PR that changes a type of a desktop-only command (for example a type of the updater) also runs the script. `pnpm remote:snapshot` writes `src/bindings/` first. With no flag it writes the snapshot only when `PROTOCOL` or `OLDEST_PROTOCOL` changed; with `-- --compatible` it writes it with the same numbers. After a merge conflict in the file, take either side and run the script again.
+- A test keeps this true: `src-tauri/remote/surface.snapshot.txt` (built in issue 0.1). It has one entry on each line, `<key> <value>`, in the order of the keys, with no count and no hash over everything, so that git merges two PRs that each add something (`AGENTS.md`, "Parallel work"):
+  - `protocol` and `oldestProtocol`;
+  - `command.<name>`: can a phone call it, read or change, and the proof (`never`, `always`, `when`), with no text of a reason and no event list;
+  - `event.<name>`: the rule of the event;
+  - `binding.<file>`: the SHA-256 of each file of `src/bindings/` (not `RemoteSurface.json`, which the `command.*` lines already cover). The phone runs its own copy of the whole UI and of each of these files, and no list in the code maps a command to its types, so each file has a line. The cost: a PR that changes a type of a desktop-only command also runs the script;
+  - `wire.<key>`: `aichatrooms_remote::sample::protocol_sample()`, the JSON of one sample of each frame and each variant of `wire.rs` and `pairing.rs`, the close codes, the ALPNs, the limits, the time limits, the texts of the bridge, the rule of `canonical_json` and `args_hash`, and the pairing values (the QR text, the six digits, the pairing key). Each enum has an exhaustive `match` in `sample.rs`, so a new variant does not compile until it has a name there, and a test fails until it has a sample.
+- When the tree differs from the file, the test fails, lists each difference, marks each breaking one, and names the command to run. `pnpm remote:snapshot -- --compatible` writes the file only when no difference is breaking. Breaking: a removed or changed rule of a command or event that a phone can reach (from read to change an old phone sends no request ID; from `never` to `when` it sends no proof), a new frame variant (an old reader closes with `BadFrame`), a frame sample whose old fields are not all in the new sample with the same values (a removed or renamed field), and a changed or removed constant. Not breaking: each addition of a command, an event or a constant, a new field of a frame (give it a serde default, because the sample cannot show that), a change of a desktop-only rule, and a changed binding hash (the author decides). For a breaking change, raise `PROTOCOL` and run `pnpm remote:snapshot` with no flag; it writes the file only when `PROTOCOL` or `OLDEST_PROTOCOL` changed. `pnpm remote:snapshot` writes `src/bindings/` first. After a merge conflict in the file, keep the lines of `develop` in each conflict and run the script again, so that the test compares the change with `develop`; a file with a merge marker or a key on two lines does not read, and the test says so.
 - `app_version_side(phone, computer)` compares the major and minor versions (a pre-release part such as `-beta.1` does not count) and gives the side with the older version. `protocol_in_use(phone)` gives the number in use, or the side to update.
 - When the numbers do not fit, the sentence names the side to update: "Update the phone app" or "Update AI Chatrooms on the computer". The button opens the release page, a constant of the app.
 - **The UI types.** The phone runs its own copy of the React UI and of the binding types. So the Welcome also compares the app versions: the phone and the computer must have the same major and minor version (for example 0.2.1 and 0.2.4). Else the phone stops with the sentence of the side to update, as above. The release check refuses a patch release whose snapshot differs from the snapshot of the first release of its minor version. So a patch release never changes a type that the phone uses, and the person does not decide it.

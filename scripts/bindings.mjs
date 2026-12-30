@@ -90,7 +90,10 @@ if (cargo.status !== 0) {
 }
 
 for (const entry of readdirSync(bindings, { recursive: true })) {
-  if (String(entry).endsWith(".ts")) {
+  // The `.ts` file of each type, and the data file `RemoteSurface.json` of the
+  // surface (docs/design-phone.md, section 4.3), which a test of the crate
+  // `src-tauri/remote/` writes in the same run.
+  if (String(entry).endsWith(".ts") || String(entry).endsWith(".json")) {
     rmSync(`${bindings}${entry}`);
   }
 }

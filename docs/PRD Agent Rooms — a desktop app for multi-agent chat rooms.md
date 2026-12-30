@@ -36,7 +36,7 @@ Moving everything into the app changes the core design: the app drives each agen
 | D1 | How agents are driven | Headless structured protocols over stdio. No terminal, no PTY. | The app owns the turn loop, so push delivery, idle detection, compaction and permission prompts are all direct calls. |
 | D2 | Which protocols | Native drivers for Claude Code and Codex. No other provider is in the scope. The generic ACP driver for Gemini CLI and other ACP agents is deferred (section 5, "Deferred: Gemini CLI and ACP"). | Compaction, resume and effort must be first-class for Claude and Codex. The owner decided on 2026-12-03 to consider only these two providers for now. |
 | D3 | Credentials | The app stores none. The one exception (owner decision of 2026-12-29, #486): the keys of remote access, only in the key store of the OS (section 12, "Credentials"). Each CLI uses the subscription login it already has. This is the route that must work for every provider. The app removes API-key environment variables from agent processes by default. A provider with no subscription login runs on an API key only when the user turned on the API-key setting of that provider (an opt-in, off by default; `docs/design-m4.md`, decision 1). A provider with neither is an error. The app checks which route a session uses and shows it. The app does not need the plan of the subscription and does not store it. Section 5, "Agent process environment". | Keeps subscriptions usable and keeps secrets out of the app. Claude Code, and `codex exec`, use a key in place of the login when one is set (`docs/drivers.md`, #32), so a key left in the environment would bill the user without notice. |
-| D4 | Platform | macOS first. Linux must build but is not a release target. Windows, native and WSL, is deferred until after v1. Change of 24 December 2026: the first release also ships a Windows x64 installer as a preview (section 5, "Deferred: Windows and WSL"). Change of 28 December 2026: the first release also ships a Debian package and an AppImage for Linux on x64 as a preview (section 5, "Linux"). Change of 29 December 2026 (proposed, #486): `v0.2.0` adds a phone app for Android and iPhone as a second screen of the desktop app (section 11.9). | The owner develops on macOS. Section 5 keeps the Windows and WSL design notes. |
+| D4 | Platform | macOS first. Linux must build but is not a release target. Windows, native and WSL, is deferred until after v1. Change of 24 December 2026: the first release also ships a Windows x64 installer as a preview (section 5, "Deferred: Windows and WSL"). Change of 28 December 2026: the first release also ships a Debian package and an AppImage for Linux on x64 as a preview (section 5, "Linux"). Change of 29 December 2026 (owner decision, #486): `v0.2.0` adds a phone app for Android and iPhone as a second screen of the desktop app (section 11.9). | The owner develops on macOS. Section 5 keeps the Windows and WSL design notes. |
 | D5 | Stack | Tauri 2. Rust core on tokio. SQLite. React and TypeScript frontend. | As requested. One process, one installer. |
 | D6 | Moderator | An agent member with the moderator role and extra bus tools. From M5 each room has exactly one. It decides each agent-to-agent message (D13), and it does no repository work. | Provider, model and effort come from the member config. The owner decided the M5 rules on 2026-12-15 (epic #378). |
 | D7 | How agents talk to the room | An MCP server hosted by the app on localhost. Each member's connection carries a token that fixes its room and name. | MCP is the one interface that the CLIs share. Claude Code and Codex both connect to a Streamable HTTP server on loopback (#4, #9). Agents cannot misstate who they are. |
@@ -200,8 +200,8 @@ A message enters through the bus, the hub stores and routes it, and the supervis
 | Bus MCP server | Serves the bus tools to agents. | Streamable HTTP on `127.0.0.1`, random port, one URL per member containing its token. |
 | Store | SQLite in WAL mode in the app data directory. | Migrations from day one. Section 10. |
 | Worktree manager | Creates and removes git worktrees for agents. | Under `<repo>/.aichatrooms/worktrees/<room>/<member>` by default. |
-| Remote access (proposed, #486) | Lets a paired phone run the commands of the UI and sends it the events. | Off by default. An encrypted connection to a public key, with a relay when no direct path exists. `docs/design-phone.md`. |
-| Phone app (proposed, #486) | The same React UI with a narrow layout, for Android and iPhone. | Holds no room, message or transcript. |
+| Remote access (v0.2.0, #486) | Lets a paired phone run the commands of the UI and sends it the events. | Off by default. An encrypted connection to a public key, with a relay when no direct path exists. `docs/design-phone.md`. |
+| Phone app (v0.2.0, #486) | The same React UI with a narrow layout, for Android and iPhone. | Holds no room, message or transcript. |
 
 ### Rules the implementation must keep
 
@@ -209,9 +209,9 @@ A message enters through the bus, the hub stores and routes it, and the supervis
 - All hub mutations go through one channel to one task. No other code writes messages, deliveries or routing rows.
 - No delivery of a message of an agent to another agent exists without a decision: an allow or a redirect of the moderator, or an action of the human (M5, section 7.2). The gate decision, the decision notice to the sender and the new deliveries are one transaction. The return of an undecided gate delivery and the change of its message to `needs_human` are also one transaction (`docs/design-m5.md`, section 4.3).
 - On startup the core resets every delivery left in `in_turn` to `pending` and resumes sessions for rooms that were running.
-- The UI can be closed and reopened without affecting agents. Agents stop only when the core exits. A close of the main window ends the app, except while remote access is on: the window then hides, and the app stays in the tray (proposed, #486; `docs/design-phone.md`, section 13.1).
-- Each command and each event has a rule that says if a phone gets it. A test fails for a new one with no rule (proposed, #486; `docs/design-phone.md`, section 5).
-- A change that comes from a phone runs at most one time, also when the connection breaks (proposed, #486; `docs/design-phone.md`, section 6.4).
+- The UI can be closed and reopened without affecting agents. Agents stop only when the core exits. A close of the main window ends the app, except while remote access is on: the window then hides, and the app stays in the tray (#486, owner decision 1; `docs/design-phone.md`, section 13.1).
+- Each command and each event has a rule that says if a phone gets it. A test fails for a new one with no rule (#486; `docs/design-phone.md`, section 5).
+- A change that comes from a phone runs at most one time, also when the connection breaks (#486; `docs/design-phone.md`, section 6.4).
 - Child processes are killed when the core exits. Orphans must not survive a crash of the core. Each child process starts and stops through one module of the core. See "Process cleanup" below.
 - The core removes the route variables from the environment of every agent process. These are the API-key and token variables, and the variables that select another provider or endpoint. The tested list for Claude Code and Codex is in `docs/drivers.md`, "Variables to remove". The only exception is a provider that has no subscription login, has an API key, and has the API-key opt-in of the user on: the core keeps the key variables of that provider, only in the processes of that provider. See "Agent process environment" below (`docs/design-m4.md`, section 6.3).
 
@@ -366,13 +366,13 @@ src-tauri/src/
   catalog/      reads the built-in providers.json (M4)
   notify/       desktop notifications (M4)
   export/       room export as Markdown or JSON (M4)
-  remote/       remote access for the phone app (v0.2.0, proposed)
-  background/   tray, close, start at login, stay awake (v0.2.0, proposed)
+  remote/       remote access for the phone app (v0.2.0)
+  background/   tray, close, start at login, stay awake (v0.2.0)
   commands.rs   Tauri commands
   events.rs     Tauri event payloads
   state.rs      startup, recovery, shutdown
-src-tauri/remote/  the crate that the desktop app and the phone app share (v0.2.0, proposed)
-mobile/         the phone app (v0.2.0, proposed)
+src-tauri/remote/  the crate that the desktop app and the phone app share (v0.2.0)
+mobile/         the phone app (v0.2.0)
 src/            React UI, for both apps
 ```
 
@@ -1351,11 +1351,11 @@ The settings are one page with these groups. The design of this page needs its o
 - **Updates** (#485; proposed; not built yet; `docs/design-updater.md`, sections 5 and 9). The version of the app, the switch "Check for updates" (on), "Check now" with the time and the result of the last check, and the new version with its notes. When the switch is off, the updater sends no request.
 - **Data** (`docs/design-m4.md`, sections 8 and 9; the copy: #485, proposed, not built yet). The database copies of the updater, with their size and "Delete". The location and size of the database, the log folder, and Export room as Markdown or JSON. Before the save panel opens, the export shows this warning: "The export holds the full transcripts of the agents: file contents, command output, paths and branch names. It can hold secrets, for example keys in a file that an agent read. Check it before you share it." (M5, proposed; `docs/design-m5.md`, section 12.1) The export then also holds the prompt of each agent, and the warning says so: "The export holds the full transcripts of the agents and the prompt of each agent: …". Section 12, "Data at rest", gives the content of an export.
 
-- **Remote access** (v0.2.0, proposed; section 11.9). Off by default. The switch, "Pair a phone", the list of phones with "Remove", start at login, "Keep the computer awake", and an own relay.
+- **Remote access** (v0.2.0; section 11.9). Off by default. The switch, "Pair a phone", the list of phones with "Remove", start at login, "Keep the computer awake", and an own relay.
 
 A change of a default does not change an agent that exists.
 
-### 11.9 The phone app and remote access (v0.2.0, proposed)
+### 11.9 The phone app and remote access (v0.2.0)
 
 `docs/design-phone.md` is the engineering design (#486).
 
@@ -1373,7 +1373,7 @@ A change of a default does not change an agent that exists.
 
 The app runs code-writing agents with the user's own permissions, so the requirements here are about containment and about not adding new exposure.
 
-- **Local only.** This rule is about the bus server. The one way into the app from another device is remote access (below, proposed), which is off by default. The bus server binds to loopback on a random port. A request with an unknown token gets a 404. No CORS headers are sent. Loopback and the member token are the boundary: each local process, also of another user of the machine, can connect, and only a process with a token can call a tool. A connection with no valid token takes the place of a connection that made a valid request only when each other open connection made a valid request or has a request in progress. A flood of new connections can still replace a new connection of a member before its first request head arrives; then no request ran, and the client can send again. A local process can also use CPU of the core with a flood of connections, and the bus cannot stop it from using the local ports of the machine. Availability against a hostile local process is not a goal. `docs/design.md`, section 5.1, gives the limits.
+- **Local only.** This rule is about the bus server. The one way into the app from another device is remote access (below), which is off by default. The bus server binds to loopback on a random port. A request with an unknown token gets a 404. No CORS headers are sent. Loopback and the member token are the boundary: each local process, also of another user of the machine, can connect, and only a process with a token can call a tool. A connection with no valid token takes the place of a connection that made a valid request only when each other open connection made a valid request or has a request in progress. A flood of new connections can still replace a new connection of a member before its first request head arrives; then no request ran, and the client can send again. A local process can also use CPU of the core with a flood of connections, and the bus cannot stop it from using the local ports of the machine. Availability against a hostile local process is not a goal. `docs/design.md`, section 5.1, gives the limits.
 - **Updates** (#485; proposed; not built yet; `docs/design-updater.md`, section 11). The updater reads a public file of the GitHub releases and holds no identifier of the user. GitHub sees the IP address. The signature of the owner's key is the boundary: a person who can change a release but does not have the key cannot install a program. A person who has the key and can change a release can. So the key is a secret of one protected GitHub environment (owner decision of 2026-12-29), only for tags `v*`, used by one step of a job with no checkout, no npm and no cargo, and it is in the backup of the owner. An approval of each run stops a mistake. It does not stop a tool that acts with the owner's GitHub login. The signature proves who released a file, not that its code is good.
 - **The database copy** (#485; proposed; not built yet). The copy before a migration holds the text of the rooms. It has the file modes of the database, and Delete room deletes it too.
 - **Identity.** `from` is always derived from the token. No tool accepts a sender name.
@@ -1401,7 +1401,7 @@ The app runs code-writing agents with the user's own permissions, so the require
   - Trusted: Claude Code loads each settings source; in `-p` mode the allow rules of `.claude/settings.json` apply only when the user also accepted the trust dialog of Claude Code for the folder. Codex gets `trusted` for the working directory in the thread config (decision 11 of `docs/design-m3.md`, #194). A project layer can then change what an agent on Ask or Edit in worktree can do with no request. The app still guarantees: only the bus MCP server starts ("MCP isolation" above), the approval requests come to the app (`approvalsReviewer: "user"`), the approval policy and the sandbox of the preset go on each open and each turn, and Codex removes some settings from a project layer (model provider, base URLs, `notify`, profiles).
   - Each agent loads the files of its own working folder at each start, so a worktree on another branch can load other files. On Ask and Edit in worktree neither CLI lets an agent write its settings folder (`.claude/`, `.codex/`, `.agents/`) without an approval request; the instruction files are not protected, and Full auto protects nothing.
   - A managed configuration of a CLI can override the trust and the settings. The app does not detect it. A reload of the Codex configuration (status list, model routing) takes the trust from the files of the user only; its effect on a thread of a repository that is not trusted is not known. Not tested live (`docs/drivers.md`, "Repository trust (#370)").
-- **Remote access (v0.2.0, proposed; #486; `docs/design-phone.md`, sections 8, 9 and 19).**
+- **Remote access (v0.2.0; #486; `docs/design-phone.md`, sections 8, 9 and 19).**
   - It is off until the user turns it on at the computer. Off means no socket. Only a paired phone gets in, and the connection proves its key. The content is encrypted from end to end.
   - A paired phone has almost the rights of the user: it can create an agent. The UI says so before the first pairing. A phone can let no other phone in; it can only remove a phone and turn remote access off. A user who loses their only phone while away can stop it only at the computer.
   - The app gives an agent no path to pair a phone or to turn on remote access: no bus tool, argument, variable, link or project file does it, and the question of a pairing is a panel of the OS that no command can answer. The core refuses a settings file that fails its check.

@@ -13,8 +13,9 @@
 //!    body does not compile.
 //! 5. A fixed list in this file names each command that a phone must never
 //!    get. It equals the set of `DesktopOnly` commands exactly.
-//! 6. The snapshot `remote/surface.snapshot.json` holds the protocol numbers,
-//!    the rules and a hash of each binding type (section 7.5).
+//! 6. The snapshot `remote/surface.snapshot.txt` holds the protocol numbers,
+//!    the rule of each command and event, a hash of each binding file, and a
+//!    sample of each frame and constant of the wire (section 7.5).
 //! 7. Each function of `Confirm` reads the JSON of the real Rust types.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -31,7 +32,7 @@ use aichatrooms_remote::surface::{
 };
 use aichatrooms_remote::wire::{OLDEST_PROTOCOL, PROTOCOL};
 use regex::Regex;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 /// The file that holds the rules.
@@ -329,6 +330,19 @@ fn each_confirm_rule_reads_the_json_of_the_real_types() {
         );
     }
 
+    // `on` that is not exactly `false` asks for a proof; so does a `fullAuto`
+    // of a new room that is not a bool.
+    for on in [json!(null), json!("false"), json!(0)] {
+        assert!(risky(
+            "set_room_full_auto",
+            &json!({ "roomId": "r", "on": on, "expected": false })
+        ));
+        assert!(risky(
+            "create_room",
+            &json!({ "spec": { "agents": [], "fullAuto": on } })
+        ));
+    }
+
     for (answer, expected) in [
         (ApprovalAnswer::AllowOnce, false),
         (ApprovalAnswer::Deny { reason: None }, false),
@@ -355,6 +369,15 @@ fn each_confirm_rule_reads_the_json_of_the_real_types() {
             risky("set_repo_trust", &json!({ "path": "/x", "trusted": on })),
             on
         );
+        // The arguments of `set_room_full_auto(room_id, on, expected)`, with the
+        // names that Tauri gives them (camelCase).
+        assert_eq!(
+            risky(
+                "set_room_full_auto",
+                &json!({ "roomId": "r", "on": on, "expected": !on })
+            ),
+            on
+        );
         let settings = ProviderSettings {
             api_key_fallback: BTreeMap::from([
                 (ProviderId::from("p"), false),
@@ -370,16 +393,41 @@ fn each_confirm_rule_reads_the_json_of_the_real_types() {
 
 // ---------------------------------------------------------------------------
 // Test 6: the snapshot of section 7.5
+//
+// The file has one entry on each line, `<key> <value>`, in the order of the
+// keys, and no count or hash over everything. So two branches that each add
+// a command, an event, a binding type or a frame change other lines, and git
+// merges them in most cases (`AGENTS.md`, "Parallel work").
 
 /// The snapshot file, next to the crate.
 fn snapshot_path() -> PathBuf {
-    manifest_dir().join("remote/surface.snapshot.json")
+    manifest_dir().join("remote/surface.snapshot.txt")
 }
 
 /// The variable that `pnpm remote:snapshot` sets: `write` or `compatible`.
 const WRITE_VAR: &str = "AICHATROOMS_REMOTE_SNAPSHOT";
 
-fn rule_text(rule: &surface::CommandRule) -> String {
+/// The command for a change that only adds.
+const RUN_COMPATIBLE: &str = "pnpm --dir <worktree> remote:snapshot -- --compatible";
+
+/// The command after a raise of `PROTOCOL` in `src-tauri/remote/src/wire.rs`.
+const RUN_WRITE: &str = "pnpm --dir <worktree> remote:snapshot";
+
+const HEADER: &str = "\
+# The snapshot of the phone protocol (docs/design-phone.md, section 7.5).
+# One entry on each line: <key> <value>. Do not edit it by hand.
+# A change that only adds: pnpm --dir <worktree> remote:snapshot -- --compatible
+# A breaking change: raise PROTOCOL in src-tauri/remote/src/wire.rs, then
+# pnpm --dir <worktree> remote:snapshot
+# After a merge conflict in this file: keep the lines of develop in each
+# conflict, then run the script, so that it compares with develop.
+";
+
+/// The data file of the surface in `src/bindings/`: the `command.*` lines
+/// already hold its content, so it has no hash line of its own.
+const SURFACE_DATA_FILE: &str = aichatrooms_remote::view::SURFACE_FILE;
+
+fn command_text(rule: &surface::CommandRule) -> String {
     let access = if rule.phone() {
         "phone"
     } else {
@@ -394,10 +442,7 @@ fn rule_text(rule: &surface::CommandRule) -> String {
         Confirm::Always => "always",
         Confirm::When(_) => "when",
     };
-    format!(
-        "{access} {effect} confirm={confirm} tells=[{}]",
-        rule.tells.join(",")
-    )
+    format!("{access} {effect} confirm={confirm}")
 }
 
 fn event_text(rule: &EventRule) -> &'static str {
@@ -408,125 +453,308 @@ fn event_text(rule: &EventRule) -> &'static str {
     }
 }
 
-/// The snapshot of this tree: the protocol numbers, the rule of each command
-/// and event (with no text), and the SHA-256 of each file of
-/// `src/bindings/`. The phone runs its own copy of the UI and of these
-/// files, so each type counts.
-fn current_snapshot() -> Value {
-    let commands: Map<String, Value> = COMMANDS
-        .iter()
-        .map(|rule| (rule.name.to_owned(), Value::String(rule_text(rule))))
-        .collect();
-    let events: Map<String, Value> = EVENTS
-        .iter()
-        .map(|(name, rule)| {
-            (
-                (*name).to_owned(),
-                Value::String(event_text(rule).to_owned()),
-            )
-        })
-        .collect();
-    let mut bindings = Map::new();
+/// The snapshot of this tree, as `key -> value`:
+/// - `protocol` and `oldestProtocol`;
+/// - `command.<name>`: can a phone call it, read or change, the proof;
+/// - `event.<name>`: the rule of the event;
+/// - `binding.<file>`: the SHA-256 of each file of `src/bindings/`. The phone
+///   runs its own copy of the UI and of these files, and no list in the code
+///   maps a command to its types, so each file has a line;
+/// - `wire.<key>`: [`aichatrooms_remote::sample::protocol_sample`], the JSON
+///   of each frame variant and each constant of the wire and of pairing.
+fn current_snapshot() -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    out.insert("protocol".to_owned(), PROTOCOL.to_string());
+    out.insert("oldestProtocol".to_owned(), OLDEST_PROTOCOL.to_string());
+    for rule in COMMANDS {
+        out.insert(format!("command.{}", rule.name), command_text(rule));
+    }
+    for (name, rule) in EVENTS {
+        out.insert(format!("event.{name}"), event_text(rule).to_owned());
+    }
     let dir = manifest_dir().join("../src/bindings");
+    let mut files = 0;
     for entry in fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
-        let Some(name) = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_suffix(".ts"))
-        else {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name == SURFACE_DATA_FILE || !path.is_file() {
             continue;
-        };
-        let bytes = fs::read(&path).unwrap();
-        let hash: String = Sha256::digest(&bytes)
+        }
+        let hash: String = Sha256::digest(fs::read(&path).unwrap())
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        bindings.insert(name.to_owned(), Value::String(hash));
+        out.insert(format!("binding.{name}"), hash);
+        files += 1;
     }
     assert!(
-        bindings.len() > 50,
+        files > 50,
         "the test finds the bindings in {}",
         dir.display()
     );
-    json!({
-        "protocol": PROTOCOL,
-        "oldestProtocol": OLDEST_PROTOCOL,
-        "commands": commands,
-        "events": events,
-        "bindings": bindings,
-    })
-}
-
-/// Each key that differs between two snapshots, as `section.key`.
-fn differences(old: &Value, new: &Value) -> Vec<String> {
-    let mut out = Vec::new();
-    for section in [
-        "protocol",
-        "oldestProtocol",
-        "commands",
-        "events",
-        "bindings",
-    ] {
-        let (a, b) = (&old[section], &new[section]);
-        match (a.as_object(), b.as_object()) {
-            (Some(a), Some(b)) => {
-                let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
-                for key in keys {
-                    match (a.get(key), b.get(key)) {
-                        (Some(_), None) => out.push(format!("{section}.{key}: removed")),
-                        (None, Some(_)) => out.push(format!("{section}.{key}: added")),
-                        (x, y) if x != y => out.push(format!("{section}.{key}: changed")),
-                        _ => {}
-                    }
-                }
-            }
-            _ if a != b => out.push(format!("{section}: {a} -> {b}")),
-            _ => {}
-        }
+    for (key, value) in aichatrooms_remote::sample::protocol_sample() {
+        out.insert(format!("wire.{key}"), value);
     }
     out
+}
+
+fn snapshot_text(snapshot: &BTreeMap<String, String>) -> String {
+    let mut text = HEADER.to_owned();
+    for (key, value) in snapshot {
+        text.push_str(key);
+        text.push(' ');
+        text.push_str(value);
+        text.push('\n');
+    }
+    text
+}
+
+/// The entries of a snapshot file, or `None` when it does not read: a
+/// line with no space, a key that is there two times, or a merge marker.
+fn read_snapshot(text: &str) -> Option<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let (key, value) = line.split_once(' ')?;
+        if out.insert(key.to_owned(), value.to_owned()).is_some() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// `true` when `old` is a part of `new`: each key of each object of `old` is
+/// in `new` with the same value. A frame that only got a new field.
+fn json_part_of(old: &Value, new: &Value) -> bool {
+    match (old, new) {
+        (Value::Object(old), Value::Object(new)) => old
+            .iter()
+            .all(|(key, value)| new.get(key).is_some_and(|other| json_part_of(value, other))),
+        _ => old == new,
+    }
+}
+
+/// One difference between the snapshot file and the tree, and why an old
+/// phone or an old computer breaks with it (`None`: it only adds).
+struct Difference {
+    line: String,
+    breaks: Option<&'static str>,
+}
+
+fn difference(key: &str, old: Option<&String>, new: Option<&String>) -> Difference {
+    let line = match (old, new) {
+        (Some(_), None) => format!("{key}: removed"),
+        (None, Some(new)) => format!("{key}: added ({new})"),
+        (Some(old), Some(new)) => format!("{key}: {old} -> {new}"),
+        (None, None) => key.to_owned(),
+    };
+    let was_desktop_only = old.is_some_and(|old| old.starts_with("desktop_only"));
+    let breaks = if key.starts_with("binding.") {
+        // The author decides: a new optional field, or a type of a desktop
+        // command, is compatible.
+        None
+    } else if key.starts_with("command.") || key.starts_with("event.") {
+        match (old, new) {
+            (None, Some(_)) => None,
+            _ if was_desktop_only => None,
+            (Some(_), None) => Some("an old phone calls or gets it"),
+            _ => Some("an old phone keeps the old rule (no request ID, or no proof)"),
+        }
+    } else if key.starts_with("wire.frame.") {
+        match (old, new) {
+            (None, Some(_)) => Some("an old reader closes on a frame type that it does not know"),
+            (Some(old), Some(new)) => {
+                let parsed = (
+                    serde_json::from_str::<Value>(old),
+                    serde_json::from_str::<Value>(new),
+                );
+                match parsed {
+                    (Ok(old), Ok(new)) if json_part_of(&old, &new) => None,
+                    _ => Some("a field was removed, renamed or changed"),
+                }
+            }
+            _ => Some("an old reader still sends or expects it"),
+        }
+    } else if key.starts_with("wire.") {
+        match (old, new) {
+            (None, Some(_)) => None,
+            _ => Some("both sides must agree on this value"),
+        }
+    } else {
+        Some("the protocol numbers changed")
+    };
+    Difference { line, breaks }
+}
+
+fn differences(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> Vec<Difference> {
+    let keys: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
+    keys.into_iter()
+        .filter(|key| old.get(*key) != new.get(*key))
+        .map(|key| difference(key, old.get(key), new.get(key)))
+        .collect()
+}
+
+fn listing(changes: &[Difference]) -> String {
+    changes
+        .iter()
+        .map(|change| match change.breaks {
+            Some(why) => format!("  {} [breaking: {why}]", change.line),
+            None => format!("  {}", change.line),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 #[test]
 fn the_snapshot_matches_the_protocol() {
     let path = snapshot_path();
     let new = current_snapshot();
-    let old: Option<Value> = fs::read_to_string(&path)
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok());
-    if old.as_ref() == Some(&new) {
+    let mode = std::env::var(WRITE_VAR).unwrap_or_default();
+    let Ok(text) = fs::read_to_string(&path) else {
+        // The first snapshot.
+        assert!(
+            mode == "write" || mode == "compatible",
+            "src-tauri/remote/surface.snapshot.txt is missing. Run `{RUN_COMPATIBLE}`."
+        );
+        fs::write(&path, snapshot_text(&new)).unwrap();
+        return;
+    };
+    let old = read_snapshot(&text).unwrap_or_else(|| {
+        panic!(
+            "src-tauri/remote/surface.snapshot.txt does not read: a merge marker, a key on \
+             two lines, or a line with no value. Resolve the conflict: keep the lines of \
+             develop in each conflict, then run `{RUN_COMPATIBLE}`, so that the test compares \
+             your change with develop."
+        )
+    });
+    if old == new {
         return;
     }
-    let changes = old.as_ref().map_or_else(
-        || vec!["no snapshot".to_owned()],
-        |old| differences(old, &new),
-    );
-    let mode = std::env::var(WRITE_VAR).unwrap_or_default();
-    if mode == "write" || mode == "compatible" {
-        let same_numbers = old.as_ref().is_some_and(|old| {
-            old["protocol"] == new["protocol"] && old["oldestProtocol"] == new["oldestProtocol"]
-        });
-        assert!(
-            !same_numbers || mode == "compatible",
-            "the protocol changed, and PROTOCOL in remote/src/wire.rs did not:\n{}\n\
-             Run `pnpm remote:snapshot -- --compatible` when the change only adds a command, an \
-             event or an optional field. Else raise PROTOCOL and run `pnpm remote:snapshot` \
-             (docs/design-phone.md, section 7.5).",
-            changes.join("\n")
-        );
-        let text = serde_json::to_string_pretty(&new).unwrap();
-        fs::write(&path, format!("{text}\n")).unwrap();
+    let changes = differences(&old, &new);
+    let numbers_changed = old.get("protocol") != new.get("protocol")
+        || old.get("oldestProtocol") != new.get("oldestProtocol");
+    let breaking = changes.iter().any(|change| change.breaks.is_some());
+    let allowed = match mode.as_str() {
+        "write" => numbers_changed,
+        "compatible" => !numbers_changed && !breaking,
+        _ => false,
+    };
+    if allowed {
+        fs::write(&path, snapshot_text(&new)).unwrap();
         println!("wrote {} ({} changes)", path.display(), changes.len());
         return;
     }
+    let what_to_do = if breaking && !numbers_changed {
+        format!(
+            "A change marked [breaking] breaks an old phone or an old computer. Make the change \
+             compatible, or raise PROTOCOL in src-tauri/remote/src/wire.rs, run `{RUN_WRITE}`, \
+             and say in the PR how long the old protocol works."
+        )
+    } else if numbers_changed {
+        format!("PROTOCOL or OLDEST_PROTOCOL changed: run `{RUN_WRITE}`.")
+    } else {
+        format!("The change only adds: run `{RUN_COMPATIBLE}`.")
+    };
     panic!(
-        "the protocol of the phone differs from remote/surface.snapshot.json:\n{}\n\
-         When the change only adds a command, an event or an optional field, run \
-         `pnpm remote:snapshot -- --compatible`. Else raise PROTOCOL in remote/src/wire.rs, run \
-         `pnpm remote:snapshot`, and say in the PR how long the old protocol works \
-         (docs/design-phone.md, section 7.5). After a merge conflict in the snapshot, take \
-         either side and run the script again.",
-        changes.join("\n")
+        "the protocol of the phone differs from src-tauri/remote/surface.snapshot.txt \
+         (docs/design-phone.md, section 7.5):\n{}\n{what_to_do}",
+        listing(&changes)
+    );
+}
+
+#[test]
+fn the_snapshot_rules_find_each_breaking_change() {
+    let entry = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
+    };
+    let breaks = |old: &[(&str, &str)], new: &[(&str, &str)]| -> Vec<bool> {
+        differences(&entry(old), &entry(new))
+            .iter()
+            .map(|change| change.breaks.is_some())
+            .collect()
+    };
+    // Additions of a command, an event, a constant and a binding.
+    assert_eq!(
+        breaks(
+            &[],
+            &[
+                ("command.x", "phone change confirm=never"),
+                ("event.y://z", "forward"),
+                ("wire.limit.new", "1"),
+                ("binding.X.ts", "aa"),
+            ]
+        ),
+        [false; 4]
+    );
+    // A removed or changed phone rule breaks; a desktop-only rule does not.
+    assert_eq!(
+        breaks(&[("command.x", "phone read confirm=never")], &[]),
+        [true]
+    );
+    assert_eq!(
+        breaks(
+            &[("command.x", "phone read confirm=never")],
+            &[("command.x", "phone change confirm=never")]
+        ),
+        [true]
+    );
+    assert_eq!(
+        breaks(
+            &[("command.x", "phone change confirm=never")],
+            &[("command.x", "phone change confirm=when")]
+        ),
+        [true]
+    );
+    assert_eq!(
+        breaks(&[("command.x", "desktop_only read confirm=never")], &[]),
+        [false]
+    );
+    assert_eq!(breaks(&[("event.e", "forward")], &[]), [true]);
+    // A frame: a new field is compatible, a renamed field and a new variant
+    // are not.
+    let welcome = r#"{"appVersion":"0.2.0","type":"welcome"}"#;
+    assert_eq!(
+        breaks(
+            &[("wire.frame.FromComputer.welcome", welcome)],
+            &[(
+                "wire.frame.FromComputer.welcome",
+                r#"{"appVersion":"0.2.0","extra":1,"type":"welcome"}"#
+            )]
+        ),
+        [false]
+    );
+    assert_eq!(
+        breaks(
+            &[("wire.frame.FromComputer.welcome", welcome)],
+            &[(
+                "wire.frame.FromComputer.welcome",
+                r#"{"app_version":"0.2.0","type":"welcome"}"#
+            )]
+        ),
+        [true]
+    );
+    assert_eq!(
+        breaks(&[], &[("wire.frame.FromComputer.new", welcome)]),
+        [true]
+    );
+    // A changed constant breaks.
+    assert_eq!(
+        breaks(
+            &[("wire.limit.pairFrameMax", "4096")],
+            &[("wire.limit.pairFrameMax", "8192")]
+        ),
+        [true]
+    );
+    // The file reads back, and a merge marker does not read.
+    let snapshot = current_snapshot();
+    assert_eq!(read_snapshot(&snapshot_text(&snapshot)), Some(snapshot));
+    assert_eq!(
+        read_snapshot("<<<<<<< HEAD\na 1\n=======\na 2\n>>>>>>> x\n"),
+        None
     );
 }

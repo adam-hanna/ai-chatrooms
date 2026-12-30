@@ -1,17 +1,20 @@
-// Writes src-tauri/remote/surface.snapshot.json again (docs/design-phone.md,
+// Writes src-tauri/remote/surface.snapshot.txt again (docs/design-phone.md,
 // section 7.5): `pnpm --dir <worktree> remote:snapshot [-- --compatible]`.
 //
-// The snapshot holds the protocol numbers, the rule of each command and event
-// of the surface, and a hash of each binding type. The test
-// `the_snapshot_matches_the_protocol` of src-tauri/tests/remote_surface.rs
-// fails when the tree differs from it.
+// The snapshot has one entry on each line: the protocol numbers, the rule of
+// each command and event of the surface, a hash of each file of
+// src/bindings/, and a sample of each frame and constant of the wire and of
+// pairing. The test `the_snapshot_matches_the_protocol` of
+// src-tauri/tests/remote_surface.rs fails when the tree differs from it, and
+// its text names the command to run.
 //
-// - With `--compatible`: the change only adds a command, an event or an
-//   optional field. The script writes the new snapshot with the same
-//   protocol number.
+// - With `--compatible`: the change only adds (a command, an event, a binding
+//   change, a new field of a frame, a constant). The test refuses a change
+//   that it marks as breaking: a removed or changed rule of a phone command or
+//   event, a new frame variant, a removed or renamed field, a changed
+//   constant.
 // - With no flag: the script writes the snapshot only when PROTOCOL or
-//   OLDEST_PROTOCOL in src-tauri/remote/src/wire.rs changed. Else it fails
-//   and says what to do.
+//   OLDEST_PROTOCOL in src-tauri/remote/src/wire.rs changed.
 //
 // The script first writes src/bindings/ (`pnpm bindings`), so that the hashes
 // are those of the current Rust types. The test writes the file itself.

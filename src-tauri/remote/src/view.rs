@@ -291,10 +291,54 @@ pub fn surface_view() -> SurfaceView {
     }
 }
 
+/// The name of the data file of [`surface_view`] in `src/bindings/`.
+pub const SURFACE_FILE: &str = "RemoteSurface.json";
+
+/// [`surface_view`] as the text of [`SURFACE_FILE`]: one command on each
+/// line, in the order of `COMMANDS`, so that git can merge two branches that
+/// each add a command (`AGENTS.md`, "Parallel work"). The UI of the phone
+/// (issue 0.3, `src/core/platform.ts`) imports this file; `pnpm bindings`
+/// writes it, and CI fails when it differs from the commit.
+pub fn surface_view_json() -> String {
+    let view = surface_view();
+    let lines: Vec<String> = view
+        .commands
+        .iter()
+        .map(|command| {
+            format!(
+                "    {}",
+                serde_json::to_string(command).unwrap_or_else(|_| "null".to_owned())
+            )
+        })
+        .collect();
+    format!(
+        "{{\n  \"protocol\": {},\n  \"commands\": [\n{}\n  ]\n}}\n",
+        view.protocol,
+        lines.join(",\n")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Writes [`SURFACE_FILE`] next to the TypeScript bindings. `pnpm
+    /// bindings` runs each test named `export_bindings*` with
+    /// `TS_RS_EXPORT_DIR`; a plain `cargo test` writes into the ignored
+    /// folder `bindings/` of the crate, as ts-rs does.
+    #[test]
+    fn export_bindings_remote_surface_json() {
+        let dir = std::env::var_os("TS_RS_EXPORT_DIR").map_or_else(
+            || std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("bindings"),
+            std::path::PathBuf::from,
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = surface_view_json();
+        let parsed: SurfaceView = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed, surface_view());
+        std::fs::write(dir.join(SURFACE_FILE), text).unwrap();
+    }
 
     #[test]
     fn the_view_types_have_the_json_shape_of_the_bindings() {

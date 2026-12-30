@@ -117,6 +117,29 @@ pub fn event(name: &str) -> Option<EventRule> {
         .map(|(_, rule)| *rule)
 }
 
+/// `true` when a phone may call the command. A name with no entry is
+/// refused. The bridge (issue 2.1) and the phone (issue 3.1) use this one
+/// function, so that the default "refused" is in one place.
+pub fn phone_may_call(name: &str) -> bool {
+    command(name).is_some_and(CommandRule::phone)
+}
+
+/// `true` when a call with these arguments needs the proof of the user
+/// (section 16.1). A name with no entry needs it.
+pub fn needs_proof(name: &str, args: &Value) -> bool {
+    command(name).is_none_or(|rule| rule.confirm.needed(args))
+}
+
+/// `true` when a phone gets the event. A name with no entry is not
+/// forwarded. A `ForwardForOpenRoom` event also needs the open room
+/// (section 6.3); the bridge checks that.
+pub fn phone_may_get(name: &str) -> bool {
+    matches!(
+        event(name),
+        Some(EventRule::Forward | EventRule::ForwardForOpenRoom)
+    )
+}
+
 // ---------------------------------------------------------------------------
 // The functions of `Confirm` (section 16.1)
 //
@@ -628,6 +651,20 @@ mod tests {
             Some(EventRule::ForwardForOpenRoom)
         );
         assert_eq!(event("no://such"), None);
+    }
+
+    #[test]
+    fn a_name_with_no_entry_is_refused_and_needs_a_proof() {
+        assert!(phone_may_call("post_message"));
+        assert!(!phone_may_call("export_room"));
+        assert!(!phone_may_call("no_such_command"));
+        assert!(!needs_proof("post_message", &json!({})));
+        assert!(needs_proof("delete_room", &json!({ "roomId": "r" })));
+        assert!(needs_proof("no_such_command", &json!({})));
+        assert!(phone_may_get("room://changed"));
+        assert!(phone_may_get("member://activity"));
+        assert!(!phone_may_get("update://changed"));
+        assert!(!phone_may_get("no://such"));
     }
 
     #[test]

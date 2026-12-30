@@ -36,7 +36,7 @@ pub const REMOTE_ALPN: &[u8] = b"aichatrooms/remote/1";
 /// The protocol number of this build. A change that removes, renames or
 /// changes a frame, a command, an event or a field raises it. A change that
 /// only adds keeps it (section 7.5). `tests/remote_surface.rs` keeps the
-/// snapshot `remote/surface.snapshot.json` in step with it.
+/// snapshot `remote/surface.snapshot.txt` in step with it.
 pub const PROTOCOL: u32 = 1;
 
 /// The oldest protocol number of a phone that the computer accepts.
@@ -322,14 +322,23 @@ pub enum FromPhone {
     Ack { seq: u64 },
     /// The user removed the computer in the phone (section 8.4).
     Unpair,
-    /// Remove another phone, by its short key (section 8.4).
+    /// Remove another phone, by its short key (section 8.4). The
+    /// confirmation is [`Confirmation::for_remove_phone`].
     RemovePhone {
         phone: String,
         confirmation: Confirmation,
     },
-    /// Turn remote access off (section 8.4).
+    /// Turn remote access off (section 8.4). The confirmation is
+    /// [`Confirmation::for_turn_off`].
     TurnOff { confirmation: Confirmation },
 }
+
+/// The command name in the confirmation of [`FromPhone::RemovePhone`]. It is
+/// not a command of `command_list.rs`: the frame is a control frame.
+pub const REMOVE_PHONE_COMMAND: &str = "remove_phone";
+
+/// The command name in the confirmation of [`FromPhone::TurnOff`].
+pub const TURN_OFF_COMMAND: &str = "turn_off_remote_access";
 
 /// The proof of the user for a risky action (section 16.1). The phone Rust
 /// makes it after the prompt of the OS, for one request ID, one command and
@@ -359,6 +368,52 @@ impl Confirmation {
         self.request_id == request_id
             && self.command == command
             && self.args_hash == args_hash(args)
+    }
+
+    /// The arguments of [`REMOVE_PHONE_COMMAND`]: `{"phone": "<short key>"}`.
+    pub fn remove_phone_args(phone: &str) -> Value {
+        serde_json::json!({ "phone": phone })
+    }
+
+    /// The arguments of [`TURN_OFF_COMMAND`]: `{}`.
+    pub fn turn_off_args() -> Value {
+        Value::Object(serde_json::Map::new())
+    }
+
+    /// The confirmation of [`FromPhone::RemovePhone`]. A control frame has no
+    /// call around it, so `request_id` is a new random ID
+    /// ([`new_request_id`]). The computer refuses an ID that it saw before in
+    /// this boot.
+    pub fn for_remove_phone(request_id: &str, phone: &str) -> Self {
+        Self::for_call(
+            request_id,
+            REMOVE_PHONE_COMMAND,
+            &Self::remove_phone_args(phone),
+        )
+    }
+
+    /// The confirmation of [`FromPhone::TurnOff`], with a new random request
+    /// ID as for [`Confirmation::for_remove_phone`].
+    pub fn for_turn_off(request_id: &str) -> Self {
+        Self::for_call(request_id, TURN_OFF_COMMAND, &Self::turn_off_args())
+    }
+
+    /// The computer: `true` when this is the confirmation of a
+    /// `RemovePhone` of `phone`, with a request ID of the allowed form.
+    pub fn confirms_remove_phone(&self, phone: &str) -> bool {
+        is_request_id(&self.request_id)
+            && self.matches(
+                &self.request_id,
+                REMOVE_PHONE_COMMAND,
+                &Self::remove_phone_args(phone),
+            )
+    }
+
+    /// The computer: `true` when this is the confirmation of a `TurnOff`,
+    /// with a request ID of the allowed form.
+    pub fn confirms_turn_off(&self) -> bool {
+        is_request_id(&self.request_id)
+            && self.matches(&self.request_id, TURN_OFF_COMMAND, &Self::turn_off_args())
     }
 }
 
@@ -592,6 +647,8 @@ pub enum FrameError {
     Cut { got: usize, wanted: usize },
     /// The length is larger than the limit of this stream.
     TooLarge { len: usize, max: usize },
+    /// [`decode`] only: bytes follow the whole frame.
+    Trailing { extra: usize },
     /// The body is not a frame of this protocol.
     BadJson {
         fault: JsonFault,
@@ -625,9 +682,10 @@ impl FrameError {
     /// `None` when the connection itself failed.
     pub fn close_code(&self) -> Option<CloseCode> {
         match self {
-            Self::Cut { .. } | Self::TooLarge { .. } | Self::BadJson { .. } => {
-                Some(CloseCode::BadFrame)
-            }
+            Self::Cut { .. }
+            | Self::TooLarge { .. }
+            | Self::Trailing { .. }
+            | Self::BadJson { .. } => Some(CloseCode::BadFrame),
             Self::Ended | Self::Io(_) => None,
         }
     }
@@ -646,6 +704,9 @@ impl fmt::Display for FrameError {
                     f,
                     "a frame of {len} bytes is larger than the limit of {max} bytes"
                 )
+            }
+            Self::Trailing { extra } => {
+                write!(f, "{extra} bytes follow the frame")
             }
             Self::BadJson {
                 fault,
@@ -708,9 +769,8 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8], max: usize) -> Result<T, FrameE
         });
     }
     if body.len() > len {
-        return Err(FrameError::TooLarge {
-            len: body.len(),
-            max: len,
+        return Err(FrameError::Trailing {
+            extra: body.len() - len,
         });
     }
     serde_json::from_slice(body).map_err(|error| FrameError::json(&error, false))
@@ -855,23 +915,27 @@ mod tests {
             serde_json::to_value(hello()).unwrap(),
             json!({ "type": "hello", "protocol": 1, "appVersion": "0.2.0" })
         );
-        let confirmation = Confirmation::for_call("r1", "delete_room", &json!({ "roomId": "x" }));
+        let confirmation = Confirmation::for_turn_off("r1");
         assert_eq!(
             serde_json::to_value(FromPhone::TurnOff {
                 confirmation: confirmation.clone()
             })
             .unwrap(),
             json!({ "type": "turnOff", "confirmation": {
-                "requestId": "r1", "command": "delete_room", "argsHash": confirmation.args_hash,
+                "requestId": "r1", "command": "turn_off_remote_access",
+                "argsHash": args_hash(&json!({})),
             }})
         );
         assert_eq!(
             serde_json::to_value(FromPhone::RemovePhone {
                 phone: "0011aabb".into(),
-                confirmation,
+                confirmation: Confirmation::for_remove_phone("r2", "0011aabb"),
             })
-            .unwrap()["type"],
-            "removePhone"
+            .unwrap(),
+            json!({ "type": "removePhone", "phone": "0011aabb", "confirmation": {
+                "requestId": "r2", "command": "remove_phone",
+                "argsHash": args_hash(&json!({ "phone": "0011aabb" })),
+            }})
         );
         assert_eq!(
             serde_json::to_value(FromPhone::Interest {
@@ -968,6 +1032,34 @@ mod tests {
             encode(&hello(), 10),
             Err(FrameError::TooLarge { max: 10, .. })
         ));
+    }
+
+    #[test]
+    fn the_confirmations_of_the_control_frames_name_their_action() {
+        let id = new_request_id().unwrap();
+        let remove = Confirmation::for_remove_phone(&id, "0011aabb");
+        assert!(remove.confirms_remove_phone("0011aabb"));
+        assert!(!remove.confirms_remove_phone("0011aabc"));
+        assert!(!remove.confirms_turn_off());
+        let off = Confirmation::for_turn_off(&id);
+        assert!(off.confirms_turn_off());
+        assert!(!off.confirms_remove_phone("0011aabb"));
+        // A confirmation of a call never confirms a control frame.
+        let call = Confirmation::for_call(&id, "delete_room", &json!({}));
+        assert!(!call.confirms_turn_off());
+        // A request ID that is not of the allowed form is refused.
+        assert!(!Confirmation::for_turn_off("").confirms_turn_off());
+        assert!(!Confirmation::for_turn_off("a b").confirms_turn_off());
+    }
+
+    #[test]
+    fn bytes_after_a_whole_frame_are_their_own_error() {
+        let mut framed = encode(&hello(), CONTROL_FRAME_MAX).unwrap();
+        framed.extend_from_slice(b"xy");
+        let error = decode::<FromPhone>(&framed, CONTROL_FRAME_MAX).unwrap_err();
+        assert_eq!(error, FrameError::Trailing { extra: 2 });
+        assert_eq!(error.close_code(), Some(CloseCode::BadFrame));
+        assert_eq!(error.to_string(), "2 bytes follow the frame");
     }
 
     #[test]

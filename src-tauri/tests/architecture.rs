@@ -1087,39 +1087,137 @@ const NO_REMOTE_ACCESS: &[&str] = &[
     "export",
 ];
 
-/// A path into a module of `names` of the crate, in the code (not in a
-/// comment or a string): `crate::name`, also in a `use crate::{..}` group.
-fn crate_paths(names: &[&str]) -> Regex {
+/// Each path into a module of `names`, in the code (not in a comment or a
+/// string), as `line N: text`. It finds each form that reaches the module:
+/// - a path segment: `crate::remote`, `super::remote`, `super::super::remote`,
+///   `self::remote`, `remote::X` after a renamed import (`use crate as c;`
+///   then `c::remote::X`);
+/// - a name in a `use` item, also in nested groups and with `as`:
+///   `use crate::{model::{A, B}, remote::X};`, `use super::{remote as r};`.
+///
+/// A module of the same name elsewhere also counts: the rule is "no such
+/// segment at all" in these modules, which is simple to check and to keep.
+fn module_uses(source: &str, names: &[&str]) -> Vec<String> {
     let names = names.join("|");
-    Regex::new(&format!(
-        r"\bcrate\s*::\s*(?:{names})\b|\bcrate\s*::\s*\{{[^}}]*\b(?:{names})\b"
-    ))
-    .unwrap()
-}
-
-/// Each line of `source` that matches `pattern` in the code.
-fn code_hits(source: &str, pattern: &Regex) -> Vec<String> {
+    let segment = Regex::new(&format!(r"\b(?:{names})\s*::|::\s*(?:{names})\b")).unwrap();
+    let use_item = Regex::new(r"\buse\b[^;]*;").unwrap();
+    let word = Regex::new(&format!(r"\b(?:{names})\b")).unwrap();
     let code = lex(source).code;
-    pattern
+    let mut hits: Vec<(usize, String)> = segment
         .find_iter(&code)
-        .map(|hit| format!("line {}: {}", line_at(&code, hit.start()), hit.as_str()))
+        .map(|hit| (hit.start(), hit.as_str().to_owned()))
+        .collect();
+    for item in use_item.find_iter(&code) {
+        for hit in word.find_iter(item.as_str()) {
+            hits.push((item.start() + hit.start(), item.as_str().to_owned()));
+        }
+    }
+    hits.sort();
+    hits.dedup_by_key(|(start, _)| *start);
+    hits.into_iter()
+        .map(|(start, text)| {
+            let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("line {}: {text}", line_at(&code, start))
+        })
         .collect()
 }
 
 /// Rule 6: each use of remote access in one file.
 fn remote_access_uses(source: &str) -> Vec<String> {
-    static SHARED_CRATE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\baichatrooms_remote\b").unwrap());
-    let mut hits = code_hits(source, &crate_paths(&["remote", "background"]));
-    hits.extend(code_hits(source, &SHARED_CRATE));
-    hits
+    module_uses(source, &["remote", "background", "aichatrooms_remote"])
 }
 
 /// Rule 8: each name of Tauri or of the core in the code of the shared crate.
 fn core_or_tauri_names(source: &str) -> Vec<String> {
     static NAMES: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\b(?:tauri|ai_chatrooms)\b").unwrap());
-    code_hits(source, &NAMES)
+        LazyLock::new(|| Regex::new(r"\b(?:tauri\w*|ai_chatrooms)\b").unwrap());
+    let code = lex(source).code;
+    NAMES
+        .find_iter(&code)
+        .map(|hit| format!("line {}: {}", line_at(&code, hit.start()), hit.as_str()))
+        .collect()
+}
+
+/// A line of a manifest with no comment. A `#` in a string is rare in a
+/// manifest; the check then fails safe (it sees less, and refuses).
+fn manifest_line(line: &str) -> &str {
+    let mut in_string = false;
+    for (index, c) in line.char_indices() {
+        match c {
+            '"' => in_string = !in_string,
+            '#' if !in_string => return line[..index].trim(),
+            _ => {}
+        }
+    }
+    line.trim()
+}
+
+/// Rule 8: the package name of each dependency of a manifest, in each table
+/// form: `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`,
+/// `[target.'cfg(..)'.dependencies]`, `[dependencies.<name>]`, and a renamed
+/// package (`x = { package = "tauri" }`). Returns `(table, package)`.
+fn manifest_packages(manifest: &str) -> Vec<(String, String)> {
+    let table_re =
+        Regex::new(r"^\[\s*((?:target\..+\.)?(?:dev-|build-)?dependencies)(?:\.([^\]\s]+))?\s*\]$")
+            .unwrap();
+    let entry_re = Regex::new(r#"^"?([A-Za-z0-9_-]+)"?\s*="#).unwrap();
+    let package_re = Regex::new(r#"\bpackage\s*=\s*"([^"]+)""#).unwrap();
+    let mut out = Vec::new();
+    // (the table, the dependency name of a `[dependencies.<name>]` table)
+    let mut table: Option<(String, Option<String>)> = None;
+    for raw in manifest.lines() {
+        let line = manifest_line(raw);
+        if line.starts_with('[') {
+            table = table_re.captures(line).map(|captures| {
+                let name = captures[1].to_owned();
+                let dependency = captures
+                    .get(2)
+                    .map(|m| m.as_str().trim_matches('"').to_owned());
+                if let Some(dependency) = &dependency {
+                    out.push((name.clone(), dependency.clone()));
+                }
+                (name, dependency)
+            });
+            continue;
+        }
+        let Some((name, dependency)) = &table else {
+            continue;
+        };
+        match dependency {
+            // In `[dependencies.<name>]`, only `package = "..."` renames it.
+            Some(_) => {
+                if let Some(captures) = package_re.captures(line) {
+                    out.push((name.clone(), captures[1].to_owned()));
+                }
+            }
+            None => {
+                if let Some(captures) = entry_re.captures(line) {
+                    out.push((name.clone(), captures[1].to_owned()));
+                }
+                if let Some(captures) = package_re.captures(line) {
+                    out.push((name.clone(), captures[1].to_owned()));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Rule 8: `true` when the manifest forbids `unsafe` in its `[lints.rust]`
+/// table, not in a comment.
+fn manifest_forbids_unsafe(manifest: &str) -> bool {
+    let mut in_lints = false;
+    for raw in manifest.lines() {
+        let line = manifest_line(raw);
+        if line.starts_with('[') {
+            in_lints = line.replace(' ', "") == "[lints.rust]";
+            continue;
+        }
+        if in_lints && line.replace(' ', "") == "unsafe_code=\"forbid\"" {
+            return true;
+        }
+    }
+    false
 }
 
 /// The folder of the shared crate.
@@ -1153,17 +1251,17 @@ fn remote_access_does_not_write_the_store_or_call_the_hub() {
         // Issue 0.2 of the phone design makes the module.
         return;
     }
-    let pattern = crate_paths(&["store", "hub", "supervisor"]);
     let mut errors = Vec::new();
     for (file, source) in rust_files(&dir) {
-        for hit in code_hits(&source, &pattern) {
+        for hit in module_uses(&source, &["store", "hub", "supervisor"]) {
             errors.push(format!("{file}: {hit}"));
         }
     }
     assert!(
         errors.is_empty(),
         "src/remote/ calls the store, the hub or the supervisor; call commands::<name>_with \
-         (docs/design-phone.md, section 4.2):\n{}",
+         (docs/design-phone.md, section 4.2). No module of src/remote/ has one of these \
+         names either:\n{}",
         errors.join("\n")
     );
 }
@@ -1188,16 +1286,14 @@ fn the_shared_crate_names_no_provider_and_no_core_type() {
             errors.push(format!("{file}: {hit}"));
         }
     }
-    // The dependencies of the crate: no Tauri crate and not the core.
-    let dependencies = manifest
-        .split("\n[")
-        .filter(|section| section.starts_with("dependencies]") || section.starts_with("target."))
-        .flat_map(str::lines)
-        .map(str::trim)
-        .filter(|line| line.starts_with("tauri") || line.starts_with("ai-chatrooms"));
-    errors.extend(dependencies.map(|line| format!("Cargo.toml: {line}")));
-    if !manifest.contains("unsafe_code = \"forbid\"") {
-        errors.push("Cargo.toml: set the lint unsafe_code to forbid".to_owned());
+    for (table, package) in manifest_packages(&manifest) {
+        let package = package.replace('_', "-");
+        if package.starts_with("tauri") || package == "ai-chatrooms" {
+            errors.push(format!("Cargo.toml: [{table}] has {package}"));
+        }
+    }
+    if !manifest_forbids_unsafe(&manifest) {
+        errors.push("Cargo.toml: set unsafe_code = \"forbid\" in [lints.rust]".to_owned());
     }
     assert!(
         errors.is_empty(),
@@ -1209,32 +1305,105 @@ fn the_shared_crate_names_no_provider_and_no_core_type() {
 
 #[test]
 fn the_remote_checks_find_each_form() {
-    let uses = "use crate::remote::RemoteService;\nuse crate::{model, background::Tray};\n\
-                fn f() { crate :: remote::start(); aichatrooms_remote::wire::PROTOCOL; }\n";
-    assert_eq!(
-        remote_access_uses(uses).len(),
-        4,
-        "{:?}",
-        remote_access_uses(uses)
-    );
-    let quiet = "// crate::remote and aichatrooms_remote in a comment\n\
-                 const TEXT: &str = \"crate::remote\";\nuse crate::remotes;\nuse crate::{model};\n";
-    assert!(
-        remote_access_uses(quiet).is_empty(),
-        "{:?}",
-        remote_access_uses(quiet)
-    );
-    let store = crate_paths(&["store", "hub", "supervisor"]);
-    assert_eq!(
-        code_hits("use crate::{store::Store, model};", &store).len(),
-        1
-    );
-    assert!(code_hits("use crate::commands::post_message_with;", &store).is_empty());
+    // Rule 6: each form of a path into remote access is found.
+    for found in [
+        "use crate::remote::RemoteService;",
+        "use crate::{model, background::Tray};",
+        "use crate::{model::{A, B}, remote::X};",
+        "use crate::{commands::{a}, remote};",
+        "use super::remote::RemoteService;",
+        "use super::super::background::Tray;",
+        "use super::{remote as r};",
+        "use crate::remote as r;",
+        "use crate as c;\nfn f() { c::remote::start(); }",
+        "fn f() { crate :: remote::start(); }",
+        "fn f() { super::super::background::start(); }",
+        "fn f() { aichatrooms_remote::wire::PROTOCOL; }",
+        "use aichatrooms_remote as shared;",
+        "use ::aichatrooms_remote::wire;",
+    ] {
+        assert!(!remote_access_uses(found).is_empty(), "not found: {found}");
+    }
+    // And no other text.
+    for quiet in [
+        "// crate::remote and aichatrooms_remote in a comment",
+        "const TEXT: &str = \"crate::remote\";",
+        "use crate::remotes;",
+        "use crate::{model};",
+        "fn remote_id() {}",
+        "let background_color = 1;",
+    ] {
+        assert!(remote_access_uses(quiet).is_empty(), "found: {quiet}");
+    }
+    // Rule 7, in both directions.
+    let store = ["store", "hub", "supervisor"];
+    for found in [
+        "use crate::{store::Store, model};",
+        "use crate::{model::{A}, hub::Hub};",
+        "use super::super::store::Store;",
+        "use super::{supervisor as s};",
+        "fn f() { crate::hub::Hub::new(); }",
+    ] {
+        assert!(!module_uses(found, &store).is_empty(), "not found: {found}");
+    }
+    for quiet in [
+        "use crate::commands::post_message_with;",
+        "use aichatrooms_remote::identity::KeyStore;",
+        "// crate::store",
+    ] {
+        assert!(module_uses(quiet, &store).is_empty(), "found: {quiet}");
+    }
+    // Rule 8: the names of the core and of Tauri in code.
     assert_eq!(
         core_or_tauri_names("use tauri::AppHandle;\nfn f(_: ai_chatrooms::Core) {}").len(),
         2
     );
+    assert_eq!(core_or_tauri_names("use tauri_plugin_store::X;").len(), 1);
     assert!(core_or_tauri_names("/// Not tauri.\nconst A: &str = \"ai_chatrooms\";").is_empty());
+    // Rule 8: each manifest form of a dependency.
+    let packages = |manifest: &str| -> Vec<String> {
+        manifest_packages(manifest)
+            .into_iter()
+            .map(|(_, package)| package)
+            .collect()
+    };
+    assert_eq!(packages("[dependencies]\ntauri = \"2\"\n"), ["tauri"]);
+    assert_eq!(
+        packages("[dependencies.tauri]\nversion = \"2\"\n"),
+        ["tauri"]
+    );
+    assert_eq!(
+        packages("[dependencies]\nx = { package = \"tauri\", version = \"2\" }\n"),
+        ["x", "tauri"]
+    );
+    assert_eq!(
+        packages("[dependencies.x]\npackage = \"ai-chatrooms\"\npath = \"..\"\n"),
+        ["x", "ai-chatrooms"]
+    );
+    assert_eq!(
+        packages("[build-dependencies]\ntauri-build = \"2\"\n"),
+        ["tauri-build"]
+    );
+    assert_eq!(
+        packages("[target.'cfg(unix)'.dependencies]\n\"tauri\" = \"2\"\n"),
+        ["tauri"]
+    );
+    assert_eq!(
+        packages("[package]\nname = \"tauri\"\n# tauri = \"2\"\n"),
+        Vec::<String>::new()
+    );
+    assert!(manifest_forbids_unsafe(
+        "[lints.rust]\nunsafe_code = \"forbid\"\n"
+    ));
+    assert!(!manifest_forbids_unsafe(
+        "[lints.rust]\n# unsafe_code = \"forbid\"\n"
+    ));
+    assert!(!manifest_forbids_unsafe(
+        "[package]\nunsafe_code = \"forbid\"\n"
+    ));
+    assert!(!manifest_forbids_unsafe(
+        "[lints.rust]\nunsafe_code = \"deny\"\n"
+    ));
 }
 
 // The checkers themselves: each rule finds each form of a violation, and no

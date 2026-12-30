@@ -21,11 +21,14 @@
 //!   (section 9.4).
 //! - [`view`]: the types that the UI sees (section 9.1), with TypeScript
 //!   bindings.
+//! - [`sample`]: one sample of each frame and each constant, for the
+//!   snapshot of section 7.5.
 //! - [`hex`]: lowercase hex, for keys, secrets and hashes.
 
 pub mod hex;
 pub mod identity;
 pub mod pairing;
+pub mod sample;
 pub mod surface;
 pub mod view;
 pub mod wire;

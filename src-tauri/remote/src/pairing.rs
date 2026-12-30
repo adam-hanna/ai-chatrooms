@@ -206,10 +206,39 @@ impl PairingText {
 }
 
 /// An `https` URL with a host and no white space or control character.
+/// An `https` URL with a host: a name (letters, digits, `-` and `.`, that
+/// starts with a letter or a digit) or an IPv6 address in brackets, then an
+/// optional port. No user part (`@`), no white space and no control
+/// character.
 fn is_https_url(url: &str) -> bool {
-    url.strip_prefix("https://")
-        .is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/'))
-        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let (host_ok, port) = if let Some(inner) = authority.strip_prefix('[') {
+        match inner.split_once(']') {
+            Some((address, after)) => (
+                !address.is_empty()
+                    && address.chars().all(|c| c.is_ascii_hexdigit() || c == ':')
+                    && (after.is_empty() || after.starts_with(':')),
+                after.strip_prefix(':').unwrap_or_default(),
+            ),
+            None => (false, ""),
+        }
+    } else {
+        let (host, port) = authority.split_once(':').unwrap_or((authority, ""));
+        (
+            host.starts_with(|c: char| c.is_ascii_alphanumeric())
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.'),
+            port,
+        )
+    };
+    host_ok && port.chars().all(|c| c.is_ascii_digit())
 }
 
 /// Percent-encodes each byte outside the unreserved set of RFC 3986.
@@ -684,6 +713,36 @@ mod tests {
         assert_eq!(clean_name(&spaced), Some("a".repeat(NAME_MAX - 1)));
         for empty in ["", "   ", "\n\t", "\u{0}\u{1b}", "\u{200F}\u{2029}"] {
             assert_eq!(clean_name(empty), None, "{empty:?}");
+        }
+    }
+
+    #[test]
+    fn a_relay_url_needs_https_and_a_host() {
+        for good in [
+            "https://relay.example",
+            "https://relay.example:443/path?q=1",
+            "https://10.0.0.1/",
+            "https://[::1]:8443",
+            "https://a-b.example#x",
+        ] {
+            assert!(is_https_url(good), "{good}");
+        }
+        for bad in [
+            "http://relay.example",
+            "https://",
+            "https://?x",
+            "https://@",
+            "https://user@relay.example",
+            "https://-relay.example",
+            "https://.example",
+            "https:///path",
+            "https://relay.example:44x",
+            "https://[]",
+            "https://[::1",
+            "https://[::1]x",
+            "https://relay example",
+        ] {
+            assert!(!is_https_url(bad), "{bad}");
         }
     }
 
