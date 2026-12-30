@@ -38,8 +38,8 @@ use crate::wire::{
     EVENT_PAYLOAD_MAX, FromComputer, FromPhone, HELLO_TO_WELCOME, IDLE_END, KEEP_ALIVE,
     LENGTH_BYTES, MAX_BIDI_STREAMS, MAX_CALLS, NEEDS_NEWER_COMPUTER, OLDEST_PROTOCOL, PAIR_ALPN,
     PAIR_FRAME_MAX, PROTOCOL, PUSH_FRAME_MAX, Push, READ_WITH_NO_ANSWER, REMOTE_ALPN,
-    REMOVE_PHONE_COMMAND, REPLY_FRAME_MAX, REPLY_VALUE_MAX, REQUEST_ID_MAX, RETRY_FIRST,
-    RETRY_MAX, Reply, STOPPING_FOR_UPDATE, TURN_OFF_COMMAND,
+    REMOVE_PHONE_COMMAND, REPLY_FRAME_MAX, REPLY_VALUE_MAX, REQUEST_ID_MAX, RETRY_FIRST, RETRY_MAX,
+    Reply, STOPPING_FOR_UPDATE, TURN_OFF_COMMAND,
 };
 
 // ---------------------------------------------------------------------------
@@ -97,7 +97,10 @@ const FRAMES: &[(&str, Option<&str>)] = &[
 pub fn wire_variants() -> BTreeMap<&'static str, Vec<String>> {
     BTreeMap::from([
         ("CloseCode", variant_names::<CloseCode>(bare)),
-        ("FromComputer", variant_names::<FromComputer>(tagged("type"))),
+        (
+            "FromComputer",
+            variant_names::<FromComputer>(tagged("type")),
+        ),
         ("FromPhone", variant_names::<FromPhone>(tagged("type"))),
         (
             "PairFromComputer",
@@ -485,7 +488,12 @@ fn frame_key(kind: &str, tag: Option<&str>, case: &str, value: &Value) -> String
     let mut key = format!("frame.{kind}");
     if let Some(field) = tag {
         key.push('.');
-        key.push_str(value.get(field).and_then(Value::as_str).unwrap_or("<no tag>"));
+        key.push_str(
+            value
+                .get(field)
+                .and_then(Value::as_str)
+                .unwrap_or("<no tag>"),
+        );
     }
     if !case.is_empty() {
         key.push('.');
@@ -696,7 +704,13 @@ mod tests {
         // Each close code is in `CloseCode::ALL`, with its own number.
         let all: Vec<String> = CloseCode::ALL
             .iter()
-            .map(|code| serde_json::to_value(code).unwrap().as_str().unwrap().to_owned())
+            .map(|code| {
+                serde_json::to_value(code)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
             .collect();
         assert!(!variants["CloseCode"].is_empty());
         assert_eq!(

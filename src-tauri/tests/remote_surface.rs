@@ -581,7 +581,9 @@ fn difference(key: &str, old: Option<&String>, new: Option<&String>) -> Differen
     } else if key.starts_with("wire.variants.") {
         match (old, new) {
             (None, Some(_)) => None,
-            _ => Some("an old reader closes on a variant that it does not know"),
+            _ => {
+                Some("an old reader does not know a new name, or an old writer sends a removed one")
+            }
         }
     } else if let Some(frame) = key.strip_prefix("wire.frame.") {
         // A new sample is compatible: a new variant also changes its
@@ -595,7 +597,10 @@ fn difference(key: &str, old: Option<&String>, new: Option<&String>) -> Differen
                     serde_json::from_str::<Value>(new),
                 );
                 if aichatrooms_remote::sample::decode_frame(kind, old).is_err() {
-                    Some("this build does not read the frame of an old writer (a new field needs #[serde(default)])")
+                    Some(
+                        "this build does not read the frame of an old writer (a new field with no \
+                         #[serde(default)], or a renamed or removed variant)",
+                    )
                 } else {
                     match parsed {
                         (Ok(old), Ok(new)) if json_part_of(&old, &new) => None,
@@ -752,8 +757,7 @@ fn the_snapshot_rules_find_each_breaking_change() {
     assert_eq!(breaks(&[("event.e", "forward")], &[]), [true]);
     // A frame: a new field with a default is compatible, a renamed field is
     // not, and a new sample alone is compatible.
-    let welcome =
-        r#"{"appVersion":"0.2.0","bootId":"b","computerName":"Desk","protocol":1,"type":"welcome"}"#;
+    let welcome = r#"{"appVersion":"0.2.0","bootId":"b","computerName":"Desk","protocol":1,"type":"welcome"}"#;
     assert_eq!(
         breaks(
             &[("wire.frame.FromComputer.welcome", welcome)],
@@ -786,7 +790,10 @@ fn the_snapshot_rules_find_each_breaking_change() {
     // build does not read it.
     assert_eq!(
         breaks(
-            &[("wire.frame.FromPhone.hello", r#"{"protocol":1,"type":"hello"}"#)],
+            &[(
+                "wire.frame.FromPhone.hello",
+                r#"{"protocol":1,"type":"hello"}"#
+            )],
             &[(
                 "wire.frame.FromPhone.hello",
                 r#"{"appVersion":"0.2.0","protocol":1,"type":"hello"}"#
