@@ -389,6 +389,9 @@ pub struct Timing {
     pub hold_off_wait: Duration,
     /// The first pause before "off" is sent again. It doubles up to 5 s.
     pub hold_off_retry: Duration,
+    /// The longest time that the app holds back an exit that it did not ask
+    /// for while the install runs (section 7.2): 2 minutes.
+    pub install_exit_limit: Duration,
 }
 
 impl Default for Timing {
@@ -402,6 +405,7 @@ impl Default for Timing {
             progress_gap: Duration::from_millis(250),
             hold_off_wait: Duration::from_secs(5),
             hold_off_retry: Duration::from_millis(250),
+            install_exit_limit: Duration::from_secs(120),
         }
     }
 }
@@ -476,6 +480,11 @@ struct State {
     run: u64,
     /// The time of the last progress event.
     last_progress: Option<std::time::Instant>,
+    /// A cancel turns the hold off. The phase changes to `Idle` after it
+    /// (row 10), and no other command starts in that time.
+    cancelling: bool,
+    /// The start of the install step, for [`UpdateService::holds_exit`].
+    installing_since: Option<std::time::Instant>,
 }
 
 struct Inner {
@@ -510,6 +519,9 @@ struct Inner {
     /// The install step stopped the core: from now, a failure restarts the
     /// app.
     core_stopped: AtomicBool,
+    /// The service asked for the exit of the app (a restart): the exit is
+    /// not held back.
+    exit_asked: AtomicBool,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -576,6 +588,8 @@ impl UpdateService {
                 last_install: None,
                 run: 0,
                 last_progress: None,
+                cancelling: false,
+                installing_since: None,
             }),
             emit_lock: Mutex::new(()),
             settings_lock: tokio::sync::Mutex::new(()),
@@ -585,6 +599,7 @@ impl UpdateService {
             task: Mutex::new(None),
             scheduled: AtomicBool::new(false),
             core_stopped: AtomicBool::new(false),
+            exit_asked: AtomicBool::new(false),
         };
         Self {
             inner: Arc::new(inner),
@@ -600,6 +615,23 @@ impl UpdateService {
     /// `true` when this build can update (section 3).
     pub fn configured(&self) -> bool {
         self.inner.configured
+    }
+
+    /// `true` while the app must hold back an exit that it did not ask for
+    /// (section 7.2, "No exit during the install"): the phase is
+    /// `Installing`, the service did not ask for the restart, and the install
+    /// step did not pass [`Timing::install_exit_limit`]. An AppImage moves
+    /// its old file away before it writes the new one, so an exit in that
+    /// time can leave no file at the place of the app.
+    pub fn holds_exit(&self) -> bool {
+        if self.inner.exit_asked.load(Ordering::SeqCst) {
+            return false;
+        }
+        let state = lock(&self.inner.state);
+        state.phase == UpdatePhase::Installing
+            && state
+                .installing_since
+                .is_none_or(|since| since.elapsed() < self.inner.timing.install_exit_limit)
     }
 
     /// The result of the last install, from `update.json` (section 7.4).
@@ -686,15 +718,19 @@ impl UpdateService {
     /// [`ServiceError::Invalid`] in each other state.
     pub async fn cancel(&self) -> Result<(), ServiceError> {
         let inner = &self.inner;
-        // A refusal changes nothing and sends no event.
-        inner.change_if(|state| match state.phase {
+        // The step ends now, but the phase stays until the hold is off
+        // (row 10: "Hold off, then `Idle`"). A refusal changes nothing and
+        // sends no event.
+        let run = inner.change_if(|state| match state.phase {
             UpdatePhase::Downloading { .. }
             | UpdatePhase::Confirm { .. }
-            | UpdatePhase::Waiting { .. } => {
+            | UpdatePhase::Waiting { .. }
+                if !state.cancelling =>
+            {
                 state.run += 1;
-                state.phase = UpdatePhase::Idle;
+                state.cancelling = true;
                 state.package = None;
-                (Ok(()), true)
+                (Ok(state.run), false)
             }
             _ => (
                 Err(ServiceError::Invalid(NOTHING_TO_CANCEL_TEXT.to_owned())),
@@ -705,6 +741,12 @@ impl UpdateService {
         if inner.wants_hold() {
             inner.hold_off().await;
         }
+        inner.change(|state| {
+            if state.run == run {
+                state.cancelling = false;
+                state.phase = UpdatePhase::Idle;
+            }
+        });
         Ok(())
     }
 
@@ -768,7 +810,8 @@ impl UpdateService {
         let stop = inner.change(|state| {
             state.auto_check = settings.auto_check;
             state.skipped = settings.skipped_version;
-            if auto_check {
+            // A cancel that runs ends the step itself.
+            if auto_check || state.cancelling {
                 return false;
             }
             match state.phase {
@@ -950,16 +993,23 @@ impl Inner {
             // The core is gone: the only way on is a restart in the old
             // version (section 7.2, step 7).
             self.write_failed(STEP_STOPPED_TEXT.to_owned()).await;
-            self.life.restart();
+            self.restart();
             return;
         }
+        let now = self.clock.now();
         let current = self.change(|state| {
             if state.run != run {
                 return false;
             }
+            if state.phase == UpdatePhase::Checking {
+                // A check with no result is a failed check: the schedule
+                // waits a full interval for the next one.
+                state.last_check = Some(UpdateCheck { at: now, ok: false });
+            }
             state.run += 1;
             state.phase = UpdatePhase::Idle;
             state.package = None;
+            state.cancelling = false;
             state.error = Some(STEP_STOPPED_TEXT.to_owned());
             true
         });
@@ -987,14 +1037,24 @@ impl Inner {
             self.hold.set(true);
         }
         let _turn = self.hold_lock.lock().await;
+        if !*lock(&self.want_hold) {
+            // A cancel came while this call waited for its turn: its "off"
+            // owns the hold now.
+            return Err(HoldError::Failed("the step ended".to_owned()));
+        }
         let core = self.attached().ok_or(HoldError::Stopped)?;
         core.set_update_hold(true).await
     }
 
     /// The list of the agents that work, with no change of the hold: the
     /// hub answers a second "on" or "off" with the list and changes nothing.
+    /// It waits for its turn at most [`Timing::poll`], so that a hub that
+    /// refuses "off" for a long time does not stop the caller; the caller
+    /// then keeps its last list.
     async fn working(&self) -> Result<Vec<WorkingMember>, HoldError> {
-        let _turn = self.hold_lock.lock().await;
+        let Ok(_turn) = tokio::time::timeout(self.timing.poll, self.hold_lock.lock()).await else {
+            return Err(HoldError::Failed("the hold on new work is busy".to_owned()));
+        };
         let on = *lock(&self.want_hold);
         let core = self.attached().ok_or(HoldError::Stopped)?;
         core.set_update_hold(on).await
@@ -1016,18 +1076,23 @@ impl Inner {
         }
     }
 
+    /// Sends "off" until it passes. It holds the turn of the hold only for
+    /// each call, not in the pause between two calls (review of PR #579).
     async fn release_hold(&self) {
-        let _turn = self.hold_lock.lock().await;
         let mut pause = self.timing.hold_off_retry;
         loop {
-            if *lock(&self.want_hold) {
-                // A new "on" came: it owns the hold now.
-                return;
-            }
-            let Some(core) = self.attached() else {
-                break;
+            let answer = {
+                let _turn = self.hold_lock.lock().await;
+                if *lock(&self.want_hold) {
+                    // A new "on" came: it owns the hold now.
+                    return;
+                }
+                let Some(core) = self.attached() else {
+                    break;
+                };
+                core.set_update_hold(false).await
             };
-            match core.set_update_hold(false).await {
+            match answer {
                 Ok(_) => {
                     tracing::info!("the hold on new work is off");
                     break;
@@ -1063,9 +1128,11 @@ impl Inner {
                 |check| check.at.saturating_add(millis(self.timing.interval)),
             );
             if now >= next {
-                if !Arc::clone(&self).scheduled_check().await {
-                    // No check now (the switch is off, or a step runs):
-                    // look again later.
+                let ran = Arc::clone(&self).scheduled_check().await;
+                // No check now (the switch is off, or a step runs), or a
+                // check that gave no result (it panicked): look again later.
+                // A failed step always waits before the next try.
+                if !ran || lock(&self.state).last_check == last {
                     self.clock
                         .sleep_until(now.saturating_add(millis(self.timing.wake)))
                         .await;
@@ -1163,16 +1230,23 @@ impl Inner {
         }
         // The place again (section 6): it can change after the check.
         let place = self.place_action().await;
-        let (run, release) = self.change(|state| {
+        // An event only for a change: a new action of the place, or the
+        // start of the download. A refusal sends none.
+        let (run, release) = self.change_if(|state| {
             if state.phase != UpdatePhase::Idle {
-                return Err(ServiceError::Invalid(BUSY_TEXT.to_owned()));
+                return (Err(ServiceError::Invalid(BUSY_TEXT.to_owned())), false);
             }
             let Some(offer) = state.offer.as_mut() else {
-                return Err(ServiceError::Invalid(NO_OFFER_TEXT.to_owned()));
+                return (Err(ServiceError::Invalid(NO_OFFER_TEXT.to_owned())), false);
             };
+            let old_action = offer.action;
             offer.set_place(place);
             if offer.action != UpdateAction::Install {
-                return Err(ServiceError::Invalid(OPEN_PAGE_TEXT.to_owned()));
+                let changed = offer.action != old_action;
+                return (
+                    Err(ServiceError::Invalid(OPEN_PAGE_TEXT.to_owned())),
+                    changed,
+                );
             }
             let release = offer.release.clone();
             state.run += 1;
@@ -1182,7 +1256,7 @@ impl Inner {
             };
             state.error = None;
             state.last_progress = None;
-            Ok((state.run, release))
+            (Ok((state.run, release)), true)
         })?;
         let step = Arc::clone(&self).run_download(run, release);
         drop(self.spawn_step(run, true, step));
@@ -1233,22 +1307,100 @@ impl Inner {
             });
             return;
         }
-        let working = self.working().await.unwrap_or_else(|error| {
-            tracing::warn!(%error, "cannot read the agents that work");
-            Vec::new()
-        });
-        let confirm = self.change(|state| {
-            if state.run != run {
-                return false;
+        // The list of the agents that work, for the dialog. An unknown list
+        // is not an empty list (owner decision D2: with agents at work the
+        // dialog offers "Restart when they finish"): the phase stays
+        // `Downloading` until a read passes.
+        let working = loop {
+            match self.working().await {
+                Ok(list) => break list,
+                Err(HoldError::Stopped) => {
+                    self.change(|state| {
+                        if state.run == run {
+                            state.phase = UpdatePhase::Idle;
+                            state.error = Some(HoldError::Stopped.to_string());
+                        }
+                    });
+                    return;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "cannot read the agents that work; the app asks again");
+                    tokio::time::sleep(self.timing.poll).await;
+                }
             }
-            state.package = Some(package);
-            state.phase = UpdatePhase::Confirm { working };
-            self.update_now
-        });
-        if confirm {
+        };
+        let confirm = self.enter_confirm(run, Some(package), working);
+        if confirm && self.update_now {
             tracing::info!("{UPDATE_NOW_VARIABLE}: the restart starts with no click");
             if let Err(error) = Arc::clone(&self).confirm(ConfirmWhen::Now).await {
                 tracing::warn!(%error, "{UPDATE_NOW_VARIABLE}: the restart did not start");
+            }
+        }
+    }
+
+    /// `Confirm` with `working`, when the step `run` is current. It starts
+    /// the task that reads the list again each [`Timing::poll`] (review of
+    /// PR #579): the dialog can stay open for hours, and agents can start
+    /// work in that time. `false` when the step is not current.
+    fn enter_confirm(
+        self: &Arc<Self>,
+        run: u64,
+        package: Option<Package>,
+        working: Vec<WorkingMember>,
+    ) -> bool {
+        let next = self.change_if(|state| {
+            if state.run != run || state.cancelling {
+                return (None, false);
+            }
+            state.run += 1;
+            if package.is_some() {
+                state.package = package;
+            }
+            state.phase = UpdatePhase::Confirm { working };
+            (Some(state.run), true)
+        });
+        let Some(next) = next else {
+            return false;
+        };
+        drop(self.spawn_step(next, true, Arc::clone(self).run_confirm(next)));
+        true
+    }
+
+    /// `Confirm`: the list of the agents that work, read again each
+    /// [`Timing::poll`] with no change of the hold. A failed read keeps the
+    /// last list.
+    async fn run_confirm(self: Arc<Self>, run: u64) {
+        loop {
+            tokio::time::sleep(self.timing.poll).await;
+            if lock(&self.state).run != run {
+                return;
+            }
+            match self.working().await {
+                Ok(list) => {
+                    self.change_if(|state| {
+                        let changed = state.run == run
+                            && !state.cancelling
+                            && matches!(&state.phase, UpdatePhase::Confirm { working } if *working != list);
+                        if changed {
+                            state.phase = UpdatePhase::Confirm { working: list };
+                        }
+                        ((), changed)
+                    });
+                }
+                Err(HoldError::Stopped) => {
+                    self.change(|state| {
+                        if state.run == run && !state.cancelling {
+                            state.run += 1;
+                            state.phase = UpdatePhase::Idle;
+                            state.package = None;
+                            state.error = Some(HoldError::Stopped.to_string());
+                        }
+                    });
+                    return;
+                }
+                Err(error) => {
+                    tracing::debug!(%error, "cannot read the agents that work; the list stays");
+                }
             }
         }
     }
@@ -1285,11 +1437,13 @@ impl Inner {
         })?;
         match next {
             Next::Install(run) => {
-                // The task of `Waiting`, if any: its run is old now.
+                // The task of `Confirm` or `Waiting`: its run is old now.
                 self.abort_task();
                 drop(self.spawn_step(run, false, Arc::clone(&self).run_install(run)));
             }
             Next::Wait(run) => {
+                // The task of `Confirm`: its run is old now.
+                self.abort_task();
                 drop(self.spawn_step(run, true, Arc::clone(&self).run_waiting(run)));
             }
             Next::Nothing => {}
@@ -1303,6 +1457,9 @@ impl Inner {
         when: ConfirmWhen,
         remote_on: bool,
     ) -> Result<Next, ServiceError> {
+        if state.cancelling {
+            return Err(ServiceError::Invalid(NOT_ASKED_TEXT.to_owned()));
+        }
         match (state.phase.clone(), when) {
             (UpdatePhase::Confirm { .. }, ConfirmWhen::WhenIdle) if remote_on => {
                 Err(ServiceError::Invalid(REMOTE_ON_TEXT.to_owned()))
@@ -1315,6 +1472,7 @@ impl Inner {
             (UpdatePhase::Confirm { .. } | UpdatePhase::Waiting { .. }, ConfirmWhen::Now) => {
                 state.run += 1;
                 state.phase = UpdatePhase::Installing;
+                state.installing_since = None;
                 Ok(Next::Install(state.run))
             }
             (UpdatePhase::Waiting { .. }, ConfirmWhen::WhenIdle) => Ok(Next::Nothing),
@@ -1351,15 +1509,15 @@ impl Inner {
                 Err(HoldError::Stopped) => {
                     // The core is gone, so no agent works, but no install
                     // either: back to `Idle`.
+                    self.hold_off().await;
                     self.change(|state| {
-                        if state.run == run {
+                        if state.run == run && !state.cancelling {
                             state.run += 1;
                             state.phase = UpdatePhase::Idle;
                             state.package = None;
                             state.error = Some(HoldError::Stopped.to_string());
                         }
                     });
-                    self.hold_off().await;
                     return;
                 }
                 Err(error) => {
@@ -1373,20 +1531,21 @@ impl Inner {
                     // Row 11 with remote access on: only a click at the
                     // computer starts the install (section 7.6).
                     self.hold_off().await;
-                    self.change(|state| {
-                        if state.run == run && matches!(state.phase, UpdatePhase::Waiting { .. }) {
-                            state.phase = UpdatePhase::Confirm {
-                                working: Vec::new(),
-                            };
-                        }
-                    });
+                    let waiting = {
+                        let state = lock(&self.state);
+                        state.run == run && matches!(state.phase, UpdatePhase::Waiting { .. })
+                    };
+                    if waiting {
+                        self.enter_confirm(run, None, Vec::new());
+                    }
                 } else {
                     let install = self.change(|state| {
-                        if state.run != run {
+                        if state.run != run || state.cancelling {
                             return None;
                         }
                         state.run += 1;
                         state.phase = UpdatePhase::Installing;
+                        state.installing_since = None;
                         Some(state.run)
                     });
                     if let Some(install) = install {
@@ -1412,6 +1571,7 @@ impl Inner {
 
     /// The install of section 7.2. No cancel after its start.
     async fn run_install(self: Arc<Self>, run: u64) {
+        lock(&self.state).installing_since = Some(std::time::Instant::now());
         // The hold (row 8 sets it here; from `Waiting` it is on already, and
         // a second "on" changes nothing).
         if let Err(HoldError::Stopped) = self.hold_on(run).await {
@@ -1462,7 +1622,7 @@ impl Inner {
             tracing::error!(%error, "the core did not stop cleanly: no install, restart in this version");
             self.write_failed(error.to_string()).await;
             self.change(|state| state.error = Some(error.to_string()));
-            self.life.restart();
+            self.restart();
             return;
         }
         // 5. The install, on a blocking thread (review of PR #542: never on
@@ -1481,7 +1641,7 @@ impl Inner {
             Ok(()) => {
                 tracing::info!(to = %release.version, "the update is installed; the app starts again");
                 self.write_step(record::InstallStep::Installed, None).await;
-                self.life.restart();
+                self.restart();
             }
             // The one failure with no restart (section 7.2).
             // The path can name the home folder: only at debug level in
@@ -1501,13 +1661,22 @@ impl Inner {
                 });
             }
             // 7.
+            // The text of an install error can name a path: only at debug
+            // level in the log.
             Err(error) => {
-                tracing::error!(%error, "the install failed; the app starts again in this version");
+                tracing::error!("the install failed; the app starts again in this version");
+                tracing::debug!(%error, "the error of the install");
                 self.write_failed(error.to_string()).await;
                 self.change(|state| state.error = Some(error.to_string()));
-                self.life.restart();
+                self.restart();
             }
         }
+    }
+
+    /// Asks for the restart of the app: from now an exit is not held back.
+    fn restart(&self) {
+        self.exit_asked.store(true, Ordering::SeqCst);
+        self.life.restart();
     }
 
     /// The hold off, then `Idle` with `error`: a failure before the stop of
@@ -1519,6 +1688,7 @@ impl Inner {
                 state.run += 1;
                 state.phase = UpdatePhase::Idle;
                 state.package = None;
+                state.installing_since = None;
                 if error.is_some() {
                     state.error.clone_from(&error);
                 }
@@ -1635,6 +1805,118 @@ mod tests {
             !updater["pubkey"].as_str().unwrap().is_empty(),
             "a configured build needs the public key of the owner"
         );
+    }
+
+    /// Section 4.3 (review of PR #579): no log line of the updater above
+    /// debug level holds a path. A check of the source text: each `info!`,
+    /// `warn!` and `error!` call of these files names no path field and
+    /// shows no path.
+    #[test]
+    fn no_log_line_above_debug_holds_a_path() {
+        let src = manifest_dir().join("src");
+        let files = [
+            "update/mod.rs",
+            "update/place.rs",
+            "update/record.rs",
+            "update/source.rs",
+            "lib.rs",
+        ];
+        let forbidden = [".display()", "path", "previous_app"];
+        let mut found = Vec::new();
+        for file in files {
+            let text = std::fs::read_to_string(src.join(file)).unwrap();
+            for level in ["info!(", "warn!(", "error!("] {
+                for (start, _) in text.match_indices(&format!("tracing::{level}")) {
+                    let call = &text[start..];
+                    let end = call.find(");").unwrap_or(call.len());
+                    let call = &call[..end];
+                    // The text of the message may say "path"; only the
+                    // fields count. The message is the last string.
+                    let fields = call.rsplit_once('"').map_or(call, |(head, _)| {
+                        head.rsplit_once('"').map_or(head, |(fields, _)| fields)
+                    });
+                    if forbidden.iter().any(|word| fields.contains(word)) {
+                        found.push(format!("{file}: {call}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            found.is_empty(),
+            "a log line above debug level shows a path: {found:#?}"
+        );
+    }
+
+    /// A core that counts the calls of the hold.
+    #[derive(Default)]
+    struct CountingCore(std::sync::Mutex<Vec<bool>>);
+
+    #[async_trait]
+    impl UpdateCore for CountingCore {
+        async fn update_settings(&self) -> Result<UpdateSettings, String> {
+            Ok(UpdateSettings::OFF)
+        }
+        async fn save_update_settings(&self, _: &UpdateSettings) -> Result<(), String> {
+            Ok(())
+        }
+        async fn set_update_hold(&self, on: bool) -> Result<Vec<WorkingMember>, HoldError> {
+            self.0.lock().unwrap().push(on);
+            Ok(Vec::new())
+        }
+        fn data_dir(&self) -> Option<PathBuf> {
+            None
+        }
+    }
+
+    struct NoLife;
+
+    #[async_trait]
+    impl AppLife for NoLife {
+        async fn stop_core(&self) -> Result<(), StopError> {
+            Ok(())
+        }
+        fn restart(&self) {}
+    }
+
+    struct NoOpener;
+
+    impl OpenUrl for NoOpener {
+        fn open(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// Review of PR #579, P3-4: the "on" of a step that a cancel ended
+    /// changes nothing: no flag, no `UpdateHold` and no call of the hub.
+    #[tokio::test]
+    async fn a_step_that_ended_sends_no_late_on() {
+        let hold = UpdateHold::default();
+        let service = UpdateService::new(ServiceParts {
+            current_version: "0.2.0".to_owned(),
+            configured: false,
+            source: Arc::new(NotConfiguredSource),
+            life: Arc::new(NoLife),
+            remote: Arc::new(NoRemoteAccess),
+            place: Arc::new(|| PlaceFacts::of(UpdateAction::Install)),
+            opener: Arc::new(NoOpener),
+            hold: hold.clone(),
+            clock: Arc::new(crate::clock::ManualClock::new(0)),
+            emit: Arc::new(|_| {}),
+            timing: Timing::default(),
+            update_now: false,
+        });
+        let core = Arc::new(CountingCore::default());
+        *lock(&service.inner.core) = Some(Arc::clone(&core) as Arc<dyn UpdateCore>);
+        let current = lock(&service.inner.state).run;
+        // A step whose number is old.
+        assert!(service.inner.hold_on(current + 1).await.is_err());
+        assert!(!*lock(&service.inner.want_hold));
+        assert!(!hold.is_on());
+        assert!(core.0.lock().unwrap().is_empty());
+        // The current step sets the hold.
+        assert!(service.inner.hold_on(current).await.is_ok());
+        assert!(hold.is_on());
+        assert_eq!(*core.0.lock().unwrap(), vec![true]);
     }
 
     #[test]

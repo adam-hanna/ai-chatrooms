@@ -41,7 +41,7 @@ use crate::instance::{
     self, Claim, FOCUS_FILE, FocusServer, InstanceError, InstanceLock, LOCK_FILE,
 };
 use crate::logging::shown_path;
-use crate::model::{MemberId, ProviderId, UpdateSettings, WorkingMember};
+use crate::model::{InstallResult, MemberId, ProviderId, UpdateSettings, WorkingMember};
 use crate::notify::{
     Desktop, NoNotices, Notices, Notifier, NotifierOptions, StartState, TauriDesktop,
 };
@@ -53,8 +53,7 @@ use crate::supervisor::manager::{SupervisorOptions, spawn_supervisor_with};
 use crate::supervisor::{SupervisorDeps, SupervisorError, SupervisorHandle, supervisor_channel};
 use crate::update::place::PackageType;
 use crate::update::{
-    self,
-    AppLife, HoldError, REMOTE_STOP_LIMIT, StopError, UpdateCore, UpdateService,
+    self, AppLife, HoldError, REMOTE_STOP_LIMIT, StopError, UpdateCore, UpdateService,
     WATCHDOG_END_LIMIT, record,
 };
 use crate::worktree::Git;
@@ -1602,17 +1601,11 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
     // `update.json` before the lock and before the database. After an
     // install the old copy can still end: wait for its lock.
     let version = app.package_info().version.to_string();
-    let last_record = {
-        let dir = dir.clone();
-        tokio::task::spawn_blocking(move || record::read(&dir))
+    let lock_wait = {
+        let (dir, version) = (dir.clone(), version.clone());
+        tokio::task::spawn_blocking(move || UpdateAtStart::lock_wait(&dir, &version))
             .await
             .unwrap_or_default()
-    };
-    let facts = record::start_facts(last_record.as_ref(), &version);
-    let lock_wait = if facts.wait_for_lock {
-        record::LOCK_WAIT_AFTER_UPDATE
-    } else {
-        Duration::ZERO
     };
     let window_app = app.clone();
     let claimed =
@@ -1632,18 +1625,20 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
     // section 12). Only the first copy gets here: a second copy never writes
     // to the file of the first copy.
     crate::logging::attach_file(&dir);
-    // The first start after an install (section 7.1): mark the record, so
-    // that a second start (after a crash of this one) is a normal start.
-    if let Some(seen) = last_record.as_ref().filter(|_| facts.after_update) {
-        record::mark_seen(&dir, seen);
-    }
-    if let Some(result) = &facts.result {
+    // `update.json` under the lock (section 7.4).
+    let update_start = {
+        let (dir, version) = (dir.clone(), version.clone());
+        tokio::task::spawn_blocking(move || UpdateAtStart::under_lock(&dir, &version))
+            .await
+            .unwrap_or_default()
+    };
+    if let Some(result) = update_start.result() {
         // The text of a failure can hold a path: debug level only.
         tracing::info!("the last start installed an update");
         tracing::debug!(?result, "the last update");
     }
     if let Some(service) = app.try_state::<UpdateService>() {
-        service.set_last_install(facts.result.clone());
+        service.set_last_install(update_start.result());
     }
     // The watchdog is this binary with `--watchdog` (`main.rs`).
     let executable = match std::env::current_exe() {
@@ -1673,9 +1668,7 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
     .with_watchdog(executable)
     .with_instance_lock(lock)
     .with_notifier(Arc::new(TauriDesktop::new(app.clone())))
-    .with_hub_start(HubStart {
-        after_update: facts.after_update,
-    });
+    .with_hub_start(update_start.hub_start());
     let config = match focus {
         Some(focus) => config.with_focus_server(focus),
         None => config,
@@ -1695,14 +1688,79 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
         .try_state::<CoreState>()
         .and_then(|state| state.current())
         .is_some();
-    if ready && last_record.is_some() {
-        // The start is complete: the result stays in the memory of the
-        // update service until the user closes it (section 7.4).
-        let _ = tokio::task::spawn_blocking(move || record::delete(&record_dir)).await;
-        if facts.after_update && facts.result.is_some() {
+    if ready {
+        let focus = update_start.focus_window();
+        let _ = tokio::task::spawn_blocking(move || {
+            update_start.after_complete_start(&record_dir);
+        })
+        .await;
+        if focus {
             // macOS opens the window of the new version behind the other
             // windows (section 7.3).
             focus_main_window(app);
+        }
+    }
+}
+
+/// The steps of `update.json` at a start (`docs/design-updater.md`, section
+/// 7.4). `state::start` and the tests run the same code (review of PR #579).
+#[derive(Debug, Clone, Default)]
+pub struct UpdateAtStart {
+    record: Option<record::InstallRecord>,
+    facts: record::StartFacts,
+}
+
+impl UpdateAtStart {
+    /// Before the lock of the data directory: the wait for the lock
+    /// (section 7.3). It reads the file and changes nothing, because a
+    /// second copy of the app never changes the files of the first copy.
+    pub fn lock_wait(data_dir: &Path, version: &str) -> Duration {
+        let record = record::read(data_dir);
+        if record::start_facts(record.as_ref(), version).wait_for_lock {
+            record::LOCK_WAIT_AFTER_UPDATE
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    /// Under the lock of the data directory: reads the record again (the
+    /// old process can have written it since the first read), deletes a
+    /// damaged file, and marks the record of the first start after an
+    /// install as seen, so that a second start (after a crash of this one)
+    /// is a normal start (section 7.1).
+    pub fn under_lock(data_dir: &Path, version: &str) -> Self {
+        let record = record::read_and_clean(data_dir);
+        let facts = record::start_facts(record.as_ref(), version);
+        if let Some(seen) = record.as_ref().filter(|_| facts.after_update) {
+            record::mark_seen(data_dir, seen);
+        }
+        Self { record, facts }
+    }
+
+    /// The start of the hub: `after_update` only at the first start after
+    /// an install of this app.
+    pub fn hub_start(&self) -> HubStart {
+        HubStart {
+            after_update: self.facts.after_update,
+        }
+    }
+
+    /// The result of the last install for the UI.
+    pub fn result(&self) -> Option<InstallResult> {
+        self.facts.result.clone()
+    }
+
+    /// The window comes to the front at the first start after an install
+    /// (section 7.3).
+    pub fn focus_window(&self) -> bool {
+        self.facts.after_update && self.facts.result.is_some()
+    }
+
+    /// After a complete start: deletes the record. The result stays in the
+    /// memory of the update service until the user closes it.
+    pub fn after_complete_start(&self, data_dir: &Path) {
+        if self.record.is_some() {
+            record::delete(data_dir);
         }
     }
 }

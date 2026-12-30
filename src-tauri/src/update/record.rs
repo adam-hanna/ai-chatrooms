@@ -17,7 +17,9 @@
 //!   section 7.3): the old process can still hold it.
 //!
 //! The core deletes the file when the start is complete ([`delete`]). A file
-//! that cannot be read is deleted, with a warning. The file has mode 0600
+//! that cannot be read is deleted, with a warning, but only by the copy of
+//! the app that holds the lock of the data directory ([`read_and_clean`]):
+//! the read before the lock ([`read`]) changes nothing. The file has mode 0600
 //! (a private access list on Windows), and each write is a new file and a
 //! rename, so that a reader never sees half a file.
 
@@ -179,28 +181,37 @@ pub fn write(data_dir: &Path, record: &InstallRecord) -> std::io::Result<()> {
     renamed
 }
 
-/// Reads the record of `data_dir`. `None` when there is no file. A file
-/// that cannot be read or parsed is deleted, with a warning that names only
-/// the file.
-pub fn read(data_dir: &Path) -> Option<InstallRecord> {
-    let file = path(data_dir);
-    let bytes = match std::fs::read(&file) {
+/// The record of `data_dir`: `Ok(None)` with no file, `Err` with the text
+/// of a file that cannot be read or parsed.
+fn load(data_dir: &Path) -> Result<Option<InstallRecord>, String> {
+    let bytes = match std::fs::read(path(data_dir)) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(error) => {
-            tracing::warn!(%error, file = RECORD_FILE, "cannot read the record of the update; it is deleted");
-            delete(data_dir);
-            return None;
-        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.to_string()),
     };
-    match serde_json::from_slice::<InstallRecord>(&bytes) {
-        Ok(record) => Some(record),
-        Err(error) => {
-            tracing::warn!(%error, file = RECORD_FILE, "the record of the update is damaged; it is deleted");
-            delete(data_dir);
-            None
-        }
-    }
+    serde_json::from_slice::<InstallRecord>(&bytes)
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+/// Reads the record of `data_dir`, and changes nothing. `None` when there is
+/// no file, and for a file that cannot be read or parsed.
+pub fn read(data_dir: &Path) -> Option<InstallRecord> {
+    load(data_dir).unwrap_or_else(|error| {
+        tracing::debug!(%error, file = RECORD_FILE, "the record of the update cannot be read");
+        None
+    })
+}
+
+/// [`read`], for the copy of the app that holds the lock of the data
+/// directory: a file that cannot be read or parsed is deleted, with a
+/// warning that names only the file.
+pub fn read_and_clean(data_dir: &Path) -> Option<InstallRecord> {
+    load(data_dir).unwrap_or_else(|error| {
+        tracing::warn!(%error, file = RECORD_FILE, "the record of the update is damaged; it is deleted");
+        delete(data_dir);
+        None
+    })
 }
 
 /// Marks `record` as seen in `data_dir`, so that a later start is not the
@@ -230,7 +241,7 @@ pub fn delete(data_dir: &Path) {
 
 /// Writes `bytes` to the record file as they are. Tests use it for a
 /// damaged file.
-#[doc(hidden)]
+#[cfg(any(test, feature = "test-support"))]
 pub fn write_raw_for_tests(data_dir: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::write(path(data_dir), bytes)
 }
@@ -360,14 +371,20 @@ mod tests {
         delete(dir.path());
     }
 
+    /// Review of PR #579: only the copy that holds the lock deletes a
+    /// damaged file.
     #[test]
-    fn a_damaged_file_is_deleted() {
+    fn only_read_and_clean_deletes_a_damaged_file() {
         let dir = tempfile::tempdir().unwrap();
-        write_raw_for_tests(dir.path(), b"{ not json").unwrap();
-        assert_eq!(read(dir.path()), None);
-        assert!(!path(dir.path()).exists());
-        write_raw_for_tests(dir.path(), br#"{ "from": "0.2.0", "step": "other" }"#).unwrap();
-        assert_eq!(read(dir.path()), None);
-        assert!(!path(dir.path()).exists());
+        for bytes in [
+            &b"{ not json"[..],
+            br#"{ "from": "0.2.0", "step": "other" }"#,
+        ] {
+            write_raw_for_tests(dir.path(), bytes).unwrap();
+            assert_eq!(read(dir.path()), None);
+            assert!(path(dir.path()).exists(), "read changes nothing");
+            assert_eq!(read_and_clean(dir.path()), None);
+            assert!(!path(dir.path()).exists());
+        }
     }
 }

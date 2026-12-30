@@ -29,7 +29,7 @@ use ai_chatrooms::commands::create_room_with;
 use ai_chatrooms::drivers::DriverFactory;
 use ai_chatrooms::drivers::fake::{FakeProvider, FakeScript, FakeStep, FakeTurn};
 use ai_chatrooms::events::EventSink;
-use ai_chatrooms::hub::{HubHandle, PostOrigin};
+use ai_chatrooms::hub::{HubHandle, HubStart, PostOrigin};
 use ai_chatrooms::model::{
     DeliveryState, MemberKind, MemberState, MessageDraft, ModeratorSettings, NewAgent,
     NewModerator, NewRoom, PermissionPreset, ProviderId, RoomSettings, TurnState, UpdateSettings,
@@ -37,7 +37,9 @@ use ai_chatrooms::model::{
 use ai_chatrooms::process::platform::{self, IdentityCheck};
 use ai_chatrooms::process::watchdog::{WatchdogEntry, WatchdogLink};
 use ai_chatrooms::process::{ProcessManager, Signal, StopTarget};
-use ai_chatrooms::state::{Core, CoreConfig, StopLimits, UpdateHold, stop_core_for_update};
+use ai_chatrooms::state::{
+    Core, CoreConfig, StopLimits, UpdateAtStart, UpdateHold, stop_core_for_update,
+};
 use ai_chatrooms::store::{DATABASE_FILE, Store};
 use ai_chatrooms::update::place::PackageType;
 use ai_chatrooms::update::record::{self, InstallRecord, InstallStep};
@@ -45,11 +47,11 @@ use ai_chatrooms::update::source::{
     Endpoint, Limits, PluginSource, SourceSettings, UrlRules, manifest_key, plugin,
 };
 use ai_chatrooms::update::{
-    AppLife, BROKEN_TEXT, BUSY_TEXT, ConfirmWhen, HoldError, InstallResult, NOT_CONFIGURED_TEXT,
-    OpenPageReason, OpenUrl, Package, PlaceFacts, ProgressFn, RELEASE_PAGE_URL, REMOTE_ON_TEXT,
-    Release, RemoteAccess, STEP_STOPPED_TEXT, SWITCH_OFF_TEXT, ServiceError, ServiceParts,
-    StopError, Timing, UpdateAction, UpdateCore, UpdateError, UpdatePhase, UpdateService,
-    UpdateSource, UpdateStatus, UpdateSystem, WorkingMember,
+    AppLife, BROKEN_TEXT, BUSY_TEXT, ConfirmWhen, HoldError, InstallResult, NO_OFFER_TEXT,
+    NOT_CONFIGURED_TEXT, NoRemoteAccess, OpenPageReason, OpenUrl, Package, PlaceFacts, ProgressFn,
+    RELEASE_PAGE_URL, REMOTE_ON_TEXT, Release, RemoteAccess, STEP_STOPPED_TEXT, SWITCH_OFF_TEXT,
+    ServiceError, ServiceParts, StopError, Timing, UpdateAction, UpdateCore, UpdateError,
+    UpdatePhase, UpdateService, UpdateSource, UpdateStatus, UpdateSystem, WorkingMember,
 };
 use async_trait::async_trait;
 use common::{Sink, WAIT, eventually};
@@ -100,6 +102,10 @@ struct FakeSource {
     download_result: Mutex<Result<Vec<u8>, UpdateError>>,
     download_panics: AtomicBool,
     install_result: Mutex<Result<(), UpdateError>>,
+    /// Each check panics.
+    check_panics: AtomicBool,
+    /// When set, the install waits until the test sends on it.
+    install_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl FakeSource {
@@ -114,6 +120,8 @@ impl FakeSource {
             download_result: Mutex::new(Ok(vec![1, 2, 3])),
             download_panics: AtomicBool::new(false),
             install_result: Mutex::new(Ok(())),
+            check_panics: AtomicBool::new(false),
+            install_gate: Mutex::new(None),
         }
     }
 
@@ -136,6 +144,10 @@ impl UpdateSource for FakeSource {
     async fn check(&self) -> Result<Option<Release>, UpdateError> {
         self.checks.fetch_add(1, Ordering::SeqCst);
         push(&self.log, "check");
+        assert!(
+            !self.check_panics.load(Ordering::SeqCst),
+            "an expected test panic in a check"
+        );
         self.check_result.lock().unwrap().clone()
     }
 
@@ -169,6 +181,10 @@ impl UpdateSource for FakeSource {
         assert_eq!(package.into_bytes(), vec![1, 2, 3]);
         self.installs.fetch_add(1, Ordering::SeqCst);
         push(&self.log, "install");
+        let gate = self.install_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.recv();
+        }
         self.install_result.lock().unwrap().clone()
     }
 }
@@ -205,9 +221,14 @@ struct FakeCore {
     log: Log,
     dir: PathBuf,
     settings: Mutex<UpdateSettings>,
-    /// The answers of the next calls of the hold, in order. With none left,
-    /// each call answers `default_answer`.
+    /// The answers of the next "on" calls, in order. With none left, each
+    /// call answers `default_answer`.
     answers: Mutex<VecDeque<Result<Vec<WorkingMember>, HoldError>>>,
+    /// The answers of the next "off" calls (the reads of the list in
+    /// `Downloading` and `Confirm`), in order.
+    off_answers: Mutex<VecDeque<Result<Vec<WorkingMember>, HoldError>>>,
+    /// When set, an "on" call waits for it after it is recorded.
+    on_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     default_answer: Mutex<Vec<WorkingMember>>,
     /// Each call of the hold: on or off, and when.
     calls: Mutex<Vec<(bool, Instant)>>,
@@ -250,6 +271,10 @@ impl UpdateCore for FakeCore {
         );
         self.calls.lock().unwrap().push((on, Instant::now()));
         push(&self.log, if on { "hold on" } else { "hold off" });
+        let gate = self.on_gate.lock().unwrap().clone();
+        if let (true, Some(gate)) = (on, gate) {
+            gate.notified().await;
+        }
         if !on
             && self
                 .off_failures
@@ -260,7 +285,8 @@ impl UpdateCore for FakeCore {
         {
             return Err(HoldError::Failed("an expected test failure".to_owned()));
         }
-        if let Some(answer) = self.answers.lock().unwrap().pop_front() {
+        let queue = if on { &self.answers } else { &self.off_answers };
+        if let Some(answer) = queue.lock().unwrap().pop_front() {
             return answer;
         }
         Ok(self.default_answer.lock().unwrap().clone())
@@ -313,6 +339,7 @@ fn short_timing() -> Timing {
         progress_gap: Duration::ZERO,
         hold_off_wait: Duration::from_secs(5),
         hold_off_retry: Duration::from_millis(5),
+        install_exit_limit: Duration::from_secs(60),
     }
 }
 
@@ -326,6 +353,8 @@ struct Rig {
     opener: Arc<KeepUrl>,
     place: Arc<Mutex<UpdateAction>>,
     statuses: Arc<Mutex<Vec<UpdateStatus>>>,
+    /// `UpdateHold` at the time of each event.
+    emitted_hold: Arc<Mutex<Vec<bool>>>,
     hold: UpdateHold,
     clock: Arc<ManualClock>,
     log: Log,
@@ -341,6 +370,19 @@ impl Rig {
         configured: bool,
         update_now: bool,
         real: Option<Arc<dyn UpdateSource>>,
+    ) -> Self {
+        Self::build(configured, update_now, real, short_timing())
+    }
+
+    fn with_timing(timing: Timing) -> Self {
+        Self::build(true, false, None, timing)
+    }
+
+    fn build(
+        configured: bool,
+        update_now: bool,
+        real: Option<Arc<dyn UpdateSource>>,
+        timing: Timing,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let log: Log = Arc::default();
@@ -361,6 +403,8 @@ impl Rig {
                 skipped_version: None,
             }),
             answers: Mutex::default(),
+            off_answers: Mutex::default(),
+            on_gate: Mutex::default(),
             default_answer: Mutex::default(),
             calls: Mutex::default(),
             off_failures: AtomicUsize::new(0),
@@ -370,6 +414,7 @@ impl Rig {
         let opener = Arc::new(KeepUrl::default());
         let place = Arc::new(Mutex::new(UpdateAction::Install));
         let statuses: Arc<Mutex<Vec<UpdateStatus>>> = Arc::default();
+        let emitted_hold: Arc<Mutex<Vec<bool>>> = Arc::default();
         let clock = Arc::new(ManualClock::new(START));
         let service = UpdateService::new(ServiceParts {
             current_version: CURRENT.to_owned(),
@@ -389,9 +434,14 @@ impl Rig {
             clock: Arc::clone(&clock) as Arc<dyn WallClock>,
             emit: {
                 let statuses = Arc::clone(&statuses);
-                Arc::new(move |status| statuses.lock().unwrap().push(status.clone()))
+                let emitted_hold = Arc::clone(&emitted_hold);
+                let hold = hold.clone();
+                Arc::new(move |status| {
+                    statuses.lock().unwrap().push(status.clone());
+                    emitted_hold.lock().unwrap().push(hold.is_on());
+                })
             },
-            timing: short_timing(),
+            timing,
             update_now,
         });
         Self {
@@ -403,6 +453,7 @@ impl Rig {
             opener,
             place,
             statuses,
+            emitted_hold,
             hold,
             clock,
             log,
@@ -630,6 +681,37 @@ async fn the_schedule_checks_ten_seconds_after_the_start_then_each_six_hours() {
     .await;
 }
 
+/// Review of PR #579, P2-3: a check that panics is a failed check, and the
+/// schedule waits before the next one. It never checks again at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_that_panics_waits_before_the_next_check() {
+    let rig = Rig::new(true, false);
+    rig.source.check_panics.store(true, Ordering::SeqCst);
+    rig.start().await;
+    rig.clock.advance(10_000);
+    until("the first check", || {
+        rig.source.checks.load(Ordering::SeqCst) >= 1
+    })
+    .await;
+    pause().await;
+    pause().await;
+    assert_eq!(
+        rig.source.checks.load(Ordering::SeqCst),
+        1,
+        "no pause after a panic"
+    );
+    let status = rig.service.status();
+    assert_eq!(status.phase, UpdatePhase::Idle);
+    assert_eq!(status.error.as_deref(), Some(STEP_STOPPED_TEXT));
+    let check = status.last_check.unwrap();
+    assert!(!check.ok);
+    // The next wake of the schedule finds no check due: the next check is
+    // an interval after the failed one.
+    rig.clock.advance(10 * 60 * 1000);
+    pause().await;
+    assert_eq!(rig.source.checks.load(Ordering::SeqCst), 1);
+}
+
 // ---------------------------------------------------------------------------
 // The rows of section 7
 // ---------------------------------------------------------------------------
@@ -724,6 +806,38 @@ async fn a_second_start_update_is_refused() {
     })
     .await;
     assert_eq!(rig.source.downloads.load(Ordering::SeqCst), 1);
+}
+
+/// Review of PR #579, P3-2: a refused `start_update` sends no event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_start_update_sends_no_event() {
+    let rig = Rig::new(true, false);
+    rig.start().await;
+    let count = rig.statuses.lock().unwrap().len();
+    assert_eq!(
+        rig.service.start_update().await,
+        Err(ServiceError::Invalid(NO_OFFER_TEXT.to_owned()))
+    );
+    assert_eq!(rig.statuses.lock().unwrap().len(), count);
+
+    rig.service.check_now().await.unwrap();
+    let gate = rig.source.hold_downloads();
+    rig.service.start_update().await.unwrap();
+    until("the first progress", || {
+        rig.phase()
+            == UpdatePhase::Downloading {
+                done: 10,
+                total: Some(100),
+            }
+    })
+    .await;
+    let count = rig.statuses.lock().unwrap().len();
+    assert_eq!(
+        rig.service.start_update().await,
+        Err(ServiceError::Invalid(BUSY_TEXT.to_owned()))
+    );
+    assert_eq!(rig.statuses.lock().unwrap().len(), count);
+    gate.notify_one();
 }
 
 /// Row 5: a cancel in `Downloading` gives `Idle` and keeps the offer. The
@@ -874,11 +988,7 @@ async fn an_offer_that_opens_the_page_never_downloads() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_end_of_a_download_always_gives_confirm() {
     let rig = Rig::with_offer(true).await;
-    rig.core
-        .answers
-        .lock()
-        .unwrap()
-        .push_back(Ok(vec![working("impl")]));
+    *rig.core.default_answer.lock().unwrap() = vec![working("impl")];
     rig.service.start_update().await.unwrap();
     until("Confirm", || {
         matches!(rig.phase(), UpdatePhase::Confirm { .. })
@@ -892,18 +1002,77 @@ async fn the_end_of_a_download_always_gives_confirm() {
     );
     assert!(!rig.hold.is_on());
 
+    // Review of PR #579: an unknown list is not an empty list. A failed read
+    // keeps `Downloading`, and the service asks again.
     let rig = Rig::with_offer(true).await;
-    rig.core
-        .answers
-        .lock()
-        .unwrap()
-        .push_back(Err(HoldError::Failed("a failed read".to_owned())));
+    {
+        let mut answers = rig.core.off_answers.lock().unwrap();
+        answers.push_back(Err(HoldError::Failed("a failed read".to_owned())));
+        answers.push_back(Err(HoldError::Failed("a failed read".to_owned())));
+        answers.push_back(Ok(vec![working("impl")]));
+    }
     rig.service.start_update().await.unwrap();
     until("Confirm", || {
         matches!(rig.phase(), UpdatePhase::Confirm { .. })
     })
     .await;
+    let first_confirm = rig
+        .statuses
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|status| matches!(status.phase, UpdatePhase::Confirm { .. }))
+        .map(|status| status.phase.clone());
+    assert_eq!(
+        first_confirm,
+        Some(UpdatePhase::Confirm {
+            working: vec![working("impl")]
+        }),
+        "a failed read never shows that no agent works"
+    );
+    assert!(!rig.core.hold_calls().contains(&true));
+}
+
+/// Review of PR #579 (owner decision D2): the list of `Confirm` is read
+/// again each poll, so the dialog offers "Restart when they finish" when an
+/// agent starts work while it is open. A failed read keeps the last list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_list_of_confirm_follows_the_agents() {
+    let rig = Rig::in_confirm().await;
     assert_eq!(rig.phase(), UpdatePhase::Confirm { working: vec![] });
+    *rig.core.default_answer.lock().unwrap() = vec![working("impl")];
+    until("the agent in the list", || {
+        rig.phase()
+            == UpdatePhase::Confirm {
+                working: vec![working("impl")],
+            }
+    })
+    .await;
+    // The reads fail: the list stays.
+    rig.core.off_failures.store(usize::MAX, Ordering::SeqCst);
+    rig.core.default_answer.lock().unwrap().clear();
+    pause().await;
+    assert_eq!(
+        rig.phase(),
+        UpdatePhase::Confirm {
+            working: vec![working("impl")]
+        }
+    );
+    rig.core.off_failures.store(0, Ordering::SeqCst);
+    until("the empty list", || {
+        rig.phase() == UpdatePhase::Confirm { working: vec![] }
+    })
+    .await;
+    // The reads never set the hold, and a cancel ends them.
+    assert!(!rig.core.hold_calls().contains(&true));
+    rig.service.cancel().await.unwrap();
+    let count = rig.core.hold_calls().len();
+    pause().await;
+    assert_eq!(
+        rig.core.hold_calls().len(),
+        count,
+        "the reads go on after a cancel"
+    );
 }
 
 /// Row 10 from `Confirm`: back to `Idle`, the package is dropped, and the
@@ -927,10 +1096,13 @@ async fn restart_when_they_finish_waits_for_two_empty_answers() {
     let rig = Rig::new(true, false);
     rig.start().await;
     rig.service.check_now().await.unwrap();
+    rig.core
+        .off_answers
+        .lock()
+        .unwrap()
+        .push_back(Ok(vec![working("impl")]));
     {
         let mut answers = rig.core.answers.lock().unwrap();
-        // The list at the end of the download.
-        answers.push_back(Ok(vec![working("impl")]));
         // `Waiting`: busy, empty, busy again, then empty two times.
         answers.push_back(Ok(vec![working("impl")]));
         answers.push_back(Ok(vec![]));
@@ -963,7 +1135,11 @@ async fn restart_when_they_finish_waits_for_two_empty_answers() {
         .map(|(_, at)| *at)
         .collect();
     assert!(on.len() >= 5, "{calls:?}");
+    // The answers: busy, empty, busy, empty, empty; then the "on" of the
+    // install, which changes nothing.
+    assert_eq!(on.len(), 6, "{calls:?}");
     let (first_empty, second_empty) = (on[3], on[4]);
+    assert!(rig.core.off_answers.lock().unwrap().is_empty());
     assert!(
         second_empty.duration_since(first_empty) >= short_timing().second_ask,
         "the second question came too early"
@@ -1008,10 +1184,32 @@ async fn a_cancel_in_waiting_turns_the_hold_off() {
     *rig.core.default_answer.lock().unwrap() = vec![working("impl")];
     rig.service.confirm(ConfirmWhen::WhenIdle).await.unwrap();
     until("the hold", || rig.hold.is_on()).await;
+    rig.core.off_failures.store(2, Ordering::SeqCst);
     rig.service.cancel().await.unwrap();
     assert_eq!(rig.phase(), UpdatePhase::Idle);
     assert!(!rig.hold.is_on());
     assert_eq!(rig.core.hold_calls().last(), Some(&false));
+    // Row 10 (review of PR #579): the hold goes off first, then `Idle` and
+    // its event. The event of the cancel is the last one, and the hold was
+    // off at that time.
+    let statuses = rig.statuses.lock().unwrap().clone();
+    let holds = rig.emitted_hold.lock().unwrap().clone();
+    assert_eq!(
+        statuses.last().map(|status| &status.phase),
+        Some(&UpdatePhase::Idle)
+    );
+    assert_eq!(
+        holds.last(),
+        Some(&false),
+        "Idle came before the hold was off"
+    );
+    assert!(
+        matches!(
+            statuses[statuses.len() - 2].phase,
+            UpdatePhase::Waiting { .. }
+        ),
+        "one Idle event, after Waiting"
+    );
     let count = rig.core.hold_calls().len();
     pause().await;
     assert_eq!(rig.core.hold_calls().len(), count, "the wait still asks");
@@ -1037,6 +1235,61 @@ async fn a_failed_off_is_sent_again_until_it_passes() {
         offs_at_end, 4,
         "three failed offs and one that passed: {calls:?}"
     );
+}
+
+/// Review of PR #579, P2-6: `UpdateHold` stays on while the hub refuses
+/// "off", also after the cancel returned, and goes off only after "off"
+/// passed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_hold_stays_on_while_the_hub_refuses_off() {
+    let rig = Rig::with_timing(Timing {
+        hold_off_wait: Duration::from_millis(30),
+        ..short_timing()
+    });
+    rig.start().await;
+    rig.service.check_now().await.unwrap();
+    rig.service.start_update().await.unwrap();
+    until("Confirm", || {
+        matches!(rig.phase(), UpdatePhase::Confirm { .. })
+    })
+    .await;
+    *rig.core.default_answer.lock().unwrap() = vec![working("impl")];
+    rig.service.confirm(ConfirmWhen::WhenIdle).await.unwrap();
+    until("the hold", || rig.hold.is_on()).await;
+    rig.core.off_failures.store(usize::MAX, Ordering::SeqCst);
+    rig.service.cancel().await.unwrap();
+    assert_eq!(rig.phase(), UpdatePhase::Idle);
+    assert!(
+        rig.hold.is_on(),
+        "the hold went off before the hub accepted off"
+    );
+    pause().await;
+    assert!(rig.hold.is_on());
+    let refused = rig.core.hold_calls().iter().filter(|on| !**on).count();
+    assert!(refused >= 2, "off is sent again");
+    rig.core.off_failures.store(0, Ordering::SeqCst);
+    until("the hold is off", || !rig.hold.is_on()).await;
+    assert_eq!(rig.core.hold_calls().last(), Some(&false));
+}
+
+/// Review of PR #579, P3-4: an "on" that waits while a cancel comes is
+/// followed by the "off" of the cancel; no late "on" leaves the hold on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_late_on_comes_after_a_cancel() {
+    let rig = Rig::in_confirm().await;
+    *rig.core.default_answer.lock().unwrap() = vec![working("impl")];
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *rig.core.on_gate.lock().unwrap() = Some(Arc::clone(&gate));
+    rig.service.confirm(ConfirmWhen::WhenIdle).await.unwrap();
+    until("the first on", || rig.core.hold_calls().contains(&true)).await;
+    rig.service.cancel().await.unwrap();
+    *rig.core.on_gate.lock().unwrap() = None;
+    gate.notify_waiters();
+    pause().await;
+    assert_eq!(rig.core.hold_calls().last(), Some(&false));
+    assert!(!rig.hold.is_on());
+    assert_eq!(rig.phase(), UpdatePhase::Idle);
+    assert_eq!(rig.source.installs.load(Ordering::SeqCst), 0);
 }
 
 /// Section 7.6: with remote access on, "when idle" is refused.
@@ -1095,6 +1348,88 @@ async fn a_child_that_lives_gives_no_install_and_a_restart() {
         written.error.as_deref(),
         Some("1 child processes did not stop")
     );
+}
+
+/// Review of PR #579, P2-7: the real stop of the core counts a stopped
+/// target whose process still lives, and gives `ChildrenAlive`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stopped_child_that_still_lives_stops_the_install() {
+    let Some(sleep) = platform::posix_tool("sleep") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let config = CoreConfig::new(
+        "test",
+        "0",
+        dir.path(),
+        Vec::new(),
+        Arc::new(Sink::default()) as Arc<dyn EventSink>,
+        ProviderOptions::for_fake_providers(BTreeMap::new(), &[]),
+    );
+    let core = Core::start_with(config).await.unwrap();
+    let mut sleeper = std::process::Command::new(sleep).arg("30").spawn().unwrap();
+    assert!(
+        core.processes()
+            .unwrap()
+            .record_stop_for_tests(sleeper.id())
+    );
+    let result = stop_core_for_update(&core, &NoRemoteAccess, StopLimits::default()).await;
+    // The test started this process and holds its handle.
+    sleeper.kill().unwrap();
+    sleeper.wait().unwrap();
+    assert!(
+        matches!(result, Err(StopError::ChildrenAlive { count: 1 })),
+        "{result:?}"
+    );
+    assert_eq!(core.processes().unwrap().recorded_alive(), 0);
+}
+
+/// Review of PR #579, P2-4: while the install runs, the app holds back an
+/// exit that it did not ask for, at most `install_exit_limit`. The restart
+/// itself is not held back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exit_waits_for_the_end_of_the_install() {
+    let rig = Rig::in_confirm().await;
+    assert!(!rig.service.holds_exit(), "Confirm holds no exit");
+    let (release, gate) = std::sync::mpsc::channel();
+    *rig.source.install_gate.lock().unwrap() = Some(gate);
+    rig.service.confirm(ConfirmWhen::Now).await.unwrap();
+    until("the install", || {
+        rig.source.installs.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert!(rig.service.holds_exit());
+    release.send(()).unwrap();
+    until("the restart", || {
+        rig.life.restarts.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(rig.phase(), UpdatePhase::Installing);
+    assert!(!rig.service.holds_exit(), "the restart is held back");
+
+    // An install that does not end: the exit waits at most the limit.
+    let rig = Rig::with_timing(Timing {
+        install_exit_limit: Duration::from_millis(50),
+        ..short_timing()
+    });
+    rig.start().await;
+    rig.service.check_now().await.unwrap();
+    rig.service.start_update().await.unwrap();
+    until("Confirm", || {
+        matches!(rig.phase(), UpdatePhase::Confirm { .. })
+    })
+    .await;
+    let (release, gate) = std::sync::mpsc::channel();
+    *rig.source.install_gate.lock().unwrap() = Some(gate);
+    rig.service.confirm(ConfirmWhen::Now).await.unwrap();
+    until("the install", || {
+        rig.source.installs.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(rig.phase(), UpdatePhase::Installing);
+    assert!(!rig.service.holds_exit(), "the limit passed");
+    release.send(()).unwrap();
 }
 
 /// Row 14: a failed install restarts in the old version.
@@ -1272,15 +1607,21 @@ async fn the_app_never_restarts_with_no_click() {
 // `update.json` at the start (sections 7.1 and 7.4)
 // ---------------------------------------------------------------------------
 
-/// The review of PR #545: the hub gets `after_update: true` only at the
-/// first start after an install. `state::start` reads the record, marks it
-/// seen before the database opens, and deletes it when the start is
-/// complete; this test runs the same steps.
+/// The review of PR #545 and of PR #579 (P2-5): the hub gets
+/// `after_update: true` only at the first start after an install. The test
+/// runs `UpdateAtStart`, the same code as `state::start`: two starts after
+/// one install, then the complete start.
 #[test]
 fn after_update_is_true_only_at_the_first_start_after_an_install() {
     let dir = tempfile::tempdir().unwrap();
     // A normal start.
-    assert!(!record::start_facts(record::read(dir.path()).as_ref(), "0.3.0").after_update);
+    assert_eq!(
+        UpdateAtStart::lock_wait(dir.path(), "0.3.0"),
+        Duration::ZERO
+    );
+    let normal = UpdateAtStart::under_lock(dir.path(), "0.3.0");
+    assert_eq!(normal.hub_start(), HubStart::default());
+    assert_eq!(normal.result(), None);
 
     let installed = InstallRecord::installing("0.2.0", "0.3.0", START).with_step(
         InstallStep::Installed,
@@ -1289,47 +1630,69 @@ fn after_update_is_true_only_at_the_first_start_after_an_install() {
     );
     record::write(dir.path(), &installed).unwrap();
 
-    // The first start: `after_update`, the result, and the wait for the
-    // lock of the old copy.
-    let first = record::read(dir.path()).unwrap();
-    let facts = record::start_facts(Some(&first), "0.3.0");
-    assert!(facts.after_update);
-    assert!(facts.wait_for_lock);
+    // The first start: the wait for the lock of the old copy, then
+    // `after_update`, the result and the focus.
     assert_eq!(
-        facts.result,
+        UpdateAtStart::lock_wait(dir.path(), "0.3.0"),
+        record::LOCK_WAIT_AFTER_UPDATE
+    );
+    let first = UpdateAtStart::under_lock(dir.path(), "0.3.0");
+    assert_eq!(first.hub_start(), HubStart { after_update: true });
+    assert!(first.focus_window());
+    assert_eq!(
+        first.result(),
         Some(InstallResult::Updated {
             from: "0.2.0".to_owned(),
             to: "0.3.0".to_owned(),
         })
     );
-    record::mark_seen(dir.path(), &first);
+    assert!(record::read(dir.path()).unwrap().seen);
 
     // A crash of the first start before it was complete: the second start
     // still shows the result, but it is a normal start of the hub.
-    let second = record::read(dir.path()).unwrap();
-    let facts = record::start_facts(Some(&second), "0.3.0");
-    assert!(!facts.after_update);
-    assert!(facts.result.is_some());
+    let second = UpdateAtStart::under_lock(dir.path(), "0.3.0");
+    assert_eq!(second.hub_start(), HubStart::default());
+    assert!(!second.focus_window());
+    assert!(second.result().is_some());
 
-    // The start is complete: the file goes.
-    record::delete(dir.path());
+    // The start is complete: the file goes, and the next start is normal.
+    second.after_complete_start(dir.path());
     assert!(record::read(dir.path()).is_none());
+    let third = UpdateAtStart::under_lock(dir.path(), "0.3.0");
+    assert_eq!(third.hub_start(), HubStart::default());
+    assert_eq!(third.result(), None);
 
     // A failed install restarts in the old version: also a first start
-    // after an install.
+    // after an install, with no wait for the lock.
     let failed = installed.with_step(InstallStep::Failed, Some("disk".to_owned()), START + 2);
     record::write(dir.path(), &failed).unwrap();
-    let facts = record::start_facts(record::read(dir.path()).as_ref(), "0.2.0");
-    assert!(facts.after_update);
-    assert!(!facts.wait_for_lock);
     assert_eq!(
-        facts.result,
+        UpdateAtStart::lock_wait(dir.path(), "0.2.0"),
+        Duration::ZERO
+    );
+    let after_failure = UpdateAtStart::under_lock(dir.path(), "0.2.0");
+    assert_eq!(after_failure.hub_start(), HubStart { after_update: true });
+    assert_eq!(
+        after_failure.result(),
         Some(InstallResult::Failed {
             from: "0.2.0".to_owned(),
             to: "0.3.0".to_owned(),
             text: "disk".to_owned(),
         })
     );
+    after_failure.after_complete_start(dir.path());
+
+    // Review of PR #579, P3-5: the read before the lock deletes no damaged
+    // file; the read under the lock does.
+    record::write_raw_for_tests(dir.path(), b"{ not json").unwrap();
+    assert_eq!(
+        UpdateAtStart::lock_wait(dir.path(), "0.3.0"),
+        Duration::ZERO
+    );
+    assert!(record::path(dir.path()).exists());
+    let damaged = UpdateAtStart::under_lock(dir.path(), "0.3.0");
+    assert_eq!(damaged.result(), None);
+    assert!(!record::path(dir.path()).exists());
 }
 
 // ---------------------------------------------------------------------------

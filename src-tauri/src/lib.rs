@@ -108,6 +108,19 @@ pub fn run() {
             // event goes to `background`, for the click on the icon in the
             // Dock. The stub does nothing.
             background::on_run_event(app, &event);
+            // The updater (`docs/design-updater.md`, section 7.2, "No exit
+            // during the install"): an exit that the app did not ask for
+            // waits for the end of the install, at most its limit. The
+            // restart itself is never held back.
+            if let RunEvent::ExitRequested { api, .. } = &event
+                && update_holds_exit(app)
+            {
+                tracing::warn!(
+                    "the app installs an update; the exit waits for the end of the install"
+                );
+                api.prevent_exit();
+                return;
+            }
             if ends_core(&event) {
                 shutdown(app);
             }
@@ -138,6 +151,15 @@ pub fn ends_core(event: &RunEvent) -> bool {
 /// of the main window asks `background::on_close`. The stub says "close", so
 /// the close ends the app as today.
 fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
+    // The updater: the window that shows "Installing" stays open until the
+    // app starts again (section 7.2, "No exit during the install").
+    if let WindowEvent::CloseRequested { api, .. } = event
+        && window.label() == MAIN_WINDOW
+        && update_holds_exit(window.app_handle())
+    {
+        api.prevent_close();
+        return;
+    }
     if let WindowEvent::CloseRequested { api, .. } = event
         && window.label() == MAIN_WINDOW
         && background::on_close(window) == background::CloseAction::Hide
@@ -253,6 +275,12 @@ fn place_of_this_app() -> PlaceFacts {
     PlaceFacts { action, path }
 }
 
+/// `true` while the update service holds back an exit (section 7.2).
+fn update_holds_exit<R: Runtime>(app: &AppHandle<R>) -> bool {
+    app.try_state::<UpdateService>()
+        .is_some_and(|service| service.holds_exit())
+}
+
 /// The last step of the app after an update of an AppImage (section 6.3):
 /// it starts the new file. The core and the watchdog have ended.
 fn start_app_image_at_exit<R: Runtime>(app: &AppHandle<R>) {
@@ -264,7 +292,11 @@ fn start_app_image_at_exit<R: Runtime>(app: &AppHandle<R>) {
     };
     match process::platform::start_app_image(&path) {
         Ok(()) => tracing::info!("the new AppImage starts"),
-        Err(error) => tracing::error!(%error, "cannot start the AppImage again"),
+        // The text of the error can name the path: only at debug level.
+        Err(error) => {
+            tracing::error!(kind = ?error.kind(), "cannot start the AppImage again");
+            tracing::debug!(%error, "the error of the start of the AppImage");
+        }
     }
 }
 

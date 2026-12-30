@@ -552,6 +552,24 @@ impl ProcessManager {
             .count()
     }
 
+    /// Tests: records the process `pid` as a target of a stop, as
+    /// `stop_all` does, so that a test can check [`Self::recorded_alive`]
+    /// with a stopped target that still lives. `false` when the process
+    /// does not exist.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn record_stop_for_tests(&self, pid: u32) -> bool {
+        let Some(facts) = platform::facts(pid) else {
+            return false;
+        };
+        let leader = facts.identity();
+        self.inner.quit_targets().push(StopTarget {
+            leader,
+            pgid: leader.pid,
+            recorded_descendants: Vec::new(),
+        });
+        true
+    }
+
     /// Normal quit. The stop procedure for each live child, at the same time.
     /// Each child gets the graceful signal of its driver and `grace` to end.
     /// It writes `ended_at` with the reason `stopped` and sends `Ended`.
@@ -1418,6 +1436,25 @@ mod tests {
         manager.end_watchdog(Duration::ZERO).await.unwrap();
         // The sweep never touches the rows of its own manager.
         assert_eq!(manager.sweep().await, SweepReport::default());
+    }
+
+    /// The updater (review of PR #579, P2-7): a stopped target whose process
+    /// still lives counts, and a process that ended does not.
+    #[tokio::test]
+    async fn a_stopped_target_that_still_lives_counts() {
+        let Some(sleep) = platform::posix_tool("sleep") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path()).await;
+        let mut sleeper = std::process::Command::new(sleep).arg("30").spawn().unwrap();
+        assert_eq!(manager.recorded_alive(), 0);
+        assert!(manager.record_stop_for_tests(sleeper.id()));
+        assert_eq!(manager.recorded_alive(), 1);
+        // The test started this process and holds its handle.
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
+        assert_eq!(manager.recorded_alive(), 0);
     }
 
     /// Review of PR #487: the check of the identity fails while the child
