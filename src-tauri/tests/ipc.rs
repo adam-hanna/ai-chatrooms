@@ -47,10 +47,10 @@ use ai_chatrooms::model::{
 };
 use ai_chatrooms::model::{
     CatchUp, CatchUpKind, DecisionDraft, NewAgent, NewMember, PauseReason, RoomAction, RoomPatch,
-    TemplateId,
+    TemplateId, UpdateSettings,
 };
 use ai_chatrooms::process::platform;
-use ai_chatrooms::state::{self, Core, CoreParts, CoreState};
+use ai_chatrooms::state::{self, Core, CoreParts, CoreState, UpdateHold};
 use ai_chatrooms::store::{self, HubWriter, InputOutcome, NewMessage, Store, StoreError};
 use ai_chatrooms::supervisor::{SupervisorCommand, SupervisorError, supervisor_channel};
 use regex::Regex;
@@ -103,6 +103,9 @@ where
 {
     mock_builder()
         .manage(CoreState::new())
+        // The state of the app that `lib.rs` also manages: the hold of the
+        // updater (`docs/design-updater.md`, section 7.1), which commands read.
+        .manage(UpdateHold::default())
         .invoke_handler(handler)
         // `test = true` stops a second copy of the macOS Info.plist symbol, which
         // the library already embeds.
@@ -1218,6 +1221,14 @@ fn the_update_commands_give_the_status_the_switch_and_the_stubs() {
         })
     );
 
+    // The switch keeps the skipped version (section 4.2).
+    let core = app.state::<CoreState>().current().unwrap();
+    let skipped = UpdateSettings {
+        auto_check: true,
+        skipped_version: Some("0.3.0".to_owned()),
+    };
+    tauri::async_runtime::block_on(core.store().set_update_settings(&skipped)).unwrap();
+
     for on in [false, true, false] {
         assert_eq!(
             invoke_with(&window, "set_update_settings", json!({ "autoCheck": on })),
@@ -1228,13 +1239,20 @@ fn the_update_commands_give_the_status_the_switch_and_the_stubs() {
         assert_eq!(event["autoCheck"], on, "{event}");
         let read = invoke(&window, "get_update_status").unwrap();
         assert_eq!(read, event);
+        let stored = tauri::async_runtime::block_on(core.store().update_settings()).unwrap();
+        assert_eq!(
+            stored,
+            UpdateSettings {
+                auto_check: on,
+                ..skipped.clone()
+            }
+        );
     }
 
     for name in UPDATE_COMMANDS_WITHOUT_CORE
         .iter()
         .copied()
         .filter(|name| *name != "get_update_status")
-        .chain(["delete_database_copies"])
     {
         let error = invoke_with(&window, name, valid_args(name)).unwrap_err();
         assert_eq!(error_kind(&error), "internal", "{name}: {error}");

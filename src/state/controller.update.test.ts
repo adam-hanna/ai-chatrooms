@@ -6,7 +6,7 @@ import { afterEach, describe, expect, test } from "vitest";
 import type { UpdateStatus } from "../bindings/UpdateStatus";
 import type { CoreEvent } from "../core/events";
 import { createCoreController } from "./controller";
-import { FakeCore, INFO, UPDATE_STATUS } from "./fakeCore";
+import { DATA_INFO, FakeCore, INFO, UPDATE_STATUS } from "./fakeCore";
 import { initialState, reduce } from "./reducer";
 import { flushPromises } from "./testing";
 
@@ -97,5 +97,45 @@ describe("the controller", () => {
     expect(Object.values(state.readErrors).every((error) => error === null)).toBe(true);
     core.emit(updateChanged(UPDATE_STATUS));
     expect(controller.getState().update).toEqual(UPDATE_STATUS);
+  });
+});
+
+describe("delete the database copies (section 8.3)", () => {
+  async function started(): Promise<{
+    core: FakeCore;
+    controller: ReturnType<typeof createCoreController>;
+  }> {
+    const core = new FakeCore();
+    const controller = createCoreController(core.api);
+    stops.push(controller.start());
+    core.listen();
+    await flush();
+    core.resolve("appInfo", INFO);
+    await flush();
+    return { core, controller };
+  }
+
+  test("calls the core, then reads the data info again", async () => {
+    const { core, controller } = await started();
+    core.manual("deleteDatabaseCopies");
+    const done = controller.deleteDatabaseCopies();
+    await flush();
+    expect(core.log).toContain("deleteDatabaseCopies");
+    expect(core.log).not.toContain("getDataInfo");
+    core.resolve("deleteDatabaseCopies", undefined);
+    await done;
+    expect(core.log.slice(-2)).toEqual(["deleteDatabaseCopies", "getDataInfo"]);
+    expect(controller.getState().dataInfo).toEqual(DATA_INFO);
+  });
+
+  test("reads the data info again also after an error, and rejects", async () => {
+    const { core, controller } = await started();
+    core.manual("deleteDatabaseCopies");
+    const done = controller.deleteDatabaseCopies();
+    await flush();
+    core.reject("deleteDatabaseCopies", { kind: "internal", message: "no" });
+    await expect(done).rejects.toMatchObject({ kind: "internal" });
+    expect(core.log.slice(-2)).toEqual(["deleteDatabaseCopies", "getDataInfo"]);
+    expect(controller.getState().dataInfo).toEqual(DATA_INFO);
   });
 });

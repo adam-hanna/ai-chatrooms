@@ -151,6 +151,7 @@ type Calls = {
   exportRoom: [roomId: string, format: ExportFormat];
   deleteRoom: [roomId: string];
   getUpdateStatus: [];
+  deleteDatabaseCopies: [];
 };
 
 type Results = {
@@ -211,6 +212,7 @@ type Results = {
   exportRoom: ExportReceipt | null;
   deleteRoom: undefined;
   getUpdateStatus: UpdateStatus;
+  deleteDatabaseCopies: undefined;
 };
 
 export type CommandName = keyof Calls;
@@ -300,6 +302,7 @@ export class FakeCore {
     exportRoom: [],
     deleteRoom: [],
     getUpdateStatus: [],
+    deleteDatabaseCopies: [],
   };
   /** The commands that answer at once. */
   private readonly auto = new Set<CommandName>(Object.keys(AUTO_ANSWERS) as CommandName[]);
@@ -370,6 +373,7 @@ export class FakeCore {
     exportRoom: (roomId, format) => this.call("exportRoom", roomId, format),
     deleteRoom: (roomId) => this.call("deleteRoom", roomId),
     getUpdateStatus: () => this.call("getUpdateStatus"),
+    deleteDatabaseCopies: () => this.call("deleteDatabaseCopies"),
   };
 
   /** The command waits for the test from now on, as each other command does. */

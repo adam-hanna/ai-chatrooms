@@ -23,7 +23,12 @@ use std::fmt;
 
 use async_trait::async_trait;
 
-mod source;
+// The modules of the later issues (section 16). U1 declares them, so that
+// U3 does not edit this file, which U5 owns. They are public, because the
+// integration tests of U3 (`tests/update_server.rs`) see only public items.
+// U5 adds `record` itself.
+pub mod place;
+pub mod source;
 
 pub use crate::model::{
     ConfirmWhen, InstallResult, MAX_UPDATE_NOTES_CHARS, OpenPageReason, UpdateAction, UpdateCheck,

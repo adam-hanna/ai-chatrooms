@@ -191,6 +191,8 @@ export type CoreApi = {
   setRepoTrust(path: string, trusted: boolean): Promise<RepoTrustInfo>;
   /** The updater (docs/design-updater.md, section 4.2). */
   getUpdateStatus(): Promise<UpdateStatus>;
+  /** Section 8.3: deletes the database copies. */
+  deleteDatabaseCopies(): Promise<void>;
 };
 
 /** The actions of the user. Each one rejects with a `CoreError`. */
@@ -305,6 +307,12 @@ export type CoreActions = {
   sendTestNotification(): Promise<void>;
   /** Shows the database or the log folder in the file manager of the OS. */
   revealDataDir(which: "database" | "logs"): Promise<void>;
+  /**
+   * Deletes the database copies of the updater (docs/design-updater.md,
+   * section 8.3). Then it reads `dataInfo` again, also after an error: the
+   * core can delete some copies and then fail.
+   */
+  deleteDatabaseCopies(): Promise<void>;
   /** Exports a room. `null`: the user cancelled the save panel. Show the warning first. */
   exportRoom(roomId: string, format: ExportFormat): Promise<ExportReceipt | null>;
   /** Deletes a closed room. `room://deleted` removes it from the state. */
@@ -1469,6 +1477,13 @@ export function createCoreController(
     },
     sendTestNotification: () => act(() => api.sendTestNotification()),
     revealDataDir: (which) => act(() => api.revealDataDir(which)),
+    async deleteDatabaseCopies() {
+      try {
+        await call(() => api.deleteDatabaseCopies());
+      } finally {
+        await readSettingsPart("dataInfo");
+      }
+    },
     exportRoom: (roomId, format) => call(() => api.exportRoom(roomId, format)),
     deleteRoom: (roomId) => act(() => api.deleteRoom(roomId)),
     getRepoTrust: (path) => call(() => api.getRepoTrust(path)),
