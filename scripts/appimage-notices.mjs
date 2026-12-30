@@ -5,39 +5,49 @@
 // list of AppImage (WebKitGTK, GTK, GLib and others), and its GTK plugin
 // copies data folders (GSettings schemas, the gdk-pixbuf loaders; release-
 // linux.mjs removes the GObject typelibs and the files that gdk-pixbuf cannot
-// load before this step). The tools of the AppImage add their own files (AppRun, a hook, the
-// runtime). These are not crates and not npm packages, so
+// load before this step). The tools of the AppImage add their own files
+// (AppRun, a hook, the runtime). These are not crates and not npm packages, so
 // scripts/third-party-notices.mjs does not list them. The Debian package, the
 // macOS app and the Windows installer hold no such files.
 //
 // scripts/release-linux.mjs calls `writeAppImageNotices` on the AppDir before
 // it packs the AppImage again. The function:
 //
-// 1. Sorts each file of the AppDir: a file of the app, a file of a tool
+// 1. Sorts each file of the AppDir: a file of the app (APP_FILES), a file of a tool
 //    (scripts/notices/system.json, `tools`), a file that the build makes (a
 //    cache, `buildFiles`), a copyright file (usr/share/doc/<package>/
 //    copyright), or a file of a system package.
 // 2. Finds the Ubuntu package of each file of a system package (`dpkg -S`,
 //    with links of -dev packages followed to their targets), and the version
-//    and the source package of each package (`dpkg-query`).
+//    and the source package of each package (`dpkg-query`). The package must
+//    hold the file at the place that `machinePaths` gives; a file that no
+//    package holds there fails the run.
 // 3. Checks each package against the reviewed list: each package name needs
 //    an entry with a class (permissive, lgpl, library-not-gpl, gpl-library,
 //    needs-owner) and a reason. A package with no entry fails the run: a
 //    person must read its copyright file. A gpl-library or needs-owner entry
-//    fails the run until the owner accepts it (`ownerAccepted: true`). A new
-//    version or a changed copyright file of a known package is a warning.
+//    fails the run until the owner accepts it (`ownerAccepted: true`). The
+//    class and the decision belong to the copyright file that a person read:
+//    a copyright file with another SHA-256 fails the run until a person reads
+//    it again. A new version with the same copyright file is a warning.
 // 4. Checks that the copyright file of each package is in the AppImage
 //    (linuxdeploy copies most of them), and copies a missing one from the
 //    build machine. A package with no copyright file fails the run.
-// 5. Checks the files of the tools against their pinned SHA-256.
-// 6. Prints the full state, and collects each failure: the run reports all of
+// 5. Finds each licence text that a copyright file names in
+//    /usr/share/common-licenses, and puts it at the same path in the
+//    AppImage, from the texts of base-files in scripts/notices/system-texts/
+//    common-licenses (pinned by SHA-256 in system.json). A name with no such
+//    text fails the run.
+// 6. Checks the files of the tools against their pinned SHA-256.
+// 7. Prints the full state, and collects each failure: the run reports all of
 //    them, then fails. With no failure, it adds a section to
 //    THIRD-PARTY-NOTICES.txt of the AppDir: one entry for each package (its
 //    class, its files, the URL of the source of the exact version and the
 //    path of its copyright file in the AppImage), the files that the build
-//    makes, and the tools with their licence texts. The copyright files stay
-//    in usr/share/doc of the AppImage; the section does not copy them. The
-//    Debian package keeps the notices file with no such section.
+//    makes, the tools with their licence texts, and the licence texts of
+//    usr/share/common-licenses. The copyright files stay in usr/share/doc of
+//    the AppImage; the section does not copy them. The Debian package keeps
+//    the notices file with no such section.
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -49,6 +59,7 @@ import {
   readFileSync,
   realpathSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -79,7 +90,7 @@ export const CLASSES = {
   permissive: "permissive licences (MIT, BSD, X11 and the like)",
   lgpl: "the library code is under the LGPL",
   "library-not-gpl":
-    "the GPL covers only packaging, tools, tests, examples, docs or headers with the syscall note; the library is under the LGPL or permissive licences",
+    "the library is under the LGPL or permissive licences; the GPL covers only packaging, tools, tests, examples, docs, kernel headers with the syscall note, or a header of which the shipped library holds no code",
   "gpl-library": "GPL code is compiled into the library",
   "needs-owner": "a person could not place the licence",
 };
@@ -90,6 +101,10 @@ export const OWNER_CLASSES = ["gpl-library", "needs-owner"];
 const root = fileURLToPath(new URL("..", import.meta.url));
 const DATA = join(root, "scripts", "notices", "system.json");
 const TEXTS = join(root, "scripts", "notices", "system-texts");
+const COMMON = join(TEXTS, "common-licenses");
+const COMMON_DIR = "usr/share/common-licenses";
+// The multiarch folder of the build machine (x64).
+const MULTIARCH = "x86_64-linux-gnu";
 const WRAP = 80;
 // The fields of each package that dpkg-query prints: dpkg-query reads the
 // escapes \t and \n of the format itself.
@@ -103,17 +118,6 @@ function compareText(a, b) {
 /** The SHA-256 of a text after `cleanText`, in hex. */
 export function textSha256(text) {
   return createHash("sha256").update(cleanText(text)).digest("hex");
-}
-
-/** True when the bytes start with the magic number of an ELF file. */
-export function isElf(bytes) {
-  return (
-    bytes.length >= 4 &&
-    bytes[0] === 0x7f &&
-    bytes[1] === 0x45 &&
-    bytes[2] === 0x4c &&
-    bytes[3] === 0x46
-  );
 }
 
 /**
@@ -196,6 +200,97 @@ export function parseCopyright(text) {
   return { format: "dep5", licences: Object.keys(files).sort(compareText), files };
 }
 
+/**
+ * The exact paths of the files of the app in the AppDir: the program, the
+ * notices file (the only resource of the app), the desktop file and the icon
+ * at the top and in usr/share, and the icons of `bundle.icon` of
+ * tauri.conf.json (32x32, 128x128, 128x128@2x). Each other file must be a
+ * file of a tool, of the build or of a package.
+ */
+export function appFiles(exec, productName) {
+  return [
+    ".DirIcon",
+    `${productName}.desktop`,
+    `${productName}.png`,
+    `usr/bin/${exec}`,
+    `usr/lib/${productName}/${NOTICES_FILE}`,
+    `usr/share/applications/${productName}.desktop`,
+    ...APP_ICON_SIZES.map((size) => `usr/share/icons/hicolor/${size}/apps/${exec}.png`),
+  ];
+}
+
+/** The folders of the icons of the app in usr/share/icons/hicolor. */
+export const APP_ICON_SIZES = ["32x32", "128x128", "256x256@2"];
+
+/**
+ * The places on the build machine where a package holds a file of the AppDir
+ * (a path in the AppDir). linuxdeploy puts each library of
+ * /usr/lib/x86_64-linux-gnu, /lib/x86_64-linux-gnu, /usr/lib or /lib in
+ * usr/lib, and the GTK plugin copies folders below them in the same way
+ * (usr/lib/gio/modules is /usr/lib/x86_64-linux-gnu/gio/modules). Tauri
+ * keeps the folder of the WebKitGTK helpers (usr/lib/x86_64-linux-gnu/...),
+ * and usr/share keeps its path. Any other path has no place.
+ */
+export function machinePaths(file) {
+  if (file.startsWith(`usr/lib/${MULTIARCH}/`)) {
+    const rest = file.slice(`usr/lib/${MULTIARCH}/`.length);
+    return [`/usr/lib/${MULTIARCH}/${rest}`, `/lib/${MULTIARCH}/${rest}`];
+  }
+  if (file.startsWith("usr/lib/")) {
+    const rest = file.slice("usr/lib/".length);
+    return [
+      `/usr/lib/${MULTIARCH}/${rest}`,
+      `/lib/${MULTIARCH}/${rest}`,
+      `/usr/lib/${rest}`,
+      `/lib/${rest}`,
+    ];
+  }
+  if (file.startsWith("usr/share/")) return [`/${file}`];
+  return [];
+}
+
+/**
+ * The names of the licence texts that a copyright file points to in
+ * /usr/share/common-licenses (for example "GPL-2" or "LGPL-2.1"), sorted.
+ */
+export function commonLicenceNames(text) {
+  const names = new Set();
+  for (const match of text.matchAll(
+    /\/usr\/share\/common-licenses\/([A-Za-z0-9][A-Za-z0-9._-]*)/g,
+  )) {
+    names.add(match[1].replace(/\.+$/, ""));
+  }
+  return [...names].sort(compareText);
+}
+
+/**
+ * The licence texts that the copyright files name (`names`), against the
+ * pinned texts of system.json (`data.licenceTexts`): a name is a text, or an
+ * alias of a text (GPL is GPL-3, as in base-files). Returns `{ texts,
+ * aliases, failures }`: the names of the texts to ship, the aliases to ship
+ * as links, and a failure for each name with no text.
+ */
+export function licenceTextsFor(names, data) {
+  const pinned = data.licenceTexts?.texts ?? {};
+  const aliasOf = data.licenceTexts?.aliases ?? {};
+  const texts = new Set();
+  const aliases = new Map();
+  const failures = [];
+  for (const name of names) {
+    if (pinned[name] !== undefined) {
+      texts.add(name);
+    } else if (pinned[aliasOf[name]] !== undefined) {
+      texts.add(aliasOf[name]);
+      aliases.set(name, aliasOf[name]);
+    } else {
+      failures.push(
+        `a copyright file names /usr/share/common-licenses/${name}, and scripts/notices/system-texts/common-licenses has no such text: add the text of base-files and its SHA-256 to licenceTexts of system.json`,
+      );
+    }
+  }
+  return { texts: [...texts].sort(compareText), aliases, failures };
+}
+
 /** The path of the copyright file of a package in the AppImage. */
 export function copyrightPath(name) {
   return `usr/share/doc/${name}/copyright`;
@@ -209,17 +304,7 @@ export function copyrightPath(name) {
  * "package" (a file of a system package).
  */
 export function kindOfFile(path, { exec, productName, data }) {
-  const icon = exec.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  if (
-    path === `usr/bin/${exec}` ||
-    path.startsWith(`usr/lib/${productName}/`) ||
-    path === ".DirIcon" ||
-    /^[^/]+\.(desktop|png|svg)$/.test(path) ||
-    /^usr\/share\/applications\/[^/]+\.desktop$/.test(path) ||
-    new RegExp(`^usr/share/icons/hicolor/[^/]+/apps/${icon}\\.(png|svg)$`).test(path)
-  ) {
-    return "app";
-  }
+  if (appFiles(exec, productName).includes(path)) return "app";
   if ((data.tools ?? []).some((tool) => tool.path === path)) return "tool";
   if ((data.buildFiles ?? []).some((file) => file.path === path)) return "build";
   if (/^usr\/share\/doc\/[^/]+\/copyright$/.test(path)) return "copyright";
@@ -242,24 +327,21 @@ export function followLinks(matches, links, targets) {
 
 /**
  * The packages of the files (paths in the AppDir), from the output of
- * `dpkg -S` for each base name. A match whose path ends with the path of the
- * file below usr/lib or usr/share comes first. A file must come from exactly
- * one package. Returns `{ packages: Map<package, paths>, problems }`.
+ * `dpkg -S` for each base name. Only a package that holds the file at one of
+ * its places (`machinePaths`) counts. A file must come from exactly one
+ * package. Returns `{ packages: Map<package, paths>, problems }`.
  */
 export function packagesOfFiles(files, search) {
   const problems = [];
   const packages = new Map();
   for (const file of files) {
-    const name = basename(file);
-    const tail = `/${file.replace(/^usr\/(lib|share)\//, "")}`;
-    const matches = [...search].filter(([path]) => basename(path) === name);
-    const exact = matches.filter(([path]) => path.endsWith(tail));
-    const owners = new Set((exact.length > 0 ? exact : matches).flatMap(([, names]) => names));
+    const places = machinePaths(file);
+    const owners = new Set(places.flatMap((place) => search.get(place) ?? []));
     // A package of another architecture (multiarch) does not count.
     const own = [...owners].filter((each) => !/:(i386|armhf|arm64)$/.test(each));
     if (own.length === 0) {
       problems.push(
-        `the AppImage file ${file} comes from no package of the build machine (dpkg -S), and it is not on the list of tools or of build files`,
+        `the AppImage file ${file} comes from no package of the build machine (dpkg -S, at ${places.length > 0 ? places.join(" or ") : "no known place"}), and it is not a file of the app, of a tool or of the build`,
       );
     } else if (own.length > 1) {
       problems.push(
@@ -313,20 +395,24 @@ export function checkSystemPackages(packages, data) {
       failures.push(`${label}: the entry has the unknown class "${entry.class}"`);
       continue;
     }
+    const changed = entry.copyrightSha256 !== pkg.copyrightSha256;
     if (OWNER_CLASSES.includes(entry.class) && entry.ownerAccepted !== true) {
       failures.push(`${label} waits for the owner (class ${entry.class}): ${entry.reason}`);
       state.push("WAITS FOR THE OWNER");
+    } else if (changed) {
+      state.push("COPYRIGHT FILE CHANGED");
     } else {
       state.push("passes");
     }
-    if (entry.reviewedVersion !== pkg.version) {
-      warnings.push(
-        `${label}: the review was of version ${entry.reviewedVersion ?? "(none)"}; read the copyright file again`,
+    // The class and the decision of the owner belong to the text that a
+    // person read.
+    if (changed) {
+      failures.push(
+        `${label}: the copyright file is not the one that a person read (SHA-256 ${pkg.copyrightSha256 ?? "(none)"}, reviewed ${entry.copyrightSha256 ?? "(none)"} of version ${entry.reviewedVersion ?? "(none)"}). Read the new copyright file, set copyrightSha256 and reviewedVersion in scripts/notices/system.json, and change the class and the reason if the licence changed${OWNER_CLASSES.includes(entry.class) ? `; a ${entry.class} entry whose licence text changed needs a new word of the owner` : ""}`,
       );
-    }
-    if (entry.copyrightSha256 !== pkg.copyrightSha256) {
+    } else if (entry.reviewedVersion !== pkg.version) {
       warnings.push(
-        `${label}: the copyright file changed since the review (SHA-256 ${pkg.copyrightSha256 ?? "(none)"})`,
+        `${label}: a new version with the copyright file that a person read (version ${entry.reviewedVersion ?? "(none)"}); set reviewedVersion in scripts/notices/system.json`,
       );
     }
     report.push(`    class ${entry.class}: ${state.join(", ")}`);
@@ -390,17 +476,27 @@ function list(items) {
 
 /**
  * The section of the AppImage: the system packages, the files that the build
- * makes, and the tools with their licence texts (`texts` maps the name of a
- * text file of scripts/notices/system-texts to its text).
+ * makes, the tools with their licence texts (`texts` maps the name of a text
+ * file of scripts/notices/system-texts to its text), and the licence texts of
+ * usr/share/common-licenses (`licences`, from `licenceTextsFor`; their texts
+ * are in `texts` as "common-licenses/<name>"). `app` gives the product, its
+ * version, the repository and the issue tracker.
  */
-export function renderSystemSection(entries, data, texts, system) {
+export function renderSystemSection(
+  entries,
+  data,
+  texts,
+  system,
+  app,
+  licences = { texts: [], aliases: new Map() },
+) {
   const out = [
     "",
     `== ${SYSTEM_TITLE} ==`,
     "",
     wrap(
       "",
-      `The AppImage also holds files of ${entries.length} packages of the build system (${system}). Each package keeps its licence. Each entry names the package, the class of its licence after a review, its files in the AppImage, where the source of the exact version is, and the path of its copyright file in the AppImage. The copyright file gives the licences and their texts. The classes: ${Object.entries(
+      `The AppImage also holds files of ${entries.length} packages of the build system (${system}). Each package keeps its licence. Each entry names the package, the class of its licence after a review, its files in the AppImage, the source package of the exact version and its page on Launchpad, and the path of its copyright file in the AppImage. The copyright file gives the licences. Where it names a licence text in /usr/share/common-licenses, the AppImage holds that text at the same path (usr/share/common-licenses), and the end of this section repeats it. If a link of a source does not work, ask at ${app.issues}. The source of ${app.product} ${app.version} itself is ${app.repository}/tree/v${app.version}. The classes: ${Object.entries(
         CLASSES,
       )
         .map(([name, text]) => `${name}: ${text}`)
@@ -471,6 +567,38 @@ export function renderSystemSection(entries, data, texts, system) {
   for (const [name, id] of ids) {
     out.push("", `---- Tool text T${id} ----`, "", cleanText(texts[name]));
   }
+  out.push(
+    "",
+    "== Licence texts that the copyright files name ==",
+    "",
+    wrap(
+      "",
+      "The copyright files of the packages above point to these texts in /usr/share/common-licenses. The AppImage holds each one at that path (the texts of base-files of Ubuntu 22.04).".split(
+        " ",
+      ),
+      "",
+    ).trimStart(),
+    "",
+    wrap(
+      "Licence texts in the AppImage:",
+      list([
+        ...licences.texts.map((name) => `${COMMON_DIR}/${name}`),
+        ...[...licences.aliases.keys()].sort(compareText).map((name) => `${COMMON_DIR}/${name}`),
+      ]),
+      "  ",
+    ),
+  );
+  for (const [alias, name] of [...licences.aliases].sort((a, b) => compareText(a[0], b[0]))) {
+    out.push(`  ${alias} is ${name}`);
+  }
+  for (const name of licences.texts) {
+    out.push(
+      "",
+      `---- ${COMMON_DIR}/${name} ----`,
+      "",
+      cleanText(texts[`common-licenses/${name}`]),
+    );
+  }
   return `${out.join("\n")}\n`;
 }
 
@@ -491,8 +619,9 @@ export function addSystemSection(base, section, count) {
 /**
  * Checks the notices file of an AppImage: it has the section of the system
  * packages, the section names a library of each of REQUIRED_LIBRARIES, and,
- * when `exists` is given, each copyright file that it names is in the image
- * (`exists(path)` with a path in the image). Returns an error text, or
+ * when `exists` is given, each copyright file and each licence text of
+ * usr/share/common-licenses that it names is in the image (`exists(path)` with
+ * a path in the image). Returns an error text, or
  * undefined when the file passes.
  */
 export function checkSystemNotices(text, exists) {
@@ -517,10 +646,21 @@ export function checkSystemNotices(text, exists) {
   if (copyrights.length !== count) {
     return `the notices file of the AppImage counts ${count} packages, but names ${copyrights.length} copyright files`;
   }
+  const listed = /^Licence texts in the AppImage:((?:.*\n)(?: {2}\S.*\n)*)/m.exec(section);
+  const licenceTexts = (listed?.[1] ?? "")
+    .split(/[\s,]+/)
+    .filter((each) => each.startsWith(`${COMMON_DIR}/`));
+  if (licenceTexts.length === 0) {
+    return "the notices file of the AppImage names no licence text of usr/share/common-licenses";
+  }
   if (exists !== undefined) {
     const missing = copyrights.filter((path) => !exists(path));
     if (missing.length > 0) {
       return `the AppImage does not hold the copyright files ${missing.join(", ")}`;
+    }
+    const missingTexts = licenceTexts.filter((path) => !exists(path));
+    if (missingTexts.length > 0) {
+      return `the AppImage does not hold the licence texts ${missingTexts.join(", ")}`;
     }
   }
   return undefined;
@@ -533,11 +673,25 @@ export function checkNoSystemNotices(text) {
     : undefined;
 }
 
-/** The licence texts of the tools (scripts/notices/system-texts). */
+/**
+ * The texts of scripts/notices/system-texts: the licence texts of the tools,
+ * and each pinned text of common-licenses as "common-licenses/<name>". A
+ * common text with another SHA-256 than its pin throws.
+ */
 export function toolTexts(data) {
   const texts = {};
   for (const tool of data.tools ?? []) {
     for (const name of tool.texts) texts[name] = readFileSync(join(TEXTS, name), "utf8");
+  }
+  for (const [name, sha256] of Object.entries(data.licenceTexts?.texts ?? {})) {
+    const bytes = readFileSync(join(COMMON, name));
+    const actual = createHash("sha256").update(bytes).digest("hex");
+    if (actual !== sha256) {
+      throw new NoticesError(
+        `scripts/notices/system-texts/common-licenses/${name} has the SHA-256 ${actual}, not the pinned ${sha256}`,
+      );
+    }
+    texts[`common-licenses/${name}`] = bytes.toString("utf8");
   }
   return texts;
 }
@@ -592,6 +746,7 @@ function fileSha256(path) {
  * failure.
  */
 export function writeAppImageNotices({ appDir, productName, log, warn = log }) {
+  const texts = toolTexts(JSON.parse(readFileSync(DATA, "utf8")));
   const desktops = readdirSync(appDir).filter((name) => name.endsWith(".desktop"));
   if (desktops.length !== 1)
     throw new NoticesError(`the AppDir has ${desktops.length} desktop files, not one`);
@@ -667,6 +822,12 @@ export function writeAppImageNotices({ appDir, productName, log, warn = log }) {
   }
   const result = checkSystemPackages(packages, data);
   failures.push(...result.failures);
+  // The licence texts that the copyright files of the image name.
+  const licences = licenceTextsFor(
+    [...new Set([...copyrightTexts.values()].flatMap(commonLicenceNames))].sort(compareText),
+    data,
+  );
+  failures.push(...licences.failures);
   failures.push(
     ...checkTools(data, (path) => {
       const file = join(appDir, path);
@@ -686,6 +847,9 @@ export function writeAppImageNotices({ appDir, productName, log, warn = log }) {
     if (!packages.some((pkg) => pkg.package === name))
       log(`  copyright file of no listed package: ${path}`);
   }
+  log(
+    `the copyright files name ${licences.texts.length} licence texts of ${COMMON_DIR}: ${[...licences.texts, ...licences.aliases.keys()].join(", ")}`,
+  );
   for (const line of result.warnings) warn(line);
   if (failures.length > 0) {
     throw new NoticesError(
@@ -698,12 +862,37 @@ export function writeAppImageNotices({ appDir, productName, log, warn = log }) {
     writeFileSync(target, copyrightTexts.get(pkg));
     log(`added ${copyrightPath(pkg)} to the AppDir`);
   }
+  if (existsSync(join(appDir, COMMON_DIR)))
+    throw new NoticesError(`the AppDir has ${COMMON_DIR} already`);
+  mkdirSync(join(appDir, COMMON_DIR), { recursive: true });
+  for (const name of licences.texts) {
+    writeFileSync(join(appDir, COMMON_DIR, name), texts[`common-licenses/${name}`]);
+  }
+  for (const [alias, name] of licences.aliases) {
+    symlinkSync(name, join(appDir, COMMON_DIR, alias));
+  }
+  log(
+    `added ${licences.texts.length} licence texts and ${licences.aliases.size} links to ${COMMON_DIR}`,
+  );
   const file = join(appDir, "usr", "lib", productName, NOTICES_FILE);
   if (!existsSync(file))
     throw new NoticesError(`the AppDir has no ${NOTICES_FILE} at usr/lib/${productName}`);
+  const base = readFileSync(file, "utf8");
+  // The first line of the notices file: "Third-party notices of <product> <version> ...".
+  const version = new RegExp(
+    `^${FIRST_LINE}${productName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} (\\S+)`,
+  ).exec(base)?.[1];
+  if (version === undefined) throw new NoticesError("the notices file names no version of the app");
   const text = addSystemSection(
-    readFileSync(file, "utf8"),
-    renderSystemSection(result.entries, data, toolTexts(data), systemName()),
+    base,
+    renderSystemSection(
+      result.entries,
+      data,
+      texts,
+      systemName(),
+      { ...data.app, product: productName, version },
+      licences,
+    ),
     result.entries.length,
   );
   const tooLarge = sizeProblem(text);

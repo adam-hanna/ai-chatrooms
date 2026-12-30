@@ -354,6 +354,17 @@ describe("the check", () => {
     expect(result.problems).toEqual([
       'crate other 1.0.0 has the licence "MPL-2.0", which is not on the allow list scripts/notices/allow.json',
     ]);
+    // The entry allows only its licence, and only for its kind.
+    const npm = { ...cratesOf("mpl v1.0.0", metadataOf([mpl]))[0], kind: "npm" };
+    expect(checkPackages([npm], allow, STANDARD).problems).toEqual([
+      'npm mpl 1.0.0 has the licence "MPL-2.0", which is not on the allow list scripts/notices/allow.json',
+    ]);
+    const gpl = crate("mpl", "1.0.0", "GPL-3.0-only", { LICENSE: "GNU GENERAL PUBLIC LICENSE" });
+    expect(
+      checkPackages(cratesOf("mpl v1.0.0", metadataOf([gpl])), allow, STANDARD).problems,
+    ).toEqual([
+      'crate mpl 1.0.0 has the licence "GPL-3.0-only", which is not on the allow list scripts/notices/allow.json',
+    ]);
   });
 });
 
@@ -460,6 +471,10 @@ describe("the data of the repository", () => {
     expect(allow.allowedFor.map((e) => `${e.kind} ${e.name}: ${e.expression}`)).toEqual([
       "crate option-ext: MPL-2.0",
     ]);
+    // Each licence that the app may ship is compatible with the GPL 3 (#607).
+    for (const expression of [...allow.allowed, ...allow.allowedFor.map((e) => e.expression)]) {
+      for (const id of licenceIds(expression)) expect(allow.gpl3Compatible).toContain(id);
+    }
   });
 
   test("the Tauri overlay puts the file of the script in the resources", () => {

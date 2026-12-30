@@ -1,9 +1,10 @@
 {
   "about": [
     "The reviewed list of the files of other projects in the AppImage (scripts/appimage-notices.mjs, #607).",
-    "packages: one entry for each Ubuntu package that gives a file to the AppDir. class: permissive, lgpl, library-not-gpl, gpl-library or needs-owner (CLASSES of scripts/appimage-notices.mjs), from a reading of its copyright file; reason: what the reading found; choice: the chosen licence of a licence with alternatives. A package with no entry fails the run. A gpl-library or needs-owner entry fails the run until the owner sets ownerAccepted to true; decision names the decision of the owner (the owner decided on 2026-12-30 to keep the AppImage and meet the terms of each licence). reviewedVersion and copyrightSha256 (the SHA-256 of the copyright file after cleanText) are of the reviewed version: a change is a warning, not a failure.",
+    "packages: one entry for each Ubuntu package that gives a file to the AppDir. class: permissive, lgpl, library-not-gpl, gpl-library or needs-owner (CLASSES of scripts/appimage-notices.mjs), from a reading of its copyright file; reason: what the reading found; choice: the chosen licence of a licence with alternatives; note: a text for the notices. A package with no entry fails the run. A gpl-library or needs-owner entry fails the run until the owner sets ownerAccepted to true; decision names the decision of the owner (the owner decided on 2026-12-30 to keep the AppImage and meet the terms of each licence). copyrightSha256 (the SHA-256 of the copyright file after cleanText) and reviewedVersion are of the copyright file that a person read: another SHA-256 fails the run until a person reads the new file (the class and the decision belong to that text); a new version with the same SHA-256 is a warning.",
     "tools: the files that the tools of the AppImage add, with the project, the pin of scripts/release-linux.mjs, the licence, the texts in scripts/notices/system-texts and the source of a part that is under a licence that asks for it. A tool with a sha256 must have it in the AppDir.",
     "buildFiles: the files that the build makes from the files of the packages (caches). They hold no code of their own.",
+    "licenceTexts: the licence texts of /usr/share/common-licenses that the copyright files name, committed in scripts/notices/system-texts/common-licenses with their SHA-256. The run puts each named text at usr/share/common-licenses of the AppImage and in the notices; a name with no text fails the run. app: the repository of the app (the source of each release is the tag v<version>) and the issue tracker, where a user asks when a link of a source does not work.",
     "The readings are of proof runs 1 and 2 of the release workflow (runs 52828961919 and 52841488523, 30 December 2026), with the copyright files of the same versions from changelogs.ubuntu.com and the Ubuntu packages."
   ],
   "packages": [
@@ -388,8 +389,9 @@
       "ownerAccepted": true,
       "reviewedVersion": "2.50.4-0ubuntu0.22.04.1",
       "copyrightSha256": "3d1844b9b5ffc52876497a2c0c9cf6e6aa4fbf802eb28ff5f19f14d5b5058f75",
+      "decision": "owner decision of 2026-12-30",
       "reason": "WebKit is under the LGPL 2 or later and BSD style licences (many named BSD 2- and 3-clause variants, read as such). Generated parsers that the library compiles (Source/WebCore/xml/XPathGrammar.*, ANGLE preprocessor_tab_autogen.cpp) are under the GPL 2 or 3 or later with the Bison exception, which applies. The GPL 3 or later alone covers only ANGLE tools/flex-bison skeletons. Some WTF files (Source/WTF/wtf/text/*JSON*) are under the MPL 2.0.",
-      "decision": "owner decision of 2026-12-30"
+      "note": "The MPL-2.0 files: Source/WTF/wtf/text/EscapedFormsForJSON.h, StringBuilderJSON.cpp and StringBuilderJSON.h, compiled into the library (the files under \"LGPL or MPL-1.1\" are used under the LGPL). The MPL 2.0 asks that the source of these files is available: the Source line gives the source package of this exact version, which holds them."
     },
     {
       "package": "libjbig0",
@@ -628,7 +630,7 @@
       "class": "library-not-gpl",
       "reviewedVersion": "249.11-0ubuntu3.23",
       "copyrightSha256": "5cf3dc237e5d58512a0fed66b6189da8edd113640d5c5d323578c7c3a00444fd",
-      "reason": "libsystemd is under the LGPL 2.1 or later (*), with CC0, MIT and public domain parts. src/basic/ioprio.h (Debian: GPL-2) is a minimal copy of the Linux header: macros, two enums and two static inline syscall wrappers. In systemd 249 only src/basic/process-util.c includes it, for the enum values in a table of class names (\"none\", \"realtime\", \"best-effort\", \"idle\") and two parse functions; only src/core and src/shared call them, and neither is part of libsystemd or libudev. The build uses -ffunction-sections, -fdata-sections and --gc-sections, and the real library of 249.11-0ubuntu3.23 holds no string \"best-effort\": no code or data of the header is in the library. Upstream removed the header after 249 (commit 5bead76e4, PR 20736). Linux headers in src/basic/linux/* are under the GPL 2 with the syscall note. The GPL 2 or later covers only udev tools."
+      "reason": "libsystemd is under the LGPL 2.1 or later (*), with CC0, MIT and public domain parts. The copyright file gives src/basic/ioprio.h the GPL 2 (only, with no syscall note). The header is a minimal copy of the Linux header: macros, two enums and two static inline syscall wrappers. In systemd 249, src/basic/process-util.c and src/basic/process-util.h include it, and files of src/libsystemd and src/libudev include process-util.h; the only code that uses the header is a table of class names (\"none\", \"realtime\", \"best-effort\", \"idle\") and two parse functions of process-util.c. No code or string of the header is in the shipped library: the strings of libsystemd.so.0.32.0 of 249.11-0ubuntu3.23 (read from the Ubuntu package) hold no \"best-effort\", and the build uses -ffunction-sections, -fdata-sections and --gc-sections. Upstream removed the header after 249 (commit 5bead76e4, PR 20736). Linux headers in src/basic/linux/* are under the GPL 2 with the syscall note. The GPL 2 or later covers only udev tools."
     },
     {
       "package": "libtasn1-6",
@@ -656,7 +658,7 @@
       "class": "library-not-gpl",
       "reviewedVersion": "249.11-0ubuntu3.23",
       "copyrightSha256": "5cf3dc237e5d58512a0fed66b6189da8edd113640d5c5d323578c7c3a00444fd",
-      "reason": "As libsystemd0 (the same copyright file of systemd): libudev (src/libudev/*) is under the LGPL 2.1 or later, and the real library holds no string \"best-effort\" of the ioprio code."
+      "reason": "As libsystemd0 (the same copyright file of systemd): libudev (src/libudev/*) is under the LGPL 2.1 or later, and no code or string of src/basic/ioprio.h is in the shipped library: the strings of libudev.so.1.7.2 of 249.11-0ubuntu3.23 (read from the Ubuntu package) hold no \"best-effort\"."
     },
     {
       "package": "libunistring2",
@@ -686,8 +688,9 @@
       "ownerAccepted": true,
       "reviewedVersion": "2.50.4-0ubuntu0.22.04.1",
       "copyrightSha256": "3d1844b9b5ffc52876497a2c0c9cf6e6aa4fbf802eb28ff5f19f14d5b5058f75",
+      "decision": "owner decision of 2026-12-30",
       "reason": "As libjavascriptcoregtk-4.1-0 (the same copyright file of webkit2gtk): parsers that Bison made, under the GPL with the Bison exception (the exception applies), and MPL 2.0 files in WTF.",
-      "decision": "owner decision of 2026-12-30"
+      "note": "The MPL-2.0 files: Source/WTF/wtf/text/EscapedFormsForJSON.h, StringBuilderJSON.cpp and StringBuilderJSON.h, compiled into the library (the files under \"LGPL or MPL-1.1\" are used under the LGPL). The MPL 2.0 asks that the source of these files is available: the Source line gives the source package of this exact version, which holds them."
     },
     {
       "package": "libwebp7",
@@ -916,5 +919,35 @@
       "path": "usr/share/glib-2.0/schemas/gschemas.compiled",
       "madeBy": "glib-compile-schemas, run by the GTK plugin: the compiled GSettings schemas"
     }
-  ]
+  ],
+  "app": {
+    "repository": "https://github.com/adam-hanna/ai-chatrooms",
+    "issues": "https://github.com/adam-hanna/ai-chatrooms/issues"
+  },
+  "licenceTexts": {
+    "from": "/usr/share/common-licenses of base-files 12ubuntu4.7 (Ubuntu 22.04, jammy-updates), the same bytes as the build machine has",
+    "texts": {
+      "Apache-2.0": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+      "Artistic": "b7fd9b73ea99602016a326e0b62e6646060d18febdd065ceca8bb482208c3d88",
+      "CC0-1.0": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+      "GFDL-1.2": "56976e64523fa1e68db4e6f464f5b2cb89d7d08f54b1d012e317b8db286b3faf",
+      "GFDL-1.3": "4748f03ed2dbcc14cde6ebc30799899c403e356a7465dc30fcf2b80c45fc0059",
+      "GPL-1": "d77d235e41d54594865151f4751e835c5a82322b0e87ace266567c3391a4b912",
+      "GPL-2": "8177f97513213526df2cf6184d8ff986c675afb514d4e68a404010521b880643",
+      "GPL-3": "8ceb4b9ee5adedde47b31e975c1d90c73ad27b6b165a1dcd80c7c545eb65b903",
+      "LGPL-2": "b7993225104d90ddd8024fd838faf300bea5e83d91203eab98e29512acebd69c",
+      "LGPL-2.1": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551",
+      "LGPL-3": "da7eabb7bafdf7d3ae5e9f223aa5bdc1eece45ac569dc21b3b037520b4464768",
+      "MPL-1.1": "f849fc26a7a99981611a3a370e83078deb617d12a45776d6c4cada4d338be469",
+      "MPL-2.0": "fab3dd6bdab226f1c08630b1dd917e11fcb4ec5e1e020e2c16f83a0a13863e85"
+    },
+    "aliases": {
+      "GFDL": "GFDL-1.3",
+      "GPL": "GPL-3",
+      "GPL-2.0": "GPL-2",
+      "GPL-3.0": "GPL-3",
+      "LGPL": "LGPL-3"
+    },
+    "aboutAliases": "GFDL, GPL and LGPL are the links of base-files. GPL-2.0 and GPL-3.0 are the names that the copyright file of pango1.0 uses for \"the GNU General Public License version 2\" and \"version 3\"."
+  }
 }
