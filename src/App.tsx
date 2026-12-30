@@ -368,6 +368,7 @@ function settingsGroups(
             rooms: Object.values(state.rooms),
             onReveal: actions.revealDataDir,
             onExport: actions.exportRoom,
+            onDeleteCopies: actions.deleteDatabaseCopies,
           },
   };
 }

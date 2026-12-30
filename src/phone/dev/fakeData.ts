@@ -46,6 +46,7 @@ export const DATA_INFO: DataInfo = {
   logDir: "/data/logs",
   databaseBytes: 4096,
   copies: [],
+  copiesError: null,
 };
 /** The updater of a build with no public key (docs/design-updater.md, section 3). */
 export const UPDATE_STATUS: UpdateStatus = {
