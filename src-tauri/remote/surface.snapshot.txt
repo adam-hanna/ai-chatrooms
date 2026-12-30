@@ -165,7 +165,7 @@ command.describe_session phone read confirm=never
 command.describe_session.args provider:ProviderId sessionId:SessionId
 command.dismiss_update_result desktop_only change confirm=never
 command.edit_member phone change confirm=when
-command.edit_member.args memberId:MemberId settings:AgentSettings
+command.edit_member.args expectedPreset:PermissionPreset memberId:MemberId settings:AgentSettings
 command.export_room desktop_only read confirm=never
 command.get_agent phone read confirm=never
 command.get_agent.args memberId:MemberId
@@ -240,7 +240,7 @@ command.send_open_part phone read confirm=never
 command.send_open_part.args memberId:MemberId
 command.send_test_notification desktop_only read confirm=never
 command.set_agent_defaults phone change confirm=when
-command.set_agent_defaults.args defaults:AgentDefaults
+command.set_agent_defaults.args defaults:AgentDefaults expectedPreset:PermissionPreset
 command.set_api_key_fallback phone change confirm=when
 command.set_api_key_fallback.args on:bool provider:ProviderId
 command.set_moderator phone change confirm=never
