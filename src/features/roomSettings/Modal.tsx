@@ -15,19 +15,109 @@
 //
 // M5 (docs/design-m5.md, section 15.2): the agent dialog uses it too, with
 // its own class for a wider box.
+//
+// The phone form (docs/design-phone.md, section 14.2, "Dialogs"; phone issue
+// 3.2): the same dialog is a sheet from the bottom, with the same buttons and
+// the same focus rules. It needs no prop: `platform.form` decides, and
+// `Modal.phone.css` has the layout. The back gesture of the phone closes the
+// top dialog as Escape does (`onClose`, not while `busy`). The stack of the
+// back gesture comes through `BackLayersContext`; the phone build gives it
+// (`src/phone/boot.tsx`, `src/phone/nav.ts`).
 
 import {
+  createContext,
   type FocusEvent,
   type JSX,
   type KeyboardEvent,
   type ReactNode,
   type RefObject,
+  useContext,
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
 } from "react";
 import { createPortal } from "react-dom";
+import { platform } from "../../core/platform";
+import "./Modal.phone.css";
+
+/**
+ * The layers that the back gesture of the phone closes, the top one first
+ * (docs/design-phone.md, section 14.1). `push` adds a layer and returns the
+ * function that removes it. The close function of a layer gives `false` when
+ * the layer stays open (a dialog that is busy).
+ */
+export type BackLayers = {
+  push(close: () => boolean | undefined): () => void;
+};
+
+/** The back stack of the phone build, or `null` (the desktop, and most tests). */
+export const BackLayersContext = createContext<BackLayers | null>(null);
+
+/**
+ * Makes a page or a dialog one layer of the back stack while `open`. The back
+ * gesture then calls `close`. With no stack (the desktop) it does nothing.
+ *
+ * The rules of a layer (docs/design-phone.md, section 14.1):
+ *
+ * - When `close` gives `true` (or nothing), the layer must really close: the
+ *   stack removed it, so a layer that stays open has no layer, and the next
+ *   gesture closes the layer under it.
+ * - A layer with a write in flight gives `false`: it stays open, with its
+ *   history entry. A dialog uses `busy`, a page `usePageBusy`.
+ * - Back never traps the user. A page refuses Back only while a write with
+ *   a time limit runs, and then shows why. A page whose write has no time
+ *   limit leaves at once and stays mounted until the write ends.
+ * - React runs the effects of a child before the effects of its parent. So
+ *   the layer of a page comes before the content of the page in the tree (a
+ *   sibling before it, not a parent of it). Else a dialog that mounts with
+ *   the page is under the page in the stack.
+ */
+export function useBackLayer(open: boolean, close: () => boolean | undefined): void {
+  const layers = useContext(BackLayersContext);
+  const latest = useRef(close);
+  latest.current = close;
+  useEffect(() => {
+    if (!open || layers === null) return;
+    return layers.push(() => latest.current());
+  }, [open, layers]);
+}
+
+/**
+ * The guard of one page of the phone: `hold(reason)` says that a write runs,
+ * and the function that it gives says that the write ended. The shell
+ * decides what Back does on a page with a write in flight
+ * (docs/design-phone.md, section 14.1):
+ *
+ * - The write has a time limit (a send of the composer: 30 s). The page
+ *   refuses to close until the write ends, and the shell shows `reason`
+ *   after each refused Back.
+ * - The write has no time limit (an answer to an approval request). The page
+ *   leaves at once, and stays mounted, not visible, until the write ends.
+ *   So its state stays (no second answer), and the shell shows a failure
+ *   that comes while the page does not show.
+ */
+export type PageGuard = { hold(reason: string): () => void };
+
+/** The guard of the page that holds a component, or `null` (the desktop, a dialog test). */
+export const PageGuardContext = createContext<PageGuard | null>(null);
+
+/**
+ * Says to the page of the phone that holds this component that a write runs
+ * while `busy` (`PageGuard`). `reason` is the short text that the shell
+ * shows when the page refuses Back, for example "Sending the message…".
+ * With no page (the desktop) it does nothing.
+ */
+export function usePageBusy(busy: boolean, reason: string): void {
+  const guard = useContext(PageGuardContext);
+  useEffect(() => {
+    if (!busy || guard === null) return;
+    return guard.hold(reason);
+  }, [busy, guard, reason]);
+}
+
+/** The class of the box of a dialog in the phone form: a sheet from the bottom. */
+export const SHEET_CLASS = "room-actions-sheet";
 
 export type ModalProps = {
   /** The ID of the title element. */
@@ -50,6 +140,11 @@ export type ModalProps = {
    * agent dialog of docs/design-m5.md, section 15.2: `agentForm/agentDialog.css`).
    */
   className?: string | undefined;
+  /**
+   * Closes the dialog: Escape, and the back gesture of the phone. It must
+   * really close it (the rule of `useBackLayer`): the stack removed its
+   * layer already.
+   */
   onClose: () => void;
   children: ReactNode;
 };
@@ -87,6 +182,13 @@ export function Modal(props: ModalProps): JSX.Element {
   const focusTarget = props.initialFocus;
   const returnFocus = useRef(props.returnFocus);
   returnFocus.current = props.returnFocus;
+  const phone = platform.form === "phone";
+  // The back gesture of the phone: as Escape.
+  useBackLayer(phone, () => {
+    if (props.busy) return false;
+    props.onClose();
+    return true;
+  });
   // The host of the portal: one element on the body for each open dialog.
   const [host] = useState(() => document.createElement("div"));
 
@@ -173,11 +275,9 @@ export function Modal(props: ModalProps): JSX.Element {
     >
       <div
         ref={box}
-        className={
-          props.className === undefined
-            ? "room-actions-dialog"
-            : `room-actions-dialog ${props.className}`
-        }
+        className={["room-actions-dialog", phone ? SHEET_CLASS : null, props.className ?? null]
+          .filter((name) => name !== null)
+          .join(" ")}
         role="dialog"
         aria-modal="true"
         aria-labelledby={props.titleId}

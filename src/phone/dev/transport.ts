@@ -15,12 +15,17 @@ import {
   AGENT_DEFAULTS,
   DATA_INFO,
   INFO,
+  LONG_RESULT,
   NOTIFICATION_SETTINGS,
   PROVIDER_SETTINGS,
+  SAMPLE_APPROVALS,
   SAMPLE_MEMBERS,
   SAMPLE_MESSAGES,
   SAMPLE_PROVIDERS,
   SAMPLE_ROOM,
+  SECOND_ROOM,
+  SECOND_ROOM_ID,
+  sampleTurns,
   UPDATE_STATUS,
 } from "./fakeData";
 
@@ -91,22 +96,34 @@ const ANSWERS: { [Name in CommandName]?: (args: InvokeArgs) => unknown } = {
     settings: [],
     instructions: [],
   }),
-  get_room: () => ({ room, members: SAMPLE_MEMBERS }),
+  get_room: (args) =>
+    args.roomId === SECOND_ROOM_ID
+      ? {
+          room: SECOND_ROOM,
+          members: SAMPLE_MEMBERS.map((member) => ({ ...member, roomId: SECOND_ROOM_ID })),
+        }
+      : { room, members: SAMPLE_MEMBERS },
   get_room_defaults: () => SAMPLE_ROOM.settings,
   get_update_status: () => UPDATE_STATUS,
-  list_approvals: () => [],
+  list_approvals: () => SAMPLE_APPROVALS,
   list_approval_rules: () => [],
   list_providers: () => SAMPLE_PROVIDERS,
-  list_rooms: () => [room],
+  list_rooms: () => [room, SECOND_ROOM],
   list_templates: () => [],
   mark_room_read: () => null,
   post_message: post,
   read_messages: (args) => {
+    if (args.roomId === SECOND_ROOM_ID) return [];
     const after = typeof args.afterSeq === "number" ? args.afterSeq : 0;
     return messages.filter((message) => message.seq > after);
   },
   read_room_events: () => [],
-  read_transcript: () => [],
+  // Phone issue 3.2: two turns of `builder`, with the preview that the call asks for.
+  read_transcript: (args) =>
+    args.memberId === "builder" && args.beforeTurnId === null
+      ? sampleTurns(typeof args.resultPreviewBytes === "number" ? args.resultPreviewBytes : 16_384)
+      : [],
+  read_turn_row: () => ({ idx: 1, kind: "tool_result", payload: JSON.stringify(LONG_RESULT) }),
 };
 
 export const transport: Transport = {
