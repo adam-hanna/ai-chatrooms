@@ -4,7 +4,6 @@
 // Tauri reads the arguments of a command by their camelCase names: the Rust
 // argument `room_id` is `roomId` here.
 
-import { type InvokeArgs, invoke } from "@tauri-apps/api/core";
 import type { AgentDefaults } from "../bindings/AgentDefaults";
 import type { AgentHeader } from "../bindings/AgentHeader";
 import type { AgentSettings } from "../bindings/AgentSettings";
@@ -51,6 +50,7 @@ import type { TurnId } from "../bindings/TurnId";
 import type { UpdateStatus } from "../bindings/UpdateStatus";
 import type { WorktreeStatus } from "../bindings/WorktreeStatus";
 import { toCoreError } from "./errors";
+import { type InvokeArgs, transport } from "./transport";
 
 /**
  * The names of the Tauri commands. Keep them equal to src-tauri/src/command_list.rs.
@@ -137,7 +137,7 @@ type CommandName = (typeof COMMANDS)[keyof typeof COMMANDS];
 /** Calls a Tauri command. Rejects with a `CoreError`. */
 async function call<T>(command: CommandName, args?: InvokeArgs): Promise<T> {
   try {
-    return await invoke<T>(command, args);
+    return await transport.call<T>(command, args ?? {});
   } catch (reason: unknown) {
     throw toCoreError(reason);
   }

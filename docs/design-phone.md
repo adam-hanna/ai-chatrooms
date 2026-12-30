@@ -164,6 +164,16 @@ The phone build exchanges four modules by name in the Vite configuration, and a 
 
 **The data source (issue 0.1).** `pnpm bindings` also writes `src/bindings/RemoteSurface.json`: the JSON of `aichatrooms_remote::view::surface_view()` (type `SurfaceView`), one command on each line. The test `export_bindings_remote_surface_json` of the crate writes it in the same run as the `.ts` files, so `bindings:check` in CI fails when it differs from the Rust table. Issue 0.3 imports this file in `src/core/platform.ts` (it owns `tsconfig*.json`, and turns on `resolveJsonModule` for it). No command returns the table, and the phone build in a browser needs no core for it.
 
+**Built in issue 0.3.**
+
+- `src/core/transport.ts` exports `transport: Transport`, and the types `Transport`, `InvokeArgs` (`Record<string, unknown>`) and `UnlistenFn` (`() => void`). `commands.ts`, `events.ts` and `features/agentView/api.ts` use only it. `src/core/transport.test.ts` fails on the text `@tauri-apps/` in each other file of `src/` that is not a test; the phone transport is the second allowed file.
+- `src/core/platform.ts` exports `platform: Platform` (`form`, `surface`, `canRun(command)`) and `SURFACE`. The desktop runs each command. The phone gives `canRun` true only for a command with `phone: true` in `RemoteSurface.json`. `src/main.tsx` writes `platform.form` to `data-form` on `<html>`, so each build sets its own form. `src/boot.tsx` exports `Boot`, and `src/features/remote/entry.tsx` exports `RemoteSettingsGroup` (empty until issues 2.2 and 4.1).
+- The list of exchanged modules is in `src/phone/modules.ts`, and `vite.config.ts` reads it. The file imports nothing, so the Node configuration and the tests read the same list. A phone module has the path of its desktop module under `src/phone/` (`src/phone/core/transport.ts`, `src/phone/boot.tsx`, ...), and exports the same names. `src/phone/modules.test.ts` checks this, and fails for a file of `src/phone/` that has the path of a desktop module that the list does not name.
+- Vite modes: `phone` (`pnpm build:phone`, output in `mobile/dist/`, which git ignores) and `phone-browser` (`pnpm dev:phone`). The mode `phone-browser` also takes `src/phone/dev/transport.ts` in place of the transport: a fake core that answers from the invented data of `src/phone/dev/fakeData.ts`. The tests of the UI (`src/state/fakeCore.ts`) take their default values from the same file.
+- The phone transport calls `invoke("remote_call", { command, args })`, and listens with Tauri for each event under its desktop name. Issue 3.1 gives each event of the computer to the webview with the same name and the same payload, or changes this file and this text.
+- The desktop build holds no code of `src/phone/`: a plugin in `vite.config.ts` reads the module IDs of each chunk of the output (also of the worker) and fails the build when one is in `src/phone/`. `pnpm build`, `pnpm bundle` and CI run it.
+- A rule of a `*.phone.css` file starts with `[data-form="phone"]` (section 14.1). `src/phone/phoneCss.test.ts` reads each such file and also refuses each at-rule other than `@media`, `@supports`, `@container` and `@layer`.
+
 ## 5. The surface: a decision for each command and each event
 
 ### 5.1 The contract
