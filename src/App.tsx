@@ -51,7 +51,7 @@ export function App(props: {
   const update = platform.canRun(COMMANDS.getUpdateStatus) ? (state.update ?? null) : null;
   const updateCalls = props.updateApi ?? updateApi;
   const updateDialog = useUpdateDialog(update);
-  const updateFacts = useMemo(() => currentFacts(appName ?? ""), [appName]);
+  const updateFacts = useMemo(() => currentFacts(update, appName ?? ""), [update, appName]);
   const roomId = state.activeRoomId;
   const calls = useMemo(
     () => (roomId === null ? null : roomCalls(actions, roomId)),
@@ -136,8 +136,9 @@ export function App(props: {
               onSelect={actions.selectRoom}
               onNewRoom={() => openWizard("room")}
               onTemplates={() => openWizard("templates")}
-              footer={<UpdateSidebarLine status={update} onOpen={updateDialog.show} />}
             />
+            {/* Outside the list of rooms, so that it stays in view (section 9.1). */}
+            <UpdateSidebarLine status={update} onOpen={updateDialog.show} />
           </div>
         )}
         <main className="app-main">{renderMain()}</main>

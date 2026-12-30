@@ -96,8 +96,10 @@ import type { SessionOption } from "../bindings/SessionOption";
 import type { TemplateSummary } from "../bindings/TemplateSummary";
 import type { UpdateStatus } from "../bindings/UpdateStatus";
 import type { WorktreeStatus } from "../bindings/WorktreeStatus";
+import { COMMANDS } from "../core/commands";
 import { CoreError, toCoreError } from "../core/errors";
 import type { CoreEvent } from "../core/events";
+import { platform } from "../core/platform";
 import type { WizardApi } from "../features/wizard/api";
 import { EventGate } from "./gate";
 import {
@@ -759,6 +761,11 @@ export function createCoreController(
    * gives the state.
    */
   async function readUpdateStatus(): Promise<void> {
+    // Each update command is desktop only (section 4.2): the phone never
+    // sends it, at the start, at a resync or at a reload.
+    if (!platform.canRun(COMMANDS.getUpdateStatus)) {
+      return;
+    }
     const seen = updateEvents;
     try {
       const status = await api.getUpdateStatus();

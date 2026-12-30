@@ -7,6 +7,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import type { UpdatePhase } from "../../bindings/UpdatePhase";
 import type { UpdateStatus } from "../../bindings/UpdateStatus";
 import { CoreError } from "../../core/errors";
+import { deferred } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import type { UpdateApi } from "./api";
 import { UpdateCover, UpdateResultLine, UpdateSidebarLine, useUpdateDialog } from "./UpdateParts";
@@ -119,6 +120,32 @@ describe("the open rule of the dialog", () => {
     expect(result.current.open).toBe(false);
   });
 
+  test("a download that fails or ends with a reason to open the page opens the dialog", () => {
+    for (const end of [
+      { error: "the signature does not match" },
+      {
+        offer: {
+          ...OFFER,
+          action: { kind: "open_page" as const, reason: "shared_place" as const },
+        },
+      },
+    ]) {
+      const { result, rerender } = renderHook(({ value }) => useUpdateDialog(value), {
+        initialProps: { value: status({ phase: { kind: "downloading", done: 1, total: 2 } }) },
+      });
+      rerender({ value: status({ phase: { kind: "idle" }, ...end }) });
+      expect(result.current.open).toBe(true);
+    }
+  });
+
+  test("a cancel of the download (no error) does not open the dialog", () => {
+    const { result, rerender } = renderHook(({ value }) => useUpdateDialog(value), {
+      initialProps: { value: status({ phase: { kind: "downloading", done: 1, total: 2 } }) },
+    });
+    rerender({ value: status({ phase: { kind: "idle" } }) });
+    expect(result.current.open).toBe(false);
+  });
+
   test("show opens it and keeps the opener for the focus", () => {
     const { result } = hook({ kind: "idle" });
     const button = document.createElement("button");
@@ -164,6 +191,42 @@ describe("the line after a restart", () => {
     expect(api.startUpdate).toHaveBeenCalledTimes(1);
     expect(onOpen).toHaveBeenCalledTimes(1);
     expect(api.checkForUpdate).not.toHaveBeenCalled();
+  });
+
+  test("a refused Try again shows its error, and the line stays", async () => {
+    const api = fakeApi();
+    api.checkForUpdate.mockRejectedValueOnce(new CoreError("unavailable", "Updates are off."));
+    render(
+      <UpdateResultLine
+        status={status({
+          offer: null,
+          lastInstall: { kind: "failed", from: "0.2.0", to: "0.3.0", text: "no" },
+        })}
+        api={api}
+        onOpen={vi.fn()}
+      />,
+    );
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Try again" })));
+    expect(api.dismissUpdateResult).not.toHaveBeenCalled();
+    expect(screen.getByText("Updates are off.")).toBeTruthy();
+  });
+
+  test("a second click waits for the first", async () => {
+    const api = fakeApi();
+    const call = deferred<void>();
+    api.dismissUpdateResult.mockReturnValueOnce(call.promise);
+    render(
+      <UpdateResultLine
+        status={status({ lastInstall: { kind: "updated", from: "0.2.0", to: "0.3.0" } })}
+        api={api}
+        onOpen={vi.fn()}
+      />,
+    );
+    const close = screen.getByRole("button", { name: "Close" });
+    fireEvent.click(close);
+    fireEvent.click(close);
+    expect(api.dismissUpdateResult).toHaveBeenCalledTimes(1);
+    await settle(() => call.resolve());
   });
 
   test("Try again with no offer yet checks first", async () => {
@@ -213,10 +276,12 @@ describe("the page of Installing and Broken", () => {
     render(
       <UpdateCover
         status={status({
+          // `previousApp` is the field of U5 (#579).
           phase: {
             kind: "broken",
-            text: "the update failed, and the app could not be put back; the earlier app is at /Applications/Test App.app",
-          },
+            text: "for the log",
+            previousApp: "/Applications/Test App.app",
+          } as UpdatePhase,
         })}
         api={api}
       />,
@@ -225,8 +290,30 @@ describe("the page of Installing and Broken", () => {
       "The update failed, and the app could not be put back. Your data is safe. The earlier app is at /Applications/Test App.app.",
     );
     expect(screen.getByText("/Applications/Test App.app").tagName).toBe("BDI");
+    // How to leave the page: the core stopped.
+    expect(
+      screen.getByText("Quit the app. Then install the new version from the release page."),
+    ).toBeTruthy();
+    expect(screen.queryByText("for the log")).toBeNull();
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Open release page" })));
     expect(api.openReleasePage).toHaveBeenCalledTimes(1);
+  });
+
+  test("Broken: a second click waits for the first, and an error shows", async () => {
+    const api = fakeApi();
+    const call = deferred<void>();
+    api.openReleasePage.mockReturnValueOnce(call.promise);
+    render(<UpdateCover status={status({ phase: { kind: "broken", text: "x" } })} api={api} />);
+    // With no previousApp, the sentence of the path is left out.
+    expect(screen.getByRole("alert").textContent).toBe(
+      "The update failed, and the app could not be put back. Your data is safe.",
+    );
+    const open = screen.getByRole("button", { name: "Open release page" });
+    fireEvent.click(open);
+    fireEvent.click(open);
+    expect(api.openReleasePage).toHaveBeenCalledTimes(1);
+    await settle(() => call.reject(new CoreError("internal", "No browser.")));
+    expect(screen.getByText("The release page did not open: No browser.")).toBeTruthy();
   });
 
   test("another phase shows no page", () => {

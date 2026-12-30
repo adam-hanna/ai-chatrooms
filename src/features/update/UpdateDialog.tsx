@@ -12,9 +12,8 @@ import { Modal } from "../roomSettings/Modal";
 import type { UpdateApi } from "./api";
 import type { UpdateFacts } from "./facts";
 import {
-  type DialogView,
   dialogView,
-  type UpdateButton,
+  firstFocus,
   type UpdateButtonAction,
   type UpdateLine,
   WAITS_FOR_APPROVAL,
@@ -32,25 +31,13 @@ export type UpdateDialogProps = {
 };
 
 /** The buttons that close the dialog after their call succeeds. */
-const CLOSE_AFTER: ReadonlySet<UpdateButtonAction> = new Set(["skip", "cancel"]);
-
-/**
- * The button that takes the focus: the first button of the row (in bold in
- * section 9.2), else Close or Later. So Enter never restarts the app or
- * cancels a step when the row has no first button.
- */
-function focusTarget(view: DialogView): UpdateButton | undefined {
-  return (
-    view.buttons.find((item) => item.primary) ??
-    view.buttons.find((item) => item.action === "close" || item.action === "later") ??
-    view.buttons[0]
-  );
-}
+const CLOSE_AFTER: ReadonlySet<UpdateButtonAction> = new Set(["skip", "cancel", "dismiss"]);
 
 export function UpdateDialog(props: UpdateDialogProps): JSX.Element | null {
   const id = useId();
   const content = useRef<HTMLDivElement>(null);
-  const initial = useRef<HTMLButtonElement>(null);
+  /** The control with the first focus: a safe button, or the title (`firstFocus`). */
+  const initial = useRef<HTMLElement>(null);
   const [running, setRunning] = useState<UpdateButtonAction | null>(null);
   const [error, setError] = useState<CoreError | null>(null);
   const view = dialogView(props.status, props.facts);
@@ -71,7 +58,7 @@ export function UpdateDialog(props: UpdateDialogProps): JSX.Element | null {
     // `Installing` and `Broken` show a page that covers the window.
     return null;
   }
-  const target = focusTarget(view);
+  const target = firstFocus(view);
 
   async function act(action: UpdateButtonAction): Promise<void> {
     if (running !== null) return;
@@ -111,6 +98,8 @@ export function UpdateDialog(props: UpdateDialogProps): JSX.Element | null {
         return api.confirmUpdate("now");
       case "restart_when_idle":
         return api.confirmUpdate("when_idle");
+      case "dismiss":
+        return api.dismissUpdateResult();
       case "later":
       case "close":
         return Promise.resolve();
@@ -128,7 +117,13 @@ export function UpdateDialog(props: UpdateDialogProps): JSX.Element | null {
       onClose={props.onClose}
     >
       <div ref={content} className="update-dialog-content" data-row={view.row}>
-        <h2 id={`${id}-title`}>{view.title}</h2>
+        <h2
+          id={`${id}-title`}
+          ref={target === null ? (initial as RefObject<HTMLHeadingElement | null>) : undefined}
+          tabIndex={-1}
+        >
+          {view.title}
+        </h2>
         {view.date !== null && <p className="muted">{view.date}</p>}
         <div id={`${id}-text`} className="update-lines">
           {view.lines.map((line) => (
@@ -167,7 +162,7 @@ export function UpdateDialog(props: UpdateDialogProps): JSX.Element | null {
           {view.buttons.map((item) => (
             <button
               key={item.action}
-              ref={item === target ? initial : undefined}
+              ref={item === target ? (initial as RefObject<HTMLButtonElement | null>) : undefined}
               type="button"
               className={item.primary ? "primary" : undefined}
               aria-disabled={running !== null}

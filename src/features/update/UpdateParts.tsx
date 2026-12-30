@@ -15,7 +15,9 @@ import "./update.css";
 /**
  * The open state of the dialog. The app opens no dialog by itself, except at
  * the end of a download that the user started (section 9.1): the step from
- * `Downloading` to `Confirm` opens it. A status that the UI reads first in
+ * `Downloading` to `Confirm` opens it, and so does the step back to `Idle`
+ * with an error or with a reason to open the release page. A cancel (no
+ * error) does not open it. A status that the UI reads first in
  * `Confirm` (a new window) does not open it; the sidebar line does.
  */
 export function useUpdateDialog(status: UpdateStatus | null): {
@@ -28,15 +30,20 @@ export function useUpdateDialog(status: UpdateStatus | null): {
   const [open, setOpen] = useState(false);
   const opener = useRef<HTMLElement | null>(null);
   const kind = status?.phase.kind ?? null;
+  // A download that ends with an error or with a reason to open the release
+  // page (rows 4 and 6 of section 7) is also an end of the download.
+  const endsBadly =
+    (kind === "idle" || kind === "checking") &&
+    (status?.error != null || status?.offer?.action.kind === "open_page");
   const previous = useRef(kind);
   useEffect(() => {
-    if (previous.current === "downloading" && kind === "confirm") {
+    if (previous.current === "downloading" && (kind === "confirm" || endsBadly)) {
       // The focus goes back to the element that had it, as for each dialog.
       opener.current = null;
       setOpen(true);
     }
     previous.current = kind;
-  }, [kind]);
+  }, [kind, endsBadly]);
   const show = useCallback((from: HTMLElement | null) => {
     opener.current = from;
     setOpen(true);
@@ -53,13 +60,15 @@ export function UpdateSidebarLine(props: {
   const text = sidebarText(props.status);
   if (text === null) return null;
   return (
-    <button
-      type="button"
-      className="update-sidebar-line"
-      onClick={(event) => props.onOpen(event.currentTarget)}
-    >
-      {text}
-    </button>
+    <div className="update-sidebar-dock">
+      <button
+        type="button"
+        className="update-sidebar-line"
+        onClick={(event) => props.onOpen(event.currentTarget)}
+      >
+        {text}
+      </button>
+    </div>
   );
 }
 
@@ -93,18 +102,19 @@ export function UpdateResultLine(props: {
   }
 
   /**
-   * "Try again": the line goes, then a download of the offer when the core
-   * has one that the app can install, else a check (no offer is known after
-   * a restart until the first check).
+   * "Try again": a download of the offer when the core has one that the app
+   * can install, else a check (no offer is known after a restart until the
+   * first check). The line goes only after that step started, so that a
+   * refusal shows on the line.
    */
   async function tryAgain(): Promise<void> {
-    await props.api.dismissUpdateResult();
     if (status?.offer?.action.kind === "install") {
       await props.api.startUpdate();
       props.onOpen(null);
     } else {
       await props.api.checkForUpdate();
     }
+    await props.api.dismissUpdateResult();
   }
 
   return (
@@ -145,6 +155,7 @@ export function UpdateCover(props: {
   const id = useId();
   const heading = useRef<HTMLHeadingElement>(null);
   const [error, setError] = useState<CoreError | null>(null);
+  const [opening, setOpening] = useState(false);
   const view = coverView(props.status);
   const kind = view?.kind ?? null;
 
@@ -155,11 +166,15 @@ export function UpdateCover(props: {
   if (view === null) return null;
 
   async function openPage(): Promise<void> {
+    if (opening) return;
+    setOpening(true);
     setError(null);
     try {
       await props.api.openReleasePage();
     } catch (reason: unknown) {
       setError(toCoreError(reason));
+    } finally {
+      setOpening(false);
     }
   }
 
@@ -181,8 +196,13 @@ export function UpdateCover(props: {
               {view.text}
               {view.path !== null && <> {earlierAppTextParts(view.path)}</>}
             </p>
-            {view.detail !== null && <p className="update-path">{view.detail}</p>}
-            <button type="button" className="primary" onClick={() => void openPage()}>
+            <p>{view.quit}</p>
+            <button
+              type="button"
+              className="primary"
+              aria-disabled={opening}
+              onClick={() => void openPage()}
+            >
               Open release page
             </button>
             {error !== null && (

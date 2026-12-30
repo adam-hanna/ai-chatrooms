@@ -24,7 +24,6 @@ afterEach(() => {
 const FACTS: UpdateFacts = {
   system: "linux",
   appName: "Test App",
-  appPath: null,
   remoteOn: false,
   adHocSignature: false,
 };
@@ -125,7 +124,8 @@ describe("the offer", () => {
     expect(notes.textContent).toBe(OFFER.notes);
     expect(notes.querySelector("a, strong, b")).toBeNull();
     expect(labels()).toEqual(["Update and restart", "Release page", "Skip this version", "Close"]);
-    expect(document.activeElement).toBe(button("Update and restart"));
+    // The first button downloads: the first focus goes to Close (section 9.2).
+    expect(document.activeElement).toBe(button("Close"));
     expect(button("Update and restart").className).toBe("primary");
   });
 
@@ -152,8 +152,14 @@ describe("the offer", () => {
 
   test("a place that the app cannot change: Open release page only", async () => {
     const { api } = show(
-      status({ offer: { ...OFFER, action: { kind: "open_page", reason: "shared_place" } } }),
-      { ...FACTS, appPath: "/opt/shared/test.AppImage" },
+      status({
+        // `path` is the field of U5 (#579).
+        offer: {
+          ...OFFER,
+          action: { kind: "open_page", reason: "shared_place" },
+          path: "/opt/shared/test.AppImage",
+        } as UpdateOffer,
+      }),
     );
     expect(labels()).toEqual(["Open release page", "Close"]);
     expect(within(dialog()).getByText(/^Other accounts on this computer/)).toBeTruthy();
@@ -179,7 +185,10 @@ describe("after the download", () => {
   test("agents work: Restart when they finish, Restart now and Cancel each send their answer", async () => {
     const { api, rerender } = show(status({ phase: { kind: "confirm", working: WORKING } }));
     expect(labels()).toEqual(["Restart when they finish", "Restart now", "Cancel"]);
-    expect(document.activeElement).toBe(button("Restart when they finish"));
+    // No Later and no Close: the title has the first focus, not a restart button.
+    expect(document.activeElement).toBe(
+      within(dialog()).getByRole("heading", { name: "Version 0.3.0" }),
+    );
     expect(within(dialog()).getByText("billing").tagName).toBe("BDI");
     await settle(() => fireEvent.click(button("Restart when they finish")));
     expect(api.confirmUpdate).toHaveBeenLastCalledWith("when_idle");
@@ -191,10 +200,10 @@ describe("after the download", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  test("no agent works: Restart now in focus, Later closes with no call", async () => {
+  test("no agent works: Later in focus, and Later closes with no call", async () => {
     const { api } = show(status({ phase: { kind: "confirm", working: [] } }));
     expect(labels()).toEqual(["Restart now", "Later"]);
-    expect(document.activeElement).toBe(button("Restart now"));
+    expect(document.activeElement).toBe(button("Later"));
     await settle(() => fireEvent.click(button("Later")));
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(api.confirmUpdate).not.toHaveBeenCalled();
@@ -204,6 +213,7 @@ describe("after the download", () => {
   test("remote access on: no Restart when they finish", () => {
     show(status({ phase: { kind: "confirm", working: WORKING } }), { ...FACTS, remoteOn: true });
     expect(labels()).toEqual(["Restart now", "Later"]);
+    expect(document.activeElement).toBe(button("Later"));
     expect(within(dialog()).getByText(/^Remote access is on\./)).toBeTruthy();
   });
 
@@ -229,8 +239,25 @@ describe("after the download", () => {
   test("the error: Try again starts the download again", async () => {
     const { api } = show(status({ error: "the download stopped" }));
     expect(within(dialog()).getByText(/^The update failed: the download stopped\./)).toBeTruthy();
+    expect(document.activeElement).toBe(button("Close"));
     await settle(() => fireEvent.click(button("Try again")));
     expect(api.startUpdate).toHaveBeenCalledTimes(1);
+  });
+
+  test("the error: Close removes the error in the core, then closes", async () => {
+    const { api } = show(status({ error: "the download stopped" }));
+    await settle(() => fireEvent.click(button("Close")));
+    expect(api.dismissUpdateResult).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  test("the error of a call goes when the row changes", async () => {
+    const { api, rerender } = show(status({ phase: { kind: "confirm", working: [] } }));
+    api.confirmUpdate.mockRejectedValueOnce(new CoreError("invalid", "Not now."));
+    await settle(() => fireEvent.click(button("Restart now")));
+    expect(within(dialog()).getByRole("alert")).toBeTruthy();
+    rerender(status({ phase: { kind: "waiting", working: WORKING } }));
+    expect(within(dialog()).queryByRole("alert")).toBeNull();
   });
 
   test("Installing and Broken show no dialog (the page covers the window)", () => {
@@ -248,7 +275,7 @@ describe("keyboard and focus", () => {
     const opener = screen.getByRole("button", { name: "Version 0.3.0 is available" });
     act(() => opener.focus());
     fireEvent.click(opener);
-    expect(document.activeElement).toBe(button("Update and restart"));
+    expect(document.activeElement).toBe(button("Close"));
     fireEvent.keyDown(dialog(), { key: "Escape" });
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(document.activeElement).toBe(opener);

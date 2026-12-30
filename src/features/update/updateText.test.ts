@@ -7,12 +7,12 @@ import type { OpenPageReason } from "../../bindings/OpenPageReason";
 import type { UpdateOffer } from "../../bindings/UpdateOffer";
 import type { UpdateStatus } from "../../bindings/UpdateStatus";
 import type { WorkingMember } from "../../bindings/WorkingMember";
-import { systemOf, type UpdateFacts } from "./facts";
+import { guessSystem, systemOf, type UpdateFacts } from "./facts";
 import {
-  brokenPath,
   coverView,
   type DialogView,
   dialogView,
+  firstFocus,
   lastCheckText,
   minorChanges,
   progressText,
@@ -24,7 +24,6 @@ import {
 const LINUX: UpdateFacts = {
   system: "linux",
   appName: "Test App",
-  appPath: null,
   remoteOn: false,
   adHocSignature: false,
 };
@@ -52,8 +51,10 @@ function status(change: Partial<UpdateStatus> = {}): UpdateStatus {
   };
 }
 
-function openPage(reason: OpenPageReason): UpdateStatus {
-  return status({ offer: { ...OFFER, action: { kind: "open_page", reason } } });
+function openPage(reason: OpenPageReason, path: string | null = null): UpdateStatus {
+  // `path` is the field of U5 (#579); the stand-in type of facts.ts reads it.
+  const offer = { ...OFFER, action: { kind: "open_page" as const, reason }, path };
+  return status({ offer });
 }
 
 const WORKING: WorkingMember[] = [
@@ -137,8 +138,8 @@ describe("the rows of section 9.2", () => {
   });
 
   test("Offer, NoWriteAccess: the path, and on macOS one more line", () => {
-    const facts = { ...MAC, appPath: "/Volumes/Apps/Test App.app" };
-    expect(texts(view(openPage("no_write_access"), facts))).toEqual([
+    const offer = openPage("no_write_access", "/Volumes/Apps/Test App.app");
+    expect(texts(view(offer, MAC))).toEqual([
       "The app cannot change its own files in this place.",
       "path:/Volumes/Apps/Test App.app",
       "macOS does not let the app update itself here.",
@@ -150,8 +151,7 @@ describe("the rows of section 9.2", () => {
   });
 
   test("Offer, SharedPlace: the text and the path", () => {
-    const facts = { ...LINUX, appPath: "/opt/shared/test-app.AppImage" };
-    const result = view(openPage("shared_place"), facts);
+    const result = view(openPage("shared_place", "/opt/shared/test-app.AppImage"));
     expect(result.row).toBe("offer_shared_place");
     expect(texts(result)).toEqual([
       "Other accounts on this computer can change the app in this place, so it does not update itself here. Move it to a folder that only you can change, or download the new version.",
@@ -161,8 +161,8 @@ describe("the rows of section 9.2", () => {
   });
 
   test("Offer, AppImageMissing: the path, then the text", () => {
-    const facts = { ...LINUX, appPath: "/home/someone/Apps/test.AppImage" };
-    expect(texts(view(openPage("app_image_missing"), facts))).toEqual([
+    const offer = openPage("app_image_missing", "/home/someone/Apps/test.AppImage");
+    expect(texts(view(offer))).toEqual([
       "path:/home/someone/Apps/test.AppImage",
       "Download the new version and replace this file.",
     ]);
@@ -172,12 +172,23 @@ describe("the rows of section 9.2", () => {
     ]);
   });
 
-  test("Offer, UnknownPackage: the proposed text", () => {
+  test("Offer, UnknownPackage", () => {
     const result = view(openPage("unknown_package"));
     expect(texts(result)).toEqual([
-      "The app cannot tell how it was installed, so it does not update itself. Download the new version from the release page.",
+      "The app does not know how it was installed, so it does not update itself. Download the new version from the release page.",
     ]);
-    expect(buttons(result)).toEqual(["**Open release page**", "Skip this version", "Close"]);
+    expect(buttons(result)).toEqual(["**Open release page**", "Close"]);
+  });
+
+  test("Offer with the switch off: no button that downloads, and the text of the switch", () => {
+    const result = view(status({ autoCheck: false }));
+    expect(texts(result)).toEqual([
+      "Updates are off. Turn on “Check for updates” in the settings to update the app here.",
+    ]);
+    expect(buttons(result)).toEqual(["Release page", "Skip this version", "Close"]);
+    const error = view(status({ autoCheck: false, error: "no" }));
+    expect(buttons(error)).toEqual(["Release page", "Close"]);
+    expect(texts(error)[1]).toMatch(/^Updates are off\./);
   });
 
   test("each reason has its own text", () => {
@@ -231,7 +242,7 @@ describe("the rows of section 9.2", () => {
     expect(idle.row).toBe("confirm_remote");
     expect(texts(idle)).toEqual([
       "The update is ready. The app restarts to install it.",
-      "Remote access is on. After the restart, macOS can ask a question here, and the phone waits until someone answers it.",
+      "Remote access is on. After the restart, this computer can show a question, and the phone waits until someone answers it.",
     ]);
     expect(buttons(idle)).toEqual(["**Restart now**", "Later"]);
     const working = view(status({ phase: { kind: "confirm", working: WORKING } }), remote);
@@ -240,7 +251,7 @@ describe("the rows of section 9.2", () => {
       "impl in billing",
       "rev in docs",
       "If you restart now, their replies in progress are lost. The agents start this work again after the restart, and can do a part of it two times.",
-      "Remote access is on. After the restart, macOS can ask a question here, and the phone waits until someone answers it.",
+      "Remote access is on. After the restart, this computer can show a question, and the phone waits until someone answers it.",
     ]);
     expect(buttons(working)).toEqual(["**Restart now**", "Later"]);
   });
@@ -258,7 +269,7 @@ describe("the rows of section 9.2", () => {
       remoteOn: true,
       adHocSignature: true,
     });
-    expect(texts(other)[1]).toMatch(/^Remote access is on\. After the restart, macOS can ask/);
+    expect(texts(other)[1]).toMatch(/^Remote access is on\. After the restart, this computer can/);
   });
 
   test("Waiting: the agents, waits for your approval where it is true", () => {
@@ -283,20 +294,24 @@ describe("the rows of section 9.2", () => {
     });
   });
 
-  test("Broken: the page with the path of the earlier app", () => {
-    const value = status({
-      phase: {
-        kind: "broken",
-        text: "the update failed, and the app could not be put back; the earlier app is at /Applications/Test App.app",
-      },
-    });
+  test("Broken: the path of the earlier app from previousApp, never from the text", () => {
+    // `previousApp` is the field of U5 (#579); the stand-in type of facts.ts reads it.
+    const phase = {
+      kind: "broken" as const,
+      text: "the earlier app is at /a/path/in/the/text.app",
+      previousApp: "/Applications/Test App.app",
+    };
+    const value = status({ phase });
     expect(dialogView(value, MAC)).toBeNull();
     expect(coverView(value)).toEqual({
       kind: "broken",
       text: "The update failed, and the app could not be put back. Your data is safe.",
       path: "/Applications/Test App.app",
-      detail: null,
+      quit: "Quit the app. Then install the new version from the release page.",
     });
+    // With no previousApp, no path: the text is for the log only.
+    const noPath = status({ phase: { kind: "broken", text: "the earlier app is at /x.app" } });
+    expect(coverView(noPath)).toMatchObject({ path: null });
   });
 
   test("Error: the text of the core, Try again and Release page", () => {
@@ -306,6 +321,8 @@ describe("the rows of section 9.2", () => {
       "The update failed: the signature does not match. The app did not change.",
     ]);
     expect(buttons(result)).toEqual(["**Try again**", "Release page", "Close"]);
+    // Close removes the error in the core.
+    expect(result.buttons.at(-1)?.action).toBe("dismiss");
     // With no offer to install, no Try again.
     expect(buttons(view(status({ error: "no", offer: null })))).toEqual(["Release page", "Close"]);
   });
@@ -322,6 +339,9 @@ describe("the other places of section 9.1", () => {
     ).toBe("Downloading 1 of 2 MB");
     expect(sidebarText(status({ phase: { kind: "confirm", working: [] } }))).toBe(
       "The update is ready",
+    );
+    expect(sidebarText(status({ phase: { kind: "waiting", working: WORKING } }))).toBe(
+      "The app restarts when the agents finish",
     );
     expect(sidebarText(status({ phase: { kind: "installing" } }))).toBeNull();
   });
@@ -366,20 +386,45 @@ describe("the helpers", () => {
     expect(minorChanges("not a version", "0.3.0")).toBe(false);
   });
 
-  test("the path in the text of Broken", () => {
-    expect(brokenPath("the earlier app is at /Applications/A.app")).toBe("/Applications/A.app");
-    expect(brokenPath("/Applications/A.app")).toBe("/Applications/A.app");
-    expect(brokenPath("something else")).toBeNull();
-    const value = status({ phase: { kind: "broken", text: "something else" } });
-    expect(coverView(value)).toMatchObject({ path: null, detail: "something else" });
+  test("the system: the field of the core wins over the guess from the user agent", () => {
+    // `system` is the field of U5 (#579).
+    expect(systemOf({ ...status(), system: "windows" } as UpdateStatus)).toBe("windows");
+    expect(systemOf(status())).toBe(guessSystem(navigator.userAgent));
   });
 
   test("the system of a user agent", () => {
-    expect(systemOf("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15")).toBe(
-      "macos",
-    );
-    expect(systemOf("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Edg/131.0")).toBe("windows");
-    expect(systemOf("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15")).toBe("linux");
-    expect(systemOf("")).toBe("unknown");
+    expect(
+      guessSystem("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15"),
+    ).toBe("macos");
+    expect(guessSystem("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Edg/131.0")).toBe("windows");
+    expect(guessSystem("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15")).toBe("linux");
+    expect(guessSystem("")).toBe("other");
+  });
+});
+
+describe("the first focus (section 9.2)", () => {
+  /** The label of the control with the first focus; `title` for the title of the dialog. */
+  function focus(value: UpdateStatus, facts: UpdateFacts = LINUX): string {
+    return firstFocus(view(value, facts))?.label ?? "title";
+  }
+
+  test("never a button that downloads, installs or restarts", () => {
+    // The offer: Close, not Update and restart.
+    expect(focus(status())).toBe("Close");
+    // The error: Close, not Try again.
+    expect(focus(status({ error: "no" }))).toBe("Close");
+    // Confirm with no agent, and with remote access on: Later, not Restart now.
+    expect(focus(status({ phase: { kind: "confirm", working: [] } }))).toBe("Later");
+    const remote = { ...LINUX, remoteOn: true };
+    expect(focus(status({ phase: { kind: "confirm", working: WORKING } }), remote)).toBe("Later");
+    // Confirm with agents at work: no Later and no Close, so the title.
+    expect(focus(status({ phase: { kind: "confirm", working: WORKING } }))).toBe("title");
+    // Waiting and Downloading: Close.
+    expect(focus(status({ phase: { kind: "waiting", working: WORKING } }))).toBe("Close");
+    expect(focus(status({ phase: { kind: "downloading", done: 1, total: 2 } }))).toBe("Close");
+  });
+
+  test("a safe first button keeps the focus: Open release page", () => {
+    expect(focus(openPage("shared_place"))).toBe("Open release page");
   });
 });

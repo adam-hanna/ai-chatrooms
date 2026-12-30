@@ -57,8 +57,11 @@ async function changed(core: FakeCore, status: UpdateStatus): Promise<void> {
   await settle(() => core.emit({ name: "update://changed", payload: status }));
 }
 
+/** The column of the sidebar: the list of rooms, and below it the line of the updater. */
 function sidebar(): HTMLElement {
-  return screen.getByRole("navigation", { name: "Rooms" });
+  const column = screen.getByRole("navigation", { name: "Rooms" }).parentElement;
+  if (column === null) throw new Error("no sidebar column");
+  return column;
 }
 
 describe("the updater in the app", () => {
@@ -67,6 +70,8 @@ describe("the updater in the app", () => {
     expect(within(sidebar()).queryByRole("button", { name: /is available/ })).toBeNull();
     await changed(core, OFFERED);
     const line = within(sidebar()).getByRole("button", { name: "Version 1.3.0 is available" });
+    // The line is outside the scrolling list of rooms (section 9.1).
+    expect(screen.getByRole("navigation", { name: "Rooms" }).contains(line)).toBe(false);
     fireEvent.click(line);
     const dialog = screen.getByRole("dialog");
     expect(within(dialog).getByRole("heading", { name: "Version 1.3.0" })).toBeTruthy();
@@ -94,6 +99,30 @@ describe("the updater in the app", () => {
     expect(
       within(dialog).getByText("The update is ready. The app restarts to install it."),
     ).toBeTruthy();
+  });
+
+  test("the dialog that opens by itself never puts the focus on a restart button", async () => {
+    const { core } = await start();
+    const working = [{ room: "billing", member: "impl", state: "running" as const }];
+    for (const [list, expected] of [
+      [[], "Later"],
+      [working, "Version 1.3.0"],
+    ] as const) {
+      // The user types in a field of the window.
+      const field = document.createElement("textarea");
+      document.body.appendChild(field);
+      field.focus();
+      await changed(core, { ...OFFERED, phase: { kind: "downloading", done: 1, total: 2 } });
+      await changed(core, { ...OFFERED, phase: { kind: "confirm", working: [...list] } });
+      const dialog = screen.getByRole("dialog");
+      const focused = document.activeElement;
+      expect(dialog.contains(focused)).toBe(true);
+      expect(focused?.textContent).toBe(expected);
+      expect(focused?.textContent).not.toMatch(/Restart/);
+      fireEvent.keyDown(dialog, { key: "Escape" });
+      await changed(core, OFFERED);
+      field.remove();
+    }
   });
 
   test("Installing covers the window: no sidebar, no header, no button", async () => {

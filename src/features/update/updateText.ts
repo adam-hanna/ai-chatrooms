@@ -10,7 +10,7 @@ import type { OpenPageReason } from "../../bindings/OpenPageReason";
 import type { UpdateOffer } from "../../bindings/UpdateOffer";
 import type { UpdateStatus } from "../../bindings/UpdateStatus";
 import type { WorkingMember } from "../../bindings/WorkingMember";
-import type { UpdateFacts } from "./facts";
+import { offerPath, previousAppOf, type UpdateFacts } from "./facts";
 
 /** An action of a button of the dialog. */
 export type UpdateButtonAction =
@@ -22,6 +22,7 @@ export type UpdateButtonAction =
   | "restart_when_idle"
   | "later"
   | "try_again"
+  | "dismiss"
   | "close";
 
 export type UpdateButton = {
@@ -79,18 +80,14 @@ export const NO_WRITE_MAC_TEXT = "macOS does not let the app update itself here.
 export const SHARED_PLACE_TEXT =
   "Other accounts on this computer can change the app in this place, so it does not update itself here. Move it to a folder that only you can change, or download the new version.";
 export const APP_IMAGE_MISSING_TEXT = "Download the new version and replace this file.";
-/**
- * Section 9.2 has no row for `UnknownPackage`. This text is a proposal of
- * issue U7 (a decision for the owner).
- */
 export const UNKNOWN_PACKAGE_TEXT =
-  "The app cannot tell how it was installed, so it does not update itself. Download the new version from the release page.";
+  "The app does not know how it was installed, so it does not update itself. Download the new version from the release page.";
 export const READY_TEXT = "The update is ready. The app restarts to install it.";
 export const READY_WORKING_TEXT = "The update is ready. These agents work now:";
 export const LOST_WORK_TEXT =
   "If you restart now, their replies in progress are lost. The agents start this work again after the restart, and can do a part of it two times.";
 export const REMOTE_TEXT =
-  "Remote access is on. After the restart, macOS can ask a question here, and the phone waits until someone answers it.";
+  "Remote access is on. After the restart, this computer can show a question, and the phone waits until someone answers it.";
 export const REMOTE_AD_HOC_TEXT =
   "Remote access is on. After the restart, the phone cannot connect until somebody types the password at this computer.";
 export const WAITING_TEXT = "New turns wait. The app restarts when these agents finish:";
@@ -100,12 +97,21 @@ export const WAITS_FOR_APPROVAL = "waits for your approval";
 export const INSTALLING_TEXT = "Installing. The app restarts by itself.";
 export const BROKEN_TEXT =
   "The update failed, and the app could not be put back. Your data is safe.";
+/** How to leave the page of `Broken`: the core stopped, so only a quit of the app helps. */
+export const BROKEN_QUIT_TEXT = "Quit the app. Then install the new version from the release page.";
+/**
+ * The offer and the error rows when the switch "Check for updates" is off:
+ * the core refuses `start_update` (section 5.2), so the row has no button
+ * that downloads.
+ */
+export const SWITCH_OFF_TEXT =
+  "Updates are off. Turn on “Check for updates” in the settings to update the app here.";
 export const NOT_SET_UP_TEXT = "Updates are not set up in this build";
 /**
  * What a check sends (decision D7: the settings say it; section 5.3).
  */
 export const CHECK_SENDS_TEXT =
-  "A check asks GitHub for one public file. It sends no identifier, no app version and no room data. GitHub sees the IP address of this computer.";
+  "A check asks GitHub for one public file. It sends the name and version of the update component, and no identifier, no app version and no room data. GitHub sees the IP address of this computer.";
 
 export function versionTitle(version: string): string {
   return `Version ${version}`;
@@ -208,7 +214,8 @@ function empty(row: DialogRow, title: string): DialogView {
 }
 
 /** The line of the path of the app, when the core gives it. */
-function pathLines(path: string | null): UpdateLine[] {
+function pathLines(offer: UpdateOffer): UpdateLine[] {
+  const path = offerPath(offer);
   return path === null ? [] : [{ kind: "path", path }];
 }
 
@@ -226,6 +233,11 @@ function offerView(status: UpdateStatus, offer: UpdateOffer, facts: UpdateFacts)
     view.date = offerDate(offer.date);
     if (facts.system === "macos") view.after.push(text(MAC_FOLDERS_TEXT));
     if (minorChanges(status.currentVersion, offer.version)) view.after.push(text(PHONE_TOO_TEXT));
+    if (!status.autoCheck) {
+      view.after.push(text(SWITCH_OFF_TEXT));
+      view.buttons = [RELEASE_PAGE, ...skip, CLOSE];
+      return view;
+    }
     view.buttons = [button("update", "Update and restart", true), RELEASE_PAGE, ...skip, CLOSE];
     return view;
   }
@@ -241,21 +253,21 @@ function offerView(status: UpdateStatus, offer: UpdateOffer, facts: UpdateFacts)
       view.buttons = [OPEN_RELEASE_PAGE, CLOSE];
       break;
     case "no_write_access":
-      view.lines = [text(NO_WRITE_TEXT), ...pathLines(facts.appPath)];
+      view.lines = [text(NO_WRITE_TEXT), ...pathLines(offer)];
       if (facts.system === "macos") view.lines.push(text(NO_WRITE_MAC_TEXT));
       view.buttons = [OPEN_RELEASE_PAGE, CLOSE];
       break;
     case "shared_place":
-      view.lines = [text(SHARED_PLACE_TEXT), ...pathLines(facts.appPath)];
+      view.lines = [text(SHARED_PLACE_TEXT), ...pathLines(offer)];
       view.buttons = [OPEN_RELEASE_PAGE, CLOSE];
       break;
     case "app_image_missing":
-      view.lines = [...pathLines(facts.appPath), text(APP_IMAGE_MISSING_TEXT)];
+      view.lines = [...pathLines(offer), text(APP_IMAGE_MISSING_TEXT)];
       view.buttons = [OPEN_RELEASE_PAGE, CLOSE];
       break;
     case "unknown_package":
       view.lines = [text(UNKNOWN_PACKAGE_TEXT)];
-      view.buttons = [OPEN_RELEASE_PAGE, ...skip, CLOSE];
+      view.buttons = [OPEN_RELEASE_PAGE, CLOSE];
       break;
   }
   return view;
@@ -270,6 +282,34 @@ function remoteText(facts: UpdateFacts): string {
  * The dialog of a state, or `null` when the state shows the page of
  * `Installing` or `Broken` in place of a dialog.
  */
+/**
+ * The actions that start a download, an install or a restart. A button with
+ * such an action never takes the first focus (section 9.2): the dialog can
+ * open by itself while the user types, and a key press that was meant for
+ * the composer must not start one.
+ */
+export const UNSAFE_ACTIONS: ReadonlySet<UpdateButtonAction> = new Set([
+  "update",
+  "try_again",
+  "restart_now",
+  "restart_when_idle",
+]);
+
+/**
+ * The button that takes the first focus, or `null` for the title of the
+ * dialog: the first button of the row when it is safe, else Later, else
+ * Close, else no button.
+ */
+export function firstFocus(view: DialogView): UpdateButton | null {
+  const primary = view.buttons.find((item) => item.primary);
+  if (primary !== undefined && !UNSAFE_ACTIONS.has(primary.action)) return primary;
+  return (
+    view.buttons.find((item) => item.action === "later") ??
+    view.buttons.find((item) => item.action === "close" || item.action === "dismiss") ??
+    null
+  );
+}
+
 export function dialogView(status: UpdateStatus, facts: UpdateFacts): DialogView | null {
   const phase = status.phase;
   switch (phase.kind) {
@@ -328,11 +368,14 @@ export function dialogView(status: UpdateStatus, facts: UpdateFacts): DialogView
       if (status.error !== null) {
         const view = empty("error", updateTitle(status));
         view.lines = [text(failedText(status.error))];
-        const canTry = status.offer?.action.kind === "install";
+        if (!status.autoCheck) view.lines.push(text(SWITCH_OFF_TEXT));
+        const canTry = status.autoCheck && status.offer?.action.kind === "install";
         view.buttons = [
           ...(canTry ? [button("try_again", "Try again", true)] : []),
           RELEASE_PAGE,
-          CLOSE,
+          // Close removes the error in the core (`dismiss_update_result`),
+          // so that the offer with "Skip this version" comes back.
+          button("dismiss", "Close"),
         ];
         return view;
       }
@@ -357,6 +400,8 @@ function updateTitle(status: UpdateStatus): string {
  * available"; a download shows its progress. After the download the line
  * stays until the user answers, so that "Later" can come back.
  */
+export const WAITING_LINE = "The app restarts when the agents finish";
+
 export function sidebarText(status: UpdateStatus | null): string | null {
   if (status === null) return null;
   const phase = status.phase;
@@ -366,7 +411,7 @@ export function sidebarText(status: UpdateStatus | null): string | null {
     case "confirm":
       return "The update is ready";
     case "waiting":
-      return "The app restarts when the agents finish";
+      return WAITING_LINE;
     case "installing":
     case "broken":
       return null;
@@ -380,33 +425,19 @@ export function sidebarText(status: UpdateStatus | null): string | null {
 /** The page that covers the window (`Installing`, `Broken`), or `null`. */
 export type CoverView =
   | { kind: "installing"; text: string }
-  | { kind: "broken"; text: string; path: string | null; detail: string | null };
-
-/**
- * The path of the earlier app in the text of `Broken`. The core of U5 sends
- * the whole error text ("... the earlier app is at <path>"); a text that is
- * only a path is the path itself.
- */
-export function brokenPath(text: string): string | null {
-  const trimmed = text.trim();
-  const match = /the earlier app is at (.+?)\.?$/i.exec(trimmed);
-  if (match?.[1] !== undefined) return match[1].trim();
-  if (/^(\/|[A-Za-z]:[\\/])/.test(trimmed)) return trimmed;
-  return null;
-}
+  | { kind: "broken"; text: string; path: string | null; quit: string };
 
 export function coverView(status: UpdateStatus | null): CoverView | null {
   if (status === null) return null;
   const phase = status.phase;
   if (phase.kind === "installing") return { kind: "installing", text: INSTALLING_TEXT };
   if (phase.kind === "broken") {
-    const path = brokenPath(phase.text);
+    // With no path, the sentence of the path is left out (section 9.2).
     return {
       kind: "broken",
       text: BROKEN_TEXT,
-      path,
-      // A text with no path shows as it is, so that no fact is lost.
-      detail: path === null && phase.text.trim() !== "" ? phase.text.trim() : null,
+      path: previousAppOf(phase),
+      quit: BROKEN_QUIT_TEXT,
     };
   }
   return null;

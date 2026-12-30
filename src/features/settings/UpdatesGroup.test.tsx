@@ -6,6 +6,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import type { UpdateStatus } from "../../bindings/UpdateStatus";
 import { CoreError } from "../../core/errors";
 import { DATA_INFO, UPDATE_STATUS } from "../../state/fakeCore";
+import { deferred } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { BUILT_IN_DEFAULTS } from "../members/agentSettings";
 import { SettingsPage } from "./SettingsPage";
@@ -78,6 +79,40 @@ describe("the group", () => {
     expect(within(group()).getByText(/Turn on “Check for updates” to check\./)).toBeTruthy();
   });
 
+  test("Check now sends nothing while another step runs", () => {
+    for (const phase of [
+      { kind: "checking" as const },
+      { kind: "downloading" as const, done: 1, total: 2 },
+      { kind: "confirm" as const, working: [] },
+    ]) {
+      const { group, props, unmount } = show({ ...CONFIGURED, phase });
+      const check = within(group()).getByRole("button", { name: "Check now" });
+      expect(check.getAttribute("aria-disabled")).toBe("true");
+      fireEvent.click(check);
+      expect(props.onCheck).not.toHaveBeenCalled();
+      unmount();
+    }
+  });
+
+  test("the switch sends one change at a time", async () => {
+    const call = deferred<void>();
+    const { group, props } = show(CONFIGURED, { onSetAutoCheck: vi.fn(() => call.promise) });
+    const toggle = within(group()).getByRole("checkbox", { name: "Check for updates" });
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    expect(props.onSetAutoCheck).toHaveBeenCalledTimes(1);
+    await settle(() => call.resolve());
+  });
+
+  test("the text on what a check sends names the update component", () => {
+    const { group } = show(CONFIGURED);
+    expect(
+      within(group()).getByText(
+        /It sends the name and version of the update component, and no identifier/,
+      ),
+    ).toBeTruthy();
+  });
+
   test("a failed check shows the error of the core", async () => {
     const { group } = show(CONFIGURED, {
       onCheck: () => Promise.reject(new CoreError("unavailable", "Updates are off.")),
@@ -117,6 +152,7 @@ test("the settings page shows the group after the group Data", async () => {
         rooms: [],
         onReveal: () => Promise.resolve(),
         onExport: () => Promise.resolve(null),
+        onDeleteCopies: () => Promise.resolve(),
       }}
       updatesGroup={{
         status: UPDATE_STATUS,
