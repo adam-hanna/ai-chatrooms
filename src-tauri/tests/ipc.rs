@@ -1233,19 +1233,6 @@ fn assert_remote_without_service(name: &str, answer: Result<Value, Value>) {
     assert_eq!(error_kind(&error), "unavailable", "{name}: {error}");
 }
 
-/// Checks the answer of a stub: `internal`, "not implemented".
-fn assert_stub(name: &str, answer: Result<Value, Value>) {
-    let error = answer.unwrap_err();
-    assert_eq!(error_kind(&error), "internal", "{name}: {error}");
-    assert!(
-        error["message"]
-            .as_str()
-            .unwrap()
-            .contains("not implemented"),
-        "{name}: {error}"
-    );
-}
-
 /// Checks the answer of a command of [`UPDATE_COMMANDS_WITHOUT_CORE`] when
 /// the core did not start (issue U5): the status, a command that needs no
 /// core, or a refusal (`unavailable`: no core or not configured; `invalid`:
@@ -4258,9 +4245,10 @@ fn the_delete_of_a_worktree_sends_data_changed_and_a_failed_delete_sends_none() 
 /// The commands of remote access do not wait for the core: with no service
 /// (the core is still starting, or a core of the tests that starts no remote
 /// access) the state says "off" and each change is `unavailable` (phone
-/// issue 1.1). `list_folders` is a stub behind the core (phone issue 0.2).
+/// issue 1.1). `list_folders` waits for the core and gives the list of the
+/// roots (phone issue 3.3; `tests/folders.rs` tests its rules).
 #[test]
-fn the_commands_of_remote_access_answer_with_no_core_and_the_folder_browser_is_a_stub() {
+fn the_commands_of_remote_access_answer_with_no_core_and_the_folder_browser_answers() {
     let app = app();
     let window = main_window(&app);
     // The core is still starting: the commands of remote access answer.
@@ -4273,10 +4261,13 @@ fn the_commands_of_remote_access_answer_with_no_core_and_the_folder_browser_is_a
     for name in REMOTE_COMMANDS_WITHOUT_CORE {
         assert_remote_without_service(name, harness.invoke(name, valid_args(name)));
     }
-    assert_stub(
-        "list_folders",
-        harness.invoke("list_folders", valid_args("list_folders")),
-    );
+    let roots = harness
+        .invoke("list_folders", valid_args("list_folders"))
+        .unwrap();
+    assert!(roots["path"].is_null(), "{roots}");
+    assert!(roots["parent"].is_null(), "{roots}");
+    assert!(roots["folders"].is_array(), "{roots}");
+    assert_eq!(roots["more"], false, "{roots}");
     // Each change of the settings is one argument of its own.
     for change in [
         json!({ "kind": "turn_on" }),
