@@ -108,15 +108,15 @@ If S1 or S1-T shows two owners for one CLI process, or an owner that is neither 
 
 - **Goal.** Show with real turns that each bus call of each CLI passes the check: a tool call in a turn, a call from a Claude subagent, a call after a compaction, and the full room of `live_m5`. A condition of the v0.2.0 release (O4).
 - **Read first.** Design section 11.2 (L1, L2, release condition). `AGENTS.md`, "Live tests" (`live_m5`).
-- **Build.** L1 as a new group of `live_identity.rs` (about 4 real turns and 1 compaction step, cap 5 turns; the moderator turns count in the cap): the four steps of design section 11.2. The bus runs with the real check, and the test records each refusal and the owner of each connection. L2 needs no code: one run of the default groups of `live_m5` on the build with issue 4. The results go to `docs/drivers.md`, the section of issue 1.
+- **Build.** L1 as a new group of `live_identity.rs` (7 turn rows and 1 compaction step, cap 8; the moderator turns count in the cap; each new session has a first turn with no bus call, so the plan is more than the first estimate of about 4 turns): the four steps of design section 11.2. The bus runs with the real check, and the test records each refusal and the owner of each connection. L2 needs no code: one run of the default groups of `live_m5` on the build with issue 4. The results go to `docs/drivers.md`, the section of issue 1.
 - **Owner step.** Approve and run, on macOS, before the release PR of v0.2.0 into `main`:
-  1. L1: about 4 real turns and 1 compaction step (cap 5 turns).
+  1. L1: 7 turn rows and 1 compaction step (cap 8).
   2. L2: the default groups of `live_m5`, 14 planned real turns (cap 16).
   No Windows or Linux step for R1 in v0.2.0 (O9 no).
 - **Owns.** `src-tauri/tests/live_identity.rs` (the group L1 only), `docs/drivers.md` (the same section), `AGENTS.md` (the command of L1 only).
 - **Depends on.** 4. The owner approves the runs (O4 yes makes them a release condition).
 - **Acceptance.** L1 and L2 pass with no `PeerRefused`, and the result names the owner of each connection. If a check refuses a real CLI after issue 4 merged, the release holds R1: revert issue 4 on `develop` before the release PR (there is no switch, O6), and the owner decides the next step. The PR says `Closes #431` when issues 1 to 5 and 8 are merged and this result is in. Issues 7, 8b, 9 and 1b come after v0.2.0 under their own issues.
-- **Size S. Live: yes, about 18 turns and 1 compaction step (cap 21 turns).**
+- **Size S. Live: yes, L1 7 turn rows and 1 compaction step (cap 8) and L2 14 planned real turns (cap 16): 21 planned, cap 8 + 16. The meter of L1 stops the run when it sees a row over the cap, so L1 can pass its cap by one turn row (`docs/drivers.md`, "L1: the real bus with the check on (#565)").**
 
 ## 7. R2: remove the Claude launch file after the start check (after v0.2.0)
 
