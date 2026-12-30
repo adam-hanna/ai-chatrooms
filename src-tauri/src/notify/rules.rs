@@ -689,7 +689,8 @@ fn shown_name(name: &str) -> String {
 }
 
 /// The text of a merged notice (section 10, the table). It holds only the
-/// room name, the agent name, a count and the kind: never a body, an input,
+/// room name, the kind, and for some kinds the name of one agent, a count or
+/// the labels of the guardrails: never a body, an input,
 /// a path, a model output or a token. `agent` is the name of the one member
 /// of the notice, when the text names it.
 pub fn text(merged: &Merged, room: &str, agent: Option<&str>) -> String {

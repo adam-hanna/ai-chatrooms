@@ -900,7 +900,7 @@ An agent that the user adds from the phone to such a room needs no proof of its 
 ## 17. Notifications on the phone
 
 - The computer decides about a notice with the rules of `notify/` that exist (approval needed, agent error, guardrail, API key in use, room quiet), and sends the frame `Notice` to each connected phone. The rule "no notice while the main window is in front" applies only to the computer. So the rules exist one time.
-- A notice holds the room name, the agent name and the kind, as on the desktop. Never a message body, a tool input or a path.
+- A notice holds the same text as on the desktop: the room name and the kind, and for some kinds the name of one agent, a count or the names of guardrails. Never a message body, a tool input or a path.
 - **On the lock screen.** By default the phone shows only the kind, for example "An approval waits", with no room and no agent name, because other people can see a locked phone. The switch "Show room and agent names" in "This phone" is off by default.
 - The phone Rust shows the notices. The webview has no notification permission.
 - The phone has its own switch for each kind, with the defaults of the desktop. It shows no notice for the room that is open in front.

@@ -70,6 +70,11 @@ describe("the toggles", () => {
     expect(toggle("A room is quiet").checked).toBe(false);
     // No promise of an instant notice (the merge window of 10 s).
     expect(screen.getByText(NOTIFICATIONS_HINT).textContent).toContain("about 10 seconds");
+    // #541: the text of a notice can also hold a count and the names of
+    // guardrails (`notify::rules::text`).
+    expect(NOTIFICATIONS_HINT).toContain("a count of requests, agents or messages");
+    expect(NOTIFICATIONS_HINT).toContain("the names of the guardrails");
+    expect(NOTIFICATIONS_HINT).not.toContain("only the room name");
   });
 
   test.each(NOTIFICATION_TOGGLES.map((item) => [item.key, item.label] as const))(
@@ -121,7 +126,7 @@ describe("Send a test notification", () => {
     await settle(() => sent.resolve());
     expect(screen.getByText(TEST_SENT)).toBeTruthy();
     expect(TEST_SENT).toContain(
-      "If nothing shows, turn on notifications for the app in the macOS notification settings.",
+      "If nothing shows, turn on notifications for the app in the notification settings of your system.",
     );
   });
 
