@@ -143,6 +143,9 @@ fn setup<R: Runtime>(app: &App<R>) {
     // Phone issue 0.2: the tray and the start at login. The stub does
     // nothing.
     background::on_setup(app);
+    // Phone issue 1.1: the panels and the notifications of remote access
+    // (`docs/design-phone.md`, sections 8.2 and 9.7), before the core starts.
+    remote::install_os(app.handle());
 
     let handle = app.handle().clone();
     // An exit signal (`SIGTERM`, `SIGINT`, `SIGHUP`) ends the app through the

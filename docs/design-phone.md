@@ -348,6 +348,11 @@ impl RemoteAccess {
 - After a failed start of the core (for example the read of `app_info` in `state::start`), the shutdown of that core closes the handle with no service, and the app does not start the core again in the same process. So a closed handle does not always mean "the app stops": issue 1.1 shows the state "remote access is not available, the core did not start" for a closed handle while the app still runs, and never "the app is stopping".
 - `revoke_phone` takes the short key of 8 hex characters. Two phones can have the same short key: issue 1.1 refuses a key that matches more than one phone (`invalid`), and the page then shows the full key.
 
+What issue 1.1 built for the handle:
+
+- **The OS side.** The handle also holds the OS side (`notices::RemoteOs`: the panels of section 8.2 and the notifications of section 9.7). `src/remote/` cannot reach an `AppHandle` through `Core` (rule 7), so `lib.rs` calls `remote::install_os(app.handle())` in its setup, before the core starts: one line, outside the files of issue 1.1. `attach` gives the OS side to the service. With no OS side, each question answers "Do not allow".
+- **A state with no service.** Before the core is ready, `get_remote_access` gives `off` (no endpoint exists yet) and each change gives `unavailable`. After a failed start of the core (a closed handle with no service) it gives `failed { endpointFailed }`: `Reason` has no kind "the core did not start", and a new kind is a change of `view.rs` and of the snapshot, which issue 1.1 does not own. The page must never read this state as "the app stops". `revoke_phone` also takes the full key of 64 hex characters.
+
 No command answers a pairing question (section 8.2).
 
 ## 6. The bridge
@@ -608,6 +613,10 @@ pub fn read_device_key(text: &str) -> Result<[u8; 32], HexError>;
 
 The core opens the question with the dialog plugin, from Rust, as it opens the save panel today. The same applies to the question "Turn on remote access?". No Tauri command, no bus tool, no argument, no variable and no link can answer. The default button is "Do not allow". When the phone goes away while the panel is open, the core cannot close the panel. A late "Allow" then does nothing, and a second panel says so.
 
+Issue 1.1: the dialog plugin 2.9 has no option for the default button. The panel has the buttons `OkCancelCustom("Allow", "Do not allow")`, so that a close of the panel, Escape and each fault answer "Do not allow" (fail closed). On macOS the OK button ("Allow") can be the button of the Return key. The other order ("Do not allow" as OK) makes Escape answer "Allow", so issue 1.1 did not choose it. Section 24 lists it.
+
+The question "Turn on remote access?" adds the warning of section 19.3 on Windows and Linux (by `std::env::consts::OS`, so no platform code). `src/remote/` has no provider name (section 4.2), so its text says "each allowed command of an agent whose CLI runs allowed commands with no sandbox" where section 19.3 names the CLI.
+
 ### 8.3 A lost answer, and a phone that comes back
 
 - A phone that the list holds can pair again. After "Allow", its new entry replaces the old one. (`vibe-code` refused this, and a phone that had lost its data was stuck.)
@@ -679,6 +688,13 @@ What the spike does not prove:
 
 In each case the user text says the true limit (section 19.3): while remote access is on, a device that knows the public key of the computer can learn its IP addresses. The QR code holds the key, and the lookup service gives the relay under the key. So such a device can be a removed phone, a person who saw the QR code, and the companies that run the relay and the lookup service. With an honest relay, the filter and the pairing key stop the first two groups: a device that has no key in the list and did not see the QR code of the current pairing window gets no answer. Three limits stay. A device that can already reach a direct address of the computer (for example a removed phone on the same network) passes the filter and learns its other addresses, at any time while remote access is on. A relay that lies can let any device through (point 6). A person who sees the QR code in its pairing window can pair, and so learns the addresses, as before. The filter does not change the user text. A device that connects directly already knows one address.
 
+**What issue 1.1 built.** `src-tauri/src/remote/endpoint.rs` has the accept loop on `Endpoint::accept()` and the counts as named constants with tests: `HANDSHAKE_LIMIT` (10 s), `COUNT_WINDOW` (1 minute), `STRANGER_TRIES` (20), `STRANGER_SLOTS` (4), `KEY_SLOTS` (2), `SOURCE_TRIES` (5) and `SOURCE_TABLE_MAX` (256). `Limits` holds the time limits; a test makes them shorter, so no test waits 10 s or 5 minutes. The decision of each `Incoming` (`Gate::decide`) takes the time as an argument. Points that the text above leaves open:
+
+- A pairing session whose `remote_id()` is not the pairing key of the current pairing window closes with code 0 and no frame (section 7.4: a pairing connection has no close code). The code stays unused, so the real phone still pairs. A connection on `aichatrooms/remote/1` whose `remote_id()` is not in the list closes with `NotPaired`; a key with no free slot closes with `Replaced`.
+- A wrong secret, a refused device key, another version and a ninth phone use the code and set the step `ended` with the reason, but the pairing window stays open until its end of section 8.1, step 4, so that each later session gets "already used". Only the answer of the panel, "Cancel" or the 5 minutes end the window.
+- The relay URL in the QR code is the own relay, or the home relay of the endpoint when it is known at the start of the code; else the text has no `r`.
+- In the tests, eight pairings from 127.0.0.1 in one minute pass the limit of 5 tries from one source address: the limit works as designed, and the test of the ninth phone writes eight phones into the file.
+
 ## 9. Settings, the key, and who can turn it on
 
 ### 9.1 The settings
@@ -708,6 +724,13 @@ pub enum RemoteAccessChange {
 ```
 
 The core reads the file before the core exists with `remote::settings(data_dir) -> RemoteSettings` (with a limit of 2 s; a fault or the limit means "off"). Issue 0.2 gives a stub that always says "off"; issue 1.1 reads and checks the file (section 9.2). The read must not block the async thread: issue 1.1 does the file read and the key store in a blocking task, else the limit of 2 s cannot work.
+
+**Changed by issue 1.1.** `remote::settings` reads only the file, in a blocking task, and does not touch the key store. The key store can ask the user and wait (sections 9.4 and 9.5); with the limit of 2 s, a question of the keychain would turn remote access off for the whole run. So the check of section 9.2 runs when the service starts, in the state `Starting`, in a blocking task with no lock held, as section 9.4 says. The fields of `RemoteSettings` (`on`, `start_at_login`, `stay_awake`) are what the file says, not checked: issue 2.3 can read them for `--hidden` as a claim. A file that does not read gives `failed { settingsChanged }` with no access to the key store. Each other rule of issue 1.1:
+
+- The page shows the phones and the switches of a file only after its check. At a start with remote access off, the app does not read the key store, so the page shows no phones until a change needs the check (for example "Remove", or "Turn on").
+- With no file yet, a change of "Keep the computer awake" or of the own relay stays in memory until the first "Turn on" writes the file: the keys are made only then (section 9.4). "Start at login" while remote access is off gives `conflict` (section 13.2). "Turn off" writes `on: false` and `start_at_login: false`.
+- The format of the file: `{"settings": {...}, "mac": "<hex>"}`. `settings` has `format` (1), `counter`, `on`, `startAtLogin`, `stayAwake`, `ownRelay` and `phones` (`key` is the full public key in hex, `name`, `pairedAt`, `confirmed`). The MAC is HMAC-SHA-256 with the file key over the bytes `aichatrooms-remote-settings/1\n` and `canonical_json(settings)` (section 7.2), so the layout of the file does not count. A file over 256 KiB does not read. `remote-seen.json` holds the last seen time of each phone by its full key, with no check.
+- `RemoteAccessView::start_at_login` shows the stored value. Issue 2.3 shows what the OS says (section 13.2).
 
 Issue 0.1 built these types in `src-tauri/remote/src/view.rs`, with TypeScript bindings: `RemoteState` (`off`, `starting`, `on`, `failed { reason }`, with the tag `kind`), `StayAwake` (`never`, `while_agents_work`, `while_remote_access_is_on`), `PairedPhone { key, name, pairedAt, lastSeen, connected, confirmed }` (`key` is the short key, the first 8 hex characters), `LivePairing { text, endsAt, step }` (`Debug` hides `text`) with `PairingStep` (`show_code`, `asking { phoneName, digits }`, `paired { phoneName }`, `ended { reason }`), `LinkState` of the phone (`connecting`, `connected { relayed }`, `retrying { reason, nextTryAt }`, `stopped { reason }`), `UpdateSide`, and `Reason`: the one closed list of why something does not work, on both sides, with the sentence of this design in the comment of each kind. `SurfaceView` (`surface_view()`) is the surface as a list for the UI of section 4.3. A time is milliseconds since the Unix epoch. A new kind of `Reason` is a change of the snapshot (section 7.5).
 
@@ -1116,6 +1139,8 @@ Also run `mobile.yml` by hand on `develop` after each issue of waves 3 and 4. Th
 
 No test in CI contacts a public relay or the lookup service. The endpoint of a test has no relay and no lookup, and a test checks that the default of tests is so. The one exception is `remote_relay_filter.rs`: it starts its own relay server inside the test process, on 127.0.0.1, and its endpoints use only that relay (`RelayMode::Custom`). It needs `iroh-relay` with the feature `server` and `iroh` with the feature `unstable-custom-transports`, as dev-dependencies of `src-tauri` only: the app does not get them.
 
+**Changed by issue 1.1.** `remote_relay_filter.rs` needs only `iroh-relay` (features `server` and `test-utils`) as a dev-dependency, not the feature `unstable-custom-transports` of `iroh`. The relay that lies is the relay client of the spike with the key of P; the device B dials a plain UDP socket of that client on 127.0.0.1 as a direct address of the computer, in place of a custom transport. For the computer it is the same: the packets come through the relay with the ID of P, and the handshake proves the key of B. A count of the accepted `Incoming` is the control: the test fails when the packets of B do not reach the filter. The phone side of the tests is raw frames (`remote::pairing::test_phone`, with the feature `test-support`), not the client of issue 1.2.
+
 ### 21.2 In a browser
 
 `pnpm dev:phone` runs the phone UI with the fake core in a browser window of the size of a phone. It needs no emulator and no Tauri. The agents use it for the layout.
@@ -1204,7 +1229,9 @@ Not verified:
 - Each behaviour on a real phone, on mobile data and through a relay. No relay was contacted for this design.
 - The build of `iroh` 1.7 with Tauri 2.13 for Android and iOS. `vibe-code` used `iroh` 1.3.
 - The questions of the macOS keychain after an update, and that a certificate made by the owner removes them (the updater design tests it).
-- That the default button of the dialog plugin can be "Do not allow" on each OS, and how the panel looks with a hidden window.
+- That the default button of the dialog plugin can be "Do not allow" on each OS, and how the panel looks with a hidden window. Issue 1.1 found no option for it in the plugin 2.9 (section 8.2).
+- The store of the OS of issue 1.1 (`keyring` 4.2, `OsStore`): only a release build uses it, and no test or dev run touched a key store of the OS. The map of its faults (`NoStorageAccess` to `Locked`, `PlatformFailure` to `Passing`, `NoDefaultStore` and `NotSupportedByStore` to `NoStore`, each other fault to `Refused`) is not verified on macOS, Windows or Linux.
+- `iroh` 1.7.0 logs endpoint IDs in full below `info`: at debug the ID of its own endpoint (on the phone also the pairing endpoint), at trace each key that it maps (on the computer also the public pairing key). The app logs at `info` by default, so these lines show only when `RUST_LOG` asks for them. A cap of the `iroh` targets below `info` in `logging.rs`, as for `rmcp`, would keep them out also then.
 - That the tray works in the AppImage and on desktops with no tray area.
 - The web worker of the Markdown renderer in the Android webview under the strict policy.
 - That iOS keeps the key when the same free Apple ID signs the app again.

@@ -1,0 +1,780 @@
+//! The endpoint of the computer, its own accept loop, the filter and the
+//! counts (`docs/design-phone.md`, sections 7.1, 8.5 and 10).
+//!
+//! **The filter is only an early refusal, never the authorization.** It
+//! decides by the endpoint ID that the relay put on the packets and by the
+//! state of the pairing, before the TLS handshake. Spike S0 showed that an
+//! `Incoming` that the loop ignores gets no packet, so a device that has no
+//! key in the list and did not see the QR code of the current pairing
+//! window learns no address of the computer. Each connection is then
+//! allowed only by `Connection::remote_id()`, the key that the handshake
+//! proved ([`Handler::connected`]), also when the filter accepted it: a
+//! relay that lies can put a key of the list on the packets of another
+//! device (spike case `relay-lies`).
+//!
+//! **The own accept loop.** The loop replaces `Router` of `iroh`, so that a
+//! handshake that fails frees its slot ([`Slot`]), and it sets the ALPN list
+//! of the endpoint itself. For each `Incoming` it gives one of the verdicts
+//! of the spike: ignore (no packet), retry (only for a connection with no
+//! relay whose address is not validated), or accept.
+//!
+//! **The counts** ([`Gate`]) count connections, not calls: the filter runs
+//! once for each QUIC Initial datagram. The limits are the constants of this
+//! module. The gate keeps no count for an `Incoming` that it ignores.
+//!
+//! No log line of this module has a full key: it shows the first 8
+//! characters.
+
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use aichatrooms_remote::wire::{IDLE_END, KEEP_ALIVE, MAX_BIDI_STREAMS, PAIR_ALPN, REMOTE_ALPN};
+use futures::future::BoxFuture;
+use iroh::endpoint::{
+    Builder, Connection, Incoming, IncomingAddr, QuicTransportConfig, VarInt, presets,
+};
+use iroh::{Endpoint, PublicKey, RelayMap, RelayMode, RelayUrl, SecretKey};
+use tokio::task::JoinSet;
+
+/// A slot of a stranger ends at the key check, or after this time when the
+/// handshake does not complete (section 8.5).
+pub const HANDSHAKE_LIMIT: Duration = Duration::from_secs(10);
+
+/// The window of each count of tries (section 8.5): one minute.
+pub const COUNT_WINDOW: Duration = Duration::from_secs(60);
+
+/// The most tries of strangers in [`COUNT_WINDOW`], in total (section 8.5).
+pub const STRANGER_TRIES: usize = 20;
+
+/// The most slots of strangers at the same time (section 8.5).
+pub const STRANGER_SLOTS: usize = 4;
+
+/// The most slots of one key in the list, for handshakes and the session
+/// together (section 8.5).
+pub const KEY_SLOTS: usize = 2;
+
+/// The most tries from one validated source address in [`COUNT_WINDOW`]
+/// (section 8.5).
+pub const SOURCE_TRIES: usize = 5;
+
+/// The most entries of the table of source addresses (section 8.5). When it
+/// is full, the oldest entry goes.
+pub const SOURCE_TABLE_MAX: usize = 256;
+
+/// The time limits of the service. The app uses [`Limits::default`], which
+/// holds the constants of the design; a test can make them shorter, so that
+/// it does not wait 10 s or 5 minutes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// [`HANDSHAKE_LIMIT`].
+    pub handshake: Duration,
+    /// The life of a pairing code (`pairing::CODE_LIFE`, 5 minutes).
+    pub code_life: Duration,
+    /// The life of a phone with no confirmation
+    /// (`pairing::UNCONFIRMED_LIFE`, 10 minutes).
+    pub unconfirmed_life: Duration,
+    /// From the start of a session to its first frame
+    /// (`wire::HELLO_TO_WELCOME`, 10 s).
+    pub hello: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            handshake: HANDSHAKE_LIMIT,
+            code_life: aichatrooms_remote::pairing::CODE_LIFE,
+            unconfirmed_life: aichatrooms_remote::pairing::UNCONFIRMED_LIFE,
+            hello: aichatrooms_remote::wire::HELLO_TO_WELCOME,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What the filter sees
+
+/// What the loop knows of an `Incoming` before the handshake.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Seen {
+    /// Through a relay, with the endpoint ID that the relay saw. It is not
+    /// proved.
+    Relay(PublicKey),
+    /// With no relay, from a source address.
+    Ip { addr: SocketAddr, validated: bool },
+    /// `IncomingAddr::Custom`, and each kind that a later `iroh` adds.
+    Other,
+}
+
+/// What the loop sees of `incoming`.
+pub fn seen_of(incoming: &Incoming) -> Seen {
+    match incoming.remote_addr() {
+        IncomingAddr::Relay { endpoint_id, .. } => Seen::Relay(endpoint_id),
+        IncomingAddr::Ip(addr) => Seen::Ip {
+            addr,
+            validated: incoming.remote_addr_validated(),
+        },
+        // `IncomingAddr::Custom`, and each later kind: the enum is
+        // `#[non_exhaustive]`, so the loop ignores what it does not know.
+        _ => Seen::Other,
+    }
+}
+
+/// The verdict of the gate for one `Incoming`.
+#[derive(Debug)]
+pub enum Verdict {
+    /// No packet in answer, no count.
+    Ignore,
+    /// The device must answer from its source address. No count.
+    Retry,
+    /// The handshake runs, and holds the slot.
+    Accept(Slot),
+}
+
+impl Verdict {
+    /// The kind of the verdict, for the tests.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Ignore => "ignore",
+            Self::Retry => "retry",
+            Self::Accept(slot) => match slot.kind {
+                SlotKind::Stranger => "accept-stranger",
+                SlotKind::Key(_) => "accept-key",
+                SlotKind::Ended => "accept-ended",
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The counts
+
+#[derive(Debug, Default)]
+struct GateState {
+    tries: VecDeque<Instant>,
+    stranger_slots: usize,
+    key_slots: HashMap<[u8; 32], usize>,
+    sources: HashMap<IpAddr, VecDeque<Instant>>,
+    ignored: u64,
+    accepted: u64,
+}
+
+impl GateState {
+    fn forget_old(&mut self, now: Instant) {
+        let old = |at: &Instant| now.saturating_duration_since(*at) >= COUNT_WINDOW;
+        while self.tries.front().is_some_and(old) {
+            self.tries.pop_front();
+        }
+        self.sources.retain(|_, tries| {
+            while tries.front().is_some_and(old) {
+                tries.pop_front();
+            }
+            !tries.is_empty()
+        });
+    }
+
+    fn stranger_room(&self) -> bool {
+        self.tries.len() < STRANGER_TRIES && self.stranger_slots < STRANGER_SLOTS
+    }
+
+    fn take_key(&mut self, key: &PublicKey) -> bool {
+        let count = self.key_slots.entry(*key.as_bytes()).or_default();
+        if *count >= KEY_SLOTS {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+
+    fn release_key(&mut self, key: &[u8; 32]) {
+        if let Some(count) = self.key_slots.get_mut(key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.key_slots.remove(key);
+            }
+        }
+    }
+
+    fn count_source(&mut self, ip: IpAddr, now: Instant) -> bool {
+        if let Some(tries) = self.sources.get(&ip) {
+            if tries.len() >= SOURCE_TRIES {
+                return false;
+            }
+        } else if self.sources.len() >= SOURCE_TABLE_MAX {
+            // The oldest entry goes: the one with the oldest last try.
+            let oldest = self
+                .sources
+                .iter()
+                .min_by_key(|(_, tries)| tries.back().copied())
+                .map(|(ip, _)| *ip);
+            if let Some(oldest) = oldest {
+                self.sources.remove(&oldest);
+            }
+        }
+        self.sources.entry(ip).or_default().push_back(now);
+        true
+    }
+}
+
+/// The counts of section 8.5, shared by the loop and the slots.
+#[derive(Clone, Debug, Default)]
+pub struct Gate(Arc<Mutex<GateState>>);
+
+/// The counts now, for the tests and the log.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GateCounts {
+    pub stranger_tries: usize,
+    pub stranger_slots: usize,
+    /// The slots of each key in the list, by its short key.
+    pub key_slots: Vec<(String, usize)>,
+    pub sources: usize,
+    /// Each `Incoming` that the loop ignored.
+    pub ignored: u64,
+    /// Each `Incoming` that the loop accepted.
+    pub accepted: u64,
+}
+
+impl Gate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, GateState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The verdict for an `Incoming` that the loop saw as `seen` at `now`.
+    /// `listed` tells if a key is in the list of phones; `pairing` is the
+    /// public pairing key of the current pairing window.
+    pub fn decide(
+        &self,
+        seen: &Seen,
+        listed: &dyn Fn(&PublicKey) -> bool,
+        pairing: Option<&PublicKey>,
+        now: Instant,
+    ) -> Verdict {
+        let mut state = self.lock();
+        state.forget_old(now);
+        let verdict = match seen {
+            Seen::Relay(key) if listed(key) => {
+                if state.take_key(key) {
+                    Verdict::Accept(self.slot(SlotKind::Key(*key.as_bytes())))
+                } else {
+                    Verdict::Ignore
+                }
+            }
+            Seen::Relay(key) if pairing == Some(key) => {
+                if state.stranger_room() {
+                    state.tries.push_back(now);
+                    state.stranger_slots += 1;
+                    Verdict::Accept(self.slot(SlotKind::Stranger))
+                } else {
+                    Verdict::Ignore
+                }
+            }
+            Seen::Ip {
+                validated: false, ..
+            } => Verdict::Retry,
+            Seen::Ip {
+                addr,
+                validated: true,
+            } => {
+                if state.stranger_room() && state.count_source(addr.ip(), now) {
+                    state.tries.push_back(now);
+                    state.stranger_slots += 1;
+                    Verdict::Accept(self.slot(SlotKind::Stranger))
+                } else {
+                    Verdict::Ignore
+                }
+            }
+            Seen::Relay(_) | Seen::Other => Verdict::Ignore,
+        };
+        match verdict {
+            Verdict::Ignore => state.ignored = state.ignored.saturating_add(1),
+            Verdict::Accept(_) => state.accepted = state.accepted.saturating_add(1),
+            Verdict::Retry => {}
+        }
+        verdict
+    }
+
+    fn slot(&self, kind: SlotKind) -> Slot {
+        Slot {
+            gate: self.clone(),
+            kind,
+        }
+    }
+
+    /// The counts now.
+    pub fn counts(&self, now: Instant) -> GateCounts {
+        let mut state = self.lock();
+        state.forget_old(now);
+        let mut key_slots: Vec<(String, usize)> = state
+            .key_slots
+            .iter()
+            .map(|(key, count)| (aichatrooms_remote::pairing::short_key(key), *count))
+            .collect();
+        key_slots.sort();
+        GateCounts {
+            stranger_tries: state.tries.len(),
+            stranger_slots: state.stranger_slots,
+            key_slots,
+            sources: state.sources.len(),
+            ignored: state.ignored,
+            accepted: state.accepted,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotKind {
+    Stranger,
+    Key([u8; 32]),
+    Ended,
+}
+
+/// One slot of the gate. It ends when it drops.
+#[derive(Debug)]
+pub struct Slot {
+    gate: Gate,
+    kind: SlotKind,
+}
+
+impl Slot {
+    /// The key check proved `key`, a key in the list: the connection moves
+    /// to a slot of that key (section 8.5). `None` when that key has
+    /// [`KEY_SLOTS`] already; the slot of the stranger ends in each case.
+    pub fn into_key(mut self, key: &PublicKey) -> Option<Slot> {
+        if self.kind == SlotKind::Key(*key.as_bytes()) {
+            return Some(self);
+        }
+        let mut state = self.gate.lock();
+        Self::release(&mut state, self.kind);
+        self.kind = SlotKind::Ended;
+        if state.take_key(key) {
+            self.kind = SlotKind::Key(*key.as_bytes());
+            drop(state);
+            Some(self)
+        } else {
+            None
+        }
+    }
+
+    fn release(state: &mut GateState, kind: SlotKind) {
+        match kind {
+            SlotKind::Stranger => state.stranger_slots = state.stranger_slots.saturating_sub(1),
+            SlotKind::Key(key) => state.release_key(&key),
+            SlotKind::Ended => {}
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut state = self.gate.lock();
+        Self::release(&mut state, self.kind);
+        self.kind = SlotKind::Ended;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The network settings
+
+type MakeBuilder = dyn Fn(Option<&RelayUrl>) -> Builder + Send + Sync;
+
+/// How the service builds its endpoint. The app uses [`NetConfig::public`];
+/// a test uses an endpoint on 127.0.0.1 with no relay and no lookup.
+#[derive(Clone)]
+pub struct NetConfig {
+    make: Arc<MakeBuilder>,
+    public: bool,
+}
+
+impl std::fmt::Debug for NetConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetConfig")
+            .field("public", &self.public)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NetConfig {
+    /// The app (section 10): the public relays of the `iroh` preset, or the
+    /// own relay of the user, and the lookup service, which gets the relay
+    /// of the computer and never its IP addresses.
+    pub fn public() -> Self {
+        Self {
+            make: Arc::new(|own_relay: Option<&RelayUrl>| {
+                let builder = Endpoint::builder(presets::N0)
+                    .addr_filter(iroh::address_lookup::AddrFilter::relay_only());
+                match own_relay {
+                    Some(url) => builder.relay_mode(RelayMode::Custom(RelayMap::from(url.clone()))),
+                    None => builder,
+                }
+            }),
+            public: true,
+        }
+    }
+
+    /// `true` for the app, `false` for a test endpoint.
+    pub fn is_public(&self) -> bool {
+        self.public
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl NetConfig {
+    /// A test: 127.0.0.1 only, no relay, no lookup, no public service.
+    pub fn loopback() -> Self {
+        Self::custom(Arc::new(|_| loopback_builder()))
+    }
+
+    /// A test with its own builder (for example a relay on 127.0.0.1).
+    pub fn custom(make: Arc<MakeBuilder>) -> Self {
+        Self {
+            make,
+            public: false,
+        }
+    }
+}
+
+/// A builder for a test: 127.0.0.1 only, no relay, no lookup.
+#[cfg(any(test, feature = "test-support"))]
+pub fn loopback_builder() -> Builder {
+    let builder = Endpoint::builder(presets::Minimal)
+        .clear_address_lookup()
+        .relay_mode(RelayMode::Disabled)
+        .clear_ip_transports();
+    match builder.bind_addr((std::net::Ipv4Addr::LOCALHOST, 0)) {
+        Ok(builder) => builder,
+        // The address is valid; keep a builder with no IP transport.
+        Err(_) => Endpoint::builder(presets::Minimal)
+            .clear_address_lookup()
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports(),
+    }
+}
+
+/// The QUIC settings of the computer (sections 6.1 and 7.4): a keep-alive
+/// each 5 s, the end after 20 s with no traffic, at most 33 bidirectional
+/// streams from a phone, and no unidirectional stream from a phone.
+pub fn transport() -> QuicTransportConfig {
+    let builder = QuicTransportConfig::builder()
+        .keep_alive_interval(KEEP_ALIVE)
+        .max_concurrent_bidi_streams(VarInt::from_u32(MAX_BIDI_STREAMS))
+        .max_concurrent_uni_streams(VarInt::from_u32(0));
+    match iroh::endpoint::IdleTimeout::try_from(IDLE_END) {
+        Ok(idle) => builder.max_idle_timeout(Some(idle)),
+        Err(_) => builder,
+    }
+    .build()
+}
+
+/// Binds the endpoint of the computer with its device key.
+///
+/// # Errors
+///
+/// A text for the log when the endpoint does not bind.
+pub async fn bind(
+    net: &NetConfig,
+    own_relay: Option<&RelayUrl>,
+    key: SecretKey,
+) -> Result<Endpoint, String> {
+    (net.make)(own_relay)
+        .secret_key(key)
+        .alpns(vec![PAIR_ALPN.to_vec(), REMOTE_ALPN.to_vec()])
+        .transport_config(transport())
+        .bind()
+        .await
+        .map_err(|error| error.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// The accept loop
+
+/// What the accept loop asks the service.
+pub trait Handler: Send + Sync + 'static {
+    /// `key` is in the list of phones.
+    fn is_listed(&self, key: &PublicKey) -> bool;
+
+    /// The public pairing key of the current pairing window.
+    fn pairing_key(&self) -> Option<PublicKey>;
+
+    /// A connection completed its handshake. `remote_id()` is the key that
+    /// the handshake proved: the handler decides by it alone, and drops or
+    /// moves the slot at its key check.
+    fn connected(self: Arc<Self>, connection: Connection, slot: Slot) -> BoxFuture<'static, ()>;
+}
+
+/// The accept loop on `endpoint`, in place of `Router`. It ends when the
+/// endpoint closes; each task of a connection ends with it (the `JoinSet`
+/// aborts them when it drops).
+pub async fn accept_loop(
+    endpoint: Endpoint,
+    gate: Gate,
+    handler: Arc<dyn Handler>,
+    limit: Duration,
+) {
+    let mut tasks = JoinSet::new();
+    loop {
+        tokio::select! {
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else {
+                    break;
+                };
+                let seen = seen_of(&incoming);
+                let pairing = handler.pairing_key();
+                let listed = |key: &PublicKey| handler.is_listed(key);
+                let now = tokio::time::Instant::now().into_std();
+                match gate.decide(&seen, &listed, pairing.as_ref(), now) {
+                    Verdict::Ignore => incoming.ignore(),
+                    Verdict::Retry => {
+                        if let Err(error) = incoming.retry() {
+                            error.into_incoming().ignore();
+                        }
+                    }
+                    Verdict::Accept(slot) => match incoming.accept() {
+                        Ok(accepting) => {
+                            let handler = Arc::clone(&handler);
+                            tasks.spawn(async move {
+                                // The slot drops with a handshake that fails or
+                                // does not complete in time.
+                                if let Ok(Ok(connection)) = tokio::time::timeout(limit, accepting).await {
+                                    handler.connected(connection, slot).await;
+                                }
+                            });
+                        }
+                        Err(error) => tracing::debug!(%error, "an incoming connection did not start"),
+                    },
+                }
+            }
+        }
+    }
+    tasks.abort_all();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(seed: u8) -> PublicKey {
+        SecretKey::from_bytes(&[seed; 32]).public()
+    }
+
+    fn ip(last: u8, validated: bool) -> Seen {
+        Seen::Ip {
+            addr: SocketAddr::from(([10, 0, 0, last], 4000)),
+            validated,
+        }
+    }
+
+    #[test]
+    fn the_limits_of_section_8_5_are_these() {
+        assert_eq!(HANDSHAKE_LIMIT, Duration::from_secs(10));
+        assert_eq!(COUNT_WINDOW, Duration::from_secs(60));
+        assert_eq!(STRANGER_TRIES, 20);
+        assert_eq!(STRANGER_SLOTS, 4);
+        assert_eq!(KEY_SLOTS, 2);
+        assert_eq!(SOURCE_TRIES, 5);
+        assert_eq!(SOURCE_TABLE_MAX, 256);
+        let limits = Limits::default();
+        assert_eq!(limits.handshake, HANDSHAKE_LIMIT);
+        assert_eq!(limits.code_life, Duration::from_secs(5 * 60));
+        assert_eq!(limits.unconfirmed_life, Duration::from_secs(10 * 60));
+        assert_eq!(limits.hello, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn an_unknown_key_and_another_kind_are_ignored_with_no_count() {
+        let gate = Gate::new();
+        let now = Instant::now();
+        let none = |_: &PublicKey| false;
+        let pairing = key(9);
+        for seen in [Seen::Relay(key(1)), Seen::Other] {
+            for window in [None, Some(&pairing)] {
+                assert_eq!(gate.decide(&seen, &none, window, now).name(), "ignore");
+            }
+        }
+        let counts = gate.counts(now);
+        assert_eq!((counts.stranger_tries, counts.stranger_slots), (0, 0));
+        assert_eq!(counts.ignored, 4);
+    }
+
+    #[test]
+    fn the_pairing_key_passes_only_in_its_window() {
+        let gate = Gate::new();
+        let now = Instant::now();
+        let none = |_: &PublicKey| false;
+        let pairing = key(9);
+        assert_eq!(
+            gate.decide(&Seen::Relay(pairing), &none, None, now).name(),
+            "ignore"
+        );
+        let verdict = gate.decide(&Seen::Relay(pairing), &none, Some(&pairing), now);
+        assert_eq!(verdict.name(), "accept-stranger");
+        assert_eq!(gate.counts(now).stranger_slots, 1);
+        drop(verdict);
+        assert_eq!(gate.counts(now).stranger_slots, 0);
+        assert_eq!(gate.counts(now).stranger_tries, 1);
+    }
+
+    #[test]
+    fn a_connection_with_no_relay_must_be_validated_first() {
+        let gate = Gate::new();
+        let now = Instant::now();
+        let none = |_: &PublicKey| false;
+        assert_eq!(gate.decide(&ip(1, false), &none, None, now).name(), "retry");
+        assert_eq!(gate.counts(now).stranger_tries, 0);
+        let slot = gate.decide(&ip(1, true), &none, None, now);
+        assert_eq!(slot.name(), "accept-stranger");
+        assert_eq!(gate.counts(now).sources, 1);
+    }
+
+    #[test]
+    fn strangers_have_four_slots_and_twenty_tries_in_a_minute() {
+        let gate = Gate::new();
+        let start = Instant::now();
+        let none = |_: &PublicKey| false;
+        let pairing = key(9);
+        let mut held = Vec::new();
+        for _ in 0..STRANGER_SLOTS {
+            held.push(gate.decide(&Seen::Relay(pairing), &none, Some(&pairing), start));
+        }
+        assert_eq!(
+            gate.decide(&Seen::Relay(pairing), &none, Some(&pairing), start)
+                .name(),
+            "ignore"
+        );
+        held.clear();
+        // 4 tries so far; 16 more fit in the minute.
+        for _ in 4..STRANGER_TRIES {
+            let slot = gate.decide(&Seen::Relay(pairing), &none, Some(&pairing), start);
+            assert_eq!(slot.name(), "accept-stranger");
+        }
+        assert_eq!(
+            gate.decide(&Seen::Relay(pairing), &none, Some(&pairing), start)
+                .name(),
+            "ignore"
+        );
+        // After the minute, the tries are free again.
+        let later = start + COUNT_WINDOW;
+        assert_eq!(
+            gate.decide(&Seen::Relay(pairing), &none, Some(&pairing), later)
+                .name(),
+            "accept-stranger"
+        );
+    }
+
+    #[test]
+    fn one_source_address_has_five_tries_in_a_minute() {
+        let gate = Gate::new();
+        let now = Instant::now();
+        let none = |_: &PublicKey| false;
+        for _ in 0..SOURCE_TRIES {
+            assert_eq!(
+                gate.decide(&ip(1, true), &none, None, now).name(),
+                "accept-stranger"
+            );
+        }
+        assert_eq!(gate.decide(&ip(1, true), &none, None, now).name(), "ignore");
+        // Another address still has its tries.
+        assert_eq!(
+            gate.decide(&ip(2, true), &none, None, now).name(),
+            "accept-stranger"
+        );
+    }
+
+    #[test]
+    fn the_table_of_source_addresses_keeps_256_entries() {
+        let gate = Gate::new();
+        let start = Instant::now();
+        let none = |_: &PublicKey| false;
+        let mut state = gate.lock();
+        for n in 0..SOURCE_TABLE_MAX + 10 {
+            let at = start + Duration::from_millis(n as u64);
+            let ip = IpAddr::from([10, 1, (n / 256) as u8, (n % 256) as u8]);
+            assert!(state.count_source(ip, at));
+        }
+        assert_eq!(state.sources.len(), SOURCE_TABLE_MAX);
+        // The oldest entries went first.
+        assert!(!state.sources.contains_key(&IpAddr::from([10, 1, 0, 0])));
+        drop(state);
+        let _ = gate.decide(&ip(1, true), &none, None, start);
+    }
+
+    #[test]
+    fn a_key_in_the_list_has_two_slots_and_counts_no_try() {
+        let gate = Gate::new();
+        let now = Instant::now();
+        let phone = key(1);
+        let listed = move |k: &PublicKey| *k == phone;
+        let first = gate.decide(&Seen::Relay(phone), &listed, None, now);
+        let second = gate.decide(&Seen::Relay(phone), &listed, None, now);
+        assert_eq!(first.name(), "accept-key");
+        assert_eq!(second.name(), "accept-key");
+        assert_eq!(
+            gate.decide(&Seen::Relay(phone), &listed, None, now).name(),
+            "ignore"
+        );
+        assert_eq!(gate.counts(now).stranger_tries, 0);
+        drop(first);
+        assert_eq!(
+            gate.decide(&Seen::Relay(phone), &listed, None, now).name(),
+            "accept-key"
+        );
+    }
+
+    #[test]
+    fn a_stranger_that_proves_a_key_in_the_list_moves_to_a_slot_of_that_key() {
+        let gate = Gate::new();
+        let now = Instant::now();
+        let phone = key(1);
+        let none = |_: &PublicKey| false;
+        let Verdict::Accept(slot) = gate.decide(&ip(1, true), &none, None, now) else {
+            panic!("accepted");
+        };
+        let slot = slot.into_key(&phone).unwrap();
+        let counts = gate.counts(now);
+        assert_eq!(counts.stranger_slots, 0);
+        assert_eq!(
+            counts.key_slots,
+            vec![(aichatrooms_remote::pairing::short_key(phone.as_bytes()), 1)]
+        );
+        // A third slot of the same key is refused, and the stranger slot ends.
+        let listed = move |k: &PublicKey| *k == phone;
+        let _second = gate.decide(&Seen::Relay(phone), &listed, None, now);
+        let Verdict::Accept(third) = gate.decide(&ip(2, true), &none, None, now) else {
+            panic!("accepted");
+        };
+        assert!(third.into_key(&phone).is_none());
+        assert_eq!(gate.counts(now).stranger_slots, 0);
+        drop(slot);
+        assert_eq!(gate.counts(now).key_slots.len(), 1);
+    }
+
+    #[test]
+    fn a_slot_of_one_key_that_proves_another_key_moves() {
+        let gate = Gate::new();
+        let now = Instant::now();
+        let p = key(1);
+        let q = key(2);
+        let listed = move |k: &PublicKey| *k == p || *k == q;
+        let Verdict::Accept(slot) = gate.decide(&Seen::Relay(p), &listed, None, now) else {
+            panic!("accepted");
+        };
+        let slot = slot.into_key(&q).unwrap();
+        let counts = gate.counts(now);
+        assert_eq!(
+            counts.key_slots,
+            vec![(aichatrooms_remote::pairing::short_key(q.as_bytes()), 1)]
+        );
+        drop(slot);
+        assert!(gate.counts(now).key_slots.is_empty());
+    }
+
+    #[test]
+    fn the_test_endpoint_has_no_relay_and_no_public_service() {
+        assert!(!NetConfig::loopback().is_public());
+        assert!(NetConfig::public().is_public());
+    }
+}

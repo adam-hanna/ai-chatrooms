@@ -36,7 +36,9 @@ harness = false
 # does not get the feature in its tests.
 no-login-shell = []
 # The helpers of the tests in `process/platform.rs` and its system files (a
-# fake CLI, a link, a pause of a process, facts of the system). Only the self
+# fake CLI, a link, a pause of a process, facts of the system), and the test
+# hooks of remote access in `remote/` (a scripted OS side, loopback endpoints,
+# a phone of raw frames, phone issue 1.1). Only the self
 # dev-dependency below turns it on, as for `no-login-shell`: `cargo build`,
 # `tauri dev` and the bundle do not have these functions.
 test-support = []
@@ -56,14 +58,34 @@ async-trait = "0.1.92"
 # The HTTP server of the bus (docs/design.md, section 5.1).
 axum = "0.8.9"
 futures = "0.3.34"
+# The name of the computer in the pairing code and in the Welcome of a phone
+# (docs/design-phone.md, sections 7.2 and 8.1; phone issue 1.1).
+gethostname = "1.1.0"
 # 32 random bytes for a member token and for a child marker, from the OS.
 getrandom = "0.4.3"
+# The check of remote.json: HMAC-SHA-256 with the file key of the key store
+# (docs/design-phone.md, section 9.2; phone issue 1.1). `hkdf` of the shared
+# crate already uses this version.
+hmac = "0.13.0"
 http = "1.6.0"
 # The bus serves each HTTP connection itself, so that it can set a header read
 # timeout, cap the count of connections and close each connection at `stop`
 # (issue #65). `axum` already uses these two versions.
 hyper = { version = "1.13.0", features = ["http1", "server"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
+# Remote access for the phone app (docs/design-phone.md, section 10; phone
+# issue 1.1): a QUIC endpoint that a phone dials by the public key of the
+# computer, with relays. Default features off: the TLS feature with the
+# post-quantum key exchange, and no port mapper, so the app does not change
+# the router of the user. Spike S0 (section 8.5) proved the filter with this
+# version: run the spike again and read the places of section 8.5, point 1,
+# before an update.
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring-ml-kem"] }
+# The key store of the OS for the keys of remote access, only in a release
+# build (docs/design-phone.md, sections 9.3 and 9.4): the macOS Keychain, the
+# Windows Credential Manager and the Secret Service on Linux (the default
+# feature `v1`). A debug build and the tests never call it.
+keyring = "4.2.0"
 # The bus MCP server: rmcp's Streamable HTTP transport, mounted in axum.
 # `spikes/mcp-test-server` tested this pair.
 rmcp = { version = "3.12.1", default-features = false, features = [
@@ -158,6 +180,14 @@ ai-chatrooms = { path = ".", features = ["no-login-shell", "test-support"] }
 minisign = { version = "0.11.0", default-features = false }
 # The key store in memory of the shared crate, for the tests of remote access.
 aichatrooms-remote = { path = "remote", features = ["test-support"] }
+# A relay server inside the test process, on 127.0.0.1 only, for
+# tests/remote_relay_filter.rs (docs/design-phone.md, section 21.1). The app
+# does not get it. `test-utils` gives the self-signed certificate.
+iroh-relay = { version = "=1.7.0", default-features = false, features = [
+  "server",
+  "test-utils",
+  "tls-ring-ml-kem",
+] }
 proptest = "1.12.0"
 # The source rules of tests/architecture.rs.
 regex = "1.13.2"

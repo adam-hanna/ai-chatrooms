@@ -1098,7 +1098,7 @@ const UPDATE_COMMANDS_WITHOUT_CORE: &[&str] = &[
 
 /// Phone issue 0.2 (`docs/design-phone.md`, section 5.4): the commands of
 /// remote access. They do not wait for the core: remote access keeps its own
-/// state. Each one is a stub that answers `internal` until issue 1.1.
+/// state. Phone issue 1.1 builds them.
 const REMOTE_COMMANDS_WITHOUT_CORE: &[&str] = &[
     "begin_pairing",
     "cancel_pairing",
@@ -1106,6 +1106,20 @@ const REMOTE_COMMANDS_WITHOUT_CORE: &[&str] = &[
     "revoke_phone",
     "set_remote_access",
 ];
+
+/// Checks the answer of a command of remote access with no service (the
+/// core did not start, or starts no remote access): `get_remote_access`
+/// gives the state, and each other command `unavailable` (phone issue 1.1).
+fn assert_remote_without_service(name: &str, answer: Result<Value, Value>) {
+    if name == "get_remote_access" {
+        let view = answer.unwrap();
+        assert!(view["state"]["kind"].is_string(), "{name}: {view}");
+        assert!(view["pairing"].is_null(), "{name}: {view}");
+        return;
+    }
+    let error = answer.unwrap_err();
+    assert_eq!(error_kind(&error), "unavailable", "{name}: {error}");
+}
 
 /// Checks the answer of a stub: `internal`, "not implemented".
 fn assert_stub(name: &str, answer: Result<Value, Value>) {
@@ -1431,7 +1445,7 @@ fn only_the_main_window_can_call_an_app_command() {
             continue;
         }
         if REMOTE_COMMANDS_WITHOUT_CORE.contains(name) {
-            assert_stub(name, invoke_with(&main, name, valid_args(name)));
+            assert_remote_without_service(name, invoke_with(&main, name, valid_args(name)));
             continue;
         }
         let error = invoke_with(&main, name, valid_args(name)).unwrap_err();
@@ -1913,7 +1927,7 @@ fn each_command_rejects_with_startup_when_the_startup_failed() {
             continue;
         }
         if REMOTE_COMMANDS_WITHOUT_CORE.contains(name) {
-            assert_stub(name, invoke_with(&window, name, valid_args(name)));
+            assert_remote_without_service(name, invoke_with(&window, name, valid_args(name)));
             continue;
         }
         let error = invoke_with(&window, name, valid_args(name)).unwrap_err();
@@ -3998,20 +4012,28 @@ fn the_delete_of_a_worktree_sends_data_changed_and_a_failed_delete_sends_none() 
     assert_no_data_event(&harness, &received, part);
 }
 
-/// The commands of remote access are stubs that do not wait for the core,
-/// and `list_folders` is a stub behind the core (phone issue 0.2).
+/// The commands of remote access do not wait for the core: with no service
+/// (the core is still starting, or a core of the tests that starts no remote
+/// access) the state says "off" and each change is `unavailable` (phone
+/// issue 1.1). `list_folders` is a stub behind the core (phone issue 0.2).
 #[test]
-fn the_commands_of_remote_access_and_the_folder_browser_are_stubs() {
+fn the_commands_of_remote_access_answer_with_no_core_and_the_folder_browser_is_a_stub() {
     let app = app();
     let window = main_window(&app);
     // The core is still starting: the commands of remote access answer.
     for name in REMOTE_COMMANDS_WITHOUT_CORE {
-        assert_stub(name, invoke_with(&window, name, valid_args(name)));
+        assert_remote_without_service(name, invoke_with(&window, name, valid_args(name)));
     }
+    let view = invoke_with(&window, "get_remote_access", json!({})).unwrap();
+    assert_eq!(view["state"]["kind"], "off");
     let harness = Harness::new(None, None);
-    for name in REMOTE_COMMANDS_WITHOUT_CORE.iter().chain(&["list_folders"]) {
-        assert_stub(name, harness.invoke(name, valid_args(name)));
+    for name in REMOTE_COMMANDS_WITHOUT_CORE {
+        assert_remote_without_service(name, harness.invoke(name, valid_args(name)));
     }
+    assert_stub(
+        "list_folders",
+        harness.invoke("list_folders", valid_args("list_folders")),
+    );
     // Each change of the settings is one argument of its own.
     for change in [
         json!({ "kind": "turn_on" }),
@@ -4020,7 +4042,7 @@ fn the_commands_of_remote_access_and_the_folder_browser_are_stubs() {
         json!({ "kind": "own_relay", "url": null }),
         json!({ "kind": "reset" }),
     ] {
-        assert_stub(
+        assert_remote_without_service(
             "set_remote_access",
             harness.invoke("set_remote_access", json!({ "change": change })),
         );
