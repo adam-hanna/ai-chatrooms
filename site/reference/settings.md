@@ -48,14 +48,14 @@ Five toggles:
 
 - an agent needs approval,
 - an agent stops with an error,
-- a guardrail holds a message,
+- a guardrail holds a message, or a message waits for your decision,
 - a room is quiet (off by default),
 - an agent now uses your API key.
 
-The app shows a notification only when its window is not in front, about 10 seconds after the event. A notification holds the room name, the agent name and the kind of the event, and for some kinds a count of messages or the name of a guardrail. It never holds a message, a tool input, a path or a token.
+The app shows a notification only when its window is not in front, about 10 seconds after the event. A notification holds the room name and the kind of the event. For some kinds it also holds the name of one agent, a count of requests, agents or messages, or the names of the guardrails that held work. It never holds a message, a tool input, a path or a token.
 
 **Send a test notification** sends one notification. If nothing shows, turn on notifications for the app in the notification settings of your system.
 
 ## Data {#data}
 
-The path and the size of the database, the log folder, and **Show in Finder** for each (the label is the same on Windows and Linux). **Export room…** exports a room: see [Export a room](../guide/templates-export-delete#export).
+The path and the size of the database, the log folder, and **Show in file manager** for each. The button opens the file manager of your system: Finder on macOS, File Explorer on Windows, and the file manager of your desktop on Linux. **Export room…** exports a room: see [Export a room](../guide/templates-export-delete#export).
