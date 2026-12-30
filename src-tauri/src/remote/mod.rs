@@ -69,6 +69,10 @@ use crate::error::{CommandError, ErrorKind};
 use crate::events::{EventSink, UiEvent};
 use crate::state::Core;
 
+/// The close of a connection of a phone that has no free slot (section 8.5).
+/// It is not a code of [`CloseCode`] (section 7.3): the phone tries again.
+pub const NO_FREE_SLOT: VarInt = VarInt::from_u32(0);
+
 /// The most time that the shutdown of the core gives to the stop of remote
 /// access, inside the 5 s of the shutdown (`docs/design-phone.md`, section
 /// 13.1).
@@ -594,6 +598,23 @@ impl RemoteService {
 
 #[cfg(any(test, feature = "test-support"))]
 impl RemoteService {
+    /// Takes `count` slots of `key` from the gate, as connections through a
+    /// relay with that key would. `None` with no endpoint; fewer slots when
+    /// the gate has no more.
+    pub fn hold_key_slots(&self, key: &PublicKey, count: usize) -> Option<Vec<Slot>> {
+        let gate = self.inner.lock().running.as_ref().map(|r| r.gate.clone())?;
+        let now = tokio::time::Instant::now().into_std();
+        let slots = (0..count)
+            .filter_map(
+                |_| match gate.decide(&endpoint::Seen::Relay(*key), &|_| true, None, now) {
+                    endpoint::Verdict::Accept(slot) => Some(slot),
+                    _ => None,
+                },
+            )
+            .collect();
+        Some(slots)
+    }
+
     /// The endpoint exists (section 10: off means no endpoint).
     pub fn has_endpoint(&self) -> bool {
         self.inner.lock().running.is_some()
@@ -1598,7 +1619,11 @@ impl Service {
             }
             let Some(slot) = slot.into_key(&key) else {
                 tracing::debug!(key = %key.fmt_short(), "a phone has no free slot");
-                close(&connection, CloseCode::Replaced, b"");
+                // Section 7.3 has no code for "no free slot", and the phone
+                // stops on each code of `CloseCode` but `Stopping`, whose
+                // text is wrong here. A code that the phone does not know is
+                // a normal close: the phone tries again by its usual rule.
+                connection.close(NO_FREE_SLOT, b"");
                 return;
             };
             self.phone_session(connection, key, slot).await;

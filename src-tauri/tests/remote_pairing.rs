@@ -615,6 +615,60 @@ async fn a_new_connection_of_a_phone_replaces_the_old_one() {
 }
 
 #[tokio::test]
+async fn a_phone_with_no_free_slot_gets_a_close_after_which_it_tries_again() {
+    let rig = rig().await;
+    let device = rig.pair_phone("Pixel").await;
+    // Both slots of the key are in use (section 8.5: at most 2 for each key).
+    let _held = rig.service.hold_key_slots(&device.public(), 2).unwrap();
+    assert_eq!(_held.len(), 2);
+    let phone = endpoint(device.clone()).await;
+    let connection = tokio::time::timeout(
+        WAIT,
+        phone.connect(
+            rig.service.endpoint_addr().unwrap(),
+            aichatrooms_remote::wire::REMOTE_ALPN,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let code = match tokio::time::timeout(WAIT, connection.closed())
+        .await
+        .unwrap()
+    {
+        iroh::endpoint::ConnectionError::ApplicationClosed(close) => close.error_code.into_inner(),
+        other => panic!("not an application close: {other:?}"),
+    };
+    assert_eq!(code, ai_chatrooms::remote::NO_FREE_SLOT.into_inner());
+    // Not a code of section 7.3: the phone tries again by its usual rule, and
+    // does not stop as on `Replaced`.
+    assert!(CloseCode::from_code(code).is_none());
+    assert_ne!(code, u64::from(CloseCode::Replaced.code()));
+    assert_eq!(rig.service.live_sessions(), 0);
+}
+
+#[tokio::test]
+async fn turn_off_closes_each_phone_connection_with_remote_off() {
+    let rig = rig().await;
+    let first = rig.pair_phone("Pixel").await;
+    let second = rig.pair_phone("Tablet").await;
+    let (_a, link_a) = rig.connect(&first).await;
+    let (_b, link_b) = rig.connect(&second).await;
+    assert_eq!(rig.service.live_sessions(), 2);
+    rig.service
+        .change(RemoteAccessChange::TurnOff)
+        .await
+        .unwrap();
+    assert!(!rig.service.has_endpoint());
+    for link in [&link_a, &link_b] {
+        assert_eq!(
+            link.closed_code(WAIT).await,
+            Some(u64::from(CloseCode::RemoteOff.code()))
+        );
+    }
+}
+
+#[tokio::test]
 async fn revoke_writes_the_file_then_closes_the_connection_with_not_paired() {
     let rig = rig().await;
     let device = rig.pair_phone("Pixel").await;
