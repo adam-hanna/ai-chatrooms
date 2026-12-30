@@ -564,8 +564,16 @@ describe("the notices file in each package", () => {
       "checkNoticesFile(join(installDir, NOTICES_FILE))",
     );
     const linux = smoke("release-smoke-linux.mjs");
-    expect(linux).toContain('checkNoticesFile(join("/usr/lib", config.productName, NOTICES_FILE))');
-    expect(linux).toContain('join(run.image, "usr", "lib", config.productName, NOTICES_FILE)');
+    expect(linux).toContain('const notices = join("/usr/lib", config.productName, NOTICES_FILE);');
+    expect(linux).toContain(
+      'checkNoticesFile(notices) ?? checkNoSystemNotices(readFileSync(notices, "utf8"));',
+    );
+    expect(linux).toContain(
+      'const notices = join(run.image, "usr", "lib", config.productName, NOTICES_FILE);',
+    );
+    expect(linux).toContain(
+      'checkSystemNotices(readFileSync(notices, "utf8"), (path) =>\n        existsSync(join(run.image, path)),',
+    );
     // The workflow runs each of them on the files that the user downloads.
     expect(stepsOf(job("macos")).some((s) => s.includes("node scripts/release-smoke.mjs"))).toBe(
       true,
