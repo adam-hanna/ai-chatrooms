@@ -21,8 +21,10 @@ import {
   FETCH_HINT,
   FIRST_LINE,
   isLicenceName,
+  LIMITS,
   licenceFiles,
   licenceIds,
+  longerThanKnown,
   normalizeExpression,
   npmPackagesOf,
   ownerLines,
@@ -31,8 +33,11 @@ import {
   renderNotices,
   rustcInfo,
   rustStdEntry,
+  sharedEntries,
+  sizeProblem,
   targetsToCheck,
   vendoredOf,
+  warningLines,
 } from "./third-party-notices.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -473,6 +478,20 @@ describe("licence files in subfolders", () => {
     );
   }
 
+  // The review of the notice of the tests, which has no licence that the script knows.
+  const ACCEPT = [
+    {
+      kind: "crate",
+      name: "deep",
+      version: "1.0.0",
+      path: "tests/data/NOTICE",
+      licence: "MIT",
+      reason: "test",
+    },
+  ];
+  const UNKNOWN =
+    "crate deep 1.0.0: the script does not know the licence of the text tests/data/NOTICE. Review the text, and add an entry to scripts/notices/accept.json";
+
   test("each licence file of each subfolder, sorted by path, after the own files", () => {
     nestedCrate();
     const folder = join(tree, "registry", "deep-1.0.0");
@@ -537,18 +556,22 @@ describe("licence files in subfolders", () => {
       folder: "vendor",
       reason: "test",
     };
-    const passed = checkPackages(crates, allow, STANDARD, [rule]);
+    const passed = checkPackages(crates, allow, STANDARD, { skip: [rule], accept: ACCEPT });
     expect(passed.problems).toEqual([]);
     // Apache-2.0 is in the expression; MIT is on the list by itself.
     expect([...passed.used].sort()).toEqual(["Apache-2.0 AND ISC", "MIT"]);
-    // The notice of the tests has no licence that the script knows: it is named, and passes.
-    expect(passed.unclassified).toEqual(["crate deep 1.0.0: tests/data/NOTICE"]);
     expect([...passed.usedRules]).toEqual([rule]);
+    expect([...passed.usedAccepts]).toEqual(ACCEPT);
 
-    const failed = checkPackages(crates, allowOf("Apache-2.0 AND ISC"), STANDARD, []);
+    // With no entry in accept.json, the notice of the tests fails the run.
+    const unreviewed = checkPackages(crates, allow, STANDARD, { skip: [rule] });
+    expect(unreviewed.problems).toEqual([UNKNOWN]);
+
+    const failed = checkPackages(crates, allowOf("Apache-2.0 AND ISC"), STANDARD);
     expect(failed.problems).toEqual([
       "crate deep 1.0.0 has the licence MIT in src/other/COPYING; its package data does not name it, and the allow list scripts/notices/allow.json does not have it by itself",
       "crate deep 1.0.0 has the licence MIT in src/polyfill/once_cell/LICENSE-MIT; its package data does not name it, and the allow list scripts/notices/allow.json does not have it by itself",
+      UNKNOWN,
       "crate deep 1.0.0 has the licence GPL in vendor/c-lib/COPYING; its package data does not name it, and the allow list scripts/notices/allow.json does not have it by itself",
     ]);
   });
@@ -569,7 +592,7 @@ describe("licence files in subfolders", () => {
       cratesOf("deep v1.0.0", metadata),
       allowOf("Apache-2.0 AND ISC", "MIT"),
       STANDARD,
-      [rule],
+      { skip: [rule], accept: ACCEPT },
     );
     expect(result.notes).toEqual([
       "the skip rule of crate deep 1.0.0 for vendor does not apply: the build turns on its feature vendored",
@@ -582,7 +605,7 @@ describe("licence files in subfolders", () => {
       cratesOf("deep v1.0.0", metadataOf([pkg])),
       allowOf("Apache-2.0 AND ISC", "MIT"),
       STANDARD,
-      [{ ...rule, version: "2.0.0" }],
+      { skip: [{ ...rule, version: "2.0.0" }], accept: ACCEPT },
     );
     expect(other.usedRules.size).toBe(0);
   });
@@ -594,7 +617,7 @@ describe("licence files in subfolders", () => {
       cratesOf("deep v1.0.0", metadataOf([pkg])),
       allowOf("Apache-2.0 AND ISC", "MIT"),
       STANDARD,
-      [rule],
+      { skip: [rule], accept: ACCEPT },
     );
     const text = renderNotices({ product: "P", version: "1", target: "t", entries });
     expect(text).toContain(
@@ -732,5 +755,193 @@ describe("the data of the repository: subfolders and copied code", () => {
     );
     expect(licence).toContain(vite.files[0].text);
     expect(vite.files[0].text).toMatch(/^MIT License\n\nCopyright \(c\) .*Vite contributors/);
+  });
+});
+
+describe("review round 2", () => {
+  /** The problems of one MIT crate with the text `text` in a subfolder. */
+  function problemsOf(text, options = {}) {
+    const pkg = crate("one", "1.0.0", "MIT", { LICENSE: MIT_FILE, "sub/LICENSE": text });
+    return checkPackages(
+      cratesOf("one v1.0.0", metadataOf([pkg])),
+      allowOf("MIT", "Apache-2.0"),
+      STANDARD,
+      options,
+    ).problems;
+  }
+
+  test("the invented texts of the review each fail the run", () => {
+    const texts = [
+      "GNU GENERAL PUBLIC LICENSE Version 3, 29 June 2007",
+      "GNU LESSER GENERAL PUBLIC LICENSE Version 2.1",
+      "SPDX-License-Identifier: GPL-2.0-or-later",
+      "This code is licensed under the GPLv3.",
+      "Eclipse Public License - v 2.0",
+      "COMMON DEVELOPMENT AND DISTRIBUTION LICENSE (CDDL) Version 1.0",
+      "EUROPEAN UNION PUBLIC LICENCE v. 1.2",
+      'Open Software License ("OSL") v. 3.0',
+      "Attribution-ShareAlike 4.0 International",
+      "Creative Commons Attribution-ShareAlike 4.0 International Public License",
+      'Academic Free License ("AFL") v. 2.1',
+      "GNU Free Documentation License Version 1.3, 3 November 2008",
+      `${MIT_BODY}\n\nEclipse Public License - v 2.0`,
+      // A known text and a long text of a licence that the marks do not find.
+      `${MIT_BODY}\n\n${"Our own terms of use. ".repeat(200)}`,
+      "Our own terms of use.",
+    ];
+    for (const text of texts) {
+      expect(problemsOf(text), text.slice(0, 60)).not.toEqual([]);
+    }
+    // The control: the known text alone passes.
+    expect(problemsOf(MIT_BODY)).toEqual([]);
+  });
+
+  test("the IDs of the SPDX-License-Identifier lines; a text with two licences has both", () => {
+    expect(classifyText("// SPDX-License-Identifier: MIT OR Apache-2.0\n")).toEqual([
+      "MIT",
+      "Apache-2.0",
+    ]);
+    // The short form also gives the name of the family.
+    expect(classifyText("/* SPDX-License-Identifier: GPL-2.0-or-later */")).toEqual([
+      "GPL-2.0-or-later",
+      "GPL",
+    ]);
+    expect(classifyText(`${MIT_BODY}\nEclipse Public License - v 2.0`)).toEqual(["MIT", "EPL"]);
+    expect(classifyText("licensed under the LGPL v2.1 or the AGPLv3")).toEqual(["GPL"]);
+    expect(longerThanKnown(MIT_BODY, ["MIT"])).toBe(false);
+    expect(longerThanKnown(`${MIT_BODY} ${"x ".repeat(2000)}`, ["MIT"])).toBe(true);
+    expect(longerThanKnown("x ".repeat(5000), ["GPL"])).toBe(false);
+  });
+
+  test("an entry of accept.json lets a reviewed text pass, with its licence checked", () => {
+    const entry = {
+      kind: "crate",
+      name: "one",
+      version: "1.0.0",
+      path: "sub/LICENSE",
+      reason: "t",
+    };
+    expect(problemsOf("Our own terms of use.", { accept: [{ ...entry, licence: "MIT" }] })).toEqual(
+      [],
+    );
+    expect(
+      problemsOf("Our own terms of use.", { accept: [{ ...entry, licence: "EPL-2.0" }] }),
+    ).toEqual([
+      "crate one 1.0.0 has the licence EPL-2.0 in sub/LICENSE; its package data does not name it, and the allow list scripts/notices/allow.json does not have it by itself",
+    ]);
+    // An entry does not hide a licence that the script finds.
+    expect(
+      problemsOf(GPL_BODY, { accept: [{ ...entry, licence: "MIT" }] }).some((p) =>
+        p.includes("the licence GPL in sub/LICENSE"),
+      ),
+    ).toBe(true);
+    // An entry of another version does not count.
+    expect(
+      problemsOf("Our own terms of use.", {
+        accept: [{ ...entry, version: "2.0.0", licence: "MIT" }],
+      }),
+    ).not.toEqual([]);
+  });
+
+  test("a warning is also a ::warning:: line in GitHub Actions", () => {
+    expect(warningLines(["look at this"], {})).toEqual(["third-party-notices: look at this"]);
+    expect(warningLines(["look at this"], { GITHUB_ACTIONS: "true" })).toEqual([
+      "third-party-notices: look at this",
+      "::warning title=Third-party notices::look at this",
+    ]);
+  });
+
+  test("the files NOTICES and THIRD-PARTY-NOTICES are licence files", () => {
+    for (const name of [
+      "NOTICES",
+      "NOTICES.md",
+      "THIRD-PARTY-NOTICES.txt",
+      "THIRDPARTYNOTICES",
+      "ThirdPartyNotices.txt",
+      "third_party_notices",
+      "THIRD-PARTY",
+    ]) {
+      expect(isLicenceName(name), name).toBe(true);
+    }
+    expect(isLicenceName("notices.rs")).toBe(false);
+    expect(isLicenceName("third_party.rs")).toBe(false);
+    expect(isLicenceName("NOTICEBOARD")).toBe(false);
+  });
+
+  test("the entries of each target have the Rust standard library", () => {
+    npmPackage(tree, { name: "the-app", dependencies: { ui: "1" } });
+    npmPackage(join(tree, "node_modules", "ui"), { name: "ui", version: "1.0.0", license: "MIT" });
+    write(join(tree, "src", "qr.ts"), "// code");
+    write(join(tree, "notices", "qr.txt"), "QR notice");
+    const shared = sharedEntries({
+      projectRoot: tree,
+      release: "1.2.3",
+      standardTexts: STANDARD,
+      vendored: [
+        {
+          name: "qr-lib",
+          license: "MIT",
+          source: "src/qr.ts",
+          origin: "https://example.com",
+          notice: "notices/qr.txt",
+          use: "A use.",
+        },
+      ],
+    });
+    expect(shared.map((e) => `${e.kind} ${e.name} ${e.version}`)).toEqual([
+      "toolchain Rust standard library 1.2.3",
+      "npm ui 1.0.0",
+      "vendored qr-lib ",
+    ]);
+  });
+
+  test("the bounds of the walk and of the file", () => {
+    const pkg = crate("big", "1.0.0", "MIT", {
+      LICENSE: MIT_FILE,
+      "a/b/c/LICENSE": MIT_BODY,
+      "x/LICENSE": "y".repeat(2000),
+    });
+    const folder = join(tree, "registry", "big-1.0.0");
+    expect(() => licenceFiles(folder, undefined, [], { ...LIMITS, depth: 2 })).toThrow(
+      "the folder a/b/c is deeper than 2 folders",
+    );
+    expect(() => licenceFiles(folder, undefined, [], { ...LIMITS, entries: 3 })).toThrow(
+      "the package has more than 3 files and folders",
+    );
+    expect(() => licenceFiles(folder, undefined, [], { ...LIMITS, textBytes: 1000 })).toThrow(
+      "the licence file x/LICENSE has 2000 bytes, over 1000",
+    );
+    expect(licenceFiles(folder).length).toBe(3);
+    // checkPackages names the package.
+    expect(() =>
+      checkPackages(cratesOf("big v1.0.0", metadataOf([pkg])), allowOf("MIT"), STANDARD, {
+        limits: { ...LIMITS, textBytes: 1000 },
+      }),
+    ).toThrow("crate big 1.0.0: the licence file x/LICENSE has 2000 bytes, over 1000");
+    expect(sizeProblem("é".repeat(6), 12)).toBeUndefined();
+    expect(sizeProblem("é".repeat(7), 12)).toBe(
+      "the notices file has 14 bytes, over the bound of 12 (LIMITS.outputBytes)",
+    );
+  });
+
+  test("the bound of the file is far below the limit of the command of the app", () => {
+    const app = readFileSync(join(root, "src-tauri", "src", "commands", "app.rs"), "utf8");
+    const match = /const NOTICES_LIMIT: u64 = (\d+) \* 1024 \* 1024;/.exec(app);
+    expect(match).not.toBeNull();
+    expect(LIMITS.outputBytes * 4).toBeLessThanOrEqual(Number(match[1]) * 1024 * 1024);
+    expect(LIMITS.textBytes).toBeLessThanOrEqual(LIMITS.outputBytes);
+  });
+
+  test("accept.json has the fields of each entry", () => {
+    const accept = JSON.parse(
+      readFileSync(join(root, "scripts", "notices", "accept.json"), "utf8"),
+    );
+    for (const entry of accept.texts) {
+      expect(["crate", "npm"]).toContain(entry.kind);
+      for (const key of ["name", "version", "path", "licence", "reason"]) {
+        expect(typeof entry[key]).toBe("string");
+        expect(entry[key]).not.toBe("");
+      }
+    }
   });
 });

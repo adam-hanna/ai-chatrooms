@@ -33,10 +33,15 @@
 // file, under their path in the package: for example the code of another
 // project that a crate copied into a subfolder. Each subfolder counts, but a
 // folder that a rule of scripts/notices/skip.json leaves out (each rule has its
-// reason and its review). The script finds the licence of each such text. A
-// licence that the expression of the package does not name must be on the
-// allow list by itself. A text with no licence that the script knows does not
-// stop the script: it prints the text, for a review.
+// reason and its review). The script finds the licence of each such text, from
+// its `SPDX-License-Identifier:` lines and from the marks of the texts that it
+// knows. A licence that the expression of the package does not name must be
+// on the allow list by itself. A text with no licence that the script knows,
+// or a text that is longer than the known texts of its licences, stops the
+// script, unless an entry of scripts/notices/accept.json (with its review)
+// names the text and its licence.
+//
+// The walk and the file have bounds (LIMITS): over a bound the script fails.
 //
 // The script fails, and writes no file, when a package has no licence
 // expression, when a package has no licence text and no standard text exists
@@ -91,7 +96,10 @@ export const DEFAULT_OUT = join("src-tauri", "target", "third-party-notices", NO
 const root = fileURLToPath(new URL("..", import.meta.url));
 const DATA = join(root, "scripts", "notices");
 
-const LICENCE_FILE = /^(licen[cs]e|copying|notice|copyright|unlicense)([-._].*)?$/i;
+// The first word of a licence file name: LICENSE, LICENCE, COPYING, NOTICE,
+// NOTICES, COPYRIGHT, UNLICENSE, THIRD-PARTY-NOTICES, THIRDPARTYNOTICES.
+const LICENCE_FILE =
+  /^(licen[cs]e|copying|notices?|copyright|unlicense|third[-_]?party([-_]?notices?)?)([-._].*)?$/i;
 // A file of code or of data with a licence name, for example copying.rs or
 // license.yml, is not a licence text.
 const CODE_FILE =
@@ -103,6 +111,22 @@ const NOT_IN_PACKAGE = new Set([".git", "node_modules"]);
 /** The text that tells what to do when cargo cannot read a crate source. */
 export const FETCH_HINT =
   "The script needs the source of each crate of the three release targets, also of the targets that this machine does not build. When a source is missing, run `pnpm notices` one time with the network: cargo then downloads the sources.";
+
+/**
+ * The bounds of one run. Over a bound the script fails, so that a large text
+ * fails the build and not the view in the app: the command
+ * `third_party_notices` refuses a file over 32 MiB.
+ */
+export const LIMITS = {
+  /** The depth of the folders in one package. */
+  depth: 32,
+  /** The files and folders in one package. */
+  entries: 200_000,
+  /** The bytes of one licence file. */
+  textBytes: 1024 * 1024,
+  /** The bytes of the notices file. */
+  outputBytes: 8 * 1024 * 1024,
+};
 
 /** The licences whose entry also tells where the source of the package is (MPL-2.0, section 3.2(a)). */
 const SOURCE_LICENCES = new Set(["MPL-2.0"]);
@@ -177,9 +201,10 @@ export function isLicenceName(name) {
  * by path, with `nested: true`. `skip` holds the paths of the subfolders to
  * leave out (from scripts/notices/skip.json). The walk does not follow a
  * symbolic link and does not go into node_modules or .git. An empty file does
- * not count.
+ * not count. Over a bound of `limits` (the depth, the count of entries, the
+ * size of one file) the function fails.
  */
-export function licenceFiles(folder, extra, skip = []) {
+export function licenceFiles(folder, extra, skip = [], limits = LIMITS) {
   const own = new Set();
   const nested = new Set();
   const skipped = new Set(skip.map((path) => path.replace(/\\/g, "/").replace(/\/+$/, "")));
@@ -196,32 +221,47 @@ export function licenceFiles(folder, extra, skip = []) {
     const name = extra.replace(/\\/g, "/").replace(/^\.\//, "");
     if (!name.split("/").includes("..") && isFile(join(folder, name))) own.add(name);
   }
-  const walk = (relative) => {
+  let entries = 0;
+  const walk = (relative, depth) => {
+    if (depth > limits.depth) {
+      throw new NoticesError(`the folder ${relative} is deeper than ${limits.depth} folders`);
+    }
     for (const entry of readdirSync(join(folder, relative), { withFileTypes: true })) {
+      entries += 1;
+      if (entries > limits.entries) {
+        throw new NoticesError(`the package has more than ${limits.entries} files and folders`);
+      }
       const path = relative === "" ? entry.name : `${relative}/${entry.name}`;
       if (entry.isDirectory()) {
         const top = relative === "" && LICENCE_FOLDER.test(entry.name);
-        if (!top && !NOT_IN_PACKAGE.has(entry.name) && !skipped.has(path)) walk(path);
+        if (!top && !NOT_IN_PACKAGE.has(entry.name) && !skipped.has(path)) walk(path, depth + 1);
       } else if (relative !== "" && entry.isFile() && isLicenceName(entry.name)) {
         if (!own.has(path)) nested.add(path);
       }
     }
   };
-  walk("");
+  walk("", 0);
+  const readText = (name) => {
+    const size = statSync(join(folder, name)).size;
+    if (size > limits.textBytes) {
+      throw new NoticesError(
+        `the licence file ${name} has ${size} bytes, over ${limits.textBytes}`,
+      );
+    }
+    return cleanText(readFileSync(join(folder, name), "utf8"));
+  };
   const read = (names, isNested) =>
     [...names]
       .sort(compareText)
-      .map((name) => ({
-        name,
-        text: cleanText(readFileSync(join(folder, name), "utf8")),
-        nested: isNested,
-      }))
+      .map((name) => ({ name, text: readText(name), nested: isNested }))
       .filter((file) => file.text !== "");
   return [...read(own, false), ...read(nested, true)];
 }
 
-// The marks of the licence texts that the script knows. A text can have more
-// than one licence.
+// The marks of the licence texts that the script knows, on the text in lower
+// case with each run of white space as one space. A text can have more than
+// one licence. The IDs of the copyleft families (GPL, EPL, CDDL, EUPL, OSL,
+// CC-BY-SA, AFL, GFDL) are names of a family, and never on the allow list.
 const KNOWN_TEXTS = [
   ["Apache-2.0", /apache license,? version 2\.0/],
   ["MIT", /permission is hereby granted, free of charge, to any person obtaining a copy/],
@@ -230,22 +270,69 @@ const KNOWN_TEXTS = [
   ["Zlib", /altered source versions must be plainly marked as such/],
   ["Unicode-3.0", /unicode license v3/],
   ["Unicode-DFS-2016", /unicode, inc\. license agreement - data files and software/],
-  ["MPL-2.0", /mozilla public license,? (version|v\.) ?2\.0/],
-  ["GPL", /gnu (affero |lesser |library )?general public license/],
+  ["MPL-2.0", /mozilla public license,? (version|v\.) ?2\.0|\bmpl[- ]?v?2\b/],
+  [
+    "GPL",
+    /gnu (affero |lesser |library )?general public licen[cs]e|\b(a|l)?gpl[- ]?v?[0-9]|\bgnu (a|l)?gpl\b/,
+  ],
+  ["GFDL", /gnu free documentation licen[cs]e|\bgfdl\b/],
+  ["EPL", /eclipse public licen[cs]e|\bepl[- ]?v?[0-9]/],
+  ["CDDL", /common development and distribution licen[cs]e|\bcddl\b/],
+  ["EUPL", /european union public licen[cs]e|\beupl\b/],
+  ["OSL", /open software licen[cs]e|\bosl[- ]?v?[0-9]/],
+  ["CC-BY-SA", /attribution[- ]share ?alike|\bcc[- ]by[- ]sa\b/],
+  ["AFL", /academic free licen[cs]e|\bafl[- ]?v?[0-9]/],
 ];
 
+// The longest text of each licence that the script finds by its marks, in
+// characters (white space as one space), and the room for the lines of a
+// copyright and a title. A longer text can hold one more licence that the
+// marks do not find.
+const KNOWN_LENGTH = {
+  "Apache-2.0": 11_400,
+  MIT: 1_200,
+  ISC: 900,
+  "BSD-2-Clause": 1_400,
+  "BSD-3-Clause": 1_700,
+  Zlib: 1_000,
+  "Unicode-3.0": 1_900,
+  "Unicode-DFS-2016": 3_100,
+  "MPL-2.0": 17_000,
+};
+const EXTRA_LENGTH = 2_000;
+
 /**
- * The licences of a licence text, from the marks of the texts that the script
- * knows. Empty when the script does not know the text. "GPL" stands for each
- * GNU licence, and is never on the allow list.
+ * The licences of a licence text: the IDs of its `SPDX-License-Identifier:`
+ * lines, and the IDs of the marks of the texts that the script knows. Empty
+ * when the script does not know the text.
  */
 export function classifyText(text) {
+  const ids = [];
+  for (const match of text.matchAll(/SPDX-License-Identifier:\s*(.+)$/gim)) {
+    const expression = normalizeExpression(match[1].replace(/\s*(\*\/|-->|#).*$/, ""));
+    ids.push(...licenceIds(expression));
+  }
   const flat = text.toLowerCase().replace(/\s+/g, " ");
-  const ids = KNOWN_TEXTS.filter(([, mark]) => mark.test(flat)).map(([id]) => id);
-  if (ids.includes("BSD-3-Clause")) return ids;
-  return /redistribution and use in source and binary forms/.test(flat)
-    ? [...ids, "BSD-2-Clause"]
-    : ids;
+  ids.push(...KNOWN_TEXTS.filter(([, mark]) => mark.test(flat)).map(([id]) => id));
+  if (
+    !ids.includes("BSD-3-Clause") &&
+    /redistribution and use in source and binary forms/.test(flat)
+  ) {
+    ids.push("BSD-2-Clause");
+  }
+  return [...new Set(ids)];
+}
+
+/**
+ * True when the text is longer than the known texts of its licences
+ * (`ids`, from `classifyText`): it can hold one more licence. A licence with
+ * no known length does not count.
+ */
+export function longerThanKnown(text, ids) {
+  const lengths = ids.map((id) => KNOWN_LENGTH[id]);
+  if (lengths.length === 0 || lengths.includes(undefined)) return false;
+  const flat = text.replace(/\s+/g, " ");
+  return flat.length > lengths.reduce((sum, each) => sum + each, EXTRA_LENGTH);
 }
 
 function compareText(a, b) {
@@ -459,25 +546,46 @@ function skippedFolders(pkg, rules, usedRules, notes) {
 }
 
 /**
- * Finds the licence texts of each package and checks each one against the
- * allow list. `skip` holds the rules of scripts/notices/skip.json, and
- * `cache` (a Map) keeps the files of each folder between two calls. Returns
- * `{ entries, problems, waiting, used, unclassified, notes, usedRules }`:
- * `problems` is empty when each package passes, `waiting` names each package
- * whose expression waits for a decision of the owner, `used` holds each
- * licence that a package has, `unclassified` names each text of a subfolder
- * with no licence that the script knows, and `usedRules` holds each skip rule
- * that names a package.
+ * The entry of scripts/notices/accept.json for the text `path` of `pkg`, or
+ * undefined. An entry names the kind, the name, the version and the path, and
+ * the licence that a review found in the text.
  */
-export function checkPackages(packages, allow, standardTexts, skip = [], cache = new Map()) {
+function acceptedText(pkg, path, accept) {
+  return accept.find(
+    (entry) =>
+      entry.kind === pkg.kind &&
+      entry.name === pkg.name &&
+      entry.version === pkg.version &&
+      entry.path === path,
+  );
+}
+
+/**
+ * Finds the licence texts of each package and checks each one against the
+ * allow list. The options: `skip` (the rules of scripts/notices/skip.json),
+ * `accept` (the entries of scripts/notices/accept.json), `cache` (a Map that
+ * keeps the files of each folder between two calls) and `limits`. Returns
+ * `{ entries, problems, waiting, used, notes, usedRules, usedAccepts }`:
+ * `problems` is empty when each package passes, `waiting` names each package
+ * whose licence waits for a decision of the owner, `used` holds each licence
+ * that a package has, `notes` holds the lines to print, and `usedRules` and
+ * `usedAccepts` hold each rule of skip.json and each entry of accept.json
+ * that names a package.
+ *
+ * A text in a subfolder with no licence that the script knows, or that is
+ * longer than the known texts of its licences, is a problem, unless an entry
+ * of accept.json names it. The licence of that entry then counts too.
+ */
+export function checkPackages(packages, allow, standardTexts, options = {}) {
+  const { skip = [], accept = [], cache = new Map(), limits = LIMITS } = options;
   const allowed = new Set(allow.allowed);
   const waitFor = new Set((allow.waitForOwner ?? []).map((entry) => entry.expression));
   const problems = [];
   const waiting = [];
   const used = new Set();
-  const unclassified = [];
   const notes = [];
   const usedRules = new Set();
+  const usedAccepts = new Set();
   const entries = packages.map((pkg) => {
     const label = `${pkg.kind} ${pkg.name} ${pkg.version}`;
     const expression = normalizeExpression(pkg.license);
@@ -498,15 +606,35 @@ export function checkPackages(packages, allow, standardTexts, skip = [], cache =
     if (files === undefined) {
       const folders = skippedFolders(pkg, skip, usedRules, notes);
       const key = [pkg.folder, pkg.extraFile ?? "", ...folders].join("\0");
-      if (!cache.has(key)) cache.set(key, licenceFiles(pkg.folder, pkg.extraFile, folders));
+      if (!cache.has(key)) {
+        try {
+          cache.set(key, licenceFiles(pkg.folder, pkg.extraFile, folders, limits));
+        } catch (error) {
+          if (error instanceof NoticesError) throw new NoticesError(`${label}: ${error.message}`);
+          throw error;
+        }
+      }
       files = cache.get(key);
     }
     const named = new Set(licenceIds(expression));
     for (const file of files.filter((each) => each.nested)) {
       entry.nestedFiles.push({ path: file.name, text: file.text });
-      const ids = classifyText(file.text);
-      if (ids.length === 0) unclassified.push(`${label}: ${file.name}`);
-      for (const id of ids) {
+      const found = classifyText(file.text);
+      const ids = [...found];
+      const accepted = acceptedText(pkg, file.name, accept);
+      if (accepted !== undefined) {
+        usedAccepts.add(accepted);
+        ids.push(...licenceIds(normalizeExpression(accepted.licence)));
+      } else if (found.length === 0) {
+        problems.push(
+          `${label}: the script does not know the licence of the text ${file.name}. Review the text, and add an entry to scripts/notices/accept.json`,
+        );
+      } else if (longerThanKnown(file.text, found)) {
+        problems.push(
+          `${label}: the text ${file.name} is longer than the known texts of ${found.join(", ")}, so it can hold one more licence. Review the text, and add an entry to scripts/notices/accept.json`,
+        );
+      }
+      for (const id of new Set(ids)) {
         if (named.has(id)) continue;
         used.add(id);
         if (waitFor.has(id)) {
@@ -540,7 +668,7 @@ export function checkPackages(packages, allow, standardTexts, skip = [], cache =
         : "No licence file in the package, and its package data names no author.";
     return entry;
   });
-  return { entries, problems, waiting, used, unclassified, notes, usedRules };
+  return { entries, problems, waiting, used, notes, usedRules, usedAccepts };
 }
 
 /**
@@ -753,18 +881,48 @@ export function cargoTreeArgs(manifest, pkg, target) {
 }
 
 /**
- * The lines for each package that waits for the owner. In a run of GitHub
- * Actions (`GITHUB_ACTIONS=true`), each one also comes as a `::warning::` line,
- * so that the summary of the run shows it.
+ * The lines of the warnings: the run goes on, but a person must look. In a run
+ * of GitHub Actions (`GITHUB_ACTIONS=true`), each one also comes as a
+ * `::warning::` line, so that the summary of the run shows it.
  */
-export function ownerLines(waiting, env) {
+export function warningLines(texts, env) {
   const lines = [];
-  for (const line of waiting) {
-    const text = `WAITS FOR THE OWNER (scripts/notices/allow.json, waitForOwner): ${line}`;
+  for (const text of texts) {
     lines.push(`third-party-notices: ${text}`);
     if (env.GITHUB_ACTIONS === "true") lines.push(`::warning title=Third-party notices::${text}`);
   }
   return lines;
+}
+
+/** The warning lines for each package that waits for the owner. */
+export function ownerLines(waiting, env) {
+  return warningLines(
+    [...waiting].map(
+      (line) => `WAITS FOR THE OWNER (scripts/notices/allow.json, waitForOwner): ${line}`,
+    ),
+    env,
+  );
+}
+
+/**
+ * The packages and the code that each target shares: the Rust standard
+ * library, the npm packages of the user interface and the copied code of
+ * vendored.json.
+ */
+export function sharedEntries({ projectRoot, release, standardTexts, vendored }) {
+  return [
+    rustStdEntry(release, standardTexts),
+    ...npmPackagesOf(projectRoot),
+    ...vendoredOf(projectRoot, vendored),
+  ];
+}
+
+/** An error text when the notices file is over the bound of its size, else undefined. */
+export function sizeProblem(text, limit = LIMITS.outputBytes) {
+  const size = Buffer.byteLength(text, "utf8");
+  return size > limit
+    ? `the notices file has ${size} bytes, over the bound of ${limit} (LIMITS.outputBytes)`
+    : undefined;
 }
 
 /** The first of `paths` (folders of this machine) that the text names, or undefined. */
@@ -799,20 +957,22 @@ export function main(argv, env = process.env) {
     const allow = JSON.parse(readFileSync(join(DATA, "allow.json"), "utf8"));
     const vendored = JSON.parse(readFileSync(join(DATA, "vendored.json"), "utf8"));
     const skip = JSON.parse(readFileSync(join(DATA, "skip.json"), "utf8")).folders;
+    const accept = JSON.parse(readFileSync(join(DATA, "accept.json"), "utf8")).texts;
     const standardTexts = readStandardTexts();
-    const shared = [
-      rustStdEntry(rustc.release, standardTexts),
-      ...npmPackagesOf(root),
-      ...vendoredOf(root, vendored.files),
-    ];
+    const shared = sharedEntries({
+      projectRoot: root,
+      release: rustc.release,
+      standardTexts,
+      vendored: vendored.files,
+    });
 
     const targets = targetsToCheck(target);
     const problems = new Set();
     const waiting = new Set();
     const used = new Set();
-    const unclassified = new Set();
     const notes = new Set();
     const usedRules = new Set();
+    const usedAccepts = new Set();
     const cache = new Map();
     let written;
     for (const each of targets) {
@@ -822,30 +982,38 @@ export function main(argv, env = process.env) {
         FETCH_HINT,
       );
       const crates = cratesOf(tree, metadata);
-      const result = checkPackages([...crates, ...shared], allow, standardTexts, skip, cache);
+      const result = checkPackages([...crates, ...shared], allow, standardTexts, {
+        skip,
+        accept,
+        cache,
+      });
       for (const problem of result.problems) problems.add(problem);
       for (const line of result.waiting) waiting.add(line);
       for (const expression of result.used) used.add(expression);
-      for (const line of result.unclassified) unclassified.add(line);
       for (const line of result.notes) notes.add(line);
       for (const rule of result.usedRules) usedRules.add(rule);
+      for (const entry of result.usedAccepts) usedAccepts.add(entry);
       if (each === target) {
         written = { entries: result.entries, crates: crates.length };
       }
     }
-    for (const line of ownerLines(waiting, env)) console.log(line);
-    for (const line of unclassified) {
-      log(`NO KNOWN LICENCE in this text of a subfolder; review it (the run goes on): ${line}`);
-    }
-    for (const line of notes) log(line);
+    const warnings = [...notes];
     const listed = [...allow.allowed, ...(allow.waitForOwner ?? []).map((e) => e.expression)];
     for (const expression of listed.filter((e) => !used.has(e))) {
-      log(`no package has the listed licence "${expression}": remove it from allow.json`);
+      warnings.push(`no package has the listed licence "${expression}": remove it from allow.json`);
     }
     for (const rule of skip.filter((r) => !usedRules.has(r))) {
-      log(
+      warnings.push(
         `no package is ${rule.kind} ${rule.name} ${rule.version}: remove its rule from skip.json`,
       );
+    }
+    for (const entry of accept.filter((e) => !usedAccepts.has(e))) {
+      warnings.push(
+        `no package has the text ${entry.path} of ${entry.kind} ${entry.name} ${entry.version}: remove its entry from accept.json`,
+      );
+    }
+    for (const line of [...ownerLines(waiting, env), ...warningLines(warnings, env)]) {
+      console.log(line);
     }
     if (problems.size > 0) {
       for (const problem of problems) log(`FAIL: ${problem}`);
@@ -858,6 +1026,8 @@ export function main(argv, env = process.env) {
       target,
       entries: written.entries,
     });
+    const tooLarge = sizeProblem(text);
+    if (tooLarge !== undefined) throw new NoticesError(tooLarge);
     // The file must not name a folder of this machine.
     const path = pathInText(text, [root, homedir()]);
     if (path !== undefined) throw new NoticesError(`the text names the path ${path}`);
