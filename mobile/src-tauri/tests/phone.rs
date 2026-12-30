@@ -19,7 +19,7 @@ use aichatrooms_phone::lock::LOCKED;
 use aichatrooms_phone::notices::{self, RecordingNotifier};
 use aichatrooms_phone::phone::{
     COMPUTER_CHANGED, LOCKED_AFTER_CHANGE, NOT_CONFIRMED, NetworkMaker, PROMPT_FAILED, Parts,
-    Phone, PhoneError, SENT_WHILE_LOCKED,
+    Phone, PhoneError, SENT_WHILE_LOCKED, STARTED_AGAIN,
 };
 use aichatrooms_phone::plog::LogBuffer;
 use aichatrooms_phone::settings::{self, Patch};
@@ -390,11 +390,15 @@ async fn only_the_proof_unlocks_and_the_unlock_gives_one_resync() {
     assert!(rig.ui.events().is_empty());
 }
 
+/// A phone with no screen lock: the app does not lock at the start, and each
+/// risky action shows the prompt (the status decides nothing), whose fresh
+/// answer "no screen lock" refuses it.
 #[tokio::test]
-async fn a_phone_with_no_lock_does_not_lock_and_refuses_each_risky_action() {
+async fn a_phone_with_no_lock_does_not_lock_at_the_start_and_refuses_each_risky_action() {
     let rig = rig(Plan {
         lock_on: true,
         device: DeviceLock::None,
+        answers: vec![Proof::NoDeviceLock, Proof::NoDeviceLock],
         ..Plan::default()
     })
     .await;
@@ -407,11 +411,11 @@ async fn a_phone_with_no_lock_does_not_lock_and_refuses_each_risky_action() {
         .unwrap_err();
     assert_eq!(error.message, NO_DEVICE_LOCK);
     assert!(rig.calls_of("delete_room").is_empty());
-    assert!(rig.device.prompts().is_empty());
     assert_eq!(
         rig.phone.set_lock(false).await.unwrap_err().message,
         NO_DEVICE_LOCK
     );
+    assert_eq!(rig.device.prompts().len(), 2, "each one asked the OS");
 }
 
 #[tokio::test]
@@ -552,12 +556,18 @@ async fn notices_follow_the_switches_and_skip_the_room_in_front() {
             == 3
     })
     .await;
+    // Each notification shows from its own blocking task, so the two can
+    // come in either order, and after the events of the UI.
+    let notifier = rig.notifier.clone();
+    until("two notifications", || notifier.shown().len() == 2).await;
+    let mut shown = rig.notifier.shown();
+    shown.sort();
     assert_eq!(
-        rig.notifier.shown(),
+        shown,
         vec![
-            "A room is quiet".to_owned(),
             "A new phone connected to your computer. If it is not yours, remove it at the computer."
-                .to_owned()
+                .to_owned(),
+            "A room is quiet".to_owned(),
         ]
     );
 }
@@ -1186,14 +1196,34 @@ async fn a_switch_of_the_computer_during_the_prompt_sends_nothing() {
     );
 }
 
-/// P1-2, V2-P1-1 and the general rule: for each answer that the status and
-/// the prompt can give, the app never stays with no way out, and it fails
+/// A device whose status stays at its first value for ever, as the iOS
+/// plugin does (tauri-plugin-biometric 2.5.0 reads it once, when it loads),
+/// while its prompt asks the OS fresh each time.
+struct FirstStatusDevice {
+    first: DeviceLock,
+    inner: ScriptedDevice,
+}
+
+impl Device for FirstStatusDevice {
+    fn confirm(&self, text: &str) -> Proof {
+        self.inner.confirm(text)
+    }
+
+    fn lock_state(&self) -> DeviceLock {
+        self.first
+    }
+}
+
+/// P1-2, V2-P1-1, V3-P1-1 and the general rule: for each status and each
+/// answer of the prompt, the app never stays with no way out, and it fails
 /// closed. Either the unlock works, or "Start again on this phone" works and
-/// leaves the app unlocked. After it, the app locks again after 5 minutes
-/// away unless the status says "no lock", and a risky action shows the
-/// prompt unless the status says "no lock": an answer "no screen lock" of an
-/// earlier prompt changes neither. A status that gives an error is
-/// `Unknown` (`device::device_lock_of`), and a cancelled prompt is `Refused`.
+/// leaves the app unlocked. Then the screen lock of the phone changes. After
+/// it, the app locks again after 5 minutes away (the lock setting is on),
+/// and a risky action shows the prompt: no status decides after the start,
+/// also not a status that stays at its first value for ever (the iOS
+/// plugin), and an answer of an earlier prompt changes nothing. A status
+/// that gives an error is `Unknown` (`device::device_lock_of`), and a
+/// cancelled prompt is `Refused`.
 #[tokio::test]
 async fn no_answer_of_the_os_leaves_the_app_with_no_way_out_and_each_fails_closed() {
     let statuses = [DeviceLock::Set, DeviceLock::None, DeviceLock::Unknown];
@@ -1203,48 +1233,75 @@ async fn no_answer_of_the_os_leaves_the_app_with_no_way_out_and_each_fails_close
         Proof::NoDeviceLock,
         Proof::Failed("the prompt cannot show".into()),
     ];
-    for status in statuses {
-        for answer in &answers {
-            let dir = tempfile::tempdir().unwrap();
-            let computer = StandIn::new(COMPUTER, "Desk", env!("CARGO_PKG_VERSION"));
-            let device = Arc::new(ScriptedDevice::new(status, vec![answer.clone(); 4]));
-            let clock = ManualClock::new(1_800_000_000_000);
-            let phone = start_parts(
-                dir.path(),
-                Arc::new(MemoryStore::new()),
-                device.clone(),
-                Arc::new(RecordingUi::default()),
-                Arc::new(RecordingNotifier::default()),
-                Arc::new(computer.clone()),
-                clock.clone(),
-            )
-            .await;
-            let case = format!("{status:?} / {answer:?}");
-            let has_lock = status != DeviceLock::None;
-            assert_eq!(phone.is_locked(), has_lock, "{case}");
-            let unlocked = phone.unlock().await;
-            let expected = matches!(answer, Proof::Given | Proof::NoDeviceLock) || !has_lock;
-            assert_eq!(unlocked, expected, "{case}");
-            assert_eq!(!phone.is_locked(), expected, "{case}");
-            if !unlocked {
-                // The way out: "Start again" works while locked.
-                phone.start_again().await.unwrap();
+    for stale in [false, true] {
+        for status in statuses {
+            for answer in &answers {
+                let dir = tempfile::tempdir().unwrap();
+                let computer = StandIn::new(COMPUTER, "Desk", env!("CARGO_PKG_VERSION"));
+                let scripted = Arc::new(ScriptedDevice::new(status, vec![answer.clone(); 4]));
+                let first = Arc::new(FirstStatusDevice {
+                    first: status,
+                    inner: ScriptedDevice::new(status, vec![answer.clone(); 4]),
+                });
+                let device: Arc<dyn Device> = if stale {
+                    first.clone()
+                } else {
+                    scripted.clone()
+                };
+                let prompts = || {
+                    if stale {
+                        first.inner.prompts().len()
+                    } else {
+                        scripted.prompts().len()
+                    }
+                };
+                let clock = ManualClock::new(1_800_000_000_000);
+                let phone = start_parts(
+                    dir.path(),
+                    Arc::new(MemoryStore::new()),
+                    device,
+                    Arc::new(RecordingUi::default()),
+                    Arc::new(RecordingNotifier::default()),
+                    Arc::new(computer.clone()),
+                    clock.clone(),
+                )
+                .await;
+                let case = format!("stale status {stale}: {status:?} / {answer:?}");
+                // The start: the status decides (it is fresh then).
+                let has_lock = status != DeviceLock::None;
+                assert_eq!(phone.is_locked(), has_lock, "{case}");
+                let unlocked = phone.unlock().await;
+                let expected = matches!(answer, Proof::Given | Proof::NoDeviceLock) || !has_lock;
+                assert_eq!(unlocked, expected, "{case}");
+                assert_eq!(!phone.is_locked(), expected, "{case}");
+                if !unlocked {
+                    // The way out: "Start again" works while locked.
+                    phone.start_again().await.unwrap();
+                    assert!(!phone.is_locked(), "{case}");
+                    assert!(phone.view().await.key_problem.is_none(), "{case}");
+                }
+                // The user changes the screen lock. The stale status does
+                // not see it; the other one does.
+                let changed = if has_lock {
+                    DeviceLock::None
+                } else {
+                    DeviceLock::Set
+                };
+                scripted.set_lock(changed);
+                first.inner.set_lock(changed);
+                // Fails closed: each return after the time away locks.
+                phone.suspended().await;
+                clock.advance(Duration::from_secs(6 * 60));
+                phone.resumed().await;
+                assert!(phone.is_locked(), "{case}: after 6 minutes away");
+                if !phone.unlock().await {
+                    phone.start_again().await.unwrap();
+                }
                 assert!(!phone.is_locked(), "{case}");
-                assert!(phone.view().await.key_problem.is_none(), "{case}");
-            }
-            // Fails closed: the lock comes again by the status alone.
-            phone.suspended().await;
-            clock.advance(Duration::from_secs(6 * 60));
-            phone.resumed().await;
-            assert_eq!(phone.is_locked(), has_lock, "{case}: after 6 minutes away");
-            if phone.is_locked() && !phone.unlock().await {
-                phone.start_again().await.unwrap();
-            }
-            // A risky action: the prompt shows unless the status says "no lock".
-            let before = device.prompts().len();
-            let result = phone.set_lock(false).await.map(|_| ());
-            if has_lock {
-                assert_eq!(device.prompts().len(), before + 1, "{case}: one prompt");
+                // A risky action: always the prompt; its fresh answer decides.
+                let before = prompts();
+                let result = phone.set_lock(false).await.map(|_| ());
+                assert_eq!(prompts(), before + 1, "{case}: one prompt");
                 let want = match answer {
                     Proof::Given => Ok(()),
                     Proof::Refused => Err(NOT_CONFIRMED),
@@ -1256,12 +1313,79 @@ async fn no_answer_of_the_os_leaves_the_app_with_no_way_out_and_each_fails_close
                     want.map_err(str::to_owned),
                     "{case}"
                 );
-            } else {
-                assert_eq!(device.prompts().len(), before, "{case}: no prompt");
-                assert_eq!(result.unwrap_err().message, NO_DEVICE_LOCK, "{case}");
             }
         }
     }
+}
+
+/// V3-P1-1: an iPhone with no passcode at the start. Its status says "no
+/// lock" for ever (the iOS plugin reads it once). The user sets a passcode,
+/// so the prompt now gives the proof. The app locks after the time away,
+/// and a risky action shows the prompt and goes.
+#[tokio::test]
+async fn an_iphone_that_gets_a_passcode_later_locks_and_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let computer = StandIn::new(COMPUTER, "Desk", env!("CARGO_PKG_VERSION"));
+    computer.answer_with(computer_answers());
+    let keys = Arc::new(MemoryStore::new());
+    let (key, _) = identity::load_or_make_device_key(&*keys).unwrap();
+    computer.pair_device(standin::public_key(&key));
+    PairedList::in_dir(dir.path())
+        .add(ComputerEntry {
+            key: hex::encode(&COMPUTER),
+            relay: Some(standin::RELAY.to_owned()),
+            computer_name: Some("Desk".to_owned()),
+            name: None,
+            paired_at: 1,
+            last_seen: None,
+        })
+        .unwrap();
+    let device = Arc::new(FirstStatusDevice {
+        first: DeviceLock::None,
+        inner: ScriptedDevice::new(DeviceLock::None, []),
+    });
+    let clock = ManualClock::new(1_800_000_000_000);
+    let ui = Arc::new(RecordingUi::default());
+    let phone = start_parts(
+        dir.path(),
+        keys,
+        device.clone(),
+        ui.clone(),
+        Arc::new(RecordingNotifier::default()),
+        Arc::new(computer.clone()),
+        clock.clone(),
+    )
+    .await;
+    assert!(!phone.is_locked(), "no passcode at the start");
+    // The user sets a passcode.
+    device.inner.answer([Proof::Given, Proof::Given]);
+    phone.suspended().await;
+    clock.advance(Duration::from_secs(10 * 60));
+    phone.resumed().await;
+    assert!(phone.is_locked(), "the stale status does not keep it open");
+    assert!(phone.unlock().await);
+    let seen = ui.clone();
+    until("the resync", || {
+        seen.names().contains(&ui::CORE_RESYNC.to_owned())
+    })
+    .await;
+    let at = computer.clone();
+    until("the connection", || at.dials() > 0).await;
+    phone
+        .remote_call("delete_room", json!({ "roomId": "r1" }))
+        .await
+        .unwrap();
+    assert_eq!(
+        device.inner.prompts().len(),
+        2,
+        "the unlock and the risky action"
+    );
+    assert!(
+        computer
+            .calls()
+            .iter()
+            .any(|call| call.command == "delete_room")
+    );
 }
 
 /// V2-P1-1: an Android phone with a PIN and no fingerprint. Its status says
@@ -1286,8 +1410,8 @@ async fn a_pin_set_after_the_answer_no_screen_lock_locks_and_asks() {
     );
     assert_eq!(
         rig.phone.view().await.device_lock,
-        DeviceLock::Unknown,
-        "the answer of the prompt is not kept"
+        DeviceLock::None,
+        "the fresh answer is the hint of the view, and decides nothing more"
     );
     // The user sets a PIN; the status still says "not enrolled".
     rig.device.answer([Proof::Given, Proof::Given]);
@@ -1648,7 +1772,7 @@ async fn start_again_drops_each_pending_answer() {
         .unwrap()
         .unwrap();
     started_again.await.unwrap().unwrap();
-    assert_eq!(result, Err(PhoneError::unavailable(LOCKED)));
+    assert_eq!(result.unwrap_err().kind, STARTED_AGAIN, "a true answer");
 }
 
 /// P3: a "back in front" that runs after a newer "going away" changes
@@ -1895,4 +2019,672 @@ async fn start_again_that_cannot_remove_the_key_removes_nothing_and_stays_locked
         1,
         "the list stays"
     );
+}
+
+/// A clock whose next `now_ms` waits once, after it is armed, until the test
+/// lets it go: the pairing then waits for the computer at a known step.
+struct HeldClock {
+    armed: std::sync::atomic::AtomicBool,
+    wait: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl HeldClock {
+    fn new() -> (Arc<Self>, std::sync::mpsc::Sender<()>) {
+        let (go, wait) = std::sync::mpsc::channel();
+        let clock = Arc::new(Self {
+            armed: std::sync::atomic::AtomicBool::new(false),
+            wait: std::sync::Mutex::new(wait),
+        });
+        (clock, go)
+    }
+
+    fn arm(&self) {
+        self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn holds(&self) -> bool {
+        !self.armed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Clock for HeldClock {
+    fn now_ms(&self) -> i64 {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let _ = self
+                .wait
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(20));
+        }
+        SystemClock.now_ms()
+    }
+
+    fn sleep(&self, wait: Duration) -> BoxFuture<'static, ()> {
+        SystemClock.sleep(wait)
+    }
+}
+
+/// A key store whose next write waits once, after it is armed, until the
+/// test lets it go: "Start again" then waits between the removal of the old
+/// key and the new key.
+struct HeldStore {
+    inner: MemoryStore,
+    armed: std::sync::atomic::AtomicBool,
+    reached: std::sync::atomic::AtomicBool,
+    wait: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl KeyStore for HeldStore {
+    fn read(&self, entry: Entry) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.read(entry)
+    }
+
+    fn write(&self, entry: Entry, bytes: &[u8]) -> Result<(), StoreError> {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.reached
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = self
+                .wait
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(20));
+        }
+        self.inner.write(entry, bytes)
+    }
+
+    fn delete(&self, entry: Entry) -> Result<(), StoreError> {
+        self.inner.delete(entry)
+    }
+
+    fn name(&self) -> &'static str {
+        "a held store"
+    }
+}
+
+/// V3-P2-1, probe 1 of the review: "Start again" while a pairing waits for
+/// the answer of the computer. The pairing ends after it, and the computer
+/// of before does not come back into the list; the answer of the pairing is
+/// a true one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_again_during_the_end_of_a_pairing_keeps_the_list_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(settings::FILE), r#"{"lock":false}"#).unwrap();
+    let computer = StandIn::new(COMPUTER, "Desk", env!("CARGO_PKG_VERSION"));
+    let (clock, go) = HeldClock::new();
+    let phone = start_parts(
+        dir.path(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(ScriptedDevice::new(DeviceLock::Set, [])),
+        Arc::new(RecordingUi::default()),
+        Arc::new(RecordingNotifier::default()),
+        Arc::new(computer.clone()),
+        clock.clone(),
+    )
+    .await;
+    assert!(!phone.is_locked());
+    phone.pair_begin(&computer.pairing_text()).await.unwrap();
+    clock.arm();
+    let caller = phone.clone();
+    let finish = tokio::spawn(async move { caller.pair_finish().await });
+    let held = clock.clone();
+    until("the pairing waits", || held.holds()).await;
+    settle().await;
+    assert!(!finish.is_finished(), "the pairing waits");
+    phone.start_again().await.unwrap();
+    go.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), finish)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.unwrap_err().kind, STARTED_AGAIN, "a true answer");
+    settle().await;
+    let view = phone.view().await;
+    assert!(view.computers.is_empty(), "no computer of before");
+    assert!(!phone.is_locked());
+    assert!(
+        PairedList::in_dir(dir.path())
+            .read()
+            .unwrap()
+            .computers
+            .is_empty()
+    );
+    assert!(
+        !dir.path().join("pairing").exists(),
+        "the folder of the pairing goes"
+    );
+}
+
+/// V3-P2-1, probe 2 of the review: the pairing ends between the removal of
+/// the old key and the new key. It opens no connection, so no content of
+/// the computer of before reaches the webview after "Start again".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pairing_that_ends_inside_start_again_opens_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(settings::FILE), r#"{"lock":false}"#).unwrap();
+    let computer = StandIn::new(COMPUTER, "Desk", env!("CARGO_PKG_VERSION"));
+    let (clock, go) = HeldClock::new();
+    let (store_go, store_wait) = std::sync::mpsc::channel();
+    let store = Arc::new(HeldStore {
+        inner: MemoryStore::new(),
+        armed: std::sync::atomic::AtomicBool::new(false),
+        reached: std::sync::atomic::AtomicBool::new(false),
+        wait: std::sync::Mutex::new(store_wait),
+    });
+    let ui = Arc::new(RecordingUi::default());
+    let phone = start_parts(
+        dir.path(),
+        store.clone(),
+        Arc::new(ScriptedDevice::new(DeviceLock::Set, [])),
+        ui.clone(),
+        Arc::new(RecordingNotifier::default()),
+        Arc::new(computer.clone()),
+        clock.clone(),
+    )
+    .await;
+    phone.pair_begin(&computer.pairing_text()).await.unwrap();
+    clock.arm();
+    let caller = phone.clone();
+    let finish = tokio::spawn(async move { caller.pair_finish().await });
+    let held = clock.clone();
+    until("the pairing waits", || held.holds()).await;
+    settle().await;
+    store.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    let again = phone.clone();
+    let start_again = tokio::spawn(async move { again.start_again().await });
+    let reached = store.clone();
+    until("the new key waits", || {
+        reached.reached.load(std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
+    go.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), finish)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.unwrap_err().kind, STARTED_AGAIN, "a true answer");
+    settle().await;
+    store_go.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), start_again)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    settle().await;
+    let view = phone.view().await;
+    assert!(view.computers.is_empty());
+    assert!(view.link.is_none(), "no connection: {:?}", view.link);
+    let marker = "ROOM-OF-BEFORE-START-AGAIN";
+    computer.push(Push::Event {
+        seq: 1,
+        name: "room://changed".to_owned(),
+        payload: json!({ "name": marker }),
+    });
+    settle().await;
+    assert!(
+        !ui.events()
+            .iter()
+            .any(|(_, payload)| payload.to_string().contains(marker)),
+        "no event of the computer of before"
+    );
+}
+
+/// P3 of review round 3: the key is gone, but the list does not go. The app
+/// stays locked, and a second "Start again" completes.
+#[tokio::test]
+async fn start_again_that_removes_the_key_but_not_the_list_stays_locked_until_a_second_one() {
+    let rig = rig(Plan {
+        lock_on: true,
+        paired: true,
+        answers: vec![],
+        ..Plan::default()
+    })
+    .await;
+    assert!(rig.phone.is_locked());
+    let list = rig.dir.path().join(aichatrooms_remote::paired::FILE);
+    std::fs::remove_file(&list).unwrap();
+    // A folder in the place of the file: the removal of the file fails.
+    std::fs::create_dir(&list).unwrap();
+    std::fs::write(list.join("x"), b"x").unwrap();
+    let error = rig.phone.start_again().await.unwrap_err();
+    assert_eq!(error.kind, "io");
+    assert!(
+        error
+            .message
+            .contains("Start again on this phone once more"),
+        "{}",
+        error.message
+    );
+    assert!(rig.phone.is_locked(), "it stays locked");
+    assert_eq!(
+        rig.keys.read(Entry::DeviceKey).unwrap(),
+        None,
+        "the key is gone"
+    );
+    assert!(!rig.ui.names().contains(&ui::PHONE_UNLOCKED.to_owned()));
+    // The fault goes away; the second "Start again" completes.
+    std::fs::remove_dir_all(&list).unwrap();
+    rig.phone.start_again().await.unwrap();
+    assert!(!rig.phone.is_locked());
+    assert!(
+        rig.keys.read(Entry::DeviceKey).unwrap().is_some(),
+        "a new key"
+    );
+    assert!(rig.phone.view().await.computers.is_empty());
+}
+
+/// A device whose prompt takes the app out of the front, as the prompt of
+/// iOS does: a "going away" comes during the prompt, and no return.
+struct SheetDevice {
+    phone: std::sync::OnceLock<std::sync::Weak<Phone>>,
+    inner: ScriptedDevice,
+}
+
+impl Device for SheetDevice {
+    fn confirm(&self, text: &str) -> Proof {
+        if let Some(phone) = self.phone.get().and_then(std::sync::Weak::upgrade) {
+            phone.going_away();
+        }
+        self.inner.confirm(text)
+    }
+
+    fn lock_state(&self) -> DeviceLock {
+        self.inner.lock_state()
+    }
+}
+
+/// P3-3 of review round 3: the time of the prompt of the app itself is no
+/// time away when no return event comes after it. After the proof, a short
+/// time in the background does not lock. After an answer with no proof, the
+/// time stays (it fails closed).
+#[tokio::test]
+async fn the_prompt_of_the_app_itself_is_no_time_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let computer = StandIn::new(COMPUTER, "Desk", env!("CARGO_PKG_VERSION"));
+    let device = Arc::new(SheetDevice {
+        phone: std::sync::OnceLock::new(),
+        inner: ScriptedDevice::new(DeviceLock::Set, [Proof::Given, Proof::Refused]),
+    });
+    let clock = ManualClock::new(1_800_000_000_000);
+    let ui = Arc::new(RecordingUi::default());
+    let phone = start_parts(
+        dir.path(),
+        Arc::new(MemoryStore::new()),
+        device.clone(),
+        ui.clone(),
+        Arc::new(RecordingNotifier::default()),
+        Arc::new(computer.clone()),
+        clock.clone(),
+    )
+    .await;
+    device.phone.set(Arc::downgrade(&phone)).unwrap();
+    assert!(phone.is_locked());
+    assert!(phone.unlock().await, "the proof in the sheet");
+    assert!(
+        ui.events()
+            .contains(&(ui::PHONE_COVER.to_owned(), json!({ "cover": false }))),
+        "the cover goes after the prompt"
+    );
+    // Ten minutes later the user leaves for one minute.
+    clock.advance(Duration::from_secs(10 * 60));
+    phone.suspended().await;
+    clock.advance(Duration::from_secs(60));
+    phone.resumed().await;
+    assert!(!phone.is_locked(), "the time of the prompt is no time away");
+    // An answer with no proof keeps the time of the prompt.
+    assert_eq!(
+        phone.set_lock(false).await.unwrap_err().message,
+        NOT_CONFIRMED
+    );
+    clock.advance(Duration::from_secs(10 * 60));
+    phone.suspended().await;
+    clock.advance(Duration::from_secs(60));
+    phone.resumed().await;
+    assert!(phone.is_locked(), "it fails closed");
+}
+
+/// V3-P2-1, defence (a): "Start again" stops a pairing that waits for the
+/// answer of the computer, and waits for its end before it removes the key.
+/// The pairing answers at once with a true sentence, and a late answer of
+/// the computer changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn start_again_stops_a_pairing_that_waits_for_the_computer() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(settings::FILE), r#"{"lock":false}"#).unwrap();
+    let computer = StandIn::new(COMPUTER, "Desk", env!("CARGO_PKG_VERSION"));
+    let hold = computer.hold_pairing();
+    let phone = start_with(
+        dir.path(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(ScriptedDevice::new(DeviceLock::Set, [])),
+        Arc::new(RecordingUi::default()),
+        &computer,
+    )
+    .await;
+    phone.pair_begin(&computer.pairing_text()).await.unwrap();
+    let caller = phone.clone();
+    let finish = tokio::spawn(async move { caller.pair_finish().await });
+    settle().await;
+    assert!(!finish.is_finished(), "the pairing waits for the computer");
+    let started = std::time::Instant::now();
+    phone.start_again().await.unwrap();
+    let result = tokio::time::timeout(Duration::from_millis(500), finish)
+        .await
+        .expect("the pairing ended with Start again")
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "no wait for the time limit"
+    );
+    assert_eq!(result.unwrap_err().kind, STARTED_AGAIN);
+    hold.notify_one();
+    settle().await;
+    assert!(phone.view().await.computers.is_empty());
+}
+
+/// A network whose first dial after it is armed holds its thread until the
+/// test lets it go: the stop of that link then waits for it.
+struct HeldDial {
+    inner: Arc<dyn Network>,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+    reached: Arc<std::sync::atomic::AtomicBool>,
+    wait: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl Network for HeldDial {
+    fn device_key(&self) -> [u8; 32] {
+        self.inner.device_key()
+    }
+
+    fn online(&self) -> bool {
+        self.inner.online()
+    }
+
+    fn dial(
+        &self,
+        computer: [u8; 32],
+        route: Route,
+    ) -> BoxFuture<'_, Result<Arc<dyn Connection>, Ending>> {
+        Box::pin(async move {
+            if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                self.reached
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = self
+                    .wait
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(20));
+            }
+            self.inner.dial(computer, route).await
+        })
+    }
+
+    fn pairing_endpoint(
+        &self,
+        pairing_key: &iroh::SecretKey,
+    ) -> BoxFuture<'_, Result<Box<dyn PairingEndpoint>, EndpointError>> {
+        self.inner.pairing_endpoint(pairing_key)
+    }
+
+    fn network_changed(&self) -> BoxFuture<'_, ()> {
+        self.inner.network_changed()
+    }
+}
+
+struct HeldDialMaker {
+    computer: StandIn,
+    armed: Arc<std::sync::atomic::AtomicBool>,
+    reached: Arc<std::sync::atomic::AtomicBool>,
+    wait: Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl NetworkMaker for HeldDialMaker {
+    fn make<'a>(
+        &'a self,
+        key: &'a identity::DeviceKey,
+    ) -> BoxFuture<'a, Result<Arc<dyn Network>, String>> {
+        let network = HeldDial {
+            inner: self.computer.network(standin::public_key(key)),
+            armed: self.armed.clone(),
+            reached: self.reached.clone(),
+            wait: self.wait.clone(),
+        };
+        Box::pin(async move { Ok(Arc::new(network) as Arc<dyn Network>) })
+    }
+}
+
+/// V3-P2-1, the same class in `open`: "Start again" runs while an open of
+/// the UI waits for the stop of the link of before. The open then starts no
+/// connection under the old key, and no content of the computer of before
+/// reaches the webview.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_open_that_waits_during_start_again_opens_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let keys = Arc::new(MemoryStore::new());
+    let (key, _) = identity::load_or_make_device_key(&*keys).unwrap();
+    let computer = StandIn::new(COMPUTER, "Desk", env!("CARGO_PKG_VERSION"));
+    computer.pair_device(standin::public_key(&key));
+    let list = PairedList::in_dir(dir.path());
+    list.add(ComputerEntry {
+        key: hex::encode(&COMPUTER),
+        relay: Some(standin::RELAY.to_owned()),
+        computer_name: Some("Desk".to_owned()),
+        name: None,
+        paired_at: 1,
+        last_seen: None,
+    })
+    .unwrap();
+    list.set_current(Some(&hex::encode(&COMPUTER))).unwrap();
+    std::fs::write(dir.path().join(settings::FILE), r#"{"lock":false}"#).unwrap();
+    let (go, wait) = std::sync::mpsc::channel();
+    let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let maker = HeldDialMaker {
+        computer: computer.clone(),
+        armed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        reached: reached.clone(),
+        wait: Arc::new(std::sync::Mutex::new(wait)),
+    };
+    let ui = Arc::new(RecordingUi::default());
+    let phone = start_parts(
+        dir.path(),
+        keys,
+        Arc::new(ScriptedDevice::new(DeviceLock::Set, [])),
+        ui.clone(),
+        Arc::new(RecordingNotifier::default()),
+        Arc::new(maker),
+        Arc::new(SystemClock),
+    )
+    .await;
+    let held = reached.clone();
+    until("the first dial waits", || {
+        held.load(std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
+    let caller = phone.clone();
+    let key = hex::encode(&COMPUTER);
+    let open = tokio::spawn(async move { caller.open_from_ui(&key).await });
+    settle().await;
+    assert!(
+        !open.is_finished(),
+        "the open waits for the stop of the link"
+    );
+    phone.start_again().await.unwrap();
+    go.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), open)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.unwrap_err().kind, STARTED_AGAIN, "a true answer");
+    settle().await;
+    let view = phone.view().await;
+    assert!(view.link.is_none(), "no connection: {:?}", view.link);
+    assert!(view.computers.is_empty());
+    let marker = "ROOM-OF-THE-OLD-OPEN";
+    computer.push(Push::Event {
+        seq: 1,
+        name: "room://changed".to_owned(),
+        payload: json!({ "name": marker }),
+    });
+    settle().await;
+    assert!(
+        !ui.events()
+            .iter()
+            .any(|(_, payload)| payload.to_string().contains(marker)),
+        "no event of the computer of before"
+    );
+}
+
+/// A device whose prompt runs "Start again" (as a second tap of the user
+/// while the prompt waits), then gives the proof.
+struct StartAgainInPrompt {
+    phone: std::sync::OnceLock<std::sync::Weak<Phone>>,
+}
+
+impl Device for StartAgainInPrompt {
+    fn confirm(&self, _text: &str) -> Proof {
+        if let Some(phone) = self.phone.get().and_then(std::sync::Weak::upgrade) {
+            tokio::runtime::Handle::current()
+                .block_on(phone.start_again())
+                .unwrap();
+        }
+        Proof::Given
+    }
+
+    fn lock_state(&self) -> DeviceLock {
+        DeviceLock::Set
+    }
+}
+
+/// V3-P2-1, the same class in the lock setting: "Start again" runs while
+/// the prompt of "lock off" waits. The setting of before does not come back:
+/// the new settings keep the lock on, and the answer says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lock_off_that_waits_during_start_again_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(settings::FILE), r#"{"lock":true}"#).unwrap();
+    let computer = StandIn::new(COMPUTER, "Desk", env!("CARGO_PKG_VERSION"));
+    let device = Arc::new(StartAgainInPrompt {
+        phone: std::sync::OnceLock::new(),
+    });
+    let phone = Phone::start(Parts {
+        data_dir: dir.path().to_path_buf(),
+        keys: Arc::new(MemoryStore::new()),
+        device: device.clone(),
+        notifier: Arc::new(RecordingNotifier::default()),
+        ui: Arc::new(RecordingUi::default()),
+        networks: Arc::new(computer.clone()),
+        clock: Arc::new(SystemClock),
+        app_version: env!("CARGO_PKG_VERSION").to_owned(),
+        log: LogBuffer::default(),
+        start_unlocked: true,
+    })
+    .await;
+    device.phone.set(Arc::downgrade(&phone)).unwrap();
+    let result = phone.set_lock(false).await;
+    assert_eq!(result.unwrap_err().kind, STARTED_AGAIN);
+    assert!(
+        phone.view().await.settings.unwrap().lock,
+        "the lock of the new settings stays on"
+    );
+}
+
+/// V3-P2-1, the same class in the removal of a computer: "Start again" runs
+/// while the phone waits for the answer of the computer to the unpair. The
+/// answer of the removal says that "Start again" dropped it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_that_waits_during_start_again_says_so() {
+    let computer = StandIn::new(COMPUTER, "Desk", env!("CARGO_PKG_VERSION"));
+    let hold = computer.hold_unpair();
+    let device = Arc::new(ScriptedDevice::new(DeviceLock::Set, []));
+    let (_dir, phone, _ui, _computer) = paired_rig_with(computer, device).await;
+    let caller = phone.clone();
+    let key = hex::encode(&COMPUTER);
+    let remove = tokio::spawn(async move { caller.remove_computer(&key).await });
+    settle().await;
+    assert!(!remove.is_finished(), "the removal waits for the computer");
+    let again = phone.clone();
+    let start_again = tokio::spawn(async move { again.start_again().await });
+    settle().await;
+    hold.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), start_again)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), remove)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.unwrap_err().kind, STARTED_AGAIN);
+    assert!(phone.view().await.computers.is_empty());
+}
+
+/// V3-P2-1: after "Start again", the link of before gives nothing more to
+/// the webview (the stop of the link, and the check of the epoch in the
+/// pump).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_start_again_the_link_of_before_gives_nothing() {
+    let device = Arc::new(ScriptedDevice::new(DeviceLock::Set, []));
+    let computer = StandIn::new(COMPUTER, "Desk", env!("CARGO_PKG_VERSION"));
+    let (_dir, phone, ui, computer) = paired_rig_with(computer, device).await;
+    phone.start_again().await.unwrap();
+    let marker = "ROOM-OF-THE-LINK-OF-BEFORE";
+    computer.push(Push::Event {
+        seq: 50,
+        name: "room://changed".to_owned(),
+        payload: json!({ "name": marker }),
+    });
+    settle().await;
+    assert!(
+        !ui.events()
+            .iter()
+            .any(|(_, payload)| payload.to_string().contains(marker)),
+        "no event of the link of before"
+    );
+}
+
+/// A device whose prompt sees two "going away": the sheet, and the user who
+/// leaves the app during the prompt.
+struct LeaveDuringPrompt {
+    phone: std::sync::OnceLock<std::sync::Weak<Phone>>,
+}
+
+impl Device for LeaveDuringPrompt {
+    fn confirm(&self, _text: &str) -> Proof {
+        if let Some(phone) = self.phone.get().and_then(std::sync::Weak::upgrade) {
+            phone.going_away();
+            phone.going_away();
+        }
+        Proof::Given
+    }
+
+    fn lock_state(&self) -> DeviceLock {
+        DeviceLock::Set
+    }
+}
+
+/// P3-3 of review round 3: when more than the sheet took the app away during
+/// the prompt, the time away stays, so a later return still locks.
+#[tokio::test]
+async fn a_second_going_away_during_the_prompt_keeps_the_time_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let computer = StandIn::new(COMPUTER, "Desk", env!("CARGO_PKG_VERSION"));
+    let device = Arc::new(LeaveDuringPrompt {
+        phone: std::sync::OnceLock::new(),
+    });
+    let clock = ManualClock::new(1_800_000_000_000);
+    let phone = start_parts(
+        dir.path(),
+        Arc::new(MemoryStore::new()),
+        device.clone(),
+        Arc::new(RecordingUi::default()),
+        Arc::new(RecordingNotifier::default()),
+        Arc::new(computer.clone()),
+        clock.clone(),
+    )
+    .await;
+    device.phone.set(Arc::downgrade(&phone)).unwrap();
+    assert!(phone.unlock().await);
+    clock.advance(Duration::from_secs(10 * 60));
+    phone.resumed().await;
+    assert!(phone.is_locked(), "the user was away during the prompt");
 }

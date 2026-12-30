@@ -14,20 +14,26 @@
 //! - `MobileDevice` (only on a phone): the biometric plugin, with the PIN of
 //!   the phone as the other way (`allow_device_credential`).
 //!
-//! Whether the phone has a lock: only one answer of the plugin means "no
-//! lock", its explicit `passcodeNotSet`. Each other answer of the status that
-//! is not "yes" (also an error) is [`DeviceLock::Unknown`], and the app lock
-//! applies to it as to a lock: a phone with a PIN and no fingerprint has a
-//! lock. On Android the status of the plugin never says `passcodeNotSet` (it
-//! asks only for a fingerprint, and says "not enrolled"), so `MobileDevice`
-//! first asks Android itself (`KeyguardManager.isDeviceSecure()`, through
-//! [`crate::screen`]). That answer is true for a PIN-only phone too.
+//! Whether the phone has a lock (the status, [`DeviceLock`]) decides only at
+//! the start of the app. After it the status is a hint for the text of the UI
+//! and decides nothing, because it can be stale: the iOS plugin reads it once,
+//! when it loads (tauri-plugin-biometric 2.5.0, `ios/Sources/BiometricPlugin.swift`,
+//! `load` at line 50 and `status` at line 84). Each later lock and each risky
+//! action use the prompt, which asks the OS fresh each time: iOS makes a new
+//! `LAContext` for each call (line 114) and evaluates
+//! `.deviceOwnerAuthentication` (line 127, because `allow_device_credential`
+//! is on), which answers `passcodeNotSet` at once on an iPhone with no
+//! passcode; Android reads `KeyguardManager.isDeviceSecure` for each prompt
+//! (`BiometricActivity.kt`, lines 151 to 165) and answers `passcodeNotSet`.
+//! Only that fresh answer ([`Proof::NoDeviceLock`]) lets the app go with no
+//! proof, at that moment (as `vibe-code`).
 //!
-//! The answer [`Proof::NoDeviceLock`] of a prompt counts only for that prompt
-//! (it unlocks, as in `vibe-code`). The phone never keeps it: the next lock
-//! and the next risky action decide again by the status, and ask again when
-//! the status is not "no lock". So a phone that gets a PIN later is never
-//! left with the app lock off (it fails closed).
+//! The status: only one answer of the plugin means "no lock", its explicit
+//! `passcodeNotSet`. Each other answer that is not "yes" (also an error) is
+//! [`DeviceLock::Unknown`]. On Android the status of the plugin never says
+//! `passcodeNotSet` (it asks only for a fingerprint), so `MobileDevice` first
+//! asks Android itself (`KeyguardManager.isDeviceSecure()`, through
+//! [`crate::screen`]). Where the two differ, "a lock is set" wins.
 
 use serde::Serialize;
 
@@ -130,10 +136,16 @@ impl Device for MobileDevice {
         use tauri_plugin_biometric::BiometricExt;
         // Android: the answer of Android itself, when it comes. Else the
         // status of the plugin (which never says "no lock" on Android).
+        // Where the two differ, "a lock is set" wins (it fails closed).
         #[cfg(target_os = "android")]
         match crate::screen::device_secure(&self.0) {
             Some(true) => return DeviceLock::Set,
-            Some(false) => return DeviceLock::None,
+            Some(false) => {
+                return match self.0.biometric().status() {
+                    Ok(status) if status.is_available => DeviceLock::Set,
+                    _ => DeviceLock::None,
+                };
+            }
             None => {}
         }
         match self.0.biometric().status() {
