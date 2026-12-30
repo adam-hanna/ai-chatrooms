@@ -135,6 +135,12 @@ pub const STARTED_AGAIN_TEXT: &str = "Start again on this phone ran while this w
 /// How long "Start again" waits for a pairing in flight to end.
 pub const PAIR_END_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// The kind of the answer of a pairing that "Back" stopped.
+pub const PAIRING_STOPPED: &str = "pairing_stopped";
+
+/// The sentence of [`PAIRING_STOPPED`].
+pub const PAIRING_STOPPED_TEXT: &str = "You stopped the pairing, so this phone did not save the computer. If the computer lists this phone, remove it there.";
+
 /// The folder in the data folder where a pairing in flight writes its
 /// computer, before the phone moves it into the list ([`Phone::pair_finish`]).
 pub const PAIRING_DIR: &str = "pairing";
@@ -257,6 +263,9 @@ struct Active {
 /// A pairing that waits for the answer of the computer.
 struct Finishing {
     abort: tokio::task::AbortHandle,
+    /// Set by "Back" or "Start again": the phone never moves its computer
+    /// into the list, also when the task ends after the stop.
+    stopped: Arc<AtomicBool>,
     /// Gives `true`, or closes, when the task ended.
     ended: tokio::sync::watch::Receiver<bool>,
 }
@@ -1199,6 +1208,7 @@ impl Phone {
         let staging = PairedList::in_dir(&staging_dir);
         let clock = self.clock.clone();
         let (ended_tx, ended) = tokio::sync::watch::channel(false);
+        let stopped = Arc::new(AtomicBool::new(false));
         let task = tokio::spawn(async move {
             let result = challenged.finish(&staging, &*clock).await;
             let _ = ended_tx.send(true);
@@ -1212,6 +1222,7 @@ impl Phone {
             }
             inner.finishing = Some(Finishing {
                 abort: task.abort_handle(),
+                stopped: stopped.clone(),
                 ended,
             });
         }
@@ -1228,20 +1239,22 @@ impl Phone {
                 inner.finishing = None;
             }
         }
-        let entry = match joined {
-            Ok(result) => result.map_err(pair_error),
-            Err(_) => Err(started_again()),
-        };
         let moved = {
             let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
-            match entry {
-                Ok(entry) if self.same_epoch(since) => self
-                    .list
-                    .add(entry.clone())
-                    .map(|()| entry)
-                    .map_err(|error| PhoneError::io(error.to_string())),
-                Ok(_) => Err(started_again()),
-                Err(error) => Err(error),
+            if !self.same_epoch(since) {
+                Err(started_again())
+            } else if stopped.load(Ordering::SeqCst) {
+                Err(PhoneError::new(PAIRING_STOPPED, PAIRING_STOPPED_TEXT))
+            } else {
+                match joined {
+                    Ok(Ok(entry)) => self
+                        .list
+                        .add(entry.clone())
+                        .map(|()| entry)
+                        .map_err(|error| PhoneError::io(error.to_string())),
+                    Ok(Err(error)) => Err(pair_error(error)),
+                    Err(_) => Err(PhoneError::new(PAIRING_STOPPED, PAIRING_STOPPED_TEXT)),
+                }
             }
         };
         if let Err(error) = remove_dir(&staging_dir) {
@@ -1261,11 +1274,37 @@ impl Phone {
         )
     }
 
-    /// Ends an open pairing ("Back").
+    /// Ends an open pairing ("Back"), also one that waits for the answer of
+    /// the computer: its computer never goes into the list.
     pub async fn pair_cancel(&self) {
         let pairing = self.inner.lock().await.pairing.take();
         if let Some(pairing) = pairing {
             pairing.cancel().await;
+        }
+        self.stop_finishing().await;
+    }
+
+    /// Stops a pairing that waits for the answer of the computer, and waits
+    /// up to [`PAIR_END_LIMIT`] for its end. Its result is dropped in any
+    /// case (`pair_finish` checks the stop and the epoch under `gate` before
+    /// it writes the list).
+    async fn stop_finishing(&self) {
+        let finishing = self.inner.lock().await.finishing.take();
+        let Some(mut finishing) = finishing else {
+            return;
+        };
+        finishing.stopped.store(true, Ordering::SeqCst);
+        finishing.abort.abort();
+        let ended = tokio::time::timeout(PAIR_END_LIMIT, async {
+            while !*finishing.ended.borrow_and_update() {
+                if finishing.ended.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        if ended.is_err() {
+            tracing::warn!("phone: a pairing did not end in time; its result is dropped");
         }
     }
 
@@ -1356,25 +1395,8 @@ impl Phone {
             let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
             self.epoch.fetch_add(1, Ordering::SeqCst);
         }
+        // Also a pairing that waits for the computer (bounded wait).
         self.pair_cancel().await;
-        // A pairing that waits for the computer: stop it and wait for its end
-        // (bounded). Its result is dropped in any case (`pair_finish` checks
-        // the epoch before it writes the list).
-        let finishing = self.inner.lock().await.finishing.take();
-        if let Some(mut finishing) = finishing {
-            finishing.abort.abort();
-            let ended = tokio::time::timeout(PAIR_END_LIMIT, async {
-                while !*finishing.ended.borrow_and_update() {
-                    if finishing.ended.changed().await.is_err() {
-                        break;
-                    }
-                }
-            })
-            .await;
-            if ended.is_err() {
-                tracing::warn!("phone: a pairing did not end in time; its result is dropped");
-            }
-        }
         self.stop_link().await;
         let keys = self.keys.clone();
         tokio::task::spawn_blocking(move || identity::forget_keys(&*keys))

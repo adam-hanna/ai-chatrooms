@@ -18,8 +18,8 @@ use aichatrooms_phone::device::{Device, DeviceLock, NO_DEVICE_LOCK, Proof, Scrip
 use aichatrooms_phone::lock::LOCKED;
 use aichatrooms_phone::notices::{self, RecordingNotifier};
 use aichatrooms_phone::phone::{
-    COMPUTER_CHANGED, LOCKED_AFTER_CHANGE, NOT_CONFIRMED, NetworkMaker, PROMPT_FAILED, Parts,
-    Phone, PhoneError, SENT_WHILE_LOCKED, STARTED_AGAIN,
+    COMPUTER_CHANGED, LOCKED_AFTER_CHANGE, NOT_CONFIRMED, NetworkMaker, PAIRING_STOPPED,
+    PROMPT_FAILED, Parts, Phone, PhoneError, SENT_WHILE_LOCKED, STARTED_AGAIN,
 };
 use aichatrooms_phone::plog::LogBuffer;
 use aichatrooms_phone::settings::{self, Patch};
@@ -2687,4 +2687,209 @@ async fn a_second_going_away_during_the_prompt_keeps_the_time_away() {
     clock.advance(Duration::from_secs(10 * 60));
     phone.resumed().await;
     assert!(phone.is_locked(), "the user was away during the prompt");
+}
+
+/// V4-P1-1 (the probe of review round 4): after "Start again" no call goes
+/// out on the link of before. The view shows no link, a call answers "not
+/// connected", and the computer of before gets no call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn after_start_again_no_call_goes_to_the_computer_of_before() {
+    let device = Arc::new(ScriptedDevice::new(DeviceLock::Set, []));
+    let computer = StandIn::new(COMPUTER, "Desk", env!("CARGO_PKG_VERSION"));
+    let (_dir, phone, _ui, computer) = paired_rig_with(computer, device).await;
+    let before = computer.calls().len();
+    phone.start_again().await.unwrap();
+    assert!(!phone.is_locked());
+    let view = phone.view().await;
+    assert!(view.link.is_none(), "no link: {:?}", view.link);
+    let result = phone.remote_call("list_rooms", json!({})).await;
+    assert!(result.is_err(), "a call went after Start again: {result:?}");
+    settle().await;
+    assert_eq!(computer.calls().len(), before, "the computer got no call");
+}
+
+/// The entry of the computer in a list of a pairing (`pairing/<n>`).
+fn leftover_pairing(dir: &Path) -> std::path::PathBuf {
+    let folder = dir.join("pairing").join("0");
+    PairedList::in_dir(&folder)
+        .add(ComputerEntry {
+            key: hex::encode(&COMPUTER),
+            relay: Some(standin::RELAY.to_owned()),
+            computer_name: Some("Desk".to_owned()),
+            name: None,
+            paired_at: 1,
+            last_seen: None,
+        })
+        .unwrap();
+    assert!(folder.join(aichatrooms_remote::paired::FILE).exists());
+    dir.join("pairing")
+}
+
+/// P3-1 of review round 4: the folder of a pairing that an end of the app
+/// stopped goes at the next start, and its computer is not in the list.
+#[tokio::test]
+async fn the_start_removes_the_folder_of_an_old_pairing() {
+    let dir = tempfile::tempdir().unwrap();
+    let leftover = leftover_pairing(dir.path());
+    let computer = StandIn::new(COMPUTER, "Desk", env!("CARGO_PKG_VERSION"));
+    let phone = start_with(
+        dir.path(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(ScriptedDevice::new(DeviceLock::Set, [Proof::Given])),
+        Arc::new(RecordingUi::default()),
+        &computer,
+    )
+    .await;
+    assert!(!leftover.exists(), "the folder goes");
+    assert!(phone.unlock().await);
+    assert!(phone.view().await.computers.is_empty());
+}
+
+/// P3-1 of review round 4: "Start again" removes the folder of a pairing.
+#[tokio::test]
+async fn start_again_removes_the_folder_of_a_pairing() {
+    let rig = rig(Plan {
+        lock_on: false,
+        ..Plan::default()
+    })
+    .await;
+    let leftover = leftover_pairing(rig.dir.path());
+    rig.phone.start_again().await.unwrap();
+    assert!(!leftover.exists(), "the folder goes");
+    assert!(rig.phone.view().await.computers.is_empty());
+}
+
+/// P3-3 of review round 4: "Back" while the pairing waits for the answer of
+/// the computer stops it. When the computer answers after it, the list stays
+/// as it was and the folder of the pairing goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn back_during_the_wait_for_the_computer_saves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(settings::FILE), r#"{"lock":false}"#).unwrap();
+    let computer = StandIn::new(COMPUTER, "Desk", env!("CARGO_PKG_VERSION"));
+    let hold = computer.hold_pairing();
+    let phone = start_with(
+        dir.path(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(ScriptedDevice::new(DeviceLock::Set, [])),
+        Arc::new(RecordingUi::default()),
+        &computer,
+    )
+    .await;
+    phone.pair_begin(&computer.pairing_text()).await.unwrap();
+    let caller = phone.clone();
+    let finish = tokio::spawn(async move { caller.pair_finish().await });
+    settle().await;
+    assert!(!finish.is_finished(), "the pairing waits for the computer");
+    tokio::time::timeout(Duration::from_secs(1), phone.pair_cancel())
+        .await
+        .expect("Back ends at once");
+    let result = tokio::time::timeout(Duration::from_secs(1), finish)
+        .await
+        .expect("the pairing ended with Back")
+        .unwrap();
+    assert_eq!(result.unwrap_err().kind, PAIRING_STOPPED, "a true answer");
+    hold.notify_one();
+    settle().await;
+    assert!(phone.view().await.computers.is_empty(), "the list stays");
+    assert!(
+        PairedList::in_dir(dir.path())
+            .read()
+            .unwrap()
+            .computers
+            .is_empty()
+    );
+    assert!(!dir.path().join("pairing").exists(), "the folder goes");
+}
+
+/// P3-2 of review round 4: a notification of the computer of before that
+/// waits for a thread does not show after "Start again". The runtime has one
+/// blocking thread: the first notification holds it, so the second one
+/// waits behind it until "Start again" changed the epoch.
+#[test]
+fn a_notification_that_waits_during_start_again_does_not_show() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let rig = rig(Plan::default()).await;
+        rig.connected().await;
+        let go = rig.notifier.hold();
+        let notice = |seq, room: &str| Push::Notice {
+            seq,
+            kind: "quiet".to_owned(),
+            room_name: room.to_owned(),
+            member_name: None,
+            count: 1,
+        };
+        rig.computer.push(notice(1, "First"));
+        rig.computer.push(notice(2, "Second"));
+        let ui = rig.ui.clone();
+        until("two notices to the UI", || {
+            ui.names()
+                .iter()
+                .filter(|name| *name == ui::PHONE_NOTICE)
+                .count()
+                == 2
+        })
+        .await;
+        let again = rig.phone.clone();
+        let started_again = tokio::spawn(async move { again.start_again().await });
+        // "Start again" changed the epoch before it stops the link.
+        for _ in 0..2000 {
+            if rig.phone.view().await.link.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        go.send(()).unwrap();
+        let _ = go.send(());
+        tokio::time::timeout(Duration::from_secs(10), started_again)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(rig.notifier.shown(), vec!["A room is quiet".to_owned()]);
+    });
+}
+
+/// P3-3 of review round 4: "Back" while the pairing is in a step with no
+/// wait (the stop cannot end the task there). The task ends after "Back",
+/// and its computer still does not go into the list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn back_during_a_step_with_no_wait_saves_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(settings::FILE), r#"{"lock":false}"#).unwrap();
+    let computer = StandIn::new(COMPUTER, "Desk", env!("CARGO_PKG_VERSION"));
+    let (clock, go) = HeldClock::new();
+    let phone = start_parts(
+        dir.path(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(ScriptedDevice::new(DeviceLock::Set, [])),
+        Arc::new(RecordingUi::default()),
+        Arc::new(RecordingNotifier::default()),
+        Arc::new(computer.clone()),
+        clock.clone(),
+    )
+    .await;
+    phone.pair_begin(&computer.pairing_text()).await.unwrap();
+    clock.arm();
+    let caller = phone.clone();
+    let finish = tokio::spawn(async move { caller.pair_finish().await });
+    let held = clock.clone();
+    until("the pairing waits", || held.holds()).await;
+    settle().await;
+    phone.pair_cancel().await;
+    go.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), finish)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.unwrap_err().kind, PAIRING_STOPPED);
+    settle().await;
+    assert!(phone.view().await.computers.is_empty(), "the list stays");
+    assert!(!dir.path().join("pairing").exists(), "the folder goes");
 }
