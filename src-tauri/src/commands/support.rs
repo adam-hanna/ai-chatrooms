@@ -20,6 +20,13 @@ pub(super) const DATABASE_FAILED: &str = "the database failed; the log has the d
 /// The message when the store is closed because the core stops.
 pub(super) const CORE_STOPPING: &str = "the core is stopping";
 
+/// The error of a command whose body a later issue builds (a stub): the
+/// kind `internal` with "not implemented: <command>".
+pub(super) fn not_implemented(command: &'static str) -> CommandError {
+    tracing::debug!(command, "the command is not implemented yet");
+    CommandError::new(ErrorKind::Internal, format!("not implemented: {command}"))
+}
+
 /// Logs a failed command. An error that the user can correct is normal, so it
 /// goes to the debug level. Each other error is a warning.
 fn log_failure(command: &'static str, error: &CommandError, detail: &dyn Display) {

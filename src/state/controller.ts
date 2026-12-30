@@ -405,6 +405,11 @@ function domainOf(event: CoreEvent): Domain | null {
     case "core://resync":
     // The full state of the updater: the newest event wins.
     case "update://changed":
+    // Phone issue 0.2: no state of the UI holds these parts yet. Issue 1.3
+    // reads a part again on data://changed; the settings page of remote
+    // access listens to remote://changed itself.
+    case "data://changed":
+    case "remote://changed":
       return null;
     case "approval://changed":
       return "approvals";
