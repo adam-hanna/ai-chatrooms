@@ -206,11 +206,19 @@ impl Hub {
     /// `Resume` is refused while the turn budget is used. `Close` clears an
     /// open close proposal, and drops the deadlines and the slot waiters of
     /// the room. `Reopen` adds the deadlines of the room again.
+    ///
+    /// The updater (`docs/design-updater.md`, section 7.1): during the hold
+    /// on new work, `Resume` and `Reopen` are refused (`AppUpdating`), first:
+    /// they start the agents of the room. `Pause` and `Close` stop work and
+    /// stay permitted.
     pub(super) async fn set_room_state(
         &mut self,
         room: &RoomId,
         action: RoomAction,
     ) -> Result<(RoomSummary, After), HubError> {
+        if matches!(action, RoomAction::Resume | RoomAction::Reopen) {
+            self.refuse_during_hold("set_room_state")?;
+        }
         let row = self.room_row(room).await?;
         let (from_ok, state, reason, kind) = match action {
             RoomAction::Pause => (
@@ -286,6 +294,7 @@ impl Hub {
                 // A closed room gets no timeout and no turn slot.
                 self.slot_waiters.remove(room);
                 self.deadlines.retain(|(_, of, _)| of != room);
+                self.parked.retain(|(of, _), _| of != room);
             }
             RoomAction::Reopen => {
                 // M5 (`docs/design-m5.md`, sections 9.1, 13.6 and 13.8): the
@@ -383,11 +392,15 @@ impl Hub {
     /// `MemberJoined` and calls `member_added`. For `ModeratorSummary` it
     /// then appends a `system` message from the human to the moderator with
     /// the summary request. Joining starts no turn for the other agents.
+    ///
+    /// The updater (`docs/design-updater.md`, section 7.1): the hold on new
+    /// work refuses it first (`AppUpdating`): a new agent starts a process.
     pub(super) async fn add_member(
         &mut self,
         room: &RoomId,
         member: NewMember,
     ) -> Result<(MemberView, After), HubError> {
+        self.refuse_during_hold("add_member")?;
         let row = self.room_row(room).await?;
         if !matches!(row.state, RoomState::Running | RoomState::Paused) {
             return Err(HubError::InvalidRoomState { state: row.state });

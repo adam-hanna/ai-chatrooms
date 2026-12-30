@@ -239,6 +239,39 @@ mod tests {
         );
     }
 
+    /// The updater (`docs/design-updater.md`, section 7.1): during the hold
+    /// on new work the hub refuses `compact` and `restart` with
+    /// `AppUpdating`, and the moderator gets the tool error with the one
+    /// text of the hold. `stop_turn` still works.
+    #[tokio::test]
+    async fn the_hold_on_new_work_reaches_the_moderator_as_a_tool_error() {
+        let fixture = Fixture::with_moderator().await;
+        let (hub, rx) = hub();
+        let _seen = answer_control(rx, |action| match action {
+            ControlAction::StopTurn => Ok(ControlStatus::Asked),
+            ControlAction::Compact { .. } | ControlAction::Restart => Err(HubError::AppUpdating),
+        });
+        let moderator = fixture.member_ref(fixture.moderator.as_ref().unwrap());
+        let call = |tool: &'static str| {
+            call(
+                &hub,
+                &fixture.store,
+                &fixture.tokens,
+                &moderator,
+                tool,
+                json!({"member": "impl"}),
+            )
+        };
+        assert_eq!(call(STOP_TURN).await.unwrap()["status"], "asked");
+        for tool in [COMPACT, RESTART] {
+            assert_eq!(
+                call(tool).await.unwrap_err().message,
+                crate::hub::UPDATE_HOLD_TEXT,
+                "{tool}"
+            );
+        }
+    }
+
     /// The bus checks the arguments before the hub: a keep text over 4096
     /// bytes, a refused character, a field of another tool, a missing or
     /// wrong `member`. No command reaches the hub.
