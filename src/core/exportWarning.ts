@@ -7,7 +7,8 @@
 // the view of the human: it also holds messages and reasons that some agents
 // could not read. The same text is in
 // `EXPORT_WARNING` of src-tauri/src/export/mod.rs, in the Markdown export and
-// in the README section "Export a room". A test checks that the three agree.
+// on the page site/guide/templates-export-delete.md of the documentation site
+// ("Export a room"). A test checks that the three agree.
 
 /** The text that the Export control shows before the save panel opens. */
 export const EXPORT_WARNING =

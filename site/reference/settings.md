@@ -1,0 +1,61 @@
+# Settings
+
+Click **Settings** in the top bar to see and change these groups. A change of a default changes no agent and no room that exists.
+
+## Providers {#providers}
+
+For each CLI, the group shows:
+
+- its status, the path and how the app found it, and the version,
+- the login state, with the login command,
+- the route of the next agent: subscription or API key.
+
+The app warns when it was not tested with the version of a CLI. The CLI stays usable.
+
+- **Choose CLI…** opens a file panel, and the app uses the program that you choose. **Use automatic** removes your choice. A variable `AICHATROOMS_CLI_<NAME>` (for example in your shell profile) wins over your choice, and the path then shows "set by an environment variable".
+- **Check again** checks each CLI again. Click it after you log in to a CLI in a terminal, or install or update a CLI. It spends no turn.
+
+### Use my API key {#api-key}
+
+**Use my API key when there is no subscription login** is off by default, for each provider.
+
+- When you turn it on for a provider that has no subscription login, the agents of that provider use your API key. Each of their turns then costs money on your API account, not on your subscription. Before the setting goes on, the app asks you.
+- Claude Code uses only `ANTHROPIC_API_KEY` from the environment of your login shell. A key that you export later needs a restart of the app.
+- Codex uses only a key that you stored with `codex login --with-api-key`.
+- The app never stores the key. The timeline tells you when an agent moves to the key.
+- On the API-key route, the key is in the environment of the tools of the agent: a command that the agent runs can read it.
+- The app uses the key only while the provider has no subscription login. With the setting on, an agent moves to the key by itself when your subscription login expires while the app runs (also when the app restarts the agent). So you pay with no action at that time.
+- To stop, turn the setting off. From then on, no new turn starts on the key. An agent that runs a turn on the key stops its key process at the end of that turn. The agent then starts again on the subscription, or shows that the login is needed. When an agent does not confirm in time, the app tells you the count and the providers whose agents did not confirm.
+- After you log in again with your subscription, the agents go back to the subscription at the next check: click **Check again**, or restart the app.
+
+## Defaults for new agents {#agent-defaults}
+
+- **Permission preset**, **context policy**, **compaction threshold** and **worktree** of each new agent. The start values are Edit in worktree, Compact at 75%, and worktree on. When you set Full auto as the default, the page shows a warning.
+- **Provider, model and effort for each role preset** (for example "implementer"). When you choose that role in the agent form (New room or Add agent), the form sets each of these fields that you did not change in it, and one line under the model says what it set. A model that the provider no longer offers gives the default model of the provider. A provider that cannot run an agent now is not set.
+- **Moderator (each new room).** The first row sets the provider, the model and the effort of the moderator of each new room.
+
+The preset and the worktree default do not apply to the moderator.
+
+## Defaults for new rooms {#room-defaults}
+
+The guardrails of a new room: the depth cap, the turns for each agent in one hour, the concurrent turns, the turn budget, the duplicate window, the time until a waiting message asks for you, the moderator turns in one hour and the waiting messages for each agent. [Guardrails](../guide/rooms-agents-messages#guardrails) tells what each one does.
+
+The New room wizard starts with these values, and you can change them for one room. Each count limit (all but the duplicate window and the time limit) has a **No limit** box: the field then shows "Unlimited", and that guardrail never stops the agents. With no limit, agents can use your subscription with no stop from that guardrail.
+
+## Notifications {#notifications}
+
+Five toggles:
+
+- an agent needs approval,
+- an agent stops with an error,
+- a guardrail holds a message,
+- a room is quiet (off by default),
+- an agent now uses your API key.
+
+The app shows a notification only when its window is not in front, about 10 seconds after the event. A notification holds only the room name, the agent name and the kind. It never holds a message, a tool input, a path or a token.
+
+**Send a test notification** sends one notification. If nothing shows, turn on notifications for the app in the notification settings of your system.
+
+## Data {#data}
+
+The path and the size of the database, the log folder, and **Show in Finder** for each. **Export room** exports a room: see [Export a room](../guide/templates-export-delete#export).

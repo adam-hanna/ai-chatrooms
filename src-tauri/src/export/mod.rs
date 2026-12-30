@@ -70,7 +70,8 @@ pub const TEMP_PREFIX: &str = ".aichatrooms-export.";
 
 /// The warning of section 8.2 (M5: `docs/design-m5.md`, section 12.1). The
 /// Export control shows it before the save panel opens, the Markdown export
-/// has it at the top, and the README has the same text.
+/// has it at the top, and the documentation site has the same text
+/// (`site/guide/templates-export-delete.md`).
 pub const EXPORT_WARNING: &str = "The export holds the full transcripts of the agents and the \
      prompt of each agent: file contents, command output, paths and branch names. It also holds \
      each message and the reason of each gate decision, also those that other agents could not \

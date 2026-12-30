@@ -6,6 +6,10 @@
 # Frontend
 node_modules/
 dist/
+
+# The documentation site (site/): the VitePress build and its cache
+/site/.vitepress/dist/
+/site/.vitepress/cache/
 *.tsbuildinfo
 *.local
 
