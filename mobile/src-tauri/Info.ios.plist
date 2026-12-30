@@ -1,10 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<!-- Merged into the Info.plist that `tauri ios` makes (docs/design-phone.md, sections 16.1 and 20.2). -->
+<!-- Merged into the Info.plist that `tauri ios` makes (docs/design-phone.md, sections 16.1 and 20.2).
+     No camera text: iOS pairs by the typed code in v0.2.0 (section 24). -->
 <plist version="1.0">
 <dict>
-  <key>NSCameraUsageDescription</key>
-  <string>AI Chatrooms uses the camera to read the pairing code that your computer shows.</string>
   <key>NSFaceIDUsageDescription</key>
   <string>AI Chatrooms asks for Face ID to unlock the app and before risky actions.</string>
   <key>NSLocalNetworkUsageDescription</key>

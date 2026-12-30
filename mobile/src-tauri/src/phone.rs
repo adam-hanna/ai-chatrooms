@@ -9,10 +9,14 @@
 //!
 //! The rules that only this file keeps:
 //!
-//! - While the app is locked, each command but the unlock is refused before
-//!   it leaves the phone, and no event of the computer and no notice goes to
-//!   the webview. One lock (`gate`) covers the lock state and each emit of
-//!   content, so that nothing passes after the lock.
+//! - While the app is locked, each command but the unlock and "Start again on
+//!   this phone" is refused before it leaves the phone, and no event of the
+//!   computer and no notice goes to the webview. One lock (`gate`) covers the
+//!   lock state and each emit of content, so that nothing passes after the
+//!   lock. Each command that gives data of the computer back checks the lock
+//!   again after its last wait, under `gate` ([`Phone::release`]): an answer
+//!   that comes after the lock is dropped, and the unlock sends a
+//!   `core://resync` that reads it again.
 //! - A command that a phone cannot call (`surface::phone_may_call`) and a
 //!   risky call with no proof (`surface::needs_proof`) never leave the phone.
 //!   The phone Rust writes the text of the prompt ([`crate::proof`]) and makes
@@ -25,13 +29,14 @@
 //!   transcript (R2).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use aichatrooms_remote::client::{
     self, BoxFuture, CallError, CallRequest, Challenged, Clock, Link, LinkConfig, LinkEvent,
     Network, PairError,
 };
-use aichatrooms_remote::identity::{self, DeviceKey, IdentityError, KeyStore};
+use aichatrooms_remote::identity::{self, DeviceKey, IdentityError, KeyStore, StoreFault};
 use aichatrooms_remote::paired::{self, ComputerEntry, PairedList};
 use aichatrooms_remote::view::{LinkState, Reason};
 use aichatrooms_remote::wire::{self, Confirmation, Push};
@@ -99,6 +104,15 @@ pub const START_STEP_LIMIT: std::time::Duration = std::time::Duration::from_secs
 
 /// The time limit of the read of the key at the start.
 pub const KEY_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The sentence of a change whose answer came after the lock: it was sent,
+/// and the phone drops its answer.
+pub const LOCKED_AFTER_CHANGE: &str =
+    "The app locked before the answer came. The action was sent; unlock the app to see the result.";
+
+/// The sentence when the open computer changed during the prompt.
+pub const COMPUTER_CHANGED: &str =
+    "The open computer changed while the phone asked you. Nothing was sent.";
 
 /// The text of the prompt to turn the app lock off.
 pub const LOCK_OFF_PROMPT: &str = "Turn off the app lock of AI Chatrooms";
@@ -242,6 +256,11 @@ pub struct Phone {
     inner: tokio::sync::Mutex<Inner>,
     open_room: Mutex<OpenRoom>,
     link_state: Mutex<Option<LinkState>>,
+    /// A prompt said "no screen lock" since the status last said "a lock".
+    /// On Android only the prompt says it (see [`crate::device`]).
+    no_screen_lock_seen: AtomicBool,
+    /// The question about notifications was asked in this run.
+    asked_notices: AtomicBool,
 }
 
 fn blocking_error(_: tokio::task::JoinError) -> PhoneError {
@@ -253,10 +272,11 @@ fn identity_text(error: &IdentityError) -> String {
         IdentityError::Unreadable { .. } => {
             "The key of this phone cannot be read, for example after a restore from a backup. Start again on this phone, then pair each computer again.".to_owned()
         }
-        IdentityError::Store { error, .. } => format!(
-            "The key store of this phone did not give the key ({:?}). Try again, or start again on this phone.",
-            error.fault
-        ),
+        IdentityError::Store { error, .. } => match error.fault {
+            StoreFault::Locked => "The key store of this phone is locked. Unlock the phone, then close the app and open it again.".to_owned(),
+            StoreFault::Passing => "The key store of this phone did not answer. Close the app and open it again.".to_owned(),
+            _ => "The key store of this phone cannot give the key of this app, for example after a restore from a backup or a change of the screen lock. Start again on this phone, then pair each computer again.".to_owned(),
+        },
         IdentityError::Random(_) => "The random source of this phone failed. Try again.".to_owned(),
     }
 }
@@ -298,8 +318,16 @@ impl Phone {
             inner: tokio::sync::Mutex::new(Inner::default()),
             open_room: Mutex::new(OpenRoom::default()),
             link_state: Mutex::new(None),
+            no_screen_lock_seen: AtomicBool::new(false),
+            asked_notices: AtomicBool::new(false),
         });
         tracing::info!(locked, device_lock = ?device_lock, "phone: start");
+        // Design 12: no screenshot of the app in the app switcher while the
+        // app lock is on.
+        phone.ui.hide_snapshots(loaded.settings.lock);
+        if !locked {
+            phone.ask_notices();
+        }
         phone.load_key().await;
         let current = phone.list.read().ok().and_then(|file| {
             file.current
@@ -371,6 +399,26 @@ impl Phone {
         true
     }
 
+    /// Gives a result of a command back only while the app is not locked,
+    /// under `gate`: the last lock check of each command that gives data of
+    /// the computer (also an error that quotes it) to the webview. An answer
+    /// that comes after the lock is dropped: no webview, no log, no disk.
+    ///
+    /// # Errors
+    ///
+    /// `locked` (the result is dropped), or the error of `result`.
+    pub fn release<T>(
+        &self,
+        result: Result<T, PhoneError>,
+        locked: PhoneError,
+    ) -> Result<T, PhoneError> {
+        let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.lock.is_locked() {
+            return Err(locked);
+        }
+        result
+    }
+
     fn device_lock(&self) -> DeviceLock {
         *self
             .device_lock
@@ -380,9 +428,21 @@ impl Phone {
 
     async fn read_device_lock(&self) -> DeviceLock {
         let device = self.device.clone();
-        let now = tokio::task::spawn_blocking(move || device.lock_state())
+        let status = tokio::task::spawn_blocking(move || device.lock_state())
             .await
             .unwrap_or(DeviceLock::Unknown);
+        // The status of Android never says "no lock"; a prompt that said it
+        // counts until the status says "a lock".
+        let now = match status {
+            DeviceLock::Set => {
+                self.no_screen_lock_seen.store(false, Ordering::SeqCst);
+                DeviceLock::Set
+            }
+            DeviceLock::Unknown if self.no_screen_lock_seen.load(Ordering::SeqCst) => {
+                DeviceLock::None
+            }
+            other => other,
+        };
         *self
             .device_lock
             .lock()
@@ -392,9 +452,31 @@ impl Phone {
 
     async fn ask(&self, text: String) -> Proof {
         let device = self.device.clone();
-        tokio::task::spawn_blocking(move || device.confirm(&text))
+        let proof = tokio::task::spawn_blocking(move || device.confirm(&text))
             .await
-            .unwrap_or_else(|_| Proof::Failed("the prompt task stopped".to_owned()))
+            .unwrap_or_else(|_| Proof::Failed("the prompt task stopped".to_owned()));
+        match proof {
+            Proof::NoDeviceLock => {
+                self.no_screen_lock_seen.store(true, Ordering::SeqCst);
+                *self
+                    .device_lock
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = DeviceLock::None;
+            }
+            Proof::Given => self.no_screen_lock_seen.store(false, Ordering::SeqCst),
+            Proof::Refused | Proof::Failed(_) => {}
+        }
+        proof
+    }
+
+    /// Asks the OS one time in each run for the permission to show
+    /// notifications, in a blocking task: the user is in the app now.
+    fn ask_notices(&self) {
+        if self.asked_notices.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let notifier = self.notifier.clone();
+        tokio::task::spawn_blocking(move || notifier.ask_permission());
     }
 
     /// Locks the app now.
@@ -421,11 +503,10 @@ impl Phone {
             return true;
         }
         let proof = self.ask(lock::UNLOCK_PROMPT.to_owned()).await;
-        let device_now = self.read_device_lock().await;
         let unlocked = {
             let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
             let was_locked = self.lock.is_locked();
-            let unlocked = self.lock.unlock_with(&proof, device_now);
+            let unlocked = self.lock.unlock_with(&proof);
             if unlocked && was_locked {
                 self.ui.emit(ui::PHONE_UNLOCKED, &Value::Null);
                 self.ui.emit(ui::CORE_RESYNC, &ui::resync_payload());
@@ -434,14 +515,33 @@ impl Phone {
         };
         tracing::info!(unlocked, "phone: unlock");
         if unlocked {
+            self.ask_notices();
             self.say_interest().await;
         }
         unlocked
     }
 
-    /// The app went to the background.
-    pub async fn suspended(&self) {
+    /// The app goes to the background: the first step, with no wait. While
+    /// the app lock is on, the UI gets `phone://cover` before anything else,
+    /// so that the screenshot of the app switcher shows the cover (design
+    /// 12). `app.rs` calls it on the thread of the window event.
+    pub fn going_away(&self) {
         self.lock.suspended(self.clock.now_ms());
+        if self.settings.load().settings.lock {
+            self.ui
+                .emit(ui::PHONE_COVER, &serde_json::json!({ "cover": true }));
+        }
+    }
+
+    /// The app went to the background: [`Phone::going_away`], then the
+    /// interest "not in front".
+    pub async fn suspended(&self) {
+        self.going_away();
+        self.tell_interest().await;
+    }
+
+    /// Tells the computer the room and if the app is in front.
+    pub async fn tell_interest(&self) {
         self.say_interest().await;
     }
 
@@ -461,6 +561,9 @@ impl Phone {
         if locked {
             tracing::info!("phone: locked after the time in the background");
         }
+        // After the lock screen, so that the cover never shows content.
+        self.ui
+            .emit(ui::PHONE_COVER, &serde_json::json!({ "cover": false }));
         self.say_interest().await;
         if let Some(link) = self.link().await {
             link.poke();
@@ -486,7 +589,9 @@ impl Phone {
             }
             self.check()?;
         }
-        self.settings.set_lock(on).map_err(PhoneError::io)
+        let settings = self.settings.set_lock(on).map_err(PhoneError::io)?;
+        self.ui.hide_snapshots(settings.lock);
+        Ok(settings)
     }
 
     // -----------------------------------------------------------------------
@@ -494,25 +599,13 @@ impl Phone {
 
     /// The state for the UI.
     pub async fn view(&self) -> PhoneView {
-        let locked = self.lock.is_locked();
-        let mut view = PhoneView {
-            locked,
-            device_lock: self.device_lock(),
-            mock_computer: crate::MOCK_COMPUTER,
-            version: self.app_version.clone(),
-            key_problem: None,
-            list_problem: None,
-            settings_problem: None,
-            computers: Vec::new(),
-            open: None,
-            link: None,
-            pairing: None,
-            settings: None,
-            notice_limit: notices::LIMIT,
-        };
-        if locked {
-            return view;
+        if self.lock.is_locked() {
+            return self.locked_view();
         }
+        let mut view = PhoneView {
+            locked: false,
+            ..self.locked_view()
+        };
         let inner = self.inner.lock().await;
         view.key_problem = match &inner.key {
             Some(KeyState::Problem(why)) => Some(why.clone()),
@@ -544,7 +637,39 @@ impl Phone {
         let loaded = self.settings.load();
         view.settings_problem = loaded.problem;
         view.settings = Some(loaded.settings);
+        // The app can lock during the waits above: then only the lock.
+        let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.lock.is_locked() {
+            return self.locked_view();
+        }
         view
+    }
+
+    /// Holds the state of the phone until the guard drops, so that a test
+    /// can lock the app while [`Phone::view`] waits. Only a debug build.
+    #[doc(hidden)]
+    #[cfg(debug_assertions)]
+    pub async fn hold_state_for_test(&self) -> impl Sized + Send + '_ {
+        self.inner.lock().await
+    }
+
+    /// The view of a locked app: the lock only.
+    fn locked_view(&self) -> PhoneView {
+        PhoneView {
+            locked: true,
+            device_lock: self.device_lock(),
+            mock_computer: crate::MOCK_COMPUTER,
+            version: self.app_version.clone(),
+            key_problem: None,
+            list_problem: None,
+            settings_problem: None,
+            computers: Vec::new(),
+            open: None,
+            link: None,
+            pairing: None,
+            settings: None,
+            notice_limit: notices::LIMIT,
+        }
     }
 
     /// Applies a change of the settings of "This phone".
@@ -767,16 +892,42 @@ impl Phone {
             return Err(CallError::TooLarge.into());
         }
         let mut request = CallRequest::new(command, args)?;
+        let is_read =
+            surface::command(command).is_some_and(|rule| rule.effect == surface::Effect::Read);
+        // One link for the prompt and the call: a switch of the computer
+        // during the prompt refuses the call.
+        let link = self.link().await.ok_or(CallError::NotConnected)?;
         if request.needs_proof() {
-            let link = self.link().await.ok_or(CallError::NotConnected)?;
-            let text = proof::prompt_text(command, request.args(), &LinkReads(link)).await?;
+            let text =
+                proof::prompt_text(command, request.args(), &LinkReads(link.clone())).await?;
+            // No prompt with names of the computer over a locked app.
+            self.check()?;
             self.prove(text).await?;
             request = request.confirmed_by_user();
+            if !self.is_open_link(&link).await {
+                return Err(PhoneError::unavailable(COMPUTER_CHANGED));
+            }
         }
         // The app can lock while the prompt shows.
         self.check()?;
-        let link = self.link().await.ok_or(CallError::NotConnected)?;
-        Ok(link.call(request).await?)
+        let answer = link.call(request).await.map_err(PhoneError::from);
+        // The app can lock while the answer comes: then it is dropped.
+        let locked = if is_read {
+            PhoneError::locked()
+        } else {
+            PhoneError::unavailable(LOCKED_AFTER_CHANGE)
+        };
+        self.release(answer, locked)
+    }
+
+    /// `link` is the link to the open computer now.
+    async fn is_open_link(&self, link: &Arc<Link>) -> bool {
+        self.inner
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(&active.link, link))
     }
 
     /// Asks for the proof with `text`.
@@ -811,9 +962,13 @@ impl Phone {
         self.check()?;
         let link = self.link().await.ok_or(CallError::NotConnected)?;
         let computer = self.open_computer_name().await.unwrap_or_default();
+        self.check()?;
         self.prove(proof::remove_phone_text(phone_name, &computer))
             .await?;
         self.check()?;
+        if !self.is_open_link(&link).await {
+            return Err(PhoneError::unavailable(COMPUTER_CHANGED));
+        }
         let id = wire::new_request_id().map_err(|_| CallError::NoRandom)?;
         let confirmation = Confirmation::for_remove_phone(&id, phone);
         Ok(link.remove_phone(phone, confirmation).await?)
@@ -828,8 +983,12 @@ impl Phone {
         self.check()?;
         let link = self.link().await.ok_or(CallError::NotConnected)?;
         let computer = self.open_computer_name().await.unwrap_or_default();
+        self.check()?;
         self.prove(proof::turn_off_text(&computer)).await?;
         self.check()?;
+        if !self.is_open_link(&link).await {
+            return Err(PhoneError::unavailable(COMPUTER_CHANGED));
+        }
         let id = wire::new_request_id().map_err(|_| CallError::NoRandom)?;
         Ok(link.turn_off(Confirmation::for_turn_off(&id)).await?)
     }
@@ -865,7 +1024,8 @@ impl Phone {
             computer_name: challenged.computer_name().map(str::to_owned),
         };
         self.inner.lock().await.pairing = Some(challenged);
-        Ok(view)
+        // The name of the computer goes to the webview only while unlocked.
+        self.release(Ok(view), PhoneError::locked())
     }
 
     /// Waits for the answer at the computer, writes the computer to the list
@@ -889,7 +1049,11 @@ impl Phone {
             .map_err(pair_error)?;
         self.emit_content(ui::PHONE_COMPUTERS, &Value::Null);
         self.open(&entry.key).await?;
-        Ok(computer_view(&entry, Some(entry.key.as_str())))
+        self.ask_notices();
+        self.release(
+            Ok(computer_view(&entry, Some(entry.key.as_str()))),
+            PhoneError::locked(),
+        )
     }
 
     /// Ends an open pairing ("Back").
@@ -955,14 +1119,20 @@ impl Phone {
         Ok(())
     }
 
-    /// "Start again on this phone" (design 20.1): removes the key and the
-    /// list, makes a new key. The user pairs each computer again.
+    /// "Start again on this phone" (design 20.1): removes the key, the list
+    /// and the settings of this phone, and makes a new key. The user pairs
+    /// each computer again.
+    ///
+    /// It works also while the app is locked, so that no answer of the OS
+    /// (a prompt that never shows, a key store that lost its key) leaves the
+    /// app with no way out. It gives nothing of the computer: it only
+    /// removes. After it the phone has no key of before and no computer, so
+    /// nothing is left to protect, and the app unlocks.
     ///
     /// # Errors
     ///
-    /// Locked, or the key or the list was not removed.
+    /// The key, the list or the settings were not removed.
     pub async fn start_again(&self) -> Result<(), PhoneError> {
-        self.check()?;
         self.pair_cancel().await;
         self.stop_link().await;
         let keys = self.keys.clone();
@@ -970,9 +1140,25 @@ impl Phone {
             .await
             .map_err(blocking_error)?
             .map_err(|error| PhoneError::io(identity_text(&error)))?;
-        remove_file(&self.data_dir.join(paired::FILE))?;
-        tracing::info!("phone: started again: a new key and an empty list");
+        let list = self.data_dir.join(paired::FILE);
+        remove_file(&list)?;
+        remove_file(&list.with_extension("json.new"))?;
+        self.settings.remove().map_err(PhoneError::io)?;
+        tracing::info!("phone: started again: a new key, an empty list, the default settings");
         self.load_key().await;
+        let unlocked = {
+            let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            let unlocked = self.lock.unlock_empty();
+            if unlocked {
+                self.ui.emit(ui::PHONE_UNLOCKED, &Value::Null);
+                self.ui.emit(ui::CORE_RESYNC, &ui::resync_payload());
+            }
+            unlocked
+        };
+        if unlocked {
+            tracing::info!("phone: unlocked after start again: nothing to protect");
+        }
+        self.ui.hide_snapshots(self.settings.load().settings.lock);
         self.emit_content(ui::PHONE_COMPUTERS, &Value::Null);
         Ok(())
     }
@@ -1007,7 +1193,9 @@ impl Phone {
         let settings = self.settings.load().settings;
         let decision = notices::decide(notice, &settings, self.open_room_in_front().as_deref());
         if let Some(body) = decision.notification {
-            self.notifier.show(notices::TITLE, &body);
+            // The plugin can block: never in the event pump.
+            let notifier = self.notifier.clone();
+            tokio::task::spawn_blocking(move || notifier.show(notices::TITLE, &body));
         }
         self.emit_content(
             ui::PHONE_NOTICE,

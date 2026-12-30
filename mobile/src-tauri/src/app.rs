@@ -17,8 +17,8 @@ use tokio::sync::watch;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-use crate::device::{Device, HostDevice};
-use crate::notices::{LogNotifier, Notifier};
+use crate::device::Device;
+use crate::notices::Notifier;
 use crate::phone::{
     ComputerView, NetworkMaker, PairingView, Parts, Phone, PhoneError, PhoneView, Removed,
 };
@@ -38,6 +38,13 @@ impl Ui for TauriUi {
         if self.0.emit(name, payload).is_err() {
             tracing::warn!(event = name, "phone: an event did not reach the webview");
         }
+    }
+
+    fn hide_snapshots(&self, on: bool) {
+        #[cfg(target_os = "android")]
+        crate::screen::hide_snapshots(&self.0, on);
+        #[cfg(not(target_os = "android"))]
+        let _ = on;
     }
 }
 
@@ -94,25 +101,27 @@ fn device(app: &AppHandle) -> Arc<dyn Device> {
     #[cfg(not(mobile))]
     {
         let _ = app;
-        Arc::new(HostDevice)
+        Arc::new(crate::device::HostDevice)
     }
 }
 
 fn notifier(app: &AppHandle) -> Arc<dyn Notifier> {
     #[cfg(mobile)]
     {
-        Arc::new(crate::notices::MobileNotifier::new(app.clone()))
+        Arc::new(crate::notices::MobileNotifier(app.clone()))
     }
     #[cfg(not(mobile))]
     {
         let _ = app;
-        Arc::new(LogNotifier)
+        Arc::new(crate::notices::LogNotifier)
     }
 }
 
 async fn start(app: AppHandle, log: LogBuffer) -> Result<Arc<Phone>, String> {
     let data_dir = data_dir(&app)?;
-    let keys = crate::keys::app_store(&data_dir).map_err(|error| error.detail)?;
+    // A store that does not open gives its error at the first read: the app
+    // starts and offers "Start again on this phone".
+    let keys = crate::keys::app_store(&data_dir);
     #[cfg(all(feature = "mock-computer", debug_assertions))]
     let (networks, start_unlocked): (Arc<dyn NetworkMaker>, bool) =
         (crate::mock::prepare(&data_dir)?, true);
@@ -342,10 +351,19 @@ pub fn run() {
             match event {
                 #[cfg(mobile)]
                 tauri::WindowEvent::Suspended => {
-                    tauri::async_runtime::spawn(async move { phone.suspended().await });
+                    // The cover goes before the app is away (design 12).
+                    phone.going_away();
+                    tauri::async_runtime::spawn(async move { phone.tell_interest().await });
                 }
                 #[cfg(mobile)]
                 tauri::WindowEvent::Resumed => {
+                    tauri::async_runtime::spawn(async move { phone.resumed().await });
+                }
+                // On iOS, `Suspended` is "will resign active" and also comes
+                // for a system sheet (the Face ID prompt of the app itself),
+                // after which no `Resumed` comes. The focus that comes back
+                // ends that state. Not verified on a phone (issue 4.2).
+                tauri::WindowEvent::Focused(true) => {
                     tauri::async_runtime::spawn(async move { phone.resumed().await });
                 }
                 _ => drop(phone),

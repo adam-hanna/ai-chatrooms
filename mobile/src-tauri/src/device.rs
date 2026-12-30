@@ -15,9 +15,13 @@
 //!   the phone as the other way (`allow_device_credential`).
 //!
 //! Whether the phone has a lock: only one answer of the plugin means "no
-//! lock", its explicit `passcodeNotSet`. Each other answer that is not "yes"
-//! is [`DeviceLock::Unknown`], and the app lock applies to it as to a lock:
-//! a phone with a PIN and no fingerprint has a lock (as `vibe-code` does).
+//! lock", its explicit `passcodeNotSet`. Each other answer of the status that
+//! is not "yes" (also an error) is [`DeviceLock::Unknown`], and the app lock
+//! applies to it as to a lock: a phone with a PIN and no fingerprint has a
+//! lock. On Android the status never says `passcodeNotSet` (it asks only for
+//! a fingerprint, and says "not enrolled"); the prompt says it, and the phone
+//! then takes "no lock" from the prompt ([`Proof::NoDeviceLock`]), as
+//! `vibe-code` does.
 
 use serde::Serialize;
 
@@ -131,7 +135,7 @@ impl Device for MobileDevice {
 /// A device for tests: a fixed lock state and a list of answers.
 #[derive(Debug)]
 pub struct ScriptedDevice {
-    lock: DeviceLock,
+    lock: std::sync::Mutex<DeviceLock>,
     answers: std::sync::Mutex<std::collections::VecDeque<Proof>>,
     prompts: std::sync::Mutex<Vec<String>>,
 }
@@ -141,7 +145,7 @@ impl ScriptedDevice {
     /// `answers`, then with [`Proof::Refused`].
     pub fn new(lock: DeviceLock, answers: impl IntoIterator<Item = Proof>) -> Self {
         Self {
-            lock,
+            lock: std::sync::Mutex::new(lock),
             answers: std::sync::Mutex::new(answers.into_iter().collect()),
             prompts: std::sync::Mutex::new(Vec::new()),
         }
@@ -153,6 +157,14 @@ impl ScriptedDevice {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// The status gives `lock` from now on.
+    pub fn set_lock(&self, lock: DeviceLock) {
+        *self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = lock;
     }
 
     /// Adds answers for the next prompts.
@@ -178,7 +190,10 @@ impl Device for ScriptedDevice {
     }
 
     fn lock_state(&self) -> DeviceLock {
-        self.lock
+        *self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 }
 

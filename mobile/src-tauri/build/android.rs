@@ -63,3 +63,21 @@ pub fn no_backup_manifest(manifest: &str) -> Option<String> {
     out.push_str(manifest.get(close..)?);
     Some(out)
 }
+
+/// The `<application` tag of `manifest` has each attribute of
+/// [`NO_BACKUP_ATTRIBUTES`] with its value, one time.
+pub fn has_no_backup(manifest: &str) -> bool {
+    let Some(start) = manifest.find("<application") else {
+        return false;
+    };
+    let Some(tag) = manifest
+        .get(start..)
+        .and_then(|rest| rest.find('>').and_then(|end| rest.get(..end)))
+    else {
+        return false;
+    };
+    NO_BACKUP_ATTRIBUTES.iter().all(|(name, value)| {
+        tag.matches(&format!("{name}=\"")).count() == 1
+            && tag.contains(&format!("{name}=\"{value}\""))
+    })
+}
