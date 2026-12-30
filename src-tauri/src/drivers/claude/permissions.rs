@@ -13,7 +13,7 @@
 
 use serde_json::{Map, Value, json};
 
-use crate::drivers::Decision;
+use crate::drivers::{Decision, ShellRequest};
 
 /// The tool of a shell command. Its `timeout` only limits the time of the
 /// command, so it is not in the match key.
@@ -57,6 +57,48 @@ pub fn match_key(tool: &str, input: &Value) -> String {
     key.insert("input".to_owned(), Value::Object(kept));
     key.insert("tool".to_owned(), Value::String(tool.to_owned()));
     canonical(&Value::Object(key))
+}
+
+/// The check of the type of one member of an input.
+type TypeCheck = fn(&Value) -> bool;
+
+/// #499: the members of a `Bash` input that a prefix rule can leave out,
+/// with the type of each one. `command` is the line; `description` explains
+/// it; `timeout` limits its time; `run_in_background` runs the same line in
+/// the background. A member with another name (for example a member that
+/// turns off a sandbox) or another type gives no line: only the exact rule.
+const BASH_MEMBERS: &[(&str, TypeCheck)] = &[
+    ("command", Value::is_string),
+    ("description", Value::is_string),
+    ("timeout", Value::is_number),
+    ("run_in_background", Value::is_boolean),
+];
+
+/// #499 (`docs/design-always-allow.md`, section 7.1): the shell facts of a
+/// request. For `Bash`, the line of `command` when each member of the input
+/// is one of [`BASH_MEMBERS`] with its type. Claude Code runs the line with
+/// its shell, so the line is the true command. Each other tool: `None`.
+pub fn shell_request(tool: &str, input: &Value) -> Option<ShellRequest> {
+    if tool != BASH_TOOL {
+        return None;
+    }
+    let members = input.as_object();
+    let known = members.is_some_and(|members| {
+        members.iter().all(|(name, value)| {
+            BASH_MEMBERS
+                .iter()
+                .any(|(known, check)| name == known && check(value))
+        })
+    });
+    let line = members
+        .and_then(|members| members.get("command"))
+        .and_then(Value::as_str)
+        .filter(|_| known)
+        .map(str::to_owned);
+    Some(ShellRequest {
+        line,
+        unsandboxed: false,
+    })
 }
 
 /// The JSON text of `value` with the keys of each object in sorted order and
@@ -146,6 +188,40 @@ mod tests {
             "description": "other"});
         assert_eq!(match_key("Write", &a), match_key("Write", &b));
         assert_ne!(match_key("Write", &a), match_key("Edit", &a));
+    }
+
+    #[test]
+    fn a_bash_request_gives_its_line_only_with_known_members() {
+        let line = |tool: &str, input: Value| shell_request(tool, &input).map(|shell| shell.line);
+        assert_eq!(
+            line(
+                "Bash",
+                json!({"command": "git commit -m x", "description": "Commit", "timeout": 5,
+                    "run_in_background": false})
+            ),
+            Some(Some("git commit -m x".to_owned()))
+        );
+        assert_eq!(
+            line("Bash", json!({"command": "ls"})),
+            Some(Some("ls".to_owned()))
+        );
+        for input in [
+            json!({"command": "ls", "dangerouslyDisableSandbox": true}),
+            json!({"command": "ls", "timeout": "5"}),
+            json!({"command": "ls", "run_in_background": "yes"}),
+            json!({"command": 5}),
+            json!({"description": "no command"}),
+            json!("ls"),
+        ] {
+            assert_eq!(line("Bash", input.clone()), Some(None), "{input}");
+        }
+        assert_eq!(line("Write", json!({"command": "ls"})), None);
+        assert_eq!(line("bash", json!({"command": "ls"})), None);
+        assert!(
+            !shell_request("Bash", &json!({"command": "ls"}))
+                .unwrap()
+                .unsandboxed
+        );
     }
 
     #[test]

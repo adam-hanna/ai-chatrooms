@@ -230,6 +230,10 @@ pub enum SupervisorError {
     /// An answer to a request that is not open.
     #[error("this request ended before the answer")]
     NotAnswerable,
+    /// #499: an "Always allow" answer with a choice that the core did not
+    /// offer for this request. The request stays open.
+    #[error("this choice of Always allow was not offered for this request")]
+    NotOffered,
     /// The driver of the member does not have the capability.
     #[error("the agent does not support {0}")]
     Unsupported(&'static str),

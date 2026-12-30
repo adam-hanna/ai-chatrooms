@@ -1183,6 +1183,7 @@ mod tests {
                     input: serde_json::json!({}),
                     key: "p1".to_owned(),
                     note: None,
+                    shell: None,
                 },
             ))),
         );
@@ -1687,6 +1688,7 @@ mod tests {
                     input: serde_json::json!({}),
                     key: "p1".to_owned(),
                     note: None,
+                    shell: None,
                 },
             ))),
         );

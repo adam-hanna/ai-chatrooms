@@ -2499,6 +2499,8 @@ fn one_event_of_each_kind(harness: &Harness) -> Vec<UiEvent> {
             remember: false,
             created_at: 8,
             answered_at: None,
+            choices: Vec::new(),
+            unsandboxed: false,
         }),
         // M4 (`docs/design-m4.md`, section 3.4).
         UiEvent::RoomDeleted(ai_chatrooms::model::RoomDeleted {

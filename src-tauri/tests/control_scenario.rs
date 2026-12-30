@@ -108,6 +108,7 @@ fn scripts(fake: &FakeControl) {
                     input: json!({ "command": COMMAND }),
                     key: json!({ "command": COMMAND, "tool": "Bash" }).to_string(),
                     note: None,
+                    shell: None,
                 }]),
                 // The turn after the compaction.
                 turn(vec![FakeStep::Text("a: done.".to_owned())]),

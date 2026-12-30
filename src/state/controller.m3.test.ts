@@ -136,7 +136,7 @@ describe("approvals", () => {
     const { core, controller } = await started();
     core.resolve("listApprovals", [approval("a"), approval("b", { createdAt: 101 })]);
     await flush();
-    const answered = controller.answerApproval("a", { kind: "always_allow" });
+    const answered = controller.answerApproval("a", { kind: "always_allow", choice: "exact" });
     core.reject("answerApproval", {
       kind: "invalid",
       message: "this request ended before the answer",
