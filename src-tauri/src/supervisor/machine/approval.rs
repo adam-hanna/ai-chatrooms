@@ -14,8 +14,11 @@
 //!
 //! The rules of section 7.3:
 //!
-//! - A request whose `key` is the key of an "Always allow" rule gets `Allow`
-//!   at once, with no tray row (decision 5: the exact action).
+//! - A request whose `key` is the key of an exact "Always allow" rule gets
+//!   `Allow` at once, with no tray row (decision 5: the exact action). #499:
+//!   a request with a shell line also gets `Allow` when the line is certain
+//!   and each of its commands starts with a start of a prefix rule of the
+//!   same tool (`shell_line`; `docs/design-always-allow.md`, section 9).
 //! - Another request of a running turn opens a tray row (`OpenApproval`), and
 //!   the member is `needs_approval` until no request stays open. Several
 //!   requests can be open at one time.
@@ -40,6 +43,7 @@ use crate::model::{
     ApprovalAnswer, ApprovalId, ApprovalRule, ApprovalState, MemberId, MemberState, NewApproval,
     PermissionBy, PermissionId, PermissionLog, RoomId, TurnId,
 };
+use crate::shell_line;
 use crate::store::StoreError;
 use crate::supervisor::SupervisorError;
 
@@ -70,6 +74,8 @@ struct Request {
     tool: String,
     /// The match key of an "Always allow" rule (section 7.2).
     key: String,
+    /// #499: the shell line of the driver that a prefix rule can match.
+    shell: Option<String>,
     turn: Option<TurnId>,
     /// The row of the tray: `None` until `ApprovalOpened(Ok)`, and for a
     /// request that has no row.
@@ -163,12 +169,18 @@ impl Machine {
             input,
             key,
             note,
+            shell,
         } = request;
+        let (shell_line, unsandboxed) = match shell {
+            Some(shell) => (shell.line, shell.unsandboxed),
+            None => (None, false),
+        };
         let turn = self.permission_turn();
         let entry = Request {
             id: id.clone(),
             tool,
             key,
+            shell: shell_line.clone(),
             turn: turn.clone(),
             approval: None,
         };
@@ -223,14 +235,8 @@ impl Machine {
         let Some(entry) = self.on_request_denied(entry, out) else {
             return;
         };
-        if let Some(rule) = self
-            .approval
-            .rules
-            .iter()
-            .find(|rule| rule.match_key == entry.key)
-        {
-            // Section 7.2: the exact action has a rule. No tray row.
-            let rule = rule.id.clone();
+        if let Some(rule) = rule_for(&self.approval.rules, &entry) {
+            // Section 7.2: the action has a rule. No tray row.
             out.push(Effect::AnswerPermission {
                 id,
                 decision: Decision::Allow,
@@ -261,6 +267,8 @@ impl Machine {
             input_json: input.to_string(),
             match_key: entry.key.clone(),
             note,
+            shell_line,
+            unsandboxed,
         }));
         self.set_status(out);
         self.permission_log(&entry, None, ApprovalState::Open, PermissionBy::App, out);
@@ -375,14 +383,28 @@ impl Machine {
             out.push(Effect::Reply(Err(SupervisorError::NotAnswerable)));
             return;
         };
-        let request = self.approval.open.remove(index);
-        let (decision, state, remember) = match answer {
-            ApprovalAnswer::AllowOnce => (Decision::Allow, ApprovalState::Allowed, false),
-            ApprovalAnswer::AlwaysAllow => (Decision::Allow, ApprovalState::Allowed, true),
+        let (decision, state, rule) = match answer {
+            ApprovalAnswer::AllowOnce => (Decision::Allow, ApprovalState::Allowed, None),
+            ApprovalAnswer::AlwaysAllow { choice } => {
+                // #499: only a choice that the core offered for this request,
+                // and the rule from the data of the request, never from the
+                // UI. The request stays open after a refused choice.
+                let shell = self.approval.open[index].shell.as_deref();
+                let Some(rule) = shell_line::rule_of_choice(shell, &choice) else {
+                    Self::log(
+                        out,
+                        "an Always allow choice that was not offered is refused",
+                    );
+                    out.push(Effect::Reply(Err(SupervisorError::NotOffered)));
+                    return;
+                };
+                (Decision::Allow, ApprovalState::Allowed, Some(rule))
+            }
             ApprovalAnswer::Deny { reason } => {
-                (Decision::Deny { reason }, ApprovalState::Denied, false)
+                (Decision::Deny { reason }, ApprovalState::Denied, None)
             }
         };
+        let request = self.approval.open.remove(index);
         // Section 7.2: an "Always allow" rule goes into the machine only when
         // the store has written it. The actor then reads the rules again
         // (`Input::RulesChanged`), so a rule with no row never allows a
@@ -390,7 +412,7 @@ impl Machine {
         out.push(Effect::AnswerPermission {
             id: request.id.clone(),
             decision,
-            record: Some((approval.clone(), state, remember)),
+            record: Some((approval.clone(), state, rule)),
         });
         if !self.approval.open.is_empty() || self.stop_asked() {
             // Section 7.3: `needs_approval` while a request stays open.
@@ -409,7 +431,7 @@ impl Machine {
             let record = request
                 .approval
                 .clone()
-                .map(|approval| (approval, ApprovalState::Denied, false));
+                .map(|approval| (approval, ApprovalState::Denied, None));
             out.push(Effect::AnswerPermission {
                 id: request.id.clone(),
                 decision: Decision::DenyAndStop,
@@ -572,7 +594,7 @@ impl Machine {
         match effect {
             Effect::AnswerPermission {
                 id,
-                record: Some((approval, _, remember)),
+                record: Some((approval, _, rule)),
                 ..
             } => {
                 // The store did not write the answer, so the driver got
@@ -580,7 +602,7 @@ impl Machine {
                 // A rule of the answer has no row, also when the request
                 // ended meanwhile: it must not stay (review round 1 of PR
                 // #297, P2-1).
-                if remember {
+                if rule.is_some() {
                     self.approval.rules.retain(|rule| rule.id != approval);
                 }
                 let Some(index) = self
@@ -657,6 +679,36 @@ impl Machine {
     }
 }
 
+/// The rule that allows `request`, or `None` (#499;
+/// `docs/design-always-allow.md`, section 9):
+///
+/// - an exact rule with the same key (decision 5), or
+/// - when the request has a shell line that is certain: for each command of
+///   the line, a prefix rule of the same tool with a start that the command
+///   starts with. One command with no such rule gives `None`. The result
+///   names the rule of the first command.
+fn rule_for(rules: &[ApprovalRule], request: &Request) -> Option<ApprovalId> {
+    if let Some(rule) = rules
+        .iter()
+        .find(|rule| rule.starts.is_none() && rule.match_key == request.key)
+    {
+        return Some(rule.id.clone());
+    }
+    let commands = shell_line::split(request.shell.as_deref()?).ok()?;
+    let mut first = None;
+    for command in &commands {
+        let rule = rules.iter().find(|rule| {
+            rule.tool == request.tool
+                && rule
+                    .starts
+                    .as_ref()
+                    .is_some_and(|starts| starts.iter().any(|start| command.starts_with(start)))
+        })?;
+        first.get_or_insert_with(|| rule.id.clone());
+    }
+    first
+}
+
 #[cfg(test)]
 mod tests {
     //! The rows of section 7.3. The tests with the actor and the FakeDriver
@@ -667,7 +719,7 @@ mod tests {
     use crate::drivers::{Capabilities, StopReason};
     use crate::hub::{TurnBatch, TurnItem};
     use crate::model::StopBy;
-    use crate::model::{InputId, MemberKind, MessageKind, Route, SessionId};
+    use crate::model::{InputId, MemberKind, MessageKind, NewRule, Route, SessionId};
 
     fn counter() -> InputIdSource {
         let mut n = 0u32;
@@ -720,6 +772,7 @@ mod tests {
                 input: serde_json::json!({ "command": key }),
                 key: key.to_owned(),
                 note: None,
+                shell: None,
             },
         )))
     }
@@ -801,7 +854,211 @@ mod tests {
             id: ApprovalId::from(id),
             tool: "Bash".to_owned(),
             match_key: key.to_owned(),
+            starts: None,
         }
+    }
+
+    /// #499: a request of a shell command with the line `line`.
+    fn command(id: &str, line: &str) -> Input {
+        driver(DriverEvent::PermissionRequest(Box::new(
+            PermissionRequest {
+                id: PermissionId::from(id),
+                tool: "Bash".to_owned(),
+                input: serde_json::json!({ "command": line }),
+                key: format!("key of {line}"),
+                note: None,
+                shell: Some(crate::drivers::ShellRequest {
+                    line: Some(line.to_owned()),
+                    unsandboxed: false,
+                }),
+            },
+        )))
+    }
+
+    /// #499: a prefix rule with these starts.
+    fn prefix(id: &str, starts: &[&[&str]]) -> ApprovalRule {
+        ApprovalRule {
+            id: ApprovalId::from(id),
+            tool: "Bash".to_owned(),
+            match_key: String::new(),
+            starts: Some(
+                starts
+                    .iter()
+                    .map(|start| start.iter().map(|word| (*word).to_owned()).collect())
+                    .collect(),
+            ),
+        }
+    }
+
+    /// The request was allowed by the rule `rule`, with no tray row.
+    fn allowed_by_rule(effects: &[Effect], id: &str, rule: &str) -> bool {
+        effects
+            == [
+                Effect::AnswerPermission {
+                    id: PermissionId::from(id),
+                    decision: Decision::Allow,
+                    record: None,
+                },
+                log(Some(rule), ApprovalState::Allowed, PermissionBy::Rule),
+            ]
+    }
+
+    #[test]
+    fn row_a_prefix_rule_allows_each_command_with_its_start() {
+        let mut m = running(vec![prefix("r1", &[&["git", "commit"]])]);
+        for (id, line) in [
+            ("p1", "git commit -m \"foo commit\""),
+            ("p2", "git commit -m 'another message'"),
+            ("p3", "git commit && git commit -m 2"),
+        ] {
+            let effects = main(step(&mut m, command(id, line)));
+            assert!(allowed_by_rule(&effects, id, "r1"), "{line}: {effects:?}");
+        }
+        // Another start, a chain with one command with no rule, a line that
+        // is not certain: each asks.
+        for (id, line) in [
+            ("q1", "git -C x commit -m y"),
+            ("q2", "git commit -m x && rm -rf y"),
+            ("q3", "git commit -m \"$(rm y)\""),
+            ("q4", "git commit -m x > out.txt"),
+            ("q5", "FOO=1 git commit"),
+            ("q6", "git push"),
+        ] {
+            let effects = main(step(&mut m, command(id, line)));
+            assert!(
+                matches!(effects[0], Effect::OpenApproval(_)),
+                "{line}: {effects:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn row_a_chain_needs_a_rule_for_each_command() {
+        let mut m = running(vec![
+            prefix("r1", &[&["git", "add"]]),
+            prefix("r2", &[&["git", "commit"]]),
+        ]);
+        let effects = main(step(&mut m, command("p1", "git add x && git commit -m y")));
+        assert!(allowed_by_rule(&effects, "p1", "r1"), "{effects:?}");
+        let effects = main(step(&mut m, command("p2", "git add x && git push")));
+        assert!(matches!(effects[0], Effect::OpenApproval(_)), "{effects:?}");
+    }
+
+    #[test]
+    fn a_prefix_rule_needs_the_same_tool_and_a_shell_line() {
+        let mut other = prefix("r1", &[&["git"]]);
+        other.tool = "commandExecution".to_owned();
+        let mut m = running(vec![other]);
+        let effects = main(step(&mut m, command("p1", "git status")));
+        assert!(matches!(effects[0], Effect::OpenApproval(_)), "{effects:?}");
+        // A request with no shell line: only an exact rule matches.
+        let mut m = running(vec![prefix("r1", &[&["ls"]])]);
+        let effects = main(step(&mut m, request("p1", "ls")));
+        assert!(matches!(effects[0], Effect::OpenApproval(_)), "{effects:?}");
+        // A prefix rule never matches by its key.
+        let mut rule = prefix("r1", &[&["x"]]);
+        rule.match_key = "ls".to_owned();
+        let mut m = running(vec![rule]);
+        let effects = main(step(&mut m, request("p1", "ls")));
+        assert!(matches!(effects[0], Effect::OpenApproval(_)), "{effects:?}");
+    }
+
+    #[test]
+    fn the_row_of_a_request_holds_its_shell_facts() {
+        let mut m = running(Vec::new());
+        let effects = main(step(&mut m, command("p1", "git status")));
+        let Effect::OpenApproval(new) = &effects[0] else {
+            panic!("{effects:?}");
+        };
+        assert_eq!(new.shell_line.as_deref(), Some("git status"));
+        assert!(!new.unsandboxed);
+        let effects = main(step(&mut m, request("p2", "ls")));
+        let Effect::OpenApproval(new) = &effects[0] else {
+            panic!("{effects:?}");
+        };
+        assert_eq!(new.shell_line, None);
+    }
+
+    #[test]
+    fn row_each_offered_choice_gives_its_rule() {
+        for (choice, rule) in [
+            (
+                "first-words",
+                NewRule::Prefix(vec![vec!["git".to_owned(), "commit".to_owned()]]),
+            ),
+            ("first-word", NewRule::Prefix(vec![vec!["git".to_owned()]])),
+            ("exact", NewRule::Exact),
+        ] {
+            let mut m = running(Vec::new());
+            step(&mut m, command("p1", "git commit -m \"foo commit\""));
+            step(&mut m, opened("p1", "a1"));
+            let effects = main(step(
+                &mut m,
+                answer(
+                    "a1",
+                    ApprovalAnswer::AlwaysAllow {
+                        choice: choice.to_owned(),
+                    },
+                ),
+            ));
+            assert_eq!(
+                effects[0],
+                Effect::AnswerPermission {
+                    id: PermissionId::from("p1"),
+                    decision: Decision::Allow,
+                    record: Some((ApprovalId::from("a1"), ApprovalState::Allowed, Some(rule))),
+                },
+                "{choice}"
+            );
+        }
+    }
+
+    #[test]
+    fn row_a_choice_that_the_core_did_not_offer_is_refused_and_the_request_stays_open() {
+        for (line, choice) in [
+            (Some("git commit -m x"), "other"),
+            (Some("git commit -m x"), "git commit"),
+            (Some("ls -la"), "first-word"),
+            (Some("git commit -m \"$(rm x)\""), "first-words"),
+            (None, "first-words"),
+            (None, ""),
+        ] {
+            let mut m = running(Vec::new());
+            match line {
+                Some(line) => step(&mut m, command("p1", line)),
+                None => step(&mut m, request("p1", "ls")),
+            };
+            step(&mut m, opened("p1", "a1"));
+            let effects = main(step(
+                &mut m,
+                answer(
+                    "a1",
+                    ApprovalAnswer::AlwaysAllow {
+                        choice: choice.to_owned(),
+                    },
+                ),
+            ));
+            assert_eq!(
+                effects,
+                [Effect::Reply(Err(SupervisorError::NotOffered))],
+                "{line:?} {choice:?}"
+            );
+            assert_eq!(m.state(), MemberState::NeedsApproval);
+            // The request is still open: the human can answer it.
+            let effects = main(step(&mut m, answer("a1", ApprovalAnswer::AllowOnce)));
+            assert!(
+                matches!(effects[0], Effect::AnswerPermission { .. }),
+                "{effects:?}"
+            );
+        }
+    }
+
+    /// #499: the moderator gets no rule, also no prefix rule.
+    #[test]
+    fn row_a_prefix_rule_does_not_allow_a_request_of_the_moderator() {
+        let mut m = running_moderator(vec![prefix("r1", &[&["git"]])]);
+        let effects = main(step(&mut m, command("p1", "git status")));
+        assert_eq!(effects, moderator_deny("p1"));
     }
 
     #[test]
@@ -967,7 +1224,7 @@ mod tests {
                     decision: Decision::Deny {
                         reason: Some("no".to_owned())
                     },
-                    record: Some((ApprovalId::from("a1"), ApprovalState::Denied, false)),
+                    record: Some((ApprovalId::from("a1"), ApprovalState::Denied, None)),
                 },
                 Effect::SetStatus(m.status()),
                 log(Some("a1"), ApprovalState::Denied, PermissionBy::Human),
@@ -981,13 +1238,25 @@ mod tests {
         let mut m = running(Vec::new());
         step(&mut m, request("p1", "ls"));
         step(&mut m, opened("p1", "a1"));
-        let effects = main(step(&mut m, answer("a1", ApprovalAnswer::AlwaysAllow)));
+        let effects = main(step(
+            &mut m,
+            answer(
+                "a1",
+                ApprovalAnswer::AlwaysAllow {
+                    choice: "exact".to_owned(),
+                },
+            ),
+        ));
         assert_eq!(
             effects[0],
             Effect::AnswerPermission {
                 id: PermissionId::from("p1"),
                 decision: Decision::Allow,
-                record: Some((ApprovalId::from("a1"), ApprovalState::Allowed, true)),
+                record: Some((
+                    ApprovalId::from("a1"),
+                    ApprovalState::Allowed,
+                    Some(NewRule::Exact)
+                )),
             }
         );
         // The rule applies only when its row is written: the actor then
@@ -1164,7 +1433,15 @@ mod tests {
         let mut m = running(Vec::new());
         step(&mut m, request("p1", "ls"));
         step(&mut m, opened("p1", "a1"));
-        let effects = step(&mut m, answer("a1", ApprovalAnswer::AlwaysAllow));
+        let effects = step(
+            &mut m,
+            answer(
+                "a1",
+                ApprovalAnswer::AlwaysAllow {
+                    choice: "exact".to_owned(),
+                },
+            ),
+        );
         let failed = effects
             .into_iter()
             .find(|effect| matches!(effect, Effect::AnswerPermission { .. }))
@@ -1192,10 +1469,18 @@ mod tests {
         let mut m = running(Vec::new());
         step(&mut m, request("p1", "ls"));
         step(&mut m, opened("p1", "a1"));
-        let failed = step(&mut m, answer("a1", ApprovalAnswer::AlwaysAllow))
-            .into_iter()
-            .find(|effect| matches!(effect, Effect::AnswerPermission { .. }))
-            .unwrap();
+        let failed = step(
+            &mut m,
+            answer(
+                "a1",
+                ApprovalAnswer::AlwaysAllow {
+                    choice: "exact".to_owned(),
+                },
+            ),
+        )
+        .into_iter()
+        .find(|effect| matches!(effect, Effect::AnswerPermission { .. }))
+        .unwrap();
         step(&mut m, closed("p1"));
         step(&mut m, Input::EffectFailed(failed));
         let effects = main(step(&mut m, request("p2", "ls")));
@@ -1204,10 +1489,18 @@ mod tests {
         let mut m = running(Vec::new());
         step(&mut m, request("p1", "ls"));
         step(&mut m, opened("p1", "a1"));
-        let failed = step(&mut m, answer("a1", ApprovalAnswer::AlwaysAllow))
-            .into_iter()
-            .find(|effect| matches!(effect, Effect::AnswerPermission { .. }))
-            .unwrap();
+        let failed = step(
+            &mut m,
+            answer(
+                "a1",
+                ApprovalAnswer::AlwaysAllow {
+                    choice: "exact".to_owned(),
+                },
+            ),
+        )
+        .into_iter()
+        .find(|effect| matches!(effect, Effect::AnswerPermission { .. }))
+        .unwrap();
         step(&mut m, Input::RulesChanged(vec![rule("a1", "ls")]));
         step(&mut m, closed("p1"));
         step(&mut m, Input::EffectFailed(failed));
@@ -1480,6 +1773,7 @@ mod tests {
                     input: serde_json::json!({ "command": "secret-input" }),
                     key: "secret-key".to_owned(),
                     note: Some("secret-note".to_owned()),
+                    shell: None,
                 },
             ))),
         );

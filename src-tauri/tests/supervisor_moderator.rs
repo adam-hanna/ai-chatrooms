@@ -39,14 +39,14 @@ use ai_chatrooms::drivers::fake::{
     FakeCall, FakeControl, FakeProvider, FakeResume, FakeScript, FakeStep, FakeTurn,
 };
 use ai_chatrooms::drivers::{
-    BusUrl, Capabilities, Decision, DriverFactory, LaunchConfig, PermissionRequest,
+    BusUrl, Capabilities, Decision, DriverFactory, LaunchConfig, PermissionRequest, ShellRequest,
 };
 use ai_chatrooms::events::{EventSink, UiEvent};
 use ai_chatrooms::hub::SupervisorLink;
 use ai_chatrooms::model::{
     ApprovalState, CatchUp, DeliveryState, MemberId, MemberState, MessageDraft, ModeratorSettings,
-    NewAgent, NewApproval, NewMember, NewModerator, NewRoom, PermissionId, PermissionPreset,
-    ProviderId, RepoTrust, RoomAction, RoomId, RoomSettings, TurnEventKind,
+    NewAgent, NewApproval, NewMember, NewModerator, NewRoom, NewRule, PermissionId,
+    PermissionPreset, ProviderId, RepoTrust, RoomAction, RoomId, RoomSettings, TurnEventKind,
 };
 use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig, SCRATCH_DIR};
 use ai_chatrooms::store::DATABASE_FILE;
@@ -447,6 +447,10 @@ fn request(id: &str, command: &str) -> PermissionRequest {
         input: json!({ "command": command }),
         key: json!({ "command": command, "tool": "Bash" }).to_string(),
         note: None,
+        shell: Some(ShellRequest {
+            line: Some(command.to_owned()),
+            unsandboxed: false,
+        }),
     }
 }
 
@@ -458,6 +462,7 @@ fn ask(id: &str, command: &str) -> FakeStep {
         input,
         key,
         note,
+        shell,
     } = request(id, command);
     FakeStep::PermissionRequest {
         id,
@@ -465,6 +470,7 @@ fn ask(id: &str, command: &str) -> FakeStep {
         input,
         key,
         note,
+        shell,
     }
 }
 
@@ -843,11 +849,18 @@ async fn each_request_of_the_moderator_is_denied_at_once_with_no_tray_row() {
             input_json: json!({ "command": "touch note.txt" }).to_string(),
             match_key: request("p0", "touch note.txt").key,
             note: None,
+            shell_line: None,
+            unsandboxed: false,
         })
         .await
         .unwrap();
     supervisor
-        .answer_approval(&rule.id, ApprovalState::Allowed, true, None)
+        .answer_approval(
+            &rule.id,
+            ApprovalState::Allowed,
+            Some(&NewRule::Exact),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(core.store().approval_rules(&lead).await.unwrap().len(), 1);

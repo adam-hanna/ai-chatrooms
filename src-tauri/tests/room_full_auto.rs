@@ -945,6 +945,7 @@ async fn a_waiting_request_case(live: bool) {
             input: json!({ "command": "ls" }),
             key: json!({ "command": "ls", "tool": "Bash" }).to_string(),
             note: None,
+            shell: None,
         },
         FakeStep::Text("done".to_owned()),
     ])];

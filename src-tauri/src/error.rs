@@ -210,6 +210,7 @@ impl From<SupervisorError> for CommandError {
             // `docs/design-m3.md`, section 6.1.
             SupervisorError::NotRunning
             | SupervisorError::NotAnswerable
+            | SupervisorError::NotOffered
             | SupervisorError::Unsupported(_) => ErrorKind::Invalid,
         };
         Self::new(kind, error.to_string())
