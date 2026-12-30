@@ -42,6 +42,7 @@ test("the page mounts each group in order", async () => {
         rooms: [],
         onReveal: done,
         onExport: () => Promise.resolve(null),
+        onDeleteCopies: done,
       }}
     />,
   );

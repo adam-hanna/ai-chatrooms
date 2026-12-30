@@ -11,6 +11,7 @@ import { EXPORT_WARNING } from "../../core/exportWarning";
 import { deferred, HUMAN, member, summary } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import {
+  DELETE_COPIES_TEXT,
   DELETE_LIMITS,
   DELETING_TEXT,
   RoomActions,
@@ -156,6 +157,8 @@ describe("Delete room", () => {
     expect(box.textContent).toContain(
       'Delete the room "Review loop"? The app removes its messages, transcripts and approvals.',
     );
+    // design-updater 8.3: the copies go first.
+    expect(box.textContent).toContain(DELETE_COPIES_TEXT);
     const list = within(box).getByRole("list", { name: "Worktrees that stay on disk" });
     expect(
       within(list)
