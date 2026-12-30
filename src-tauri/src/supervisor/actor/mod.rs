@@ -1401,6 +1401,10 @@ impl Actor {
         let release = matches!(input, Input::ReleaseKeyRoute)
             .then(|| self.release_replies.pop_front())
             .flatten();
+        // #577: only the step of the human answer gives a failed record to
+        // its reply. Another step (Stop turn) keeps its own reply.
+        let answering = matches!(input, Input::Answer { .. });
+        self.approval_hooks.failed_record = None;
         let effects = step(&mut self.machine, input);
         let mut answer = Ok(());
         for effect in effects {
@@ -1408,6 +1412,12 @@ impl Actor {
                 Effect::Reply(result) => answer = result,
                 other => self.perform(other).await,
             }
+        }
+        if let Some(error) = self.approval_hooks.failed_record.take()
+            && answering
+            && answer.is_ok()
+        {
+            answer = Err(error);
         }
         if let Some(reply) = reply {
             let _ = reply.send(answer);

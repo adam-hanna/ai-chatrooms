@@ -32,13 +32,15 @@ use ai_chatrooms::drivers::{
     Decision, DriverEvent, DriverFactory, PermissionRequest, ShellRequest,
 };
 use ai_chatrooms::error::ErrorKind;
-use ai_chatrooms::events::{EventSink, UiEvent};
+use ai_chatrooms::events::{DataChanged, DataPart, EventSink, UiEvent};
 use ai_chatrooms::model::{
     ApprovalAnswer, ApprovalId, ApprovalState, ApprovalView, DeliveryState, MemberId, MemberState,
     MessageDraft, NewAgent, NewRoom, PermissionId, PermissionPreset, ProviderId, RoomAction,
     RoomId, RoomSettings, RuleKind, TurnEventKind,
 };
 use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig};
+use ai_chatrooms::store::DATABASE_FILE;
+use ai_chatrooms::supervisor::SupervisorError;
 use common::{Sink, WAIT, eventually};
 use serde_json::json;
 use tempfile::TempDir;
@@ -109,6 +111,18 @@ impl Harness {
 
     async fn start(&self) -> Core {
         start_core(&self.data, &self.sink, &self.fake, &self.provider).await
+    }
+
+    /// Runs `statement` on a second connection to the database of the test
+    /// (#577: a fault, or a row that ends behind the actor).
+    async fn sql(&self, statement: &'static str) {
+        use sqlx::sqlite::SqliteConnectOptions;
+        let options = SqliteConnectOptions::new()
+            .filename(self.data.join(DATABASE_FILE))
+            .busy_timeout(std::time::Duration::from_secs(5));
+        let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+        sqlx::query(statement).execute(&pool).await.unwrap();
+        pool.close().await;
     }
 
     /// Gives the agent `name` these delivery turns.
@@ -620,6 +634,8 @@ async fn a_rule_answers_with_no_row_until_a_revoke() {
     let rules = list_approval_rules_with(&core, a.clone()).await.unwrap();
     assert_eq!(rules.len(), 1);
     assert_eq!(rules[0].id, open[0].id);
+    // #577: the answer wrote the rule, so the command told the other screens.
+    assert_eq!(rule_events(&h.sink), 1);
 
     let second = post(&core, &room, "a", "Run the tests again.").await;
     wait_done(&h.sink, &core, &room, second, a).await;
@@ -654,6 +670,7 @@ async fn a_rule_answers_with_no_row_until_a_revoke() {
             .unwrap()
             .is_empty()
     );
+    assert_eq!(rule_events(&h.sink), 2);
     // The revoke reaches the actor as `RulesChanged` with no reply. A wake
     // of a new message does not wait for it, so a request of the next turn
     // can come first (the CI runs of 3a2d325). Stop turn goes through the
@@ -668,6 +685,136 @@ async fn a_rule_answers_with_no_row_until_a_revoke() {
         .await
         .unwrap();
     wait_done(&h.sink, &core, &room, third, a).await;
+    h.shut_down(&core).await;
+}
+
+// ---------------------------------------------------------------------------
+// #577: the answer says if the store kept the rule
+// ---------------------------------------------------------------------------
+
+/// The `data://changed` events of the "Always allow" rules.
+fn rule_events(sink: &Sink) -> usize {
+    sink.events()
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                UiEvent::DataChanged(DataChanged {
+                    part: DataPart::ApprovalRules
+                })
+            )
+        })
+        .count()
+}
+
+/// The count of the times that the member went to `needs_approval`.
+fn asked(sink: &Sink, member: &MemberId) -> usize {
+    states(sink, member)
+        .iter()
+        .filter(|state| **state == MemberState::NeedsApproval)
+        .count()
+}
+
+/// #577: the store fails the write of an "Always allow" answer. The human
+/// gets an error with a text that says that no rule was kept, no rule
+/// exists, the agent got no answer and no `data://changed` goes. The
+/// request opens again, and a later answer keeps the rule and sends the
+/// event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_write_of_always_allow_tells_the_human_and_a_later_answer_keeps_the_rule() {
+    let h = Harness::new();
+    h.script("a", vec![turn(vec![ask("p1", "cargo test")])]);
+    let core = h.start().await;
+    let (room, ids) = h.room(&core, &["a"]).await;
+    let a = &ids["a"];
+    let task = post(&core, &room, "a", "Run the tests.").await;
+    let open = wait_open(&h.sink, &core, 1).await;
+    wait_state(&h.sink, &core, &room, "a", MemberState::NeedsApproval).await;
+    h.sql(
+        "CREATE TRIGGER test_fault_answer BEFORE UPDATE OF state ON approvals \
+         WHEN NEW.state = 'allowed' BEGIN SELECT RAISE(ABORT, 'test fault: answer'); END",
+    )
+    .await;
+    let always = ApprovalAnswer::AlwaysAllow {
+        choice: "exact".to_owned(),
+    };
+
+    let error = answer_approval_with(&core, open[0].id.clone(), always.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Database);
+    assert_eq!(
+        error.message,
+        SupervisorError::NotRecorded { rule: true }.to_string()
+    );
+    assert!(error.message.contains("the app kept no rule"), "{error:?}");
+    assert!(
+        list_approval_rules_with(&core, a.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(answers(&h.fake, a).is_empty(), "the agent got no answer");
+    assert_eq!(rule_events(&h.sink), 0);
+
+    // The machine opens the request again at the time of the repeat.
+    eventually(&h.sink, "the request is open again", async || {
+        asked(&h.sink, a) == 2
+    })
+    .await;
+    h.sql("DROP TRIGGER test_fault_answer").await;
+    answer_approval_with(&core, open[0].id.clone(), always)
+        .await
+        .unwrap();
+    wait_done(&h.sink, &core, &room, task, a).await;
+    let rules = list_approval_rules_with(&core, a.clone()).await.unwrap();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].id, open[0].id);
+    assert_eq!(rule_events(&h.sink), 1);
+    assert_eq!(
+        answers(&h.fake, a),
+        vec![(PermissionId::from("p1"), Decision::Allow)]
+    );
+    h.shut_down(&core).await;
+}
+
+/// #577: the row of the request is not open when the actor writes the
+/// "Always allow" answer (a conflict of the store). The human gets
+/// `NotAnswerable`, no rule exists, the agent got no answer and no
+/// `data://changed` goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn always_allow_that_meets_a_conflict_gives_an_error_and_no_rule() {
+    let h = Harness::new();
+    h.script("a", vec![turn(vec![ask("p1", "cargo test")])]);
+    let core = h.start().await;
+    let (room, ids) = h.room(&core, &["a"]).await;
+    let a = &ids["a"];
+    post(&core, &room, "a", "Run the tests.").await;
+    let open = wait_open(&h.sink, &core, 1).await;
+    wait_state(&h.sink, &core, &room, "a", MemberState::NeedsApproval).await;
+    // The row ends, and the actor does not know it.
+    h.sql("UPDATE approvals SET state = 'closed' WHERE state = 'open'")
+        .await;
+
+    let error = answer_approval_with(
+        &core,
+        open[0].id.clone(),
+        ApprovalAnswer::AlwaysAllow {
+            choice: "exact".to_owned(),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Invalid);
+    assert_eq!(error.message, SupervisorError::NotAnswerable.to_string());
+    assert!(
+        list_approval_rules_with(&core, a.clone())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(answers(&h.fake, a).is_empty(), "the agent got no answer");
+    assert_eq!(rule_events(&h.sink), 0);
     h.shut_down(&core).await;
 }
 

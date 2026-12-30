@@ -16,6 +16,10 @@
 //! record, and the machine sends it again: a repeat is harmless (section
 //! 5.1). No log line holds a tool input, a key, a note or a reason.
 //!
+//! #577: the answer of the human gets `Ok` only when the store wrote its
+//! record, with the rule of "Always allow" in the same row. A conflict gives
+//! `NotAnswerable`, and another store failure gives `NotRecorded`.
+//!
 //! [`ApprovalHooks`] holds the state of this file in the actor.
 
 use std::time::Duration;
@@ -28,6 +32,7 @@ use crate::model::{
     NewApproval, NewRule, PermissionId, PermissionLog, TurnEventKind, TurnId,
 };
 use crate::store::{Store, StoreError};
+use crate::supervisor::SupervisorError;
 use crate::supervisor::machine::{Effect, Input, driver_error_name};
 
 /// The "Always allow" rules of the member, for the machine. A failed read
@@ -132,7 +137,13 @@ where
 
 /// The approval state of the actor.
 #[derive(Debug, Default)]
-pub(super) struct ApprovalHooks {}
+pub(super) struct ApprovalHooks {
+    /// #577: the store did not write the record of an answer in this step.
+    /// The step of `Input::Answer` gives it to the human as the reply, so
+    /// that `Ok` tells that the store wrote the answer, and with "Always
+    /// allow" also the rule. Each step clears it first.
+    pub(super) failed_record: Option<SupervisorError>,
+}
 
 /// Emits `approval://changed` for one row of the member, with the names
 /// of the member and its room. The actor holds the rows of both; neither
@@ -181,9 +192,6 @@ pub(super) async fn transcript(actor: &mut Actor, turn: TurnId, log: PermissionL
 /// `Effect::OpenApproval`: writes the row with the IDs of the member and
 /// its room, emits it, and gives `Input::ApprovalOpened`.
 pub(super) async fn open(actor: &mut Actor, mut approval: NewApproval) {
-    // The hooks keep no state of their own: the store holds the rows, and
-    // the machine holds the requests.
-    let ApprovalHooks {} = &actor.approval_hooks;
     approval.member_id = actor.member.id.clone();
     approval.room_id = actor.room.id.clone();
     let id = approval.permission_id.clone();
@@ -202,7 +210,8 @@ pub(super) async fn open(actor: &mut Actor, mut approval: NewApproval) {
 }
 
 /// `Effect::AnswerPermission`: writes `record` first, then answers the
-/// driver. A `Conflict` of the store sends no driver answer.
+/// driver. A `Conflict` of the store sends no driver answer. A record that
+/// the store did not write sets [`ApprovalHooks::failed_record`] (#577).
 pub(super) async fn answer(
     actor: &mut Actor,
     id: PermissionId,
@@ -233,11 +242,18 @@ pub(super) async fn answer(
                 }
             }
             Err(StoreError::Conflict(_)) => {
-                // Section 7.3: the request ended before the answer.
+                // Section 7.3: the request ended before the answer. #577:
+                // the human gets `NotAnswerable`, not `Ok`.
                 tracing::info!(member = %actor.id(), %approval, "the request ended before the answer; no answer goes to the agent");
+                actor.approval_hooks.failed_record = Some(SupervisorError::NotAnswerable);
                 return;
             }
             Err(error) => {
+                // #577: the human gets `NotRecorded`, not `Ok`. The machine
+                // opens the request again at the time of the repeat.
+                actor.approval_hooks.failed_record = Some(SupervisorError::NotRecorded {
+                    rule: rule.is_some(),
+                });
                 actor.effect_failed(
                     Effect::AnswerPermission {
                         id,

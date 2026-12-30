@@ -220,18 +220,7 @@ describe("the full text", () => {
     expect(box().querySelector(".agent-field-value")?.textContent).toBe("a  =  1");
   });
 
-  // #540: the limit of this one test is 20 s, not 5 s. Its work is small: a
-  // DOM of 25 elements, 13 ms in the file on macOS, of which 8.6 ms are its
-  // first click (the second click takes 0.9 ms). Most of the first click was
-  // the first `toLocaleString` of the worker (`sizeText`): `testSetup.ts`
-  // now starts it before the tests. On the Windows runner of CI the test
-  // took 472 to 720 ms in five runs that passed, 3.1 s in one, and 6.4 s in
-  // the run that failed, while each other test of this file stayed below
-  // 300 ms. That start is the probable cause on Windows, not a proven one,
-  // so the limit stays until a CI run on Windows shows the new time.
-  test("a very long block starts open, and Collapse and Expand hide and show it", {
-    timeout: 20_000,
-  }, async () => {
+  test("a very long block starts open, and Collapse and Expand hide and show it", async () => {
     const long = "line\n".repeat(LONG_LINES + 1);
     await open([
       turn("t1", {
