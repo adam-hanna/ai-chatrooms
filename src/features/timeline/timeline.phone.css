@@ -1,0 +1,50 @@
+/*
+ * The phone form of the timeline (Timeline.tsx; docs/design-phone.md,
+ * section 14.2): the whole width, and the filters open as a sheet
+ * (`PhoneFilters`). The banners of the gate stay.
+ */
+
+[data-form="phone"] .timeline-filter-bar {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-3);
+  border-bottom: 1px solid var(--color-border);
+}
+
+/* The filters in the sheet: one column, each label above its select. */
+[data-form="phone"] .room-actions-sheet .timeline-filters {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  padding: 0;
+  border: 0;
+  font-size: 1rem;
+}
+
+[data-form="phone"] .room-actions-sheet .timeline-filters select {
+  max-width: none;
+}
+
+[data-form="phone"] .timeline-filter-done {
+  display: flex;
+  justify-content: flex-end;
+}
+
+[data-form="phone"] .timeline-scroll {
+  overflow-x: hidden;
+}
+
+/* A link in a line of text keeps the height of the line; the line is the target. */
+/*
+ * A link in the text ("In reply to #4"): the line keeps its height, and the
+ * padding makes a target of 44 px for a finger. The negative margin takes
+ * the padding out of the layout.
+ */
+[data-form="phone"] .timeline-link {
+  min-height: 0;
+  padding-block: 12px;
+  margin-block: -12px;
+}
