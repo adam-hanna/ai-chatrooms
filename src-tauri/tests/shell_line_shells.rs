@@ -39,7 +39,10 @@
 mod unix {
     use std::collections::BTreeMap;
     use std::fs;
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixDatagram;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -52,6 +55,10 @@ mod unix {
 
     /// The count of generated lines in CI.
     const LINES: usize = 8000;
+
+    /// The smallest share of generated lines, in percent, that the splitter
+    /// must accept, so that the test checks enough lines.
+    const MIN_ACCEPTED_PERCENT: usize = 5;
 
     /// The time limit of one shell process.
     const LIMIT: Duration = Duration::from_secs(20);
@@ -416,8 +423,8 @@ mod unix {
     struct Run {
         /// The exit status; `None` at the time limit.
         status: Option<i32>,
-        /// The text of the standard error.
-        errors: String,
+        /// Each write to the standard error, as one text.
+        errors: Vec<String>,
     }
 
     /// Runs `line` in `shell`, in the folder `work`, with the stub log
@@ -434,8 +441,14 @@ mod unix {
         fs::create_dir_all(log).unwrap();
         fs::create_dir_all(work).unwrap();
         fs::write(work.join("in"), "input\n").unwrap();
-        let errors_path = log.with_extension("err");
-        let errors_file = fs::File::create(&errors_path).unwrap();
+        // The standard error is a datagram socket: the kernel keeps each
+        // write of each process as one datagram. Two processes of one line
+        // (a pipeline, a command in the background) can write at the same
+        // time, and their texts then do not mix inside a write. Each shell
+        // writes a "not found" message, or at least its part with the name,
+        // in one write (checked for zsh, bash 3.2 and 5.3, sh and dash).
+        let (errors, errors_for_child) = UnixDatagram::pair().unwrap();
+        errors.set_nonblocking(true).unwrap();
         let mut command = Command::new(&shell.0);
         command
             .args(&shell.1)
@@ -446,52 +459,81 @@ mod unix {
             .env("HOME", work)
             .current_dir(work)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(errors_file);
+            // A pipe: its end of file comes when each process of the line
+            // that holds it ended, also a process in the background. A
+            // datagram socket gives no end of file on Linux.
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(OwnedFd::from(errors_for_child)));
         for (name, value) in HOSTILE {
             command.env(name, value);
         }
         let mut child = command.spawn().unwrap();
+        // The command holds a copy of the socket of the child: close it.
+        drop(command);
+        let mut output = child.stdout.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut sink = Vec::new();
+            let _ = output.read_to_end(&mut sink);
+        });
+        let mut texts = Vec::new();
+        let take = |texts: &mut Vec<String>| {
+            let mut buffer = [0u8; 65536];
+            while let Ok(size) = errors.recv(&mut buffer) {
+                texts.push(String::from_utf8_lossy(&buffer[..size]).into_owned());
+            }
+        };
         let started = Instant::now();
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break Some(status.code().unwrap_or(-1));
+        let mut status = None;
+        loop {
+            take(&mut texts);
+            if status.is_none() {
+                status = child
+                    .try_wait()
+                    .unwrap()
+                    .map(|done| done.code().unwrap_or(-1));
+            }
+            if status.is_some() && reader.is_finished() {
+                break;
             }
             if started.elapsed() > LIMIT {
                 // Our own child: its pid is known.
                 let _ = child.kill();
                 let _ = child.wait();
-                break None;
+                status = None;
+                break;
             }
-            std::thread::sleep(Duration::from_millis(2));
-        };
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        take(&mut texts);
         Run {
             status,
-            errors: fs::read_to_string(&errors_path).unwrap_or_default(),
+            errors: texts,
         }
     }
 
     /// The patterns of "command not found" of zsh, bash (also as `sh`) and
-    /// dash. Each gives the name.
+    /// dash, each for one write. Each gives the name. dash writes its prefix
+    /// (`dash: 1: `) and the newline in writes of their own.
     fn not_found_patterns() -> Vec<Regex> {
         [
-            r"command not found: (.*)$",
+            r"^zsh:\d+: command not found: (.*)$",
             r"^[^:]+: (?:line \d+: )?(.*): command not found$",
-            r"^[^:]+: \d+: (.*): not found$",
+            r"^(?:[^:]+: \d+: )?(.*): not found$",
         ]
         .iter()
         .map(|pattern| Regex::new(pattern).unwrap())
         .collect()
     }
 
-    /// The names that a shell tried to run and did not find, and each line
-    /// of the standard error that tells of a missing command but matches no
-    /// pattern.
-    fn not_found(errors: &str, patterns: &[Regex]) -> (Vec<String>, Vec<String>) {
+    /// The names that a shell tried to run and did not find, and each write
+    /// to the standard error that tells of a missing command but matches no
+    /// pattern. Each write is read alone, so the order of the writes of two
+    /// processes does not change the result.
+    fn not_found(errors: &[String], patterns: &[Regex]) -> (Vec<String>, Vec<String>) {
         let equals = Regex::new(r"^zsh:\d+: .+ not found$").unwrap();
         let mut names = Vec::new();
         let mut unknown = Vec::new();
-        for text in errors.lines() {
+        for text in errors.iter().map(|text| text.trim_end_matches('\n')) {
             match patterns.iter().find_map(|pattern| pattern.captures(text)) {
                 Some(found) => names.push(found[1].to_owned()),
                 // zsh: an argument `=name` whose program is not on the
@@ -548,6 +590,15 @@ mod unix {
                 None => assert!(index >= table, "a table line is not accepted: {line:?}"),
             }
         }
+        // The generator makes many forms that ask, on purpose. With seed
+        // 499, about 9 % of the generated lines are accepted and run (747 of
+        // 8000 lines). A change of the generator or of the splitter that
+        // accepts nearly nothing would make the test check nearly nothing.
+        let generated = accepted.len().saturating_sub(table);
+        assert!(
+            generated * 100 >= count * MIN_ACCEPTED_PERCENT,
+            "only {generated} of {count} generated lines are accepted"
+        );
 
         let workers = std::thread::available_parallelism()
             .map(|count| count.get())
@@ -590,7 +641,7 @@ mod unix {
 
         let patterns = not_found_patterns();
         let mut wrong = Vec::new();
-        let mut ran = 0;
+        let mut ran = vec![0usize; shells.len()];
         let mut missing = 0;
         for (index, (line, starts)) in accepted.iter().enumerate() {
             for (place, shell) in shells.iter().enumerate() {
@@ -604,7 +655,7 @@ mod unix {
                     continue;
                 };
                 for (name, args) in records(&logs.join(&key)) {
-                    ran += 1;
+                    ran[place] += 1;
                     let known = starts.iter().any(|start| {
                         start[0] == name && (start.len() == 1 || args.first() == Some(&start[1]))
                     });
@@ -656,11 +707,17 @@ mod unix {
             }
         }
         println!(
-            "shell_line_shells: {} lines, {} accepted and run, {ran} stub runs, {missing} names not found; refused: {reasons:?}",
+            "shell_line_shells: {} lines, {} accepted and run, stub runs of each shell {ran:?}, {missing} names not found; refused: {reasons:?}",
             lines.len(),
             accepted.len()
         );
-        assert!(ran > 0, "no stub ran: the test checked nothing");
+        for (place, shell) in shells.iter().enumerate() {
+            assert!(
+                ran[place] > 0,
+                "no stub ran in {}: the test checked nothing there",
+                shell.0
+            );
+        }
         assert!(
             wrong.is_empty(),
             "a shell did what the split does not show:\n{}",
