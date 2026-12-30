@@ -366,6 +366,26 @@ export function eventParts(
         ...listParts(members, kind.members),
         ". Use Edit to change it.",
       ];
+    // #500: the room switch "Full auto for every agent".
+    case "full_auto_switched":
+      if (kind.on) {
+        return kind.members.length === 0
+          ? [
+              "You turned on Full auto for every agent. Each agent that you add runs on Full auto. The moderator stays on Ask.",
+            ]
+          : [
+              "You turned on Full auto for every agent: ",
+              ...listParts(members, kind.members),
+              ". Each runs on Full auto from its next turn, also an agent that you add. The moderator stays on Ask.",
+            ];
+      }
+      return kind.members.length === 0
+        ? ["You turned off Full auto for every agent."]
+        : [
+            "You turned off Full auto for every agent: ",
+            ...listParts(members, kind.members),
+            ". Each runs on its own preset again from its next turn.",
+          ];
     // Issue #370 (docs/design-m4.md, section 20.7).
     case "repo_trust_notice":
       return [
@@ -473,6 +493,7 @@ export function eventMembers(kind: RoomEventKind): string[] {
     case "earlier_moderator_replaced":
       return [kind.member];
     case "full_auto_notice":
+    case "full_auto_switched":
       return kind.members;
     case "close_proposed":
       return [kind.by];

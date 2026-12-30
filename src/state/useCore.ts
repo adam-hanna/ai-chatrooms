@@ -53,6 +53,7 @@ import {
   setNotificationSettings,
   setRepoTrust,
   setRoomDefaults,
+  setRoomFullAuto,
   setRoomState,
   startFresh,
   stopTurn,
@@ -78,6 +79,7 @@ export const coreApi: CoreApi = {
   markRoomRead,
   setRoomState,
   updateRoom,
+  setRoomFullAuto,
   addMember,
   removeMember,
   // M5 (docs/design-m5.md, section 15.7).

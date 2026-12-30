@@ -316,6 +316,7 @@ async fn live_room_three_round_trips_with_a_kill_and_a_relaunch() {
     // first review.
     let (core, guard) = start_core(data.path(), &sink).await;
     let spec = NewRoom {
+        full_auto: false,
         name: "live".to_owned(),
         brief: "Write a small Python file and review it.".to_owned(),
         repo_path: repo.path().to_string_lossy().into_owned(),

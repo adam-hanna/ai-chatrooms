@@ -767,6 +767,7 @@ impl Rig {
             Arc::clone(&sink) as Arc<dyn EventSink>,
         );
         let spec = NewRoom {
+            full_auto: false,
             name: "live".to_owned(),
             brief: "A live test of one driver.".to_owned(),
             repo_path: work.path().to_string_lossy().into_owned(),

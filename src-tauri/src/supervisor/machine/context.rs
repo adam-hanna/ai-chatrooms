@@ -1055,6 +1055,7 @@ mod tests {
 
     fn m_status(state: MemberState, queued: Option<QueuedContext>) -> MemberStatus {
         MemberStatus {
+            process_preset: crate::supervisor::machine::tests::test_process_preset(state),
             state,
             error: None,
             route: Some(Route::Subscription),

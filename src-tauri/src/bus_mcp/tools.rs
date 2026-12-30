@@ -1268,6 +1268,7 @@ pub(super) mod testing {
             let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
             let mut writer = store.take_hub_writer().unwrap();
             let room = Room {
+                full_auto: false,
                 id: RoomId::new_v7(),
                 name: "alpha".into(),
                 brief: String::new(),

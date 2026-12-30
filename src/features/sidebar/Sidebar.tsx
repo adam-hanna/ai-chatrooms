@@ -2,6 +2,11 @@
 
 import { type JSX, useMemo } from "react";
 import type { RoomSummary } from "../../bindings/RoomSummary";
+import {
+  FULL_AUTO_ENDING_TEXT,
+  FULL_AUTO_ENDING_WARNING,
+  ROOM_FULL_AUTO_WARNING,
+} from "../members/PresetWarningBadge";
 import { roomStateLabel, unreadCount } from "../room/roomText";
 import "./sidebar.css";
 
@@ -27,7 +32,10 @@ export function byCreation(a: RoomSummary, b: RoomSummary): number {
  * decision), the unread count (`lastSeq - readSeq`; none on the row of the
  * room that shows), a badge with the count of messages that wait for the
  * human (`needsRouting`, the messages in `needs_human`, design-m5 15.5),
- * the badge "No moderator" (a room of an earlier version), and a badge with
+ * the badge "No moderator" (a room of an earlier version), the badge "Full
+ * auto" next to the name when the room switch "Full auto for every agent" is
+ * on (#500), "Full auto until this turn ends" while the process of an agent
+ * still has Full auto after a change (`fullAutoEnding`), and a badge with
  * the count of agents that wait for an approval (`needsApproval`,
  * docs/design-m3.md 13.4). The buttons New room and Templates open the
  * wizard.
@@ -80,7 +88,32 @@ function RoomRow(props: {
       aria-current={props.active ? "page" : undefined}
       onClick={() => props.onSelect(room.id)}
     >
-      <span className="sidebar-room-name">{room.name}</span>
+      <span className="sidebar-room-head">
+        <span className="sidebar-room-name">{room.name}</span>
+        {/* #500: the words, not only a colour. */}
+        {room.fullAuto && (
+          <span
+            className="badge badge-warning sidebar-full-auto"
+            data-testid="full-auto"
+            title={ROOM_FULL_AUTO_WARNING}
+          >
+            <span className="sidebar-sr-only">, </span>
+            Full auto
+            <span className="sidebar-sr-only"> for every agent</span>
+          </span>
+        )}
+        {/* #500: off, but a process still runs on Full auto until its turn ends. */}
+        {!room.fullAuto && room.fullAutoEnding && (
+          <span
+            className="badge badge-warning sidebar-full-auto"
+            data-testid="full-auto-ending"
+            title={FULL_AUTO_ENDING_WARNING}
+          >
+            <span className="sidebar-sr-only">, </span>
+            {FULL_AUTO_ENDING_TEXT}
+          </span>
+        )}
+      </span>
       <span className="sidebar-room-facts">
         <span className={`sidebar-room-state sidebar-room-state-${state.toLowerCase()}`}>
           <span className="sidebar-sr-only">, </span>

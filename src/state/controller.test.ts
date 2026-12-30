@@ -963,6 +963,7 @@ describe("each drop rule", () => {
     core.resolve("listRooms", []);
     await flush();
     const created = controller.createRoom({
+      fullAuto: false,
       name: "Room",
       brief: "",
       repoPath: "/x",
@@ -995,6 +996,7 @@ describe("each drop rule", () => {
     core.resolve("listRooms", []);
     await flush();
     const created = controller.createRoom({
+      fullAuto: false,
       name: "Room",
       brief: "",
       repoPath: "/x",
@@ -1029,6 +1031,7 @@ describe("each drop rule", () => {
     core.resolve("listRooms", []);
     await flush();
     const created = controller.createRoom({
+      fullAuto: false,
       name: "Room",
       brief: "",
       repoPath: "/x",
@@ -1059,6 +1062,7 @@ describe("each drop rule", () => {
     core.resolve("listRooms", [summary()]);
     // A new room becomes active while the read of room-1 waits.
     const created = controller.createRoom({
+      fullAuto: false,
       name: "Two",
       brief: "",
       repoPath: "/x",
@@ -1249,6 +1253,7 @@ describe("older pages (loadOlder)", () => {
     await older;
     const two = summary({ id: "room-2", name: "Two" });
     const created = controller.createRoom({
+      fullAuto: false,
       name: "Two",
       brief: "",
       repoPath: "/x",

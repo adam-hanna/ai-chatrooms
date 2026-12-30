@@ -706,6 +706,7 @@ async fn wizard_agent(core: &Core, name: &str, role: &str) -> NewAgent {
 /// The input of the wizard for a room: the defaults for new rooms.
 async fn wizard_room(core: &Core, name: &str, repo: &Path, agents: Vec<NewAgent>) -> NewRoom {
     NewRoom {
+        full_auto: false,
         name: name.to_owned(),
         brief: format!("The brief of {name}."),
         repo_path: repo.to_string_lossy().into_owned(),
@@ -1706,6 +1707,7 @@ async fn the_api_key_route_ends_after_the_running_turn_and_comes_back() {
         .unwrap();
     let key = h.fake(P_KEY);
     let spec = NewRoom {
+        full_auto: false,
         name: "keyroom".to_owned(),
         brief: "The brief.".to_owned(),
         repo_path: h.repo.to_string_lossy().into_owned(),
@@ -1833,6 +1835,7 @@ async fn the_api_key_route_through_the_commands_of_issue_3_2() {
         .await
         .expect("the opt-in goes on");
     let spec = NewRoom {
+        full_auto: false,
         name: "keyroom".to_owned(),
         brief: "The brief.".to_owned(),
         repo_path: h.repo.to_string_lossy().into_owned(),

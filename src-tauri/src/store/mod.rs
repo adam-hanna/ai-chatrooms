@@ -1176,12 +1176,13 @@ mod tests {
     }
 
     /// The M5 columns (`docs/design-m5.md`, section 8.1), at the end of each
-    /// table, and (issue #428) `members.about` after them.
+    /// table, (issue #428) `members.about` after them, and (issue #500)
+    /// `rooms.full_auto`.
     const M5_COLUMNS: &[(&str, &[&str])] = &[
         ("routing_decisions", &["notice_seq"]),
         ("members", &["roster_at", "replace_count", "about"]),
         ("sessions", &["replace_count"]),
-        ("rooms", &["moderator_turns"]),
+        ("rooms", &["moderator_turns", "full_auto"]),
     ];
 
     #[tokio::test]
