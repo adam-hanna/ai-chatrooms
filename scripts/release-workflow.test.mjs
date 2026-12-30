@@ -88,6 +88,46 @@ function runScripts(text) {
   return scripts;
 }
 
+/** The condition of a job (`if: >-`), as one line. */
+function conditionOf(lines) {
+  const start = lines.indexOf("    if: >-");
+  expect(start, "the job has a condition").toBeGreaterThan(-1);
+  const body = [];
+  for (const line of lines.slice(start + 1)) {
+    if (!line.startsWith("      ")) {
+      break;
+    }
+    body.push(line.trim());
+  }
+  return body.join(" ");
+}
+
+/**
+ * The value of a condition of this workflow in a run. It reads only the forms
+ * of this file: `needs.<job>.result`, `needs.<job>.outputs.<name>`,
+ * `inputs.<name>`, `github.ref`, `startsWith(github.ref, '...')`,
+ * `!cancelled()`, `==`, `!=`, `&&`, `||`, `!` and parentheses.
+ */
+function evaluate(condition, run) {
+  const code = condition
+    .replace(/startsWith\(github\.ref, '([^']*)'\)/g, (_, prefix) =>
+      String(run.ref.startsWith(prefix)),
+    )
+    .replace(/'([^']*)'/g, (_, value) => JSON.stringify(value))
+    .replace(/!cancelled\(\)/g, () => "true")
+    .replace(/needs\.(\w+)\.result/g, (_, name) => JSON.stringify(run.result[name]))
+    .replace(/needs\.(\w+)\.outputs\.(\w+)/g, (_, name, output) =>
+      JSON.stringify(run.outputs[name]?.[output] ?? ""),
+    )
+    .replace(/inputs\.(\w+)/g, (_, name) => String(run.inputs[name]))
+    .replace(/github\.ref/g, () => JSON.stringify(run.ref))
+    .replace(/ == /g, () => " === ")
+    .replace(/ != /g, () => " !== ");
+  // Only literals and operators are left.
+  expect(code, condition).toMatch(/^(?:[\s()!&|=]|true|false|"[a-z0-9./_-]*")*$/);
+  return Function(`"use strict"; return (${code});`)();
+}
+
 const jobs = jobsOf(workflow);
 const job = (name) => {
   const lines = jobs.get(name);
@@ -117,10 +157,9 @@ describe("the job sign", () => {
   test("no permission, the environment release-signing, and only for a draft from a tag v*", () => {
     expect(sign).toContain("    permissions: {}");
     expect(sign).toContain("    environment: release-signing");
-    const condition = /^ {4}if: >-\n((?: {6}.*\n)+)/m.exec(`${text}\n`)?.[1] ?? "";
-    expect(condition).toContain("needs.version.outputs.sign == 'true'");
-    expect(condition).toContain("inputs.draft_release");
-    expect(condition).toContain("startsWith(github.ref, 'refs/tags/v')");
+    expect(conditionOf(sign)).toBe(
+      "needs.version.outputs.sign == 'true' && inputs.draft_release && startsWith(github.ref, 'refs/tags/v')",
+    );
   });
 
   test("no checkout, no npm, no cargo, and no other secret", () => {
@@ -143,17 +182,103 @@ describe("the job sign", () => {
     ]);
   });
 
-  test("the key step runs the checked CLI by its absolute path with only the key variables", () => {
+  const keyScript = () => {
     const step = stepsOf(sign).find((one) => nameOf(one) === "Sign the three update files");
-    const [script] = runScripts(step);
-    expect(script).toContain('tool="$RUNNER_TEMP/cargo-tauri/cargo-tauri"');
-    expect(script).toMatch(
-      /\/usr\/bin\/env -i \\\n\s+TAURI_SIGNING_PRIVATE_KEY="\$TAURI_SIGNING_PRIVATE_KEY" \\\n\s+TAURI_SIGNING_PRIVATE_KEY_PASSWORD="\$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" \\\n\s+"\$tool" signer sign --app-version "\$VERSION" "\$file" > \/dev\/null/,
-    );
-    expect(script).toMatch(/-z "\$TAURI_SIGNING_PRIVATE_KEY"/);
-    expect(script).toMatch(/-z "\$TAURI_SIGNING_PRIVATE_KEY_PASSWORD"/);
-    expect(script).not.toMatch(/set -x|printenv|\benv\s*$|echo "\$TAURI/m);
+    return runScripts(step)[0];
+  };
+  const codeLines = (script) =>
+    script
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line !== "" && !line.startsWith("#"));
+
+  test("the key step passes the key through the environment only, to the checked CLI", () => {
+    const script = keyScript();
+    const lines = codeLines(script);
+    expect(lines).toContain('tool="$RUNNER_TEMP/cargo-tauri/cargo-tauri"');
+    expect(lines).toContain('version="$VERSION"');
+    const subshell = [
+      "(",
+      "for name in $(compgen -e); do",
+      'case "$name" in',
+      "TAURI_SIGNING_PRIVATE_KEY | TAURI_SIGNING_PRIVATE_KEY_PASSWORD) ;;",
+      '*) unset "$name" ;;',
+      "esac",
+      "done",
+      "for name in $(compgen -A function); do",
+      'unset -f "$name"',
+      "done",
+      'exec "$tool" signer sign --app-version "$version" "$file" > /dev/null',
+      ")",
+    ].join("\n");
+    expect(lines.join("\n")).toContain(subshell);
+    // A key variable is read only in the checks before the CLI: never as an
+    // argument of a program, and never printed.
+    expect(lines.filter((line) => /\$\{?TAURI_SIGNING_/.test(line))).toEqual([
+      'if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then',
+      'if [ -z "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" ]; then',
+      'case "$TAURI_SIGNING_PRIVATE_KEY" in',
+      'case "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" in',
+    ]);
+    expect(script).not.toMatch(/set -x|printenv|\benv\b|\$\{#/);
   });
+
+  test("the key step refuses a key that ends with a line end, with a fixed text, before the CLI", () => {
+    const script = keyScript();
+    for (const variable of ["TAURI_SIGNING_PRIVATE_KEY", "TAURI_SIGNING_PRIVATE_KEY_PASSWORD"]) {
+      const start = script.indexOf(`case "$${variable}" in`);
+      expect(start).toBeGreaterThan(-1);
+      expect(start).toBeLessThan(script.indexOf("exec "));
+      const block = codeLines(script.slice(start, script.indexOf("esac", start)));
+      expect(block[1]).toBe("*$'\\n' | *$'\\r')");
+      expect(block[2]).toMatch(
+        new RegExp(`^fail "The key variable ${variable} ends with a line end\\.[^"$]*"$`),
+      );
+    }
+  });
+
+  // The subshell of the key step with /usr/bin/env in place of the CLI: only
+  // the two key variables reach the program.
+  test.runIf(process.platform !== "win32")(
+    "the subshell gives the program only the key variables",
+    () => {
+      const script = keyScript();
+      const start = script.search(/^ *\($/m);
+      const end = script.indexOf("\n", script.search(/^ *\)$/m));
+      expect(start).toBeGreaterThan(-1);
+      const subshell = script
+        .slice(start, end)
+        .replace(
+          'exec "$tool" signer sign --app-version "$version" "$file" > /dev/null',
+          'exec "$tool"',
+        );
+      expect(subshell).toContain('exec "$tool"\n');
+      const result = spawnSync(
+        "bash",
+        ["-e", "-c", `helper() { :; }\ntool=/usr/bin/env\n${subshell}`],
+        {
+          encoding: "utf8",
+          env: {
+            PATH: process.env.PATH,
+            OTHER: "x",
+            TAURI_SIGNING_PRIVATE_KEY: "k",
+            TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "p",
+          },
+        },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      const names = result.stdout
+        .split("\n")
+        .filter((line) => line !== "")
+        .map((line) => line.split("=")[0])
+        // Set by bash itself for each program (bash 3.2 of macOS).
+        .filter((name) => name !== "SHLVL" && name !== "_");
+      expect(names.sort()).toEqual([
+        "TAURI_SIGNING_PRIVATE_KEY",
+        "TAURI_SIGNING_PRIVATE_KEY_PASSWORD",
+      ]);
+    },
+  );
 
   test("the Tauri CLI is the file of the design, checked by its SHA-256", () => {
     const hash =
@@ -193,8 +318,9 @@ describe("the job sign_proof", () => {
     const text = proof.join("\n");
     expect(text).not.toMatch(/environment:|secrets\./);
     expect(proof).toContain("    permissions: {}");
-    expect(text).toContain("inputs.signing_proof && !inputs.draft_release");
-    expect(text).toContain("!startsWith(github.ref, 'refs/tags/')");
+    expect(conditionOf(proof)).toBe(
+      "inputs.signing_proof && !inputs.draft_release && !startsWith(github.ref, 'refs/tags/')",
+    );
   });
 
   test("has the steps of sign, with a throwaway key in place of the secrets", () => {
@@ -213,6 +339,44 @@ describe("the job sign_proof", () => {
     expect(key).toContain(
       "TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ steps.throwaway.outputs.password }}",
     );
+  });
+
+  test("the throwaway key stays in a temp folder that the step deletes, and in the step outputs", () => {
+    const step = stepsOf(proof).find((one) => nameOf(one) === "Make a throwaway key");
+    const [script] = runScripts(step);
+    const lines = script
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line !== "" && !line.startsWith("#"));
+    expect(lines[0]).toBe("folder=$(mktemp -d)");
+    // Each write goes to /dev/null or to GITHUB_OUTPUT. The CLI writes the key
+    // files only into the temp folder.
+    const targets = [...script.matchAll(/(?<![0-9&<])>>? *("[^"]*"|\S+)/g)].map(
+      (match) => match[1],
+    );
+    expect([...new Set(targets)].sort()).toEqual(['"$GITHUB_OUTPUT"', "/dev/null"]);
+    expect(script).toContain('-w "$folder/throwaway.key"');
+    expect(script).not.toMatch(/\b(cp|mv|tee|install|ln|dd)\b/);
+    const remove = lines.indexOf('rm -rf "$folder"');
+    expect(remove).toBeGreaterThan(-1);
+    expect(remove).toBeLessThan(lines.findIndex((line) => line.includes("GITHUB_OUTPUT")));
+  });
+
+  test("the uploaded folder of each signing job holds only the three .sig files", () => {
+    for (const name of ["sign", "sign_proof"]) {
+      const steps = stepsOf(job(name));
+      const give = steps.find(
+        (step) => nameOf(step) === "Give the names and the hashes of the signatures",
+      );
+      const [script] = runScripts(give);
+      const copies = script.split("\n").filter((line) => /\bcp\b/.test(line));
+      expect(copies.map((line) => line.trim())).toEqual(['cp "$file.sig" "signatures/$name"']);
+      expect(script).toContain('name="$(basename "$file").sig"');
+      const uploads = steps.filter((step) => step.includes("upload-artifact"));
+      expect(uploads).toHaveLength(1);
+      expect(uploads[0]).toContain("name: release-signatures");
+      expect(uploads[0]).toContain("path: signatures/");
+    }
   });
 
   test("masks the throwaway key and its password", () => {
@@ -239,19 +403,173 @@ describe("the whole workflow", () => {
     }
   });
 
-  test("attest and release need sign and verify when the job version says so", () => {
-    for (const name of ["attest", "release"]) {
-      const text = job(name).join("\n");
-      expect(text).toContain("needs.version.outputs.sign != 'true' ||");
-      expect(text).toContain(
-        "(needs.sign.result == 'success' && needs.verify.result == 'success')",
-      );
-      expect(text).toContain(
-        "(needs.sign.result != 'success' || needs.verify.result == 'success')",
-      );
-      expect(text).toContain("!cancelled()");
+  test("the conditions of verify, attest and release are the ones of the design", () => {
+    expect(conditionOf(job("verify"))).toBe(
+      "(needs.sign.result == 'success' || needs.sign_proof.result == 'success') && !cancelled()",
+    );
+    const builds = [
+      "needs.version.result == 'success' && needs.macos.result == 'success' &&",
+      "needs.windows.result == 'success' && needs.linux.result == 'success' &&",
+    ];
+    const signed = [
+      "(needs.sign.result == 'success' || needs.sign.result == 'skipped') &&",
+      "(needs.verify.result == 'success' || needs.verify.result == 'skipped') &&",
+      "(needs.sign.result != 'success' || needs.verify.result == 'success') &&",
+      "(needs.version.outputs.sign != 'true' ||",
+      "(needs.sign.result == 'success' && needs.verify.result == 'success')) &&",
+      "!cancelled()",
+    ];
+    expect(conditionOf(job("attest"))).toBe(
+      [...builds, "needs.sign_proof.result == 'skipped' &&", ...signed].join(" "),
+    );
+    expect(conditionOf(job("release"))).toBe(
+      [
+        "inputs.draft_release &&",
+        "(github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' ||",
+        "startsWith(github.ref, 'refs/tags/v')) &&",
+        ...builds,
+        "needs.attest.result == 'success' && needs.sign_proof.result == 'skipped' &&",
+        ...signed,
+      ].join(" "),
+    );
+  });
+
+  // Each kind of run, with the jobs after the builds that run in it. The
+  // builds pass. A job with no status function in its condition (`sign`,
+  // `sign_proof`) runs only when each job of its `needs` passed, as in GitHub.
+  const ORDER = ["sign", "sign_proof", "verify", "attest", "release"];
+  function simulate({ ref, draft, proof, configured = false, fail = [] }) {
+    const run = {
+      ref,
+      inputs: { draft_release: draft, signing_proof: proof },
+      result: { version: "success", macos: "success", windows: "success", linux: "success" },
+      // The rule of the step "Check the updater configuration" of `version`.
+      outputs: { version: { sign: String(ref.startsWith("refs/tags/") && configured && draft) } },
+    };
+    for (const name of ORDER) {
+      const lines = job(name);
+      const needs = /^ {4}needs: \[(.*)\]$/m.exec(lines.join("\n"))?.[1].split(", ") ?? [];
+      expect(needs.length, name).toBeGreaterThan(0);
+      const condition = conditionOf(lines);
+      const implicit = !/cancelled\(\)|always\(\)|success\(\)|failure\(\)/.test(condition);
+      const ready = !implicit || needs.every((need) => run.result[need] === "success");
+      if (!ready || !evaluate(condition, run)) {
+        run.result[name] = "skipped";
+      } else {
+        run.result[name] = fail.includes(name) ? "failure" : "success";
+      }
     }
-    expect(job("release").join("\n")).toContain("needs.sign_proof.result == 'skipped'");
+    return ORDER.filter((name) => run.result[name] === "success");
+  }
+
+  const develop = "refs/heads/develop";
+  const branch = "refs/heads/feature";
+  const tag = "refs/tags/v0.2.0";
+  test.each([
+    ["a draft from develop", { ref: develop, draft: true }, ["attest", "release"]],
+    ["develop with draft off", { ref: develop, draft: false }, ["attest"]],
+    ["another branch with draft on", { ref: branch, draft: true }, ["attest"]],
+    [
+      "a tag with the updater configured",
+      { ref: tag, draft: true, configured: true },
+      ["sign", "verify", "attest", "release"],
+    ],
+    ["a tag with no updater", { ref: "refs/tags/v0.1.1", draft: true }, ["attest", "release"]],
+    ["a tag with draft off", { ref: tag, draft: false, configured: true }, ["attest"]],
+    [
+      "proof on with draft on (ignored)",
+      { ref: develop, draft: true, proof: true },
+      ["attest", "release"],
+    ],
+    [
+      "proof on from a tag (ignored)",
+      { ref: tag, draft: false, proof: true, configured: true },
+      ["attest"],
+    ],
+    [
+      "a proof run from a branch",
+      { ref: branch, draft: false, proof: true },
+      ["sign_proof", "verify"],
+    ],
+    [
+      "a proof run from develop",
+      { ref: develop, draft: false, proof: true },
+      ["sign_proof", "verify"],
+    ],
+  ])("the jobs of a run: %s", (_, run, expected) => {
+    expect(simulate({ proof: false, ...run })).toEqual(expected);
+  });
+
+  test("a failure of a signing job or of verify stops attest and release", () => {
+    const signed = { ref: tag, draft: true, proof: false, configured: true };
+    expect(simulate({ ...signed, fail: ["sign"] })).toEqual([]);
+    expect(simulate({ ...signed, fail: ["verify"] })).toEqual(["sign"]);
+    const proof = { ref: branch, draft: false, proof: true };
+    expect(simulate({ ...proof, fail: ["sign_proof"] })).toEqual([]);
+    expect(simulate({ ...proof, fail: ["verify"] })).toEqual(["sign_proof"]);
+  });
+
+  test("only the known lines read a secret, and nothing reads all secrets", () => {
+    const expressions = [...workflow.matchAll(/\$\{\{(.*?)\}\}/g)].map((match) => match[1].trim());
+    const withSecrets = expressions.filter((expression) => /\bsecrets\b/.test(expression));
+    expect(withSecrets.length).toBeGreaterThan(0);
+    for (const expression of withSecrets) {
+      expect(expression).toMatch(
+        /^secrets\.(?:APPLE_(?:CERTIFICATE|CERTIFICATE_PASSWORD|SIGNING_IDENTITY|ID|PASSWORD|TEAM_ID)(?: != '')?|TAURI_SIGNING_PRIVATE_KEY(?:_PASSWORD)?)$/,
+      );
+    }
+    for (const [name, lines] of jobs) {
+      for (const line of lines.filter((one) => /^\s+(?:- )?if:/.test(one))) {
+        expect(line, name).not.toMatch(/\bsecrets\b/);
+      }
+      if (name !== "macos" && name !== "sign") {
+        expect(lines.join("\n"), name).not.toMatch(/\bsecrets\s*[.[)]|\(\s*secrets\b/);
+      }
+    }
+    expect(
+      job("sign")
+        .join("\n")
+        .match(/\bsecrets\b/g),
+    ).toHaveLength(2);
+  });
+
+  test("each job after the builds checks the version and the tag of each build against the job version", () => {
+    for (const name of ["sign", "sign_proof", "attest", "release"]) {
+      const step = stepsOf(job(name)).find((one) => nameOf(one).startsWith("Check the "));
+      expect(step, name).toContain("          VERSION: ${{ needs.version.outputs.version }}");
+      const lines = runScripts(step)[0]
+        .split("\n")
+        .map((line) => line.trim());
+      expect(lines, name).toContain(
+        'if [ "$MACOS_VERSION" != "$VERSION" ] || [ "$MACOS_TAG" != "v$VERSION" ]; then',
+      );
+      expect(lines, name).toContain('if [ "$WINDOWS_VERSION" != "$VERSION" ]; then');
+      expect(lines, name).toContain('if [ "$LINUX_VERSION" != "$VERSION" ]; then');
+    }
+    const release = job("release").join("\n");
+    expect(release).not.toMatch(
+      /^ {10}(?:TAG|VERSION): \$\{\{ needs\.macos\.outputs\.(?:tag|version) \}\}/m,
+    );
+  });
+
+  test("an error line of a job after the builds prints no value of another job", () => {
+    for (const name of ["sign", "sign_proof", "verify", "attest", "release"]) {
+      for (const step of stepsOf(job(name))) {
+        const fromJobs = [...step.matchAll(/^ {10}([A-Z0-9_]+): .*\bneeds\.(?!version\.)/gm)].map(
+          (match) => match[1],
+        );
+        const [script] = runScripts(step);
+        const errors = (script ?? "")
+          .split("\n")
+          .filter((line) => /\bfail "|::error::/.test(line))
+          .filter((line) => line.trim() !== 'echo "::error::$1"');
+        for (const line of errors) {
+          for (const variable of [...fromJobs, "name", "found", "other", "entries"]) {
+            expect(line, `${name}: ${line}`).not.toMatch(new RegExp(`\\$\\{?${variable}\\b`));
+          }
+        }
+      }
+    }
   });
 
   test("verify takes the throwaway public key only when sign did not pass", () => {

@@ -30,6 +30,7 @@ import {
   NOTES_LIMIT,
   PLATFORMS,
   readPublicKey,
+  readSignatureFile,
   updateFileNames,
   main as verifyMain,
   verifySignature,
@@ -165,6 +166,11 @@ describe("the version and the notes", () => {
     expect(() => checkNotesText("See www.example.org")).toThrow(/link/);
     expect(() => checkNotesText("A <a href=x>link</a>")).toThrow(/HTML/);
     expect(() => checkNotesText("A bell \u0007")).toThrow(/control/);
+    expect(() => checkNotesText("A next line \u0085 here")).toThrow(/control/);
+    expect(() => checkNotesText("C1 \u009b")).toThrow(/control/);
+    for (const mark of ["\u202e", "\u202a", "\u2066", "\u2069", "\u200f", "\u061c"]) {
+      expect(() => checkNotesText(`Fixes ${mark}exe.txt`)).toThrow(/direction/);
+    }
     expect(checkNotesText("1 < 2, and tabs\tare good")).toBe("1 < 2, and tabs\tare good");
   });
 
@@ -311,7 +317,48 @@ describe("verify-update-files", () => {
     );
     expect(() =>
       verifySignature({ data, signature: "not base64!", publicKey, version: VERSION }),
-    ).toThrow(/not base64/);
+    ).toThrow(/base64/);
+  });
+
+  test("refuses each form of a signature that the plugin cannot decode", () => {
+    const data = randomBytes(64);
+    const publicKey = readPublicKey(key.pubkey);
+    const good = signData(key, data);
+    const verifyWith = (signature) =>
+      verifySignature({ data, signature, publicKey, version: VERSION });
+    expect(verifyWith(good)).toMatch(/version:0\.3\.0$/);
+    const plain = Buffer.from(good, "base64").toString("utf8");
+    expect(plain.startsWith("untrusted comment:")).toBe(true);
+    for (const bad of [
+      plain,
+      `${good}\n`,
+      `${good}\r\n`,
+      ` ${good}`,
+      `${good.slice(0, 40)}\n${good.slice(40)}`,
+    ]) {
+      expect(() => verifyWith(bad)).toThrow(/one line of base64/);
+    }
+    const sig = join(dir, "file.sig");
+    writeFileSync(sig, `${good}\n`);
+    expect(() => readSignatureFile(sig)).toThrow(/one line of base64/);
+    writeFileSync(sig, good);
+    expect(readSignatureFile(sig)).toBe(good);
+  });
+
+  test("refuses a signature of a pre-release for the stable version, and the reverse", () => {
+    const data = randomBytes(64);
+    const publicKey = readPublicKey(key.pubkey);
+    const rc = signData(key, data, { version: "0.3.0-rc.1" });
+    expect(() => verifySignature({ data, signature: rc, publicKey, version: "0.3.0" })).toThrow(
+      /for the version 0\.3\.0-rc\.1, not 0\.3\.0/,
+    );
+    const stable = signData(key, data, { version: "0.3.0" });
+    expect(() =>
+      verifySignature({ data, signature: stable, publicKey, version: "0.3.0-rc.1" }),
+    ).toThrow(/for the version 0\.3\.0, not 0\.3\.0-rc\.1/);
+    expect(verifySignature({ data, signature: rc, publicKey, version: "0.3.0-rc.1" })).toMatch(
+      /version:0\.3\.0-rc\.1$/,
+    );
   });
 
   test("refuses no version and a wrong version in latest.json", () => {
@@ -417,6 +464,12 @@ describe("verify-update-files", () => {
     ]);
     expect(missing.status).toBe(1);
     expect(missing.stderr).toMatch(/does not exist/);
+    // A copy of the key file can have one line end at its end, and no more.
+    const args = ["--file", file, "--version", "0.0.0", "--pubkey", pubkey];
+    writeFileSync(pubkey, `${key.pubkey}\n`);
+    expect(run(VERIFY, args).status).toBe(0);
+    writeFileSync(pubkey, `${key.pubkey}\n\n`);
+    expect(run(VERIFY, args).status).toBe(1);
   });
 });
 
@@ -425,7 +478,7 @@ describe("the updater configuration of a release from a tag", () => {
     checkUpdaterConfig({
       config: config(key.pubkey, changes),
       version,
-      expectedPubkey: expected ?? `${key.pubkey}\n`,
+      expectedPubkey: expected ?? key.pubkey,
     });
 
   test("no plugins.updater: absent below 0.2.0, an error from 0.2.0 on and for its pre-releases", () => {
@@ -444,14 +497,34 @@ describe("the updater configuration of a release from a tag", () => {
     expect(configured({})).toBe("configured");
     expect(configured({}, "0.1.1")).toBe("configured");
     expect(() => configured({}, "0.2.0", makeKey().pubkey)).toThrow(/differs/);
-    expect(() => configured({}, "0.2.0", " ")).toThrow(/UPDATER_PUBKEY is not set/);
+    expect(() => configured({}, "0.2.0", "")).toThrow(/UPDATER_PUBKEY is not set/);
     expect(() => configured({ pubkey: "" })).toThrow(/empty/);
     expect(() => configured({ pubkey: "bm90IGEga2V5" })).toThrow(/not a minisign public key/);
+  });
+
+  test("refuses each form of the public key that the plugin cannot decode", () => {
+    const plain = Buffer.from(key.pubkey, "base64").toString("utf8");
+    expect(plain.startsWith("untrusted comment:")).toBe(true);
+    expect(() => readPublicKey(plain)).toThrow(/one line of base64/);
+    expect(() => configured({ pubkey: plain }, "0.2.0", plain)).toThrow(/one line of base64/);
+    const withEnd = `${key.pubkey}\n`;
+    expect(() => configured({ pubkey: withEnd }, "0.2.0", withEnd)).toThrow(/one line of base64/);
+    expect(() => configured({}, "0.2.0", withEnd)).toThrow(/UPDATER_PUBKEY is not one line/);
+    expect(() => configured({}, "0.2.0", ` ${key.pubkey}`)).toThrow(
+      /UPDATER_PUBKEY is not one line/,
+    );
+    expect(() => configured({ pubkey: ` ${key.pubkey}` }, "0.2.0", ` ${key.pubkey}`)).toThrow(
+      /one line of base64/,
+    );
   });
 
   test("refuses each setting that weakens the updater", () => {
     expect(() => configured({ requireSignedVersion: false })).toThrow(/requireSignedVersion/);
     expect(() => configured({ allowDowngrades: true })).toThrow(/allowDowngrades/);
+    expect(() => configured({ "allow-downgrades": true })).toThrow(/allow-downgrades/);
+    expect(() => configured({ "allow-downgrades": false })).toThrow(/allow-downgrades/);
+    expect(() => configured({ "dangerous-insecure-transport-protocol": true })).toThrow(/weaken/);
+    expect(() => configured({ "require-signed-version": true })).toThrow(/require-signed-version/);
     expect(() => configured({ dangerousInsecureTransportProtocol: true })).toThrow(/weaken/);
     expect(() => configured({ windows: { dangerousSkip: true } })).toThrow(
       /windows\.dangerousSkip/,
@@ -517,7 +590,11 @@ describe.runIf(existsSync(TAURI_CLI))("with the Tauri CLI", () => {
     expect(verifyMain(["--file", file, "--version", "0.3.1", "--pubkey", pubkey])).toBe(1);
     const conf = join(dir, "tauri.conf.json");
     const text = readFileSync(pubkey, "utf8");
-    writeFileSync(conf, JSON.stringify(config(text.trim())));
+    // The Tauri CLI writes the public key with no line end, in the form of
+    // tauri.conf.json and of UPDATER_PUBKEY.
+    expect(text).toMatch(/^[A-Za-z0-9+/]+={0,2}$/);
+    expect(readFileSync(`${file}.sig`, "utf8")).toMatch(/^[A-Za-z0-9+/]+={0,2}$/);
+    writeFileSync(conf, JSON.stringify(config(text)));
     expect(
       checkUpdaterConfig({ config: readLatest(conf), version: VERSION, expectedPubkey: text }),
     ).toBe("configured");

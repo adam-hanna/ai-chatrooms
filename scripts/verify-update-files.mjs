@@ -35,6 +35,10 @@
 // The public key is the base64 text of two lines: an untrusted comment, and
 // base64("Ed" | key ID (8 bytes) | Ed25519 public key (32 bytes)).
 //
+// The signature, the public key and UPDATER_PUBKEY must each be one line of
+// base64 with no space and no line end: the plugin decodes them as they are,
+// with no trim. Only a `--pubkey` file can have one line end at its end.
+//
 // This check is stricter than the plugin: it accepts only the prehashed form
 // "ED" (the form of the Tauri CLI), and it needs the exact version text.
 
@@ -78,6 +82,7 @@ const LATEST_KEYS = ["version", "notes", "pub_date", "platforms"];
 const PLATFORM_ENTRY_KEYS = ["url", "signature"];
 const PUB_DATE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+const SINGLE_LINE_BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const DEFAULT_CONFIG = join(root, "src-tauri", "tauri.conf.json");
@@ -132,10 +137,16 @@ export function checkNotesText(raw) {
   if (length > NOTES_LIMIT) {
     refuse(`the notes have ${length} characters, more than the limit of ${NOTES_LIMIT}`);
   }
-  // A control character other than a line end or a tab.
-  const control = (code) => (code < 0x20 && code !== 0x09 && code !== 0x0a) || code === 0x7f;
+  // A control character (C0 other than a line end or a tab, DEL, C1).
+  const control = (code) =>
+    (code < 0x20 && code !== 0x09 && code !== 0x0a) || (code >= 0x7f && code <= 0x9f);
   if ([...text].some((character) => control(character.codePointAt(0)))) {
     refuse("the notes have a control character");
+  }
+  // A mark that changes the direction of the text, so that the text shows
+  // in another order than it is stored.
+  if (/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/u.test(text)) {
+    refuse("the notes have a character that changes the direction of the text");
   }
   if (/:\/\/|www\./i.test(text)) {
     refuse("the notes have a link. The notes are plain text, with no link");
@@ -157,14 +168,17 @@ function decodeBase64(text, what) {
   return bytes;
 }
 
-/** The lines of a base64 text, or of a plain text that starts with a comment. */
+/**
+ * The lines of a minisign text in the form that the plugin reads: one line of
+ * base64, with no space and no line end. The plugin decodes the value as it
+ * is, with no trim and no plain form, so each other form must fail here too.
+ */
 function linesOf(text, what) {
-  const trimmed = text.trim();
-  const plain = trimmed.startsWith("untrusted comment:")
-    ? trimmed
-    : decodeBase64(trimmed, what).toString("utf8");
-  const lines = plain.replace(/\r\n/g, "\n").split("\n");
-  while (lines.length > 0 && lines[lines.length - 1] === "") {
+  if (typeof text !== "string" || !SINGLE_LINE_BASE64.test(text)) {
+    refuse(`${what} is not one line of base64 with no space and no line end`);
+  }
+  const lines = decodeBase64(text, what).toString("utf8").split("\n");
+  if (lines.length > 0 && lines[lines.length - 1] === "") {
     lines.pop();
   }
   return lines;
@@ -175,7 +189,7 @@ function linesOf(text, what) {
  * text of `updater.key.pub`. Returns the key ID (hex) and the key.
  */
 export function readPublicKey(text) {
-  if (typeof text !== "string" || text.trim().length === 0) {
+  if (typeof text !== "string" || text.length === 0) {
     refuse("the public key is empty");
   }
   const lines = linesOf(text, "the public key");
@@ -281,11 +295,17 @@ function readBytes(path, what) {
   return readFileSync(path);
 }
 
-/** The text of a `.sig` file, as `latest.json` holds it. */
+/**
+ * The text of a `.sig` file, as `latest.json` holds it: the file as the Tauri
+ * CLI writes it, one line of base64 with no line end.
+ */
 export function readSignatureFile(path) {
-  const text = readText(path, "the signature file").trim();
+  const text = readText(path, "the signature file");
   if (text.length === 0) {
     refuse(`the signature file ${path} is empty`);
+  }
+  if (!SINGLE_LINE_BASE64.test(text)) {
+    refuse(`the signature file ${path} is not one line of base64 with no space and no line end`);
   }
   return text;
 }
@@ -368,13 +388,16 @@ function atLeast(version, minimum) {
   return true;
 }
 
+/** Both spellings that the plugin reads (a serde alias). */
+const DOWNGRADE_KEYS = ["allowDowngrades", "allow-downgrades"];
+
 function dangerousKeys(value, path) {
   if (value === null || typeof value !== "object") {
     return [];
   }
   return Object.entries(value).flatMap(([key, inner]) => {
     const here = `${path}.${key}`;
-    const own = /^dangerous/i.test(key) || key === "allowDowngrades" ? [here] : [];
+    const own = /^dangerous/i.test(key) || DOWNGRADE_KEYS.includes(key) ? [here] : [];
     return [...own, ...dangerousKeys(inner, here)];
   });
 }
@@ -405,14 +428,22 @@ export function checkUpdaterConfig({ config, version, expectedPubkey }) {
     refuse("plugins.updater of tauri.conf.json has no pubkey");
   }
   readPublicKey(updater.pubkey);
-  const expected = (expectedPubkey ?? "").trim();
+  const expected = expectedPubkey ?? "";
   if (expected.length === 0) {
     refuse("the repository variable UPDATER_PUBKEY is not set (section 13, step 7)");
   }
-  if (updater.pubkey.trim() !== expected) {
+  if (!SINGLE_LINE_BASE64.test(expected)) {
+    refuse(
+      "the repository variable UPDATER_PUBKEY is not one line of base64 with no space and no line end",
+    );
+  }
+  if (updater.pubkey !== expected) {
     refuse(
       "plugins.updater.pubkey of tauri.conf.json differs from the repository variable UPDATER_PUBKEY",
     );
+  }
+  if ("require-signed-version" in updater) {
+    refuse("write requireSignedVersion in plugins.updater, not require-signed-version");
   }
   if (updater.requireSignedVersion !== true) {
     refuse("plugins.updater.requireSignedVersion of tauri.conf.json is not true");
@@ -441,7 +472,10 @@ function readJson(path, what) {
 
 function publicKeyFrom(values) {
   if (values.pubkey !== undefined) {
-    return readPublicKey(readText(values.pubkey, "the public key file"));
+    // The file of `tauri signer generate` has no line end. A copy of it can
+    // have one at its end: only that one goes. The key itself stays strict.
+    const text = readText(values.pubkey, "the public key file").replace(/\r?\n$/, "");
+    return readPublicKey(text);
   }
   const configPath = values.config ?? DEFAULT_CONFIG;
   const pubkey = readJson(configPath, "the configuration").plugins?.updater?.pubkey;

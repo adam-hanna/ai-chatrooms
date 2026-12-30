@@ -57,13 +57,15 @@ name: Release
 #   checkout, no npm and no cargo. It checks each value of another job against
 #   a strict pattern, checks the three update files against the outputs of the
 #   build jobs, downloads the Tauri CLI and checks its SHA-256, and signs in
-#   one step with only the two key variables. Only that step names a secret of
+#   one step that passes the key through the environment only, to a CLI
+#   that gets only the two key variables. Only that step names a secret of
 #   the key. It uploads the three `.sig` files (`release-signatures`).
 # - `sign_proof` (no permission, no environment) has the steps of `sign`, but
 #   makes a throwaway key in the job in place of the secrets. Only a run with
 #   `signing_proof` on and `draft_release` off, not from a tag, starts it: the
 #   proof of the signing steps before a change of them merges (issue #509).
-#   Its signatures go into no release.
+#   Its signatures go into no release, and a proof run makes no attestation
+#   (an attestation is public and the workflow cannot delete it).
 # - `verify` (contents: read, no secret) writes `latest.json` with
 #   scripts/write-latest-json.mjs and checks the files, the signatures and
 #   `latest.json` with scripts/verify-update-files.mjs and the public key of
@@ -85,9 +87,10 @@ name: Release
 # the three build jobs: when one of them fails, no attestation and no draft
 # release come, also not one with the files of the other systems only.
 # `sign` and `verify` can be skipped, so `attest` and `release` have an
-# explicit condition: a failure of `sign`, `sign_proof` or `verify` stops
-# them, and a run whose job `version` gives `sign` "true" needs both `sign`
-# and `verify`.
+# explicit condition: a failure of `sign` or `verify` stops them, a run
+# whose job `version` gives `sign` "true" needs both `sign` and `verify`,
+# and `sign_proof` must be skipped (a proof run attests nothing and makes no
+# draft).
 #
 # Signing (decision 2 of docs/design-m4.md, section 18): ad hoc
 # (`signingIdentity: "-"` in src-tauri/tauri.conf.json). The ad-hoc signature
@@ -124,7 +127,7 @@ on:
         type: boolean
         default: true
       signing_proof:
-        description: "Sign the update files with a throwaway key made in the job (needs draft_release off; not from a tag)."
+        description: "Sign the update files with a throwaway key made in the job (needs draft_release off; not from a tag). A proof run attests nothing."
         type: boolean
         default: false
 
@@ -249,8 +252,14 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           VERSION: ${{ steps.read.outputs.version }}
           DRAFT_RELEASE: ${{ inputs.draft_release }}
+          SIGNING_PROOF: ${{ inputs.signing_proof }}
           UPDATER_PUBKEY: ${{ vars.UPDATER_PUBKEY }}
         run: |
+          if [ "$SIGNING_PROOF" = true ] && [ "$DRAFT_RELEASE" = true ]; then
+            echo "::notice::signing_proof is ignored: a run with draft_release on makes no proof. Start the proof run with draft_release off."
+          elif [ "$SIGNING_PROOF" = true ] && [ "$REF_TYPE" = tag ]; then
+            echo "::notice::signing_proof is ignored: a run from a tag makes no proof."
+          fi
           sign=false
           if [ "$REF_TYPE" = tag ]; then
             state=$(node scripts/verify-update-files.mjs --check-config --version "$VERSION")
@@ -853,9 +862,10 @@ jobs:
   # 4. The Tauri CLI is the release asset of tauri-cli-v2.13.0, with its
   #    SHA-256 from the GitHub API (29 December 2026).
   # 5. Only the step "Sign the three update files" names a secret. It runs the
-  #    checked CLI by its absolute path, with an environment that holds only
-  #    the two key variables (`env -i`), prints no variable and writes no key
-  #    to a file. It fails with a clear text when a key variable is empty.
+  #    checked CLI by its absolute path and passes the key through the
+  #    environment only: the CLI gets only the two key variables. The step
+  #    prints no variable and writes no key to a file. It fails with a fixed
+  #    text when a key variable is empty or ends with a line end.
   # 6. No step before the key step writes to GITHUB_PATH or GITHUB_ENV.
   # 7. After the key step, the job uploads the three `.sig` files
   #    (`release-signatures`) and gives their names and SHA-256 as outputs.
@@ -902,6 +912,7 @@ jobs:
         env:
           VERSION: ${{ needs.version.outputs.version }}
           MACOS_VERSION: ${{ needs.macos.outputs.version }}
+          MACOS_TAG: ${{ needs.macos.outputs.tag }}
           WINDOWS_VERSION: ${{ needs.windows.outputs.version }}
           LINUX_VERSION: ${{ needs.linux.outputs.version }}
           DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
@@ -919,15 +930,24 @@ jobs:
             echo "::error::$1"
             exit 1
           }
+          # An error line holds no value of a build job: only fixed text,
+          # values of the job version that passed the pattern, and hashes that
+          # passed the hash pattern.
           pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$'
           if ! [[ "$VERSION" =~ $pattern ]]; then
-            fail "The job version gives the version $VERSION, not MAJOR.MINOR.PATCH with an optional -rc.N"
+            fail "The version of the job version is not MAJOR.MINOR.PATCH with an optional -rc.N"
           fi
-          for other in "$MACOS_VERSION" "$WINDOWS_VERSION" "$LINUX_VERSION"; do
-            if [ "$other" != "$VERSION" ]; then
-              fail "A build job has the version $other, the job version $VERSION"
-            fi
-          done
+          # docs/design-updater.md, section 10.2, rule 1: each build job built
+          # the version and the tag of the job version.
+          if [ "$MACOS_VERSION" != "$VERSION" ] || [ "$MACOS_TAG" != "v$VERSION" ]; then
+            fail "The macos job gives another version or tag than v$VERSION of the job version"
+          fi
+          if [ "$WINDOWS_VERSION" != "$VERSION" ]; then
+            fail "The windows job gives another version than $VERSION of the job version"
+          fi
+          if [ "$LINUX_VERSION" != "$VERSION" ]; then
+            fail "The linux job gives another version than $VERSION of the job version"
+          fi
           # The files of one artifact: exactly the names in the arguments.
           check_folder() {
             local folder=$1 expected found
@@ -935,22 +955,22 @@ jobs:
             expected=$(printf '%s\n' "$@" | LC_ALL=C sort)
             found=$(ls -A "$folder" | LC_ALL=C sort)
             if [ "$found" != "$expected" ]; then
-              fail "The artifact of the $folder job must hold only: $expected. It holds: $found"
+              fail "The artifact of the $folder job must hold only: ${expected//$'\n'/ }. It holds other files."
             fi
           }
           check() {
             local folder=$1 name=$2 sha256=$3 expected=$4 actual
             if [ "$name" != "$expected" ]; then
-              fail "The $folder job gives the file name $name, not $expected"
+              fail "The $folder job gives another file name than $expected"
             fi
             if ! [[ "$sha256" =~ ^[0-9a-f]{64}$ ]]; then
-              fail "The $folder job gives no SHA-256 for $name"
+              fail "The $folder job gives no SHA-256 for $expected"
             fi
-            actual=$(sha256sum "$folder/$name" | cut -d ' ' -f 1)
+            actual=$(sha256sum "$folder/$expected" | cut -d ' ' -f 1)
             if [ "$actual" != "$sha256" ]; then
-              fail "$folder/$name has the SHA-256 $actual, but the $folder job made $sha256"
+              fail "$folder/$expected has the SHA-256 $actual, but the $folder job made $sha256"
             fi
-            echo "$folder/$name: SHA-256 $actual, the same as the output of the $folder job"
+            echo "$folder/$expected: SHA-256 $actual, the same as the output of the $folder job"
           }
           dmg="AI-Chatrooms_${VERSION}_aarch64.dmg"
           update="AI-Chatrooms_${VERSION}_aarch64.app.tar.gz"
@@ -1002,7 +1022,7 @@ jobs:
           }
           pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$'
           if ! [[ "$VERSION" =~ $pattern ]]; then
-            fail "The version $VERSION is not MAJOR.MINOR.PATCH with an optional -rc.N"
+            fail "The version of the job version is not MAJOR.MINOR.PATCH with an optional -rc.N"
           fi
           if [ "$UPDATE_NAME" != "AI-Chatrooms_${VERSION}_aarch64.app.tar.gz" ] ||
             [ "$INSTALLER_NAME" != "AI-Chatrooms_${VERSION}_x64-setup.exe" ] ||
@@ -1015,19 +1035,46 @@ jobs:
           if [ -z "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" ]; then
             fail "The key variable TAURI_SIGNING_PRIVATE_KEY_PASSWORD is empty. Set the secret in the environment release-signing (docs/design-updater.md, section 13)."
           fi
+          # The Tauri CLI refuses a key with a line end at its end, and a
+          # password with one is another password. Find it here, with a fixed
+          # text.
+          case "$TAURI_SIGNING_PRIVATE_KEY" in
+            *$'\n' | *$'\r')
+              fail "The key variable TAURI_SIGNING_PRIVATE_KEY ends with a line end. Set the secret again from the key file, with no line end (docs/design-updater.md, section 13)."
+              ;;
+          esac
+          case "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" in
+            *$'\n' | *$'\r')
+              fail "The key variable TAURI_SIGNING_PRIVATE_KEY_PASSWORD ends with a line end. Set the secret again, with no line end (docs/design-updater.md, section 13)."
+              ;;
+          esac
           tool="$RUNNER_TEMP/cargo-tauri/cargo-tauri"
           if [ ! -f "$tool" ] || [ -L "$tool" ] || [ ! -x "$tool" ]; then
             fail "No checked Tauri CLI at $tool"
           fi
+          # Shell variables, not exported: they stay after the unset below.
+          version="$VERSION"
           for file in "macos/$UPDATE_NAME" "windows/$INSTALLER_NAME" "linux/$APPIMAGE_NAME"; do
-            /usr/bin/env -i \
-              TAURI_SIGNING_PRIVATE_KEY="$TAURI_SIGNING_PRIVATE_KEY" \
-              TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" \
-              "$tool" signer sign --app-version "$VERSION" "$file" > /dev/null
+            # The CLI gets only the two key variables, through the environment
+            # only: the subshell removes each other exported variable and each
+            # function, then becomes the CLI. An unset that fails stops the
+            # step.
+            (
+              for name in $(compgen -e); do
+                case "$name" in
+                  TAURI_SIGNING_PRIVATE_KEY | TAURI_SIGNING_PRIVATE_KEY_PASSWORD) ;;
+                  *) unset "$name" ;;
+                esac
+              done
+              for name in $(compgen -A function); do
+                unset -f "$name"
+              done
+              exec "$tool" signer sign --app-version "$version" "$file" > /dev/null
+            )
             if [ ! -s "$file.sig" ]; then
               fail "The Tauri CLI made no signature for $file"
             fi
-            echo "Signed $file for version $VERSION"
+            echo "Signed $file for version $version"
           done
 
       - name: Give the names and the hashes of the signatures
@@ -1066,8 +1113,9 @@ jobs:
   # `sign`, with a throwaway key made in this job in place of the secrets, and
   # with no environment. Start it from a branch:
   #   gh workflow run release.yml --ref <branch> -f draft_release=false -f signing_proof=true
-  # Its signatures go into no release: `release` never runs with it, and
-  # `attest` does not attest them. No app has the throwaway public key.
+  # Its signatures go into no release: `release` and `attest` never run with
+  # it, so a proof run leaves no attestation. No app has the throwaway public
+  # key.
   sign_proof:
     name: Sign with a throwaway key (proof, no environment)
     needs: [version, macos, windows, linux]
@@ -1109,6 +1157,7 @@ jobs:
         env:
           VERSION: ${{ needs.version.outputs.version }}
           MACOS_VERSION: ${{ needs.macos.outputs.version }}
+          MACOS_TAG: ${{ needs.macos.outputs.tag }}
           WINDOWS_VERSION: ${{ needs.windows.outputs.version }}
           LINUX_VERSION: ${{ needs.linux.outputs.version }}
           DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
@@ -1126,15 +1175,24 @@ jobs:
             echo "::error::$1"
             exit 1
           }
+          # An error line holds no value of a build job: only fixed text,
+          # values of the job version that passed the pattern, and hashes that
+          # passed the hash pattern.
           pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$'
           if ! [[ "$VERSION" =~ $pattern ]]; then
-            fail "The job version gives the version $VERSION, not MAJOR.MINOR.PATCH with an optional -rc.N"
+            fail "The version of the job version is not MAJOR.MINOR.PATCH with an optional -rc.N"
           fi
-          for other in "$MACOS_VERSION" "$WINDOWS_VERSION" "$LINUX_VERSION"; do
-            if [ "$other" != "$VERSION" ]; then
-              fail "A build job has the version $other, the job version $VERSION"
-            fi
-          done
+          # docs/design-updater.md, section 10.2, rule 1: each build job built
+          # the version and the tag of the job version.
+          if [ "$MACOS_VERSION" != "$VERSION" ] || [ "$MACOS_TAG" != "v$VERSION" ]; then
+            fail "The macos job gives another version or tag than v$VERSION of the job version"
+          fi
+          if [ "$WINDOWS_VERSION" != "$VERSION" ]; then
+            fail "The windows job gives another version than $VERSION of the job version"
+          fi
+          if [ "$LINUX_VERSION" != "$VERSION" ]; then
+            fail "The linux job gives another version than $VERSION of the job version"
+          fi
           # The files of one artifact: exactly the names in the arguments.
           check_folder() {
             local folder=$1 expected found
@@ -1142,22 +1200,22 @@ jobs:
             expected=$(printf '%s\n' "$@" | LC_ALL=C sort)
             found=$(ls -A "$folder" | LC_ALL=C sort)
             if [ "$found" != "$expected" ]; then
-              fail "The artifact of the $folder job must hold only: $expected. It holds: $found"
+              fail "The artifact of the $folder job must hold only: ${expected//$'\n'/ }. It holds other files."
             fi
           }
           check() {
             local folder=$1 name=$2 sha256=$3 expected=$4 actual
             if [ "$name" != "$expected" ]; then
-              fail "The $folder job gives the file name $name, not $expected"
+              fail "The $folder job gives another file name than $expected"
             fi
             if ! [[ "$sha256" =~ ^[0-9a-f]{64}$ ]]; then
-              fail "The $folder job gives no SHA-256 for $name"
+              fail "The $folder job gives no SHA-256 for $expected"
             fi
-            actual=$(sha256sum "$folder/$name" | cut -d ' ' -f 1)
+            actual=$(sha256sum "$folder/$expected" | cut -d ' ' -f 1)
             if [ "$actual" != "$sha256" ]; then
-              fail "$folder/$name has the SHA-256 $actual, but the $folder job made $sha256"
+              fail "$folder/$expected has the SHA-256 $actual, but the $folder job made $sha256"
             fi
-            echo "$folder/$name: SHA-256 $actual, the same as the output of the $folder job"
+            echo "$folder/$expected: SHA-256 $actual, the same as the output of the $folder job"
           }
           dmg="AI-Chatrooms_${VERSION}_aarch64.dmg"
           update="AI-Chatrooms_${VERSION}_aarch64.app.tar.gz"
@@ -1206,6 +1264,8 @@ jobs:
           echo "::add-mask::$password"
           /usr/bin/env -i "$RUNNER_TEMP/cargo-tauri/cargo-tauri" signer generate --ci \
             -p "$password" -w "$folder/throwaway.key" > /dev/null
+          # The key file has no line end. The strip is for safety only: the
+          # key step refuses a key with a line end at its end.
           key=$(tr -d '\r\n' < "$folder/throwaway.key")
           echo "::add-mask::$key"
           pubkey=$(tr -d '\r\n' < "$folder/throwaway.key.pub")
@@ -1234,7 +1294,7 @@ jobs:
           }
           pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$'
           if ! [[ "$VERSION" =~ $pattern ]]; then
-            fail "The version $VERSION is not MAJOR.MINOR.PATCH with an optional -rc.N"
+            fail "The version of the job version is not MAJOR.MINOR.PATCH with an optional -rc.N"
           fi
           if [ "$UPDATE_NAME" != "AI-Chatrooms_${VERSION}_aarch64.app.tar.gz" ] ||
             [ "$INSTALLER_NAME" != "AI-Chatrooms_${VERSION}_x64-setup.exe" ] ||
@@ -1247,19 +1307,46 @@ jobs:
           if [ -z "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" ]; then
             fail "The key variable TAURI_SIGNING_PRIVATE_KEY_PASSWORD is empty. Set the secret in the environment release-signing (docs/design-updater.md, section 13)."
           fi
+          # The Tauri CLI refuses a key with a line end at its end, and a
+          # password with one is another password. Find it here, with a fixed
+          # text.
+          case "$TAURI_SIGNING_PRIVATE_KEY" in
+            *$'\n' | *$'\r')
+              fail "The key variable TAURI_SIGNING_PRIVATE_KEY ends with a line end. Set the secret again from the key file, with no line end (docs/design-updater.md, section 13)."
+              ;;
+          esac
+          case "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" in
+            *$'\n' | *$'\r')
+              fail "The key variable TAURI_SIGNING_PRIVATE_KEY_PASSWORD ends with a line end. Set the secret again, with no line end (docs/design-updater.md, section 13)."
+              ;;
+          esac
           tool="$RUNNER_TEMP/cargo-tauri/cargo-tauri"
           if [ ! -f "$tool" ] || [ -L "$tool" ] || [ ! -x "$tool" ]; then
             fail "No checked Tauri CLI at $tool"
           fi
+          # Shell variables, not exported: they stay after the unset below.
+          version="$VERSION"
           for file in "macos/$UPDATE_NAME" "windows/$INSTALLER_NAME" "linux/$APPIMAGE_NAME"; do
-            /usr/bin/env -i \
-              TAURI_SIGNING_PRIVATE_KEY="$TAURI_SIGNING_PRIVATE_KEY" \
-              TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" \
-              "$tool" signer sign --app-version "$VERSION" "$file" > /dev/null
+            # The CLI gets only the two key variables, through the environment
+            # only: the subshell removes each other exported variable and each
+            # function, then becomes the CLI. An unset that fails stops the
+            # step.
+            (
+              for name in $(compgen -e); do
+                case "$name" in
+                  TAURI_SIGNING_PRIVATE_KEY | TAURI_SIGNING_PRIVATE_KEY_PASSWORD) ;;
+                  *) unset "$name" ;;
+                esac
+              done
+              for name in $(compgen -A function); do
+                unset -f "$name"
+              done
+              exec "$tool" signer sign --app-version "$version" "$file" > /dev/null
+            )
             if [ ! -s "$file.sig" ]; then
               fail "The Tauri CLI made no signature for $file"
             fi
-            echo "Signed $file for version $VERSION"
+            echo "Signed $file for version $version"
           done
 
       - name: Give the names and the hashes of the signatures
@@ -1371,19 +1458,22 @@ jobs:
             echo "::error::$1"
             exit 1
           }
+          # An error line holds no value of another job: only fixed text, the
+          # names of the version that the job sign checked, and hashes that
+          # passed the hash pattern.
           check() {
             local folder=$1 name=$2 sha256=$3 expected=$4 actual
             if [ "$name" != "$expected" ]; then
-              fail "The job gives the file name $name, not $expected"
+              fail "The job gives another file name than $expected"
             fi
             if ! [[ "$sha256" =~ ^[0-9a-f]{64}$ ]]; then
-              fail "The job gives no SHA-256 for $name"
+              fail "The job gives no SHA-256 for $expected"
             fi
-            actual=$(sha256sum "$folder/$name" | cut -d ' ' -f 1)
+            actual=$(sha256sum "$folder/$expected" | cut -d ' ' -f 1)
             if [ "$actual" != "$sha256" ]; then
-              fail "$folder/$name has the SHA-256 $actual, but its job made $sha256"
+              fail "$folder/$expected has the SHA-256 $actual, but its job made $sha256"
             fi
-            echo "$folder/$name: SHA-256 $actual, the same as the output of its job"
+            echo "$folder/$expected: SHA-256 $actual, the same as the output of its job"
           }
           update="AI-Chatrooms_${VERSION}_aarch64.app.tar.gz"
           installer="AI-Chatrooms_${VERSION}_x64-setup.exe"
@@ -1391,7 +1481,7 @@ jobs:
           expected=$(printf '%s\n' "$update.sig" "$installer.sig" "$appimage.sig" | LC_ALL=C sort)
           found=$(ls -A signatures | LC_ALL=C sort)
           if [ "$found" != "$expected" ]; then
-            fail "The artifact release-signatures must hold only: $expected. It holds: $found"
+            fail "The artifact release-signatures must hold only: ${expected//$'\n'/ }. It holds other files."
           fi
           check macos "$UPDATE_NAME" "$UPDATE_SHA256" "$update"
           check windows "$INSTALLER_NAME" "$INSTALLER_SHA256" "$installer"
@@ -1448,6 +1538,9 @@ jobs:
           sha256=$(sha256sum update-files/latest.json | cut -d ' ' -f 1)
           echo "$sha256  latest.json"
           echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+          if [ "$PROOF" = true ]; then
+            echo "::notice::A proof run: the job sign_proof signed the update files with a throwaway key, and this job checked them. These signatures go into no release, and the run makes no attestation."
+          fi
 
       - name: Upload latest.json
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1467,17 +1560,18 @@ jobs:
     needs: [version, macos, windows, linux, sign, sign_proof, verify]
     # GitHub skips a job when a job in its `needs` was skipped, so the
     # condition is explicit (docs/design-updater.md, section 10.2): the build
-    # jobs passed; `sign`, `sign_proof` and `verify` passed or were skipped;
-    # `verify` passed after each signing job that passed; and a run whose job
-    # `version` gives `sign` "true" has both `sign` and `verify`.
+    # jobs passed; `sign` and `verify` passed or were skipped; `verify`
+    # passed after `sign` passed; a run whose job `version` gives `sign`
+    # "true" has both `sign` and `verify`; and `sign_proof` was skipped. A
+    # proof run thus makes no attestation: an attestation is public, and the
+    # workflow cannot delete it.
     if: >-
       needs.version.result == 'success' && needs.macos.result == 'success' &&
       needs.windows.result == 'success' && needs.linux.result == 'success' &&
+      needs.sign_proof.result == 'skipped' &&
       (needs.sign.result == 'success' || needs.sign.result == 'skipped') &&
-      (needs.sign_proof.result == 'success' || needs.sign_proof.result == 'skipped') &&
       (needs.verify.result == 'success' || needs.verify.result == 'skipped') &&
       (needs.sign.result != 'success' || needs.verify.result == 'success') &&
-      (needs.sign_proof.result != 'success' || needs.verify.result == 'success') &&
       (needs.version.outputs.sign != 'true' ||
       (needs.sign.result == 'success' && needs.verify.result == 'success')) &&
       !cancelled()
@@ -1529,7 +1623,9 @@ jobs:
       - name: Check the files against the jobs that made them
         shell: bash
         env:
-          VERSION: ${{ needs.macos.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
+          MACOS_VERSION: ${{ needs.macos.outputs.version }}
+          MACOS_TAG: ${{ needs.macos.outputs.tag }}
           WINDOWS_VERSION: ${{ needs.windows.outputs.version }}
           LINUX_VERSION: ${{ needs.linux.outputs.version }}
           DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
@@ -1555,11 +1651,20 @@ jobs:
             echo "::error::$1"
             exit 1
           }
-          if [ -z "$VERSION" ] || [ "$WINDOWS_VERSION" != "$VERSION" ]; then
-            fail "The Windows build has the version $WINDOWS_VERSION, the macOS build $VERSION"
+          # An error line holds no value of another job: only fixed text, the
+          # version of the job version (from src-tauri/Cargo.toml), and hashes
+          # that passed the hash pattern.
+          if [ -z "$VERSION" ]; then
+            fail "The job version gives no version"
+          fi
+          if [ "$MACOS_VERSION" != "$VERSION" ] || [ "$MACOS_TAG" != "v$VERSION" ]; then
+            fail "The macos job gives another version or tag than v$VERSION of the job version"
+          fi
+          if [ "$WINDOWS_VERSION" != "$VERSION" ]; then
+            fail "The windows job gives another version than $VERSION of the job version"
           fi
           if [ "$LINUX_VERSION" != "$VERSION" ]; then
-            fail "The Linux build has the version $LINUX_VERSION, the macOS build $VERSION"
+            fail "The linux job gives another version than $VERSION of the job version"
           fi
           # The files of one artifact: exactly the names in the arguments.
           check_folder() {
@@ -1568,23 +1673,23 @@ jobs:
             expected=$(printf '%s\n' "$@" | LC_ALL=C sort)
             found=$(ls -A "$folder" | LC_ALL=C sort)
             if [ "$found" != "$expected" ]; then
-              fail "The artifact of the $folder job must hold only: $expected. It holds: $found"
+              fail "The artifact of the $folder job must hold only: ${expected//$'\n'/ }. It holds other files."
             fi
           }
           check() {
             local folder=$1 name=$2 sha256=$3 expected=$4
             if [ "$name" != "$expected" ]; then
-              fail "The $folder job gives the file name $name, not $expected"
+              fail "The $folder job gives another file name than $expected"
             fi
             if ! [[ "$sha256" =~ ^[0-9a-f]{64}$ ]]; then
-              fail "The $folder job gives no SHA-256 for $name"
+              fail "The $folder job gives no SHA-256 for $expected"
             fi
             local actual
-            actual=$(sha256sum "$folder/$name" | cut -d ' ' -f 1)
+            actual=$(sha256sum "$folder/$expected" | cut -d ' ' -f 1)
             if [ "$actual" != "$sha256" ]; then
-              fail "$folder/$name has the SHA-256 $actual, but the $folder job made $sha256"
+              fail "$folder/$expected has the SHA-256 $actual, but the $folder job made $sha256"
             fi
-            echo "$folder/$name: SHA-256 $actual, the same as the output of the $folder job"
+            echo "$folder/$expected: SHA-256 $actual, the same as the output of the $folder job"
           }
           dmg="AI-Chatrooms_${VERSION}_aarch64.dmg"
           update="AI-Chatrooms_${VERSION}_aarch64.app.tar.gz"
@@ -1636,7 +1741,6 @@ jobs:
         env:
           REF: ${{ github.ref }}
           DRAFT_RELEASE: ${{ inputs.draft_release }}
-          SIGNING_PROOF: ${{ needs.sign_proof.result == 'success' }}
         run: |
           case "$REF" in
             refs/heads/develop | refs/heads/main | refs/tags/v*)
@@ -1648,9 +1752,6 @@ jobs:
               echo "::notice::This run is from $REF. Only a run from develop, main or a tag v* makes a draft release: this run builds, checks and attests, and makes none."
               ;;
           esac
-          if [ "$SIGNING_PROOF" = true ]; then
-            echo "::notice::A proof run: the job sign_proof signed the update files with a throwaway key, and the job verify checked them. These signatures go into no release."
-          fi
 
   release:
     name: Draft release
@@ -1716,7 +1817,9 @@ jobs:
       - name: Check the files against the jobs that made them
         shell: bash
         env:
-          VERSION: ${{ needs.macos.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
+          MACOS_VERSION: ${{ needs.macos.outputs.version }}
+          MACOS_TAG: ${{ needs.macos.outputs.tag }}
           WINDOWS_VERSION: ${{ needs.windows.outputs.version }}
           LINUX_VERSION: ${{ needs.linux.outputs.version }}
           DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
@@ -1742,11 +1845,20 @@ jobs:
             echo "::error::$1"
             exit 1
           }
-          if [ -z "$VERSION" ] || [ "$WINDOWS_VERSION" != "$VERSION" ]; then
-            fail "The Windows build has the version $WINDOWS_VERSION, the macOS build $VERSION"
+          # An error line holds no value of another job: only fixed text, the
+          # version of the job version (from src-tauri/Cargo.toml), and hashes
+          # that passed the hash pattern.
+          if [ -z "$VERSION" ]; then
+            fail "The job version gives no version"
+          fi
+          if [ "$MACOS_VERSION" != "$VERSION" ] || [ "$MACOS_TAG" != "v$VERSION" ]; then
+            fail "The macos job gives another version or tag than v$VERSION of the job version"
+          fi
+          if [ "$WINDOWS_VERSION" != "$VERSION" ]; then
+            fail "The windows job gives another version than $VERSION of the job version"
           fi
           if [ "$LINUX_VERSION" != "$VERSION" ]; then
-            fail "The Linux build has the version $LINUX_VERSION, the macOS build $VERSION"
+            fail "The linux job gives another version than $VERSION of the job version"
           fi
           # The files of one artifact: exactly the names in the arguments.
           check_folder() {
@@ -1755,23 +1867,23 @@ jobs:
             expected=$(printf '%s\n' "$@" | LC_ALL=C sort)
             found=$(ls -A "$folder" | LC_ALL=C sort)
             if [ "$found" != "$expected" ]; then
-              fail "The artifact of the $folder job must hold only: $expected. It holds: $found"
+              fail "The artifact of the $folder job must hold only: ${expected//$'\n'/ }. It holds other files."
             fi
           }
           check() {
             local folder=$1 name=$2 sha256=$3 expected=$4
             if [ "$name" != "$expected" ]; then
-              fail "The $folder job gives the file name $name, not $expected"
+              fail "The $folder job gives another file name than $expected"
             fi
             if ! [[ "$sha256" =~ ^[0-9a-f]{64}$ ]]; then
-              fail "The $folder job gives no SHA-256 for $name"
+              fail "The $folder job gives no SHA-256 for $expected"
             fi
             local actual
-            actual=$(sha256sum "$folder/$name" | cut -d ' ' -f 1)
+            actual=$(sha256sum "$folder/$expected" | cut -d ' ' -f 1)
             if [ "$actual" != "$sha256" ]; then
-              fail "$folder/$name has the SHA-256 $actual, but the $folder job made $sha256"
+              fail "$folder/$expected has the SHA-256 $actual, but the $folder job made $sha256"
             fi
-            echo "$folder/$name: SHA-256 $actual, the same as the output of the $folder job"
+            echo "$folder/$expected: SHA-256 $actual, the same as the output of the $folder job"
           }
           dmg="AI-Chatrooms_${VERSION}_aarch64.dmg"
           update="AI-Chatrooms_${VERSION}_aarch64.app.tar.gz"
@@ -1847,7 +1959,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.macos.outputs.tag }}
+          TAG: v${{ needs.version.outputs.version }}
           REF: ${{ github.ref }}
         run: |
           releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
@@ -1869,8 +1981,8 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.macos.outputs.tag }}
-          VERSION: ${{ needs.macos.outputs.version }}
+          TAG: v${{ needs.version.outputs.version }}
+          VERSION: ${{ needs.version.outputs.version }}
           DEVELOPER_ID: ${{ needs.macos.outputs.developer_id }}
           DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
           UPDATE_NAME: ${{ needs.macos.outputs.update_name }}
