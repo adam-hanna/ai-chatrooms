@@ -68,8 +68,10 @@
 //! 5.2)" gives its checks. Do not add a second model of the gate.
 //!
 //! No assertion depends on time, and no test sleeps. Each case is
-//! deterministic for its list of operations: the M2 test gives the hub and
-//! the store one manual clock. No wait of the test
+//! deterministic for its list of operations: each test gives the hub and
+//! the store one manual clock (#546: also the M1 test and the concurrent
+//! test, so that a sleep of the computer cannot end a time limit). No wait
+//! of the test
 //! depends on a correct hub: a wait for a hold also ends when the held
 //! command answers, and a case that hangs anyway fails after `CASE_LIMIT`
 //! with its operations. Set `HUB_PROPERTY_CASES` for a long run, for example
@@ -725,8 +727,14 @@ async fn raw_connection(path: &Path) -> sqlx::SqliteConnection {
 }
 
 impl Harness {
+    /// The harness of the M1 test and of the concurrent test (#546): a
+    /// manual clock that the test never moves. With the system clock, a
+    /// sleep of the computer or a very slow machine passed the time limit of
+    /// the gate (300 s), and the hub then set an item to `needs_human`, which
+    /// the M1 model does not know. Now only the test moves the time.
     async fn open() -> Self {
-        Self::open_with(None).await
+        let clock = Arc::new(ManualClock::new(SystemClock.now()));
+        Self::open_with(Some(clock)).await
     }
 
     async fn open_with(clock: Option<Arc<ManualClock>>) -> Self {

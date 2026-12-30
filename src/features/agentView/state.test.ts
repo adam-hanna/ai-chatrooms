@@ -528,3 +528,80 @@ describe("the place of the marks", () => {
     );
   });
 });
+
+describe("#515: lost activities", () => {
+  const running = () => loaded([turn("t2", { endedAt: null, state: "running", events: [] })]);
+  const lost = (kind: "text" | "thinking" | "tool_call", count = 2) =>
+    ({
+      type: "activity",
+      activity: activity(MEMBER_ID, kind, { turnId: "t2", text: null, lost: count }),
+    }) as const;
+  const whole = (value: string) =>
+    ({
+      type: "activity",
+      activity: activity(MEMBER_ID, "text", { turnId: "t2", text: value, whole: true }),
+    }) as const;
+  const gaps = (state: HistoryState) =>
+    state.liveTails.map((tail) => ({
+      text: tail.text,
+      gap: tail.gap,
+      sealed: tail.sealedAt !== null,
+    }));
+
+  test("a loss in the open part marks it, and the whole part takes its place and its gap", () => {
+    let state = run([text("t2", "a "), lost("text"), text("t2", "d")], running());
+    // "b c " did not arrive: the tail says so.
+    expect(gaps(state)).toEqual([{ text: "a d", gap: true, sealed: false }]);
+    state = reduceHistory(state, whole("a b c d"));
+    expect(gaps(state)).toEqual([{ text: "a b c d", gap: false, sealed: false }]);
+  });
+
+  test("a lost start of a part shows an empty tail with its words until the part comes", () => {
+    let state = run([lost("text", 1)], running());
+    expect(gaps(state)).toEqual([{ text: "", gap: true, sealed: false }]);
+    state = run([text("t2", "c"), whole("b c")], state);
+    expect(gaps(state)).toEqual([{ text: "b c", gap: false, sealed: false }]);
+  });
+
+  test("a lost start of a part of the other kind seals the open tail", () => {
+    const state = run([text("t2", "a"), lost("thinking", 1)], running());
+    expect(state.liveTails.map((tail) => [tail.kind, tail.gap, tail.sealedAt !== null])).toEqual([
+      ["text", false, true],
+      ["thinking", true, false],
+    ]);
+  });
+
+  test("a lost row signal seals the tail and marks it until a read gives its row", () => {
+    let state = run([text("t2", "a"), lost("tool_call", 3)], running());
+    expect(gaps(state)).toEqual([{ text: "a", gap: true, sealed: true }]);
+    state = reduceHistory(state, {
+      type: "turn",
+      turn: turn("t2", {
+        endedAt: null,
+        state: "running",
+        events: [textRow(0, "a b"), row(1, "tool_call", { id: "c", name: "Bash", input: {} })],
+      }),
+      seq: state.activitySeq,
+    });
+    expect(state.liveTails).toEqual([]);
+  });
+
+  test("an empty tail of a lost start is not cleared by an older row of its kind", () => {
+    let state = run([lost("text", 1)], running());
+    state = reduceHistory(state, {
+      type: "turn",
+      turn: turn("t2", {
+        endedAt: null,
+        state: "running",
+        events: [textRow(0, "older"), row(1, "tool_call", { id: "c", name: "Bash", input: {} })],
+      }),
+      seq: state.activitySeq,
+    });
+    expect(gaps(state)).toEqual([{ text: "", gap: true, sealed: false }]);
+  });
+
+  test("a loss in an ended turn or in a stored part changes nothing", () => {
+    const ended = loaded([turn("t2", { events: [textRow(0, "a")] })]);
+    expect(run([lost("text")], ended).liveTails).toEqual([]);
+  });
+});

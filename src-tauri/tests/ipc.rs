@@ -2448,6 +2448,7 @@ fn sample_activity(seq: usize) -> ActivityEvent {
         stop: Some(StopReason::Completed),
         whole: false,
         skipped: None,
+        lost: None,
     }
 }
 
@@ -3033,6 +3034,7 @@ fn activity_of(room: &str, text: &str) -> UiEvent {
         stop: None,
         whole: false,
         skipped: None,
+        lost: None,
     })
 }
 
@@ -3109,6 +3111,8 @@ fn activity_never_pushes_out_a_state_event_and_each_room_keeps_its_order() {
 
     let mut seqs: BTreeMap<String, Vec<i64>> = BTreeMap::new();
     let mut texts: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    // #515: the count of the dropped activities that the marks give.
+    let mut lost = 0;
     // The last emitted event is the message `count` of the last room.
     loop {
         let (name, payload) = events.recv_timeout(LIMIT).unwrap();
@@ -3122,6 +3126,12 @@ fn activity_never_pushes_out_a_state_event_and_each_room_keeps_its_order() {
                 }
             }
             MEMBER_ACTIVITY => {
+                if let Some(count) = payload["lost"].as_u64() {
+                    // A mark has no text.
+                    assert_eq!(payload["text"], Value::Null);
+                    lost += usize::try_from(count).unwrap();
+                    continue;
+                }
                 let text = payload["text"].as_str().unwrap().parse().unwrap();
                 texts.entry(room).or_default().push(text);
             }
@@ -3139,6 +3149,8 @@ fn activity_never_pushes_out_a_state_event_and_each_room_keeps_its_order() {
         arrived > 0 && arrived < rooms.len() * count as usize,
         "{arrived}"
     );
+    // #515: each dropped activity is in the count of a mark.
+    assert_eq!(arrived + lost, rooms.len() * count as usize);
     for room in rooms {
         let texts = &texts[room];
         let first = texts[0];
