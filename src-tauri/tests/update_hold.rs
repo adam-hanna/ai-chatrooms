@@ -9,11 +9,18 @@
 //! Reopen, Add agent, the moderator tools `compact` and `restart`); the hub
 //! tests (`hub::hold`) and `tests/hub_property.rs` test them.
 //!
-//! The last test runs the real core (`Core::start_with`) with the real
-//! supervisor and `FakeProvider` agents (section 12.1, "with the real hub and
+//! A test runs the real core (`Core::start_with`) with the real supervisor
+//! and `FakeProvider` agents (section 12.1, "with the real hub and
 //! `FakeDriver`"): during the hold no prompt reaches the driver and the
 //! member shows the reason of the update; after "off" exactly one prompt
 //! holds the message. No test runs a real CLI.
+//!
+//! The last tests start the hub task with `spawn_hub_with_start` and a
+//! manual clock: the first start after an update (`HubStart::after_update`,
+//! section 7.1), and a room with no moderator during the hold. A room with no
+//! moderator is a room of an earlier version; the test makes one with SQL on
+//! its own connection, which `tests/architecture.rs` permits only outside
+//! `src/`.
 
 mod common;
 
@@ -319,4 +326,323 @@ async fn the_hold_with_the_real_supervisor_holds_the_prompt_until_off() {
         .expect("no task of the core is left after the shutdown");
     assert_eq!(fake.live_tasks(), 0);
     assert_eq!(fake.violations(), Vec::<String>::new());
+}
+
+// ---------------------------------------------------------------------------
+// The hub task with a manual clock
+// ---------------------------------------------------------------------------
+
+mod start {
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    use ai_chatrooms::clock::{ManualClock, WallClock};
+    use ai_chatrooms::events::EventSink;
+    use ai_chatrooms::hub::{
+        HubHandle, HubOptions, HubStart, PostOrigin, SupervisorLink, spawn_hub_with_start,
+    };
+    use ai_chatrooms::model::{
+        MemberId, MessageDraft, ModeratorSettings, NewAgent, NewModerator, NewRoom,
+        PermissionPreset, ProviderId, RoomId, RoutingState, Seq, UnixMillis,
+    };
+    use ai_chatrooms::store::{DATABASE_FILE, Store};
+    use tokio::task::JoinHandle;
+
+    use super::common::Sink;
+
+    const START: UnixMillis = 1_800_000_000_000;
+    const MODERATOR: &str = "lead";
+
+    /// A supervisor that does nothing: these tests look only at the rows.
+    struct NoSupervisor;
+
+    impl SupervisorLink for NoSupervisor {
+        fn member_added(&self, _member: MemberId) {}
+        fn wake(&self, _member: MemberId) {}
+        fn stop_member(&self, _member: MemberId, _end_session: bool) {}
+    }
+
+    struct Rig {
+        _dir: tempfile::TempDir,
+        path: PathBuf,
+        clock: Arc<ManualClock>,
+        store: Store,
+        hub: HubHandle,
+        task: JoinHandle<()>,
+    }
+
+    async fn launch(
+        path: &Path,
+        clock: &Arc<ManualClock>,
+        start: HubStart,
+    ) -> (Store, HubHandle, JoinHandle<()>) {
+        let store = Store::open_with_clock(path, Arc::clone(clock) as Arc<dyn WallClock>)
+            .await
+            .unwrap();
+        let mut writer = store.take_hub_writer().unwrap();
+        writer.recover().await.unwrap();
+        let (hub, task) = spawn_hub_with_start(
+            writer,
+            store.clone(),
+            Arc::new(NoSupervisor),
+            Arc::new(Sink::default()) as Arc<dyn EventSink>,
+            HubOptions {
+                clock: Arc::clone(clock) as Arc<dyn WallClock>,
+            },
+            start,
+        );
+        (store, hub, task)
+    }
+
+    impl Rig {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(DATABASE_FILE);
+            let clock = Arc::new(ManualClock::new(START));
+            let (store, hub, task) = launch(&path, &clock, HubStart::default()).await;
+            Self {
+                _dir: dir,
+                path,
+                clock,
+                store,
+                hub,
+                task,
+            }
+        }
+
+        /// The app stops (the hub task ends, the store closes) and starts
+        /// again with `start`.
+        async fn restart(self, start: HubStart) -> Self {
+            let Self {
+                _dir,
+                path,
+                clock,
+                store,
+                hub,
+                task,
+            } = self;
+            drop(hub);
+            task.abort();
+            let _ = task.await;
+            store.close().await;
+            let (store, hub, task) = launch(&path, &clock, start).await;
+            Self {
+                _dir,
+                path,
+                clock,
+                store,
+                hub,
+                task,
+            }
+        }
+
+        async fn room(&self, name: &str) -> RoomId {
+            let agent = |name: &str| NewAgent {
+                about: String::new(),
+                name: name.to_owned(),
+                role: "worker".to_owned(),
+                provider: ProviderId::from("test-provider"),
+                model: None,
+                effort: None,
+                prompt: String::new(),
+                is_moderator: false,
+                worktree: false,
+                permission_preset: PermissionPreset::FullAuto,
+                context_policy: None,
+                compact_threshold: None,
+            };
+            let spec = NewRoom {
+                name: name.to_owned(),
+                brief: String::new(),
+                repo_path: self.path.parent().unwrap().to_string_lossy().into_owned(),
+                agents: vec![agent("impl"), agent("review")],
+                base_branch: None,
+                settings: Default::default(),
+                moderator: Some(NewModerator {
+                    name: MODERATOR.to_owned(),
+                    settings: ModeratorSettings {
+                        about: String::new(),
+                        provider: ProviderId::from("test-provider"),
+                        model: None,
+                        effort: None,
+                        prompt: String::new(),
+                        context_policy: None,
+                        compact_threshold: None,
+                    },
+                }),
+                full_auto: false,
+            };
+            self.hub.create_room(spec).await.unwrap().room.id
+        }
+
+        async fn timeout(&self, room: &RoomId) -> UnixMillis {
+            let room = self.store.room(room).await.unwrap().unwrap();
+            UnixMillis::from(room.settings.routing_timeout_secs) * 1000
+        }
+
+        /// A message of `from` to `to`: a gate item (rule 6).
+        async fn gated(&self, room: &RoomId, from: &str, to: &str) -> Seq {
+            let from = self
+                .store
+                .members(room)
+                .await
+                .unwrap()
+                .into_iter()
+                .find(|member| member.name == from)
+                .unwrap()
+                .id;
+            let draft = MessageDraft {
+                to: vec![to.to_owned()],
+                body: format!("from {from} at {}", self.clock.now()),
+                kind: None,
+                reply_to: None,
+                urgent: false,
+            };
+            let seq = self
+                .hub
+                .post(PostOrigin::Member(from), draft)
+                .await
+                .unwrap()
+                .seq;
+            assert_eq!(self.routing(room, seq).await, RoutingState::NeedsRouting);
+            seq
+        }
+
+        async fn routing(&self, room: &RoomId, seq: Seq) -> RoutingState {
+            self.store
+                .messages(room, Some(seq - 1), 1, None)
+                .await
+                .unwrap()
+                .remove(0)
+                .routing_state
+        }
+
+        /// Moves the clock, then a barrier command: the hub handles each due
+        /// deadline before the next command.
+        async fn at(&self, at: UnixMillis, room: &RoomId) {
+            self.clock.set(at);
+            self.hub.mark_read(room.clone(), 0).await.unwrap();
+        }
+
+        /// Makes `room` a room of an earlier version with no moderator.
+        async fn drop_moderator(&self, room: &RoomId) {
+            use sqlx::ConnectOptions;
+            let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&self.path)
+                .connect()
+                .await
+                .unwrap();
+            sqlx::query("UPDATE members SET is_moderator = 0 WHERE room_id = ? AND name = ?")
+                .bind(room.as_str())
+                .bind(MODERATOR)
+                .execute(&mut conn)
+                .await
+                .unwrap();
+        }
+
+        async fn close(self) {
+            drop(self.hub);
+            self.task.abort();
+            let _ = self.task.await;
+            self.store.close().await;
+        }
+    }
+
+    /// Section 7.1, "The first start after an update" (review of PR #545,
+    /// P2-1 and P3-2), through `spawn_hub_with_start`. With
+    /// `after_update`, a gate item of a room with a moderator whose limit
+    /// passed during the hold gets a new limit from the start; an item whose
+    /// limit did not pass keeps it; a room with no moderator escalates at
+    /// once. At a normal start each passed limit escalates at once.
+    #[tokio::test]
+    async fn after_an_update_a_passed_gate_limit_starts_again_at_the_start() {
+        for after_update in [true, false] {
+            let rig = Rig::new().await;
+            let moderated = rig.room("moderated").await;
+            let earlier = rig.room("earlier").await;
+            let timeout = rig.timeout(&moderated).await;
+            let passed = rig.gated(&moderated, "impl", "review").await;
+            let other = rig.gated(&earlier, "impl", "review").await;
+            rig.hub.set_update_hold(true).await.unwrap();
+            rig.at(START + timeout - 10_000, &moderated).await;
+            let late = rig.gated(&moderated, "review", "impl").await;
+            // The limit of `passed` passes during the hold: it waits.
+            rig.at(START + timeout + 10_000, &moderated).await;
+            assert_eq!(
+                rig.routing(&moderated, passed).await,
+                RoutingState::NeedsRouting
+            );
+            rig.drop_moderator(&earlier).await;
+
+            // The app installs the update and starts again.
+            let start = rig.clock.now();
+            let rig = rig.restart(HubStart { after_update }).await;
+            rig.at(start, &moderated).await;
+            let what = format!("after_update {after_update}");
+            assert_eq!(
+                rig.routing(&earlier, other).await,
+                RoutingState::NeedsHuman,
+                "{what}"
+            );
+            let expected = if after_update {
+                RoutingState::NeedsRouting
+            } else {
+                RoutingState::NeedsHuman
+            };
+            assert_eq!(rig.routing(&moderated, passed).await, expected, "{what}");
+            assert_eq!(
+                rig.routing(&moderated, late).await,
+                RoutingState::NeedsRouting,
+                "{what}"
+            );
+            // `late` keeps its own limit: its post plus the timeout.
+            let limit = START + 2 * timeout - 10_000;
+            rig.at(limit - 1, &moderated).await;
+            assert_eq!(
+                rig.routing(&moderated, late).await,
+                RoutingState::NeedsRouting,
+                "{what}"
+            );
+            rig.at(limit, &moderated).await;
+            assert_eq!(
+                rig.routing(&moderated, late).await,
+                RoutingState::NeedsHuman,
+                "{what}"
+            );
+            if after_update {
+                // The new limit of `passed`: the start plus the timeout.
+                assert_eq!(
+                    rig.routing(&moderated, passed).await,
+                    RoutingState::NeedsRouting
+                );
+                rig.at(start + timeout - 1, &moderated).await;
+                assert_eq!(
+                    rig.routing(&moderated, passed).await,
+                    RoutingState::NeedsRouting
+                );
+                rig.at(start + timeout, &moderated).await;
+                assert_eq!(
+                    rig.routing(&moderated, passed).await,
+                    RoutingState::NeedsHuman
+                );
+            }
+            rig.close().await;
+        }
+    }
+
+    /// Review of PR #545, P3-3 (mutation M6): during the hold, a gate item
+    /// of a room with no moderator is not set aside. It goes to the human at
+    /// its time limit, as with no hold.
+    #[tokio::test]
+    async fn a_room_with_no_moderator_does_not_set_items_aside_during_the_hold() {
+        let rig = Rig::new().await;
+        let room = rig.room("earlier").await;
+        let timeout = rig.timeout(&room).await;
+        let seq = rig.gated(&room, "impl", "review").await;
+        rig.drop_moderator(&room).await;
+        rig.hub.set_update_hold(true).await.unwrap();
+        rig.at(START + timeout, &room).await;
+        assert_eq!(rig.routing(&room, seq).await, RoutingState::NeedsHuman);
+        rig.close().await;
+    }
 }

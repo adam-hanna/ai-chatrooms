@@ -136,7 +136,7 @@ src/
 ### 4.2 Rules for the new modules
 
 - `hub/`, `supervisor/`, `drivers/`, `bus_mcp/`, `store/`, `worktree/`, `catalog/`, `export/` do not use `crate::remote`, `crate::background` or the crate `aichatrooms_remote`. `tests/architecture.rs` checks it. `remote/`, `src/remote/` and `src/background/` have no provider name. The crate `remote/` has no name of Tauri or of `ai_chatrooms` in its code, no such dependency, and the lint `unsafe_code = "forbid"`.
-- `remote/` never writes to the store and never calls the hub or the supervisor. It calls the bodies of the commands (`commands::<name>_with(&Core, …)`), as the window does. `app_info` gets such a body too. `tests/architecture.rs` refuses each path `crate::store`, `crate::hub` and `crate::supervisor` in `src/remote/`.
+- `remote/` never writes to the store and never calls the hub or the supervisor. It calls the bodies of the commands (`commands::<name>_with(&Core, …)`), as the window does. `app_info` gets such a body too. The hold on new work of the updater is not in these bodies: before the bodies of `compact_member`, `restart_member`, `edit_member`, `retry_member`, `start_fresh` and `set_moderator`, the bridge reads `UpdateHold` and refuses with the text of `HubError::AppUpdating`, as the Tauri command wrappers do (`docs/design-updater.md`, section 7.1). `tests/architecture.rs` refuses each path `crate::store`, `crate::hub` and `crate::supervisor` in `src/remote/`.
 - Remote access starts after the core is ready. A failure of remote access never fails the start of the core.
 - Each new process rule of `AGENTS.md` stays: this feature starts no program.
 
