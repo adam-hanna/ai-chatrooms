@@ -954,12 +954,14 @@ export function Wizard(props: WizardProps): JSX.Element {
     <div className={phone ? "wizard wizard-phone" : "wizard"}>
       <form
         noValidate
-        aria-labelledby={`${id}-title`}
+        aria-labelledby={phone ? undefined : `${id}-title`}
+        aria-label={phone ? "New room" : undefined}
         onSubmit={submit}
         onKeyDown={keyDown}
         onFocus={focusIn}
       >
-        <h1 id={`${id}-title`}>New room</h1>
+        {/* The phone: the page bar of the shell has the heading "New room". */}
+        {!phone && <h1 id={`${id}-title`}>New room</h1>}
         {phone && (
           <p className="wizard-step-count">
             Step {stepIndex + 1} of {PHONE_STEPS.length}: {PHONE_STEP_NAMES[step]}

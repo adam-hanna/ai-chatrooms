@@ -236,7 +236,15 @@ export function MembersPanel(
     onRestart: props.onRestart,
     onStopTurn: props.onStopTurn,
     onStartFresh: props.onStartFresh,
-    onOpenAgent: props.onOpenAgent,
+    // The phone: Transcript shows the view "Agents" of the room under the
+    // page of the card, so the card page closes first.
+    onOpenAgent:
+      phoneList && props.onOpenAgent !== undefined
+        ? (memberId: string) => {
+            host?.close(cardPageKey(memberId));
+            props.onOpenAgent?.(memberId);
+          }
+        : props.onOpenAgent,
     onOpenEdit: canEdit ? openEdit : undefined,
   };
 
