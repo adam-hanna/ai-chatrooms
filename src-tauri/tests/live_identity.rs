@@ -4471,6 +4471,18 @@ mod l1 {
                     .to_owned(),
             );
         }
+        // Review of PR #615 (verify round 2, P3-2): the raw output counts
+        // tool uses. A call that the CLI blocked before the bus counts there,
+        // so each one must also be a successful call on the bus.
+        let raw_calls = calls.by_subagent + calls.by_main;
+        if impl_calls < raw_calls {
+            faults.push(format!(
+                "impl made {impl_calls} successful members calls on the bus, fewer than the \
+                 {raw_calls} members calls in the raw output of the CLI ({} of a subagent, {} of \
+                 the main agent): a call did not reach the bus or failed",
+                calls.by_subagent, calls.by_main
+            ));
+        }
         if calls.by_main < 2 {
             faults.push(format!(
                 "the main agent of impl made {} members calls in the raw output of the CLI, of \
@@ -4633,6 +4645,33 @@ mod l1_dry {
         assert!(cap_of(Some(OsString::from("eight"))).is_err());
     }
 
+    /// The recording wrapper of the Claude processes of L1 runs `bash -p`:
+    /// it runs no `BASH_ENV` file, and the environment passes to the CLI
+    /// (review of PR #615, verify round 2, P3-3). The CLI here is `env`.
+    #[cfg(unix)]
+    #[test]
+    fn the_recording_wrapper_runs_no_bash_env_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let env_file = dir.path().join("env.sh");
+        std::fs::write(&env_file, "export ADDED_BY_BASH_ENV=1\n").unwrap();
+        let (script, record) =
+            super::live_common::recorder(dir.path(), std::path::Path::new("/usr/bin/env"));
+        let text = std::fs::read_to_string(&script).unwrap();
+        assert!(text.starts_with("#!/bin/bash -p\n"), "{text}");
+        let out = std::process::Command::new(&script)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("KEEP", "1")
+            .env("BASH_ENV", &env_file)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let printed = String::from_utf8(out.stdout).unwrap();
+        assert!(printed.lines().any(|line| line == "KEEP=1"), "{printed}");
+        assert!(!printed.contains("ADDED_BY_BASH_ENV"), "{printed}");
+        assert_eq!(std::fs::read_to_string(&record).unwrap(), printed);
+    }
+
     #[test]
     fn the_moderator_is_on_claude_until_the_replace() {
         assert_eq!(cli_at("impl", "replace"), "claude");
@@ -4783,6 +4822,8 @@ mod l1_dry {
         no_replace: bool,
         no_subagent: bool,
         few_calls: bool,
+        few_main: bool,
+        extra_main: bool,
     }
 
     /// The faults of the end checks of a run that the fake OS makes: a clean
@@ -4890,7 +4931,13 @@ mod l1_dry {
             turn_rows: plan(),
             calls: RecordCalls {
                 by_subagent: usize::from(!change.no_subagent),
-                by_main: 2,
+                by_main: if change.few_main {
+                    1
+                } else if change.extra_main {
+                    3
+                } else {
+                    2
+                },
                 records: 1,
             },
         });
@@ -4965,6 +5012,21 @@ mod l1_dry {
                 ..Change::default()
             },
             "impl made 1 successful members calls",
+        );
+        one(
+            Change {
+                few_main: true,
+                ..Change::default()
+            },
+            "the main agent of impl made 1 members calls",
+        );
+        // The raw output has 4 calls, the bus saw 3 successful ones.
+        one(
+            Change {
+                extra_main: true,
+                ..Change::default()
+            },
+            "fewer than the 4 members calls in the raw output",
         );
     }
 
