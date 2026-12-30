@@ -220,7 +220,18 @@ describe("the full text", () => {
     expect(box().querySelector(".agent-field-value")?.textContent).toBe("a  =  1");
   });
 
-  test("a very long block starts open, and Collapse and Expand hide and show it", async () => {
+  // #540: the limit of this one test is 20 s, not 5 s. Its work is small: a
+  // DOM of 25 elements, 13 ms in the file on macOS, of which 8.6 ms are its
+  // first click (the second click takes 0.9 ms). Most of the first click was
+  // the first `toLocaleString` of the worker (`sizeText`): `testSetup.ts`
+  // now starts it before the tests. On the Windows runner of CI the test
+  // took 472 to 720 ms in five runs that passed, 3.1 s in one, and 6.4 s in
+  // the run that failed, while each other test of this file stayed below
+  // 300 ms. That start is the probable cause on Windows, not a proven one,
+  // so the limit stays until a CI run on Windows shows the new time.
+  test("a very long block starts open, and Collapse and Expand hide and show it", {
+    timeout: 20_000,
+  }, async () => {
     const long = "line\n".repeat(LONG_LINES + 1);
     await open([
       turn("t1", {
@@ -375,6 +386,43 @@ describe("the live follow", () => {
     await addRows(core, [textRow(2, "Now I write."), call(3)]);
     expect(box().querySelector(".agent-message-live")).toBeNull();
     expect(unitKeys()).toEqual(["t1/head", "t1/0", "t1/1", "t1/2", "t1/3"]);
+  });
+
+  test("#515: a lost live text says so in words until the part comes whole", async () => {
+    const { core } = await open([running([call(0)])]);
+    await writes(core, "one ");
+    // The full lane of the core dropped "two ": a mark with no text comes.
+    await settle(() =>
+      core.emit({
+        name: "member://activity",
+        payload: activity(MEMBER_ID, "text", { turnId: "t1", text: null, lost: 1 }),
+      }),
+    );
+    await writes(core, "three");
+    const live = () => box().querySelector(".agent-message-live");
+    expect(live()?.textContent).toContain(TEXTS.liveGap);
+    await settle(() => core.answer("readTranscript", [running([call(0)])]));
+    await settle(() => core.answer("readTurn", running([call(0)])));
+    expect(core.openPartAsks).toEqual([MEMBER_ID, MEMBER_ID]);
+    await settle(() =>
+      core.emit({
+        name: "member://activity",
+        payload: activity(MEMBER_ID, "text", { turnId: "t1", text: "one two three", whole: true }),
+      }),
+    );
+    expect(live()?.textContent).toBe("impl is writingone two three");
+  });
+
+  test("#515: a lost start of a thinking summary shows the words with no text yet", async () => {
+    const { core } = await open([running([call(0)])]);
+    await settle(() =>
+      core.emit({
+        name: "member://activity",
+        payload: activity(MEMBER_ID, "thinking", { turnId: "t1", text: null, lost: 1 }),
+      }),
+    );
+    const live = box().querySelector(".agent-thinking-live");
+    expect(live?.textContent).toContain(TEXTS.liveGap);
   });
 
   test("a text activity with 50 turns loaded parses no row again", async () => {

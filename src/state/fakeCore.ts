@@ -46,48 +46,27 @@ import type { UpdateStatus } from "../bindings/UpdateStatus";
 import type { WorktreeStatus } from "../bindings/WorktreeStatus";
 import type { CoreEvent } from "../core/events";
 import { DEFAULT_ROOM_SETTINGS } from "../features/roomSettings/limits";
+import {
+  AGENT_DEFAULTS,
+  DATA_INFO,
+  NOTIFICATION_SETTINGS,
+  PROVIDER_SETTINGS,
+  UPDATE_STATUS,
+} from "../phone/dev/fakeData";
 import type { CoreApi } from "./controller";
 import { type Deferred, deferred } from "./testing";
 
-export const INFO: AppInfo = { name: "Test App", version: "1.2.3", schemaVersion: 2 };
-
-/** The defaults for new agents that `get_agent_defaults` gives until a test calls `manual`. */
-export const AGENT_DEFAULTS: AgentDefaults = {
-  permissionPreset: "edit_worktree",
-  workerPolicy: "compact",
-  moderatorPolicy: "restart",
-  compactThreshold: 75,
-  worktree: true,
-  roles: {},
-};
-
-/** The M4 settings values that the getters give until a test calls `manual`. */
-export const PROVIDER_SETTINGS: ProviderSettings = { apiKeyFallback: {} };
-export const NOTIFICATION_SETTINGS: NotificationSettings = {
-  approval: true,
-  agentError: true,
-  guardrail: true,
-  quiet: false,
-  apiKeyRoute: true,
-};
-export const DATA_INFO: DataInfo = {
-  databasePath: "/data/aichatrooms.sqlite",
-  logDir: "/data/logs",
-  databaseBytes: 4096,
-  copies: [],
-  copiesError: null,
-};
-/** The updater of a build with no public key (docs/design-updater.md, section 3). */
-export const UPDATE_STATUS: UpdateStatus = {
-  currentVersion: "1.2.3",
-  configured: false,
-  autoCheck: true,
-  lastCheck: null,
-  offer: null,
-  phase: { kind: "idle" },
-  error: null,
-  lastInstall: null,
-};
+// The values are in `src/phone/dev/fakeData.ts`, so that the phone build in a
+// browser (`pnpm dev:phone`) uses the same values. The desktop build has none
+// of them.
+export {
+  AGENT_DEFAULTS,
+  DATA_INFO,
+  INFO,
+  NOTIFICATION_SETTINGS,
+  PROVIDER_SETTINGS,
+  UPDATE_STATUS,
+} from "../phone/dev/fakeData";
 
 type Calls = {
   appInfo: [];

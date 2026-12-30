@@ -1649,8 +1649,15 @@ impl Actor {
             Effect::MeasureCompaction(after) => context::measure(self, after).await,
             Effect::ResetSeen => context::reset_seen(self).await,
             Effect::EndSessionWithNote { vendor, note } => {
-                self.forget_owed_mark(&vendor);
                 let result = self.end_session_with_note(&vendor, &note).await;
+                // The owed mark of this session ends with its row. A failed
+                // write ends nothing: the machine keeps the session (section
+                // 8.6), so its row still gets the mark when its `OpenSession`
+                // succeeds (issue #547). Else the row stays not ready, and the
+                // next start sends the handoff note again.
+                if result.is_ok() {
+                    self.forget_owed_mark(&vendor);
+                }
                 self.ready.push_back(Input::HandoffEnded(result));
             }
             Effect::PromptHandoff(input) => {
@@ -2817,6 +2824,7 @@ impl Actor {
             stop: activity.stop,
             whole: activity.whole,
             skipped: activity.skipped,
+            lost: None,
         }));
     }
 
@@ -3783,6 +3791,68 @@ pub(crate) mod tests {
             actor.ready.pop_front(),
             Some(Input::HandoffEnded(Err(StoreError::NotFound(_))))
         ));
+    }
+
+    /// Issue #547: an `EndSessionWithNote` that finds no open row (the
+    /// `OpenSession` of the session waits for its retry) writes nothing and
+    /// keeps the owed mark. The machine keeps the session, so its row opens
+    /// ready, and the next start sends no handoff note again.
+    #[tokio::test]
+    async fn a_failed_end_with_a_note_keeps_the_owed_mark() {
+        let (_dir, _hub, mut actor, _fake) = test_actor().await;
+        let mut writer = actor.ctx.store.take_hub_writer().unwrap();
+        writer
+            .create_room(&actor.room, std::slice::from_ref(&actor.member))
+            .await
+            .unwrap();
+        let v1 = SessionId::from("v1");
+        actor
+            .perform(Effect::MarkReady { vendor: v1.clone() })
+            .await;
+        actor
+            .perform(Effect::EndSessionWithNote {
+                vendor: v1.clone(),
+                note: "the note".to_owned(),
+            })
+            .await;
+        assert!(matches!(
+            actor.ready.pop_front(),
+            Some(Input::HandoffEnded(Err(StoreError::NotFound(_))))
+        ));
+        assert!(actor.ready_owed.contains(&v1));
+        actor
+            .perform(Effect::OpenSession {
+                vendor: v1.clone(),
+                route: Route::Subscription,
+                origin: SessionOrigin::Restarted,
+            })
+            .await;
+        assert!(actor.ready_owed.is_empty());
+        let facts = actor
+            .supervisor_store
+            .start_facts(&actor.member.id)
+            .await
+            .unwrap();
+        assert!(facts.open_session.unwrap().ready);
+        // Now the row is open: the write succeeds and ends the row.
+        actor
+            .perform(Effect::EndSessionWithNote {
+                vendor: v1.clone(),
+                note: "the note".to_owned(),
+            })
+            .await;
+        assert!(matches!(
+            actor.ready.pop_front(),
+            Some(Input::HandoffEnded(Ok(())))
+        ));
+        assert!(actor.session_row.is_none());
+        let facts = actor
+            .supervisor_store
+            .start_facts(&actor.member.id)
+            .await
+            .unwrap();
+        assert!(facts.open_session.is_none());
+        assert_eq!(facts.handoff_note.as_deref(), Some("the note"));
     }
 
     /// Issue #306: `EndSession` ends only the open row of its vendor ID. A

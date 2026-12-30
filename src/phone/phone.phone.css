@@ -1,0 +1,19 @@
+/*
+ * The base rules of the narrow layout (docs/design-phone.md, section 14.1).
+ * Each rule starts with [data-form="phone"], never with a width
+ * (phoneCss.test.ts). The layout of each screen comes with issues 3.2 and 3.3.
+ */
+
+/* The page respects the safe areas, and never scrolls to the side. */
+[data-form="phone"] body {
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
+    env(safe-area-inset-left);
+  overflow-x: hidden;
+}
+
+/* A text field has a font of at least 16 px, or iOS zooms in. */
+[data-form="phone"] input,
+[data-form="phone"] select,
+[data-form="phone"] textarea {
+  font-size: max(16px, 1em);
+}

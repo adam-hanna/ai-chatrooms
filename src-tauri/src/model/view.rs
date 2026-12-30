@@ -771,6 +771,15 @@ pub struct ActivityEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(test, ts(optional, type = "number"))]
     pub skipped: Option<u32>,
+    /// #515: the activity lane of the core was full, and it dropped this
+    /// many activity events of the member here. This event takes the place
+    /// of the last one of them: it has its kind, its turn and its other
+    /// fields, but no `text` and no `whole`. A reader that shows live text
+    /// asks for the open part again (`docs/design-agent-view.md`, section
+    /// 4.2). Only the event sink sets it. Absent: no event was dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional, type = "number"))]
+    pub lost: Option<u32>,
 }
 
 /// #493: the most bytes of the text of an activity with `whole`. The view

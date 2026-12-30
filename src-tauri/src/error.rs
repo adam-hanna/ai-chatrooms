@@ -203,7 +203,9 @@ impl From<HubError> for CommandError {
             | HubError::ControlSelf
             | HubError::ControlUnavailable { .. }
             | HubError::ControlLimit { .. }
-            | HubError::RoomControlLimit => Self::new(ErrorKind::Invalid, message),
+            | HubError::RoomControlLimit
+            // The updater (`docs/design-updater.md`, section 7.1).
+            | HubError::AppUpdating => Self::new(ErrorKind::Invalid, message),
             HubError::NotImplemented(_) => Self::new(ErrorKind::Internal, message),
             HubError::Changed => Self::new(ErrorKind::Conflict, message),
         }
@@ -274,6 +276,7 @@ mod tests {
             (HubError::RoomControlLimit, ErrorKind::Invalid),
             // Issue #500 (`docs/design-phone.md`, section 11.2).
             (HubError::Changed, ErrorKind::Conflict),
+            (HubError::AppUpdating, ErrorKind::Invalid),
             (
                 HubError::NotImplemented("moderator_control"),
                 ErrorKind::Internal,

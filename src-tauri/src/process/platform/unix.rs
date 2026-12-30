@@ -1485,36 +1485,477 @@ pub fn exit_signal_pipe() -> std::io::Result<std::fs::File> {
 
 /// The updater (`docs/design-updater.md`, section 6): `Ok(true)` when the
 /// user can write `path` (`access(W_OK)`), `Ok(false)` when the system
-/// refuses it. Issue U3 builds it.
+/// refuses it (`EACCES` or `EPERM`). The call changes nothing.
 ///
 /// # Errors
 ///
-/// Returns another error of the system call. Until issue U3: an error of
-/// the kind `Unsupported`.
+/// An error of the kind `ReadOnlyFilesystem` when `path` is on a read-only
+/// volume (`EROFS`: a mounted disk image, a translocated app). Another error
+/// of the system call, for example `NotFound`.
+#[allow(unsafe_code)]
 pub fn can_write(path: &std::path::Path) -> std::io::Result<bool> {
-    let _ = path;
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "not implemented: can_write",
-    ))
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "the path has a NUL byte")
+    })?;
+    // SAFETY: `name` is a C string that lives until the call returns, and
+    // `access` only reads it.
+    if unsafe { libc::access(name.as_ptr(), libc::W_OK) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EACCES | libc::EPERM) => Ok(false),
+        _ => Err(error),
+    }
 }
+
+/// The updater (`docs/design-updater.md`, section 6, "Other accounts"): why
+/// an account other than the user of the core (and root) can change the
+/// entry `path` or put another entry at its name, or `None`. `path` is the
+/// entry that the update replaces or that the restart starts: the program
+/// in a macOS bundle, or the AppImage. The call reads the facts of the entry
+/// and of each folder above it (`lstat`, `statfs`, the access lists) and
+/// gives them to [`part_reason`], which holds the rules.
+///
+/// The call changes nothing. Not checked: another account with the private
+/// group of the user as its primary group, and macOS access control lists.
+///
+/// # Errors
+///
+/// `InvalidInput` for a path that is not absolute or that has `..`. The
+/// error of `lstat` or `statfs` for a part of the path.
+#[allow(unsafe_code)]
+pub fn others_can_change(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the path must be absolute, with no `..`",
+        ));
+    }
+    // SAFETY: `geteuid` has no precondition and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let account = Account {
+        me,
+        private_group: user_private_group(me),
+        mac: cfg!(target_os = "macos"),
+    };
+    for (depth, part) in path.ancestors().enumerate() {
+        let meta = std::fs::symlink_metadata(part)?;
+        let link = meta.file_type().is_symlink();
+        let facts = PartFacts {
+            depth,
+            link,
+            dir: meta.is_dir(),
+            owner: meta.uid(),
+            group: meta.gid(),
+            mode: meta.mode(),
+            // A link is refused before these facts count.
+            volume_keeps_owners: link || volume_keeps_owners(part)?,
+            access_list: !link && has_list(part, ListKind::Access),
+            default_list: !link && depth == 1 && has_list(part, ListKind::Default),
+        };
+        if let Some(reason) = part_reason(&facts, &account) {
+            return Ok(Some(format!("{}: {reason}", part.display())));
+        }
+    }
+    Ok(None)
+}
+
+/// The facts of one part of a path for [`part_reason`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PartFacts {
+    /// 0 for the entry, 1 for its folder, and so on.
+    depth: usize,
+    link: bool,
+    dir: bool,
+    owner: u32,
+    group: u32,
+    /// The mode bits of `lstat`.
+    mode: u32,
+    /// The volume keeps true owners ([`volume_keeps_owners`]).
+    volume_keeps_owners: bool,
+    /// A POSIX access control list (Linux).
+    access_list: bool,
+    /// A default access control list on the folder of the entry (Linux).
+    default_list: bool,
+}
+
+/// The account of the core for [`part_reason`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Account {
+    me: u32,
+    /// The private group of the user ([`user_private_group`]).
+    private_group: Option<u32>,
+    /// The rules of macOS: the group `admin` of a folder of root.
+    mac: bool,
+}
+
+/// The group `admin` of macOS. A test checks it against the group database.
+const MACOS_ADMIN_GROUP: u32 = 80;
+
+/// The rules of `others_can_change` for one part of the path, from its facts
+/// alone (no system call), so that a test gives each branch:
+///
+/// - No link: a link is a reason (the plugin and the restart use the name).
+/// - The volume keeps true owners. A macOS volume with "Ignore ownership" or
+///   a volume that is not local, and on Linux each file system that is not
+///   in the list of [`linux_type_keeps_owners`], show owners that prove
+///   nothing.
+/// - The entry belongs to the user. Each folder belongs to the user or to
+///   root.
+/// - No write for each account (`o+w`). A folder two or more levels above
+///   the entry may have it with the sticky bit: then other accounts cannot
+///   rename or remove the folder below, which belongs to the user or root.
+///   The folder of the entry never: the AppImage install frees the name for
+///   a moment, and a sticky folder lets each account make a new entry.
+/// - No write for the group (`g+w`), with the same sticky exception, unless
+///   the group has only the user (a private group of the user) or, on macOS,
+///   the group `admin` of a folder of root, such as `/Applications`: its
+///   members can act as root. With a Linux access control list, `g+w` is
+///   always a reason: the group bits are then the mask of the list.
+/// - The folder of the entry has no default access control list: the plugin
+///   writes the new AppImage as a new file there, and the new file would
+///   take that list.
+fn part_reason(part: &PartFacts, account: &Account) -> Option<String> {
+    if part.link {
+        return Some("a link".to_owned());
+    }
+    if !part.volume_keeps_owners {
+        return Some("a volume that does not keep the owners of its files".to_owned());
+    }
+    if !(part.owner == account.me || (part.depth > 0 && part.owner == 0)) {
+        return Some(format!("it belongs to the account {}", part.owner));
+    }
+    let sticky = part.depth >= 2 && part.dir && part.mode & 0o1000 != 0;
+    if part.mode & 0o002 != 0 && !sticky {
+        return Some("each account can write it".to_owned());
+    }
+    if part.mode & 0o020 != 0 && !sticky {
+        let admin = account.mac && part.group == MACOS_ADMIN_GROUP && part.owner == 0;
+        let private = account.private_group == Some(part.group);
+        if !(admin || private) || part.access_list {
+            return Some(format!("the group {} can write it", part.group));
+        }
+    }
+    if part.default_list {
+        return Some("it has a default access control list".to_owned());
+    }
+    None
+}
+
+/// `true` when the volume of `path` keeps true owners (the rule of
+/// [`part_reason`]).
+#[allow(unsafe_code)]
+fn volume_keeps_owners(path: &std::path::Path) -> std::io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "the path has a NUL byte")
+    })?;
+    // SAFETY: a `statfs` of zeros is a valid value of plain numbers.
+    let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `name` ends with a NUL, and `stats` is a valid place for the
+    // answer.
+    if unsafe { libc::statfs(name.as_ptr(), &raw mut stats) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(mac_flags_keep_owners(stats.f_flags))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Ok(linux_type_keeps_owners(i128::from(stats.f_type)))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = stats;
+        Ok(false)
+    }
+}
+
+/// macOS: a local volume without "Ignore ownership on this volume". An
+/// external disk often has that setting, and then each account sees itself
+/// as the owner of each file. A network volume shows modes that do not tell
+/// who can change the files on the server.
+#[cfg(target_os = "macos")]
+fn mac_flags_keep_owners(flags: u32) -> bool {
+    let local = libc::MNT_LOCAL.cast_unsigned();
+    let ignore = libc::MNT_IGNORE_OWNERSHIP.cast_unsigned();
+    flags & local != 0 && flags & ignore == 0
+}
+
+/// Linux: only the local file systems that keep owners and modes. Each
+/// other type is refused, also FAT, exFAT, NTFS through FUSE, NFS, SMB and
+/// ZFS (the `libc` crate has no constant for it): a refusal that is not
+/// needed is better than a gap.
+#[cfg(target_os = "linux")]
+fn linux_type_keeps_owners(kind: i128) -> bool {
+    [
+        libc::EXT4_SUPER_MAGIC, // also ext2 and ext3
+        libc::BTRFS_SUPER_MAGIC,
+        libc::XFS_SUPER_MAGIC,
+        libc::F2FS_SUPER_MAGIC,
+        libc::BCACHEFS_SUPER_MAGIC,
+        libc::REISERFS_SUPER_MAGIC,
+        libc::NILFS_SUPER_MAGIC,
+        libc::TMPFS_MAGIC,
+        libc::OVERLAYFS_SUPER_MAGIC,
+        libc::ECRYPTFS_SUPER_MAGIC,
+    ]
+    .into_iter()
+    .any(|known| i128::from(known) == kind)
+}
+
+/// The private group of the account `me`: its primary group, when the group
+/// has the name of the account and lists no other member. `None` when the
+/// system does not tell it.
+#[allow(unsafe_code)]
+fn user_private_group(me: libc::uid_t) -> Option<libc::gid_t> {
+    let mut buffer = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: a `passwd` of zeros is a valid value: null pointers and zero
+    // numbers.
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: each pointer is valid for the call, and the buffer has
+    // `buffer.len()` bytes.
+    let code = unsafe {
+        libc::getpwuid_r(
+            me,
+            &raw mut entry,
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &raw mut found,
+        )
+    };
+    if code != 0 || found.is_null() || entry.pw_name.is_null() {
+        return None;
+    }
+    // SAFETY: `pw_name` is a C string in `buffer`, which lives here.
+    let name = unsafe { std::ffi::CStr::from_ptr(entry.pw_name) }
+        .to_bytes()
+        .to_vec();
+    let gid = entry.pw_gid;
+    let mut group_buffer = vec![0 as libc::c_char; 64 * 1024];
+    // SAFETY: as for `passwd`.
+    let mut group: libc::group = unsafe { std::mem::zeroed() };
+    let mut group_found: *mut libc::group = std::ptr::null_mut();
+    // SAFETY: as for `getpwuid_r`.
+    let code = unsafe {
+        libc::getgrgid_r(
+            gid,
+            &raw mut group,
+            group_buffer.as_mut_ptr(),
+            group_buffer.len(),
+            &raw mut group_found,
+        )
+    };
+    if code != 0 || group_found.is_null() || group.gr_name.is_null() {
+        return None;
+    }
+    // SAFETY: `gr_name` is a C string in `group_buffer`.
+    if unsafe { std::ffi::CStr::from_ptr(group.gr_name) }.to_bytes() != name.as_slice() {
+        return None;
+    }
+    if !group.gr_mem.is_null() {
+        let mut index = 0;
+        loop {
+            // SAFETY: `gr_mem` is an array of C strings that ends with a
+            // null pointer, in `group_buffer`.
+            let member = unsafe { *group.gr_mem.add(index) };
+            if member.is_null() {
+                break;
+            }
+            // SAFETY: as above.
+            if unsafe { std::ffi::CStr::from_ptr(member) }.to_bytes() != name.as_slice() {
+                return None;
+            }
+            index += 1;
+        }
+    }
+    Some(gid)
+}
+
+/// The two POSIX access control lists of Linux.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListKind {
+    /// The list of the file or folder itself.
+    Access,
+    /// The list that a new file in the folder takes.
+    Default,
+}
+
+/// `true` when `path` has the access control list `kind` (Linux), also when
+/// the system cannot tell. Each other system: `false`.
+#[allow(unsafe_code)]
+fn has_list(path: &std::path::Path, kind: ListKind) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return true;
+        };
+        let attribute = match kind {
+            ListKind::Access => c"system.posix_acl_access",
+            ListKind::Default => c"system.posix_acl_default",
+        };
+        // SAFETY: both strings end with a NUL and live until the call
+        // returns. A null buffer with size 0 asks only for the size.
+        let size =
+            unsafe { libc::lgetxattr(name.as_ptr(), attribute.as_ptr(), std::ptr::null_mut(), 0) };
+        if size >= 0 {
+            return true;
+        }
+        let error = std::io::Error::last_os_error();
+        // No list (`ENODATA`), or a file system with no lists.
+        !matches!(error.raw_os_error(), Some(libc::ENODATA | libc::ENOTSUP))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, kind);
+        false
+    }
+}
+
+/// The most descriptors that [`start_detached`] marks close-on-exec one by
+/// one. The soft limit of open files can be "unlimited"; a loop to such a
+/// limit would not end.
+const MOST_DESCRIPTORS_TO_MARK: u64 = 1 << 20;
 
 /// The updater (`docs/design-updater.md`, sections 6.3 and 6.4): starts the
 /// new AppImage at `path` after the core stopped. The process outlives the
-/// core (owner decision D9): it has no record and no watchdog entry. It gets
-/// [`environment_for_programs`](super::environment_for_programs), and each
-/// descriptor from 3 up is close-on-exec. Issue U3 builds it.
+/// core (owner decision D9): it has no record and no watchdog entry, and it
+/// leads a new session. It gets
+/// [`environment_for_programs`](super::environment_for_programs) and no
+/// other variable, the start folder of
+/// [`own_package_start_dir`](super::own_package_start_dir), no standard
+/// stream, and each descriptor from 3 up is close-on-exec. A thread waits
+/// for its end, so that a core that still runs leaves no zombie.
+///
+/// The call first checks `path` with [`others_can_change`], the rule of the
+/// place (section 6): it starts only a file that no other account can
+/// change.
 ///
 /// # Errors
 ///
-/// Returns the error of the start. Until issue U3: an error of the kind
-/// `Unsupported`.
+/// `InvalidInput` for a path that is not absolute; `PermissionDenied` when
+/// another account can change the file; else the error of the start.
 pub fn start_app_image(path: &std::path::Path) -> std::io::Result<()> {
-    let _ = path;
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "not implemented: start_app_image",
-    ))
+    if let Some(reason) = others_can_change(path)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("the app does not start the AppImage: {reason}"),
+        ));
+    }
+    let env = super::environment_for_programs();
+    let dir = super::own_package_start_dir();
+    let mut child = start_detached(path, &env, dir.as_deref())?;
+    let reaper = std::thread::Builder::new()
+        .name("app-image-reaper".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    if let Err(error) = reaper {
+        tracing::warn!(%error, "no thread waits for the new AppImage");
+    }
+    Ok(())
+}
+
+/// Starts `path` with exactly the variables `env`, in `dir` when it is
+/// given, in a new session, with no standard stream and each descriptor from
+/// 3 up close-on-exec. The core of [`start_app_image`]; the tests give their
+/// own `env`.
+#[allow(unsafe_code)]
+fn start_detached(
+    path: &std::path::Path,
+    env: &BTreeMap<OsString, OsString>,
+    dir: Option<&std::path::Path>,
+) -> std::io::Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+    if !path.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the path of the AppImage is not absolute",
+        ));
+    }
+    let mut command = std::process::Command::new(path);
+    command
+        .env_clear()
+        .envs(env)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    // Read the limit before the fork: the closure must call only
+    // async-signal-safe functions.
+    let last = open_file_soft_limit().min(MOST_DESCRIPTORS_TO_MARK);
+    // SAFETY: the closure runs in the child between `fork` and `exec`. It
+    // calls only `setsid`, `fcntl` and the system call `close_range`, which
+    // are async-signal-safe, and allocates nothing.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            mark_close_on_exec_from_3(last);
+            Ok(())
+        });
+    }
+    command.spawn()
+}
+
+/// The soft limit of open files of this process, or
+/// [`MOST_DESCRIPTORS_TO_MARK`] when the call fails.
+#[allow(unsafe_code)]
+fn open_file_soft_limit() -> u64 {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid `rlimit` for the call to write.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
+        return MOST_DESCRIPTORS_TO_MARK;
+    }
+    limit.rlim_cur
+}
+
+/// Sets close-on-exec on each open descriptor from 3 to `last` (not
+/// included). Linux first tries one system call for all of them. Only
+/// async-signal-safe calls: it runs between `fork` and `exec`.
+#[allow(unsafe_code)]
+fn mark_close_on_exec_from_3(last: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `close_range` with `CLOSE_RANGE_CLOEXEC` closes nothing; it
+        // only sets the flag. A kernel before 5.11 answers an error, and the
+        // loop below then does the work.
+        let done = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                3_u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if done == 0 {
+            return;
+        }
+    }
+    let last = libc::c_int::try_from(last).unwrap_or(libc::c_int::MAX);
+    for fd in 3..last {
+        // SAFETY: `fcntl` on a descriptor number. A number that is not open
+        // gives `EBADF` and changes nothing.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2055,5 +2496,564 @@ mod tests {
 
         assert!(signal_group(&root, root.pid, Signal::Kill));
         child.wait().await.unwrap();
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn can_write_tells_a_refusal_from_a_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(can_write(dir.path()).unwrap());
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(can_write(&file).unwrap());
+        let missing = can_write(&dir.path().join("missing")).unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+
+        // A folder with no write bit. The user root may write each folder,
+        // so the check of the refusal needs another user.
+        let closed = dir.path().join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        set_mode(&closed, 0o555).unwrap();
+        set_mode(&file, 0o444).unwrap();
+        // SAFETY: `geteuid` has no precondition.
+        let root = unsafe { libc::geteuid() } == 0;
+        if !root {
+            assert!(!can_write(&closed).unwrap());
+            assert!(!can_write(&file).unwrap());
+        }
+        // The check changed nothing.
+        assert_eq!(mode_of(&closed).unwrap() & 0o777, 0o555);
+        assert_eq!(std::fs::read(&file).unwrap(), b"x");
+        set_mode(&closed, 0o755).unwrap();
+    }
+
+    /// The lines of the file at `path`, when the stand-in wrote it.
+    fn wait_for_file(path: &std::path::Path) -> String {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                return text;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the stand-in wrote no {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A stand-in AppImage: a script that writes its variables to `env.txt`
+    /// and then `open` or `closed` for the descriptor `fd` to `fd.txt`, in
+    /// `out`.
+    fn stand_in_app_image(out: &std::path::Path, fd: libc::c_int) -> std::path::PathBuf {
+        let script = out.join("New.AppImage");
+        let env = out.join("env.txt");
+        let result = out.join("fd.txt");
+        let partial = out.join("fd.partial");
+        let text = format!(
+            "#!/bin/sh\nenv > '{env}'\nif [ -e /dev/fd/{fd} ]; then echo open; else echo closed; fi > '{partial}'\nmv '{partial}' '{result}'\n",
+            env = env.display(),
+            partial = partial.display(),
+            result = result.display(),
+        );
+        std::fs::write(&script, text).unwrap();
+        set_mode(&script, 0o755).unwrap();
+        script
+    }
+
+    /// Issue U3, acceptance: the new AppImage gets no variable of the image
+    /// and no descriptor from 3 up (`docs/design-updater.md`, section 6.3).
+    #[test]
+    #[allow(unsafe_code)]
+    fn start_app_image_gives_no_variable_of_the_image_and_no_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        // A descriptor with no close-on-exec, as a runtime of an image can
+        // leave one. 200 is above the descriptors that a shell uses for its
+        // script and below the soft limit of each system (256 on macOS).
+        let held = std::fs::File::open(dir.path()).unwrap();
+        // SAFETY: `fcntl` with `F_DUPFD` on an open descriptor. The new
+        // descriptor has no close-on-exec; `OwnedFd` closes it at the end.
+        let leaked = unsafe {
+            let raw = libc::fcntl(held.as_raw_fd(), libc::F_DUPFD, 200);
+            assert!(raw >= 200, "{}", std::io::Error::last_os_error());
+            OwnedFd::from_raw_fd(raw)
+        };
+        let fd = leaked.as_raw_fd();
+
+        // The control: a plain start gives the descriptor to the child, so
+        // the stand-in can see it.
+        let control = dir.path().join("control");
+        std::fs::create_dir(&control).unwrap();
+        let script = stand_in_app_image(&control, fd);
+        let status = std::process::Command::new(&script).status().unwrap();
+        assert!(status.success());
+        assert_eq!(wait_for_file(&control.join("fd.txt")).trim(), "open");
+
+        // The environment of an app in an AppImage, and the changes that
+        // `environment_for_programs` makes for it.
+        let image = dir.path().join(".mount_AiChat");
+        std::fs::create_dir_all(image.join("usr/bin")).unwrap();
+        let exe = image.join("usr/bin/ai-chatrooms");
+        let image_text = image.display().to_string();
+        let vars: BTreeMap<OsString, OsString> = [
+            ("APPDIR", image_text.clone()),
+            ("APPIMAGE", "/home/user/AI-Chatrooms.AppImage".to_owned()),
+            ("ARGV0", "AI-Chatrooms.AppImage".to_owned()),
+            ("PATH", format!("{image_text}/usr/bin:/usr/bin:/bin")),
+            ("LD_LIBRARY_PATH", format!("{image_text}/usr/lib")),
+            ("KEEP_ME", "yes".to_owned()),
+        ]
+        .into_iter()
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+        .collect();
+        let env =
+            super::super::environment_with_changes(vars.clone(), package_env_changes(&vars, &exe));
+
+        let started = dir.path().join("started");
+        std::fs::create_dir(&started).unwrap();
+        let script = stand_in_app_image(&started, fd);
+        let mut child = start_detached(&script, &env, Some(dir.path())).unwrap();
+        let fd_state = wait_for_file(&started.join("fd.txt"));
+        assert!(child.wait().unwrap().success());
+        assert_eq!(
+            fd_state.trim(),
+            "closed",
+            "the descriptor {fd} reached the new app"
+        );
+
+        let seen = std::fs::read_to_string(started.join("env.txt")).unwrap();
+        let names: Vec<&str> = seen
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+            .collect();
+        for name in ["APPDIR", "APPIMAGE", "ARGV0", "LD_LIBRARY_PATH"] {
+            assert!(!names.contains(&name), "{name} reached the new app: {seen}");
+        }
+        assert!(seen.lines().any(|line| line == "KEEP_ME=yes"), "{seen}");
+        assert!(
+            seen.lines().any(|line| line == "PATH=/usr/bin:/bin"),
+            "{seen}"
+        );
+        assert!(!seen.contains(".mount_AiChat"), "{seen}");
+        // Only the variables of `env`: none of the test process.
+        if std::env::var_os("CARGO_MANIFEST_DIR").is_some() {
+            assert!(!names.contains(&"CARGO_MANIFEST_DIR"), "{seen}");
+        }
+        drop(leaked);
+    }
+
+    /// A new temporary folder and its path with no link (on macOS the
+    /// temporary folder is below the link `/var`).
+    fn real_temp_dir() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap();
+        (dir, real)
+    }
+
+    #[test]
+    fn start_app_image_refuses_a_relative_path_and_starts_an_absolute_one() {
+        let error = start_app_image(std::path::Path::new("New.AppImage")).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+
+        let (_dir, real) = real_temp_dir();
+        let script = stand_in_app_image(&real, 200);
+        start_app_image(&script).unwrap();
+        // The reaper thread waits for the end of the stand-in.
+        assert!(!wait_for_file(&real.join("fd.txt")).is_empty());
+    }
+
+    /// Review of PR #542, P1-2: the restart starts only a file that the
+    /// rule of the place covers.
+    #[test]
+    fn start_app_image_refuses_a_file_that_other_accounts_can_change() {
+        let (_dir, real) = real_temp_dir();
+        let shared = real.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let script = stand_in_app_image(&shared, 200);
+        set_mode(&shared, 0o777).unwrap();
+        let error = start_app_image(&script).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            error.to_string().contains("each account can write"),
+            "{error}"
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!shared.join("fd.txt").exists(), "the stand-in started");
+        set_mode(&shared, 0o755).unwrap();
+    }
+
+    /// Review of PR #542, P1-2: each rule of `others_can_change`.
+    #[test]
+    #[allow(unsafe_code)]
+    fn others_can_change_follows_each_rule() {
+        use std::os::unix::fs::MetadataExt;
+        let (_dir, real) = real_temp_dir();
+        // real (0700) / top / folder / file
+        let top = real.join("top");
+        let folder = top.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        set_mode(&top, 0o755).unwrap();
+        set_mode(&folder, 0o755).unwrap();
+        let file = folder.join("AI-Chatrooms.AppImage");
+        std::fs::write(&file, b"image").unwrap();
+        set_mode(&file, 0o755).unwrap();
+        let reason = |path: &std::path::Path| others_can_change(path).unwrap();
+
+        // A private place.
+        assert_eq!(reason(&file), None);
+
+        // Each account can write the file, or its folder.
+        set_mode(&file, 0o757).unwrap();
+        assert!(reason(&file).unwrap().contains("each account can write"));
+        set_mode(&file, 0o755).unwrap();
+        set_mode(&folder, 0o777).unwrap();
+        assert!(reason(&file).unwrap().contains("each account can write"));
+        // The sticky bit does not help on the folder of the entry.
+        set_mode(&folder, 0o1777).unwrap();
+        assert!(reason(&file).unwrap().contains("each account can write"));
+        set_mode(&folder, 0o755).unwrap();
+        // Two levels up, a sticky folder (such as /tmp) is permitted, and
+        // a folder with no sticky bit is not.
+        set_mode(&top, 0o1777).unwrap();
+        assert_eq!(reason(&file), None);
+        set_mode(&top, 0o777).unwrap();
+        assert!(reason(&file).unwrap().contains("each account can write"));
+        set_mode(&top, 0o755).unwrap();
+
+        // The group: permitted only for a private group of the user.
+        set_mode(&folder, 0o775).unwrap();
+        // SAFETY: `geteuid` has no precondition.
+        let me = unsafe { libc::geteuid() };
+        let gid = std::fs::metadata(&folder).unwrap().gid();
+        let private = user_private_group(me) == Some(gid) && !has_list(&folder, ListKind::Access);
+        assert_eq!(reason(&file).is_none(), private, "{:?}", reason(&file));
+        set_mode(&folder, 0o755).unwrap();
+
+        // A link: the entry itself, or a folder above it.
+        let link = folder.join("Link.AppImage");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(reason(&link).unwrap().contains("a link"));
+        let folder_link = real.join("folder-link");
+        std::os::unix::fs::symlink(&folder, &folder_link).unwrap();
+        assert!(
+            reason(&folder_link.join("AI-Chatrooms.AppImage"))
+                .unwrap()
+                .contains("a link")
+        );
+
+        // An entry of another account (root).
+        if me != 0 {
+            let other = std::path::Path::new("/usr/bin/env");
+            let shown = reason(other).unwrap();
+            assert!(shown.contains("belongs to the account 0"), "{shown}");
+        }
+
+        // A relative path, a path with `..`, a missing entry.
+        for bad in ["AI-Chatrooms.AppImage", "/usr/../usr/bin/env"] {
+            let error = others_can_change(std::path::Path::new(bad)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{bad}");
+        }
+        let missing = others_can_change(&folder.join("missing")).unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    /// The facts of a private folder of the user at `depth`, for the tests
+    /// of `part_reason`.
+    fn private_part(depth: usize, me: u32) -> PartFacts {
+        PartFacts {
+            depth,
+            link: false,
+            dir: depth > 0,
+            owner: me,
+            group: 1000,
+            mode: if depth > 0 { 0o40755 } else { 0o100755 },
+            volume_keeps_owners: true,
+            access_list: false,
+            default_list: false,
+        }
+    }
+
+    /// Review round 2 of PR #542, P3: each branch of `part_reason`, with the
+    /// facts as input, so that a removed branch fails on each system.
+    #[test]
+    fn part_reason_follows_each_rule() {
+        let me = 1000;
+        let linux = Account {
+            me,
+            private_group: Some(1000),
+            mac: false,
+        };
+        let mac = Account {
+            me: 501,
+            private_group: None,
+            mac: true,
+        };
+        let pass = |part: PartFacts, account: &Account| {
+            assert_eq!(part_reason(&part, account), None, "{part:?} {account:?}");
+        };
+        let fail = |part: PartFacts, account: &Account, text: &str| {
+            let reason = part_reason(&part, account);
+            assert!(
+                reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains(text)),
+                "{part:?} {account:?}: {reason:?}"
+            );
+        };
+
+        // An Ubuntu home folder: `/home/user` 0750 and an AppImage folder of
+        // 0775 with the private group of the user, an AppImage of 0775.
+        pass(private_part(0, me), &linux);
+        pass(
+            PartFacts {
+                mode: 0o100775,
+                ..private_part(0, me)
+            },
+            &linux,
+        );
+        pass(
+            PartFacts {
+                mode: 0o40775,
+                ..private_part(1, me)
+            },
+            &linux,
+        );
+        pass(
+            PartFacts {
+                mode: 0o40750,
+                ..private_part(2, me)
+            },
+            &linux,
+        );
+        pass(
+            PartFacts {
+                owner: 0,
+                group: 0,
+                ..private_part(3, me)
+            },
+            &linux,
+        );
+        // The same group without the private group is a reason.
+        let no_private = Account {
+            private_group: None,
+            ..linux
+        };
+        fail(
+            PartFacts {
+                mode: 0o40775,
+                ..private_part(1, me)
+            },
+            &no_private,
+            "the group 1000",
+        );
+        fail(
+            PartFacts {
+                mode: 0o40775,
+                group: 27,
+                ..private_part(1, me)
+            },
+            &linux,
+            "the group 27",
+        );
+        // A Linux access list: `g+w` is the mask, so it is a reason.
+        fail(
+            PartFacts {
+                mode: 0o40775,
+                access_list: true,
+                ..private_part(1, me)
+            },
+            &linux,
+            "the group 1000",
+        );
+        // A list with no `g+w` is no reason.
+        pass(
+            PartFacts {
+                access_list: true,
+                ..private_part(1, me)
+            },
+            &linux,
+        );
+        // A default list on the folder of the entry.
+        fail(
+            PartFacts {
+                default_list: true,
+                ..private_part(1, me)
+            },
+            &linux,
+            "default access control list",
+        );
+
+        // macOS: `/Applications` is `root:admin 0775`, the bundle belongs
+        // to the user.
+        let applications = PartFacts {
+            owner: 0,
+            group: MACOS_ADMIN_GROUP,
+            mode: 0o40775,
+            ..private_part(4, 501)
+        };
+        pass(applications, &mac);
+        // The group `admin` only counts on macOS and on a folder of root.
+        fail(applications, &Account { mac: false, ..mac }, "the group 80");
+        fail(
+            PartFacts {
+                owner: 501,
+                ..applications
+            },
+            &mac,
+            "the group 80",
+        );
+
+        // The owner: the entry belongs to the user; a folder to the user
+        // or root.
+        fail(
+            PartFacts {
+                owner: 0,
+                ..private_part(0, me)
+            },
+            &linux,
+            "account 0",
+        );
+        fail(
+            PartFacts {
+                owner: 1001,
+                ..private_part(2, me)
+            },
+            &linux,
+            "account 1001",
+        );
+
+        // Each account can write: never on the entry or its folder, also
+        // with the sticky bit; two levels up only with the sticky bit.
+        fail(
+            PartFacts {
+                mode: 0o100757,
+                ..private_part(0, me)
+            },
+            &linux,
+            "each account",
+        );
+        fail(
+            PartFacts {
+                mode: 0o41777,
+                ..private_part(1, me)
+            },
+            &linux,
+            "each account",
+        );
+        pass(
+            PartFacts {
+                owner: 0,
+                mode: 0o41777,
+                ..private_part(2, me)
+            },
+            &linux,
+        );
+        fail(
+            PartFacts {
+                owner: 0,
+                mode: 0o40777,
+                ..private_part(2, me)
+            },
+            &linux,
+            "each account",
+        );
+        // The sticky exception also covers the group two levels up.
+        pass(
+            PartFacts {
+                owner: 0,
+                group: 27,
+                mode: 0o41775,
+                ..private_part(2, me)
+            },
+            &linux,
+        );
+
+        // A link, and a volume that does not keep owners.
+        fail(
+            PartFacts {
+                link: true,
+                ..private_part(1, me)
+            },
+            &linux,
+            "a link",
+        );
+        fail(
+            PartFacts {
+                volume_keeps_owners: false,
+                ..private_part(0, me)
+            },
+            &linux,
+            "does not keep the owners",
+        );
+    }
+
+    /// Review round 2 of PR #542, P2: the volume rule of macOS, with the
+    /// flags of `statfs` as input (a test cannot mount a volume).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_volume_flags_keep_owners_only_on_a_local_volume_with_owners() {
+        let local = libc::MNT_LOCAL.cast_unsigned();
+        let ignore = libc::MNT_IGNORE_OWNERSHIP.cast_unsigned();
+        assert!(mac_flags_keep_owners(local));
+        assert!(!mac_flags_keep_owners(local | ignore));
+        assert!(!mac_flags_keep_owners(0));
+        assert!(!mac_flags_keep_owners(ignore));
+        // The real temporary folder is on a local volume with owners.
+        let (_dir, real) = real_temp_dir();
+        assert!(volume_keeps_owners(&real).unwrap());
+    }
+
+    /// Review round 2 of PR #542, P2: the volume rule of Linux, with the
+    /// type of `statfs` as input.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_volume_types_keep_owners_only_for_known_local_types() {
+        for known in [
+            libc::EXT4_SUPER_MAGIC,
+            libc::BTRFS_SUPER_MAGIC,
+            libc::TMPFS_MAGIC,
+        ] {
+            assert!(linux_type_keeps_owners(i128::from(known)));
+        }
+        for other in [
+            libc::MSDOS_SUPER_MAGIC,
+            libc::NFS_SUPER_MAGIC,
+            libc::FUSE_SUPER_MAGIC,
+            libc::SMB_SUPER_MAGIC,
+            libc::ISOFS_SUPER_MAGIC,
+        ] {
+            assert!(!linux_type_keeps_owners(i128::from(other)));
+        }
+        let (_dir, real) = real_temp_dir();
+        assert!(
+            volume_keeps_owners(&real).unwrap(),
+            "the type of {}",
+            real.display()
+        );
+    }
+
+    /// The group `admin` of the group database is `MACOS_ADMIN_GROUP`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[allow(unsafe_code)]
+    fn the_macos_admin_group_is_80() {
+        let mut buffer = vec![0 as libc::c_char; 64 * 1024];
+        // SAFETY: a `group` of zeros is a valid value.
+        let mut group: libc::group = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::group = std::ptr::null_mut();
+        // SAFETY: each pointer is valid for the call.
+        let code = unsafe {
+            libc::getgrnam_r(
+                c"admin".as_ptr(),
+                &raw mut group,
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &raw mut found,
+            )
+        };
+        assert_eq!(code, 0);
+        assert!(!found.is_null());
+        assert_eq!(group.gr_gid, MACOS_ADMIN_GROUP);
     }
 }

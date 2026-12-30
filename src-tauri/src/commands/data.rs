@@ -2,7 +2,7 @@
 //! Delete room (`docs/design-m4.md`, sections 8 and 9; PRD 11.8, 12).
 //!
 //! No command takes a path from the UI to write or to show: the core opens
-//! the save panel itself (section 6.5), and "Show in Finder" takes only the
+//! the save panel itself (section 6.5), and "Show in file manager" takes only the
 //! name of a known folder. The webview gets no dialog or opener permission.
 //!
 //! Each command waits for the core and calls a plain function `<name>_with`
@@ -163,7 +163,7 @@ async fn delete_copies_of(
     }
 }
 
-/// Shows an item in the file manager ("Show in Finder"). The app uses the
+/// Shows an item in the file manager ("Show in file manager"). The app uses the
 /// Rust side of the opener plugin ([`OpenerReveal`]). Tests use a stand-in.
 pub trait Reveal: Send + Sync {
     /// Shows `path` selected in its folder. It can block.
@@ -183,7 +183,7 @@ impl Reveal for OpenerReveal {
     }
 }
 
-/// "Show in Finder" for the database or the log folder. `which` is
+/// "Show in file manager" for the database or the log folder. `which` is
 /// `"database"` or `"logs"`. The core uses the Rust side of the opener
 /// plugin; the webview gets no opener permission (section 9).
 ///

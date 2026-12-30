@@ -1,7 +1,7 @@
 // The settings group "Data" (docs/design-m4.md, sections 8.2, 9 and 14.3;
-// issue 5.1): the paths, Show in Finder, the database copies of the updater
-// with "Delete" (docs/design-updater.md, section 8.3), and Export room with
-// the warning and the receipt.
+// issue 5.1): the paths, Show in file manager, the database copies of the
+// updater with "Delete" (docs/design-updater.md, section 8.3), and Export
+// room with the warning and the receipt.
 
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, test, vi } from "vitest";
@@ -67,14 +67,18 @@ describe("the data folder", () => {
     expect(sizeText(3 * 1024 ** 3)).toBe("3.0 GB");
   });
 
-  test("Show in Finder sends each item", async () => {
+  test("Show in file manager sends each item", async () => {
     const { props } = renderGroup();
     await settle();
     await settle(() =>
-      fireEvent.click(screen.getByRole("button", { name: "Show the database in Finder" })),
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show the database in the file manager" }),
+      ),
     );
     await settle(() =>
-      fireEvent.click(screen.getByRole("button", { name: "Show the log folder in Finder" })),
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show the log folder in the file manager" }),
+      ),
     );
     expect(props.onReveal).toHaveBeenNthCalledWith(1, "database");
     expect(props.onReveal).toHaveBeenNthCalledWith(2, "logs");
@@ -87,18 +91,20 @@ describe("the data folder", () => {
     });
     await settle();
     await settle(() =>
-      fireEvent.click(screen.getByRole("button", { name: "Show the log folder in Finder" })),
+      fireEvent.click(
+        screen.getByRole("button", { name: "Show the log folder in the file manager" }),
+      ),
     );
     const text = screen.getByRole("alert");
     expect(text.textContent).toBe("The log folder does not exist yet.");
     expect(text.className).toBe("hint");
   });
 
-  test("another error of Show in Finder shows the text of the core", async () => {
+  test("another error of Show in file manager shows the text of the core", async () => {
     const reveal = deferred<void>();
     renderGroup({ onReveal: () => reveal.promise });
     await settle();
-    fireEvent.click(screen.getByRole("button", { name: "Show the database in Finder" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show the database in the file manager" }));
     expect(screen.getByText("Opening…")).toBeTruthy();
     await settle(() => reveal.reject(new CoreError("internal", "the file manager did not open")));
     expect(screen.getByRole("alert").textContent).toBe(
@@ -149,7 +155,7 @@ describe("Database copies", () => {
     );
     expect(screen.queryByText("No database copy.")).toBeNull();
     expect(screen.queryByRole("button", { name: "Delete…" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Show the database in Finder" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Show the database in the file manager" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Export room…" })).toBeTruthy();
   });
 
