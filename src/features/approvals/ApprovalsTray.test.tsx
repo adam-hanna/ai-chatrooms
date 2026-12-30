@@ -11,6 +11,7 @@ import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import {
   ALWAYS_ALLOW_ANY_FOLDER_HINT,
   ALWAYS_ALLOW_COMMAND_HINT,
+  ALWAYS_ALLOW_SAME_FOLDER_HINT,
   ApprovalsTray,
   type ApprovalsTrayProps,
   NO_PREFIX_RULE_HINT,
@@ -132,7 +133,10 @@ describe("the button and the fields", () => {
   // Issue #361 (PRD 12, F7 and F17 of the review): the hint of Always allow
   // for a command says that the rule does not check the files that the
   // command runs, and, with no working directory in the input, that the
-  // rule also matches in another folder.
+  // rule also matches in another folder. #541: the hint agrees with the row
+  // "Working directory" (the folder of the agent): it does not say that the
+  // request has no folder, and with a folder in the input it says that the
+  // exact rule compares it.
   test("the hint of Always allow for a command names the files and the folder", () => {
     setup([
       approval("a"),
@@ -151,12 +155,20 @@ describe("the button and the fields", () => {
     const noFolder = item("a").textContent ?? "";
     expect(noFolder).toContain(ALWAYS_ALLOW_COMMAND_HINT);
     expect(noFolder).toContain(ALWAYS_ALLOW_ANY_FOLDER_HINT);
+    expect(noFolder).not.toContain(ALWAYS_ALLOW_SAME_FOLDER_HINT);
+    // The row shows the folder of the agent; the hint does not deny it.
+    expect(noFolder).toContain("Working directory");
+    expect(noFolder).not.toContain("shows no working directory");
+    expect(ALWAYS_ALLOW_ANY_FOLDER_HINT).toContain("does not compare the folder");
     const folder = item("b").textContent ?? "";
     expect(folder).toContain(ALWAYS_ALLOW_COMMAND_HINT);
     expect(folder).not.toContain(ALWAYS_ALLOW_ANY_FOLDER_HINT);
+    expect(folder).toContain(ALWAYS_ALLOW_SAME_FOLDER_HINT);
     const files = item("c").textContent ?? "";
     expect(files).toContain("The exact rule lets");
     expect(files).not.toContain(ALWAYS_ALLOW_COMMAND_HINT);
+    expect(files).not.toContain(ALWAYS_ALLOW_ANY_FOLDER_HINT);
+    expect(files).not.toContain(ALWAYS_ALLOW_SAME_FOLDER_HINT);
     expect(ALWAYS_ALLOW_COMMAND_HINT).toContain("files that the command runs");
   });
 

@@ -1348,7 +1348,7 @@ The settings are one page with these groups. The design of this page needs its o
 - **Defaults for new rooms.** The guardrail limits of section 7.5, with the ranges of the room settings dialog. (M5) Also "Moderator turns in one hour" and "Waiting messages for each agent". The New room wizard fills a new room from them. The owner chose the full M4 scope with this group (`docs/design-m4.md`, section 9, decision 0).
 - **Notifications** (`docs/design-m4.md`, section 10, decision 6). A toggle for each kind, and "Send a test notification":
   - Approval needed (on), agent error (on), guardrail hit (on), an agent now uses your API key (on, section 5 (e)), room quiet (off).
-  - A notification holds only the room name, the agent name and the kind. It never holds a message body, a tool input, a path, model output or a token.
+  - A notification holds the room name and the kind. For some kinds it also holds the name of one agent, a count (of requests, agents or messages) or the names of the guardrails that held work (`notify::rules::text`; #541). It never holds a message body, a tool input, a path, model output or a token.
   - The app sends no notification while its main window is in front: the badges of the UI show the same facts. While the view "Agents" shows, the button Chat has them for the chat (section 11.5).
   - At most one notification for each room and kind in 10 seconds. More events in that time make one notification with a count.
 - **Updates** (#485; proposed; not built yet; `docs/design-updater.md`, sections 5 and 9). The version of the app, the switch "Check for updates" (on), "Check now" with the time and the result of the last check, and the new version with its notes. When the switch is off, the updater sends no request.
