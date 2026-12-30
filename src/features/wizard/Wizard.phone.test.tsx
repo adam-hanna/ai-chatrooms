@@ -19,6 +19,7 @@ import type { WizardApi } from "./api";
 import { MORE_FOLDERS_TEXT, ROOTS_TITLE } from "./FolderBrowser";
 import type { FolderApi } from "./folderApi";
 import {
+  CREATE_ANOTHER_QUESTION,
   CREATE_WAITING_TEXT,
   KEYBOARD_DELAY_MS,
   PHONE_STEP_NAMES,
@@ -516,12 +517,8 @@ describe("Back while Start runs", () => {
   });
 });
 
-describe("a create of an earlier wizard that still waits (review of PR #608, P1-A)", () => {
-  test("the wizard says so, and Start and Enter do not create", async () => {
-    const onCreate = vi.fn(() => Promise.resolve());
-    const view = renderWizard({ onCreate, createWaiting: true });
-    await settle();
-    expect(screen.getByText(CREATE_WAITING_TEXT).getAttribute("role")).toBe("status");
+describe("a create of an earlier wizard that still waits (review of PR #608, P1-A, P2-D)", () => {
+  async function fillToLastStep(): Promise<void> {
     fireEvent.change(field("Room name"), { target: { value: "Parser" } });
     fireEvent.change(field("Repository path"), { target: { value: "/work/app" } });
     await settle(() => fireEvent.blur(field("Repository path")));
@@ -533,29 +530,61 @@ describe("a create of an earlier wizard that still waits (review of PR #608, P1-
     fireEvent.change(within(box).getByLabelText("Prompt"), { target: { value: "Build it." } });
     await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Add agent" })));
     await next();
+  }
+
+  test("the wizard says why it waits; Start and Enter ask, and No sends nothing", async () => {
+    const onCreate = vi.fn(() => Promise.resolve());
+    renderWizard({ onCreate, createWaiting: true });
+    await settle();
+    expect(screen.getByText(CREATE_WAITING_TEXT).getAttribute("role")).toBe("status");
+    await fillToLastStep();
     const start = screen.getByRole("button", { name: "Start" });
-    expect(start).toHaveProperty("disabled", true);
+    // Start is never off for a create that waits: the computer can never answer.
+    expect(start).toHaveProperty("disabled", false);
+    // Enter in a field is a submit of the form: it asks too.
     const form = start.closest("form");
     if (form === null) throw new Error("no form");
     await settle(() => fireEvent.submit(form));
+    const question = screen.getByRole("dialog", { name: CREATE_ANOTHER_QUESTION });
     expect(onCreate).not.toHaveBeenCalled();
-    // The create ends: Start works.
-    view.rerender(
-      <PageGuardContext.Provider value={null}>
-        <Wizard
-          providers={[READY]}
-          templates={[]}
-          api={view.api}
-          onCreate={onCreate}
-          onCancel={vi.fn()}
-          initialView={undefined}
-          folderApi={view.folders}
-          createWaiting={false}
-        />
-      </PageGuardContext.Provider>,
+    // The safe choice has the focus.
+    expect(document.activeElement).toBe(
+      within(question).getByRole("button", { name: "Do not start" }),
     );
-    expect(screen.queryByText(CREATE_WAITING_TEXT)).toBeNull();
+    await settle(() =>
+      fireEvent.click(within(question).getByRole("button", { name: "Do not start" })),
+    );
+    expect(screen.queryByRole("dialog", { name: CREATE_ANOTHER_QUESTION })).toBeNull();
+    expect(onCreate).not.toHaveBeenCalled();
+    // Start asks again, each time.
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Start" })));
+    expect(screen.getByRole("dialog", { name: CREATE_ANOTHER_QUESTION })).toBeTruthy();
+    expect(onCreate).not.toHaveBeenCalled();
+  });
+
+  test("Yes sends the create once", async () => {
+    const onCreate = vi.fn((_spec: NewRoom) => Promise.resolve());
+    renderWizard({ onCreate, createWaiting: true });
+    await settle();
+    await fillToLastStep();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Start" })));
+    const question = screen.getByRole("dialog", { name: CREATE_ANOTHER_QUESTION });
+    await settle(() =>
+      fireEvent.click(within(question).getByRole("button", { name: "Start another room" })),
+    );
+    expect(onCreate).toHaveBeenCalledTimes(1);
+    expect(onCreate.mock.calls[0]?.[0].name).toBe("Parser");
+    expect(screen.queryByRole("dialog", { name: CREATE_ANOTHER_QUESTION })).toBeNull();
+  });
+
+  test("with no create that waits, Start does not ask", async () => {
+    const onCreate = vi.fn(() => Promise.resolve());
+    renderWizard({ onCreate, createWaiting: false });
+    await settle();
+    expect(screen.queryByText(CREATE_WAITING_TEXT)).toBeNull();
+    await fillToLastStep();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Start" })));
+    expect(screen.queryByRole("dialog", { name: CREATE_ANOTHER_QUESTION })).toBeNull();
     expect(onCreate).toHaveBeenCalledTimes(1);
   });
 });

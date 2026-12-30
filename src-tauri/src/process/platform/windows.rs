@@ -325,15 +325,13 @@ pub fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
     }
 }
 
-/// Tells if the system marks the entry as hidden: the attribute "hidden" or
-/// "system" (for example `AppData` and the old junctions of a profile, such
-/// as "My Documents"). `meta` is the metadata of the entry itself
-/// (`symlink_metadata`, or a `DirEntry`).
+/// Tells if the system marks the entry as hidden: the attribute "hidden"
+/// ([`super::windows_attributes_are_hidden`]; for example `AppData` and the
+/// old junctions of a profile, such as "My Documents"). `meta` is the
+/// metadata of the entry itself (`symlink_metadata`, or a `DirEntry`).
 pub fn is_hidden_entry(meta: &std::fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt as _;
-    /// `FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM`.
-    const HIDDEN_OR_SYSTEM: u32 = 0x2 | 0x4;
-    meta.file_attributes() & HIDDEN_OR_SYSTEM != 0
+    super::windows_attributes_are_hidden(meta.file_attributes())
 }
 
 /// Tells, by the text only, if the path is a network path, a device path or

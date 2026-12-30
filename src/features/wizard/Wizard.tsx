@@ -56,6 +56,7 @@ import {
 } from "../roomSettings/FullAutoSwitch";
 import { ROOM_SETTING_FIELDS } from "../roomSettings/form";
 import { GuardrailField } from "../roomSettings/GuardrailField";
+import { Modal } from "../roomSettings/Modal";
 import { PAGE_WRITE_LATE_TEXT, pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
 import { SaveTemplateDialog, templateNameKey } from "../templates/SaveTemplateDialog";
 import { TemplateList } from "../templates/TemplateList";
@@ -109,7 +110,10 @@ export const MODERATOR_STEP_HINT =
  * still waits for the computer (review of PR #608, P1-A).
  */
 export const CREATE_WAITING_TEXT =
-  "A room that you started is not made yet. Start works again when the computer answers; then look at the list of rooms first.";
+  "The app still waits for the computer to make a room that you started before. When the computer answers, that room shows in the list of rooms. Start asks before it starts one more room.";
+
+/** The phone: the question of Start while an earlier create waits (review of PR #608, P2-D). */
+export const CREATE_ANOTHER_QUESTION = "A room is still being made. Start another room anyway?";
 
 /** #500: the note of the room switch in the wizard. */
 export const WIZARD_CONFIRM_NOTE = "Start asks you to confirm it.";
@@ -201,7 +205,9 @@ export type WizardProps = {
   roomDefaults?: RoomSettings | null | undefined;
   /**
    * The phone: a create of an earlier wizard still waits (the user left it
-   * after the time limit). The wizard says so, and Start does not run.
+   * after the time limit). The wizard says so, and Start asks before it
+   * sends one more create (`CREATE_ANOTHER_QUESTION`). The computer can
+   * never answer, so Start never stays off for this reason.
    */
   createWaiting?: boolean | undefined;
   /** The phone form: the call of the folder browser (design-phone 15). Tests give a fake. */
@@ -456,6 +462,8 @@ export function Wizard(props: WizardProps): JSX.Element {
   const [held, setHeld] = useState(false);
   // #500: the room that waits for the confirmation of the switch.
   const [confirmFullAuto, setConfirmFullAuto] = useState<NewRoom | null>(null);
+  // The phone: the room that waits for the answer to `CREATE_ANOTHER_QUESTION`.
+  const [askAnother, setAskAnother] = useState<NewRoom | null>(null);
   const startButton = useRef<HTMLButtonElement>(null);
   // #593: the Full auto warning above Start, for Enter in a field.
   const fullAutoWarning = useRef<HTMLElement>(null);
@@ -852,7 +860,7 @@ export function Wizard(props: WizardProps): JSX.Element {
 
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (busyRef.current || waiting) return;
+    if (busyRef.current) return;
     busyRef.current = true;
     setSubmitError(null);
     setHeld(false);
@@ -900,9 +908,11 @@ export function Wizard(props: WizardProps): JSX.Element {
     await create(spec, done);
   }
 
-  async function create(spec: NewRoom, done: () => void): Promise<void> {
-    if (waiting) {
+  async function create(spec: NewRoom, done: () => void, anyway = false): Promise<void> {
+    if (waiting && !anyway) {
+      // An earlier create waits: ask first. Nothing is sent until "yes".
       done();
+      setAskAnother(spec);
       return;
     }
     try {
@@ -912,6 +922,22 @@ export function Wizard(props: WizardProps): JSX.Element {
       setSubmitError(toCoreError(reason));
       done();
     }
+  }
+
+  /** The "yes" of `CREATE_ANOTHER_QUESTION`: the create goes. */
+  function createAnyway(spec: NewRoom): void {
+    if (busyRef.current) return;
+    busyRef.current = true;
+    setAskAnother(null);
+    setBusy("start");
+    void create(
+      spec,
+      () => {
+        busyRef.current = false;
+        setBusy(null);
+      },
+      true,
+    );
   }
 
   function confirmCreate(spec: NewRoom): void {
@@ -1402,7 +1428,7 @@ export function Wizard(props: WizardProps): JSX.Element {
                 ref={startButton}
                 type="submit"
                 className="primary"
-                disabled={submitting || waiting}
+                disabled={submitting}
                 onPointerDown={() => {
                   pressed.current = pathState;
                 }}
@@ -1435,6 +1461,13 @@ export function Wizard(props: WizardProps): JSX.Element {
           returnFocus={startButton}
           onConfirm={() => confirmCreate(confirmFullAuto)}
           onCancel={() => setConfirmFullAuto(null)}
+        />
+      )}
+      {askAnother !== null && (
+        <AnotherRoomQuestion
+          returnFocus={startButton}
+          onYes={() => createAnyway(askAnother)}
+          onNo={() => setAskAnother(null)}
         />
       )}
       {saving && (
@@ -1747,4 +1780,39 @@ function RepoState(props: { check: RepoCheck | null; repoPath: string }): JSX.El
       );
     }
   }
+}
+
+/**
+ * The phone: the question of Start while a create of an earlier wizard
+ * waits. The safe choice ("Do not start") takes the focus. The question
+ * sends nothing, so it has no write and no `busy`.
+ */
+function AnotherRoomQuestion(props: {
+  returnFocus: RefObject<HTMLElement | null>;
+  onYes: () => void;
+  onNo: () => void;
+}): JSX.Element {
+  const id = useId();
+  const no = useRef<HTMLButtonElement>(null);
+  return (
+    <Modal
+      titleId={`${id}-title`}
+      describedBy={`${id}-text`}
+      initialFocus={no}
+      returnFocus={[props.returnFocus]}
+      busy={false}
+      onClose={props.onNo}
+    >
+      <h2 id={`${id}-title`}>{CREATE_ANOTHER_QUESTION}</h2>
+      <p id={`${id}-text`}>{CREATE_WAITING_TEXT}</p>
+      <div className="room-actions-dialog-buttons">
+        <button type="button" className="primary" onClick={props.onYes}>
+          Start another room
+        </button>
+        <button ref={no} type="button" onClick={props.onNo}>
+          Do not start
+        </button>
+      </div>
+    </Modal>
+  );
 }

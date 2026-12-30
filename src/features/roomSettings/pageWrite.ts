@@ -70,8 +70,16 @@ export function pageWriteReason(what: string): string {
  * With `item`, call `failed` with the error of the write: when the form went
  * (the user left it after the limit), the shell shows one notice that names
  * the item, until OK, Open, a new write of the item or the end of its room.
- * A new write of the item takes its old notice away. `gone` tells that the
- * form went, so that a late success does not close it again.
+ * A new write of the item takes its old notice away.
+ *
+ * The root rule (review of PR #608, P1-C): a write that ends after the user
+ * left its form may change only what belongs to that form. It never closes,
+ * replaces or fills another form, page or dialog, and it never moves the
+ * focus. Call `leave` when the user closes the form of the write after the
+ * limit while the component stays (a question of a card, a sheet). `gone`
+ * is then `true`, as it is after the form unmounts, until the next write
+ * starts: check it before each close, step change or focus move that comes
+ * after the `await`.
  */
 export function usePageWrite(
   running: boolean,
@@ -81,8 +89,13 @@ export function usePageWrite(
   holding: boolean;
   late: boolean;
   failed: (reason: unknown) => void;
-  /** The form went (the user left it after the limit): do not close it again. */
+  /**
+   * The form went: it unmounted, or the user left it (`leave`). Do not close,
+   * replace or focus anything after the write then.
+   */
   gone: () => boolean;
+  /** The user closed the form of the write after the limit; the component stays. */
+  leave: () => void;
 } {
   const phone = platform.form === "phone";
   const notices = useContext(LateFailureContext);
@@ -93,6 +106,11 @@ export function usePageWrite(
       mounted.current = false;
     };
   }, []);
+  // The user left the form of the running write (`leave`). A new write starts clean.
+  const left = useRef(false);
+  useEffect(() => {
+    if (running) left.current = false;
+  }, [running]);
   const itemNow = useRef(item);
   itemNow.current = item;
   const key = item?.key ?? null;
@@ -122,6 +140,9 @@ export function usePageWrite(
   }, [running, phone]);
   const holding = running && !(phone && late);
   usePageBusy(holding, reason);
-  const gone = useCallback(() => !mounted.current, []);
-  return { holding, late: phone && running && late, failed, gone };
+  const gone = useCallback(() => !mounted.current || left.current, []);
+  const leave = useCallback(() => {
+    left.current = true;
+  }, []);
+  return { holding, late: phone && running && late, failed, gone, leave };
 }

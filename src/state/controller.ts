@@ -616,10 +616,12 @@ export function createCoreController(
   /**
    * Puts a room in the list, and does not show it: a create that ended after
    * its wizard went (`CoreActions.createRoom` with `show`). With no active
-   * room, the `room://changed` of the room would replace the wizard (see
-   * `reduceRoomChanged`). In the wizard, the room is put in with the list,
-   * which keeps the view, and its own `room://changed` events then only
-   * change its summary.
+   * room, the `room://changed` of the room would make it active and show it
+   * in place of each view, also Settings (see `reduceRoomChanged`). So with
+   * no active room, the room always goes in with the list: the list makes it
+   * the active room and keeps the view (review of PR #608, P2-C). Its own
+   * `room://changed` events, which the gate holds until this call ends, then
+   * only change its summary.
    */
   function listQuietly(summary: RoomSummary, time: number): void {
     if (roomIsNewer(summary.id, time) && state.rooms[summary.id] !== undefined) {
@@ -628,7 +630,7 @@ export function createCoreController(
     if (!roomIsNewer(summary.id, time)) {
       roomTimes.set(summary.id, time);
     }
-    if (state.activeRoomId === null && state.view === "wizard") {
+    if (state.activeRoomId === null) {
       dispatch({ type: "rooms", rooms: [...Object.values(state.rooms), summary] });
     } else {
       dispatch({ type: "event", event: { name: "room://changed", payload: summary } });

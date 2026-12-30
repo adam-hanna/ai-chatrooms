@@ -2,7 +2,9 @@
 // has no time limit, and the user can leave the wizard after 30 s. A create
 // that ends then does not take the page that shows: a notice of the shell
 // names the room, with Open. While it waits, a new wizard says so, and its
-// Start does not run. A failure after the user left also goes to a notice.
+// Start asks before it sends one more create (P2-D). A failure after the
+// user left also goes to a notice. With no room before it, a late create
+// never takes the view either (P2-C).
 
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -11,7 +13,7 @@ import { FakeAgentCore } from "./features/agentView/testing";
 import { resetSeen } from "./features/room/testDoubles";
 import { BackLayersContext } from "./features/roomSettings/Modal";
 import { PAGE_WRITE_LIMIT_MS } from "./features/roomSettings/pageWrite";
-import { CREATE_WAITING_TEXT } from "./features/wizard/Wizard";
+import { CREATE_ANOTHER_QUESTION, CREATE_WAITING_TEXT } from "./features/wizard/Wizard";
 import { doubleSpec, WIZARD_DOUBLE_REASON } from "./features/wizard/wizard.testing";
 import { createBackStack } from "./phone/nav";
 import { type CommandName, FakeCore, INFO } from "./state/fakeCore";
@@ -24,6 +26,9 @@ vi.mock("./core/platform", async (original) => {
 });
 vi.mock("./features/timeline/Timeline", async () => ({
   Timeline: (await import("./features/room/testDoubles")).TimelineDouble,
+}));
+vi.mock("./features/settings/SettingsPage", async () => ({
+  SettingsPage: (await import("./features/roomSettings/subPage.testing")).SettingsPageWithGroup,
 }));
 vi.mock("./features/wizard/Wizard", async (original) => ({
   ...(await original<typeof import("./features/wizard/Wizard")>()),
@@ -148,6 +153,17 @@ describe("a create that ends after the user left the wizard", () => {
     expect(screen.queryByText("The room New loop was made.")).toBeNull();
   });
 
+  test("the notice of a made room goes when the room opens from the list", async () => {
+    const { core, stack } = await startApp();
+    await startAndLeave(core, stack);
+    await settle(() => core.resolve("createRoom", madeSnapshot()));
+    expect(screen.getByText("The room New loop was made.")).toBeTruthy();
+    await settle(() =>
+      fireEvent.click(within(roomsList()).getByRole("button", { name: /^New loop/ })),
+    );
+    expect(screen.queryByText("The room New loop was made.")).toBeNull();
+  });
+
   test("does not replace a second wizard: its form stays, and it waits for the first create", async () => {
     const { core, stack } = await startApp();
     await startAndLeave(core, stack);
@@ -157,10 +173,11 @@ describe("a create that ends after the user left the wizard", () => {
         target: { value: "Other loop" },
       }),
     );
-    // The second wizard says that a create waits, and its Start does not run.
+    // The second wizard says that a create waits, and its Start asks first.
     expect(screen.getByText(CREATE_WAITING_TEXT)).toBeTruthy();
-    const start = screen.getByRole("button", { name: "Start" }) as HTMLButtonElement;
-    expect(start.disabled).toBe(true);
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Start" })));
+    expect(screen.getByText(CREATE_ANOTHER_QUESTION)).toBeTruthy();
+    expect(core.calls("createRoom")).toHaveLength(1);
     await settle(() => core.resolve("createRoom", madeSnapshot()));
     // The second wizard stays, with its text.
     expect(stack.depth()).toBe(1);
@@ -169,7 +186,31 @@ describe("a create that ends after the user left the wizard", () => {
     );
     expect(screen.getByText("The room New loop was made.")).toBeTruthy();
     expect(screen.queryByText(CREATE_WAITING_TEXT)).toBeNull();
-    expect(start.disabled).toBe(false);
+  });
+
+  test("after yes, a second wizard sends its create while the first one waits", async () => {
+    const { core, stack } = await startApp();
+    await startAndLeave(core, stack);
+    await openWizard();
+    await startCreate("Other loop");
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Start another room" })));
+    expect(core.calls("createRoom")).toEqual([
+      [doubleSpec("New loop")],
+      [doubleSpec("Other loop")],
+    ]);
+    // The second create ends first: it shows its room, in its own wizard page.
+    const other = summary({ id: "room-other", name: "Other loop" });
+    await settle(() =>
+      core.resolveAt("createRoom", 1, {
+        room: other,
+        members: [HUMAN, member("impl", { roomId: other.id })],
+      }),
+    );
+    screen.getByRole("heading", { name: "Other loop", level: 1 });
+    // The first create ends later: a notice, and the room of the second stays.
+    await settle(() => core.resolve("createRoom", madeSnapshot()));
+    screen.getByRole("heading", { name: "Other loop", level: 1 });
+    expect(screen.getByText("The room New loop was made.")).toBeTruthy();
   });
 
   test("with no room before it, does not replace a second wizard either", async () => {
@@ -189,6 +230,45 @@ describe("a create that ends after the user left the wizard", () => {
       "Other loop",
     );
     expect(screen.getByText("The room New loop was made.")).toBeTruthy();
+  });
+
+  test("with no room before it, does not replace the Settings page (P2-C)", async () => {
+    const { core, stack } = await startApp([]);
+    await startAndLeave(core, stack);
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Settings" })));
+    screen.getByRole("heading", { name: "Settings", level: 1 });
+    await settle(() => core.resolve("createRoom", madeSnapshot()));
+    await settle(() => core.emit({ name: "room://changed", payload: MADE }));
+    expect(stack.depth()).toBe(1);
+    screen.getByRole("heading", { name: "Settings", level: 1 });
+    expect(screen.queryByRole("heading", { name: "New loop", level: 1 })).toBeNull();
+    expect(screen.getByText("The room New loop was made.")).toBeTruthy();
+    expect(
+      within(roomsList()).queryByRole("button", { name: /^New loop/, hidden: true }),
+    ).not.toBeNull();
+  });
+
+  test("with no room before it, does not replace a settings group with a draft (P2-C)", async () => {
+    const { core, stack } = await startApp([]);
+    await startAndLeave(core, stack);
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Settings" })));
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Open Double group" })));
+    screen.getByRole("heading", { name: "Double group", level: 1 });
+    await settle(() =>
+      fireEvent.change(screen.getByRole("textbox", { name: "Note" }), {
+        target: { value: "my draft" },
+      }),
+    );
+    await settle(() => core.resolve("createRoom", madeSnapshot()));
+    await settle(() => core.emit({ name: "room://changed", payload: MADE }));
+    expect(stack.depth()).toBe(2);
+    screen.getByRole("heading", { name: "Double group", level: 1 });
+    expect((screen.getByRole("textbox", { name: "Note" }) as HTMLInputElement).value).toBe(
+      "my draft",
+    );
+    // Back shows Settings, not the new room.
+    await settle(() => stack.back());
+    screen.getByRole("heading", { name: "Settings", level: 1 });
   });
 
   test("a failure after the user left goes to a notice that names the room", async () => {

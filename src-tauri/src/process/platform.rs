@@ -404,6 +404,18 @@ pub fn windows_path_is_remote_or_device(text: &str) -> bool {
     })
 }
 
+/// Tells if the attributes of a Windows entry hide it in Explorer: the
+/// attribute "hidden" (`FILE_ATTRIBUTE_HIDDEN`). The attribute "system"
+/// alone does not hide a folder there (for example a folder that a program
+/// marked to give it an icon), so it does not hide it in the folder
+/// browser. The function is the same on each system, so that its tests run
+/// on each one; only the Windows file uses it.
+pub fn windows_attributes_are_hidden(attributes: u32) -> bool {
+    /// `FILE_ATTRIBUTE_HIDDEN`.
+    const HIDDEN: u32 = 0x2;
+    attributes & HIDDEN != 0
+}
+
 /// Tells, by the text only, if the target of a Windows link (as
 /// `std::fs::read_link` gives it) is a network path or a device path. The
 /// system gives a local target with the prefix `\??\` or `\\?\` before the

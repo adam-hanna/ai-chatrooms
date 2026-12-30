@@ -79,11 +79,22 @@ type Common = {
    * Sends the value. The caller checks the value first: with an error it
    * shows the errors and resolves with no call. A rejection is an error of
    * the core: the dialog shows it and stays open. After a call that
-   * succeeded the caller closes the dialog.
+   * succeeded the caller closes the dialog with `close`, never with
+   * `onClose`: `close` does nothing when the dialog went before the call
+   * ended (the user closed it after the time limit). A late write then
+   * cannot close a second dialog that the parent shows in its place
+   * (review of PR #608, P1-C).
    */
-  onSubmit(): Promise<void>;
+  onSubmit(close: () => void): Promise<void>;
   /** Closes the dialog with no save (Cancel, Escape, Discard). */
   onClose(): void;
+  /**
+   * The phone: the item of the write, for the notice of a failure after the
+   * dialog went. `key` is unique for each item: the member ID for an edit,
+   * the room ID and the name for an add (review of PR #608, P3 3). With no
+   * value (the wizard: its dialogs send nothing), the title and the name.
+   */
+  item?: { key: string; roomId: string } | undefined;
   /** The controls that get the focus back at the close (see `Modal`). */
   returnFocus: RefObject<HTMLElement | null>[];
   /** The label of the submit button. With no value: by the use (section 15.2). */
@@ -248,7 +259,8 @@ export function AgentDialog(props: AgentDialogProps): JSX.Element {
   // The name of the item for the notice of a failure after the dialog went.
   const itemName = (props.kind === "agent" ? props.form.value.name : props.value.name).trim();
   const write = usePageWrite(busy, AGENT_DIALOG_REASON, {
-    key: `agent-dialog:${props.title}:${itemName}`,
+    key: props.item?.key ?? `agent-dialog:${props.title}:${itemName}`,
+    roomId: props.item?.roomId ?? null,
     what: `${props.failurePrefix?.replace(/:\s*$/, "") ?? `${props.title}: the change was not saved`}${itemName.length > 0 ? ` (${itemName})` : ""}`,
   });
   // The writes of the parts of the dialog (`useDialogWrite`).
@@ -345,7 +357,9 @@ export function AgentDialog(props: AgentDialogProps): JSX.Element {
     }
     setBusy(true);
     try {
-      await props.onSubmit();
+      await props.onSubmit(() => {
+        if (!write.gone()) props.onClose();
+      });
     } catch (reason: unknown) {
       setFailure(firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT));
       write.failed(reason);

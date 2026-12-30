@@ -37,6 +37,8 @@ export function SubPageOpener(props: {
 function SubPageBody(props: { title: string; roomId: string | null }): JSX.Element {
   const [saving, setSaving] = useState(false);
   const [failed, setFailed] = useState(false);
+  // A field with a draft: a test checks that nothing takes the page away.
+  const [note, setNote] = useState("");
   const write = usePageWrite(saving, DOUBLE_SAVE_REASON, {
     key: `double:${props.title}`,
     what: `The ${props.title} was not saved`,
@@ -44,6 +46,10 @@ function SubPageBody(props: { title: string; roomId: string | null }): JSX.Eleme
   });
   return (
     <div data-testid="sub-body">
+      <label>
+        Note
+        <input value={note} onChange={(event) => setNote(event.target.value)} />
+      </label>
       <button
         type="button"
         disabled={saving}

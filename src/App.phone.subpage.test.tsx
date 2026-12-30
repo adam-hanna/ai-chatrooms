@@ -8,6 +8,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { App } from "./App";
+import appPhoneCss from "./App.phone.css?raw";
 import { FakeAgentCore } from "./features/agentView/testing";
 import roomPhoneCss from "./features/room/room.phone.css?raw";
 import { resetSeen } from "./features/room/testDoubles";
@@ -294,6 +295,58 @@ describe("a write that fails after its page went (review of PR #608, decision 1)
     expect(screen.queryByText(/The impl was not saved/)).toBeNull();
   });
 
+  test("opening its room from the list keeps a failure notice; its own Open takes it away", async () => {
+    const { stack } = await startApp([summary(), summary({ id: "room-2", name: "Second" })]);
+    await openCard();
+    await leaveAfterTheLimit(stack);
+    await settle(() => doubleWrites[0]?.reject({ kind: "io", message: "the disk is full" }));
+    vi.useRealTimers();
+    await settle(() => stack.back());
+    expect(stack.depth()).toBe(0);
+    await settle(() =>
+      fireEvent.click(
+        within(screen.getByRole("navigation", { name: "Rooms" })).getByRole("button", {
+          name: /^Review loop/,
+        }),
+      ),
+    );
+    (await settledScreen()).getByRole("heading", { name: "Review loop", level: 1 });
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toContain("The impl was not saved: ");
+    await settle(() => fireEvent.click(within(alert).getByRole("button", { name: "Open" })));
+    expect(screen.queryByText(/The impl was not saved/)).toBeNull();
+  });
+
+  test("the notices are in one box with a height limit and its own scroll", async () => {
+    const { stack } = await startApp();
+    await openSettingsGroup();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    // The reason of a refused Back is outside the box: it always shows.
+    await settle(() => stack.back());
+    const reason = screen.getByText(DOUBLE_SAVE_REASON);
+    expect(reason.closest(".phone-notices")).toBeNull();
+    await settle(() => vi.advanceTimersByTime(PAGE_WRITE_LIMIT_MS));
+    await settle(() => stack.back());
+    await settle(() => doubleWrites[0]?.reject({ kind: "io", message: "the disk is full" }));
+    const box = screen.getByRole("alert").closest(".phone-notices");
+    expect(box).not.toBeNull();
+    expect(box?.parentElement?.classList).toContain("phone-app");
+    // jsdom applies no CSS: the rule of App.phone.css, for each height of the screen.
+    const plain = appPhoneCss.replace(/\/\*[\s\S]*?\*\//g, "");
+    const rule = /\[data-form="phone"\] \.phone-notices \{([^}]*)\}/.exec(plain);
+    expect(rule).not.toBeNull();
+    const body = rule?.[1] ?? "";
+    expect(body).toMatch(/flex:\s*none/);
+    expect(body).toMatch(/max-height:\s*40%/);
+    expect(body).toMatch(/overflow-y:\s*auto/);
+    // Not in a media rule: also on a phone on its side.
+    const before = plain.slice(0, rule?.index ?? 0);
+    const opened = (before.match(/\{/g) ?? []).length;
+    const closed = (before.match(/\}/g) ?? []).length;
+    expect(opened).toBe(closed);
+  });
+
   test("a failure while the page still shows stays in the page", async () => {
     const { stack } = await startApp();
     await openSettingsGroup();
@@ -359,5 +412,27 @@ describe("the room settings (review of PR #608, decision 3)", () => {
     await settle(() => core.resolve("updateRoom", summary({ brief: "A new brief." })));
     expect(stack.depth()).toBe(1);
     expect(screen.queryByRole("heading", { name: "Room settings", level: 1 })).toBeNull();
+  });
+
+  // Review of PR #608, P1-C and V14: a late save never closes the page that
+  // the user opened again.
+  test("a late save does not close the room settings that the user opened again", async () => {
+    const { core, stack } = await startApp();
+    await openRoomSettings();
+    let slot = slotOf(heading("Room settings"));
+    fireEvent.change(within(slot).getByLabelText("Brief"), { target: { value: "A new brief." } });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    await settle(() => fireEvent.click(within(slot).getByRole("button", { name: "Save" })));
+    await settle(() => vi.advanceTimersByTime(PAGE_WRITE_LIMIT_MS));
+    await settle(() => stack.back());
+    expect(stack.depth()).toBe(1);
+    vi.useRealTimers();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Room settings" })));
+    slot = slotOf(heading("Room settings"));
+    fireEvent.change(within(slot).getByLabelText("Brief"), { target: { value: "My draft." } });
+    await settle(() => core.resolve("updateRoom", summary({ brief: "A new brief." })));
+    expect(stack.depth()).toBe(2);
+    slot = slotOf(heading("Room settings"));
+    expect((within(slot).getByLabelText("Brief") as HTMLTextAreaElement).value).toBe("My draft.");
   });
 });

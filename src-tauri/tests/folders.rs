@@ -5,8 +5,8 @@
 //! before any read, one answer for each path outside of the roots, the real
 //! path (a link out of a root), folders only (no file, no hidden folder), 500
 //! folders, the git mark (none in the folders of the home page), the time
-//! limits (a read and a root that hang) and at most 2 reads at the same
-//! time. The core uses a store in a temporary folder and a HOME in a
+//! limits (a read and a root that hang), at most 2 reads at the same time
+//! and one read for each folder. The core uses a store in a temporary folder and a HOME in a
 //! temporary folder. No CLI runs.
 
 use std::collections::BTreeMap;
@@ -19,8 +19,8 @@ use ai_chatrooms::catalog;
 use ai_chatrooms::cli_env::{ProviderOptions, ProviderService};
 use ai_chatrooms::commands::{
     FOLDER_CHANGED, FolderBrowser, FolderPage, FolderQuery, HIDDEN_PATH, HOME_NAME, MAX_FOLDERS,
-    MAX_READS, NOT_ABSOLUTE, OUTSIDE_ROOTS, READ_LIMIT, READ_TIMED_OUT, READS_BUSY,
-    list_folders_in, list_folders_with,
+    MAX_READS, NOT_ABSOLUTE, OUTSIDE_ROOTS, READ_LIMIT, READ_TIMED_OUT, READS_BUSY, ROOT_LIMIT,
+    ROOT_TIMED_OUT, list_folders_in, list_folders_with,
 };
 use ai_chatrooms::error::{CommandError, ErrorKind};
 use ai_chatrooms::events::{EventSink, RecordingSink};
@@ -812,13 +812,16 @@ async fn a_read_that_hangs_ends_at_the_time_limit_and_keeps_its_place() {
     assert_eq!(browser.free_places(), MAX_READS);
     // The real browser has the limits of the design.
     assert_eq!(READ_LIMIT, Duration::from_secs(5));
-    assert_eq!(ai_chatrooms::commands::ROOT_LIMIT, Duration::from_secs(2));
+    assert_eq!(ROOT_LIMIT, Duration::from_secs(2));
+    assert!(READ_TIMED_OUT.contains("5 s"));
+    assert!(ROOT_TIMED_OUT.contains("2 s"));
 }
 
 #[tokio::test]
 async fn at_most_two_reads_run_at_the_same_time_and_a_third_is_refused_at_once() {
     let rig = Rig::new().await;
-    std::fs::create_dir(rig.home().join("hang")).unwrap();
+    std::fs::create_dir_all(rig.home().join("one").join("hang")).unwrap();
+    std::fs::create_dir_all(rig.home().join("two").join("hang")).unwrap();
     std::fs::create_dir(rig.home().join("quick")).unwrap();
     let gate = Arc::new(Gate::default());
     let _open = OpenOnDrop(Arc::clone(&gate));
@@ -826,9 +829,10 @@ async fn at_most_two_reads_run_at_the_same_time_and_a_third_is_refused_at_once()
     let browser = hanging_browser(limit, &gate);
     assert_eq!(MAX_READS, 2);
 
-    // Two reads that hang take each place, also after their time limit.
-    for _ in 0..MAX_READS {
-        let error = list_in(&rig, &browser, &rig.home().join("hang"))
+    // Two reads of two folders that hang take each place, also after their
+    // time limit.
+    for folder in ["one", "two"] {
+        let error = list_in(&rig, &browser, &rig.home().join(folder).join("hang"))
             .await
             .unwrap_err();
         assert_eq!(error.message, READ_TIMED_OUT);
@@ -844,6 +848,12 @@ async fn at_most_two_reads_run_at_the_same_time_and_a_third_is_refused_at_once()
     assert_eq!(error.kind, ErrorKind::Unavailable);
     assert_eq!(error.message, READS_BUSY);
     assert!(took < limit / 2, "{took:?}");
+    assert_eq!(gate.waiting(), MAX_READS);
+    // A try of a folder whose read runs needs no place: it waits for that read.
+    let error = list_in(&rig, &browser, &rig.home().join("one").join("hang"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.message, READ_TIMED_OUT);
     assert_eq!(gate.waiting(), MAX_READS);
     // The list of the roots takes no place: it still answers.
     let roots = roots_in(&rig, &browser).await;
@@ -861,6 +871,209 @@ async fn at_most_two_reads_run_at_the_same_time_and_a_third_is_refused_at_once()
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
     assert!(page.folders.is_empty());
+}
+
+/// Verify round 2 of PR #608 (P2): the user opens a folder that hangs (macOS
+/// asks at the computer, and nobody is there), and tries it again after the
+/// time limit. The second call waits for the same read and takes no place,
+/// so another folder still opens. When the read ends, both calls of the
+/// folder that are still waiting get its page.
+#[tokio::test]
+async fn a_folder_that_hangs_keeps_one_place_when_the_user_tries_it_again() {
+    let rig = Rig::new().await;
+    std::fs::create_dir_all(rig.home().join("hang").join("inner")).unwrap();
+    std::fs::create_dir(rig.home().join("quick")).unwrap();
+    let gate = Arc::new(Gate::default());
+    let _open = OpenOnDrop(Arc::clone(&gate));
+    let limit = Duration::from_millis(300);
+    let browser = hanging_browser(limit, &gate);
+    let hang = rig.home().join("hang");
+
+    // Three tries of the folder: each one ends at its own limit.
+    for _ in 0..3 {
+        let started = tokio::time::Instant::now();
+        let error = list_in(&rig, &browser, &hang).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Unavailable);
+        assert_eq!(error.message, READ_TIMED_OUT);
+        assert!(started.elapsed() >= limit, "{:?}", started.elapsed());
+    }
+    // One read runs, in one place.
+    assert_eq!(gate.waiting(), 1);
+    assert_eq!(browser.free_places(), MAX_READS - 1);
+    // The same folder by another text (`.` and `..`) is the same read.
+    let again = rig.home().join("x").join("..").join(".").join("hang");
+    let error = list_in(&rig, &browser, &again).await.unwrap_err();
+    assert_eq!(error.message, READ_TIMED_OUT);
+    assert_eq!(gate.waiting(), 1);
+    // Another folder opens.
+    let page = list_in(&rig, &browser, &rig.home().join("quick"))
+        .await
+        .unwrap();
+    assert!(page.folders.is_empty());
+    // A try that waits when the read ends gets its page, and the place comes
+    // free.
+    let (answer, ()) = tokio::join!(list_in(&rig, &browser, &hang), async {
+        tokio::time::sleep(limit / 3).await;
+        gate.open();
+    });
+    let page = answer.unwrap();
+    assert_eq!(names(&page), ["inner"]);
+    assert_eq!(gate.waiting(), 1);
+    for _ in 0..200 {
+        if browser.free_places() == MAX_READS {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(browser.free_places(), MAX_READS);
+    // A later call starts a new read.
+    let page = list_in(&rig, &browser, &hang).await.unwrap();
+    assert_eq!(names(&page), ["inner"]);
+    assert_eq!(gate.waiting(), 2);
+}
+
+/// Verify round 2 of PR #608 (P3-3): through a link of the user into a
+/// hidden folder, a missing name and a name that exists get the same answer.
+#[tokio::test]
+async fn a_link_into_a_hidden_folder_tells_no_name_in_it() {
+    let rig = Rig::new().await;
+    let secret = rig.home().join(".secret");
+    std::fs::create_dir_all(secret.join("exists")).unwrap();
+    std::fs::write(secret.join("key"), "x").unwrap();
+    platform::dir_link(&secret, &rig.home().join("h")).unwrap();
+    let mut paths = vec![
+        rig.home().join("h"),
+        rig.home().join("h").join("exists"),
+        rig.home().join("h").join("key"),
+        rig.home().join("h").join("missing"),
+        rig.home().join("h").join("missing").join("deeper"),
+    ];
+    // The same through a link into a folder that the system hides.
+    let flagged = rig.home().join("flagged");
+    std::fs::create_dir_all(flagged.join("exists")).unwrap();
+    if hide(&flagged) {
+        platform::dir_link(&flagged, &rig.home().join("f")).unwrap();
+        paths.push(rig.home().join("f").join("exists"));
+        paths.push(rig.home().join("f").join("missing"));
+    }
+    for path in paths {
+        let error = rig.list(Some(&path)).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{path:?}");
+        assert_eq!(error.message, HIDDEN_PATH, "{path:?}");
+    }
+    // Inside a folder that shows, a missing name is still "does not exist".
+    let error = rig
+        .list(Some(&rig.home().join("missing")))
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ErrorKind::NotFound);
+}
+
+/// Verify round 2 of PR #608 (P3-1): on Windows, only the attribute "hidden"
+/// hides a folder, as in Explorer. The rule is a function of the attributes,
+/// so this test runs on each system.
+#[test]
+fn only_the_hidden_attribute_hides_a_folder_on_windows() {
+    // `FILE_ATTRIBUTE_HIDDEN`, `_SYSTEM`, `_DIRECTORY`, `_READONLY`, `_REPARSE_POINT`.
+    let (hidden, system, directory, readonly, reparse) = (0x2, 0x4, 0x10, 0x1, 0x400);
+    assert!(platform::windows_attributes_are_hidden(hidden | directory));
+    assert!(platform::windows_attributes_are_hidden(
+        hidden | system | directory | reparse
+    ));
+    assert!(!platform::windows_attributes_are_hidden(system | directory));
+    assert!(!platform::windows_attributes_are_hidden(
+        readonly | system | directory
+    ));
+    assert!(!platform::windows_attributes_are_hidden(
+        directory | reparse
+    ));
+}
+
+/// Verify round 2 of PR #608 (P3-5, W14): the roots wait for their own
+/// limit, not for the limit of a page.
+#[tokio::test]
+async fn the_roots_wait_for_their_own_limit_not_for_the_limit_of_a_page() {
+    let rig = Rig::new().await;
+    let slow = rig.dir.path().join("slow-room");
+    std::fs::create_dir(&slow).unwrap();
+    rig.room("slow", &slow).await;
+    let gate = Arc::new(Gate::default());
+    let _open = OpenOnDrop(Arc::clone(&gate));
+    let hook_gate = Arc::clone(&gate);
+    let root_limit = Duration::from_millis(200);
+    let browser = FolderBrowser::new(Duration::from_secs(3))
+        .with_root_limit(root_limit)
+        .with_root_hook(Arc::new(move |path: Option<&str>| {
+            if path.is_some_and(|path| path.ends_with("slow-room")) {
+                hook_gate.wait();
+            }
+        }));
+    let started = tokio::time::Instant::now();
+    let roots = roots_in(&rig, &browser).await;
+    let took = started.elapsed();
+    assert!(took >= root_limit, "{took:?}");
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert_eq!(names(&roots), [HOME_NAME]);
+    // A folder of that room gets the sentence of the roots.
+    let error = list_in(&rig, &browser, &slow).await.unwrap_err();
+    assert_eq!(error.kind, ErrorKind::Unavailable);
+    assert_eq!(error.message, ROOT_TIMED_OUT);
+    // The browser of the app: the roots wait less than a page.
+    assert!(ROOT_LIMIT < READ_LIMIT);
+}
+
+/// Verify round 2 of PR #608 (P3-5, W19 and W24): a room whose folder text
+/// leads to the home folder is no second root, and a room folder that became
+/// a file is no root.
+#[tokio::test]
+async fn each_real_root_shows_once_and_a_file_is_no_root() {
+    let rig = Rig::new().await;
+    platform::dir_link(&rig.home(), &rig.dir.path().join("home-link")).unwrap();
+    rig.room("linked", &rig.dir.path().join("home-link")).await;
+    let gone = rig.dir.path().join("gone-room");
+    std::fs::create_dir(&gone).unwrap();
+    rig.room("gone", &gone).await;
+    std::fs::remove_dir(&gone).unwrap();
+    std::fs::write(&gone, "x").unwrap();
+    let roots = rig.list(None).await.unwrap();
+    assert_eq!(names(&roots), [HOME_NAME]);
+    assert_eq!(roots.folders[0].path, rig.real(&rig.home()));
+}
+
+/// Verify round 2 of PR #608 (P3-5): a device name and a name with a dot at
+/// the end go through the command itself, and no read starts.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_device_name_of_windows_is_refused_by_the_command_before_any_read() {
+    let rig = Rig::new().await;
+    let reads = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (page_reads, root_reads) = (Arc::clone(&reads), Arc::clone(&reads));
+    let browser = FolderBrowser::new(READ_LIMIT)
+        .with_hook(Arc::new(move |path: Option<&str>| {
+            page_reads
+                .lock()
+                .unwrap()
+                .push(path.unwrap_or("").to_owned());
+        }))
+        .with_root_hook(Arc::new(move |path: Option<&str>| {
+            root_reads
+                .lock()
+                .unwrap()
+                .push(path.unwrap_or("").to_owned());
+        }));
+    for path in [
+        rig.home().join("CON"),
+        rig.home().join("nul.txt"),
+        rig.home().join("x."),
+        rig.home().join("x ").join("y"),
+        rig.home().join("COM1").join("inner"),
+    ] {
+        let error = list_in(&rig, &browser, &path).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Invalid, "{path:?}");
+        assert_eq!(error.message, OUTSIDE_ROOTS, "{path:?}");
+    }
+    let seen = reads.lock().unwrap().clone();
+    assert!(seen.is_empty(), "{seen:?}");
 }
 
 /// The review of PR #608 (P2-3): a room folder that does not answer (a share
@@ -904,7 +1117,7 @@ async fn a_root_that_does_not_answer_is_left_out_and_breaks_nothing_else() {
         .await
         .unwrap_err();
     assert_eq!(error.kind, ErrorKind::Unavailable);
-    assert_eq!(error.message, READ_TIMED_OUT);
+    assert_eq!(error.message, ROOT_TIMED_OUT);
     assert_eq!(browser.free_places(), MAX_READS);
     // When the root answers, it shows again.
     gate.open();

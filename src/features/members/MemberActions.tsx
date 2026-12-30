@@ -255,6 +255,8 @@ export function RemoveControl(props: {
   const refocus = useBackFocus(step === "idle", trigger);
 
   function cancel(): void {
+    // After the time limit: the user leaves the question, and the write goes on.
+    if (write.late) write.leave();
     refocus();
     setStep("idle");
   }
@@ -267,6 +269,9 @@ export function RemoveControl(props: {
     if (error !== null) {
       write.failed(error);
       setFailure(error);
+      // A question that the user opened again after the limit stays, and the
+      // focus stays where the user put it (review of PR #608, P1-C).
+      if (write.gone()) return;
       refocus();
       setStep("idle");
     } else {
@@ -351,6 +356,8 @@ export function DeleteWorktreeControl(props: {
   const refocus = useBackFocus(step === "idle", trigger);
 
   function cancel(): void {
+    // After the time limit: the user leaves the question, and the write goes on.
+    if (write.late) write.leave();
     refocus();
     setStep("idle");
   }
@@ -360,8 +367,12 @@ export function DeleteWorktreeControl(props: {
     setFailure(null);
     const error = await attempt(() => props.onDeleteWorktree(member.id, force));
     setBusy(false);
-    refocus();
-    setStep("idle");
+    // A question that the user opened again after the limit stays, and the
+    // focus stays where the user put it (review of PR #608, P1-C).
+    if (!write.gone()) {
+      refocus();
+      setStep("idle");
+    }
     if (error !== null) {
       write.failed(error);
       setFailure(error);

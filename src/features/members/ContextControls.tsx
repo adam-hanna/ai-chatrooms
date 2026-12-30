@@ -160,8 +160,16 @@ export function ContextActionsPart(
   }
 
   function close(back: () => void): void {
+    // After the time limit: the user leaves the dialog, and the write goes on.
+    if (write.late) write.leave();
     back();
     setOpen("none");
+  }
+
+  // The end of a write: close its dialog only when the user did not leave it
+  // (a dialog opened again after the limit stays; review of PR #608, P1-C).
+  function closeAfter(back: () => void): void {
+    if (!write.gone()) close(back);
   }
 
   const { onCompact, onRestart, onStopTurn, onStartFresh, onOpenAgent, onOpenEdit } = props;
@@ -266,7 +274,7 @@ export function ContextActionsPart(
           late={busy === "Compact" && write.late}
           onCompact={async (keep) => {
             if (await run("Compact", () => onCompact(member.id, keep))) {
-              close(backFromCompact);
+              closeAfter(backFromCompact);
             }
           }}
           onCancel={() => close(backFromCompact)}
@@ -288,7 +296,7 @@ export function ContextActionsPart(
           late={busy === "Restart" && write.late}
           onConfirm={() =>
             void run("Restart", () => onRestart(member.id)).then((ok) => {
-              if (ok) close(backFromRestart);
+              if (ok) closeAfter(backFromRestart);
             })
           }
           onCancel={() => close(backFromRestart)}
@@ -310,7 +318,7 @@ export function ContextActionsPart(
           late={busy === "Start fresh" && write.late}
           onConfirm={() =>
             void run("Start fresh", () => onStartFresh(member.id)).then((ok) => {
-              if (ok) close(backFromFresh);
+              if (ok) closeAfter(backFromFresh);
             })
           }
           onCancel={() => close(backFromFresh)}

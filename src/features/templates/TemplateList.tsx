@@ -68,6 +68,8 @@ function TemplateRow(props: {
     what: `The template ${template.name} was not deleted`,
   });
   const closeMenu = (): void => {
+    // After the time limit of the delete: the user leaves the sheet, and the delete goes on.
+    if (write.late) write.leave();
     setMenuOpen(false);
     setConfirming(false);
   };
@@ -88,6 +90,8 @@ function TemplateRow(props: {
     setError(null);
     try {
       await (action === "use" ? props.onUse(template.id) : props.onDelete(template.id));
+      // A sheet that the user opened again after the limit stays (review of PR #608, P1-C).
+      if (action === "delete" && write.gone()) return;
       setConfirming(false);
       setMenuOpen(false);
     } catch (reason: unknown) {

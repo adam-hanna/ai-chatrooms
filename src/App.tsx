@@ -552,6 +552,9 @@ export type PhonePage = "main" | "sub" | "approvals";
 /** The pages whose writes have a time limit: Back waits for them and says why. */
 const PAGES_THAT_WAIT: readonly PhonePage[] = ["main", "sub"];
 
+/** A notice of the phone shell after a late write; `made`: a room that a create made. */
+type ShellNotice = LateFailure & { made?: boolean };
+
 /**
  * The phone form of the shell (docs/design-phone.md, section 14; phone issue
  * 3.2). One page at a time: the list of rooms is the first page, and each
@@ -639,18 +642,32 @@ function PhoneShell(props: {
   // The notices of the writes that ended after their form went (review of
   // PR #608, P1-A and decision 1): a room that a wizard made after the user
   // left it, and each failed write. One notice for each item. A notice goes
-  // with OK, with Open, when a new write of its item starts, and when its
-  // room goes.
-  const [lateNotices, setLateNotices] = useState<(LateFailure & { made?: boolean })[]>([]);
-  const addLateNotice = useCallback((notice: LateFailure & { made?: boolean }) => {
+  // with its own OK or Open, when a new write of its item starts, and when
+  // its room goes. A notice "the room was made" also goes when its room
+  // opens from the list.
+  const [lateNotices, setLateNotices] = useState<ShellNotice[]>([]);
+  const addLateNotice = useCallback((notice: ShellNotice) => {
     setLateNotices((current) => [...current.filter((item) => item.key !== notice.key), notice]);
   }, []);
-  const dropLateNotices = useCallback((drop: (notice: LateFailure) => boolean) => {
+  const dropLateNotices = useCallback((drop: (notice: ShellNotice) => boolean) => {
     setLateNotices((current) => {
       const next = current.filter((notice) => !drop(notice));
       return next.length === current.length ? current : next;
     });
   }, []);
+  // `pnpm dev:phone` only (the mode `PHONE_BROWSER_MODE` of
+  // `src/phone/modules.ts`; the desktop build must not import that folder):
+  // a hook that puts invented notices in the shell, for the screenshots of
+  // many notices. Vite writes the mode as a constant, so each other build
+  // drops this code.
+  useEffect(() => {
+    if (import.meta.env.MODE !== "phone-browser") return;
+    const dev = window as { __aichatroomsDevNotice?: ((notice: ShellNotice) => void) | undefined };
+    dev.__aichatroomsDevNotice = addLateNotice;
+    return () => {
+      dev.__aichatroomsDevNotice = undefined;
+    };
+  }, [addLateNotice]);
   const lateFailures = useMemo(
     () => ({
       report: addLateNotice,
@@ -744,9 +761,13 @@ function PhoneShell(props: {
       ?.querySelector<HTMLElement>("h1")
       ?.focus();
   }, [top]);
+  // A room that opens (from the list or from a notice) takes away only the
+  // notice "the room was made": that notice is done. A failure notice of the
+  // room stays until its own OK or Open, a new write of its item or the end
+  // of its room (review of PR #608, P3 2).
   const openRoom = useCallback(
     (roomId: string) => {
-      dropLateNotices((notice) => notice.roomId === roomId);
+      dropLateNotices((notice) => notice.made === true && notice.roomId === roomId);
       actions.selectRoom(roomId);
       shownRoom.current = roomId;
       openPage("main");
@@ -845,8 +866,10 @@ function PhoneShell(props: {
   subKey.current = sub?.key ?? null;
   // The view of the page under the sub page. A sub page belongs to it: when
   // the page under it shows another view or another room (a delete of the
-  // last room gives the wizard), the sub page goes.
-  const ownerNow = `${state.view}:${state.activeRoomId ?? ""}`;
+  // last room gives the wizard), the sub page goes. Only the view of a room
+  // has a room: a room that becomes active under Settings (a late create with
+  // no room before it) does not close a settings group (review of PR #608, P2-C).
+  const ownerNow = state.view === "room" ? `room:${state.activeRoomId ?? ""}` : state.view;
   const owner = useRef(ownerNow);
   owner.current = ownerNow;
   const [subOwner, setSubOwner] = useState<string | null>(null);
@@ -925,59 +948,68 @@ function PhoneShell(props: {
         <span className="phone-approvals-bar-open"> · Open</span>
       </button>
     ) : null;
+  // The notices of the shell are in one box with a height limit and its own
+  // scroll: many notices never cover the page (review of PR #608, P3 1). The
+  // reason of a refused Back is outside the box, so that it always shows.
   const notices = (
     <>
-      <Notice
-        what="The open approval requests could not be read"
-        error={state.readErrors.approvals}
-        onRetry={actions.reload}
-      />
-      <RoomDeletedNotice deleted={state.roomDeleted} onDismiss={actions.dismissRoomDeleted} />
-      {answerFailures.map((failure) => (
-        <div key={failure.id} className="notice notice-error" role="alert">
-          <span>{failure.text}</span>{" "}
-          <button type="button" onClick={openApprovals}>
-            Open
-          </button>{" "}
-          <button
-            type="button"
-            onClick={() =>
-              setAnswerFailures((current) => current.filter((item) => item.id !== failure.id))
-            }
-          >
-            OK
-          </button>
-        </div>
-      ))}
-      {lateNotices.map((notice) => (
-        <div
-          key={notice.key}
-          className={notice.made === true ? "notice" : "notice notice-error"}
-          role={notice.made === true ? "status" : "alert"}
-        >
-          <span>{notice.text}</span>{" "}
-          {notice.roomId !== null && state.rooms[notice.roomId] !== undefined && (
-            <>
-              <button
-                type="button"
-                onClick={() => {
-                  if (notice.roomId !== null) openRoom(notice.roomId);
-                }}
-              >
-                Open
-              </button>{" "}
-            </>
-          )}
-          <button type="button" onClick={() => dropLateNotices((item) => item.key === notice.key)}>
-            OK
-          </button>
-        </div>
-      ))}
       {refused !== null && refusedBusy && (
         <p className="notice phone-busy" role="status">
           {refused.text}
         </p>
       )}
+      <div className="phone-notices">
+        <Notice
+          what="The open approval requests could not be read"
+          error={state.readErrors.approvals}
+          onRetry={actions.reload}
+        />
+        <RoomDeletedNotice deleted={state.roomDeleted} onDismiss={actions.dismissRoomDeleted} />
+        {answerFailures.map((failure) => (
+          <div key={failure.id} className="notice notice-error" role="alert">
+            <span>{failure.text}</span>{" "}
+            <button type="button" onClick={openApprovals}>
+              Open
+            </button>{" "}
+            <button
+              type="button"
+              onClick={() =>
+                setAnswerFailures((current) => current.filter((item) => item.id !== failure.id))
+              }
+            >
+              OK
+            </button>
+          </div>
+        ))}
+        {lateNotices.map((notice) => (
+          <div
+            key={notice.key}
+            className={notice.made === true ? "notice" : "notice notice-error"}
+            role={notice.made === true ? "status" : "alert"}
+          >
+            <span>{notice.text}</span>{" "}
+            {notice.roomId !== null && state.rooms[notice.roomId] !== undefined && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    dropLateNotices((item) => item.key === notice.key);
+                    if (notice.roomId !== null) openRoom(notice.roomId);
+                  }}
+                >
+                  Open
+                </button>{" "}
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => dropLateNotices((item) => item.key === notice.key)}
+            >
+              OK
+            </button>
+          </div>
+        ))}
+      </div>
     </>
   );
 

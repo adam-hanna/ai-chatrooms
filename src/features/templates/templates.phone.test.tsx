@@ -82,6 +82,61 @@ test("Save as template: after the limit, the Cancel of the replace question clos
   await settle(() => save.resolve());
 });
 
+/** The sheet and a button that opens it again: each open is a new sheet. */
+function ReopenHarness(props: { onSave: () => Promise<void> }): JSX.Element {
+  const [opens, setOpens] = useState(1);
+  const [open, setOpen] = useState(true);
+  return (
+    <>
+      <button
+        type="button"
+        onClick={() => {
+          setOpens((count) => count + 1);
+          setOpen(true);
+        }}
+      >
+        Save as template
+      </button>
+      {open && (
+        <SaveTemplateDialog
+          key={opens}
+          initialName="Loop"
+          existingNames={[]}
+          onSave={props.onSave}
+          onClose={() => setOpen(false)}
+        />
+      )}
+    </>
+  );
+}
+
+// Review of PR #608, P1-C and V13: a late save never closes a second sheet.
+test("Save as template: a late save does not close the sheet that the user opened again", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const first = deferred<void>();
+  const onSave = vi.fn(() => first.promise);
+  render(<ReopenHarness onSave={onSave} />);
+  let sheet = screen.getByRole("dialog", { name: "Save as template" });
+  await settle(() => fireEvent.click(within(sheet).getByRole("button", { name: "Save" })));
+  act(() => {
+    vi.advanceTimersByTime(PAGE_WRITE_LIMIT_MS);
+  });
+  await settle(() => fireEvent.click(within(sheet).getByRole("button", { name: "Cancel" })));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  vi.useRealTimers();
+  await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save as template" })));
+  sheet = screen.getByRole("dialog", { name: "Save as template" });
+  fireEvent.change(within(sheet).getByLabelText("Template name"), {
+    target: { value: "My draft" },
+  });
+  await settle(() => first.resolve());
+  sheet = screen.getByRole("dialog", { name: "Save as template" });
+  expect((within(sheet).getByLabelText("Template name") as HTMLInputElement).value).toBe(
+    "My draft",
+  );
+  expect(onSave).toHaveBeenCalledTimes(1);
+});
+
 const TEMPLATE = {
   id: "t-1",
   name: "Loop",
@@ -118,6 +173,33 @@ test("the template menu: after the limit of a delete, Cancel closes the sheet", 
   await settle(() => fireEvent.click(cancel));
   expect(screen.queryByRole("dialog")).toBeNull();
   await settle(() => remove.resolve());
+});
+
+test("the template menu: a late delete does not close the sheet that the user opened again", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const remove = deferred<void>();
+  render(
+    <TemplateList
+      templates={[TEMPLATE]}
+      onUse={() => Promise.resolve()}
+      onDelete={() => remove.promise}
+    />,
+  );
+  await settle(() => fireEvent.click(screen.getByRole("button", { name: "Menu" })));
+  let sheet = screen.getByRole("dialog", { name: "Loop" });
+  await settle(() => fireEvent.click(within(sheet).getByRole("button", { name: "Delete" })));
+  await settle(() =>
+    fireEvent.click(within(sheet).getByRole("button", { name: "Delete the template" })),
+  );
+  act(() => {
+    vi.advanceTimersByTime(PAGE_WRITE_LIMIT_MS);
+  });
+  await settle(() => fireEvent.click(within(sheet).getByRole("button", { name: "Cancel" })));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await settle(() => fireEvent.click(screen.getByRole("button", { name: "Menu" })));
+  sheet = screen.getByRole("dialog", { name: "Loop" });
+  await settle(() => remove.resolve());
+  expect(screen.getByRole("dialog", { name: "Loop" })).toBe(sheet);
 });
 
 test("the brief of a template shows in full on the phone", () => {

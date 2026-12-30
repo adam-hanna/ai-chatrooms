@@ -370,6 +370,7 @@ export function MembersPanel(
         {addModeratorShown && props.onSetModerator !== undefined && (
           <AddModerator
             members={members}
+            roomId={room.id}
             providers={providers}
             listModels={props.listModels}
             defaults={props.defaults}

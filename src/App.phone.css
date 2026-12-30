@@ -108,6 +108,27 @@
   flex: none;
 }
 
+/*
+ * The notices of the shell (App.tsx): one box with a height limit and its
+ * own scroll, also on a phone on its side, so that many notices never cover
+ * the page (review of PR #608, P3 1).
+ */
+[data-form="phone"] .phone-notices {
+  flex: none;
+  max-height: 40%;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+[data-form="phone"] .phone-notices:empty {
+  display: none;
+}
+
+[data-form="phone"] .phone-notices > .notice:last-child {
+  margin-bottom: var(--space-2);
+}
+
 /* A text that opens (`details`): the line is a target for a finger. */
 [data-form="phone"] summary {
   min-height: 44px;

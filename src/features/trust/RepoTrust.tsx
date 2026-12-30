@@ -313,7 +313,11 @@ function TrustBody(props: {
   );
 }
 
-function TrustQuestion(props: {
+/**
+ * The question of Trust. After the time limit of the change (`late`), Trust
+ * stays off by itself, also with no other guard (exported for its test).
+ */
+export function TrustQuestion(props: {
   root: string;
   busy: boolean;
   late: boolean;

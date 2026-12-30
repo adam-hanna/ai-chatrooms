@@ -14,11 +14,12 @@
 //!      Each other path gets [`OUTSIDE_ROOTS`], whether it exists or not.
 //!   2. Its real path: inside a real root, with no part between the root and
 //!      the folder that the system hides ([`platform::is_hidden_entry`]: the
-//!      hidden flag of macOS, the hidden and system attributes of Windows).
+//!      hidden flag of macOS, the hidden attribute of Windows).
 //!      When the real path cannot be resolved, the nearest entry above that
-//!      exists decides: inside a root, the error of the read; outside of
-//!      each root, or a broken link, [`OUTSIDE_ROOTS`]. So the answer for a
-//!      path outside of the roots never tells if it exists.
+//!      exists decides: inside a root, the error of the read; inside a
+//!      hidden folder, [`HIDDEN_PATH`]; outside of each root, or a broken
+//!      link, [`OUTSIDE_ROOTS`]. So the answer for a path outside of the
+//!      roots, or inside a hidden folder, never tells if it exists.
 //!   3. After the read, the real path again: a folder that became a link
 //!      during the read gives [`FOLDER_CHANGED`].
 //! - A page holds folders only: no file, no hidden folder, no size and no
@@ -35,12 +36,19 @@
 //! - The roots are resolved apart from the read of a page: each one in its
 //!   own blocking task with a limit of [`ROOT_LIMIT`], and at most one task
 //!   for each root at a time (a second call waits for the same task). A root
-//!   that does not answer in the limit is left out of that answer.
+//!   that does not answer in the limit is left out of that answer, and a
+//!   folder in it gets [`ROOT_TIMED_OUT`].
 //! - The read of a page runs in a blocking task with a limit of
 //!   [`READ_LIMIT`], and at most [`MAX_READS`] of them run at the same time.
 //!   A read that does not end keeps its place until it ends, so a folder
 //!   that hangs cannot start more blocking threads. A call with no free
 //!   place gets [`READS_BUSY`] at once. The list of the roots takes no place.
+//! - At most one read for each folder (the query path by text) runs at a
+//!   time. A second call for a folder whose read still runs waits for the
+//!   same read, with its own limit, and takes no place. So one folder that
+//!   hangs (macOS asks at the computer, a network folder) keeps one place
+//!   only, and the user can choose another folder. Two different folders
+//!   that hang still take both places until their system calls return.
 //!
 //! The command only reads the file system. It writes nothing and starts no
 //! program. The limits protect the user from a long or a confusing list; they
@@ -93,6 +101,11 @@ pub const FOLDER_CHANGED: &str = "the folder changed during the read; try again"
 /// The message of a read that did not end in the time limit.
 pub const READ_TIMED_OUT: &str = "the folder did not answer in 5 s. A network folder can be slow, \
      or the computer asks for permission. Answer there, or choose another folder.";
+
+/// The message of a folder of a room whose folder did not answer in the
+/// limit of the roots ([`ROOT_LIMIT`]).
+pub const ROOT_TIMED_OUT: &str = "the folder of this room did not answer in 2 s. A network folder \
+     can be slow. Try again later, or choose another folder.";
 
 /// The message when each place for a read is taken.
 pub const READS_BUSY: &str =
@@ -163,6 +176,26 @@ type RootFacts = Option<(PathBuf, bool)>;
 /// that needs the root waits for the same answer.
 type Resolving = (watch::Receiver<Option<RootFacts>>, tokio::time::Instant);
 
+/// The read of one page, while it runs: each call for the same folder waits
+/// for the same answer.
+type Reading = watch::Receiver<Option<Result<FolderPage, CommandError>>>;
+
+/// Removes the read of a folder from the list of the reads that run, when
+/// the read ends (also when its task stops with a panic).
+struct ReadEntry {
+    map: Arc<Mutex<HashMap<PathBuf, Reading>>>,
+    key: PathBuf,
+}
+
+impl Drop for ReadEntry {
+    fn drop(&mut self) {
+        self.map
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
+    }
+}
+
 /// The limits of the reads: the time limits and the places. The command
 /// uses one browser for the whole app ([`FolderBrowser::shared`]).
 #[derive(Clone)]
@@ -171,6 +204,7 @@ pub struct FolderBrowser {
     root_limit: Duration,
     places: Arc<Semaphore>,
     resolving: Arc<Mutex<HashMap<PathBuf, Resolving>>>,
+    reading: Arc<Mutex<HashMap<PathBuf, Reading>>>,
     #[cfg(any(test, feature = "test-support"))]
     hook: Option<ReadHook>,
     #[cfg(any(test, feature = "test-support"))]
@@ -188,6 +222,7 @@ impl FolderBrowser {
             root_limit: ROOT_LIMIT.min(limit),
             places: Arc::new(Semaphore::new(MAX_READS)),
             resolving: Arc::default(),
+            reading: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             hook: None,
             #[cfg(any(test, feature = "test-support"))]
@@ -227,6 +262,15 @@ impl FolderBrowser {
     #[must_use]
     pub fn with_checked_hook(mut self, hook: ReadHook) -> Self {
         self.checked_hook = Some(hook);
+        self
+    }
+
+    /// This browser with another limit for the roots (tests: a root limit
+    /// that is shorter than the limit of a page).
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_root_limit(mut self, root_limit: Duration) -> Self {
+        self.root_limit = root_limit;
         self
     }
 
@@ -313,6 +357,48 @@ impl FolderBrowser {
                 .remove(&candidate);
         }));
         wait
+    }
+
+    /// The read of the page of `path`: the one that runs, else a new one in
+    /// a free place. `None`: no read of `path` runs and no place is free.
+    fn read_task(&self, roots: Roots, path: PathBuf) -> Option<Reading> {
+        let mut reading = self.reading.lock().unwrap_or_else(PoisonError::into_inner);
+        // A read of the same folder still runs: wait for it, with no place.
+        if let Some(wait) = reading.get(&path) {
+            return Some(wait.clone());
+        }
+        let place = Arc::clone(&self.places).try_acquire_owned().ok()?;
+        let (send, wait) = watch::channel(None);
+        reading.insert(path.clone(), wait.clone());
+        drop(reading);
+        let entry = ReadEntry {
+            map: Arc::clone(&self.reading),
+            key: path.clone(),
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        let (hook, checked_hook) = (self.hook.clone(), self.checked_hook.clone());
+        // The task is not awaited here: the caller waits for its answer up to
+        // its limit. The place stays taken until the read ends, also after
+        // the time limit: a folder that hangs keeps its thread.
+        drop(tokio::task::spawn_blocking(move || {
+            let _place = place;
+            // Dropped after the answer is sent: a later call starts a new read.
+            let _entry = entry;
+            #[cfg(any(test, feature = "test-support"))]
+            if let Some(hook) = hook {
+                hook(path.to_str());
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            let checked = |path: &Path| {
+                if let Some(hook) = &checked_hook {
+                    hook(path.to_str());
+                }
+            };
+            #[cfg(not(any(test, feature = "test-support")))]
+            let checked = |_: &Path| {};
+            send.send_replace(Some(read_page(&roots, &path, checked)));
+        }));
+        Some(wait)
     }
 }
 
@@ -456,43 +542,27 @@ pub async fn list_folders_in(
         Place::Hidden => return Err(CommandError::new(ErrorKind::Invalid, HIDDEN_PATH)),
         // A root that does not answer is not read again for its folders.
         Place::Outside if place_by_text(&path, &roots.silent) != Place::Outside => {
-            return Err(CommandError::new(ErrorKind::Unavailable, READ_TIMED_OUT));
+            return Err(CommandError::new(ErrorKind::Unavailable, ROOT_TIMED_OUT));
         }
         Place::Outside => return Err(outside()),
     }
 
-    let Ok(place) = Arc::clone(&browser.places).try_acquire_owned() else {
+    let Some(mut read) = browser.read_task(roots, path) else {
         tracing::warn!(command = COMMAND, "each place for a folder read is taken");
         return Err(CommandError::new(ErrorKind::Unavailable, READS_BUSY));
     };
-    #[cfg(any(test, feature = "test-support"))]
-    let (hook, checked_hook) = (browser.hook.clone(), browser.checked_hook.clone());
-    let read = tokio::task::spawn_blocking(move || {
-        // The place stays taken until the read ends, also after the time
-        // limit: a folder that hangs keeps its thread.
-        let _place = place;
-        #[cfg(any(test, feature = "test-support"))]
-        if let Some(hook) = hook {
-            hook(path.to_str());
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        let checked = |path: &Path| {
-            if let Some(hook) = &checked_hook {
-                hook(path.to_str());
-            }
-        };
-        #[cfg(not(any(test, feature = "test-support")))]
-        let checked = |_: &Path| {};
-        read_page(&roots, &path, checked)
-    });
-    match tokio::time::timeout(browser.limit, read).await {
-        Ok(Ok(Ok(page))) => Ok(page),
-        Ok(Ok(Err(error))) => {
+    let answer = tokio::time::timeout(browser.limit, read.wait_for(Option::is_some))
+        .await
+        .map(|answer| answer.map(|value| value.clone()));
+    match answer {
+        Ok(Ok(Some(Ok(page)))) => Ok(page),
+        Ok(Ok(Some(Err(error)))) => {
             tracing::debug!(command = COMMAND, kind = ?error.kind, "the command failed");
             Err(error)
         }
-        Ok(Err(error)) => {
-            tracing::warn!(command = COMMAND, %error, "the folder read failed");
+        // The task ended with no answer (a panic).
+        Ok(Ok(None) | Err(_)) => {
+            tracing::warn!(command = COMMAND, "the folder read ended with no answer");
             Err(CommandError::new(
                 ErrorKind::Internal,
                 "the folder read failed; the log has the details",
@@ -663,7 +733,8 @@ fn read_page(
 
 /// The error of a path under a root (by text) whose real path cannot be
 /// resolved. The nearest entry above that exists decides, so that a path
-/// outside of each root (through a link) gets [`OUTSIDE_ROOTS`] whether it
+/// outside of each root (through a link) gets [`OUTSIDE_ROOTS`], and a path
+/// in a hidden folder (through a link) gets [`HIDDEN_PATH`], whether it
 /// exists or not.
 fn unresolved(roots: &Roots, path: &Path, error: &std::io::Error) -> CommandError {
     let real_roots = roots.real_paths();
@@ -674,8 +745,11 @@ fn unresolved(roots: &Roots, path: &Path, error: &std::io::Error) -> CommandErro
                 // A broken link, or a loop of links, leads nowhere inside a
                 // root.
                 Err(_) => outside(),
-                Ok(real) if place_on_disk(&real, &real_roots) == Place::Outside => outside(),
-                Ok(_) => read_error(error),
+                Ok(real) => match place_on_disk(&real, &real_roots) {
+                    Place::Outside => outside(),
+                    Place::Hidden => CommandError::new(ErrorKind::Invalid, HIDDEN_PATH),
+                    Place::Allowed => read_error(error),
+                },
             };
         }
         entry = current.parent();
