@@ -41,6 +41,7 @@
     "release:linux": "node scripts/release-linux.mjs",
     "release:smoke:linux": "node scripts/release-smoke-linux.mjs",
     "release:smoke:linux:containers": "node scripts/release-smoke-linux-containers.mjs",
+    "update:smoke": "node scripts/update-smoke.mjs",
     "build:rust": "cargo build --locked --manifest-path src-tauri/Cargo.toml --workspace"
   },
   "dependencies": {
