@@ -3,6 +3,7 @@ import type { InstallResult } from "./InstallResult";
 import type { UpdateCheck } from "./UpdateCheck";
 import type { UpdateOffer } from "./UpdateOffer";
 import type { UpdatePhase } from "./UpdatePhase";
+import type { UpdateSystem } from "./UpdateSystem";
 
 /**
  * The state of the updater for the UI (section 4.1). `get_update_status`
@@ -34,4 +35,10 @@ error: string | null,
  * What the last install did, from `update.json` (section 7.4). Shown
  * until the user closes it.
  */
-lastInstall: InstallResult | null, };
+lastInstall: InstallResult | null, 
+/**
+ * The system of this computer, for the lines of section 9.2 that apply
+ * to one system ("On macOS also ..."). Issue U5: the UI does not guess
+ * it from the webview.
+ */
+system: UpdateSystem, };

@@ -156,6 +156,9 @@ struct Inner {
     fork_watch: Option<Arc<platform::ForkWatch>>,
     /// One writer of `ends` at a time.
     flush_lock: tokio::sync::Mutex<()>,
+    /// The targets of each stop of `stop_all` and `stop_all_blocking`, for
+    /// [`ProcessManager::recorded_alive`] (the updater).
+    quit_targets: Mutex<Vec<StopTarget>>,
 }
 
 impl Inner {
@@ -165,6 +168,12 @@ impl Inner {
 
     fn ends(&self) -> MutexGuard<'_, Vec<(String, EndReason)>> {
         self.ends.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn quit_targets(&self) -> MutexGuard<'_, Vec<StopTarget>> {
+        self.quit_targets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Wakes the fork recorder: a child started or ended, or the manager
@@ -259,6 +268,9 @@ impl Inner {
         };
         let entries: Vec<Entry> = live.drain().map(|(_, entry)| entry).collect();
         drop(live);
+        if let Ok(mut targets) = self.quit_targets.try_lock() {
+            targets.extend(entries.iter().map(Entry::target));
+        }
         std::thread::scope(|scope| {
             for entry in &entries {
                 scope.spawn(move || {
@@ -444,6 +456,7 @@ impl ProcessManager {
             unwritten: Mutex::default(),
             fork_watch: fork_watch.clone(),
             flush_lock: tokio::sync::Mutex::new(()),
+            quit_targets: Mutex::default(),
         });
         if let Some(runtime) = runtime {
             runtime.spawn(heartbeat_task(Arc::downgrade(&inner)));
@@ -488,11 +501,73 @@ impl ProcessManager {
     ///
     /// # Errors
     ///
-    /// Returns a [`ProcessError`] when the watchdog did not end in time.
-    /// Until issue U5: a stub that returns an error.
+    /// Returns [`ProcessError::Io`] with the kind `TimedOut` when the
+    /// watchdog did not end in time.
     pub async fn end_watchdog(&self, limit: Duration) -> Result<(), ProcessError> {
-        let _ = limit;
-        Err(ProcessError::NotImplemented("end_watchdog"))
+        if self.inner.watchdog.is_none() {
+            return Ok(());
+        }
+        let inner = Arc::clone(&self.inner);
+        let ended = tokio::task::spawn_blocking(move || {
+            inner
+                .watchdog
+                .as_ref()
+                .is_none_or(|watchdog| watchdog.close_and_wait(limit))
+        })
+        .await
+        .map_err(|error| ProcessError::Io(std::io::Error::other(error)))?;
+        if ended {
+            tracing::info!("the watchdog ended");
+            Ok(())
+        } else {
+            Err(ProcessError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the watchdog did not end in time",
+            )))
+        }
+    }
+
+    /// The updater (`docs/design-updater.md`, section 7.2, step 4): the
+    /// count of the recorded processes that still live. It counts each
+    /// leader and each recorded descendant of the live children, of the
+    /// children that `stop_all` stopped and of the open entries of the
+    /// watchdog, one time each, by the identity check (a zombie and a reused
+    /// pid count as gone). It reads the system: call it on a blocking
+    /// thread.
+    pub fn recorded_alive(&self) -> usize {
+        let mut targets: Vec<StopTarget> = self.inner.quit_targets().clone();
+        targets.extend(self.inner.live().values().map(Entry::target));
+        if let Some(watchdog) = &self.inner.watchdog {
+            targets.extend(watchdog.open_targets());
+        }
+        let identities: HashSet<ProcessIdentity> = targets
+            .iter()
+            .flat_map(|target| {
+                std::iter::once(target.leader).chain(target.recorded_descendants.iter().copied())
+            })
+            .collect();
+        identities
+            .iter()
+            .filter(|identity| platform::check(identity) == IdentityCheck::Same)
+            .count()
+    }
+
+    /// Tests: records the process `pid` as a target of a stop, as
+    /// `stop_all` does, so that a test can check [`Self::recorded_alive`]
+    /// with a stopped target that still lives. `false` when the process
+    /// does not exist.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn record_stop_for_tests(&self, pid: u32) -> bool {
+        let Some(facts) = platform::facts(pid) else {
+            return false;
+        };
+        let leader = facts.identity();
+        self.inner.quit_targets().push(StopTarget {
+            leader,
+            pgid: leader.pid,
+            recorded_descendants: Vec::new(),
+        });
+        true
     }
 
     /// Normal quit. The stop procedure for each live child, at the same time.
@@ -500,6 +575,9 @@ impl ProcessManager {
     /// It writes `ended_at` with the reason `stopped` and sends `Ended`.
     pub async fn stop_all(&self, grace: Duration) {
         let entries: Vec<Entry> = self.inner.live().drain().map(|(_, entry)| entry).collect();
+        self.inner
+            .quit_targets()
+            .extend(entries.iter().map(Entry::target));
         let tasks: Vec<_> = entries
             .into_iter()
             .map(|entry| {
@@ -1342,6 +1420,8 @@ mod tests {
         let live = manager.live_children();
         assert_eq!(live.len(), 2);
         assert!(live.iter().all(|child| child.owner == "m1"));
+        // The updater: each leader counts (and each recorded descendant).
+        assert!(manager.recorded_alive() >= 2);
         manager.stop_all(Duration::from_secs(2)).await;
         assert!(manager.live_children().is_empty());
         let (mut a, mut b) = (a.control, b.control);
@@ -1350,8 +1430,31 @@ mod tests {
         for id in ids {
             assert_eq!(platform::check(&id), platform::IdentityCheck::Gone);
         }
+        // The stopped children are still known, and none lives.
+        assert_eq!(manager.recorded_alive(), 0);
+        // With no watchdog, its end is at once.
+        manager.end_watchdog(Duration::ZERO).await.unwrap();
         // The sweep never touches the rows of its own manager.
         assert_eq!(manager.sweep().await, SweepReport::default());
+    }
+
+    /// The updater (review of PR #579, P2-7): a stopped target whose process
+    /// still lives counts, and a process that ended does not.
+    #[tokio::test]
+    async fn a_stopped_target_that_still_lives_counts() {
+        let Some(sleep) = platform::posix_tool("sleep") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(dir.path()).await;
+        let mut sleeper = std::process::Command::new(sleep).arg("30").spawn().unwrap();
+        assert_eq!(manager.recorded_alive(), 0);
+        assert!(manager.record_stop_for_tests(sleeper.id()));
+        assert_eq!(manager.recorded_alive(), 1);
+        // The test started this process and holds its handle.
+        sleeper.kill().unwrap();
+        sleeper.wait().unwrap();
+        assert_eq!(manager.recorded_alive(), 0);
     }
 
     /// Review of PR #487: the check of the identity fails while the child
