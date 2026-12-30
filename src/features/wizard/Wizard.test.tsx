@@ -2054,6 +2054,44 @@ describe("the defaults for new agents and rooms", () => {
       }
     });
 
+    test("with a Full auto agent, Enter on a button, in a text area and during IME input works as before", async () => {
+      const { onCreate } = renderWizard({ defaults: ASK });
+      await settle();
+      await fillRoom();
+      await addAgent("impl", { preset: "full_auto" });
+      const warning = screen.getByRole("complementary", { name: "Full auto warning" });
+      const brief = text("Brief");
+      brief.focus();
+      // A new line in the Brief: the handler does not stop the key.
+      expect(fireEvent.keyDown(brief, { key: "Enter" })).toBe(true);
+      expect(document.activeElement).toBe(brief);
+      const name = text("Room name");
+      name.focus();
+      // The Enter that ends an IME composition is no submit.
+      expect(fireEvent.keyDown(name, { key: "Enter", isComposing: true })).toBe(true);
+      expect(document.activeElement).toBe(name);
+      expect(document.activeElement).not.toBe(warning);
+      expect(onCreate).not.toHaveBeenCalled();
+      // Enter on the focused Start button clicks it: the room starts.
+      const startButton = screen.getByRole("button", { name: "Start" });
+      startButton.focus();
+      expect(fireEvent.keyDown(startButton, { key: "Enter" })).toBe(true);
+      await start();
+      expect(onCreate).toHaveBeenCalledTimes(1);
+    });
+
+    test("the warning that takes the focus has its text as its description", async () => {
+      renderWizard({ defaults: ASK });
+      await settle();
+      await addAgent("impl", { preset: "full_auto" });
+      const warning = screen.getByRole("complementary", { name: "Full auto warning" });
+      const ids = (warning.getAttribute("aria-describedby") ?? "").split(" ");
+      const described = ids.map((part) => document.getElementById(part)?.textContent ?? "");
+      expect(described).toHaveLength(2);
+      expect(described[0]).toContain("Each agent runs on Full auto.");
+      expect(described[1]).toBe(FULL_AUTO_WARNING);
+    });
+
     test("with no Full auto agent, Enter starts the room as before", async () => {
       const { onCreate } = renderWizard({ defaults: ASK });
       await settle();

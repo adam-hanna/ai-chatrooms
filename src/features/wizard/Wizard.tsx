@@ -189,12 +189,6 @@ function defaultProvider(providers: readonly ProviderStatus[], index: number): s
   return usable[index % Math.max(usable.length, 1)]?.id ?? "";
 }
 
-/**
- * The types of an `input` where Enter does not submit the form: a button
- * runs its own action (#593).
- */
-const NO_IMPLICIT_SUBMIT: ReadonlySet<string> = new Set(["button", "submit", "reset", "image"]);
-
 /** The open dialog of the wizard: the moderator, a new agent, or an agent of the list. */
 type DialogState =
   | { kind: "moderator"; value: NewModerator; opened: NewModerator }
@@ -714,7 +708,10 @@ export function Wizard(props: WizardProps): JSX.Element {
   function keyDown(event: KeyboardEvent<HTMLFormElement>): void {
     if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
     const target = event.target;
-    if (!(target instanceof HTMLInputElement) || NO_IMPLICIT_SUBMIT.has(target.type)) return;
+    // Only an `input`: Enter on a button runs the button (Start starts the
+    // room), and Enter in a text area makes a new line. The form has no
+    // `input` of the type `submit` or `button`.
+    if (!(target instanceof HTMLInputElement)) return;
     const warning = fullAutoWarning.current;
     if (warning === null) return;
     event.preventDefault();
@@ -1101,8 +1098,9 @@ export function Wizard(props: WizardProps): JSX.Element {
             tabIndex={-1}
             className="wizard-warning wizard-full-auto"
             aria-label="Full auto warning"
+            aria-describedby={`${id}-full-auto-summary ${id}-full-auto-text`}
           >
-            <p>
+            <p id={`${id}-full-auto-summary`}>
               <PresetWarningBadge warning={draft.fullAuto ? "room" : "full_auto"} />{" "}
               <strong>
                 {draft.fullAuto
@@ -1112,7 +1110,7 @@ export function Wizard(props: WizardProps): JSX.Element {
                     : `${fullAuto.length} of ${draft.agents.length} agents run on Full auto.`}
               </strong>
             </p>
-            <p>{FULL_AUTO_WARNING}</p>
+            <p id={`${id}-full-auto-text`}>{FULL_AUTO_WARNING}</p>
           </aside>
         )}
 

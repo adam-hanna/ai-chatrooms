@@ -3688,6 +3688,67 @@ pub(crate) mod tests {
         (dir, hub_rx, actor, fake)
     }
 
+    /// #593 (review of PR #602, P3-2): at the end of the actor, only an
+    /// answer gets `NotAnswerable`, in `ready` and in the inbox. Each other
+    /// command keeps a dropped reply (`Stopped` for its caller). A command
+    /// after the end comes back to its sender: the inbox is closed.
+    #[tokio::test]
+    async fn the_end_of_the_actor_answers_only_the_answers_that_wait() {
+        let (_dir, _hub, mut actor, _fake) = test_actor().await;
+        let (sender, inbox) = mpsc::channel(4);
+        actor.inbox = inbox;
+        let answer = || crate::model::ApprovalAnswer::AllowOnce;
+        let context = || Input::Context {
+            request: crate::model::ContextRequest::Restart,
+            trigger: crate::model::ContextTrigger::Human,
+        };
+        // In `ready`: a Context, then an Answer, each with its reply in order.
+        let (context_reply, context_ready) = oneshot::channel();
+        let (answer_reply, answer_ready) = oneshot::channel();
+        actor.ready.push_back(context());
+        actor.command_replies.push_back(context_reply);
+        actor.ready.push_back(Input::Answer {
+            approval: crate::model::ApprovalId::from("a1"),
+            answer: answer(),
+        });
+        actor.command_replies.push_back(answer_reply);
+        // In the inbox: an Answer, then a Stop turn.
+        let (inbox_answer_reply, inbox_answer) = oneshot::channel();
+        let (inbox_stop_reply, inbox_stop) = oneshot::channel();
+        sender
+            .try_send(MemberCommand::Answer {
+                approval: crate::model::ApprovalId::from("a2"),
+                answer: answer(),
+                reply: inbox_answer_reply,
+            })
+            .unwrap();
+        sender
+            .try_send(MemberCommand::StopTurn {
+                by: crate::model::StopBy::Human,
+                reply: inbox_stop_reply,
+            })
+            .unwrap();
+
+        actor.refuse_left_answers();
+
+        assert_eq!(
+            answer_ready.await.unwrap(),
+            Err(SupervisorError::NotAnswerable)
+        );
+        assert_eq!(
+            inbox_answer.await.unwrap(),
+            Err(SupervisorError::NotAnswerable)
+        );
+        assert!(context_ready.await.is_err(), "the Context reply is dropped");
+        assert!(inbox_stop.await.is_err(), "the Stop turn reply is dropped");
+        assert!(actor.ready.is_empty());
+        assert!(actor.command_replies.is_empty());
+        assert!(matches!(
+            sender.try_send(MemberCommand::Urgent),
+            Err(mpsc::error::TrySendError::Closed(_))
+        ));
+    }
+
     /// The guard of `begin_prompt`: a poisoned driver gets no `prompt`, and
     /// the machine gets the refusal as an exit (design 2.2, "A dropped
     /// call"). No sequence of the machine reaches it today (review round 3

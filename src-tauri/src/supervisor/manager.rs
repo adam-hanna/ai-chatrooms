@@ -24,8 +24,9 @@
 //!   `StartFresh`, `RulesChanged` and `MemberEdited` go to the inbox of the
 //!   actor with `try_send`. A full inbox gives a task in the `JoinSet` that
 //!   waits for room, so the manager never waits. With no actor, a command
-//!   with a reply gets `UnknownMember`. `AnswerApproval` first reads the
-//!   row in a task, to find the member. `ListSessions` and
+//!   with a reply gets `UnknownMember`, but an answer to a request gets
+//!   `NotAnswerable` (#593). `AnswerApproval` first reads the row in a
+//!   task, to find the member. `ListSessions` and
 //!   `DescribeSession` run a task of `sessions.rs`. At its start, before
 //!   the first actor, the manager calls `actor::approval::close_stale`.
 //! - `Wake` and `Retry` set the signal of the actor and put the command in its
@@ -707,7 +708,8 @@ impl Manager {
     /// waits: a full inbox gives a task that waits for room. The commands
     /// to one member keep their order: while a forward task runs, a later
     /// command waits behind it. With no actor, a command with a reply gets
-    /// `UnknownMember`.
+    /// `UnknownMember`, and an answer to a request gets `NotAnswerable`
+    /// (`refuse`).
     fn send_to_actor(&mut self, member: MemberId, command: MemberCommand) {
         if let Some(queue) = self.forwarding.get_mut(&member) {
             queue.push_back(command);
@@ -730,7 +732,8 @@ impl Manager {
     }
 
     /// A task that waits for room in the inbox of `member`. With no actor,
-    /// the command and each command behind it get `UnknownMember`.
+    /// the command and each command behind it get `UnknownMember`, and an
+    /// answer to a request gets `NotAnswerable` (`refuse`).
     fn spawn_forward(&mut self, member: MemberId, command: MemberCommand) {
         let Some((link, _)) = self.actors.get(&member) else {
             refuse(command, SupervisorError::UnknownMember(member.clone()));
@@ -1441,6 +1444,56 @@ mod tests {
         assert_eq!(got, ["Edited", "RulesChanged", "StopTurn", "StartFresh"]);
         assert!(manager.forwarding.is_empty());
         assert!(manager.tasks.is_empty());
+        actor.abort();
+    }
+
+    /// #593 (review of PR #602, P3-2): an answer in a forward task whose
+    /// actor ends (its inbox closes) gets `NotAnswerable`, not the
+    /// `Stopped` of a dropped reply.
+    #[tokio::test]
+    async fn an_answer_that_waits_for_a_full_inbox_of_an_actor_that_ends_is_not_answerable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ctx, _hub_rx, _provider, _fake) = test_context(&dir).await;
+        let mut manager = Manager {
+            ctx,
+            token: CoreToken::detached(),
+            actors: HashMap::new(),
+            tasks: JoinSet::new(),
+            owners: HashMap::new(),
+            crashed: HashMap::new(),
+            stopping: HashMap::new(),
+            pending_starts: HashSet::new(),
+            early_retries: HashSet::new(),
+            cleanups: Vec::new(),
+            forwarding: HashMap::new(),
+            scan_due: None,
+            scan_failures: 0,
+            models: ModelLists::default(),
+            forgets: Vec::new(),
+            member_tasks: HashMap::new(),
+        };
+        let member = MemberId::from("member");
+        let (link, inbox, _signals) = MemberLink::new(1);
+        let actor = tokio::spawn(std::future::pending::<()>());
+        manager.actors.insert(member.clone(), (link, actor.id()));
+        manager.send_to_actor(member.clone(), MemberCommand::Edited);
+        let (reply, answer) = oneshot::channel();
+        manager.send_to_actor(
+            member.clone(),
+            MemberCommand::Answer {
+                approval: ApprovalId::from("a1"),
+                answer: ApprovalAnswer::AllowOnce,
+                reply,
+            },
+        );
+        // The inbox is full: a forward task holds the answer.
+        assert!(manager.forwarding.contains_key(&member));
+        // The actor ends: its inbox closes with the first command in it.
+        drop(inbox);
+        assert_eq!(answer.await.unwrap(), Err(SupervisorError::NotAnswerable));
+        if let Some(joined) = manager.tasks.join_next_with_id().await {
+            manager.on_task_end(joined);
+        }
         actor.abort();
     }
     // ---- M4 (`docs/design-m4.md`, sections 6.3 and 8.3) ----
