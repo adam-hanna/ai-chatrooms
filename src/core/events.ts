@@ -8,9 +8,11 @@ import type { ActivityEvent } from "../bindings/ActivityEvent";
 import type { AppInfo } from "../bindings/AppInfo";
 import type { ApprovalView } from "../bindings/ApprovalView";
 import type { CoreResync } from "../bindings/CoreResync";
+import type { DataChanged } from "../bindings/DataChanged";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageView } from "../bindings/MessageView";
 import type { ProviderStatus } from "../bindings/ProviderStatus";
+import type { RemoteAccessView } from "../bindings/RemoteAccessView";
 import type { RoomDeleted } from "../bindings/RoomDeleted";
 import type { RoomEventView } from "../bindings/RoomEventView";
 import type { RoomSummary } from "../bindings/RoomSummary";
@@ -22,10 +24,12 @@ export const EVENTS = {
   approvalChanged: "approval://changed",
   coreReady: "core://ready",
   coreResync: "core://resync",
+  dataChanged: "data://changed",
   memberActivity: "member://activity",
   memberChanged: "member://changed",
   messageAppended: "message://appended",
   providersChanged: "providers://changed",
+  remoteChanged: "remote://changed",
   roomChanged: "room://changed",
   roomDeleted: "room://deleted",
   roomEvent: "room://event",
@@ -39,10 +43,14 @@ export type EventPayloads = {
   [EVENTS.coreReady]: AppInfo;
   /** State events were lost. Read each snapshot again (design 8.2). */
   [EVENTS.coreResync]: CoreResync;
+  /** A part of the data changed. Read it again (docs/design-phone.md, section 11.1). */
+  [EVENTS.dataChanged]: DataChanged;
   [EVENTS.memberActivity]: ActivityEvent;
   [EVENTS.memberChanged]: MemberView;
   [EVENTS.messageAppended]: MessageView;
   [EVENTS.providersChanged]: ProviderStatus[];
+  /** The state of remote access changed (docs/design-phone.md, section 5.3). */
+  [EVENTS.remoteChanged]: RemoteAccessView;
   [EVENTS.roomChanged]: RoomSummary;
   /** A closed room and its rows were deleted (docs/design-m4.md, section 8.3). */
   [EVENTS.roomDeleted]: RoomDeleted;
@@ -113,6 +121,16 @@ export function onProvidersChanged(
   handler: (providers: ProviderStatus[]) => void,
 ): Promise<UnlistenFn> {
   return on(EVENTS.providersChanged, handler);
+}
+
+/** Calls `handler` when a command wrote a part of the data (docs/design-phone.md, section 11.1). */
+export function onDataChanged(handler: (changed: DataChanged) => void): Promise<UnlistenFn> {
+  return on(EVENTS.dataChanged, handler);
+}
+
+/** Calls `handler` when the state of remote access changes. */
+export function onRemoteChanged(handler: (view: RemoteAccessView) => void): Promise<UnlistenFn> {
+  return on(EVENTS.remoteChanged, handler);
 }
 
 /** Calls `handler` when the state of the updater changes. */

@@ -683,6 +683,11 @@ function reduceEvent(state: UiState, event: CoreEvent): UiState {
       return reduceRoomDeleted(state, event.payload.roomId);
     case "update://changed":
       return { ...state, update: event.payload };
+    case "data://changed":
+    case "remote://changed":
+      // Phone issue 0.2 (docs/design-phone.md, section 11.1): the event
+      // itself changes no state. Issue 1.3 reads the part again.
+      return state;
   }
 }
 
