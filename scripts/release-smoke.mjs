@@ -8,6 +8,8 @@
 // temporary data directory (AICHATROOMS_DATA_DIR). It never uses the real data
 // directory. Then the script:
 //
+// 0. Checks the notices file of the third-party code in the resources of the
+//    bundle (#605, scripts/third-party-notices.mjs).
 // 1. Waits at most 60 s for the line "the core is ready" in
 //    `<tmp>/logs/aichatrooms.log`. The line ends with `pid=<n>`.
 // 2. Checks that the "data directory" line names the temporary directory, and
@@ -43,6 +45,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { checkNoticesFile, NOTICES_FILE } from "./third-party-notices.mjs";
 
 const READY_LIMIT_MS = 60_000;
 const STOP_LIMIT_MS = 20_000;
@@ -223,6 +226,12 @@ async function main() {
   }
   const app = realpathSync(resolve(appArg));
   const macosDir = join(app, "Contents", "MacOS");
+  const noticesError = checkNoticesFile(join(app, "Contents", "Resources", NOTICES_FILE));
+  if (noticesError !== undefined) {
+    console.error(`release-smoke: FAIL: ${noticesError}`);
+    process.exit(1);
+  }
+  console.log(`release-smoke: the app has ${NOTICES_FILE}`);
 
   // realpath: the app logs the path that it gets, and /var is a link to
   // /private/var on macOS.

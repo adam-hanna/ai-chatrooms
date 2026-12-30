@@ -88,6 +88,7 @@ import {
   startFresh,
   startUpdate,
   stopTurn,
+  thirdPartyNotices,
   updateRoom,
   worktreeStatus,
 } from "./commands";
@@ -309,6 +310,8 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
   await cancelPairing();
   await revokePhone("k1");
   await listFolders({ path: null });
+  // #605: the notices file of the package.
+  await thirdPartyNotices();
 
   expect(calls).toEqual([
     { cmd: "list_providers", args: { refresh: true } },
@@ -398,6 +401,7 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
     { cmd: "cancel_pairing", args: {} },
     { cmd: "revoke_phone", args: { key: "k1" } },
     { cmd: "list_folders", args: { query: { path: null } } },
+    { cmd: "third_party_notices", args: {} },
   ]);
   // Each command of the list has a wrapper that this test called.
   expect(new Set(calls.map((call) => call.cmd))).toEqual(

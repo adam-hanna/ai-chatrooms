@@ -265,6 +265,7 @@ command.start_fresh.args memberId:MemberId
 command.start_update desktop_only change confirm=never
 command.stop_turn phone change confirm=never
 command.stop_turn.args memberId:MemberId
+command.third_party_notices desktop_only read confirm=never
 command.update_room phone change confirm=never
 command.update_room.args patch:RoomPatch roomId:RoomId
 command.worktree_status phone read confirm=never
