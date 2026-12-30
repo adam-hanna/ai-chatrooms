@@ -1108,8 +1108,7 @@ async fn many_refusals_give_one_report_and_one_wide_lookup_for_each_phase() {
     assert_eq!(rig.drain(), expected);
     let text = logs.text();
     assert_eq!(
-        text.matches("the bus refused a request with the token of a member")
-            .count(),
+        text.matches(PEER_REFUSAL_LOG).count(),
         expected.len(),
         "{text}"
     );

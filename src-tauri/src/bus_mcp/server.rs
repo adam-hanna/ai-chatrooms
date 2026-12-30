@@ -186,6 +186,12 @@ pub const LOOKUP_LIMIT: Duration = Duration::from_secs(1);
 /// one CLI at its start (`docs/design-agent-identity.md`, section 14).
 pub const MAX_PEER_PENDING: usize = 4;
 
+/// #565: the start of the log message of each refusal of the peer check
+/// (the warning and the debug line of `finish_refusal`). The live tests
+/// find each refusal by this text, so a change of the text cannot hide a
+/// refusal from them.
+pub const PEER_REFUSAL_LOG: &str = "the bus refused a request with the token of a member";
+
 /// The bound identities that one connection proved and keeps. More than one
 /// only when one connection carries requests of processes that changed, so
 /// a few are enough. The oldest goes first.
@@ -1427,8 +1433,7 @@ impl PeerCheck<'_> {
                     reason = reason.as_str(),
                     owner = owner.as_str(),
                     before_seal,
-                    "the bus refused a request with the token of a member: the request did \
-                     not come from the process of its CLI"
+                    "{PEER_REFUSAL_LOG}: the request did not come from the process of its CLI"
                 );
                 self.core.send_event(BusEvent::PeerRefused {
                     member: self.member.member.clone(),
@@ -1441,7 +1446,7 @@ impl PeerCheck<'_> {
                 member = %self.member.member,
                 reason = reason.as_str(),
                 before_seal,
-                "the bus refused a request with the token of a member"
+                "{PEER_REFUSAL_LOG}"
             ),
         }
         false
