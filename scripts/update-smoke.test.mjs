@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
-import { field, isLine, linesOf, RUN_LIMIT_MS, samePath } from "./update-smoke.mjs";
+import { field, isLine, linesOf, lineTime, RUN_LIMIT_MS, samePath } from "./update-smoke.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const workflow = readFileSync(
@@ -150,5 +150,16 @@ describe("the log helpers of update-smoke.mjs", () => {
     expect(samePath("/a/B", "/a/B")).toBe(true);
     expect(samePath("/a/B", "/a/b")).toBe(process.platform === "win32");
     expect(samePath(undefined, "/a")).toBe(false);
+  });
+
+  test("the time of a log line is read in ms, with the microseconds cut", () => {
+    const signal =
+      "2026-12-30T21:57:04.188163Z  INFO ai_chatrooms::process::manager: exit signal: the app ends gracefully signal=15";
+    const installed =
+      "2026-12-30T21:57:05.538900Z  INFO ai_chatrooms::update: the update is installed; the app starts again to=0.0.2";
+    expect(lineTime(installed) - lineTime(signal)).toBe(1350);
+    expect(lineTime("2026-12-30T21:57:04Z  INFO a: b")).toBe(Date.parse("2026-12-30T21:57:04Z"));
+    expect(lineTime("no time here")).toBeUndefined();
+    expect(lineTime(undefined)).toBeUndefined();
   });
 });

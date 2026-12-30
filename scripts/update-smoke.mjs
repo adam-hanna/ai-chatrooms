@@ -46,7 +46,9 @@
 //   test identifier in %APPDATA% or %LOCALAPPDATA% exists. It uninstalls
 //   with `/DELETEAPPDATA` (which removes the keys and those folders) and
 //   checks the keys again. It runs only on a CI runner or with
-//   `--on-this-machine`.
+//   `--on-this-machine`. In an elevated process the new version gets no
+//   variable of the test and opens `.dev-data/` of the tree that built it,
+//   so the script refuses a `--work` folder that another checkout built.
 // - Linux: the AppImage, in a new temporary folder, started with its FUSE
 //   mount on a virtual screen (Xvfb).
 //
@@ -81,13 +83,20 @@
 //    version, downloads nothing and still runs. The script stops 0.0.2 and
 //    reads the database and the copy.
 // 4. `quit`: 0.0.1 again, in a new data directory. At the line "the core
-//    stops for the install" the script sends the normal request to end
-//    (SIGTERM; on Windows the close request, taskkill with no /F). The app
-//    must hold the exit back (section 7.2), finish the install, and start
-//    0.0.2 by itself from the same place; on Linux the AppImage file must be
-//    at its path. On Windows the app ends a few milliseconds after that line
-//    (section 6.2): when the request comes too late, the script says "NOT
-//    TESTED" and checks only the restart.
+//    stops for the install" the script sends a request to end: SIGTERM on
+//    macOS and Linux (the signal path of the hold, not the Quit menu, a quit
+//    Apple event or a close of the window), and on Windows the close request
+//    (taskkill with no /F). The app must hold the exit back (section 7.2),
+//    the hold must come before the end of the install, and the app must
+//    finish the install and start 0.0.2 by itself from the same place; on
+//    Linux the AppImage file must be at its path. On Windows the app ends a
+//    few milliseconds after that line (section 6.2), and a held window close
+//    writes no log line: the script says "NOT PROVEN" or "NOT TESTED" and
+//    checks only the install and the restart.
+//
+// A part that the run did not test or cannot prove is a "NOT TESTED" or
+// "NOT PROVEN" line, not a check. The last line gives the count of the
+// checks and of these parts, and lists the parts (in CI also as notices).
 //
 // With `--deb` (Linux, only on a CI runner, needs sudo with no password): a
 // fifth case installs the Debian package of 0.0.1, checks that it sees the
@@ -584,6 +593,9 @@ async function build(options) {
       JSON.stringify(
         {
           system: system.name,
+          // The source tree of the build: a debug build with no
+          // AICHATROOMS_DATA_DIR opens `.dev-data/` of this folder.
+          root,
           old: { file: old.file, sha256: sha256(join(files, old.file)) },
           new: { file: fresh.file, sha256: sha256(join(files, fresh.file)) },
           deb: old.deb,
@@ -1297,6 +1309,21 @@ function check(ctx, name, ok, evidence) {
   say(`PASS ${name}${evidence ? `: ${evidence}` : ""}`);
 }
 
+// A part that the run did not test or cannot prove. It is not a check and
+// does not add to the count: the last line counts these parts, and in CI
+// each one is also a notice of the job.
+function notTested(ctx, text) {
+  ctx.gaps.push(text);
+  say(text);
+}
+
+// The time of a log line of the core, in ms (the line starts with an
+// ISO 8601 time with microseconds; Date.parse takes milliseconds).
+export function lineTime(line) {
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?)\d*Z/.exec(line ?? "");
+  return match ? Date.parse(`${match[1]}Z`) : undefined;
+}
+
 function newRequests(ctx, app) {
   return ctx.requests.slice(app.requests);
 }
@@ -1523,16 +1550,26 @@ async function watchNewVersion(ctx, old, fresh, what) {
   if (ctx.newVersionHasNoVariables) {
     // On an elevated Windows runner 0.0.2 gets the environment of the user
     // profile: it has no endpoint and makes no check.
-    say(
+    // The checks of its offer and its download cannot fail here, so they
+    // are not made: only the check that 0.0.2 still runs after the time of
+    // a first check.
+    notTested(
+      ctx,
       `NOT TESTED (${what}): the first check of 0.0.2. On an elevated Windows runner it has no endpoint.`,
     );
     await sleep(15_000);
-  } else {
-    // 0.0.1 asked one time; the second request is the check of 0.0.2.
-    const asked = await until(() => (checks() >= 2 ? true : undefined), CHECK_LIMIT_MS);
-    check(ctx, `${what}: 0.0.2 asks for latest.json itself`, asked === true);
-    await sleep(AFTER_CHECK_MS);
+    check(
+      ctx,
+      `${what}: 0.0.2 and its watchdog still run`,
+      stillRuns(fresh.core) && stillRuns(fresh.watchdog),
+      `core pid ${fresh.core.pid}, watchdog pid ${fresh.watchdog.pid}`,
+    );
+    return;
   }
+  // 0.0.1 asked one time; the second request is the check of 0.0.2.
+  const asked = await until(() => (checks() >= 2 ? true : undefined), CHECK_LIMIT_MS);
+  check(ctx, `${what}: 0.0.2 asks for latest.json itself`, asked === true);
+  await sleep(AFTER_CHECK_MS);
   const all = logLines(ctx, old.offset);
   const after = all.slice(all.indexOf(fresh.lines.start));
   check(
@@ -1558,12 +1595,14 @@ async function watchNewVersion(ctx, old, fresh, what) {
 const HOLD_LINE = "the app installs an update; the exit waits for the end of the install";
 
 // P1-1 of the review of PR #603 (section 7.2, "No exit during the install"):
-// a quit while 0.0.1 installs. The script sends the normal request to end, as
-// the system sends it when a user quits: SIGTERM on macOS and Linux, and on
-// Windows the close request to the windows of the process (taskkill with no
-// /F). It sends it at the line "the core stops for the install": from that
-// line on the phase is `Installing`. The app must hold the exit back, finish
-// the install and start 0.0.2 by itself.
+// a quit while 0.0.1 installs. On macOS and Linux the script sends SIGTERM
+// (what `kill`, a logout or a stop of the system sends): the signal path of
+// the hold. A user quits with the Quit menu or a quit Apple event on macOS,
+// and with a close of the window on Linux; the test does not send those. On
+// Windows it sends the close request to the windows of the process (taskkill
+// with no /F). It sends it at the line "the core stops for the install": from
+// that line on the phase is `Installing`. The app must hold the exit back,
+// finish the install and start 0.0.2 by itself.
 async function caseQuit(ctx) {
   say("case quit: a quit while 0.0.1 installs 0.0.2");
   ctx.system.reinstall(ctx);
@@ -1607,12 +1646,8 @@ async function caseQuit(ctx) {
   const ended = await until(() => (stillRuns(old.core) ? undefined : true), UPDATE_LIMIT_MS);
   check(ctx, "quit: 0.0.1 ends", ended === true, describe(old.core));
   const fresh = await waitForStart(ctx, { offset: old.offset, version: NEW, notPid: old.core.pid });
-  check(
-    ctx,
-    "quit: 0.0.2 starts by itself after the quit",
-    true,
-    `${fresh.lines.start} / ${fresh.lines.ready}`,
-  );
+  // waitForStart fails when no complete start of 0.0.2 comes.
+  check(ctx, "quit: 0.0.2 starts by itself", true, `${fresh.lines.start} / ${fresh.lines.ready}`);
   const lines = logLines(ctx, old.offset);
   const afterStops = lines.slice(lines.indexOf(stopsLine));
   // The lines of 0.0.1 from the install to its end, for the report.
@@ -1629,13 +1664,14 @@ async function caseQuit(ctx) {
     // already passed the point of no return. It sees that the request went
     // to the running process and that the install and the restart are whole.
     if (runsAtQuit && windowsSent) {
-      check(ctx, "quit: the close request went to 0.0.1 while it ran", true, windowsAnswer);
-      say(
-        "NOT PROVEN (quit): that the app held the close back on Windows. The hold of a window close writes no log line.",
+      notTested(
+        ctx,
+        `NOT PROVEN (quit): the close request went to 0.0.1 while it ran (${windowsAnswer}), but the hold of a window close writes no log line, so the run cannot prove that the app held it back.`,
       );
     } else {
-      say(
-        "NOT TESTED (quit): on Windows the close request did not reach 0.0.1 during the install. The app ends at once after it starts the installer (section 6.2), so no time is left for a quit.",
+      notTested(
+        ctx,
+        `NOT TESTED (quit): on Windows the close request did not reach 0.0.1 during the install: ${windowsAnswer ?? "0.0.1 had ended before the request (the app ends at once after it starts the installer, section 6.2)"}.`,
       );
     }
   } else {
@@ -1653,6 +1689,18 @@ async function caseQuit(ctx) {
     );
     const installed = linesOf(afterStops, "the update is installed; the app starts again")[0];
     check(ctx, "quit: 0.0.1 finishes the install", installed !== undefined, installed);
+    check(
+      ctx,
+      "quit: the hold comes before the end of the install",
+      afterStops.indexOf(held) < afterStops.indexOf(installed),
+    );
+    // The signal thread ends the app GRACEFUL_EXIT_LIMIT (7 s) after the
+    // signal (process/manager.rs). This is the limit of the product, not of
+    // the test: print the time that the install used of it.
+    const used = lineTime(installed) - lineTime(signal);
+    say(
+      `quit: from the signal to "the update is installed": ${Number.isFinite(used) ? `${used} ms` : "unknown"} of the 7000 ms limit of the signal thread`,
+    );
   }
   if (process.platform === "linux") {
     check(
@@ -1739,6 +1787,14 @@ async function runTest(options) {
   if (build.system !== name) {
     fail(`the build is for ${build.system}, this machine is ${name}`);
   }
+  // On an elevated Windows machine 0.0.2 opens `.dev-data/` of the tree that
+  // built it, and the script checks and removes only `.dev-data/` of this
+  // tree: so both must be the same tree.
+  if (!build.root || !samePath(build.root, root)) {
+    fail(
+      `the build was made in ${build.root ?? "another checkout"}, this checkout is ${root}: run build and run in the same checkout`,
+    );
+  }
   if (name === "windows" && !inCi() && !options.here) {
     console.error(
       "update-smoke: on Windows the test installs the app in its default per-user folder. It runs only on a CI runner, or with --on-this-machine on a machine where you do not use the app.",
@@ -1764,6 +1820,7 @@ async function runTest(options) {
     manifests: {},
     tracked: [],
     passed: [],
+    gaps: [],
     system: { macos, windows, linux }[name],
   };
   if (name === "windows" && windowsElevated()) {
@@ -1887,7 +1944,15 @@ async function runTest(options) {
     if (options.deb) {
       await caseDeb(ctx);
     }
-    say(`PASS: ${ctx.passed.length} checks in ${Math.round((Date.now() - started) / 1000)} s`);
+    say(
+      `PASS: ${ctx.passed.length} checks pass, ${ctx.gaps.length} not tested or not proven, in ${Math.round((Date.now() - started) / 1000)} s`,
+    );
+    for (const gap of ctx.gaps) {
+      say(`  ${gap}`);
+      if (process.env.GITHUB_ACTIONS === "true") {
+        console.log(`::notice title=update smoke test::${gap}`);
+      }
+    }
   } catch (error) {
     if (!(error instanceof SmokeFailure)) {
       console.error(`update-smoke: FAIL: ${error.stack ?? error}`);
