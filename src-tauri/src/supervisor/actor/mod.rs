@@ -2824,6 +2824,7 @@ impl Actor {
             stop: activity.stop,
             whole: activity.whole,
             skipped: activity.skipped,
+            lost: None,
         }));
     }
 
