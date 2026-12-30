@@ -4,7 +4,6 @@
 // An event that the core sends before the UI listens is lost. Listen first, then
 // call the command that returns the same state.
 
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { ActivityEvent } from "../bindings/ActivityEvent";
 import type { AppInfo } from "../bindings/AppInfo";
 import type { ApprovalView } from "../bindings/ApprovalView";
@@ -16,6 +15,7 @@ import type { RoomDeleted } from "../bindings/RoomDeleted";
 import type { RoomEventView } from "../bindings/RoomEventView";
 import type { RoomSummary } from "../bindings/RoomSummary";
 import type { UpdateStatus } from "../bindings/UpdateStatus";
+import { transport, type UnlistenFn } from "./transport";
 
 /** Keep one entry on each line, in alphabetical order. */
 export const EVENTS = {
@@ -63,8 +63,8 @@ function on<Name extends EventName>(
   name: Name,
   handler: (payload: EventPayloads[Name]) => void,
 ): Promise<UnlistenFn> {
-  return listen<EventPayloads[Name]>(name, (event) => {
-    handler(event.payload);
+  return transport.listen(name, (payload) => {
+    handler(payload as EventPayloads[Name]);
   });
 }
 
@@ -129,8 +129,8 @@ export async function onCoreEvent(handler: (event: CoreEvent) => void): Promise<
   const names = Object.values(EVENTS) as EventName[];
   const results = await Promise.allSettled(
     names.map((name) =>
-      listen<unknown>(name, (event) => {
-        handler({ name, payload: event.payload } as CoreEvent);
+      transport.listen(name, (payload) => {
+        handler({ name, payload } as CoreEvent);
       }),
     ),
   );

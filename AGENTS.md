@@ -73,6 +73,8 @@ Run each task through its pnpm script, from any directory: `pnpm --dir <worktree
 | Run the app (dev) | `pnpm --dir <worktree> dev:app` (a free port) |
 | Build the app bundle (macOS) | `pnpm --dir <worktree> bundle` |
 | Build the frontend | `pnpm --dir <worktree> build` (type check, then `vite build`) |
+| Run the phone UI in a browser with the fake core | `pnpm --dir <worktree> dev:phone` (port 1520 or the next free one) |
+| Build the phone UI | `pnpm --dir <worktree> build:phone` (output in `mobile/dist/`, which git ignores) |
 | Type check | `pnpm --dir <worktree> typecheck` |
 | Lint and format check (Biome) | `pnpm --dir <worktree> lint` |
 | Format (Biome, writes files) | `pnpm --dir <worktree> format` |
