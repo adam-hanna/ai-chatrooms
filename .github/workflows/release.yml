@@ -551,8 +551,11 @@ jobs:
     needs: version
     runs-on: windows-2025
     # The checks and the release build with no cache. The Windows runner
-    # builds slower than the macOS runner.
-    timeout-minutes: 100
+    # builds slower than the macOS runner. On 28 and 29 December 2026 the
+    # checks took 41 to 43 minutes and the release build 9; on 30 December
+    # the checks of ci.yml on Windows took more than 45 minutes (ci.yml now
+    # has 90). The limit keeps about 50 minutes of margin for that growth.
+    timeout-minutes: 120
     permissions:
       contents: read
     outputs:
