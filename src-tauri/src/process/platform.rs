@@ -190,6 +190,131 @@ pub fn descendants_in(all: &[ProcessFacts], root: &ProcessIdentity) -> Vec<Proce
     parents
 }
 
+/// What the read of the sockets of one process gave (#431). Each system file
+/// gives `loopback_socket_held`, which returns it. Only the macOS form makes
+/// the values in v0.2.0; the other forms return `ErrorKind::Unsupported`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(dead_code, reason = "only the macOS form reads sockets in v0.2.0")
+)]
+enum SocketRead {
+    /// The process holds the client end of the connection.
+    Held,
+    /// The process holds no such socket.
+    NotHeld,
+    /// No process has the pid any more: the read has no answer.
+    Gone,
+}
+
+/// New (#431; `docs/design-agent-identity.md`, sections 7.3, 7.6 and 9.2):
+/// the one process of `candidates` that holds a TCP socket with the local
+/// address `client` and the remote address `server`, both IPv4 loopback, or
+/// `None`. Each candidate is checked with `check` before and after the read
+/// of its sockets. An error means "cannot tell": the bus refuses.
+///
+/// - A socket counts only when its local address and port are `client` and
+///   its remote address and port are `server`. The system must report the
+///   socket as an IPv4 connection: an IPv6 connection never matches. A
+///   socket of the IPv6 family that the system connected to the IPv4
+///   address (a mapped address) is an IPv4 connection for the system, and
+///   matches.
+/// - A candidate that does not pass `check` before or after its read (it
+///   ended, or another process has its pid) is skipped: its rows do not
+///   count. One ended candidate does not change the answer for the others
+///   (spike S1, `docs/drivers.md`, "For issue #561"). A pid that no process
+///   can have (0, or a value out of the range of the system) never passes
+///   `check`, so it is skipped too.
+/// - A candidate that passes `check` and whose sockets the system does not
+///   let the app read gives an error. On macOS the system gives no facts of
+///   a process of another user, so such a process never passes `check` and
+///   is never named.
+/// - More than one candidate that holds the socket (a descriptor that a
+///   child inherited, or that a process passed) gives an error ("cannot
+///   tell"). A candidate that is twice in the list counts one time.
+/// - On a system where [`PEER_CHECK_ON`] is false, the answer is
+///   `ErrorKind::Unsupported`; the bus does not call it there.
+///
+/// It starts no program. It reads only the candidates, so its time grows
+/// with the number of candidates and of their descriptors. The texts of its
+/// errors hold no address, port or pid.
+///
+/// # Errors
+///
+/// `ErrorKind::Unsupported` where the check is off, `ErrorKind::InvalidInput`
+/// for an address that is not loopback, and each error of the system for a
+/// read of a live candidate. `ErrorKind::Other` when more than one candidate
+/// holds the socket.
+pub fn loopback_connection_owner(
+    candidates: &[ProcessIdentity],
+    client: std::net::SocketAddrV4,
+    server: std::net::SocketAddrV4,
+) -> std::io::Result<Option<ProcessIdentity>> {
+    if !PEER_CHECK_ON {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "this system has no peer check of the bus",
+        ));
+    }
+    owner_by(candidates, client, server, check, loopback_socket_held)
+}
+
+/// The body of [`loopback_connection_owner`], with the identity check and
+/// the read of the sockets of one process as parameters, so that a test can
+/// give fakes for each branch on each system.
+fn owner_by(
+    candidates: &[ProcessIdentity],
+    client: std::net::SocketAddrV4,
+    server: std::net::SocketAddrV4,
+    mut check: impl FnMut(&ProcessIdentity) -> IdentityCheck,
+    mut read_sockets: impl FnMut(
+        u32,
+        std::net::SocketAddrV4,
+        std::net::SocketAddrV4,
+    ) -> std::io::Result<SocketRead>,
+) -> std::io::Result<Option<ProcessIdentity>> {
+    if !client.ip().is_loopback() || !server.ip().is_loopback() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the connection is not on IPv4 loopback",
+        ));
+    }
+    let mut read: Vec<ProcessIdentity> = Vec::with_capacity(candidates.len());
+    let mut owner: Option<ProcessIdentity> = None;
+    for candidate in candidates {
+        if read.contains(candidate) {
+            continue;
+        }
+        read.push(*candidate);
+        if check(candidate) != IdentityCheck::Same {
+            continue;
+        }
+        let held = match read_sockets(candidate.pid, client, server) {
+            Ok(SocketRead::Held) => true,
+            Ok(SocketRead::NotHeld) => false,
+            Ok(SocketRead::Gone) => continue,
+            // The candidate ended during the read: the error says nothing
+            // about the socket.
+            Err(_) if check(candidate) != IdentityCheck::Same => continue,
+            Err(error) => return Err(error),
+        };
+        // After the read: the rows belong to the candidate only when it
+        // still has its pid (section 7.6).
+        if check(candidate) != IdentityCheck::Same {
+            continue;
+        }
+        if held {
+            if owner.is_some() {
+                return Err(std::io::Error::other(
+                    "more than one candidate process holds the connection",
+                ));
+            }
+            owner = Some(*candidate);
+        }
+    }
+    Ok(owner)
+}
+
 /// The soft limit of open files that the core asks for at startup. An app
 /// that Finder starts gets a soft limit of 256 on macOS, and each agent
 /// holds pipes, a bus connection and database files. 10240 is `OPEN_MAX` of
@@ -499,6 +624,263 @@ pub fn symlink_if_possible(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The fake sockets of [`owner_by`]: the addresses of one connection.
+    fn pair() -> (std::net::SocketAddrV4, std::net::SocketAddrV4) {
+        (
+            std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 50_000),
+            std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 50_001),
+        )
+    }
+
+    fn candidate(pid: u32) -> ProcessIdentity {
+        ProcessIdentity {
+            pid,
+            started_at_us: i64::from(pid) * 10,
+        }
+    }
+
+    /// A fake identity check: for each pid, the answers of its checks in
+    /// their order (the last answer repeats). It records each call.
+    struct FakeChecks {
+        answers: std::collections::HashMap<u32, Vec<IdentityCheck>>,
+        calls: std::cell::RefCell<Vec<u32>>,
+    }
+
+    impl FakeChecks {
+        fn new(answers: &[(u32, &[IdentityCheck])]) -> Self {
+            Self {
+                answers: answers
+                    .iter()
+                    .map(|(pid, list)| (*pid, list.to_vec()))
+                    .collect(),
+                calls: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+
+        fn check(&self, identity: &ProcessIdentity) -> IdentityCheck {
+            let mut calls = self.calls.borrow_mut();
+            let index = calls.iter().filter(|pid| **pid == identity.pid).count();
+            calls.push(identity.pid);
+            let list = &self.answers[&identity.pid];
+            list[index.min(list.len() - 1)]
+        }
+
+        fn count(&self, pid: u32) -> usize {
+            self.calls
+                .borrow()
+                .iter()
+                .filter(|call| **call == pid)
+                .count()
+        }
+    }
+
+    fn denied() -> std::io::Error {
+        std::io::Error::from(std::io::ErrorKind::PermissionDenied)
+    }
+
+    /// #561, P2-2 of the review: a live candidate whose read fails gives an
+    /// error ("cannot tell"), never a skip, also when another candidate
+    /// holds the socket.
+    #[test]
+    fn a_read_error_of_a_live_candidate_is_an_error() {
+        use IdentityCheck::Same;
+        let (client, server) = pair();
+        let checks = FakeChecks::new(&[(1, &[Same]), (2, &[Same])]);
+        let answer = owner_by(
+            &[candidate(1), candidate(2)],
+            client,
+            server,
+            |identity| checks.check(identity),
+            |pid, _, _| {
+                if pid == 1 {
+                    Err(denied())
+                } else {
+                    Ok(SocketRead::Held)
+                }
+            },
+        );
+        assert_eq!(
+            answer.unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+    }
+
+    /// A read error of a candidate that ended during the read says nothing
+    /// about the socket: the candidate is skipped, and the others decide.
+    #[test]
+    fn a_read_error_of_a_candidate_that_ended_is_a_skip() {
+        use IdentityCheck::{Gone, Same};
+        let (client, server) = pair();
+        let checks = FakeChecks::new(&[(1, &[Same, Gone]), (2, &[Same])]);
+        let answer = owner_by(
+            &[candidate(1), candidate(2)],
+            client,
+            server,
+            |identity| checks.check(identity),
+            |pid, _, _| {
+                if pid == 1 {
+                    Err(denied())
+                } else {
+                    Ok(SocketRead::Held)
+                }
+            },
+        );
+        assert_eq!(answer.unwrap(), Some(candidate(2)));
+    }
+
+    /// The check after the read: a candidate that held the socket but has
+    /// another process on its pid after the read is not named (section 7.6).
+    #[test]
+    fn a_candidate_that_fails_the_check_after_the_read_is_not_named() {
+        use IdentityCheck::{Gone, Reused, Same};
+        let (client, server) = pair();
+        for after in [Reused, Gone] {
+            let checks = FakeChecks::new(&[(1, &[Same, after])]);
+            let answer = owner_by(
+                &[candidate(1)],
+                client,
+                server,
+                |identity| checks.check(identity),
+                |_, _, _| Ok(SocketRead::Held),
+            );
+            assert_eq!(answer.unwrap(), None, "{after:?}");
+            assert_eq!(checks.count(1), 2);
+        }
+        // With a second holder that fails the check after the read, the
+        // first holder is named alone.
+        let checks = FakeChecks::new(&[(1, &[Same]), (2, &[Same, Reused])]);
+        let answer = owner_by(
+            &[candidate(1), candidate(2)],
+            client,
+            server,
+            |identity| checks.check(identity),
+            |_, _, _| Ok(SocketRead::Held),
+        );
+        assert_eq!(answer.unwrap(), Some(candidate(1)));
+    }
+
+    /// The check before the read: a candidate that fails it is never read
+    /// and never named.
+    #[test]
+    fn a_candidate_that_fails_the_check_before_the_read_is_not_read() {
+        use IdentityCheck::{Gone, Reused, Same};
+        let (client, server) = pair();
+        for before in [Reused, Gone] {
+            // A later check would pass: only the check before stops it.
+            let checks = FakeChecks::new(&[(1, &[before, Same])]);
+            let reads = std::cell::Cell::new(0);
+            let answer = owner_by(
+                &[candidate(1)],
+                client,
+                server,
+                |identity| checks.check(identity),
+                |_, _, _| {
+                    reads.set(reads.get() + 1);
+                    Ok(SocketRead::Held)
+                },
+            );
+            assert_eq!(answer.unwrap(), None, "{before:?}");
+            assert_eq!(reads.get(), 0, "{before:?}");
+        }
+    }
+
+    /// A read that finds the pid gone is a skip, and the others decide.
+    #[test]
+    fn a_read_that_finds_the_process_gone_is_a_skip() {
+        use IdentityCheck::Same;
+        let (client, server) = pair();
+        let checks = FakeChecks::new(&[(1, &[Same]), (2, &[Same])]);
+        let read = |pid: u32, _, _| {
+            Ok(if pid == 1 {
+                SocketRead::Gone
+            } else {
+                SocketRead::Held
+            })
+        };
+        let answer = owner_by(
+            &[candidate(1), candidate(2)],
+            client,
+            server,
+            |identity| checks.check(identity),
+            read,
+        );
+        assert_eq!(answer.unwrap(), Some(candidate(2)));
+        let answer = owner_by(&[candidate(1)], client, server, |_| Same, read);
+        assert_eq!(answer.unwrap(), None);
+    }
+
+    /// Two holders give "cannot tell" in each order; a duplicate counts one
+    /// time; an address that is not loopback is an error before any read.
+    #[test]
+    fn two_holders_duplicates_and_input_of_the_shared_body() {
+        use IdentityCheck::Same;
+        let (client, server) = pair();
+        for list in [[candidate(1), candidate(2)], [candidate(2), candidate(1)]] {
+            let answer = owner_by(
+                &list,
+                client,
+                server,
+                |_| Same,
+                |_, _, _| Ok(SocketRead::Held),
+            );
+            assert_eq!(answer.unwrap_err().kind(), std::io::ErrorKind::Other);
+        }
+        let answer = owner_by(
+            &[candidate(1), candidate(1)],
+            client,
+            server,
+            |_| Same,
+            |_, _, _| Ok(SocketRead::Held),
+        );
+        assert_eq!(answer.unwrap(), Some(candidate(1)));
+        let only_two = |pid: u32, _, _| {
+            Ok(if pid == 2 {
+                SocketRead::Held
+            } else {
+                SocketRead::NotHeld
+            })
+        };
+        let answer = owner_by(
+            &[candidate(1), candidate(2)],
+            client,
+            server,
+            |_| Same,
+            only_two,
+        );
+        assert_eq!(answer.unwrap(), Some(candidate(2)));
+        let other = std::net::SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 2, 1), 1);
+        for (client, server) in [(other, server), (client, other)] {
+            let answer = owner_by(
+                &[candidate(1)],
+                client,
+                server,
+                |_| Same,
+                |_, _, _| Err(denied()),
+            );
+            assert_eq!(answer.unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
+
+    /// #431, owner decision O9: the peer check is on only on macOS in
+    /// v0.2.0. On the other systems the lookup answers `Unsupported`, also
+    /// with no candidate. The tests of the macOS form are in
+    /// `platform/unix.rs` (`loopback_owner`).
+    #[test]
+    fn the_lookup_is_unsupported_where_the_peer_check_is_off() {
+        assert_eq!(PEER_CHECK_ON, cfg!(target_os = "macos"));
+        let me = facts(std::process::id()).unwrap().identity();
+        let client = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 50_000);
+        let server = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 50_001);
+        for candidates in [&[][..], &[me][..]] {
+            let answer = loopback_connection_owner(candidates, client, server);
+            if PEER_CHECK_ON {
+                assert_eq!(answer.unwrap(), None);
+            } else {
+                assert_eq!(answer.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+            }
+        }
+    }
 
     /// Issue #451: the hooks path of a git run can hold no hook. On Unix it
     /// is the null device. On Windows it is a new, empty, private folder for

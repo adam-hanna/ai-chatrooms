@@ -1401,13 +1401,42 @@ impl Actor {
         let release = matches!(input, Input::ReleaseKeyRoute)
             .then(|| self.release_replies.pop_front())
             .flatten();
+        // #577: only the step of the human answer gives a failed record to
+        // its reply. Another step (Stop turn) keeps its own reply.
+        let answering = matches!(input, Input::Answer { .. });
+        self.approval_hooks.failed_record = None;
+        self.approval_hooks.answering = answering;
         let effects = step(&mut self.machine, input);
         let mut answer = Ok(());
         for effect in effects {
             match effect {
                 Effect::Reply(result) => answer = result,
+                // #577: a failed record of the human answer: no decision
+                // row and no `running` status (`ApprovalHooks::skips`).
+                other if self.approval_hooks.skips(&other) => {}
                 other => self.perform(other).await,
             }
+        }
+        self.approval_hooks.answering = false;
+        // #577: the store did not write the answer of the human. The machine
+        // opens the request again in this step, before the reply, so that
+        // the next answer of the human finds it open. The human is the
+        // retry: no back-off.
+        if let Some(effect) = self.approval_hooks.reopen.take() {
+            for effect in step(&mut self.machine, Input::EffectFailed(effect)) {
+                match effect {
+                    Effect::Reply(_) => {
+                        tracing::error!(member = %self.id(), "a reply of the reopen of a request is ignored");
+                    }
+                    other => self.perform(other).await,
+                }
+            }
+        }
+        if let Some(error) = self.approval_hooks.failed_record.take()
+            && answering
+            && answer.is_ok()
+        {
+            answer = Err(error);
         }
         if let Some(reply) = reply {
             let _ = reply.send(answer);

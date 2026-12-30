@@ -659,6 +659,70 @@ pub fn children_of(parent: &ProcessIdentity) -> Vec<ProcessIdentity> {
 /// This system has no fork watch: [`ForkWatch::new`] always gives `None`.
 pub const HAS_FORK_WATCH: bool = false;
 
+/// New (#431): the bus runs no peer check on Windows in v0.2.0 (owner
+/// decision O9, `docs/design-agent-identity.md`, section 12). A rule of the
+/// build, never a setting.
+pub const PEER_CHECK_ON: bool = false;
+
+/// The read of the sockets of one process for
+/// [`super::loopback_connection_owner`]. Windows has no form yet (issue 9
+/// of `docs/design-agent-identity-issues.md`): `ErrorKind::Unsupported`.
+pub(super) fn loopback_socket_held(
+    pid: u32,
+    client: std::net::SocketAddrV4,
+    server: std::net::SocketAddrV4,
+) -> std::io::Result<super::SocketRead> {
+    let _ = (pid, client, server);
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "this system has no peer check of the bus",
+    ))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+/// A child process of a test that holds the client end of a loopback
+/// connection (#431). Windows has no peer check in v0.2.0, so no value of
+/// this type exists: each start answers `ErrorKind::Unsupported`. The type
+/// keeps the public items of the system files the same.
+#[derive(Debug)]
+pub struct LoopbackChild(std::convert::Infallible);
+
+#[cfg(any(test, feature = "test-support"))]
+impl LoopbackChild {
+    /// Windows: `ErrorKind::Unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// Always `ErrorKind::Unsupported`.
+    pub fn connect(
+        listener: &std::net::TcpListener,
+    ) -> std::io::Result<(Self, std::net::TcpStream)> {
+        let _ = listener;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "this system has no peer check of the bus",
+        ))
+    }
+
+    /// Windows: `ErrorKind::Unsupported`.
+    ///
+    /// # Errors
+    ///
+    /// Always `ErrorKind::Unsupported`.
+    pub fn hold(stream: std::net::TcpStream) -> std::io::Result<Self> {
+        let _ = stream;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "this system has no peer check of the bus",
+        ))
+    }
+
+    /// The identity of the child. No value exists on Windows.
+    pub fn identity(&self) -> ProcessIdentity {
+        match self.0 {}
+    }
+}
+
 /// A watch of forks (issue #454). Windows needs none: the job object of a
 /// child holds each of its descendants, and a descendant cannot leave the
 /// job (the job permits no breakaway). [`ForkWatch::new`] gives `None`.
