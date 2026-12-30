@@ -914,6 +914,11 @@ pub struct DataInfo {
     /// (`docs/design-updater.md`, section 8.3).
     #[serde(default)]
     pub copies: Vec<DatabaseCopy>,
+    /// The text of the error when the copies cannot be listed (for example
+    /// a link at `backups/`); then `copies` is empty. The rest of the data
+    /// info stays (`docs/design-updater.md`, section 8.3). It holds no path.
+    #[serde(default)]
+    pub copies_error: Option<String>,
 }
 
 /// One database copy (`docs/design-updater.md`, sections 8.2 and 8.3). The

@@ -10,4 +10,10 @@ export type DataInfo = { databasePath: string, logDir: string, databaseBytes: nu
  * The database copies that the updater made, newest first
  * (`docs/design-updater.md`, section 8.3).
  */
-copies: Array<DatabaseCopy>, };
+copies: Array<DatabaseCopy>, 
+/**
+ * The text of the error when the copies cannot be listed (for example
+ * a link at `backups/`); then `copies` is empty. The rest of the data
+ * info stays (`docs/design-updater.md`, section 8.3). It holds no path.
+ */
+copiesError: string | null, };
