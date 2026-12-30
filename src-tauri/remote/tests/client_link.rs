@@ -1046,3 +1046,69 @@ async fn a_call_stream_that_ends_with_no_reply_while_the_connection_lives_ends_t
     assert!(session.computer.conn.ending().is_none());
     rig.link.stop().await;
 }
+
+#[tokio::test]
+async fn close_code_0_tries_again_with_the_back_off_and_only_a_welcome_resets_it() {
+    let mut rig = rig(None, vec![Plan::Accept]);
+    // Three connections that the computer closes with code 0 after the
+    // `Hello`, before a `Welcome`: the waits double.
+    let mut waits = Vec::new();
+    for _ in 0..3 {
+        let mut computer = rig.accepted.next().await;
+        let mut control = computer.accept_bi().await;
+        let _: wire::FromPhone = read(&mut control, wire::CONTROL_FRAME_MAX).await;
+        computer.close(0, b"");
+        let state = rig
+            .state("retrying", |state| {
+                matches!(state, LinkState::Retrying { .. })
+            })
+            .await;
+        let LinkState::Retrying {
+            reason,
+            next_try_at,
+        } = state
+        else {
+            unreachable!()
+        };
+        assert_eq!(reason, Reason::Stopping { update: false });
+        let wait = next_try_at - rig.clock.now_ms();
+        waits.push(wait / 1000);
+        rig.net.plan([Plan::Accept]);
+        rig.sleepers(1).await;
+        rig.clock
+            .advance(Duration::from_millis(u64::try_from(wait).unwrap()));
+    }
+    assert_eq!(waits, [1, 2, 4]);
+    // A `Welcome`, then code 0 again: the wait starts again at 1 s.
+    let session = rig.connect("boot-1").await;
+    session.computer.close(0, b"");
+    let state = rig
+        .state("retrying", |state| {
+            matches!(state, LinkState::Retrying { .. })
+        })
+        .await;
+    let LinkState::Retrying { next_try_at, .. } = state else {
+        unreachable!()
+    };
+    assert_eq!(next_try_at - rig.clock.now_ms(), 1_000);
+    rig.link.stop().await;
+
+    // `Replaced` stops, also with no `Welcome` before it.
+    let mut rig = self::rig(None, vec![Plan::Accept]);
+    let mut computer = rig.accepted.next().await;
+    let mut control = computer.accept_bi().await;
+    let _: wire::FromPhone = read(&mut control, wire::CONTROL_FRAME_MAX).await;
+    computer.close(u64::from(CloseCode::Replaced.code()), b"");
+    let state = rig
+        .state("stopped", |state| {
+            matches!(state, LinkState::Stopped { .. })
+        })
+        .await;
+    assert_eq!(
+        state,
+        LinkState::Stopped {
+            reason: Reason::Replaced
+        }
+    );
+    rig.link.stop().await;
+}

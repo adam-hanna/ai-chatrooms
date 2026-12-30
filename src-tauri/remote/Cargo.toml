@@ -32,7 +32,7 @@ hkdf = "0.13.0"
 # Default features off: no port mapper, so the app never asks the router of
 # the user to open a port, and no metrics. `tls-ring-ml-kem`: the TLS of ring
 # with the post-quantum key exchange, as the computer uses it (spike S0).
-iroh = { version = "1.7.0", default-features = false, features = [
+iroh = { version = "=1.7.0", default-features = false, features = [
   "tls-ring-ml-kem",
 ] }
 serde = { version = "1.0.228", features = ["derive"] }
