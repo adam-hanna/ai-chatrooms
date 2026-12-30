@@ -15,9 +15,11 @@ import type { MessageDraft } from "../../bindings/MessageDraft";
 import type { MessageKind } from "../../bindings/MessageKind";
 import { errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
+import { platform } from "../../core/platform";
 import { isRemoved } from "../../state/members";
 import { textsOf } from "../markdown/pipeline";
 import { useDraftOutcome } from "../markdown/runner";
+import { Modal, usePageBusy } from "../roomSettings/Modal";
 import {
   ALL_MENTION,
   completeMention,
@@ -29,6 +31,7 @@ import {
   suggestions,
 } from "./mentions";
 import "./composer.css";
+import "./composer.phone.css";
 
 /**
  * The kinds that the human can send. Only the app sends `system` (PRD 9),
@@ -74,6 +77,9 @@ const MAX_LISTED_UNKNOWN = 5;
  * The human can then change the text or send it again.
  */
 export const SEND_TIME_LIMIT_MS = 30_000;
+
+/** The phone: why Back waits while a message is sent (`usePageBusy`). */
+export const PAGE_BUSY_SENDING = "Sending the message. Back works when it ends.";
 
 /**
  * The time that the parse of the newest text can take before the "To" line
@@ -132,6 +138,11 @@ export const SEND_TIMEOUT_TEXT =
  * with a text, which shows as each error of a send. A send carries
  * `urgent` only while the toggle is on and enabled. A send with no error
  * turns it off.
+ *
+ * The phone form (docs/design-phone.md, section 14.2, "Composer"; phone
+ * issue 3.2): Enter makes a new line, and only the button sends. The text box
+ * grows up to 6 lines, then it scrolls. The recipients, the kind and Urgent
+ * open as a sheet; the "To" line stays under the text box.
  */
 export function Composer(props: {
   members: MemberView[];
@@ -166,12 +177,21 @@ export function Composer(props: {
   const [urgentOn, setUrgentOn] = useState(false);
   const [caret, setCaret] = useState(0);
   const [sending, setSending] = useState(false);
+  // The phone: a send in flight keeps the page of the room (its outcome shows here).
+  // The phone: the page of the room waits for the send (at most SEND_TIME_LIMIT_MS).
+  usePageBusy(sending, PAGE_BUSY_SENDING);
   const [error, setError] = useState<string | null>(null);
   const [timedOut, setTimedOut] = useState(false);
   const [active, setActive] = useState(0);
   // The `@` whose list the human closed with Escape.
   const [closedAt, setClosedAt] = useState<number | null>(null);
   const textBox = useRef<HTMLTextAreaElement>(null);
+  // The phone form: the sheet of the recipients, the kind and Urgent.
+  const phone = platform.form === "phone";
+  const [optionsOpen, setOptionsOpen] = useState(false);
+  const optionsButton = useRef<HTMLButtonElement>(null);
+  // The title of the sheet takes the focus, so that the sheet opens at its top.
+  const optionsTitle = useRef<HTMLHeadingElement>(null);
   const inFlight = useRef(false);
   // The number of the newest send. An answer of an older send changes nothing.
   const sendNumber = useRef(0);
@@ -443,6 +463,7 @@ export function Composer(props: {
       }
     }
     if (
+      !phone &&
       event.key === "Enter" &&
       !event.shiftKey &&
       !event.altKey &&
@@ -474,6 +495,60 @@ export function Composer(props: {
   ]
     .filter((value) => value !== null)
     .join(" ");
+
+  const urgentHelp = (
+    <p id={ids.urgentHelp} className="hint composer-urgent-help">
+      {urgentBlock ?? URGENT_HELP}
+    </p>
+  );
+  const kindField = (
+    <label className="composer-kind" htmlFor={ids.kind}>
+      <span>Kind</span>
+      <select
+        id={ids.kind}
+        value={kind}
+        disabled={sending}
+        onChange={(event) => {
+          const next = HUMAN_KINDS.find((value) => value === event.target.value);
+          if (next !== undefined) {
+            setKind(next);
+          }
+        }}
+      >
+        {HUMAN_KINDS.map((value) => (
+          <option key={value} value={value}>
+            {HUMAN_KIND_LABELS[value]}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+  const urgentField = (
+    <label className="composer-urgent" htmlFor={ids.urgent}>
+      <input
+        id={ids.urgent}
+        type="checkbox"
+        checked={urgent}
+        disabled={sending || urgentBlock !== null}
+        aria-describedby={ids.urgentHelp}
+        onChange={(event) => setUrgentOn(event.target.checked)}
+      />
+      <span>Urgent</span>
+    </label>
+  );
+  const sendButton = (
+    <button
+      type="submit"
+      className="primary"
+      // During a short parse, Send keeps its look, and a send waits
+      // for the outcome of the newest text (issue #441).
+      disabled={holding ? !ready : !canSend}
+      aria-busy={sending}
+      aria-describedby={ids.to}
+    >
+      {sending ? "Sending…" : unanswered !== null && unanswered === text ? "Send again" : "Send"}
+    </button>
+  );
 
   return (
     <form
@@ -580,64 +655,82 @@ export function Composer(props: {
             {hint}
           </p>
         )}
-        <p id={ids.urgentHelp} className="hint composer-urgent-help">
-          {urgentBlock ?? URGENT_HELP}
-        </p>
-        <div className="composer-actions">
-          <label className="composer-kind" htmlFor={ids.kind}>
-            <span>Kind</span>
-            <select
-              id={ids.kind}
-              value={kind}
+        {!phone && urgentHelp}
+        {phone ? (
+          <div className="composer-actions composer-phone-actions">
+            <button
+              ref={optionsButton}
+              type="button"
+              className="composer-phone-options"
+              aria-haspopup="dialog"
               disabled={sending}
-              onChange={(event) => {
-                const next = HUMAN_KINDS.find((value) => value === event.target.value);
-                if (next !== undefined) {
-                  setKind(next);
-                }
-              }}
+              onClick={() => setOptionsOpen(true)}
             >
-              {HUMAN_KINDS.map((value) => (
-                <option key={value} value={value}>
-                  {HUMAN_KIND_LABELS[value]}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label className="composer-urgent" htmlFor={ids.urgent}>
-            <input
-              id={ids.urgent}
-              type="checkbox"
-              checked={urgent}
-              disabled={sending || urgentBlock !== null}
-              aria-describedby={ids.urgentHelp}
-              onChange={(event) => setUrgentOn(event.target.checked)}
-            />
-            <span>Urgent</span>
-          </label>
-          <p id={ids.keys} className="hint composer-keys">
-            Enter sends. Shift+Enter adds a line.
-          </p>
-          <button
-            type="submit"
-            className="primary"
-            // During a short parse, Send keeps its look, and a send waits
-            // for the outcome of the newest text (issue #441).
-            disabled={holding ? !ready : !canSend}
-            aria-busy={sending}
-            aria-describedby={ids.to}
-          >
-            {sending
-              ? "Sending…"
-              : unanswered !== null && unanswered === text
-                ? "Send again"
-                : "Send"}
-          </button>
-        </div>
+              {PHONE_OPTIONS_LABEL}
+              {HUMAN_KIND_LABELS[kind]}
+              {urgent ? " · Urgent" : ""}
+            </button>
+            <p id={ids.keys} className="hint composer-keys">
+              {PHONE_KEYS_TEXT}
+            </p>
+            {sendButton}
+          </div>
+        ) : (
+          <div className="composer-actions">
+            {kindField}
+            {urgentField}
+            <p id={ids.keys} className="hint composer-keys">
+              Enter sends. Shift+Enter adds a line.
+            </p>
+            {sendButton}
+          </div>
+        )}
       </div>
+      {phone && optionsOpen && (
+        <Modal
+          titleId={`${id}-options`}
+          initialFocus={optionsTitle}
+          returnFocus={[optionsButton, textBox]}
+          busy={false}
+          onClose={() => setOptionsOpen(false)}
+        >
+          <h2 id={`${id}-options`} ref={optionsTitle} tabIndex={-1}>
+            Recipients, kind and urgent
+          </h2>
+          <p className="composer-to">{route}</p>
+          <fieldset className="composer-phone-names">
+            <legend>Name a recipient in the message</legend>
+            {names.map((name) => (
+              <button
+                key={name}
+                type="button"
+                disabled={sending}
+                onClick={() => setText((current) => withMention(current, name))}
+              >
+                @{name}
+                {name === ALL_MENTION ? " (each agent)" : ""}
+              </button>
+            ))}
+          </fieldset>
+          {kindField}
+          {urgentField}
+          {urgentHelp}
+          <div className="composer-phone-done">
+            <button type="button" className="primary" onClick={() => setOptionsOpen(false)}>
+              Done
+            </button>
+          </div>
+        </Modal>
+      )}
     </form>
   );
 }
+
+/** The phone form: the keys of the text box (docs/design-phone.md, section 14.2). */
+export const PHONE_KEYS_TEXT = "Enter adds a line. Only the Send button sends.";
+
+/** The phone form: the start of the button that opens the sheet of the recipients, the kind and urgent. */
+export const PHONE_OPTIONS_LABEL = "To, kind: ";
 
 /**
  * The help of the Urgent toggle (section 7.1). The owner chose a text that
