@@ -993,3 +993,50 @@ async fn a_notice_that_the_settings_turn_off_or_that_ends_in_the_window_never_re
     tokio::time::sleep(WINDOW * 3).await;
     assert_eq!(phones.notices().len(), 1);
 }
+
+/// Review of PR #559, P1-4: the limit of notices in each window holds for
+/// the phones too, with their own count. The window has the focus, so the
+/// desktop shows nothing and only the phones count.
+#[tokio::test]
+async fn the_phones_get_at_most_the_limit_of_notices_in_each_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+    let window = Duration::from_secs(1);
+    let h = Harness::on(
+        dir,
+        store,
+        NotifierOptions {
+            max_per_window: 2,
+            window,
+            ..options()
+        },
+    )
+    .await;
+    let mut rooms = Vec::new();
+    for index in 0..5 {
+        let room = h.room(&format!("room-{index}")).await;
+        let member = h.member(&room, "impl").await;
+        rooms.push((room, member));
+    }
+    let phones = h.phones();
+    h.desktop.focused.store(true, Ordering::SeqCst);
+    for (index, (room, member)) in rooms.iter().enumerate() {
+        h.approval(room, member, &format!("a{index}"), ApprovalState::Open);
+    }
+    // Two notices in the first window; the third comes one window after the
+    // first two.
+    let start = Instant::now();
+    while phones.notices().len() < 2 {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let first = Instant::now();
+    assert_eq!(phones.notices().len(), 2);
+    while phones.notices().len() < 3 {
+        assert!(start.elapsed() < Duration::from_secs(10));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(first.elapsed() >= window - Duration::from_millis(100));
+    assert_eq!(h.phone_notices(&phones, 5).await.len(), 5);
+    assert!(h.desktop.shown().is_empty());
+}

@@ -1133,10 +1133,15 @@ const STORE_HUB_SUPERVISOR: &[&str] = &["store", "hub", "supervisor", "superviso
 
 /// Rule 7: the accessors of `Core` that `src/remote/` may call. Each other
 /// accessor (`store`, `hub`, `supervisors`, `processes`, `bus`, `providers`,
-/// `git`, `notices`, and each new one) is refused. `events` gives the event
-/// sink (design section 6.2), and `data_dir` only a path (`remote.json`,
-/// section 9.2).
-const REMOTE_MAY_CALL: &[&str] = &["events", "data_dir"];
+/// `git`, `notices`, `remote_access`, and each new one) is refused. `events`
+/// gives the event sink (design section 6.2), and `data_dir` only a path
+/// (`remote.json`, section 9.2). `fanout` gives the fan-out point of the
+/// events: the bridge of issue 2.1 in `src/remote/` adds the lanes of each
+/// phone to it as a target (section 6.2), and it reads nothing of the store,
+/// the hub or the supervisor (phone issue 0.2, review of PR #559, P2-4).
+/// `notices` stays refused: `state.rs` gives the hook of the phones to the
+/// bridge (section 17).
+const REMOTE_MAY_CALL: &[&str] = &["events", "data_dir", "fanout"];
 
 /// Rule 7: the accessors of `Core` in `src/state.rs`: each `pub fn` of
 /// `impl Core` that takes only `&self` and gives a reference

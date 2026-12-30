@@ -16,8 +16,9 @@
 //!   section 17). The phones get each merged notice after the same rules as
 //!   the desktop (the merge with its count, "still true", the limit for each
 //!   window and the switches of the user), with one exception: the rule
-//!   about the main window in front applies only to the computer. Remote
-//!   access sets it with [`Notices::set_phone_notices`] (issue 2.1).
+//!   about the main window in front applies only to the computer. One
+//!   function of the notifier applies these rules for both. `state.rs`
+//!   sets the hook with [`Notices::set_phone_notices`] (issue 2.1).
 //!
 //! `state::start` makes the notifier with the store of the core and gives it
 //! to the core with `CoreParts::with_notices`. A core with no notifier (the

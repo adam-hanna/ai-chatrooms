@@ -398,30 +398,7 @@ async fn flush(
     shared: &Shared,
     options: &NotifierOptions,
 ) {
-    let now = Instant::now();
-    for mut merged in pending.take_due(now) {
-        // The fact can end in the window: an answered request, a room that
-        // is busy again, an error that is gone.
-        if !rules.still_true(&mut merged) {
-            tracing::debug!(kind = ?merged.kind, "no notice: the fact ended in the window");
-            continue;
-        }
-        while sent
-            .front()
-            .is_some_and(|at| now.duration_since(*at) >= options.window)
-        {
-            sent.pop_front();
-        }
-        if sent.len() >= options.max_per_window.max(1) {
-            let later = sent.front().map_or(now, |at| *at + options.window);
-            tracing::debug!(kind = ?merged.kind, "the notice waits: too many notices in the window");
-            pending.defer(merged, later);
-            continue;
-        }
-        if send_one(&merged, store, shared, options).await {
-            sent.push_back(now);
-        }
-    }
+    release(Path::Desktop, pending, sent, rules, store, shared, options).await;
 }
 
 /// Phone issue 0.2 (`docs/design-phone.md`, section 17): gives each merged
@@ -435,9 +412,37 @@ async fn flush_phones(
     shared: &Shared,
     options: &NotifierOptions,
 ) {
+    release(Path::Phones, pending, sent, rules, store, shared, options).await;
+}
+
+/// The receiver of the notices of one merge window.
+#[derive(Debug, Clone, Copy)]
+enum Path {
+    Desktop,
+    Phones,
+}
+
+/// The rules at the end of a merge window, one time for the desktop and the
+/// phones: each merged notice whose window ended and whose fact is still
+/// true goes to `path`, within the limit of `options.max_per_window` in each
+/// `options.window`. A notice over the limit waits for the next window. Only
+/// a notice that `path` took counts against the limit. Each path has its
+/// own `pending` and `sent`.
+async fn release(
+    path: Path,
+    pending: &mut Pending,
+    sent: &mut VecDeque<Instant>,
+    rules: &Rules,
+    store: &Store,
+    shared: &Shared,
+    options: &NotifierOptions,
+) {
     let now = Instant::now();
     for mut merged in pending.take_due(now) {
+        // The fact can end in the window: an answered request, a room that
+        // is busy again, an error that is gone.
         if !rules.still_true(&mut merged) {
+            tracing::debug!(kind = ?merged.kind, ?path, "no notice: the fact ended in the window");
             continue;
         }
         while sent
@@ -448,24 +453,41 @@ async fn flush_phones(
         }
         if sent.len() >= options.max_per_window.max(1) {
             let later = sent.front().map_or(now, |at| *at + options.window);
+            tracing::debug!(kind = ?merged.kind, ?path, "the notice waits: too many notices in the window");
             pending.defer(merged, later);
             continue;
         }
-        // Remote access can remove the phones while the window is open.
-        let Some(phones) = shared.phones() else {
-            continue;
+        let taken = match path {
+            Path::Desktop => send_one(&merged, store, shared, options).await,
+            Path::Phones => send_to_phones(&merged, store, shared, options).await,
         };
-        let Some(text) = notice_text(&merged, store, options).await else {
-            continue;
-        };
-        phones.notice(&PhoneNotice {
-            room: merged.room.clone(),
-            kind: merged.kind,
-            count: merged.count,
-            text,
-        });
-        sent.push_back(now);
+        if taken {
+            sent.push_back(now);
+        }
     }
+}
+
+/// Gives one notice to the phones. `true` when the phones took it.
+async fn send_to_phones(
+    merged: &Merged,
+    store: &Store,
+    shared: &Shared,
+    options: &NotifierOptions,
+) -> bool {
+    // Remote access can remove the phones while the window is open.
+    let Some(phones) = shared.phones() else {
+        return false;
+    };
+    let Some(text) = notice_text(merged, store, options).await else {
+        return false;
+    };
+    phones.notice(&PhoneNotice {
+        room: merged.room.clone(),
+        kind: merged.kind,
+        count: merged.count,
+        text,
+    });
+    true
 }
 
 /// Reads the settings and the names, checks the focus and the permission,
