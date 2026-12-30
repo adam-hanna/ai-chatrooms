@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ai_chatrooms::bus_mcp::SERVER_NAME;
-use ai_chatrooms::cli_env::AgentEnv;
+use ai_chatrooms::cli_env::{AgentEnv, build_agent_env};
 use ai_chatrooms::drivers::LaunchConfig;
 use ai_chatrooms::drivers::claude::launch::{self, SessionArg};
 use ai_chatrooms::model::SessionId;
@@ -70,6 +70,7 @@ impl Throwaway {
             "config",
             "data",
             "state",
+            "tmp",
         ] {
             std::fs::create_dir_all(root.join(sub)).unwrap();
         }
@@ -86,13 +87,16 @@ impl Throwaway {
         }
     }
 
-    /// The environment of a CLI of this case: the environment of the test
-    /// process with no key, no variable of the CLIs, no proxy variable and no
-    /// XDG folder, then the throwaway folders and `extra`.
-    pub fn env(&self, extra: &[(&str, String)]) -> AgentEnv {
-        let mut vars: BTreeMap<OsString, OsString> = crate::live_common::probe_env(&[])
+    /// The environment of a CLI of this case (review of PR #576, P3-1):
+    /// the variables of [`passes`] from the base environment of the product
+    /// for a child (`platform::environment_for_programs`), then the
+    /// throwaway folders and `extra`, then the build of the product
+    /// (`build_agent_env`), which removes the route variables (the API-key
+    /// variables) of each provider.
+    pub fn env(&self, route_variables: &[&str], extra: &[(&str, String)]) -> AgentEnv {
+        let mut vars: BTreeMap<OsString, OsString> = platform::environment_for_programs()
             .into_iter()
-            .filter(|(name, _)| !removed_variable(&name.to_string_lossy()))
+            .filter(|(name, _)| passes(&name.to_string_lossy()))
             .collect();
         let set = |vars: &mut BTreeMap<OsString, OsString>, name: &str, value: &Path| {
             vars.insert(name.into(), value.as_os_str().to_owned());
@@ -108,6 +112,7 @@ impl Throwaway {
         set(&mut vars, "XDG_CONFIG_HOME", &self.root.join("config"));
         set(&mut vars, "XDG_DATA_HOME", &self.root.join("data"));
         set(&mut vars, "XDG_STATE_HOME", &self.root.join("state"));
+        set(&mut vars, "TMPDIR", &self.root.join("tmp"));
         // No update and no other traffic of Claude Code that the spike does
         // not need. Neither changes the MCP connection.
         vars.insert("DISABLE_AUTOUPDATER".into(), "1".into());
@@ -118,20 +123,15 @@ impl Throwaway {
         for (name, value) in extra {
             vars.insert((*name).into(), value.into());
         }
-        AgentEnv::from_vars(vars)
+        build_agent_env(vars, route_variables, None)
     }
 }
 
-/// A variable that no CLI of the first group gets from the test process.
-pub fn removed_variable(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    upper.contains("API_KEY")
-        || upper.contains("TOKEN")
-        || ["ANTHROPIC", "OPENAI", "CODEX", "CLAUDE", "XDG_"]
-            .iter()
-            .any(|prefix| upper.starts_with(prefix))
-        || ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"].contains(&upper.as_str())
-        || upper == "HOME"
+/// A variable of the environment of the test that a CLI of the first group
+/// gets (a pass list). Each other variable stays out: keys, tokens, cloud
+/// credentials, agent sockets, proxies, the folders of the user.
+pub fn passes(name: &str) -> bool {
+    ["PATH", "LANG", "TERM", "USER", "LOGNAME", "SHELL"].contains(&name) || name.starts_with("LC_")
 }
 
 /// The proxy variables of case 5. With `no_proxy`, both spellings of
@@ -282,6 +282,27 @@ impl Proc {
                     .to_owned())
             };
         }
+    }
+
+    /// Tells if Claude Code found a login: the `account` object of the
+    /// `initialize` reply has an e-mail address, an organization or a plan
+    /// (`docs/drivers.md`, #32). Only the answer leaves this function.
+    pub fn claude_login(initialize: &Value) -> bool {
+        ["email", "organization", "subscriptionType"]
+            .iter()
+            .any(|key| {
+                initialize["account"][key]
+                    .as_str()
+                    .is_some_and(|value| !value.is_empty())
+            })
+    }
+
+    /// Tells if Codex found a login: `account/read` gives an account
+    /// (`docs/drivers.md`, #32). `Err` when the request failed. Only the
+    /// answer leaves this function.
+    pub async fn codex_login(&mut self) -> Result<bool, String> {
+        let result = self.request("account/read", json!({})).await?;
+        Ok(!result["account"].is_null())
     }
 
     /// The state of the bus in `mcp_status`, and the count of other servers.
@@ -435,5 +456,63 @@ impl Seen {
 
     pub fn all(&self) -> Vec<ProcessIdentity> {
         self.0.lock().unwrap().clone()
+    }
+}
+
+/// Stops each child of the manager when it drops, also on a panic (review
+/// of PR #576, P3-3), as the drop of `live_common::Rig` does.
+pub struct StopGuard(pub Arc<ProcessManager>);
+
+impl Drop for StopGuard {
+    fn drop(&mut self) {
+        self.0.stop_all_blocking(Duration::from_secs(3));
+    }
+}
+
+/// One stamp: the size and the modification time.
+pub type Stamp = Option<(u64, std::time::SystemTime)>;
+
+/// The metadata of the folders and the state file of each CLI in the home
+/// folder of the user (review of PR #576, P2-3). Only `stat`: the spike
+/// never opens, lists or reads them. A change is information only, because
+/// another CLI session of the user can run on the machine at the same time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderStamps(pub Vec<(&'static str, Stamp)>);
+
+/// The paths of [`FolderStamps`] below the home folder, with their kind for
+/// the results.
+const STAMPED: &[(&str, &str)] = &[
+    (".claude.json", "the state file of Claude Code"),
+    (".claude", "the folder of Claude Code"),
+    (".claude/projects", "the session folder of Claude Code"),
+    (".codex", "the folder of Codex"),
+    (".codex/sessions", "the session folder of Codex"),
+];
+
+impl FolderStamps {
+    pub fn snapshot() -> Self {
+        let home = crate::live_common::user_home();
+        Self(
+            STAMPED
+                .iter()
+                .map(|(path, kind)| {
+                    let stamp = home
+                        .as_ref()
+                        .and_then(|home| std::fs::symlink_metadata(home.join(path)).ok())
+                        .and_then(|meta| Some((meta.len(), meta.modified().ok()?)));
+                    (*kind, stamp)
+                })
+                .collect(),
+        )
+    }
+
+    /// The kinds whose size or time changed since `self`.
+    pub fn changed(&self, now: &Self) -> Vec<&'static str> {
+        self.0
+            .iter()
+            .zip(&now.0)
+            .filter(|(before, after)| before.1 != after.1)
+            .map(|(before, _)| before.0)
+            .collect()
     }
 }

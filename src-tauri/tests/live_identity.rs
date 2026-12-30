@@ -14,10 +14,12 @@
 //!
 //! - `s1_no_turn` (0 real turns, no login): the real `claude` and
 //!   `codex app-server` with throwaway folders (`HOME`, `CLAUDE_CONFIG_DIR`,
-//!   `CODEX_HOME`, the XDG folders). It does not read or write `~/.claude`,
-//!   `~/.claude.json` or `~/.codex`. Claude Code looks for its login in the
-//!   Keychain under the throwaway folder and finds none; the test itself
-//!   never reads the Keychain.
+//!   `CODEX_HOME`, `TMPDIR`, the XDG folders) and a short pass list of the
+//!   other variables. The test never reads the Keychain or a file of the CLI
+//!   folders of the user. It records if each CLI found a login (yes or no),
+//!   and it stamps the size and time of the CLI folders of the user before
+//!   and after: a change is information only, because another CLI session of
+//!   the user can run at the same time.
 //!
 //!   ```sh
 //!   AICHATROOMS_LIVE_TESTS=1 pnpm --dir <worktree> test:rust --test live_identity s1_no_turn -- --nocapture --test-threads=1
@@ -32,7 +34,13 @@
 //!   compaction and a call after it, and a Codex call in a turn. The drivers
 //!   of the product start each CLI: `--strict-mcp-config`, the MCP
 //!   configuration in a file with mode 0600, never `--bare`. The model is
-//!   `moderatorDefault` of `providers.json`, the effort `low`.
+//!   `moderatorDefault` of `providers.json`, the effort `low`, the preset
+//!   Ask, in an empty folder outside any repository. The test denies each
+//!   permission request, but for the subagent tool in t1. Each `TurnStarted`
+//!   counts: a turn with no planned prompt, or a subagent call in the
+//!   background, stops the test and each process at once. As each live test
+//!   with the login, it writes the state and session files of both CLIs to
+//!   the CLI folders of the user.
 //!
 //!   ```sh
 //!   AICHATROOMS_LIVE_TESTS=1 pnpm --dir <worktree> test:rust --test live_identity s1t_turns -- --nocapture --test-threads=1
@@ -56,23 +64,26 @@ mod live_common;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ai_chatrooms::bus_mcp::SERVER_NAME;
-use ai_chatrooms::drivers::{BusUrl, DriverFactory, LaunchConfig};
+use ai_chatrooms::drivers::{
+    AgentDriver, BusUrl, Decision, DriverEvent, DriverFactory, LaunchConfig, PermissionRequest,
+};
 use ai_chatrooms::model::{Effort, LaunchEnv, PermissionPreset, RepoTrust};
 use ai_chatrooms::process::ProcessManager;
 use ai_chatrooms::process::platform::ProcessIdentity;
 use ai_chatrooms::store::{DATABASE_FILE, Store};
 use identity_spike::bus::{ConnRecord, RecordingBus, max_open};
-use identity_spike::cli::{Proc, Seen, Throwaway, proxy_env};
+use identity_spike::cli::{FolderStamps, Proc, Seen, StopGuard, Throwaway, proxy_env};
 use identity_spike::scan::{ProxyListener, files_with_token};
-use identity_spike::{Budget, owner_label, verdict};
+use identity_spike::{Budget, Outcome, owner_label, verdict};
 use live_common::record::{
     Scrubber, leaks_in_output, one_at_a_time, out_dir, result, result_heading,
 };
 use live_common::{SettingsFiles, live};
 use serde_json::json;
+use tokio::sync::mpsc;
 
 /// The variable that makes this test binary a fake process of the tests.
 const HELPER_VAR: &str = "AICHATROOMS_IDENTITY_HELPER";
@@ -109,6 +120,14 @@ enum Status {
 }
 
 impl Status {
+    fn of(outcome: Outcome) -> Self {
+        match outcome {
+            Outcome::Pass => Self::Pass,
+            Outcome::Fail => Self::Fail,
+            Outcome::NotDecided => Self::NotDecided,
+        }
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Pass => "PASS",
@@ -241,11 +260,20 @@ fn config(cwd: &Path, bus_url: BusUrl) -> LaunchConfig {
     }
 }
 
+/// The route variables (the API-key variables) of both providers, as the
+/// product gives them to `build_agent_env`.
+fn route_variables() -> Vec<&'static str> {
+    [claude_factory(), codex_factory()]
+        .iter()
+        .flat_map(|factory| factory.descriptor().route_variables.iter().copied())
+        .collect()
+}
+
 /// The version text of a CLI, with the throwaway environment. No login and
 /// no turn.
 fn version(program: &Path) -> String {
     let throwaway = Throwaway::new();
-    let env = throwaway.env(&[]);
+    let env = throwaway.env(&route_variables(), &[]);
     let mut command = live_common::cli_command(program);
     command.arg("--version").env_clear();
     for (name, value) in env.iter() {
@@ -262,11 +290,14 @@ struct Ctx<'a> {
     manager: &'a Arc<ProcessManager>,
     bus: &'a Arc<RecordingBus>,
     seen: &'a Seen,
+    routes: Vec<&'static str>,
 }
 
 /// The result of one run of Claude Code with no turn.
 struct ClaudeRun {
     init: Result<(), String>,
+    /// Claude Code found a login (`None`: no `initialize` reply).
+    login: Option<bool>,
     state: Result<String, String>,
     reconnect: Option<ReconnectRun>,
     files_with_token: Vec<String>,
@@ -297,16 +328,15 @@ async fn claude_run(
         &format!("s1-{case}"),
         program,
         &cfg,
-        throwaway.env(extra),
+        throwaway.env(&ctx.routes, extra),
         &throwaway.launch,
     )
     .await;
     ctx.bus.set_leader(proc.leader);
     ctx.seen.note(ctx.manager);
-    let init = proc
-        .control(json!({ "subtype": "initialize" }))
-        .await
-        .map(|_| ());
+    let reply = proc.control(json!({ "subtype": "initialize" })).await;
+    let login = reply.as_ref().ok().map(Proc::claude_login);
+    let init = reply.map(|_| ());
     let state = proc.claude_wait_bus().await;
     ctx.seen.note(ctx.manager);
     let reconnect = match reconnect_case {
@@ -335,6 +365,7 @@ async fn claude_run(
     let files_with_token = files_with_token(&throwaway.root, &ctx.bus.tokens());
     ClaudeRun {
         init,
+        login,
         state,
         reconnect,
         files_with_token,
@@ -343,6 +374,8 @@ async fn claude_run(
 
 /// The result of one run of Codex with no turn.
 struct CodexRun {
+    /// Codex found a login (`Err`: `account/read` failed).
+    login: Result<bool, String>,
     threads: Vec<Result<String, String>>,
     calls: Vec<Result<bool, String>>,
     files_with_token: Vec<String>,
@@ -361,12 +394,13 @@ async fn codex_run(
         ctx.manager,
         &format!("s1-{case}"),
         program,
-        throwaway.env(extra),
+        throwaway.env(&ctx.routes, extra),
         &throwaway.work,
     )
     .await;
     ctx.bus.set_leader(proc.leader);
     ctx.seen.note(ctx.manager);
+    let login = proc.codex_login().await;
     let mut threads = Vec::new();
     for label in labels {
         let cfg = config(&throwaway.work, ctx.bus.url(label));
@@ -385,6 +419,7 @@ async fn codex_run(
     proc.stop().await;
     let files_with_token = files_with_token(&throwaway.root, &ctx.bus.tokens());
     CodexRun {
+        login,
         threads,
         calls,
         files_with_token,
@@ -394,6 +429,14 @@ async fn codex_run(
 fn show<T: std::fmt::Debug>(value: &Result<T, String>) -> String {
     match value {
         Ok(value) => format!("{value:?}"),
+        Err(error) => format!("error: {error}"),
+    }
+}
+
+/// `ok` or the error, with no value: a thread ID is not a result.
+fn ok_or_error<T>(value: &Result<T, String>) -> String {
+    match value {
+        Ok(_) => "ok".to_owned(),
         Err(error) => format!("error: {error}"),
     }
 }
@@ -426,6 +469,26 @@ fn npm_program(var: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The status of a case of the owner: the outcome of the pass criterion,
+/// and "not decided" when the run did not get its steps done (`done`
+/// false), unless the pass criterion already fails.
+fn status_of(outcome: Outcome, done: bool) -> (Status, Outcome) {
+    let outcome = if done {
+        outcome
+    } else {
+        outcome.and(Outcome::NotDecided)
+    };
+    (Status::of(outcome), outcome)
+}
+
+fn yes_no(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn s1_no_turn() {
     if !live("s1_no_turn") {
@@ -438,9 +501,11 @@ async fn s1_no_turn() {
     let _one = one_at_a_time("s1_no_turn");
     result_heading("s1_no_turn");
     let settings = SettingsFiles::snapshot();
+    let folders = FolderStamps::snapshot();
     let data = tempfile::tempdir().unwrap();
     let store = Store::open(&data.path().join(DATABASE_FILE)).await.unwrap();
     let manager = ProcessManager::without_watchdog(store.process_log());
+    let _guard = StopGuard(Arc::clone(&manager));
     let seen = Seen::default();
     let bus = RecordingBus::start(S1_LABELS).await;
     let mut report = Report {
@@ -462,6 +527,7 @@ async fn s1_no_turn() {
         manager: &manager,
         bus: &bus,
         seen: &seen,
+        routes: route_variables(),
     };
 
     // Cases 1 and 3: Claude Code, the start and the reconnect.
@@ -469,12 +535,13 @@ async fn s1_no_turn() {
     let mut claude_conns = bus.connections("c1");
     claude_conns.extend(bus.connections("c3"));
     let claude_verdict = verdict_of(&bus, &claude_conns);
-    let c1_pass = c1.init.is_ok()
-        && matches!(&c1.state, Ok(state) if state == "connected")
-        && claude_verdict.pass;
+    let (c1_status, c1_outcome) = status_of(
+        claude_verdict.outcome,
+        c1.init.is_ok() && matches!(&c1.state, Ok(state) if state == "connected"),
+    );
     report.case(
         "c1 claude start",
-        if c1_pass { Status::Pass } else { Status::Fail },
+        c1_status,
         &format!(
             "initialize {}; bus state {}; start and reconnect: {}",
             show(&c1.init),
@@ -525,19 +592,44 @@ async fn s1_no_turn() {
     let codex_conns = bus.connections("c2");
     let codex_verdict = verdict_of(&bus, &codex_conns);
     let c2_labels = labels_of(&bus, "c2");
-    let c2_pass = c2.threads.iter().all(Result::is_ok)
-        && c2.calls.iter().all(|call| matches!(call, Ok(true)))
-        && c2_labels.len() == 2
-        && codex_verdict.pass;
+    let (c2_status, c2_outcome) = status_of(
+        codex_verdict.outcome,
+        c2.threads.iter().all(Result::is_ok)
+            && c2.calls.iter().all(|call| matches!(call, Ok(true)))
+            && c2_labels.len() == 2,
+    );
     report.case(
         "c2 codex two threads and mcpServer/tool/call",
-        if c2_pass { Status::Pass } else { Status::Fail },
+        c2_status,
         &format!(
             "threads {:?}; tool calls {:?}; token labels seen {c2_labels:?}; tools {:?}; {}",
-            c2.threads.iter().map(|t| t.is_ok()).collect::<Vec<_>>(),
+            c2.threads.iter().map(ok_or_error).collect::<Vec<_>>(),
             c2.calls.iter().map(show).collect::<Vec<_>>(),
             tools_of(&bus, "c2"),
             codex_verdict.text
+        ),
+    );
+
+    // The login of each CLI with the throwaway folders (P2-3 of the review
+    // of PR #576). Only yes or no; no value of an account.
+    let codex_login = c2.login.as_ref().ok().copied();
+    report.case(
+        "login found with the throwaway folders",
+        Status::Info,
+        &format!(
+            "claude {}; codex {}{}{}",
+            yes_no(c1.login),
+            yes_no(codex_login),
+            match &c2.login {
+                Err(error) => format!(" (account/read: {error})"),
+                Ok(_) => String::new(),
+            },
+            if c1.login == Some(true) || codex_login == Some(true) {
+                "; a CLI found a login: S1 still sent no turn, but the line \"no login\" is \
+                 not true for this run"
+            } else {
+                ""
+            }
         ),
     );
 
@@ -583,7 +675,7 @@ async fn s1_no_turn() {
                     && run.calls.iter().all(|call| matches!(call, Ok(true))),
                 format!(
                     "thread {}; tool call {}",
-                    run.threads.first().map(show).unwrap_or_default(),
+                    run.threads.first().map(ok_or_error).unwrap_or_default(),
                     run.calls.first().map(show).unwrap_or_default()
                 ),
             )
@@ -597,10 +689,12 @@ async fn s1_no_turn() {
         );
         let status = if !r3 {
             Status::Info
-        } else if ok && seen_by_proxy.to_bus == 0 && bus_conns > 0 {
+        } else if seen_by_proxy.to_bus > 0 {
+            Status::Fail
+        } else if ok && bus_conns > 0 {
             Status::Pass
         } else {
-            Status::Fail
+            Status::NotDecided
         };
         report.case(
             &format!("{case} (NO_PROXY {})", if r3 { "of R3" } else { "absent" }),
@@ -610,19 +704,19 @@ async fn s1_no_turn() {
     }
 
     // Case 6: an npm install, when the owner gives one.
-    let mut claude_npm_ok = true;
+    let mut claude_npm = Outcome::Pass;
     match npm_program(NPM_CLAUDE_VAR) {
         Some(program) => {
             let run = claude_run(&ctx, "c6-claude", None, &program, "claude-npm", &[]).await;
             let v = verdict_of(&bus, &bus.connections("c6-claude"));
-            claude_npm_ok = matches!(&run.state, Ok(state) if state == "connected") && v.pass;
+            let (status, outcome) = status_of(
+                v.outcome,
+                matches!(&run.state, Ok(state) if state == "connected"),
+            );
+            claude_npm = outcome;
             report.case(
                 "c6 claude npm install",
-                if claude_npm_ok {
-                    Status::Pass
-                } else {
-                    Status::Fail
-                },
+                status,
                 &format!(
                     "version {}; bus state {}; {}",
                     version(&program),
@@ -637,7 +731,7 @@ async fn s1_no_turn() {
             &format!("{NPM_CLAUDE_VAR} is not set"),
         ),
     }
-    let mut codex_npm_ok = true;
+    let mut codex_npm = Outcome::Pass;
     match npm_program(NPM_CODEX_VAR) {
         Some(program) => {
             let run = codex_run(
@@ -649,16 +743,15 @@ async fn s1_no_turn() {
             )
             .await;
             let v = verdict_of(&bus, &bus.connections("c6-codex"));
-            codex_npm_ok = run.threads.iter().all(Result::is_ok)
-                && run.calls.iter().all(|call| matches!(call, Ok(true)))
-                && v.pass;
+            let (status, outcome) = status_of(
+                v.outcome,
+                run.threads.iter().all(Result::is_ok)
+                    && run.calls.iter().all(|call| matches!(call, Ok(true))),
+            );
+            codex_npm = outcome;
             report.case(
                 "c6 codex npm install",
-                if codex_npm_ok {
-                    Status::Pass
-                } else {
-                    Status::Fail
-                },
+                status,
                 &format!(
                     "version {}; tool calls {:?}; {}",
                     version(&program),
@@ -681,7 +774,9 @@ async fn s1_no_turn() {
         "c7 parallel connections at the start",
         Status::Info,
         &format!(
-            "claude {claude_max}, codex {codex_max} (input for MAX_PEER_PENDING, design value 4{})",
+            "claude {claude_max}, codex {codex_max} (input for MAX_PEER_PENDING, design value \
+             4{}; the recording bus closes no idle connection, so this can be higher than on \
+             the real bus)",
             if claude_max.max(codex_max) >= 4 {
                 "; issue #563 must set a higher value"
             } else {
@@ -690,16 +785,15 @@ async fn s1_no_turn() {
         ),
     );
 
-    let claude_ship = c1_pass && claude_npm_ok;
-    let codex_ship = c2_pass && codex_npm_ok;
     report.case(
         "S1 verdict",
         Status::Info,
         &format!(
             "R1 as designed can ship for Claude Code: {}; for Codex: {} (the pass criterion of \
-             design section 11.2; the turn cases are S1-T)",
-            if claude_ship { "yes" } else { "no" },
-            if codex_ship { "yes" } else { "no" }
+             design section 11.2; \"not decided\" is a fault of the run, not a wrong owner; the \
+             turn cases are S1-T)",
+            c1_outcome.and(claude_npm).ship(),
+            c2_outcome.and(codex_npm).ship()
         ),
     );
 
@@ -710,6 +804,19 @@ async fn s1_no_turn() {
     live_common::wait_gone(&seen.all()).await;
     assert!(manager.live_children().is_empty());
     bus.stop();
+    let changed = folders.changed(&FolderStamps::snapshot());
+    report.case(
+        "folders of the CLIs of the user",
+        Status::Info,
+        &if changed.is_empty() {
+            "no change of size or time".to_owned()
+        } else {
+            format!(
+                "changed: {changed:?}. Another CLI session of the user can cause this; the \
+                 CLIs of S1 had throwaway folders"
+            )
+        },
+    );
     settings.assert_same();
     write_connections(&bus, "c");
     let leaks = leaks_in_output();
@@ -754,7 +861,19 @@ const PROMPT_MEMBERS_CLAUDE: &str =
 const PROMPT_MEMBERS_CODEX: &str = "Call the tool members of the MCP server room one time. Use no \
      other tool and run no command. Then reply with the word done.";
 
-/// The launch settings of an agent of S1-T, with the bus URL of the spike.
+/// The names of the subagent tool of Claude Code.
+const SUBAGENT_TOOLS: &[&str] = &["Agent", "Task"];
+
+/// The name of the bus tool `members` in Claude Code.
+const CLAUDE_MEMBERS: &str = "mcp__room__members";
+
+/// The reason of each denied permission request of S1-T.
+const DENY_REASON: &str = "This test allows no tool other than the bus tools.";
+
+/// The launch settings of an agent of S1-T, with the bus URL of the spike:
+/// the preset Ask (review of PR #576, P1-1). The test denies each permission
+/// request, but for the subagent tool in t1. The bus tools need no request
+/// on any preset (PRD 6.2).
 fn turn_config(cwd: &Path, provider: &str, bus_url: BusUrl) -> LaunchConfig {
     let (model, effort) = cheap_model(provider);
     LaunchConfig {
@@ -764,10 +883,18 @@ fn turn_config(cwd: &Path, provider: &str, bus_url: BusUrl) -> LaunchConfig {
         effort,
         instructions: S1T_INSTRUCTIONS.to_owned(),
         bus_url,
-        // No supervisor answers a permission request in this test.
-        permission_preset: PermissionPreset::FullAuto,
+        permission_preset: PermissionPreset::Ask,
         repo_trust: RepoTrust::NotTrusted,
     }
+}
+
+/// A new empty folder outside any repository: the working directory of an
+/// agent of S1-T.
+fn plain_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("aichatrooms-s1t-")
+        .tempdir()
+        .unwrap()
 }
 
 /// The leader of the live child whose owner matches.
@@ -779,11 +906,225 @@ fn leader_where(manager: &ProcessManager, owner: impl Fn(&str) -> bool) -> Optio
         .map(|child| child.leader)
 }
 
-fn used_tool(events: &[ai_chatrooms::drivers::DriverEvent], names: &[&str]) -> bool {
-    events.iter().any(|event| {
-        matches!(event, ai_chatrooms::drivers::DriverEvent::ToolCall { name, .. }
-            if names.iter().any(|wanted| name == wanted))
-    })
+/// The meter and the permission answers of S1-T (review of PR #576, P1-1
+/// and P2-1). Each planned step goes through it.
+#[derive(Default)]
+struct Meter {
+    budget: Budget,
+    /// Each denied permission request: the step and the tool.
+    denied: Vec<String>,
+    /// Each allowed permission request: the step and the tool.
+    allowed: Vec<String>,
+}
+
+impl Meter {
+    /// Answers one permission request: allow when its tool is in `allow`,
+    /// else deny, and record it.
+    async fn answer(
+        &mut self,
+        driver: &mut Box<dyn AgentDriver>,
+        step: &str,
+        request: &PermissionRequest,
+        allow: &[&str],
+    ) -> Result<(), String> {
+        let decision = if allow.contains(&request.tool.as_str()) {
+            self.allowed.push(format!("{step}: {}", request.tool));
+            Decision::Allow
+        } else {
+            self.denied.push(format!("{step}: {}", request.tool));
+            Decision::Deny {
+                reason: Some(DENY_REASON.to_owned()),
+            }
+        };
+        driver
+            .answer_permission(request.id.clone(), decision)
+            .await
+            .map_err(|error| format!("{step}: the answer to a permission request failed: {error}"))
+    }
+
+    /// Reads each event that waits, before or after a step. A `TurnStarted`
+    /// here is a turn that the CLI started by itself: an error. A permission
+    /// request gets a deny.
+    async fn quiet(
+        &mut self,
+        driver: &mut Box<dyn AgentDriver>,
+        events: &mut mpsc::Receiver<DriverEvent>,
+        step: &str,
+    ) -> Result<(), String> {
+        while let Ok(event) = events.try_recv() {
+            match &event {
+                DriverEvent::TurnStarted { .. } => {
+                    return Err(format!(
+                        "{step}: a turn started with no planned prompt; the test stops"
+                    ));
+                }
+                DriverEvent::PermissionRequest(request) => {
+                    self.answer(driver, step, request, &[]).await?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// One planned turn. It counts the turn before the prompt, allows the
+    /// permission requests of the tools in `allow` only, and stops at a
+    /// second `TurnStarted` and at a subagent call in the background.
+    async fn turn(
+        &mut self,
+        rig: &live_common::Rig,
+        driver: &mut Box<dyn AgentDriver>,
+        events: &mut mpsc::Receiver<DriverEvent>,
+        step: &str,
+        text: &str,
+        allow: &[&str],
+    ) -> Result<Vec<DriverEvent>, String> {
+        self.quiet(driver, events, step).await?;
+        self.budget.turn(step)?;
+        rig.count_turn();
+        driver
+            .prompt(live_common::input(step, text))
+            .await
+            .map_err(|error| format!("{step}: the prompt failed: {error}"))?;
+        let deadline = Instant::now() + live_common::TURN_LIMIT;
+        let mut started = 0;
+        let mut out = Vec::new();
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let event = match tokio::time::timeout(left, events.recv()).await {
+                Ok(Some(event)) => event,
+                Ok(None) => return Err(format!("{step}: the event channel closed")),
+                Err(_) => return Err(format!("{step}: no turn end in time")),
+            };
+            match &event {
+                DriverEvent::TurnStarted { .. } => {
+                    started += 1;
+                    if started > 1 {
+                        return Err(format!(
+                            "{step}: a second turn started in the planned turn; the test stops"
+                        ));
+                    }
+                }
+                DriverEvent::PermissionRequest(request) => {
+                    self.answer(driver, step, request, allow).await?;
+                }
+                DriverEvent::ToolCall { name, input, .. }
+                    if SUBAGENT_TOOLS.contains(&name.as_str())
+                        && input.get("run_in_background") == Some(&json!(true)) =>
+                {
+                    return Err(format!(
+                        "{step}: the subagent call has run_in_background true; the test stops"
+                    ));
+                }
+                _ => {}
+            }
+            let end = matches!(event, DriverEvent::TurnCompleted { .. });
+            out.push(event);
+            if end {
+                break;
+            }
+        }
+        rig.note_processes();
+        println!(
+            "LIVE {}: turn {step}: {:?}",
+            rig.provider,
+            live_common::briefs(&out)
+        );
+        Ok(out)
+    }
+
+    /// The compaction step. A compaction can show as one turn of the CLI;
+    /// a second `TurnStarted` stops the test. No event is dropped unread.
+    async fn compaction(
+        &mut self,
+        rig: &live_common::Rig,
+        driver: &mut Box<dyn AgentDriver>,
+        events: &mut mpsc::Receiver<DriverEvent>,
+        step: &str,
+    ) -> Result<Result<(), String>, String> {
+        self.quiet(driver, events, step).await?;
+        self.budget.compaction(step)?;
+        let result = driver
+            .compact(None)
+            .await
+            .map_err(|error| error.to_string());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let mut started = 0;
+        while let Ok(event) = events.try_recv() {
+            match &event {
+                DriverEvent::TurnStarted { .. } => {
+                    started += 1;
+                    if started > 1 {
+                        return Err(format!(
+                            "{step}: a second turn started in the compaction; the test stops"
+                        ));
+                    }
+                }
+                DriverEvent::PermissionRequest(request) => {
+                    self.answer(driver, step, request, &[]).await?;
+                }
+                _ => {}
+            }
+        }
+        rig.note_processes();
+        Ok(result)
+    }
+
+    fn denied_in(&self, step: &str) -> Vec<&String> {
+        self.denied
+            .iter()
+            .filter(|entry| entry.starts_with(&format!("{step}:")))
+            .collect()
+    }
+}
+
+/// Stops each process of the rig, writes the cause, and fails the test
+/// (review of PR #576, P2-1).
+async fn stop_now(rig: &live_common::Rig, report: &mut Report, cause: &str) -> ! {
+    rig.manager.stop_all(Duration::from_secs(3)).await;
+    report.case("S1-T stopped", Status::Fail, cause);
+    panic!("s1t_turns stopped: {cause}");
+}
+
+/// The `members` calls of Claude Code in the raw output of the CLI
+/// (review of PR #576, P3-4): `(by a subagent, by the main agent)`. A call
+/// of a subagent has the ID of a subagent call in `parent_tool_use_id`.
+fn members_calls(lines: &[serde_json::Value], subagent_calls: &[String]) -> (usize, usize) {
+    let mut by_subagent = 0;
+    let mut by_main = 0;
+    for line in lines {
+        if line["type"] != "assistant" {
+            continue;
+        }
+        let calls = line["message"]["content"]
+            .as_array()
+            .map(|blocks| {
+                blocks
+                    .iter()
+                    .filter(|block| block["type"] == "tool_use" && block["name"] == CLAUDE_MEMBERS)
+                    .count()
+            })
+            .unwrap_or(0);
+        match line["parent_tool_use_id"].as_str() {
+            Some(parent) if subagent_calls.iter().any(|id| id == parent) => by_subagent += calls,
+            Some(_) => {}
+            None => by_main += calls,
+        }
+    }
+    (by_subagent, by_main)
+}
+
+/// The IDs of the subagent calls in the events of a turn.
+fn subagent_calls(events: &[DriverEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            DriverEvent::ToolCall { id, name, .. } if SUBAGENT_TOOLS.contains(&name.as_str()) => {
+                Some(id.clone())
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -803,134 +1144,181 @@ async fn s1t_turns() {
         tokens: bus.tokens(),
         ..Report::default()
     };
-    let mut budget = Budget::default();
+    let mut meter = Meter::default();
 
-    // Claude Code: a subagent, a compaction, a call after it.
+    // Claude Code: a subagent, a compaction, a call after it. A wrapper
+    // records the raw output of the CLI in the temporary folder of the rig,
+    // so that t1 sees which agent made each call.
     let rig = live_common::Rig::new(claude_factory(), &["agent"], &[]).await;
     let member = rig.member("agent");
-    let cfg = turn_config(rig.work.path(), "claude", bus.url("claude"));
+    let work = plain_dir();
+    let cfg = turn_config(work.path(), "claude", bus.url("claude"));
+    let (script, record) = live_common::recorder(rig.data.path(), &rig.executable);
     bus.begin_case("tc0-start");
-    let (mut driver, mut events, _id) = live_common::started(&rig, &member, &cfg, None).await;
+    let (mut driver, mut events, _id) =
+        live_common::started(&rig, &member, &cfg, Some(&script)).await;
     let claude_leader = leader_where(&rig.manager, |owner| owner == member.0)
         .expect("the Claude process is a live child");
     bus.set_leader(claude_leader);
 
-    budget.turn("tc1").unwrap();
     bus.begin_case("tc1-subagent");
     bus.set_leader(claude_leader);
-    let out = live_common::turn(&rig, &mut driver, &mut events, "tc1", PROMPT_SUBAGENT).await;
-    let subagent = used_tool(&out, &["Agent", "Task"]);
+    let out = match meter
+        .turn(
+            &rig,
+            &mut driver,
+            &mut events,
+            "tc1",
+            PROMPT_SUBAGENT,
+            SUBAGENT_TOOLS,
+        )
+        .await
+    {
+        Ok(out) => out,
+        Err(cause) => stop_now(&rig, &mut report, &cause).await,
+    };
+    let calls = subagent_calls(&out);
+    let (by_subagent, by_main) = members_calls(&live_common::recorded_lines(&record), &calls);
     let tc1_members = tools_of(&bus, "tc1")
         .iter()
         .filter(|tool| *tool == "members")
         .count();
 
-    budget.compaction("tc2").unwrap();
     bus.begin_case("tc2-compact");
     bus.set_leader(leader_where(&rig.manager, |owner| owner == member.0).unwrap_or(claude_leader));
-    let compacted = driver
-        .compact(None)
+    let compacted = match meter
+        .compaction(&rig, &mut driver, &mut events, "tc2")
         .await
-        .map_err(|error| error.to_string());
-    // The events of the compaction stay out of the events of the next turn.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    while events.try_recv().is_ok() {}
-    rig.note_processes();
+    {
+        Ok(result) => result,
+        Err(cause) => stop_now(&rig, &mut report, &cause).await,
+    };
 
-    budget.turn("tc3").unwrap();
     bus.begin_case("tc3-after-compact");
     let after_leader =
         leader_where(&rig.manager, |owner| owner == member.0).unwrap_or(claude_leader);
     bus.set_leader(after_leader);
-    let _out =
-        live_common::turn(&rig, &mut driver, &mut events, "tc3", PROMPT_MEMBERS_CLAUDE).await;
+    if let Err(cause) = meter
+        .turn(
+            &rig,
+            &mut driver,
+            &mut events,
+            "tc3",
+            PROMPT_MEMBERS_CLAUDE,
+            &[],
+        )
+        .await
+    {
+        stop_now(&rig, &mut report, &cause).await;
+    }
     let tc3_members = tools_of(&bus, "tc3")
         .iter()
         .filter(|tool| *tool == "members")
         .count();
+    if let Err(cause) = meter.quiet(&mut driver, &mut events, "tc-end").await {
+        stop_now(&rig, &mut report, &cause).await;
+    }
     driver.shutdown().await.unwrap();
     rig.finish("s1t_turns claude").await;
 
     let claude_verdict = verdict_of(&bus, &bus.connections("tc"));
-    let tc1_status = match (subagent, tc1_members) {
-        (true, n) if n > 0 => Status::Pass,
-        _ => Status::NotDecided,
-    };
+    let tc1_proved = !calls.is_empty()
+        && by_subagent > 0
+        && by_main == 0
+        && tc1_members > 0
+        && meter.denied_in("tc1").is_empty();
     report.case(
         "t1 claude subagent calls members",
-        if !claude_verdict.pass {
-            Status::Fail
-        } else {
-            tc1_status
-        },
+        status_of(claude_verdict.outcome, tc1_proved).0,
         &format!(
-            "subagent started {subagent}; members calls on the bus {tc1_members}; Claude process \
-             over all its cases: {}",
+            "subagent calls {}; members calls of the subagent in the CLI output {by_subagent}; \
+             of the main agent {by_main}; members calls on the bus {tc1_members}; denied \
+             requests {:?}; allowed requests {:?}; Claude process over all its cases: {}",
+            calls.len(),
+            meter.denied_in("tc1"),
+            meter.allowed,
             claude_verdict.text
         ),
     );
+    let (t3_status, t3_outcome) = status_of(
+        claude_verdict.outcome,
+        compacted.is_ok() && tc3_members > 0 && meter.denied_in("tc3").is_empty(),
+    );
     report.case(
         "t3 claude members after a compaction",
-        if !claude_verdict.pass {
-            Status::Fail
-        } else if compacted.is_ok() && tc3_members > 0 {
-            Status::Pass
-        } else {
-            Status::NotDecided
-        },
+        t3_status,
         &format!(
-            "compaction {}; same process after it {}; members calls on the bus {tc3_members}",
+            "compaction {}; same process after it {}; members calls on the bus {tc3_members}; \
+             denied requests {:?}",
             show(&compacted),
-            after_leader == claude_leader
+            after_leader == claude_leader,
+            meter.denied_in("tc3")
         ),
     );
 
     // Codex: a call in a turn.
     let rig = live_common::Rig::new(codex_factory(), &["agent"], &[]).await;
     let member = rig.member("agent");
-    let cfg = turn_config(rig.work.path(), "codex", bus.url("codex"));
+    let work = plain_dir();
+    let cfg = turn_config(work.path(), "codex", bus.url("codex"));
     bus.begin_case("tx0-start");
     let (mut driver, mut events, _id) = live_common::started(&rig, &member, &cfg, None).await;
     let codex_leader = leader_where(&rig.manager, |owner| owner.starts_with("provider:"))
         .expect("the Codex process is a live child");
     bus.set_leader(codex_leader);
-    budget.turn("tx1").unwrap();
     bus.begin_case("tx1-members");
     bus.set_leader(codex_leader);
-    let _out = live_common::turn(&rig, &mut driver, &mut events, "tx1", PROMPT_MEMBERS_CODEX).await;
+    if let Err(cause) = meter
+        .turn(
+            &rig,
+            &mut driver,
+            &mut events,
+            "tx1",
+            PROMPT_MEMBERS_CODEX,
+            &[],
+        )
+        .await
+    {
+        stop_now(&rig, &mut report, &cause).await;
+    }
     let tx1_members = tools_of(&bus, "tx1")
         .iter()
         .filter(|tool| *tool == "members")
         .count();
+    if let Err(cause) = meter.quiet(&mut driver, &mut events, "tx-end").await {
+        stop_now(&rig, &mut report, &cause).await;
+    }
     driver.shutdown().await.unwrap();
     rig.finish("s1t_turns codex").await;
 
     let codex_verdict = verdict_of(&bus, &bus.connections("tx"));
+    let (t2_status, t2_outcome) = status_of(
+        codex_verdict.outcome,
+        tx1_members > 0 && meter.denied_in("tx1").is_empty(),
+    );
     report.case(
         "t2 codex members in a turn",
-        if !codex_verdict.pass {
-            Status::Fail
-        } else if tx1_members > 0 {
-            Status::Pass
-        } else {
-            Status::NotDecided
-        },
+        t2_status,
         &format!(
-            "members calls on the bus {tx1_members}; Codex process over all its cases: {}",
+            "members calls on the bus {tx1_members}; denied requests {:?}; Codex process over \
+             all its cases: {}",
+            meter.denied_in("tx1"),
             codex_verdict.text
         ),
     );
 
-    let (turns, compactions) = budget.spent();
+    let (turns, compactions) = meter.budget.spent();
+    let t1_outcome = status_of(claude_verdict.outcome, tc1_proved).1;
     report.case(
         "S1-T verdict",
         Status::Info,
         &format!(
             "R1 as designed can ship for Claude Code: {}; for Codex: {} (the pass criterion of \
-             design section 11.2 over the turn cases); {turns} real turns, {compactions} \
-             compaction step",
-            if claude_verdict.pass { "yes" } else { "no" },
-            if codex_verdict.pass { "yes" } else { "no" }
+             design section 11.2 over the turn cases; \"not decided\" is a fault of the run or \
+             a missing call, not a wrong owner); {turns} real turns, {compactions} compaction \
+             step",
+            t1_outcome.and(t3_outcome).ship(),
+            t2_outcome.ship()
         ),
     );
     bus.stop();
@@ -1047,11 +1435,12 @@ mod pure {
     use std::time::Instant;
 
     use super::identity_spike::bus::{ConnRecord, max_open, rpc_of, v4};
-    use super::identity_spike::cli::{proxy_env, removed_variable, room_state};
+    use super::identity_spike::cli::{FolderStamps, Throwaway};
+    use super::identity_spike::cli::{passes, proxy_env, room_state};
     use super::identity_spike::owner::{OwnerRecord, Relation, parse_lsof};
     use super::identity_spike::scan::{files_with_token, kind_of, targets_bus};
     use super::identity_spike::{
-        Budget, S1T_COMPACTION_CAP, S1T_TURN_CAP, chain, relation_of, verdict,
+        Budget, Outcome, S1T_COMPACTION_CAP, S1T_TURN_CAP, chain, relation_of, verdict,
     };
     use ai_chatrooms::process::platform::ProcessIdentity;
     use serde_json::json;
@@ -1113,19 +1502,19 @@ mod pure {
             conn("a", vec![chain(10, &[1])]),
             conn("b", vec![chain(10, &[1])]),
         ];
-        assert!(verdict(&all_leader, leader).pass);
+        assert_eq!(verdict(&all_leader, leader).outcome, Outcome::Pass);
         let all_child = [
             conn("a", vec![chain(11, &[10])]),
             conn("a", vec![chain(11, &[10])]),
         ];
-        assert!(verdict(&all_child, leader).pass);
+        assert_eq!(verdict(&all_child, leader).outcome, Outcome::Pass);
         // Two owners for one leader, also when each one is a direct child.
         let two = [
             conn("a", vec![chain(11, &[10])]),
             conn("a", vec![chain(12, &[10])]),
         ];
         let two_verdict = verdict(&two, leader);
-        assert!(!two_verdict.pass);
+        assert_eq!(two_verdict.outcome, Outcome::Fail);
         assert!(
             two_verdict.text.contains("distinct owner processes: 2"),
             "{}",
@@ -1135,23 +1524,32 @@ mod pure {
             conn("a", vec![chain(10, &[1])]),
             conn("a", vec![chain(11, &[10])]),
         ];
-        assert!(!verdict(&leader_and_child, leader).pass);
-        assert!(!verdict(&[conn("a", vec![chain(12, &[11, 10])])], leader).pass);
-        assert!(!verdict(&[conn("a", vec![chain(20, &[1])])], leader).pass);
-        assert!(!verdict(&[conn("a", vec![])], leader).pass);
-        assert!(!verdict(&[conn("a", vec![chain(10, &[]), chain(11, &[10])])], leader).pass);
-        assert!(!verdict(&[], leader).pass);
-        assert!(!verdict(&[conn("a", vec![chain(10, &[1])])], |_: &str| None).pass);
+        let fail = |conns: &[ConnRecord]| verdict(conns, leader).outcome == Outcome::Fail;
+        let open = |conns: &[ConnRecord]| verdict(conns, leader).outcome == Outcome::NotDecided;
+        // A found owner that R1 cannot bind, two owners, many holders: fail.
+        assert!(fail(&leader_and_child));
+        assert!(fail(&[conn("a", vec![chain(12, &[11, 10])])]));
+        assert!(fail(&[conn("a", vec![chain(20, &[1])])]));
+        assert!(fail(&[conn("a", vec![chain(10, &[]), chain(11, &[10])])]));
+        // A fault of the run: not decided, never "R1 cannot ship".
+        assert!(open(&[conn("a", vec![])]));
+        assert!(open(&[]));
+        assert_eq!(
+            verdict(&[conn("a", vec![chain(10, &[1])])], |_: &str| None).outcome,
+            Outcome::NotDecided
+        );
+        // A fail wins over a fault.
+        assert!(fail(&[conn("a", vec![]), conn("a", vec![chain(20, &[1])])]));
         let mut failed = conn("a", vec![chain(10, &[1])]);
         failed.owner.error = Some("lsof failed".to_owned());
-        assert!(!verdict(&[failed], leader).pass);
+        assert_eq!(verdict(&[failed], leader).outcome, Outcome::NotDecided);
         // Two leaders (two processes of one CLI), each with its own owner.
         let by_case = |case: &str| Some(if case == "a" { id(10) } else { id(30) });
         let two_leaders = [
             conn("a", vec![chain(10, &[1])]),
             conn("b", vec![chain(30, &[1])]),
         ];
-        assert!(verdict(&two_leaders, by_case).pass);
+        assert_eq!(verdict(&two_leaders, by_case).outcome, Outcome::Pass);
     }
 
     #[test]
@@ -1254,13 +1652,40 @@ mod pure {
             "NO_PROXY",
             "XDG_CONFIG_HOME",
             "HOME",
+            "TMPDIR",
             "GITHUB_TOKEN",
+            "AWS_SECRET_ACCESS_KEY",
+            "SSH_AUTH_SOCK",
         ] {
-            assert!(removed_variable(name), "{name}");
+            assert!(!passes(name), "{name}");
         }
-        for name in ["PATH", "LANG", "TMPDIR"] {
-            assert!(!removed_variable(name), "{name}");
+        for name in ["PATH", "LANG", "LC_ALL", "TERM", "USER", "LOGNAME", "SHELL"] {
+            assert!(passes(name), "{name}");
         }
+        // The throwaway folders win, and the build of the product removes a
+        // route variable (an API key) also when it comes in `extra`.
+        let throwaway = Throwaway::new();
+        let env = throwaway.env(
+            &super::route_variables(),
+            &[("ANTHROPIC_API_KEY", "fake-key-for-the-test".to_owned())],
+        );
+        assert_eq!(
+            env.get("HOME").map(std::path::Path::new),
+            Some(throwaway.root.join("home").as_path())
+        );
+        for name in [
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "TMPDIR",
+            "XDG_CONFIG_HOME",
+        ] {
+            let value = env.get(name).map(std::path::Path::new);
+            assert!(
+                value.is_some_and(|path| path.starts_with(&throwaway.root)),
+                "{name}"
+            );
+        }
+        assert_eq!(env.get("ANTHROPIC_API_KEY"), None);
         let with = proxy_env(9, true);
         assert!(with.contains(&("NO_PROXY", "127.0.0.1,localhost".to_owned())));
         assert!(with.contains(&("no_proxy", "127.0.0.1,localhost".to_owned())));
@@ -1269,6 +1694,76 @@ mod pure {
                 .iter()
                 .any(|(name, _)| name.eq_ignore_ascii_case("no_proxy"))
         );
+    }
+
+    #[test]
+    fn the_outcome_keeps_the_worst_result() {
+        use Outcome::{Fail, NotDecided, Pass};
+        assert_eq!(Pass.and(Pass), Pass);
+        assert_eq!(Pass.and(NotDecided), NotDecided);
+        assert_eq!(NotDecided.and(Fail), Fail);
+        assert_eq!(Fail.and(Pass), Fail);
+        assert_eq!(NotDecided.ship(), "not decided");
+        // A run that did not get its steps done is "not decided", unless the
+        // owner check already fails.
+        assert_eq!(super::status_of(Pass, false).1, NotDecided);
+        assert_eq!(super::status_of(Fail, false).1, Fail);
+        assert_eq!(super::status_of(Pass, true).1, Pass);
+    }
+
+    #[test]
+    fn t1_tells_a_call_of_the_subagent_from_a_call_of_the_main_agent() {
+        let call = |parent: serde_json::Value, name: &str| {
+            json!({"type": "assistant", "parent_tool_use_id": parent,
+                "message": {"content": [{"type": "tool_use", "name": name, "id": "x"}]}})
+        };
+        let lines = vec![
+            call(json!(null), "Agent"),
+            call(json!("toolu_sub"), "mcp__room__members"),
+            call(json!("toolu_other"), "mcp__room__members"),
+            json!({"type": "user", "parent_tool_use_id": "toolu_sub"}),
+        ];
+        let subagents = vec!["toolu_sub".to_owned()];
+        assert_eq!(super::members_calls(&lines, &subagents), (1, 0));
+        let mut with_main = lines.clone();
+        with_main.push(call(json!(null), "mcp__room__members"));
+        assert_eq!(super::members_calls(&with_main, &subagents), (1, 1));
+        assert_eq!(super::members_calls(&lines, &[]), (0, 0));
+    }
+
+    #[test]
+    fn the_login_check_reads_only_the_presence_of_an_account() {
+        use super::identity_spike::cli::Proc;
+        assert!(Proc::claude_login(
+            &json!({"account": {"email": "someone@example.invalid"}})
+        ));
+        assert!(Proc::claude_login(
+            &json!({"account": {"subscriptionType": "<plan>"}})
+        ));
+        assert!(!Proc::claude_login(&json!({"account": {}})));
+        assert!(!Proc::claude_login(
+            &json!({"account": {"apiProvider": "firstParty"}})
+        ));
+        assert!(!Proc::claude_login(&json!({})));
+    }
+
+    #[test]
+    fn the_folder_stamps_name_each_change_by_its_kind() {
+        // Built by hand: a test in CI never looks at the home folder.
+        let time = std::time::SystemTime::UNIX_EPOCH;
+        let later = time + std::time::Duration::from_secs(1);
+        let before = FolderStamps(vec![
+            ("a", Some((1, time))),
+            ("b", None),
+            ("c", Some((2, time))),
+        ]);
+        let after = FolderStamps(vec![
+            ("a", Some((1, time))),
+            ("b", Some((0, time))),
+            ("c", Some((2, later))),
+        ]);
+        assert!(before.changed(&before.clone()).is_empty());
+        assert_eq!(before.changed(&after), vec!["b", "c"]);
     }
 
     #[test]
@@ -1294,7 +1789,7 @@ mod fake_processes {
     use super::helper_command;
     use super::identity_spike::bus::{RecordingBus, max_open};
     use super::identity_spike::owner::{self, Relation, relation};
-    use super::identity_spike::verdict;
+    use super::identity_spike::{Outcome, verdict};
     use ai_chatrooms::process::platform::{self, IdentityCheck, ProcessIdentity, Signal};
 
     /// A started fake process: its identity. Drop stops it, by its pid and
@@ -1446,7 +1941,7 @@ mod fake_processes {
         }
         let conns = bus.connections("e2e");
         let result = verdict(&conns, |case| bus.leader_of(case));
-        assert!(result.pass, "{}", result.text);
+        assert_eq!(result.outcome, Outcome::Pass, "{}", result.text);
         assert_eq!(max_open(&conns), 3);
         let requests = bus.requests("e2e");
         assert_eq!(requests.len(), 3, "{requests:?}");

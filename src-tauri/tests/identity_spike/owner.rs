@@ -11,8 +11,9 @@
 //! goes to the results: "leader", "child", "grandchild", "deeper" or
 //! "other". No pid goes to the results.
 
+use std::io::Read as _;
 use std::net::SocketAddrV4;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use ai_chatrooms::process::platform::{self, ProcessIdentity};
@@ -124,15 +125,22 @@ pub fn parse_lsof(text: &str, client: SocketAddrV4, server: SocketAddrV4) -> Vec
     out
 }
 
+/// The longest run of one `lsof`. At the limit the spike kills it.
+pub const LSOF_LIMIT: Duration = Duration::from_secs(6);
+
 /// Runs `lsof` for the TCP sockets of the client port, only of `pids` when
-/// given. `Ok(empty)` when no process holds such a socket.
+/// given. `Ok(empty)` when no process holds such a socket. `lsof` gets
+/// `-S 2` (its own limit for a call of the kernel); when it still runs at
+/// [`LSOF_LIMIT`], the spike kills it through its own `Child` handle (its
+/// own pid, not yet reaped, so the pid cannot name another process) and
+/// gives an error.
 pub fn lsof_holders(
     client: SocketAddrV4,
     server: SocketAddrV4,
     pids: Option<&[u32]>,
 ) -> std::io::Result<Vec<u32>> {
     let mut command = Command::new(LSOF);
-    command.args(["-nP", "-w", "-F", "pn"]);
+    command.args(["-nP", "-w", "-S", "2", "-F", "pn"]);
     if let Some(pids) = pids {
         let list: Vec<String> = pids.iter().map(u32::to_string).collect();
         command.args(["-a", "-p", &list.join(",")]);
@@ -140,14 +148,39 @@ pub fn lsof_holders(
     command.arg(format!("-iTCP@{}:{}", client.ip(), client.port()));
     command.env_clear();
     command.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
-    let output = command.output()?;
-    let text = String::from_utf8_lossy(&output.stdout);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn()?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("lsof has no stdout"))?;
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stdout.read_to_string(&mut text);
+        text
+    });
+    let deadline = Instant::now() + LSOF_LIMIT;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = reader.join();
+            return Err(std::io::Error::other(format!(
+                "lsof did not end in {LSOF_LIMIT:?}; the spike killed it"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let text = reader.join().unwrap_or_default();
     // `lsof` exits with 1 when it finds nothing.
-    if !output.status.success() && !text.trim().is_empty() {
-        return Err(std::io::Error::other(format!(
-            "lsof ended with {}",
-            output.status
-        )));
+    if !status.success() && !text.trim().is_empty() {
+        return Err(std::io::Error::other(format!("lsof ended with {status}")));
     }
     Ok(parse_lsof(&text, client, server))
 }

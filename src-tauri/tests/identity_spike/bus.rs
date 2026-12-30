@@ -13,6 +13,9 @@
 //! spike uses this server. The CLI sees the same URL form
 //! (`/mcp/<64 hex characters>`), the same transport settings of `rmcp`
 //! (stateless, JSON responses) and a server that keeps each connection open.
+//! Unlike the real bus, it closes no idle connection (`IDLE_LIMIT`), and its
+//! lookup takes milliseconds: the count of open connections can be higher
+//! than on the real bus (`docs/drivers.md`, "The bus identity (#431)").
 //!
 //! It records, with no token and no pid:
 //!

@@ -6163,18 +6163,28 @@ Spike S1 and S1-T of issue #560 (`docs/design-agent-identity.md`, section 11.2):
 ### How the test records
 
 - The bus of the test is a recording server on loopback (`identity_spike/bus.rs`). It has the server name `room`, the URL form `/mcp/<64 hex characters>`, the transport settings of the real bus (`rmcp`, stateless, JSON responses) and the agent tools `send`, `members` and `read_log` with fixed results. It refuses nothing. The real `BusServer` has no place for a lookup before issue #563, so the test does not use it. The connections of the CLI do not depend on the result of a tool.
-- For each accepted connection, the server first asks `/usr/sbin/lsof` (no admin right) which process holds the client end, and serves the connection after the answer. R1 does the same before the first request.
+- For each accepted connection, the server first asks `/usr/sbin/lsof` (no admin right) which process holds the client end, and serves the connection after the answer. R1 does the same before the first request. One `lsof` gets 6 s; at the limit the test kills it through its own handle, and the connection gets the result "cannot tell".
 - The results name only the relation of the owner to the CLI process that the test started: "leader", "child", "grandchild", "deeper" or "other". No pid, token or bus URL goes to the results.
 - Pass criterion (design section 11.2): each connection of one CLI process has one and the same owner, and that owner is the leader or a direct child of it.
+- Each case has one of three results. PASS: the criterion holds. FAIL: a found owner breaks it (a grandchild, a deeper or another process, two owners for one CLI process, or a socket with more than one holder). NOT DECIDED: the run could not decide (no connection, an `lsof` error or time-out, no known CLI process, a client that closed before the lookup, or a missing tool call). The verdict line of each group says "yes", "no" or "not decided" for each CLI. "Not decided" is never "R1 cannot ship".
+
+### Differences of the recording bus from the real bus
+
+- The recording bus closes no idle connection. The real bus closes one after `IDLE_LIMIT` (30 s). A CLI can thus keep more connections open on the recording bus, and it does not reconnect after an idle close. The count of case 7 can be higher than on the real bus: do not take it for `MAX_PEER_PENDING` with no margin of judgement.
+- The lookup takes milliseconds (`lsof`; a search of all processes when the CLI process is not known yet), not microseconds as the system call of issue #561. A CLI waits that long for the first answer of each connection.
+- The owner result does not depend on these differences: each connection shows its holder, and a shared socket shows each holder.
 
 ### The groups
 
 | Group | Command | Cost | Login |
 | --- | --- | --- | --- |
-| S1 | `AICHATROOMS_LIVE_TESTS=1 pnpm --dir <worktree> test:rust --test live_identity s1_no_turn -- --nocapture --test-threads=1` | 0 turns | none: throwaway `HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and XDG folders |
+| S1 | `AICHATROOMS_LIVE_TESTS=1 pnpm --dir <worktree> test:rust --test live_identity s1_no_turn -- --nocapture --test-threads=1` | 0 turns | none expected: throwaway `HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `TMPDIR` and XDG folders; the run records if each CLI found a login |
 | S1-T | `AICHATROOMS_LIVE_TESTS=1 pnpm --dir <worktree> test:rust --test live_identity s1t_turns -- --nocapture --test-threads=1` | 3 real turns and 1 compaction step (a hard cap in the code) | the subscription login |
 
-The case 6 of S1 runs only with `AICHATROOMS_LIVE_NPM_CLAUDE` and `AICHATROOMS_LIVE_NPM_CODEX`: the absolute path of the npm launcher of each CLI. S1-T uses the model `moderatorDefault` of `providers.json` at the effort `low`, and the preset Full auto (no supervisor answers a permission request in the test). Each group writes `results.md` and `connections.md` to `src-tauri/target/tmp/live/live_identity-<unix seconds>/`.
+- **S1.** Each CLI gets a short pass list of the variables of the test (`PATH`, `LANG`, `LC_*`, `TERM`, `USER`, `LOGNAME`, `SHELL`) from the base environment of the product for a child, then the throwaway folders, then the build of the product, which removes the API-key variables. The test reads no file of the CLI folders of the user and never reads the Keychain. Claude Code can look in the Keychain for an entry of the throwaway folder. The case "login found" records yes or no for each CLI, with no value. The test stamps the size and time of `~/.claude.json`, `~/.claude`, `~/.claude/projects`, `~/.codex` and `~/.codex/sessions` before and after (`stat` only). A change is INFO: another CLI session of the user can run at the same time. Case 6 runs only with `AICHATROOMS_LIVE_NPM_CLAUDE` and `AICHATROOMS_LIVE_NPM_CODEX`: the absolute path of the npm launcher of each CLI.
+- **S1-T.** The model is `moderatorDefault` of `providers.json` at the effort `low`, with the preset Ask, in an empty folder outside any repository that is not trusted. The test denies each permission request, but a request for the subagent tool of Claude Code in t1. The results list each denied request, and a case with a denied request is NOT DECIDED. Each `TurnStarted` counts: a turn with no planned prompt, a second turn in a planned turn or in the compaction step, or a subagent call with `run_in_background: true` stops the test and each process at once. t1 reads the raw output of the CLI (a recording wrapper in the temporary folder of the test): it passes only when a `members` call has the ID of the subagent call in `parent_tool_use_id` and the main agent made no `members` call. As each live test with the login, S1-T writes the state and the session files of both CLIs to the CLI folders of the user. A Codex session file can hold the bus URL of the test with its token. That token is of no use after the run, because the recording bus stops with the test.
+
+Each group writes `results.md` and `connections.md` to `src-tauri/target/tmp/live/live_identity-<unix seconds>/`.
 
 ### Results
 

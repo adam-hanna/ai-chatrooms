@@ -62,10 +62,44 @@ impl Budget {
     }
 }
 
+/// The three results of a case (review of PR #576, P2-2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// The pass criterion holds.
+    Pass,
+    /// A found owner breaks the pass criterion: R1 as designed cannot bind
+    /// the token.
+    Fail,
+    /// The spike or the run could not decide: no connection, a lookup error
+    /// or time-out, no leader, or a client that closed before the lookup.
+    NotDecided,
+}
+
+impl Outcome {
+    /// The answer to "can R1 as designed ship?".
+    pub fn ship(self) -> &'static str {
+        match self {
+            Self::Pass => "yes",
+            Self::Fail => "no",
+            Self::NotDecided => "not decided",
+        }
+    }
+
+    /// The worst of two outcomes: a fail before a "not decided", a "not
+    /// decided" before a pass.
+    pub fn and(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Fail, _) | (_, Self::Fail) => Self::Fail,
+            (Self::NotDecided, _) | (_, Self::NotDecided) => Self::NotDecided,
+            _ => Self::Pass,
+        }
+    }
+}
+
 /// The result of the pass criterion for a set of connections.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verdict {
-    pub pass: bool,
+    pub outcome: Outcome,
     pub text: String,
 }
 
@@ -85,36 +119,56 @@ pub fn owner_label(conn: &ConnRecord, leader: Option<&ProcessIdentity>) -> Strin
 
 /// The pass criterion of S1 (design section 11.2): each connection has one
 /// owner; the owner is the leader of its case or a direct child of it; and
-/// all the connections of one leader have one and the same owner. No
-/// connection at all is a failure: the case proves nothing.
+/// all the connections of one leader have one and the same owner.
+///
+/// - `Fail`: a found owner that R1 cannot bind (a grandchild, a deeper
+///   process, another process), two owners for one leader, or a socket with
+///   more than one holder.
+/// - `NotDecided`, when nothing fails: no connection at all, a lookup error
+///   or time-out, no leader for the case, or no holder.
+/// - `Pass`: else.
 pub fn verdict(
     conns: &[ConnRecord],
     leader_of: impl Fn(&str) -> Option<ProcessIdentity>,
 ) -> Verdict {
     if conns.is_empty() {
         return Verdict {
-            pass: false,
+            outcome: Outcome::NotDecided,
             text: "no connection to the bus: the case proves nothing".to_owned(),
         };
     }
-    let mut pass = true;
+    let mut failed = false;
+    let mut fault = false;
     let mut labels: Vec<String> = Vec::new();
     let mut owners: Vec<(ProcessIdentity, ProcessIdentity)> = Vec::new();
     for conn in conns {
         let leader = leader_of(&conn.case);
         let label = owner_label(conn, leader.as_ref());
         labels.push(label);
-        let (Some(leader), [one], None) =
-            (leader, conn.owner.holders.as_slice(), &conn.owner.error)
-        else {
-            pass = false;
+        if conn.owner.error.is_some() {
+            fault = true;
+            continue;
+        }
+        let one = match conn.owner.holders.as_slice() {
+            [] => {
+                fault = true;
+                continue;
+            }
+            [one] => one,
+            _ => {
+                failed = true;
+                continue;
+            }
+        };
+        let Some(leader) = leader else {
+            fault = true;
             continue;
         };
         if !relation(one, &leader).r1_can_bind() {
-            pass = false;
+            failed = true;
         }
         match owners.iter().find(|(known, _)| *known == leader) {
-            Some((_, owner)) if *owner != one.identity => pass = false,
+            Some((_, owner)) if *owner != one.identity => failed = true,
             Some(_) => {}
             None => owners.push((leader, one.identity)),
         }
@@ -141,8 +195,15 @@ pub fn verdict(
         .iter()
         .map(|(label, count)| format!("{label} ×{count}"))
         .collect();
+    let outcome = if failed {
+        Outcome::Fail
+    } else if fault {
+        Outcome::NotDecided
+    } else {
+        Outcome::Pass
+    };
     Verdict {
-        pass,
+        outcome,
         text: format!(
             "{} connections; owners: {}; distinct owner processes: {}",
             conns.len(),
