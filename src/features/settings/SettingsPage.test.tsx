@@ -3,11 +3,13 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
+import type { PermissionPreset } from "../../bindings/PermissionPreset";
 import { CoreError } from "../../core/errors";
 import { deferred } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { BUILT_IN_DEFAULTS, THRESHOLD_MAX } from "../members/agentSettings";
 import { FULL_AUTO_WARNING } from "../members/PresetWarningBadge";
+import { CHANGED_ELSEWHERE, USE_NEW_VALUES } from "./ChangedLine";
 import { SettingsPage } from "./SettingsPage";
 
 failOnConsoleErrors();
@@ -18,7 +20,8 @@ afterEach(() => {
 
 function renderPage(
   defaults: AgentDefaults = BUILT_IN_DEFAULTS,
-  onSave: (defaults: AgentDefaults) => Promise<void> = () => Promise.resolve(),
+  onSave: (defaults: AgentDefaults, expectedPreset: PermissionPreset) => Promise<void> = () =>
+    Promise.resolve(),
 ) {
   const save = vi.fn(onSave);
   const onClose = vi.fn();
@@ -54,15 +57,80 @@ describe("the settings page", () => {
     fireEvent.change(field("Threshold (percent)"), { target: { value: "80" } });
     fireEvent.click(field("Own git worktree"));
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
-    expect(save).toHaveBeenCalledWith({
-      permissionPreset: "ask",
-      workerPolicy: "restart",
-      moderatorPolicy: BUILT_IN_DEFAULTS.moderatorPolicy,
-      compactThreshold: 80,
-      worktree: false,
-      roles: {},
-    });
+    // Phone issue 1.3: the second value is the preset that the form loaded.
+    expect(save).toHaveBeenCalledWith(
+      {
+        permissionPreset: "ask",
+        workerPolicy: "restart",
+        moderatorPolicy: BUILT_IN_DEFAULTS.moderatorPolicy,
+        compactThreshold: 80,
+        worktree: false,
+        roles: {},
+      },
+      BUILT_IN_DEFAULTS.permissionPreset,
+    );
     expect(screen.getByText("The defaults are saved. They apply to each new agent.")).toBeTruthy();
+  });
+
+  // Phone issue 1.3 (docs/design-phone.md, section 11.2): another screen
+  // changes the defaults while the page shows.
+  test("new defaults from the core replace a form with no change, and show no line", async () => {
+    const { rerender, save, onClose } = renderPage();
+    await settle();
+    const elsewhere = {
+      ...BUILT_IN_DEFAULTS,
+      permissionPreset: "ask" as const,
+      compactThreshold: 70,
+    };
+    rerender(<SettingsPage defaults={elsewhere} onSave={save} onClose={onClose} />);
+    expect(field<HTMLSelectElement>("Permission preset").value).toBe("ask");
+    expect(field<HTMLInputElement>("Threshold (percent)").value).toBe("70");
+    expect(screen.queryByText(CHANGED_ELSEWHERE)).toBeNull();
+    fireEvent.change(field("Threshold (percent)"), { target: { value: "65" } });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    // The form loaded Ask: the save expects Ask.
+    expect(save).toHaveBeenCalledWith({ ...elsewhere, compactThreshold: 65 }, "ask");
+  });
+
+  test("a form with an edit keeps its text, shows the line, and Use the new values takes them", async () => {
+    const { rerender, save, onClose } = renderPage();
+    await settle();
+    fireEvent.change(field("Permission preset"), { target: { value: "full_auto" } });
+    fireEvent.change(field("Threshold (percent)"), { target: { value: "90" } });
+    const elsewhere = { ...BUILT_IN_DEFAULTS, permissionPreset: "ask" as const };
+    rerender(<SettingsPage defaults={elsewhere} onSave={save} onClose={onClose} />);
+    // The text of the user stays.
+    expect(field<HTMLSelectElement>("Permission preset").value).toBe("full_auto");
+    expect(field<HTMLInputElement>("Threshold (percent)").value).toBe("90");
+    expect(screen.getByText(CHANGED_ELSEWHERE)).toBeTruthy();
+    // A save sends the preset that the form loaded: the core refuses it.
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    expect(save).toHaveBeenLastCalledWith(
+      expect.objectContaining({ permissionPreset: "full_auto", compactThreshold: 90 }),
+      BUILT_IN_DEFAULTS.permissionPreset,
+    );
+    fireEvent.click(screen.getByRole("button", { name: USE_NEW_VALUES }));
+    expect(field<HTMLSelectElement>("Permission preset").value).toBe("ask");
+    expect(field<HTMLInputElement>("Threshold (percent)").value).toBe(
+      String(BUILT_IN_DEFAULTS.compactThreshold),
+    );
+    expect(screen.queryByText(CHANGED_ELSEWHERE)).toBeNull();
+    fireEvent.change(field("Permission preset"), { target: { value: "full_auto" } });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    expect(save).toHaveBeenLastCalledWith(
+      expect.objectContaining({ permissionPreset: "full_auto" }),
+      "ask",
+    );
+  });
+
+  test("a form whose edit equals the new defaults shows no line", async () => {
+    const { rerender, save, onClose } = renderPage();
+    await settle();
+    fireEvent.change(field("Permission preset"), { target: { value: "ask" } });
+    const elsewhere = { ...BUILT_IN_DEFAULTS, permissionPreset: "ask" as const };
+    rerender(<SettingsPage defaults={elsewhere} onSave={save} onClose={onClose} />);
+    expect(screen.queryByText(CHANGED_ELSEWHERE)).toBeNull();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "Save" }).disabled).toBe(true);
   });
 
   test("Full auto shows the badge and the warning", async () => {

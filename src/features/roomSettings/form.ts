@@ -207,6 +207,31 @@ function sameSettings(a: RoomSettings, b: RoomSettings): boolean {
 }
 
 /**
+ * The guardrails that a form sends when the room changed while it was open
+ * (phone issue 1.3; docs/design-phone.md, section 11.2): the current values
+ * of the room, with only the fields that the user changed from the values
+ * that the form loaded (`loaded`). `update_room` takes all the guardrails
+ * together, so a field that the user did not change keeps the value of the
+ * other screen. With no change of the user: `loaded` as it is.
+ */
+export function mergedSettings(
+  loaded: RoomSettings,
+  current: RoomSettings,
+  edited: RoomSettings,
+): RoomSettings {
+  if (sameSettings(loaded, edited)) {
+    return loaded;
+  }
+  const merged: RoomSettings = { ...current };
+  for (const field of ROOM_SETTING_FIELDS) {
+    if (edited[field.key] !== loaded[field.key]) {
+      Object.assign(merged, { [field.key]: edited[field.key] });
+    }
+  }
+  return merged;
+}
+
+/**
  * The patch for `update_room`: only the parts that changed (`null`: no
  * change). `null` when nothing changed.
  */

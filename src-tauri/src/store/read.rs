@@ -2959,6 +2959,7 @@ mod m3_tests {
     async fn no_m3_store_method_returns_not_implemented() {
         use crate::model::{
             AgentSettings, ApprovalId, ApprovalState, ContextRevs, NewApproval, PermissionId,
+            PermissionPreset,
         };
 
         let (_dir, store, mut writer) = open().await;
@@ -3010,7 +3011,7 @@ mod m3_tests {
             ni(store.transcript(&a.id, None, 1).await.err().as_ref()),
             ni(store.agent_defaults().await.err().as_ref()),
             ni(store
-                .set_agent_defaults(&Default::default())
+                .set_agent_defaults(&Default::default(), PermissionPreset::EditWorktree)
                 .await
                 .err()
                 .as_ref()),

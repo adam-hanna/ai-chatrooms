@@ -801,7 +801,8 @@ async fn handle(State(state): State<AppState>, request: Request) -> Response {
         .uri()
         .path()
         .strip_prefix(PATH_PREFIX)
-        .and_then(|token| state.core.tokens.resolve(token));
+        .and_then(|token| state.core.tokens.resolve(token))
+        .map(|(member, _peer)| member);
     let Some(member) = member else {
         tracing::debug!("a bus request with no valid token");
         return refuse(StatusCode::NOT_FOUND);

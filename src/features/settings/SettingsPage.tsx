@@ -7,6 +7,7 @@
 import { type JSX, type ReactNode, useEffect, useId, useRef } from "react";
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { ModelOptions } from "../../bindings/ModelOptions";
+import type { PermissionPreset } from "../../bindings/PermissionPreset";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { CoreError } from "../../core/errors";
 import { AgentDefaultsGroup } from "./AgentDefaultsGroup";
@@ -21,8 +22,11 @@ import "./settings.css";
 export type SettingsPageProps = {
   /** The group "Defaults for new agents" (M3). */
   defaults: AgentDefaults;
-  /** Rejects with a `CoreError`. */
-  onSave: (defaults: AgentDefaults) => Promise<void>;
+  /**
+   * Rejects with a `CoreError`. `expectedPreset`: the preset that the group
+   * loaded (phone issue 1.3).
+   */
+  onSave: (defaults: AgentDefaults, expectedPreset: PermissionPreset) => Promise<void>;
   onClose: () => void;
   /** The statuses for the role defaults of the group "Defaults for new agents". */
   providers?: ProviderStatus[];

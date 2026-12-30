@@ -900,7 +900,7 @@ async function runSwitches(
 
   const controller = createCoreController(api, {
     markReadIntervalMs: 0,
-    isVisible: () => true,
+    canSee: () => true,
     ...(paged ? { readLimit: PAGED.messages, eventLimit: PAGED.events, keepOlderPages: 1 } : {}),
   });
   controller.start();

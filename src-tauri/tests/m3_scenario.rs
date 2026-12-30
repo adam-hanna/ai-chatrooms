@@ -67,10 +67,10 @@ use std::sync::{Arc, Mutex};
 use ai_chatrooms::cli_env::ProviderOptions;
 use ai_chatrooms::commands::{
     add_member_with, answer_approval_with, compact_member_with, create_room_with, edit_member_with,
-    get_room_with, list_approval_rules_with, list_approvals_with, list_sessions_with,
-    post_message_with, read_messages_with, read_room_events_with, remove_member_with,
-    retry_member_with, revoke_approval_rule_with, set_room_state_with, start_fresh_with,
-    stop_turn_with, update_room_with,
+    get_member_settings_with, get_room_with, list_approval_rules_with, list_approvals_with,
+    list_sessions_with, post_message_with, read_messages_with, read_room_events_with,
+    remove_member_with, retry_member_with, revoke_approval_rule_with, set_room_state_with,
+    start_fresh_with, stop_turn_with, update_room_with,
 };
 use ai_chatrooms::drivers::fake::{
     FAKE_MODEL, FakeBus, FakeCall, FakeControl, FakeFailure, FakeProvider, FakeResume, FakeScript,
@@ -95,6 +95,16 @@ use ai_chatrooms::store::{DATABASE_FILE, MIGRATOR};
 use common::{HttpFakeBus, Sink, WAIT, eventually, eventually_or};
 use serde_json::json;
 use tempfile::TempDir;
+
+/// The preset that the Edit form loads (`get_member_settings`): the
+/// expected preset of `edit_member` (phone issue 1.3;
+/// `docs/design-phone.md`, section 11.2).
+async fn loaded_preset(core: &Core, member: &MemberId) -> PermissionPreset {
+    get_member_settings_with(core, member.clone())
+        .await
+        .unwrap()
+        .permission_preset
+}
 
 /// The provider with each M3 capability.
 const P_MAIN: &str = "fake";
@@ -1502,6 +1512,7 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
         compact_threshold: 60,
     };
     // A threshold out of the range is refused, and changes nothing.
+    let e_preset = loaded_preset(&core, &e).await;
     let refused = edit_member_with(
         &core,
         e.clone(),
@@ -1509,6 +1520,7 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
             compact_threshold: 40,
             ..edited.clone()
         },
+        e_preset,
     )
     .await
     .unwrap_err();
@@ -1520,7 +1532,7 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
     let before = h.main().calls(&e).len();
     let launches_e = h.main().launches(&e).len();
     let edit = async {
-        let view = edit_member_with(&core, e.clone(), edited.clone())
+        let view = edit_member_with(&core, e.clone(), edited.clone(), e_preset)
             .await
             .unwrap();
         (view, h.main().calls(&e).len())
@@ -1592,7 +1604,10 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
     };
     let before = h.main().calls(&e).len();
     let e_task = post(&core, &main, E, "e: review the tests.").await;
-    edit_member_with(&core, e.clone(), back).await.unwrap();
+    let e_preset = loaded_preset(&core, &e).await;
+    edit_member_with(&core, e.clone(), back, e_preset)
+        .await
+        .unwrap();
     let after_edit = post(&core, &main, E, "e: review the docs.").await;
     h.wait_done(&core, &main, e_task, &e).await;
     h.wait_done(&core, &main, after_edit, &e).await;
@@ -1950,6 +1965,7 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
             model: Some(FAKE_MODEL.to_owned()),
             ..settings_of(&c_view, &prompt_of(C))
         },
+        loaded_preset(&core, &c).await,
     )
     .await
     .unwrap();
@@ -1978,6 +1994,7 @@ async fn m3_sessions_approvals_context_edit_and_stop_with_the_fake_provider() {
             permission_preset: PermissionPreset::FullAuto,
             ..settings_of(&b_view, &prompt_of(B))
         },
+        loaded_preset(&core, &b).await,
     )
     .await
     .unwrap();
@@ -2296,6 +2313,7 @@ async fn a_message_after_an_edit_runs_with_the_new_preset() {
                 permission_preset: preset,
                 ..settings_of(&view, &prompt_of("w"))
             },
+            loaded_preset(&core, &w).await,
         )
         .await
         .unwrap();
@@ -2418,6 +2436,7 @@ async fn an_m2_agent_on_full_auto_gets_one_notice_and_keeps_its_preset() {
             permission_preset: PermissionPreset::EditWorktree,
             ..settings_of(&view, "agent-prompt-of-legacy.")
         },
+        loaded_preset(&core, &legacy).await,
     )
     .await
     .unwrap();

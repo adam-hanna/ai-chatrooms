@@ -49,11 +49,11 @@ describe("a member in the form", () => {
     });
   });
 
-  test("no stored preset is Full auto (decision 8), never a quiet change", () => {
+  test("no stored preset is Edit in worktree, as the launch of the core (#361)", () => {
     const old = member("impl", { permissionPreset: null });
-    expect(memberPreset(old)).toBe("full_auto");
-    expect(agentOfMember(old, "p").permissionPreset).toBe("full_auto");
-    expect(settingsOf(agentOfMember(old, "p"), old).permissionPreset).toBe("full_auto");
+    expect(memberPreset(old)).toBe("edit_worktree");
+    expect(agentOfMember(old, "p").permissionPreset).toBe("edit_worktree");
+    expect(settingsOf(agentOfMember(old, "p"), old).permissionPreset).toBe("edit_worktree");
   });
 
   test("the settings keep the role and the prompt as typed (#293), and an empty model is the CLI default", () => {

@@ -31,12 +31,13 @@ export const BUILT_IN_DEFAULTS: AgentDefaults = {
 };
 
 /**
- * The preset that a member runs on. A member with no stored preset is an
- * agent of M1 or M2, which runs on Full auto (decision 8), so the form shows
- * Full auto with its warning, and a save of another field keeps it.
+ * The preset that a member runs on, as `Member::launch_preset` of the core
+ * gives it. Issue #361: a row with no stored preset never runs on Full auto;
+ * it runs on Edit in worktree (PRD 6.4), and `get_member_settings` gives the
+ * same preset. An agent of M1 or M2 has a stored Full auto (decision 8).
  */
 export function memberPreset(member: MemberView): PermissionPreset {
-  return member.permissionPreset ?? "full_auto";
+  return member.permissionPreset ?? "edit_worktree";
 }
 
 /**
