@@ -87,6 +87,7 @@ function readNotice(value: unknown): PhoneNotice | null {
   if (typeof raw.kind !== "string") return null;
   return {
     kind: raw.kind,
+    roomId: typeof raw.roomId === "string" ? raw.roomId : null,
     roomName: typeof raw.roomName === "string" ? raw.roomName : "",
     memberName: typeof raw.memberName === "string" ? raw.memberName : null,
     count: typeof raw.count === "number" ? raw.count : 1,

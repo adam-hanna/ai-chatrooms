@@ -83,7 +83,13 @@ describe("the types of the phone Rust", () => {
     [
       "mobile/src-tauri/src/notices.rs",
       "Notice",
-      keys<PhoneNotice>({ kind: true, roomName: true, memberName: true, count: true }),
+      keys<PhoneNotice>({
+        kind: true,
+        roomId: true,
+        roomName: true,
+        memberName: true,
+        count: true,
+      }),
     ],
   ])("%s %s", (path, name, fields) => {
     expect(rustFields(path, name).sort()).toEqual(fields);

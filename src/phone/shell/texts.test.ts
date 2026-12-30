@@ -175,20 +175,32 @@ describe("the notices", () => {
   test("each kind has its own text, with the names in quotes", () => {
     const texts = new Set<string>();
     for (const kind of NOTICE_KINDS) {
-      const text = noticeText({ kind, roomName: "Desk", memberName: "Pixel", count: 1 });
+      const text = noticeText({
+        kind,
+        roomId: null,
+        roomName: "Desk",
+        memberName: "Pixel",
+        count: 1,
+      });
       expect(text, kind).not.toBe("Something on your computer needs your attention.");
       texts.add(text);
     }
     expect(texts.size).toBe(NOTICE_KINDS.length);
-    expect(noticeText({ kind: "removed", roomName: "Desk", memberName: "Pixel", count: 1 })).toBe(
-      'The phone "Pixel" was removed.',
-    );
+    expect(
+      noticeText({
+        kind: "removed",
+        roomId: "r1",
+        roomName: "Desk",
+        memberName: "Pixel",
+        count: 1,
+      }),
+    ).toBe('The phone "Pixel" was removed.');
   });
 
   test("a kind of a newer computer gets a general text", () => {
-    expect(noticeText({ kind: "a_later_kind", roomName: "", memberName: null, count: 1 })).toBe(
-      "Something on your computer needs your attention.",
-    );
+    expect(
+      noticeText({ kind: "a_later_kind", roomId: null, roomName: "", memberName: null, count: 1 }),
+    ).toBe("Something on your computer needs your attention.");
   });
 
   test("the box of the app holds only the notices that the app does not show itself", () => {

@@ -74,6 +74,8 @@ export type Removed = { toldTheComputer: boolean };
  */
 export type PhoneNotice = {
   kind: string;
+  /** The ID of the room, or `null` for a notice of the computer or of an earlier computer (#599). */
+  roomId: string | null;
   roomName: string;
   memberName: string | null;
   count: number;
