@@ -25,6 +25,7 @@ import {
   PAIRED_PHONE_TEXT,
   PASSWORD_TEXT,
   previewText,
+  QUESTION_OPEN_TEXT,
   RELAY_TEXT,
   SETTINGS_LATER_TEXT,
   STARTING_TEXT,
@@ -416,6 +417,110 @@ describe("the answers of the core", () => {
     expect(core.api.setRemoteAccess).toHaveBeenLastCalledWith({ kind: "turn_off" });
     expect(core.api.setRemoteAccess).toHaveBeenCalledTimes(2);
     expect(within(group()).queryByText(text)).toBeNull();
+  });
+
+  test("the warning of an old Turn off goes away when remote access turns on again", async () => {
+    const core = fakeCore(ON);
+    const text =
+      "Remote access is off now, but the app could not save it. It can turn on again at the next start.";
+    core.api.setRemoteAccess.mockImplementation((change) => {
+      if (change.kind === "turn_off") {
+        core.set(OFF);
+        return Promise.reject(new CoreError("io", text));
+      }
+      core.set(ON);
+      return Promise.resolve();
+    });
+    const { group, toggle } = await show(core);
+    await settle(() => fireEvent.click(toggle()));
+    expect(within(group()).getByText(text)).toBeTruthy();
+    await settle(() => fireEvent.click(toggle()));
+    expect(core.api.setRemoteAccess).toHaveBeenLastCalledWith({ kind: "turn_on" });
+    expect(toggle().checked).toBe(true);
+    expect(within(group()).queryByText(text)).toBeNull();
+    expect(within(group()).queryByRole("button", { name: "Turn off again" })).toBeNull();
+  });
+
+  test("a new Turn on clears the warning of an old Turn off, also when it fails", async () => {
+    const core = fakeCore(ON);
+    const text =
+      "Remote access is off now, but the app could not save it. It can turn on again at the next start.";
+    core.api.setRemoteAccess.mockImplementation((change) => {
+      if (change.kind === "turn_off") {
+        core.set(OFF);
+        return Promise.reject(new CoreError("io", text));
+      }
+      core.set({ ...OFF, state: { kind: "failed", reason: { kind: "key_store_refused" } } });
+      return Promise.resolve();
+    });
+    const { group, toggle } = await show(core);
+    await settle(() => fireEvent.click(toggle()));
+    expect(within(group()).getByText(text)).toBeTruthy();
+    await settle(() => fireEvent.click(toggle()));
+    expect(core.api.setRemoteAccess).toHaveBeenLastCalledWith({ kind: "turn_on" });
+    expect(toggle().checked).toBe(false);
+    expect(within(group()).queryByText(text)).toBeNull();
+  });
+
+  test("the warning of a Turn off shows only while the switch is off", async () => {
+    const core = fakeCore(ON);
+    const text =
+      "Remote access is off now, but the app could not save it. It can turn on again at the next start.";
+    core.api.setRemoteAccess.mockImplementation(() => {
+      core.set(OFF);
+      return Promise.reject(new CoreError("io", text));
+    });
+    const { group } = await show(core);
+    await settle(() => fireEvent.click(within(group()).getByRole("switch")));
+    expect(within(group()).getByText(text)).toBeTruthy();
+    // Remote access turns on from another place (a start from the file).
+    await core.emit(ON);
+    expect(within(group()).queryByText(text)).toBeNull();
+    expect(within(group()).queryByRole("button", { name: "Turn off again" })).toBeNull();
+  });
+
+  test("a Turn off blocks each other action until it answers, also in the same moment", async () => {
+    const reason: Reason = { kind: "key_store_refused" };
+    const core = fakeCore({ ...OFF, state: { kind: "failed", reason } });
+    core.api.setRemoteAccess.mockImplementation(() => deferred<unknown>().promise);
+    const { group } = await show(core);
+    const off = within(group()).getByRole("button", { name: "Turn off" });
+    const again = within(group()).getByRole("button", { name: "Try again" });
+    // One act with two buttons: the second handler still sees the state
+    // before the first click, so only the guard in `run` stops it.
+    await act(async () => {
+      fireEvent.click(off);
+      fireEvent.click(again);
+    });
+    expect(core.api.setRemoteAccess).toHaveBeenCalledTimes(1);
+    expect(core.api.setRemoteAccess).toHaveBeenCalledWith({ kind: "turn_off" });
+  });
+
+  test("a Turn off that answers before the waiting Turn on: no Turning on… with the switch off", async () => {
+    const reason: Reason = { kind: "key_store_refused" };
+    const core = fakeCore({ ...OFF, state: { kind: "failed", reason } });
+    const turnOn = deferred<unknown>();
+    core.api.setRemoteAccess.mockImplementation((change) => {
+      if (change.kind === "turn_on") return turnOn.promise;
+      core.set(OFF);
+      return Promise.resolve();
+    });
+    const { group, toggle } = await show(core);
+    await settle(() => fireEvent.click(within(group()).getByRole("button", { name: "Try again" })));
+    expect(within(group()).getByText(/^Turning on…/)).toBeTruthy();
+    await settle(() => fireEvent.click(within(group()).getByRole("button", { name: "Turn off" })));
+    expect(toggle().checked).toBe(false);
+    expect(within(group()).queryByText(/Turning on…/)).toBeNull();
+    expect(within(group()).getByText(QUESTION_OPEN_TEXT, { exact: false }).textContent).toBe(
+      `Off. ${QUESTION_OPEN_TEXT}`,
+    );
+    await settle(() =>
+      turnOn.reject(
+        new CoreError("conflict", "Remote access stays off: it was turned off while it turned on."),
+      ),
+    );
+    expect(within(group()).queryByText(QUESTION_OPEN_TEXT, { exact: false })).toBeNull();
+    expect(within(group()).getByText("Off")).toBeTruthy();
   });
 
   test("an io answer with no change in effect is an error", async () => {

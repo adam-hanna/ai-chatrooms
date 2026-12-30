@@ -49,6 +49,7 @@ import {
   OWN_RELAY_TEXT,
   PASSWORD_TEXT,
   previewText,
+  QUESTION_OPEN_TEXT,
   RESET_TEXT,
   SCAN_TEXT,
   SETTINGS_LATER_TEXT,
@@ -138,6 +139,9 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
   const [action, setAction] = useState<Action | null>(null);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
   const [turningOff, setTurningOff] = useState(false);
+  // A "Turn off" answered while the page's "Turn on" still waits (for the
+  // question of the OS): the page does not say "Turning on…" then.
+  const [offDuringOn, setOffDuringOn] = useState(false);
   const [offOutcome, setOffOutcome] = useState<Outcome | null>(null);
   const [showText, setShowText] = useState(false);
   const [removing, setRemoving] = useState<PairedPhone | null>(null);
@@ -146,6 +150,7 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
   const mounted = useRef(true);
   const busy = useRef(false);
   const offBusy = useRef(false);
+  const running = useRef<Action | null>(null);
   const readCount = useRef(0);
 
   /** Reads the state of the core. Only the newest read counts. */
@@ -222,8 +227,14 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
   async function run(next: Action, area: Area, step: () => Promise<unknown>): Promise<boolean> {
     if (busy.current || offBusy.current) return false;
     busy.current = true;
+    running.current = next;
     setAction(next);
     setOutcome(null);
+    setOffDuringOn(false);
+    if (next === "turn_on" || next === "reset") {
+      // The result of an earlier "Turn off" is old now.
+      setOffOutcome(null);
+    }
     let ok = false;
     try {
       await step();
@@ -232,8 +243,10 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
       if (mounted.current) setOutcome({ area, action: next, error: toCoreError(reason) });
     } finally {
       busy.current = false;
+      running.current = null;
       if (mounted.current) {
         setAction(null);
+        setOffDuringOn(false);
         // An error can come with a change that is in effect (the two `io`
         // answers of design 9.2): the read shows it.
         refresh();
@@ -268,6 +281,7 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
       offBusy.current = false;
       if (mounted.current) {
         setTurningOff(false);
+        if (running.current === "turn_on") setOffDuringOn(true);
         refresh();
       }
     }
@@ -418,6 +432,11 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
         <div id={`${id}-state`} aria-live="polite" className="remote-state">
           {turningOff ? (
             <p>Turning off…</p>
+          ) : action === "turn_on" && offDuringOn ? (
+            <p>
+              <span className={`remote-state-${state.kind}`}>{stateText(state)}.</span>{" "}
+              {QUESTION_OPEN_TEXT}
+            </p>
           ) : action === "turn_on" ? (
             <p>Turning on… Answer the question of your computer.</p>
           ) : (
@@ -450,7 +469,11 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
           </>
         )}
         {outcomeLine("switch")}
-        {offOutcome !== null && line(offOutcome)}
+        {offOutcome !== null &&
+          // A warning of a "Turn off" says that remote access is off: only
+          // while the switch is off.
+          (outcomeKind(offOutcome) !== "warning" || !switchedOn) &&
+          line(offOutcome)}
         {offOutcome !== null &&
           outcomeKind(offOutcome) === "warning" &&
           !switchedOn &&

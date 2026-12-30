@@ -6,9 +6,16 @@ import { describe, expect, test, vi } from "vitest";
 import type { RemoteAccessView } from "../../bindings/RemoteAccessView";
 import type { RemoteState } from "../../bindings/RemoteState";
 import { CoreError } from "../../core/errors";
+import { EVENTS } from "../../core/events";
 import { deferred } from "../../state/testing";
 import { failOnConsoleErrors } from "../../state/testingDom";
-import { currentFacts, type RemoteSource, remoteOnOf, useRemoteOn } from "./facts";
+import {
+  currentFacts,
+  type RemoteSource,
+  readsRemoteAgain,
+  remoteOnOf,
+  useRemoteOn,
+} from "./facts";
 
 failOnConsoleErrors();
 
@@ -56,6 +63,16 @@ describe("remoteOnOf", () => {
     expect(remoteOnOf(null)).toBe(false);
   });
 
+  test("the state is read again at remote://changed and core://resync only", () => {
+    expect(readsRemoteAgain(EVENTS.remoteChanged)).toBe(true);
+    expect(readsRemoteAgain(EVENTS.coreResync)).toBe(true);
+    const others = Object.values(EVENTS).filter(
+      (name) => name !== EVENTS.remoteChanged && name !== EVENTS.coreResync,
+    );
+    expect(others.length).toBeGreaterThan(0);
+    for (const name of others) expect(readsRemoteAgain(name)).toBe(false);
+  });
+
   test("currentFacts passes the state on", () => {
     expect(currentFacts(null, "App", true).remoteOn).toBe(true);
     expect(currentFacts(null, "App").remoteOn).toBe(false);
@@ -80,6 +97,17 @@ describe("useRemoteOn", () => {
     await act(async () => undefined);
     expect(result.current).toBe(false);
     expect(fake.source.read).not.toHaveBeenCalled();
+  });
+
+  test("a failed first read says on: the safe side", async () => {
+    const fake = fakeSource({ kind: "off" });
+    fake.source.read.mockRejectedValueOnce(new CoreError("internal", "no answer"));
+    const { result } = renderHook(() => useRemoteOn(true, fake.source));
+    await act(async () => undefined);
+    expect(result.current).toBe(true);
+    // The next answer gives the real state.
+    await fake.emit({ kind: "off" });
+    expect(result.current).toBe(false);
   });
 
   test("a failed read keeps the last value, and only the newest read counts", async () => {

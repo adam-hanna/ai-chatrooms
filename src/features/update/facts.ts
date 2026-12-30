@@ -5,8 +5,10 @@
 //   core (U5, section 4.1).
 // - `remoteOn`: the state of remote access from `get_remote_access`, read at
 //   the start, at each `remote://changed` and at each `core://resync` (phone
-//   issue 2.2; `useRemoteOn`). The refusal of `confirm_update(when_idle)` in
-//   the core comes with phone issue 2.1.
+//   issue 2.2; `useRemoteOn`). Today this fact is the only guard of section
+//   7.6: the core gives the update service a stand-in that is always off, so
+//   it does not refuse `confirm_update(when_idle)`. Issue #604 connects the
+//   real remote access to the update service.
 // - `adHocSignature`: no fact of the core gives it yet, so it is `false`.
 // - `appName`: the product name from `app_info` (`productName` of
 //   `tauri.conf.json`), for "move AI Chatrooms to the Applications folder".
@@ -65,19 +67,26 @@ export type RemoteSource = {
   listen(changed: () => void): Promise<() => void>;
 };
 
+/** The events after which the state of remote access is read again. */
+export function readsRemoteAgain(name: string): boolean {
+  return name === EVENTS.remoteChanged || name === EVENTS.coreResync;
+}
+
 export const remoteSource: RemoteSource = {
   read: getRemoteAccess,
   listen: (changed) =>
     onCoreEvent((event) => {
-      if (event.name === EVENTS.remoteChanged || event.name === EVENTS.coreResync) changed();
+      if (readsRemoteAgain(event.name)) changed();
     }),
 };
 
 /**
  * Remote access is on or starting, from the core. With `enabled` false (a
  * window that cannot run `get_remote_access`), or before the first answer,
- * it is `false`. A failed read keeps the last value: the core refuses
- * `confirm_update(when_idle)` itself while remote access is on.
+ * it is `false`. When the first read fails, it is `true`: the safe side,
+ * because the dialog then offers no "Restart when they finish" (section
+ * 7.6), and the core does not refuse it yet (issue #604). A later failed
+ * read keeps the last value.
  */
 export function useRemoteOn(enabled: boolean, source: RemoteSource = remoteSource): boolean {
   const [on, setOn] = useState(false);
@@ -88,15 +97,19 @@ export function useRemoteOn(enabled: boolean, source: RemoteSource = remoteSourc
     }
     let live = true;
     let count = 0;
+    let answered = false;
     let unlisten: (() => void) | null = null;
     const read = () => {
       const mine = ++count;
       source.read().then(
         (view) => {
-          if (live && mine === count) setOn(remoteOnOf(view));
+          if (!live || mine !== count) return;
+          answered = true;
+          setOn(remoteOnOf(view));
         },
         () => {
-          // Keep the last value.
+          // The first read failed: the safe side. Else keep the last value.
+          if (live && mine === count && !answered) setOn(true);
         },
       );
     };

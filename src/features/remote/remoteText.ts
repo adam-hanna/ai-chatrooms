@@ -110,8 +110,19 @@ export const TURN_OFF_TEXT = "Remote access stays off until you turn it on again
  * check of the settings file, the core gives default values and not the
  * stored ones (design 9.1).
  */
+//
+// With no settings file, the core keeps such a change in memory and writes it
+// at the first "Turn on" (`edit_locked`), so the limit is in the page: the
+// view has no field that says that its values are the stored ones (issue
+// #599).
 export const SETTINGS_LATER_TEXT =
-  "“Keep the computer awake” and “Own relay” show when remote access is on. Only then has the app read their stored values.";
+  "“Keep the computer awake” and “Own relay” show when remote access is on. Only then has the app read their stored values. This page can change them only then, so the very first start of remote access uses the public relays.";
+
+/**
+ * A "Turn off" answered while the page's "Turn on" still waits: the question
+ * of the OS can still be on the screen.
+ */
+export const QUESTION_OPEN_TEXT = "The question of your computer can still be open.";
 
 /**
  * The first words of the `io` answer of the core when the key store did not
