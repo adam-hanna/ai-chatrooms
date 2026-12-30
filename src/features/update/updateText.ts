@@ -90,6 +90,13 @@ export const REMOTE_TEXT =
   "Remote access is on. After the restart, this computer can show a question, and the phone waits until someone answers it.";
 export const REMOTE_AD_HOC_TEXT =
   "Remote access is on. After the restart, the phone cannot connect until somebody types the password at this computer.";
+// Issue #604: the state of remote access is not known (a failed first read).
+// The design has no sentence for it; the row stays on the safe side of
+// section 7.6, with no "Restart when they finish".
+export const REMOTE_UNKNOWN_TEXT =
+  "The app cannot tell if remote access is on. If it is on, after the restart this computer can show a question, and the phone waits until someone answers it.";
+export const REMOTE_UNKNOWN_AD_HOC_TEXT =
+  "The app cannot tell if remote access is on. If it is on, after the restart the phone cannot connect until somebody types the password at this computer.";
 export const WAITING_TEXT = "New turns wait. The app restarts when these agents finish:";
 export const WAITING_GATE_TEXT =
   "Messages between agents wait for the moderator until the restart.";
@@ -273,9 +280,14 @@ function offerView(status: UpdateStatus, offer: UpdateOffer, facts: UpdateFacts)
   return view;
 }
 
-/** The text of the row "Confirm, remote access on" (section 9.2; phone design 22.1). */
+/**
+ * The text of the row "Confirm, remote access on" (section 9.2; phone design
+ * 22.1), and of the same row when the state of remote access is not known.
+ */
 function remoteText(facts: UpdateFacts): string {
-  return facts.system === "macos" && facts.adHocSignature ? REMOTE_AD_HOC_TEXT : REMOTE_TEXT;
+  const adHoc = facts.system === "macos" && facts.adHocSignature;
+  if (facts.remote === "unknown") return adHoc ? REMOTE_UNKNOWN_AD_HOC_TEXT : REMOTE_UNKNOWN_TEXT;
+  return adHoc ? REMOTE_AD_HOC_TEXT : REMOTE_TEXT;
 }
 
 /**
@@ -329,8 +341,9 @@ export function dialogView(status: UpdateStatus, facts: UpdateFacts): DialogView
     }
     case "confirm": {
       const working = phase.working.length > 0;
-      if (facts.remoteOn) {
-        // Section 7.6: no "Restart when they finish" while remote access is on.
+      if (facts.remote !== "off") {
+        // Section 7.6: no "Restart when they finish" unless remote access is
+        // known to be off. The core refuses it while remote access is on.
         const view = empty("confirm_remote", updateTitle(status));
         if (working) {
           view.lines = [text(READY_WORKING_TEXT)];

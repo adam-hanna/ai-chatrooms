@@ -7,6 +7,7 @@ import type { RemoteAccessView } from "../../bindings/RemoteAccessView";
 import type { RemoteState } from "../../bindings/RemoteState";
 import { CoreError } from "../../core/errors";
 import { EVENTS } from "../../core/events";
+import { UPDATE_STATUS } from "../../state/fakeCore";
 import { deferred } from "../../state/testing";
 import { failOnConsoleErrors } from "../../state/testingDom";
 import {
@@ -14,7 +15,7 @@ import {
   type RemoteSource,
   readsRemoteAgain,
   remoteOnOf,
-  useRemoteOn,
+  useRemoteState,
 } from "./facts";
 
 failOnConsoleErrors();
@@ -74,61 +75,90 @@ describe("remoteOnOf", () => {
   });
 
   test("currentFacts passes the state on", () => {
-    expect(currentFacts(null, "App", true).remoteOn).toBe(true);
-    expect(currentFacts(null, "App").remoteOn).toBe(false);
+    expect(currentFacts(null, "App", "on").remote).toBe("on");
+    expect(currentFacts(null, "App", "off").remote).toBe("off");
+    expect(currentFacts(null, "App").remote).toBe("unknown");
+  });
+
+  test("currentFacts takes the ad-hoc signature from the core (issue #604)", () => {
+    expect(currentFacts({ ...UPDATE_STATUS, adHocSignature: true }, "App").adHocSignature).toBe(
+      true,
+    );
+    expect(currentFacts({ ...UPDATE_STATUS, adHocSignature: false }, "App").adHocSignature).toBe(
+      false,
+    );
+    // Absent (not macOS, or not known): the general sentence of the row.
+    expect(currentFacts(UPDATE_STATUS, "App").adHocSignature).toBe(false);
+    expect(currentFacts(null, "App").adHocSignature).toBe(false);
   });
 });
 
-describe("useRemoteOn", () => {
+describe("useRemoteState", () => {
   test("reads the core, and follows remote://changed", async () => {
     const fake = fakeSource({ kind: "on" });
-    const { result } = renderHook(() => useRemoteOn(true, fake.source));
+    const { result } = renderHook(() => useRemoteState(true, fake.source));
+    expect(result.current).toBe("unknown");
     await act(async () => undefined);
-    expect(result.current).toBe(true);
+    expect(result.current).toBe("on");
     await fake.emit({ kind: "off" });
-    expect(result.current).toBe(false);
+    expect(result.current).toBe("off");
     await fake.emit({ kind: "starting" });
-    expect(result.current).toBe(true);
+    expect(result.current).toBe("on");
+    await fake.emit({ kind: "failed", reason: { kind: "no_relay" } });
+    expect(result.current).toBe("off");
   });
 
-  test("a window that cannot run the command reads nothing and says off", async () => {
-    const fake = fakeSource({ kind: "on" });
-    const { result } = renderHook(() => useRemoteOn(false, fake.source));
+  test("a window that cannot run the command reads nothing and says unknown", async () => {
+    const fake = fakeSource({ kind: "off" });
+    const { result } = renderHook(() => useRemoteState(false, fake.source));
     await act(async () => undefined);
-    expect(result.current).toBe(false);
+    expect(result.current).toBe("unknown");
     expect(fake.source.read).not.toHaveBeenCalled();
   });
 
-  test("a failed first read says on: the safe side", async () => {
+  test("a failed first read says unknown, and the next answer gives the state", async () => {
     const fake = fakeSource({ kind: "off" });
     fake.source.read.mockRejectedValueOnce(new CoreError("internal", "no answer"));
-    const { result } = renderHook(() => useRemoteOn(true, fake.source));
+    const { result } = renderHook(() => useRemoteState(true, fake.source));
     await act(async () => undefined);
-    expect(result.current).toBe(true);
-    // The next answer gives the real state.
+    expect(result.current).toBe("unknown");
     await fake.emit({ kind: "off" });
-    expect(result.current).toBe(false);
+    expect(result.current).toBe("off");
   });
 
-  test("a failed read keeps the last value, and only the newest read counts", async () => {
+  test("a later failed read keeps the last value, on and off (issue #598)", async () => {
+    for (const [first, known] of [
+      [{ kind: "on" }, "on"],
+      [{ kind: "off" }, "off"],
+    ] as const) {
+      const fake = fakeSource(first);
+      const { result, unmount } = renderHook(() => useRemoteState(true, fake.source));
+      await act(async () => undefined);
+      expect(result.current).toBe(known);
+      fake.source.read.mockRejectedValueOnce(new CoreError("internal", "no answer"));
+      await fake.emit(known === "on" ? { kind: "off" } : { kind: "on" });
+      expect(fake.source.read).toHaveBeenCalledTimes(2);
+      expect(result.current).toBe(known);
+      unmount();
+    }
+  });
+
+  test("only the newest read counts", async () => {
     const fake = fakeSource({ kind: "on" });
-    const { result } = renderHook(() => useRemoteOn(true, fake.source));
+    const { result } = renderHook(() => useRemoteState(true, fake.source));
     await act(async () => undefined);
-    fake.source.read.mockRejectedValueOnce(new CoreError("internal", "no answer"));
-    await fake.emit({ kind: "off" });
-    expect(result.current).toBe(true);
     const late = deferred<RemoteAccessView>();
     fake.source.read.mockImplementationOnce(() => late.promise);
     await fake.emit({ kind: "off" });
     await fake.emit({ kind: "off" });
-    expect(result.current).toBe(false);
+    expect(result.current).toBe("off");
     await act(async () => late.resolve(viewOf({ kind: "on" })));
-    expect(result.current).toBe(false);
+    expect(result.current).toBe("off");
   });
 
   test("the end stops listening", async () => {
     const fake = fakeSource({ kind: "off" });
-    const { unmount } = renderHook(() => useRemoteOn(true, fake.source));
+    const { unmount } = renderHook(() => useRemoteState(true, fake.source));
     await act(async () => undefined);
     expect(fake.listeners.size).toBe(1);
     unmount();

@@ -284,7 +284,8 @@ src-tauri/src/
   export/       room export as Markdown or JSON (M4)
   update/       the in-app updater (#485, docs/design-updater.md): mod.rs the service and the
                 state machine, place.rs the package and the place, source.rs the plugin (the
-                only file that uses it and sends a request), record.rs update.json
+                only file that uses it and sends a request), record.rs update.json,
+                signature.rs the ad-hoc signature of the program (#604)
   commands.rs   Tauri commands
   events.rs     Tauri event payloads
   state.rs      startup, recovery, shutdown
