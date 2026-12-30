@@ -692,6 +692,8 @@ mod tests {
             tool: None,
             ok: None,
             stop: None,
+            whole: false,
+            skipped: None,
         })
     }
 

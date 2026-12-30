@@ -41,6 +41,7 @@ function fakeApi(): AgentViewApi & { reads: string[] } {
     readTurn: (id) => Promise.resolve(turnsOf(id)[0] ?? turn("none")),
     readTurnRow: () => Promise.resolve(textRow(0, "")),
     readRoomEvents: () => Promise.resolve([]),
+    sendOpenPart: () => Promise.resolve(),
   };
 }
 

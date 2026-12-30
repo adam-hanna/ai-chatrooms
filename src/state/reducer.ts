@@ -840,6 +840,8 @@ function appendToRoom(state: UiState, message: MessageView): UiState {
 }
 
 function reduceActivity(state: UiState, event: ActivityEvent): UiState {
+  // #493: it repeats text of earlier events, for the view "Agents".
+  if (event.whole) return state;
   const room = state.room;
   if (room === null || event.roomId !== state.activeRoomId) {
     return state;

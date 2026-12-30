@@ -484,7 +484,7 @@ on_user() {
                 open(my $out, ">>", $ARGV[0]) or exit 1;
                 print $out "ORPHAN $pid\n";
                 close $out;
-                sleep 3;
+                sleep 8;
             ' "$record" &
             # Wait until the orphan wrote its pid: on Windows the job of the
             # CLI can end the orphan at the exit of the CLI.

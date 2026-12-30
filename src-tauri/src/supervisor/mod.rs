@@ -116,6 +116,12 @@ pub enum SupervisorCommand {
     },
     /// The settings of the member changed (section 10.1).
     MemberEdited(MemberId),
+    /// #493 (`docs/design-agent-view.md`, section 4.2): the view "Agents"
+    /// opened in the middle of a turn.
+    SendOpenPart {
+        member: MemberId,
+        reply: Reply<()>,
+    },
     /// The sessions of a provider in a folder (section 9.1).
     ListSessions {
         provider: ProviderId,
@@ -184,6 +190,11 @@ pub enum MemberCommand {
     },
     /// The actor reads the member row and gives `Input::Edited`.
     Edited,
+    /// #493: the actor sends the open part of the text or of the thinking
+    /// summary as one activity with `whole`, and answers after it.
+    SendOpenPart {
+        reply: Reply<()>,
+    },
     // M4 (`docs/design-m4.md`, section 7.6).
     /// An urgent message for the member is committed.
     Urgent,
@@ -444,6 +455,20 @@ impl SupervisorHandle {
             reply,
         })
         .await
+    }
+
+    /// #493 (`docs/design-agent-view.md`, section 4.2): the actor sends the
+    /// open part of the text or of the thinking summary from its start, as one
+    /// activity with `whole`. It goes through the lane of the other activities,
+    /// so it has its place in their order. With no open part, it sends nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SupervisorError`]. `UnknownMember` and `NotRunning`: no
+    /// turn of the member runs.
+    pub async fn send_open_part(&self, member: MemberId) -> Result<(), SupervisorError> {
+        self.request(|reply| SupervisorCommand::SendOpenPart { member, reply })
+            .await
     }
 
     /// Start fresh (section 9.4).

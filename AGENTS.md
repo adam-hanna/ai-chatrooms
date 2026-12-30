@@ -15,15 +15,16 @@ Milestones M0 to M5 (PRD 13) are complete. The M3 "done when" passed with the li
 
 The session found #439, #440 and #441. PR #443 fixed #439, and PR #445 fixed #440 and #441 (both merged on 23 December 2026). Issue #444 (the trust indicator was not shown in the screenshots of the session) is closed: PR #453 removed the two silent paths of the indicator. A folder that the app cannot read is now an error and not a missing folder, and a failed read shows "Repository trust unknown" in the room header. The cause in the owner session is not proven. PR #448 (#447) lets the user set each count guardrail to "No limit". Issue #454 (the limit of `docs/design.md`, section 4.5: a tool command in a new session can outlive its agent in the first 2 s) waits for a decision of the owner.
 
-What is left for the first release are the steps of the owner:
+Version 0.1.0 is published (29 December 2026). The steps of a release:
 
-1. Delete the old draft release `v0.1.0` before each new run that makes a draft. `gh release create` does not replace a draft, so a run makes a second one with the same name and tag. The draft of 25 December 2026 has no Linux files.
-2. Look by eye at a new draft release build: the fixes of #439, #440 and #441, and the steps of PR #453 for the trust state in the room header.
-3. Install the Windows preview by hand on a Windows 11 machine (added on 24 December 2026; `docs/windows.md`, "Not verified on Windows").
-4. Merge `develop` into `main`.
-5. Publish the release.
+1. Raise `version` in `src-tauri/Cargo.toml` (and `Cargo.lock`) with a PR. The first job of the release workflow stops a run that would make a draft for a published version.
+2. Delete an old draft release of the same version. `gh release create` does not replace a draft, so a run makes a second one with the same name and tag. The workflow does not find an old draft.
+3. Start the workflow "Release" by hand on `develop` (`gh workflow run release.yml --ref develop`). It makes the draft release.
+4. Look by eye at the draft build, and install the Windows preview by hand on a Windows 11 machine (`docs/windows.md`, "Not verified on Windows").
+5. Merge `develop` into `main`.
+6. Publish the draft (the owner decides each publish). The publish makes the tag `v<version>`. The tag starts no workflow (issue #497).
 
-The Linux preview needs no step of the owner: it ships with no start on a real Linux desktop (owner decision of 28 December 2026; `docs/design-m4.md`, section 11.5, "Not verified on Linux").
+The Linux preview of 0.1.0 needed no step of the owner: it ships with no start on a real Linux desktop (owner decision of 28 December 2026; `docs/design-m4.md`, section 11.5, "Not verified on Linux").
 
 The core runs several rooms of Claude Code and Codex agents: the store, the hub, the supervisor, both drivers, the bus tools of PRD 9 for agents and the moderator (not `permission_prompt`: `docs/design-m3.md`, decision 2), routing and guardrails, worktrees, process cleanup, adopted sessions, the permission presets and the approvals tray, compaction, restart with handoff, Edit and Stop turn. The React UI has the New room wizard, templates, the members panel, the view "Agents" with the full output of each agent (`docs/design-agent-view.md`, sections 3 and 4; owner decision of 28 December 2026, #489), the approvals tray and the settings group "Defaults for new agents".
 
