@@ -846,6 +846,23 @@ const windows = {
     }
     ctx.program = join(dir, programs[0]);
     say(`installed 0.0.1 at ${ctx.program}`);
+    // A runner of GitHub runs each step with an elevated administrator
+    // token (UAC is off). An elevated installer starts the new app with
+    // the token of the desktop shell and the environment of the user
+    // profile (nsis_tauri_utils::RunAsUser), so the new app would lose the
+    // test variables. A user with UAC on starts the app with no elevation,
+    // and then the installer starts the new app with ShellExecuteW and the
+    // environment of the old app. So on an elevated runner the test starts
+    // 0.0.1 with the token of a normal user (`runas /trustlevel:0x20000`).
+    ctx.elevated =
+      powershell(
+        "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
+      ) === "True";
+    say(
+      ctx.elevated
+        ? "this process is elevated: the test starts the app with the token of a normal user"
+        : "this process is not elevated",
+    );
   },
   version(ctx) {
     return powershell("(Get-Item -LiteralPath $env:SMOKE_FILE).VersionInfo.ProductVersion", {
@@ -858,9 +875,29 @@ const windows = {
     const base = Object.fromEntries(
       Object.entries(process.env).filter(([name]) => !/^(AICHATROOMS_|TAURI_)/i.test(name)),
     );
-    const child = spawn(ctx.program, [], { env: { ...base, ...env }, stdio: "ignore" });
-    child.on("error", () => {});
-    return child;
+    if (!ctx.elevated) {
+      const child = spawn(ctx.program, [], { env: { ...base, ...env }, stdio: "ignore" });
+      child.on("error", () => {});
+      return child;
+    }
+    // runas passes its own environment to the app. It ends at once, so the
+    // script finds the app from the log of its own data directory.
+    const result = spawnSync(
+      join(process.env.SystemRoot ?? "C:\\Windows", "System32", "runas.exe"),
+      ["/trustlevel:0x20000", `"\\"${ctx.program}\\""`],
+      {
+        env: { ...base, ...env },
+        encoding: "utf8",
+        timeout: 30_000,
+        windowsVerbatimArguments: true,
+      },
+    );
+    if (result.error || result.status !== 0) {
+      fail(
+        `runas failed (${result.error?.message ?? `status ${result.status}`}): ${`${result.stdout}${result.stderr}`.trim()}`,
+      );
+    }
+    return undefined;
   },
   runsHere(ctx, record) {
     return record.path.toLowerCase() === ctx.program.toLowerCase();
@@ -1037,6 +1074,7 @@ async function waitForStart(ctx, { offset, version, notPid, child }) {
     fail(`the app ended with the exit code ${child.exitCode} before its core was ready`);
   }
   if (found === undefined) {
+    diagnoseNoStart(ctx, Date.now() - READY_LIMIT_MS);
     fail(`no complete start of ${version} in ${READY_LIMIT_MS / 1000} s`);
   }
   const dataLine = linesOf(lines, "data directory").find(
@@ -1204,7 +1242,7 @@ function diagnoseNoStart(ctx, since) {
     }
     for (const line of linesOf(lines, "the core starts")) {
       const record = processOf(Number(field(line, "pid")));
-      if (field(line, "version") === NEW && record && ctx.system.runsHere(ctx, record)) {
+      if (record && ctx.system.runsHere(ctx, record)) {
         track(ctx, record);
       }
     }
@@ -1221,14 +1259,7 @@ async function caseUpdate(ctx) {
   // The script only watches: the app downloads, installs and ends by itself.
   const ended = await until(() => (stillRuns(old.core) ? undefined : true), UPDATE_LIMIT_MS);
   check(ctx, "update: 0.0.1 ends by itself", ended === true, describe(old.core));
-  const endedAt = Date.now();
-  let fresh;
-  try {
-    fresh = await waitForStart(ctx, { offset: old.offset, version: NEW, notPid: old.core.pid });
-  } catch (error) {
-    diagnoseNoStart(ctx, endedAt);
-    throw error;
-  }
+  const fresh = await waitForStart(ctx, { offset: old.offset, version: NEW, notPid: old.core.pid });
   check(
     ctx,
     'update: the new start has "the core starts" with version 0.0.2 and "the core is ready" with the same pid',
