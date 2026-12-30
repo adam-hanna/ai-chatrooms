@@ -9,6 +9,7 @@
 //!
 //! [`Ui`] is a trait, so that a test reads what the webview would get.
 
+#[cfg(debug_assertions)]
 use std::sync::Mutex;
 
 use serde_json::Value;
@@ -53,15 +54,28 @@ pub trait Ui: Send + Sync {
     /// `FLAG_SECURE` of the window; other systems have no such flag, and the
     /// UI shows the cover of [`PHONE_COVER`]. It never waits.
     fn hide_snapshots(&self, on: bool);
+
+    /// Loads the page of the webview again, so that no state of the page
+    /// from before stays (after "Start again on this phone"). It never
+    /// waits for the new page.
+    fn reload(&self);
 }
 
-/// A webview for tests: it keeps each event.
+/// The name under which [`RecordingUi`] keeps a [`Ui::reload`] in its list
+/// of events, so that a test sees its order. No real event has this name.
+#[cfg(debug_assertions)]
+pub const RELOAD_STEP: &str = "test://reload";
+
+/// A webview for tests: it keeps each event. Only in a debug build, so no
+/// release build holds it.
+#[cfg(debug_assertions)]
 #[derive(Debug, Default)]
 pub struct RecordingUi {
     events: Mutex<Vec<(String, Value)>>,
     hidden: Mutex<Vec<bool>>,
 }
 
+#[cfg(debug_assertions)]
 impl RecordingUi {
     /// Each event so far, in order.
     pub fn events(&self) -> Vec<(String, Value)> {
@@ -84,6 +98,12 @@ impl RecordingUi {
             .clone()
     }
 
+    /// Keeps `step` in the list of events, for a test of the order of the
+    /// steps of other fakes.
+    pub fn note(&self, step: &str) {
+        self.emit(step, &Value::Null);
+    }
+
     /// Forgets the events so far.
     pub fn clear(&self) {
         self.events
@@ -93,6 +113,7 @@ impl RecordingUi {
     }
 }
 
+#[cfg(debug_assertions)]
 impl Ui for RecordingUi {
     fn emit(&self, name: &str, payload: &Value) {
         self.events
@@ -106,5 +127,9 @@ impl Ui for RecordingUi {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(on);
+    }
+
+    fn reload(&self) {
+        self.note(RELOAD_STEP);
     }
 }

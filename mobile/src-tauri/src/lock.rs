@@ -10,9 +10,12 @@
 //! ([`DeviceLock::Set`] or [`DeviceLock::Unknown`]). A phone with no lock at
 //! all has nothing to ask with, so the app does not lock there, and the
 //! answer "no screen lock" of the prompt unlocks (as `vibe-code`); each risky
-//! action is refused on such a phone (design 16.1). No answer of the OS can
-//! leave the app with no way out: "Start again on this phone" works also
-//! while the app is locked, and it leaves nothing to protect.
+//! action is refused on such a phone (design 16.1). That answer counts only
+//! for its prompt: the next lock decides by the status of the phone again. No
+//! answer of the OS can leave the app with no way out: "Start again on this
+//! phone" works also while the app is locked. It reloads the webview, removes
+//! the notifications and drops each pending answer before it unlocks, so
+//! nothing of before is left to protect.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -107,13 +110,16 @@ impl Lock {
         self.locked.swap(false, Ordering::SeqCst)
     }
 
-    /// The app went to the background at `now_ms`.
+    /// The app went to the background at `now_ms`. When it went away
+    /// before and no [`Lock::resumed`] took that time, the earlier time
+    /// stays: a "back in front" that changed nothing never shortens the time
+    /// away.
     pub fn suspended(&self, now_ms: i64) {
         self.front.store(false, Ordering::SeqCst);
-        *self
-            .away_since
+        self.away_since
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(now_ms);
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(now_ms);
     }
 
     /// The app came to the front at `now_ms`. It locks when it was away for
@@ -198,5 +204,21 @@ mod tests {
             !twice.resumed(60 * minute, true, DeviceLock::Set),
             "no suspend before"
         );
+    }
+
+    #[test]
+    fn a_second_going_away_keeps_the_first_time() {
+        let minute = 60_000;
+        let lock = Lock::new(false);
+        lock.suspended(0);
+        lock.suspended(29 * minute);
+        assert!(lock.resumed(30 * minute, true, DeviceLock::Set));
+    }
+
+    #[test]
+    fn a_status_that_is_not_known_locks() {
+        let lock = Lock::new(false);
+        lock.suspended(0);
+        assert!(lock.resumed(5 * 60_000, true, DeviceLock::Unknown));
     }
 }

@@ -15,8 +15,12 @@
 //!   lock state and each emit of content, so that nothing passes after the
 //!   lock. Each command that gives data of the computer back checks the lock
 //!   again after its last wait, under `gate` ([`Phone::release`]): an answer
-//!   that comes after the lock is dropped, and the unlock sends a
-//!   `core://resync` that reads it again.
+//!   that comes after the lock (or after "Start again on this phone") is
+//!   dropped, and the unlock sends a `core://resync` that reads it again.
+//! - The answer "no screen lock" of a prompt counts only for that prompt. The
+//!   next lock and the next risky action decide again by the status of the
+//!   phone, and a status that is not "no lock" locks and asks (it fails
+//!   closed).
 //! - A command that a phone cannot call (`surface::phone_may_call`) and a
 //!   risky call with no proof (`surface::needs_proof`) never leave the phone.
 //!   The phone Rust writes the text of the prompt ([`crate::proof`]) and makes
@@ -29,7 +33,7 @@
 //!   transcript (R2).
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use aichatrooms_remote::client::{
@@ -109,6 +113,13 @@ pub const KEY_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// and the phone drops its answer.
 pub const LOCKED_AFTER_CHANGE: &str =
     "The app locked before the answer came. The action was sent; unlock the app to see the result.";
+
+/// The kind of the error [`LOCKED_AFTER_CHANGE`]. The UI treats the change
+/// as sent and offers no "try again": a retry would make a second change.
+pub const SENT_WHILE_LOCKED: &str = "sent_while_locked";
+
+/// The time limit of the removal of the notifications in "Start again".
+pub const REMOVE_NOTICES_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The sentence when the open computer changed during the prompt.
 pub const COMPUTER_CHANGED: &str =
@@ -256,9 +267,12 @@ pub struct Phone {
     inner: tokio::sync::Mutex<Inner>,
     open_room: Mutex<OpenRoom>,
     link_state: Mutex<Option<LinkState>>,
-    /// A prompt said "no screen lock" since the status last said "a lock".
-    /// On Android only the prompt says it (see [`crate::device`]).
-    no_screen_lock_seen: AtomicBool,
+    /// How many times the app went to the background: a "back in front"
+    /// that is older than the last "going away" changes nothing.
+    away_count: AtomicU64,
+    /// Changes at "Start again on this phone": a command that started before
+    /// it gives no result ([`Phone::release`]).
+    epoch: AtomicU64,
     /// The question about notifications was asked in this run.
     asked_notices: AtomicBool,
 }
@@ -278,6 +292,17 @@ fn identity_text(error: &IdentityError) -> String {
             _ => "The key store of this phone cannot give the key of this app, for example after a restore from a backup or a change of the screen lock. Start again on this phone, then pair each computer again.".to_owned(),
         },
         IdentityError::Random(_) => "The random source of this phone failed. Try again.".to_owned(),
+    }
+}
+
+/// The text of a key that "Start again on this phone" did not remove. It
+/// removes the key first, so nothing else was removed then.
+fn forget_text(error: &IdentityError) -> String {
+    match error {
+        IdentityError::Store { error, .. } if error.fault == StoreFault::Locked => {
+            "The key store of this phone is locked, so nothing was removed. Unlock the phone, then try again.".to_owned()
+        }
+        _ => "The key store of this phone did not remove the key of this app, so nothing was removed. Close the app, open it again and try again.".to_owned(),
     }
 }
 
@@ -318,7 +343,8 @@ impl Phone {
             inner: tokio::sync::Mutex::new(Inner::default()),
             open_room: Mutex::new(OpenRoom::default()),
             link_state: Mutex::new(None),
-            no_screen_lock_seen: AtomicBool::new(false),
+            away_count: AtomicU64::new(0),
+            epoch: AtomicU64::new(0),
             asked_notices: AtomicBool::new(false),
         });
         tracing::info!(locked, device_lock = ?device_lock, "phone: start");
@@ -388,6 +414,12 @@ impl Phone {
         self.lock.check().map_err(|_| PhoneError::locked())
     }
 
+    /// [`Phone::check`], and the epoch for [`Phone::release`].
+    fn ticket(&self) -> Result<u64, PhoneError> {
+        self.check()?;
+        Ok(self.epoch.load(Ordering::SeqCst))
+    }
+
     /// Gives content to the webview, only while the app is not locked.
     /// `true` when it went.
     fn emit_content(&self, name: &str, payload: &Value) -> bool {
@@ -399,21 +431,24 @@ impl Phone {
         true
     }
 
-    /// Gives a result of a command back only while the app is not locked,
-    /// under `gate`: the last lock check of each command that gives data of
-    /// the computer (also an error that quotes it) to the webview. An answer
-    /// that comes after the lock is dropped: no webview, no log, no disk.
+    /// Gives a result of a command back only while the app is not locked
+    /// and no "Start again" came after the command started (`since`, from
+    /// [`Phone::ticket`]), under `gate`: the last lock check of each command
+    /// that gives data of the computer (also an error that quotes it) to the
+    /// webview. An answer that comes after the lock is dropped: no webview,
+    /// no log, no disk.
     ///
     /// # Errors
     ///
     /// `locked` (the result is dropped), or the error of `result`.
     pub fn release<T>(
         &self,
+        since: u64,
         result: Result<T, PhoneError>,
         locked: PhoneError,
     ) -> Result<T, PhoneError> {
         let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.lock.is_locked() {
+        if self.lock.is_locked() || self.epoch.load(Ordering::SeqCst) != since {
             return Err(locked);
         }
         result
@@ -426,23 +461,18 @@ impl Phone {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Reads the status of the phone now and keeps it. Only the status
+    /// decides: no answer of an earlier prompt changes it.
     async fn read_device_lock(&self) -> DeviceLock {
         let device = self.device.clone();
-        let status = tokio::task::spawn_blocking(move || device.lock_state())
-            .await
-            .unwrap_or(DeviceLock::Unknown);
-        // The status of Android never says "no lock"; a prompt that said it
-        // counts until the status says "a lock".
-        let now = match status {
-            DeviceLock::Set => {
-                self.no_screen_lock_seen.store(false, Ordering::SeqCst);
-                DeviceLock::Set
-            }
-            DeviceLock::Unknown if self.no_screen_lock_seen.load(Ordering::SeqCst) => {
-                DeviceLock::None
-            }
-            other => other,
-        };
+        let now = tokio::time::timeout(
+            START_STEP_LIMIT,
+            tokio::task::spawn_blocking(move || device.lock_state()),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or(DeviceLock::Unknown);
         *self
             .device_lock
             .lock()
@@ -450,23 +480,14 @@ impl Phone {
         now
     }
 
+    /// Shows the prompt. The answer counts only for this prompt: the phone
+    /// keeps nothing of it (also not "no screen lock"), so the next lock and
+    /// the next risky action ask the phone again.
     async fn ask(&self, text: String) -> Proof {
         let device = self.device.clone();
-        let proof = tokio::task::spawn_blocking(move || device.confirm(&text))
+        tokio::task::spawn_blocking(move || device.confirm(&text))
             .await
-            .unwrap_or_else(|_| Proof::Failed("the prompt task stopped".to_owned()));
-        match proof {
-            Proof::NoDeviceLock => {
-                self.no_screen_lock_seen.store(true, Ordering::SeqCst);
-                *self
-                    .device_lock
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner) = DeviceLock::None;
-            }
-            Proof::Given => self.no_screen_lock_seen.store(false, Ordering::SeqCst),
-            Proof::Refused | Proof::Failed(_) => {}
-        }
-        proof
+            .unwrap_or_else(|_| Proof::Failed("the prompt task stopped".to_owned()))
     }
 
     /// Asks the OS one time in each run for the permission to show
@@ -526,8 +547,11 @@ impl Phone {
     /// so that the screenshot of the app switcher shows the cover (design
     /// 12). `app.rs` calls it on the thread of the window event.
     pub fn going_away(&self) {
+        let lock_on = self.settings.load().settings.lock;
+        let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        self.away_count.fetch_add(1, Ordering::SeqCst);
         self.lock.suspended(self.clock.now_ms());
-        if self.settings.load().settings.lock {
+        if lock_on {
             self.ui
                 .emit(ui::PHONE_COVER, &serde_json::json!({ "cover": true }));
         }
@@ -545,25 +569,51 @@ impl Phone {
         self.say_interest().await;
     }
 
-    /// The app came to the front: lock after 5 minutes away, and try the
-    /// connection now.
+    /// The mark of a "back in front", taken on the thread of the window
+    /// event, for [`Phone::resumed_from`].
+    pub fn coming_back(&self) -> u64 {
+        self.away_count.load(Ordering::SeqCst)
+    }
+
+    /// The app came to the front: [`Phone::coming_back`], then
+    /// [`Phone::resumed_from`].
     pub async fn resumed(&self) {
+        let mark = self.coming_back();
+        self.resumed_from(mark).await;
+    }
+
+    /// The app came to the front at the mark `mark`: lock after 5 minutes
+    /// away, and try the connection now. When the app went away again after
+    /// `mark`, this call changes nothing: a late "cover off" never comes
+    /// after a newer "cover on", and the time away stays for the next one.
+    pub async fn resumed_from(&self, mark: u64) {
         let lock_on = self.settings.load().settings.lock;
-        let device = self.device_lock();
+        // Only the status decides. A phone that had no lock is asked again:
+        // it can have one now.
+        let mut device = self.device_lock();
+        if device == DeviceLock::None {
+            device = self.read_device_lock().await;
+        }
         let locked = {
             let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.away_count.load(Ordering::SeqCst) != mark {
+                return;
+            }
             let locked = self.lock.resumed(self.clock.now_ms(), lock_on, device);
             if locked {
                 self.ui.emit(ui::PHONE_LOCKED, &Value::Null);
             }
+            // After the lock screen, so that the cover never shows content.
+            self.ui
+                .emit(ui::PHONE_COVER, &serde_json::json!({ "cover": false }));
             locked
         };
         if locked {
             tracing::info!("phone: locked after the time in the background");
         }
-        // After the lock screen, so that the cover never shows content.
-        self.ui
-            .emit(ui::PHONE_COVER, &serde_json::json!({ "cover": false }));
+        // Again at each return: Android can make the window of the activity
+        // again, with no flag.
+        self.ui.hide_snapshots(lock_on);
         self.say_interest().await;
         if let Some(link) = self.link().await {
             link.poke();
@@ -883,7 +933,7 @@ impl Phone {
     /// A [`PhoneError`]. Locked, a command that a phone cannot call, a call
     /// over the limit and a risky call with no proof never leave the phone.
     pub async fn remote_call(&self, command: &str, args: Value) -> Result<Value, PhoneError> {
-        self.check()?;
+        let since = self.ticket()?;
         if !surface::phone_may_call(command) {
             return Err(CallError::DesktopOnly.into());
         }
@@ -915,9 +965,9 @@ impl Phone {
         let locked = if is_read {
             PhoneError::locked()
         } else {
-            PhoneError::unavailable(LOCKED_AFTER_CHANGE)
+            PhoneError::new(SENT_WHILE_LOCKED, LOCKED_AFTER_CHANGE)
         };
-        self.release(answer, locked)
+        self.release(since, answer, locked)
     }
 
     /// `link` is the link to the open computer now.
@@ -1003,7 +1053,7 @@ impl Phone {
     ///
     /// Locked, no key, or the pairing failed.
     pub async fn pair_begin(&self, text: &str) -> Result<PairingView, PhoneError> {
-        self.check()?;
+        let since = self.ticket()?;
         let net = self.network().await?;
         let name = self.settings.load().settings.name;
         if let Some(old) = self.inner.lock().await.pairing.take() {
@@ -1025,7 +1075,7 @@ impl Phone {
         };
         self.inner.lock().await.pairing = Some(challenged);
         // The name of the computer goes to the webview only while unlocked.
-        self.release(Ok(view), PhoneError::locked())
+        self.release(since, Ok(view), PhoneError::locked())
     }
 
     /// Waits for the answer at the computer, writes the computer to the list
@@ -1035,7 +1085,7 @@ impl Phone {
     ///
     /// Locked, no pairing, or the pairing failed.
     pub async fn pair_finish(self: &Arc<Self>) -> Result<ComputerView, PhoneError> {
-        self.check()?;
+        let since = self.ticket()?;
         let challenged = self
             .inner
             .lock()
@@ -1051,6 +1101,7 @@ impl Phone {
         self.open(&entry.key).await?;
         self.ask_notices();
         self.release(
+            since,
             Ok(computer_view(&entry, Some(entry.key.as_str()))),
             PhoneError::locked(),
         )
@@ -1126,26 +1177,48 @@ impl Phone {
     /// It works also while the app is locked, so that no answer of the OS
     /// (a prompt that never shows, a key store that lost its key) leaves the
     /// app with no way out. It gives nothing of the computer: it only
-    /// removes. After it the phone has no key of before and no computer, so
-    /// nothing is left to protect, and the app unlocks.
+    /// removes. The steps, in this order:
+    ///
+    /// 1. Drop each pending answer (the epoch of [`Phone::release`]), end
+    ///    the pairing and stop the connection.
+    /// 2. Remove the key (when it is not removed, stop here: nothing else is
+    ///    removed), the list and the settings, and make a new key.
+    /// 3. Load the page of the webview again, so that no state of the
+    ///    computer from before stays on the screen, and remove the
+    ///    notifications that the OS shows.
+    /// 4. Only then unlock: nothing of before is left to protect.
     ///
     /// # Errors
     ///
     /// The key, the list or the settings were not removed.
     pub async fn start_again(&self) -> Result<(), PhoneError> {
+        {
+            let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            self.epoch.fetch_add(1, Ordering::SeqCst);
+        }
         self.pair_cancel().await;
         self.stop_link().await;
         let keys = self.keys.clone();
         tokio::task::spawn_blocking(move || identity::forget_keys(&*keys))
             .await
             .map_err(blocking_error)?
-            .map_err(|error| PhoneError::io(identity_text(&error)))?;
+            .map_err(|error| PhoneError::io(forget_text(&error)))?;
         let list = self.data_dir.join(paired::FILE);
         remove_file(&list)?;
         remove_file(&list.with_extension("json.new"))?;
         self.settings.remove().map_err(PhoneError::io)?;
         tracing::info!("phone: started again: a new key, an empty list, the default settings");
         self.load_key().await;
+        self.ui.reload();
+        let notifier = self.notifier.clone();
+        let removed = tokio::time::timeout(
+            REMOVE_NOTICES_LIMIT,
+            tokio::task::spawn_blocking(move || notifier.remove_all()),
+        )
+        .await;
+        if !matches!(removed, Ok(Ok(()))) {
+            tracing::warn!("phone: the notifications of before did not go in time");
+        }
         let unlocked = {
             let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
             let unlocked = self.lock.unlock_empty();

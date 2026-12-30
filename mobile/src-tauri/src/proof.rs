@@ -50,35 +50,35 @@ fn name(raw: &str) -> String {
     pairing::clean_name(raw).unwrap_or_else(|| "?".to_owned())
 }
 
-/// The filter of [`pairing::clean_name`] for a longer text: no control
-/// character, no format character (the marks that change the direction of
-/// a text, the zero-width space) and no line or paragraph separator. Other
-/// space characters become a plain space.
-fn clean_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+/// `true` when `c` shows as itself in a prompt: a plain space, or a
+/// character that the filter of [`pairing::clean_name`] keeps alone (no
+/// control character such as a tab or a new line, no format character such
+/// as the marks that change the direction of a text or the zero-width space,
+/// no line or paragraph separator, and no other space character, which the
+/// filter trims away), and no quote mark, which the prompt uses around the
+/// text.
+fn shows_as_itself(c: char) -> bool {
     let mut one = [0_u8; 4];
-    for c in raw.chars() {
-        if c == ' ' {
-            out.push(' ');
-        } else if c.is_whitespace() {
-            if !c.is_control() && c != '\u{2028}' && c != '\u{2029}' {
-                out.push(' ');
-            }
-        } else if pairing::clean_name(c.encode_utf8(&mut one)).is_some() {
-            out.push(c);
-        }
-    }
-    out.trim().to_owned()
+    c == ' ' || (c != '"' && pairing::clean_name(c.encode_utf8(&mut one)).is_some())
 }
 
-fn path(raw: &str) -> String {
-    let clean = clean_text(raw);
-    let count = clean.chars().count();
+/// `raw` when each of its characters shows as itself in the prompt, with no
+/// space at its start or end. Else `None`: the phone does not show a text
+/// that differs from the data (for example `gi<new line>t` as "git"), and the
+/// prompt is done at the computer ([`NO_TEXT`]).
+fn exact_text(raw: &str) -> Option<&str> {
+    (!raw.is_empty() && raw.trim() == raw && raw.chars().all(shows_as_itself)).then_some(raw)
+}
+
+/// A path in a prompt: the exact text, with its start cut when it is long.
+fn path(raw: &str) -> Option<String> {
+    let exact = exact_text(raw)?;
+    let count = exact.chars().count();
     if count <= MAX_PATH_CHARS {
-        return clean;
+        return Some(exact.to_owned());
     }
-    let tail: String = clean.chars().skip(count - (MAX_PATH_CHARS - 1)).collect();
-    format!("…{tail}")
+    let tail: String = exact.chars().skip(count - (MAX_PATH_CHARS - 1)).collect();
+    Some(format!("…{tail}"))
 }
 
 fn str_at<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
@@ -144,11 +144,15 @@ fn choice_words(choice: &Value) -> Option<String> {
         if words.is_empty() {
             return None;
         }
-        let text = clean_text(&words.join(" "));
-        if text.is_empty() {
-            return None;
+        // Each word exactly, with no space in it: else two words and one
+        // word with a space would show the same.
+        for word in &words {
+            if word.contains(' ') {
+                return None;
+            }
+            exact_text(word)?;
         }
-        parts.push(format!("\"{text}\""));
+        parts.push(format!("\"{}\"", words.join(" ")));
     }
     // The exact words or no prompt: a rule that is too long for the
     // prompt is done at the computer (NO_TEXT), never shown cut.
@@ -314,9 +318,9 @@ pub async fn prompt_text(
                 return Err(no_text());
             }
             let folder = str_at(args, "/path").ok_or_else(no_text)?;
+            let folder = path(folder).ok_or_else(no_text)?;
             Ok(format!(
-                "Trust the repository \"{}\": the agents load its settings files, hooks and instructions.",
-                path(folder)
+                "Trust the repository \"{folder}\": the agents load its settings files, hooks and instructions."
             ))
         }
         "set_room_full_auto" => {
@@ -592,19 +596,62 @@ mod tests {
             "Remove the phone \"Pixelx\" from \"Desk\""
         );
         let long = format!("/{}", "a".repeat(300));
-        assert_eq!(path(&long).chars().count(), MAX_PATH_CHARS);
+        assert_eq!(path(&long).unwrap().chars().count(), MAX_PATH_CHARS);
     }
 
     #[test]
-    fn paths_and_rule_words_lose_format_characters() {
-        let raw = "/work/safe\u{202e}cod.evil\u{202c}/x\u{200b}y\u{2028}z\u{a0}w";
-        assert_eq!(path(raw), "/work/safecod.evil/xyz w");
-        assert_eq!(clean_text(" a\tb\u{2066}c "), "abc");
-        let choice = json!({ "starts": [["git", "push\u{202e}"], ["ls"]] });
+    fn paths_and_rule_words_with_hidden_characters_get_no_prompt() {
+        for raw in [
+            "/work/safe\u{202e}cod.evil\u{202c}/x",
+            "/work/x\u{200b}y",
+            "/work/a\nb",
+            "/work/a\tb",
+            "/work/a\u{2028}b",
+            "/work/a\u{a0}b",
+            "/work/a\"b",
+            " /work/a",
+        ] {
+            assert_eq!(path(raw), None, "{raw:?}");
+        }
+        assert_eq!(path("/work/my repo").as_deref(), Some("/work/my repo"));
+        for starts in [
+            json!([["gi\nt", "sta\ttus"]]),
+            json!([["git", "push\u{202e}"]]),
+            json!([["git status"]]),
+            json!([["git\u{a0}status"]]),
+            json!([["a\" and \"b"]]),
+            json!([["git", ""]]),
+        ] {
+            assert_eq!(choice_words(&json!({ "starts": starts })), None, "{starts}");
+        }
         assert_eq!(
-            choice_words(&choice).as_deref(),
+            choice_words(&json!({ "starts": [["git", "push"], ["ls"]] })).as_deref(),
             Some("\"git push\" and \"ls\"")
         );
+    }
+
+    #[tokio::test]
+    async fn a_new_line_in_a_rule_word_or_a_path_gives_no_prompt() {
+        let approvals = Answers(HashMap::from([(
+            "list_approvals",
+            json!([{
+                "id": "a1",
+                "memberName": "impl",
+                "roomName": "Billing",
+                "choices": [{ "id": "c1", "kind": "prefix", "starts": [["gi\nt", "sta\ttus"]] }]
+            }]),
+        )]));
+        let args =
+            json!({ "approvalId": "a1", "answer": { "kind": "always_allow", "choice": "c1" } });
+        let error = prompt_text("answer_approval", &args, &approvals)
+            .await
+            .unwrap_err();
+        assert_eq!(error.message, NO_TEXT);
+        let args = json!({ "path": "/work/a\nb", "trusted": true });
+        let error = prompt_text("set_repo_trust", &args, &approvals)
+            .await
+            .unwrap_err();
+        assert_eq!(error.message, NO_TEXT);
     }
 
     #[test]

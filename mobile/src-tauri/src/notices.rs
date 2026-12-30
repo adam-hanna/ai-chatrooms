@@ -20,6 +20,7 @@
 //! - Each notice also goes to the webview as `phone://notice` while the app
 //!   is not locked, so that the UI can show it in the app.
 
+#[cfg(debug_assertions)]
 use std::sync::Mutex;
 
 use serde::Serialize;
@@ -135,6 +136,9 @@ pub trait Notifier: Send + Sync {
     /// asked yet. It can wait for the user. The phone calls it at a moment
     /// when the user is in the app: after an unlock or a pairing.
     fn ask_permission(&self);
+    /// Removes each notification of the app that the OS shows now (after
+    /// "Start again on this phone": they can hold names of before).
+    fn remove_all(&self);
 }
 
 /// A run on a computer, for development: no notification centre, only a
@@ -148,6 +152,8 @@ impl Notifier for LogNotifier {
     }
 
     fn ask_permission(&self) {}
+
+    fn remove_all(&self) {}
 }
 
 /// The notification plugin of a phone.
@@ -188,9 +194,23 @@ impl Notifier for MobileNotifier {
             tracing::info!("phone: the question about notifications did not show");
         }
     }
+
+    fn remove_all(&self) {
+        use tauri_plugin_notification::NotificationExt;
+        if self.0.notification().remove_all_active().is_err() {
+            tracing::warn!("phone: the notifications of before were not removed");
+        }
+    }
 }
 
-/// Notifications for tests: it keeps each one.
+/// The name under which [`RecordingNotifier`] keeps a
+/// [`Notifier::remove_all`] in the list of events of its journal.
+#[cfg(debug_assertions)]
+pub const REMOVE_ALL_STEP: &str = "test://notifications-removed";
+
+/// Notifications for tests: it keeps each one. Only in a debug build, so no
+/// release build holds it.
+#[cfg(debug_assertions)]
 #[derive(Debug, Default)]
 pub struct RecordingNotifier {
     shown: Mutex<Vec<String>>,
@@ -198,9 +218,27 @@ pub struct RecordingNotifier {
     /// While it holds a receiver, each `show` waits for one message on it:
     /// a notification centre that does not answer.
     hold: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    removed: std::sync::atomic::AtomicUsize,
+    /// A webview of a test that also keeps each [`Notifier::remove_all`], so
+    /// that the test sees the order of the steps.
+    journal: Option<std::sync::Arc<crate::ui::RecordingUi>>,
 }
 
+#[cfg(debug_assertions)]
 impl RecordingNotifier {
+    /// Notifications that also write each removal to `journal`.
+    pub fn with_journal(journal: std::sync::Arc<crate::ui::RecordingUi>) -> Self {
+        Self {
+            journal: Some(journal),
+            ..Self::default()
+        }
+    }
+
+    /// How many times the phone removed the notifications.
+    pub fn removed(&self) -> usize {
+        self.removed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// The body of each notification so far.
     pub fn shown(&self) -> Vec<String> {
         self.shown
@@ -226,6 +264,7 @@ impl RecordingNotifier {
     }
 }
 
+#[cfg(debug_assertions)]
 impl Notifier for RecordingNotifier {
     fn show(&self, _title: &str, body: &str) {
         {
@@ -245,6 +284,14 @@ impl Notifier for RecordingNotifier {
 
     fn ask_permission(&self) {
         self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn remove_all(&self) {
+        self.removed
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(journal) = &self.journal {
+            journal.note(REMOVE_ALL_STEP);
+        }
     }
 }
 

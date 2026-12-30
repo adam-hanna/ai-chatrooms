@@ -86,8 +86,9 @@ android-native-keyring-store = "2.0.0"
 # plugin loads only with `unsafe` code, so iOS pairs by the typed code in
 # v0.2.0 (section 24).
 tauri-plugin-barcode-scanner = "~2.5.3"
-# The flag `FLAG_SECURE` of the window, through the JNI handle of Tauri
-# (section 12, `src/screen.rs`): the version that `wry` uses.
+# The flag `FLAG_SECURE` of the window and `KeyguardManager.isDeviceSecure()`,
+# through the JNI handle of Tauri (sections 12 and 16.1, `src/screen.rs`): the
+# version that `wry` uses.
 jni = "0.21.1"
 
 # iOS: the data protection Keychain, with "this device only" (section 20.1).
