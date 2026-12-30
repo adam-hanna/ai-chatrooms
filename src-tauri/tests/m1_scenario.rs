@@ -1345,7 +1345,7 @@ const STUBS_UPD_U2: &[&str] = &[];
 const STUBS_UPD_U4: &[&str] = &[];
 
 /// Issue U5: `ProcessManager::end_watchdog`.
-const STUBS_UPD_U5: &[&str] = &["process/manager.rs"];
+const STUBS_UPD_U5: &[&str] = &[];
 
 /// Each file of a non-empty M4, M5 or updater stub list exists and still has a stub,
 /// so that the issue that builds it also empties its list.

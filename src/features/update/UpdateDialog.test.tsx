@@ -34,6 +34,7 @@ const OFFER: UpdateOffer = {
   notes: "**Not bold** and https://example.invalid/not-a-link",
   action: { kind: "install" },
   skipped: false,
+  path: null,
 };
 
 function status(change: Partial<UpdateStatus> = {}): UpdateStatus {
@@ -46,6 +47,7 @@ function status(change: Partial<UpdateStatus> = {}): UpdateStatus {
     phase: { kind: "idle" },
     error: null,
     lastInstall: null,
+    system: "linux",
     ...change,
   };
 }
@@ -153,7 +155,6 @@ describe("the offer", () => {
   test("a place that the app cannot change: Open release page only", async () => {
     const { api } = show(
       status({
-        // `path` is the field of U5 (#579).
         offer: {
           ...OFFER,
           action: { kind: "open_page", reason: "shared_place" },
@@ -198,6 +199,14 @@ describe("after the download", () => {
     await settle(() => fireEvent.click(button("Cancel")));
     expect(api.cancelUpdate).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  test("an agent that starts work while the dialog is open brings Restart when they finish", () => {
+    // The core reads the list of `Confirm` again each 2 s (review of PR #579).
+    const { rerender } = show(status({ phase: { kind: "confirm", working: [] } }));
+    expect(labels()).toEqual(["Restart now", "Later"]);
+    rerender(status({ phase: { kind: "confirm", working: WORKING } }));
+    expect(labels()).toEqual(["Restart when they finish", "Restart now", "Cancel"]);
   });
 
   test("no agent works: Later in focus, and Later closes with no call", async () => {
@@ -267,7 +276,11 @@ describe("after the download", () => {
     const { rerender } = show(status({ phase: { kind: "confirm", working: [] } }));
     rerender(status({ phase: { kind: "installing" } }));
     expect(screen.queryByRole("dialog")).toBeNull();
-    rerender(status({ phase: { kind: "broken", text: "/Applications/Test App.app" } }));
+    rerender(
+      status({
+        phase: { kind: "broken", text: "for the log", previousApp: "/Applications/Test App.app" },
+      }),
+    );
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 });

@@ -35,6 +35,33 @@ pub struct UpdateStatus {
     /// What the last install did, from `update.json` (section 7.4). Shown
     /// until the user closes it.
     pub last_install: Option<InstallResult>,
+    /// The system of this computer, for the lines of section 9.2 that apply
+    /// to one system ("On macOS also ..."). Issue U5: the UI does not guess
+    /// it from the webview.
+    pub system: UpdateSystem,
+}
+
+/// The system of the computer (section 4.1, issue U5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateSystem {
+    Macos,
+    Windows,
+    Linux,
+    Other,
+}
+
+impl UpdateSystem {
+    /// The system that this build runs on.
+    pub fn of_this_computer() -> Self {
+        match std::env::consts::OS {
+            "macos" => Self::Macos,
+            "windows" => Self::Windows,
+            "linux" => Self::Linux,
+            _ => Self::Other,
+        }
+    }
 }
 
 impl UpdateStatus {
@@ -49,6 +76,7 @@ impl UpdateStatus {
             phase: UpdatePhase::Idle,
             error: None,
             last_install: None,
+            system: UpdateSystem::of_this_computer(),
         }
     }
 }
@@ -76,6 +104,12 @@ pub struct UpdateOffer {
     pub action: UpdateAction,
     /// The user chose "Skip this version" for this version.
     pub skipped: bool,
+    /// The place of the app that section 9.2 shows: the `.app` bundle on
+    /// macOS, the file of `$APPIMAGE`, else the program. Only for the
+    /// reasons `no_write_access`, `shared_place` and `app_image_missing`;
+    /// `None` for each other action (issue U5). The status is desktop only
+    /// (section 4.2), so no phone gets the path.
+    pub path: Option<String>,
 }
 
 /// What the app can do with an offer in the place where it runs (section 6).
@@ -131,9 +165,14 @@ pub enum UpdatePhase {
     },
     /// The core stops; no way back.
     Installing,
-    /// The app could not be put back (section 7.2).
+    /// The app could not be put back (section 7.2). `text` is a fixed
+    /// sentence for the log; the UI shows its own text with
+    /// `previous_app`, the path of the earlier app that the plugin names
+    /// (issue U5). The UI does not read a path from `text`.
     Broken {
         text: String,
+        #[serde(rename = "previousApp")]
+        previous_app: Option<String>,
     },
 }
 
@@ -195,6 +234,7 @@ mod tests {
                     reason: OpenPageReason::DebPackage,
                 },
                 skipped: false,
+                path: None,
             }),
             phase: UpdatePhase::Confirm {
                 working: vec![WorkingMember {
@@ -208,6 +248,7 @@ mod tests {
                 to: "0.3.0".into(),
                 text: "no".into(),
             }),
+            system: UpdateSystem::Macos,
             ..UpdateStatus::idle("0.2.0", false, true)
         };
         assert_eq!(
@@ -217,12 +258,22 @@ mod tests {
                 "lastCheck": { "at": 5, "ok": false },
                 "offer": { "version": "0.3.0", "date": null, "notes": "Fixes.",
                     "action": { "kind": "open_page", "reason": "deb_package" },
-                    "skipped": false },
+                    "skipped": false, "path": null },
                 "phase": { "kind": "confirm", "working": [
                     { "room": "billing", "member": "impl", "state": "needs_approval" }] },
                 "error": null,
-                "lastInstall": { "kind": "failed", "from": "0.2.0", "to": "0.3.0", "text": "no" }
+                "lastInstall": { "kind": "failed", "from": "0.2.0", "to": "0.3.0", "text": "no" },
+                "system": "macos"
             })
+        );
+        assert_eq!(
+            serde_json::to_value(UpdatePhase::Broken {
+                text: "the app could not be put back".into(),
+                previous_app: Some("/Applications/old.app".into()),
+            })
+            .unwrap(),
+            json!({ "kind": "broken", "text": "the app could not be put back",
+                "previousApp": "/Applications/old.app" })
         );
         assert_eq!(
             serde_json::to_value(UpdatePhase::Downloading {

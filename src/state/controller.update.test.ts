@@ -29,6 +29,7 @@ const DOWNLOADING: UpdateStatus = {
     notes: null,
     action: { kind: "install" },
     skipped: false,
+    path: null,
   },
   phase: { kind: "downloading", done: 12, total: 90 },
 };
