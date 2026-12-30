@@ -74,7 +74,10 @@ check_log() {
   echo "launch-android: the log has the key of the phone and the link to the mock computer"
 }
 
-adb install -r "$apk"
+# -g grants the runtime permissions at the install. Else the question of
+# Android about notifications (the app asks after the start) covers the
+# app, and the screen tree holds only that question.
+adb install -r -g "$apk"
 adb logcat -c
 adb shell am start -W -n "$package/.MainActivity"
 
