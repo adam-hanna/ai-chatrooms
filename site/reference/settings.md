@@ -59,3 +59,14 @@ The app shows a notification only when its window is not in front, about 10 seco
 ## Data {#data}
 
 The path and the size of the database, the log folder, and **Show in file manager** for each. The button opens the file manager of your system: Finder on macOS, File Explorer on Windows, and the file manager of your desktop on Linux. **Export room…** exports a room: see [Export a room](../guide/templates-export-delete#export).
+
+**Database copies** lists each copy that the app made before a new version changed the database, for example "Before the update to 0.2.1, made Dec 29, 2026 (4.0 MB). Version 0.2.0 opens this copy." **Delete…** asks first, then deletes each copy. With no copy, you cannot go back to the earlier version of the app with a copy. See [The database copy](../install#database-copy).
+
+## Updates {#updates}
+
+- The version of the app.
+- **Check for updates**, on by default. When it is off, the app sends no update request. The text under the switch says what a check sends: see [The update check](./data-and-privacy#update-check).
+- **Check now**, with the time and the result of the last check.
+- The new version, also a version that you skipped, with **Show update**. It opens the dialog of the update.
+
+A build with no public key of the updater shows "Updates are not set up in this build." and sends no request. [Updates](../install#updates) tells what the app does at an update.
