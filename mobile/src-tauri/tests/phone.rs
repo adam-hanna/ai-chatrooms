@@ -1764,14 +1764,14 @@ async fn start_again_drops_each_pending_answer() {
             .any(|call| call.command == "read_messages")
     })
     .await;
-    let again = phone.clone();
-    let started_again = tokio::spawn(async move { again.start_again().await });
+    // "Start again" runs while the read waits at the computer (a send of
+    // the answer before it ran would be a true answer of before).
+    phone.start_again().await.unwrap();
     let _ = release.send(());
     let result = tokio::time::timeout(Duration::from_secs(10), read)
         .await
         .unwrap()
         .unwrap();
-    started_again.await.unwrap().unwrap();
     assert_eq!(result.unwrap_err().kind, STARTED_AGAIN, "a true answer");
 }
 
