@@ -470,11 +470,14 @@ fn event_text(rule: &EventRule) -> &'static str {
 /// - `protocol` and `oldestProtocol`;
 /// - `command.<name>`: can a phone call it, read or change, the proof;
 /// - `event.<name>`: the rule of the event;
-/// - `binding.<file>`: the SHA-256 of each file of `src/bindings/`. The phone
-///   runs its own copy of the UI and of these files, and no list in the code
-///   maps a command to its types, so each file has a line;
-/// - `wire.<key>`: [`aichatrooms_remote::sample::protocol_sample`], the JSON
-///   of each frame variant and each constant of the wire and of pairing.
+/// - `binding.<file>`: the SHA-256 of each `.ts` file of `src/bindings/`.
+///   The phone runs its own copy of the UI and of these files, and no list in
+///   the code maps a command to its types, so each file has a line. Other
+///   files (`RemoteSurface.json`, a `.DS_Store` of the OS) have none;
+/// - `wire.<key>`: [`aichatrooms_remote::sample::protocol_sample`]: the JSON
+///   of each frame variant, the variants of each enum of the wire, each
+///   constant of the wire and of pairing, and the cases of the rules that are
+///   code.
 fn current_snapshot() -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     out.insert("protocol".to_owned(), PROTOCOL.to_string());
@@ -490,7 +493,7 @@ fn current_snapshot() -> BTreeMap<String, String> {
     for entry in fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        if name == SURFACE_DATA_FILE || !path.is_file() {
+        if name == SURFACE_DATA_FILE || !name.ends_with(".ts") || !path.is_file() {
             continue;
         }
         let hash: String = Sha256::digest(fs::read(&path).unwrap())
@@ -556,7 +559,75 @@ struct Difference {
     breaks: Option<&'static str>,
 }
 
-fn difference(key: &str, old: Option<&String>, new: Option<&String>) -> Difference {
+/// `true` when the JSON of `sample` has the field at the path `a.b`.
+fn has_path(sample: &str, path: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(sample) else {
+        return false;
+    };
+    let pointer: String = path.split('.').map(|part| format!("/{part}")).collect();
+    value.pointer(&pointer).is_some()
+}
+
+/// The fields of a `nullable.*` line.
+fn field_set(line: Option<&String>) -> BTreeSet<&str> {
+    line.map(String::as_str)
+        .unwrap_or("-")
+        .split(',')
+        .filter(|field| *field != "-")
+        .collect()
+}
+
+/// A `wire.nullable.<Kind>[.<variant>]` line. A field that joins the set and
+/// that an old sample of the variant has breaks an old reader, which requires
+/// it. A new field may join it. A field that leaves the set breaks an old
+/// writer, which can send `null`.
+fn nullable_breaks(
+    key: &str,
+    old: Option<&String>,
+    new: Option<&String>,
+    old_file: &BTreeMap<String, String>,
+) -> Option<&'static str> {
+    let (Some(_), Some(_)) = (old, new) else {
+        return old.map(|_| "an old writer still sends this frame");
+    };
+    let (old_set, new_set) = (field_set(old), field_set(new));
+    if !old_set.is_subset(&new_set) {
+        return Some("an old writer can send null for this field");
+    }
+    let base = key.trim_start_matches("wire.nullable.");
+    let frame = format!("wire.frame.{base}");
+    let old_samples: Vec<&String> = old_file
+        .iter()
+        .filter(|(sample, _)| sample.as_str() == frame || sample.starts_with(&format!("{frame}.")))
+        .map(|(_, json)| json)
+        .collect();
+    let joined_old_field = new_set
+        .difference(&old_set)
+        .any(|field| old_samples.iter().any(|json| has_path(json, field)));
+    joined_old_field.then_some("an old reader requires this field, and a new writer can send null")
+}
+
+/// A `wire.close.code.<number>` line: only the number is on the wire. A new
+/// number is compatible: a phone treats a code that it does not know as a
+/// normal close (section 7.3). A removed number breaks, because the rule is
+/// "never renumber, never use a number again". A new name of the same code
+/// is compatible; a change of `tries_again` is not.
+fn close_code_breaks(old: Option<&String>, new: Option<&String>) -> Option<&'static str> {
+    let behaviour = |line: &String| line.split_once(' ').map(|(_, rest)| rest.to_owned());
+    match (old, new) {
+        (None, Some(_)) => None,
+        (Some(old), Some(new)) if behaviour(old) == behaviour(new) => None,
+        (Some(_), Some(_)) => Some("an old phone acts on this close code in another way"),
+        _ => Some("a close code is never removed or used again"),
+    }
+}
+
+fn difference(
+    key: &str,
+    old: Option<&String>,
+    new: Option<&String>,
+    old_file: &BTreeMap<String, String>,
+) -> Difference {
     let line = match (old, new) {
         (Some(_), None) => format!("{key}: removed"),
         (None, Some(new)) => format!("{key}: added ({new})"),
@@ -575,20 +646,55 @@ fn difference(key: &str, old: Option<&String>, new: Option<&String>) -> Differen
             (Some(_), None) => Some("an old phone calls or gets it"),
             _ => Some("an old phone keeps the old rule (no request ID, or no proof)"),
         }
-    } else if key.starts_with("wire.frame.") {
+    } else if key == "wire.variants.CloseCode" {
+        // The wire carries the number: the `wire.close.code.*` lines decide.
+        None
+    } else if key.starts_with("wire.close.code.") {
+        close_code_breaks(old, new)
+    } else if key.starts_with("wire.close.") && key != "wire.close.stoppingForUpdate" {
+        // A line of a close code by its name (issue 0.1): the name is not on
+        // the wire.
+        None
+    } else if key.starts_with("wire.nullable.") {
+        nullable_breaks(key, old, new, old_file)
+    } else if key.starts_with("wire.variants.") {
         match (old, new) {
-            (None, Some(_)) => Some("an old reader closes on a frame type that it does not know"),
+            (None, Some(_)) => None,
+            _ => {
+                Some("an old reader does not know a new name, or an old writer sends a removed one")
+            }
+        }
+    } else if let Some(frame) = key.strip_prefix("wire.frame.") {
+        // A new sample is compatible: a new variant also changes its
+        // `wire.variants.*` line, and that line breaks.
+        let kind = frame.split('.').next().unwrap_or_default();
+        match (old, new) {
+            (None, Some(_)) => None,
             (Some(old), Some(new)) => {
                 let parsed = (
                     serde_json::from_str::<Value>(old),
                     serde_json::from_str::<Value>(new),
                 );
-                match parsed {
-                    (Ok(old), Ok(new)) if json_part_of(&old, &new) => None,
-                    _ => Some("a field was removed, renamed or changed"),
+                if aichatrooms_remote::sample::decode_frame(kind, old).is_err() {
+                    Some(
+                        "this build does not read the frame of an old writer (a new field with no \
+                         #[serde(default)], a changed type, or a renamed or removed variant)",
+                    )
+                } else {
+                    match parsed {
+                        (Ok(old), Ok(new)) if json_part_of(&old, &new) => None,
+                        _ => Some("a field was removed, renamed or changed"),
+                    }
                 }
             }
             _ => Some("an old reader still sends or expects it"),
+        }
+    } else if key.starts_with("wire.when.") {
+        // A rule that asks for a proof in fewer cases is compatible. A
+        // command that is gone or no longer `when` changes its own line.
+        match (old.map(String::as_str), new.map(String::as_str)) {
+            (Some("none"), Some("proof")) => Some("an old phone sends no proof in this case"),
+            _ => None,
         }
     } else if key.starts_with("wire.") {
         match (old, new) {
@@ -605,7 +711,7 @@ fn differences(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -
     let keys: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
     keys.into_iter()
         .filter(|key| old.get(*key) != new.get(*key))
-        .map(|key| difference(key, old.get(key), new.get(key)))
+        .map(|key| difference(key, old.get(key), new.get(key), old))
         .collect()
 }
 
@@ -728,15 +834,15 @@ fn the_snapshot_rules_find_each_breaking_change() {
         [false]
     );
     assert_eq!(breaks(&[("event.e", "forward")], &[]), [true]);
-    // A frame: a new field is compatible, a renamed field and a new variant
-    // are not.
-    let welcome = r#"{"appVersion":"0.2.0","type":"welcome"}"#;
+    // A frame: a new field with a default is compatible, a renamed field is
+    // not, and a new sample alone is compatible.
+    let welcome = r#"{"appVersion":"0.2.0","bootId":"b","computerName":"Desk","protocol":1,"type":"welcome"}"#;
     assert_eq!(
         breaks(
             &[("wire.frame.FromComputer.welcome", welcome)],
             &[(
                 "wire.frame.FromComputer.welcome",
-                r#"{"appVersion":"0.2.0","extra":1,"type":"welcome"}"#
+                r#"{"appVersion":"0.2.0","bootId":"b","computerName":"Desk","extra":1,"protocol":1,"type":"welcome"}"#
             )]
         ),
         [false]
@@ -746,13 +852,144 @@ fn the_snapshot_rules_find_each_breaking_change() {
             &[("wire.frame.FromComputer.welcome", welcome)],
             &[(
                 "wire.frame.FromComputer.welcome",
-                r#"{"app_version":"0.2.0","type":"welcome"}"#
+                r#"{"app_version":"0.2.0","bootId":"b","computerName":"Desk","protocol":1,"type":"welcome"}"#
             )]
         ),
         [true]
     );
     assert_eq!(
-        breaks(&[], &[("wire.frame.FromComputer.new", welcome)]),
+        breaks(&[], &[("wire.frame.FromComputer.welcome.other", welcome)]),
+        [false]
+    );
+    assert_eq!(
+        breaks(&[("wire.frame.FromComputer.welcome.other", welcome)], &[]),
+        [true]
+    );
+    // A new required field: the old sample is a part of the new one, but this
+    // build does not read it.
+    assert_eq!(
+        breaks(
+            &[(
+                "wire.frame.FromPhone.hello",
+                r#"{"protocol":1,"type":"hello"}"#
+            )],
+            &[(
+                "wire.frame.FromPhone.hello",
+                r#"{"appVersion":"0.2.0","protocol":1,"type":"hello"}"#
+            )]
+        ),
+        [true]
+    );
+    // A new, removed or renamed variant breaks; a new enum does not.
+    assert_eq!(
+        breaks(
+            &[("wire.variants.UpdateSide", "computer,phone")],
+            &[("wire.variants.UpdateSide", "desktop,phone")]
+        ),
+        [true]
+    );
+    assert_eq!(
+        breaks(
+            &[("wire.variants.FromComputer", "unpaired,welcome")],
+            &[("wire.variants.FromComputer", "ping,unpaired,welcome")]
+        ),
+        [true]
+    );
+    assert_eq!(breaks(&[], &[("wire.variants.New", "a")]), [false]);
+    // A required field that becomes optional breaks; a new optional field
+    // does not; a field that leaves the set breaks.
+    let interest = r#"{"front":true,"room":"r","type":"interest"}"#;
+    assert_eq!(
+        breaks(
+            &[
+                ("wire.frame.FromPhone.interest", interest),
+                ("wire.nullable.FromPhone.interest", "-"),
+            ],
+            &[
+                ("wire.frame.FromPhone.interest", interest),
+                ("wire.nullable.FromPhone.interest", "room"),
+            ]
+        ),
+        [true]
+    );
+    assert_eq!(
+        breaks(
+            &[
+                ("wire.frame.FromPhone.interest", interest),
+                ("wire.nullable.FromPhone.interest", "room"),
+            ],
+            &[
+                ("wire.frame.FromPhone.interest", interest),
+                ("wire.nullable.FromPhone.interest", "room,tab"),
+            ]
+        ),
+        [false]
+    );
+    assert_eq!(
+        breaks(
+            &[("wire.nullable.FromPhone.interest", "room")],
+            &[("wire.nullable.FromPhone.interest", "-")]
+        ),
+        [true]
+    );
+    assert_eq!(
+        breaks(&[], &[("wire.nullable.FromPhone.new", "-")]),
+        [false]
+    );
+    // A close code: only the number is on the wire.
+    assert_eq!(
+        breaks(&[], &[("wire.close.code.7", "busy tries_again=false")]),
+        [false]
+    );
+    assert_eq!(
+        breaks(
+            &[("wire.close.code.6", "badFrame tries_again=false")],
+            &[("wire.close.code.6", "wrongFrame tries_again=false")]
+        ),
+        [false]
+    );
+    assert_eq!(
+        breaks(
+            &[("wire.close.code.6", "badFrame tries_again=false")],
+            &[("wire.close.code.6", "badFrame tries_again=true")]
+        ),
+        [true]
+    );
+    assert_eq!(
+        breaks(&[("wire.close.code.6", "badFrame tries_again=false")], &[]),
+        [true]
+    );
+    assert_eq!(
+        breaks(
+            &[("wire.variants.CloseCode", "a,b")],
+            &[("wire.variants.CloseCode", "a,b,c")]
+        ),
+        [false]
+    );
+    assert_eq!(
+        breaks(&[("wire.close.badFrame", "6 tries_again=false")], &[]),
+        [false]
+    );
+    // A rule of a proof that asks in more cases breaks; in fewer, it does not.
+    assert_eq!(
+        breaks(
+            &[("wire.when.x.safe", "none")],
+            &[("wire.when.x.safe", "proof")]
+        ),
+        [true]
+    );
+    assert_eq!(
+        breaks(
+            &[("wire.when.x.empty", "proof")],
+            &[("wire.when.x.empty", "none")]
+        ),
+        [false]
+    );
+    assert_eq!(
+        breaks(
+            &[("wire.version.sideFor.2", "none")],
+            &[("wire.version.sideFor.2", "\"phone\"")]
+        ),
         [true]
     );
     // A changed constant breaks.

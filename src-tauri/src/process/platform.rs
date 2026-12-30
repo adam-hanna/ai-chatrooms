@@ -74,8 +74,17 @@ impl ProcessFacts {
 /// shell, git, a CLI): the environment of the app, with no change that the
 /// package of the app made ([`package_env_changes`]).
 pub fn environment_for_programs() -> BTreeMap<OsString, OsString> {
-    let mut vars: BTreeMap<_, _> = std::env::vars_os().collect();
-    for (name, value) in own_package_env_changes() {
+    environment_with_changes(std::env::vars_os().collect(), own_package_env_changes())
+}
+
+/// `vars` with the `changes` of [`package_env_changes`]: `None` removes a
+/// variable. [`environment_for_programs`] applies the changes of this process
+/// to its environment; the tests apply them to an environment of their own.
+pub fn environment_with_changes(
+    mut vars: BTreeMap<OsString, OsString>,
+    changes: Vec<(OsString, Option<OsString>)>,
+) -> BTreeMap<OsString, OsString> {
+    for (name, value) in changes {
         match value {
             Some(value) => vars.insert(name, value),
             None => vars.remove(&name),

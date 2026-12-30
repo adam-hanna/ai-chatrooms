@@ -39,6 +39,14 @@
 // - The tails together hold at most `LIVE_LIMIT` characters. Above it, the
 //   oldest live text leaves the view, and `skipped` counts it, so that the view
 //   says it in words. The stored row shows the whole text.
+// - #515: an activity with `lost` stands for activities that the core dropped
+//   (a full lane). It has the kind and the turn of the last one, and no text.
+//   The tail where the text is missing gets `gap`, so that the view says it in
+//   words: the open tail of its kind, else a new empty tail of its kind (and
+//   the open tail of the other kind that this seals); for another kind, the
+//   last tail of the turn. The controller asks for the open
+//   part again, and the `whole` activity takes the place of the tail and of
+//   its gap. A tail that a read clears takes its gap with it.
 //
 // #459, issue 5 (d): the marks. The view keeps the room events of its
 // member that change its session or its turn (`MARK_KINDS`) and shows each
@@ -217,6 +225,8 @@ export type LiveTail = {
   sealedAt: number | null;
   /** The count of the first characters that left the view (`LIVE_LIMIT`). */
   skipped: number;
+  /** #515: activities of this part were lost: text can be missing in it. */
+  gap: boolean;
 };
 
 const NO_TAILS: readonly LiveTail[] = [];
@@ -470,7 +480,9 @@ function tailsAfter(state: HistoryState, merged: Merged, seq: number): readonly 
     return !rows.some((event) => {
       const part = partOf(event);
       if (part?.kind !== tail.kind) return false;
-      return part.text.includes(tail.text) || (event === last && seq === state.activitySeq);
+      // #515: an empty tail (a lost start) is in each row of its kind.
+      const holds = tail.text.length > 0 && part.text.includes(tail.text);
+      return holds || (event === last && seq === state.activitySeq);
     });
   });
   return tails.length === state.liveTails.length ? state.liveTails : tails;
@@ -548,12 +560,62 @@ function afterPart(state: HistoryState, kind: PartKind, event: ActivityEvent): H
   }
   tails =
     open === undefined
-      ? [...tails, { turnId, kind, text, sealedAt: null, skipped: cut }]
+      ? [...tails, { turnId, kind, text, sealedAt: null, skipped: cut, gap: false }]
       : [
           ...tails.slice(0, -1),
-          whole ? { ...open, text, skipped: cut } : { ...open, text: open.text + text },
+          whole ? { ...open, text, skipped: cut, gap: false } : { ...open, text: open.text + text },
         ];
   return { ...state, activitySeq, storedPart, liveTails: boundTails(tails) };
+}
+
+/** The state after the activity `event` of the member. */
+function afterActivity(state: HistoryState, event: ActivityEvent): HistoryState {
+  if (event.kind === "text" || event.kind === "thinking") {
+    return afterPart(state, event.kind, event);
+  }
+  // The part before this activity is in the store.
+  const activitySeq = state.activitySeq + 1;
+  const liveTails =
+    event.kind === "turn_started"
+      ? NO_TAILS
+      : sealTails(state.liveTails, event.turnId, activitySeq);
+  return { ...state, activitySeq, liveTails, storedPart: null };
+}
+
+/**
+ * #515: the core dropped activities of the member before `event` (`lost`):
+ * the tail where their text belongs gets `gap` (the rules at the top of this
+ * file). A part that a stored row has needs no gap.
+ */
+function markGap(state: HistoryState, event: ActivityEvent): HistoryState {
+  const { turnId, kind } = event;
+  if (turnId === null) return state;
+  const turn = state.turns.find((item) => item.id === turnId);
+  if (turn !== undefined && turn.endedAt !== null) return state;
+  const tails = [...state.liveTails];
+  let at = tails.length - 1;
+  while (at >= 0 && tails[at]?.turnId !== turnId) at -= 1;
+  if (kind === "text" || kind === "thinking") {
+    const open = tails[at];
+    if (open === undefined || open.sealedAt !== null || open.kind !== kind) {
+      if (state.storedPart?.turnId === turnId && state.storedPart.kind === kind) return state;
+      // The start of a part was lost: the part shows with its words.
+      const closes = open?.sealedAt === null;
+      const activitySeq = closes ? state.activitySeq + 1 : state.activitySeq;
+      const sealed = [...sealTails(tails, turnId, activitySeq)];
+      // The lost activities can hold the end of the part that this seals.
+      const last = sealed.at(-1);
+      if (closes && sealed.length === tails.length && last !== undefined) {
+        sealed[sealed.length - 1] = { ...last, gap: true };
+      }
+      const fresh: LiveTail = { turnId, kind, text: "", sealedAt: null, skipped: 0, gap: true };
+      return { ...state, activitySeq, storedPart: null, liveTails: [...sealed, fresh] };
+    }
+  }
+  const tail = tails[at];
+  if (tail === undefined || tail.gap) return state;
+  tails[at] = { ...tail, gap: true };
+  return { ...state, liveTails: tails };
 }
 
 export function reduceHistory(state: HistoryState, action: HistoryAction): HistoryState {
@@ -596,16 +658,8 @@ export function reduceHistory(state: HistoryState, action: HistoryAction): Histo
     case "activity": {
       const event = action.activity;
       if (event.memberId !== state.memberId) return state;
-      if (event.kind === "text" || event.kind === "thinking") {
-        return afterPart(state, event.kind, event);
-      }
-      // The part before this activity is in the store.
-      const activitySeq = state.activitySeq + 1;
-      const liveTails =
-        event.kind === "turn_started"
-          ? NO_TAILS
-          : sealTails(state.liveTails, event.turnId, activitySeq);
-      return { ...state, activitySeq, liveTails, storedPart: null };
+      const next = afterActivity(state, event);
+      return (event.lost ?? 0) > 0 ? markGap(next, event) : next;
     }
     case "follow":
       if (state.follow === action.follow && (!action.follow || state.unseen === 0)) return state;

@@ -135,6 +135,9 @@ pub struct ClaimFacts {
     /// counts for the budget, as each turn that runs. `None` in a room with
     /// no moderator (a room of an earlier version).
     pub moderator: Option<MemberId>,
+    /// The updater (`docs/design-updater.md`, section 7.1): the hold on new
+    /// work is on. The flag of the hub, in memory only.
+    pub update_hold: bool,
 }
 
 /// What the claim gate decides.
@@ -148,15 +151,22 @@ pub enum ClaimGate {
     PauseRoom,
 }
 
-/// The gate of a claim: the room state, the budget, the turn rate and the
-/// concurrency, in this order (`docs/design-m2.md`, section 5.5).
+/// The gate of a claim: a closed room, the hold on new work, the room state,
+/// the budget, the turn rate and the concurrency, in this order
+/// (`docs/design-m2.md`, section 5.5; `docs/design-updater.md`, section 7.1).
 ///
 /// - A member with no `pending` delivery gives `Open` (the claim takes
 ///   nothing): a guardrail holds deliveries (PRD 8.1, `held`), and the state
 ///   `held` or the room event of a hold must not come for a member with
 ///   nothing to deliver.
 /// - A `closed` room gives `Open`: the store claims nothing there, so the
-///   claim answers `Nothing`. A `paused` room gives `Held(RoomPaused)`.
+///   claim answers `Nothing`, also during the hold on new work.
+/// - The hold on new work (`update_hold`) gives `Held(AppUpdate)` with no
+///   time, for each member, also the moderator, in a running and in a paused
+///   room. It comes before the other rules, so the hold never pauses a room
+///   for its budget and adds no room event. The member waits for the wake of
+///   the hub at "off".
+/// - A `paused` room gives `Held(RoomPaused)`.
 /// - The budget: `turns_used` counts each delivery turn that started. When
 ///   it reached the budget, the claim pauses the room. While the turns that
 ///   run can still reach it, the claim waits for a slot (`RoomBusy`), so that
@@ -188,10 +198,14 @@ pub fn claim_gate(
     if facts.pending == 0 {
         return ClaimGate::Open;
     }
-    match facts.room_state {
-        RoomState::Running => {}
-        RoomState::Closed => return ClaimGate::Open,
-        RoomState::Paused => return ClaimGate::Hold(hold(HoldReason::RoomPaused, None)),
+    if facts.room_state == RoomState::Closed {
+        return ClaimGate::Open;
+    }
+    if facts.update_hold {
+        return ClaimGate::Hold(hold(HoldReason::AppUpdate, None));
+    }
+    if facts.room_state == RoomState::Paused {
+        return ClaimGate::Hold(hold(HoldReason::RoomPaused, None));
     }
     let running = u32::try_from(facts.slots_taken.len()).unwrap_or(u32::MAX);
     if let Some(budget) = settings.turn_budget {
@@ -315,6 +329,7 @@ mod tests {
             pending,
             is_moderator: false,
             moderator: None,
+            update_hold: false,
         }
     }
 
@@ -711,6 +726,64 @@ mod tests {
             ..moderator_facts(0)
         };
         assert_eq!(gate(&nothing, &budget), ClaimGate::Open);
+    }
+
+    // ----- The updater (`docs/design-updater.md`, section 7.1) -----
+
+    /// The hold on new work is the first rule after "no pending delivery":
+    /// it holds each member, also the moderator, in each room state, before
+    /// the budget pause and before each limit, and with no time.
+    #[test]
+    fn the_hold_on_new_work_holds_each_member_with_a_pending_delivery() {
+        let tight = RoomSettings {
+            turn_budget: Some(3),
+            turns_per_agent_per_hour: Some(1),
+            concurrent_turns: Some(1),
+            ..RoomSettings::default()
+        };
+        let app_update = held(HoldReason::AppUpdate, None);
+        let base = [facts(2), moderator_facts(2)];
+        for start in base {
+            // A closed room claims nothing, also during the hold.
+            let closed = ClaimFacts {
+                room_state: RoomState::Closed,
+                update_hold: true,
+                ..start.clone()
+            };
+            assert_eq!(gate(&closed, &tight), ClaimGate::Open);
+            for room_state in [RoomState::Running, RoomState::Paused] {
+                let f = ClaimFacts {
+                    room_state,
+                    update_hold: true,
+                    ..start.clone()
+                };
+                assert_eq!(gate(&f, &tight), app_update, "{room_state:?}");
+                // A used budget does not pause the room during the hold.
+                let used = ClaimFacts {
+                    turns_used: 3,
+                    ..f.clone()
+                };
+                assert_eq!(gate(&used, &tight), app_update, "{room_state:?}");
+                // A turn rate and a busy room do not hold it for their own
+                // reason.
+                let limits = ClaimFacts {
+                    member_turn_starts: vec![NOW - MINUTE],
+                    slots_taken: vec![id("other")],
+                    ..f.clone()
+                };
+                assert_eq!(gate(&limits, &tight), app_update, "{room_state:?}");
+                // Nothing pending: the claim takes nothing, and nobody shows
+                // the hold.
+                let nothing = ClaimFacts { pending: 0, ..f };
+                assert_eq!(gate(&nothing, &tight), ClaimGate::Open, "{room_state:?}");
+            }
+        }
+        // With no hold the same facts give the old rules.
+        let used = ClaimFacts {
+            turns_used: 3,
+            ..facts(2)
+        };
+        assert_eq!(gate(&used, &tight), ClaimGate::PauseRoom);
     }
 
     // ----- Issue #447: a limit with no value is no limit -----
