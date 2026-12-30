@@ -277,14 +277,15 @@ export function npmPackagesOf(projectRoot) {
 
 /**
  * The files of other projects in the source of the app, from the entries of
- * scripts/notices/vendored.json. Each entry has `name`, `version`, `license`,
- * `source` (the copied file in the repository), `origin` (where it comes
- * from) and `notice` (the file in the repository with the licence notice).
+ * scripts/notices/vendored.json. Each entry has `name`, `license`, `source`
+ * (the file of the repository with the code), `origin` (where the code comes
+ * from), `notice` (the file of the repository with the licence notice) and
+ * `use` (how the source file uses the code), and can have a `version`.
  */
 export function vendoredOf(projectRoot, entries) {
   return entries
     .map((entry) => {
-      for (const key of ["name", "version", "license", "source", "origin", "notice"]) {
+      for (const key of ["name", "license", "source", "origin", "notice", "use"]) {
         if (typeof entry[key] !== "string" || entry[key] === "") {
           throw new NoticesError(`an entry of vendored.json has no ${key}`);
         }
@@ -301,9 +302,10 @@ export function vendoredOf(projectRoot, entries) {
       return {
         kind: "vendored",
         name: entry.name,
-        version: entry.version,
+        version: entry.version ?? "",
         license: entry.license,
         source: entry.source,
+        use: entry.use,
         origin: entry.origin,
         files: [{ name: entry.notice, text: cleanText(readFileSync(noticePath, "utf8")) }],
         authors: [],
@@ -417,7 +419,7 @@ export function renderNotices({ product, version, target, entries }) {
         const id = ids.get(text);
         if (!entry.textIds.includes(id)) {
           entry.textIds.push(id);
-          users[id - 1].push(`${section.what} ${entry.name} ${entry.version}`);
+          users[id - 1].push(`${section.what} ${entry.name} ${entry.version}`.trim());
         }
       }
     }
@@ -439,9 +441,10 @@ export function renderNotices({ product, version, target, entries }) {
   for (const section of sections) {
     out.push("", `== ${section.title} ==`);
     for (const entry of section.entries) {
-      out.push("", `${entry.name} ${entry.version}`, `  Licence: ${entry.expression}`);
+      out.push("", `${entry.name} ${entry.version}`.trim(), `  Licence: ${entry.expression}`);
       if (entry.source !== undefined) {
         out.push(`  File: ${entry.source}`, `  From: ${entry.origin}`);
+        out.push(wrap("  Use:", entry.use.split(" "), "       "));
       }
       if (entry.authorsNote !== undefined) {
         out.push(wrap("  Note:", entry.authorsNote.split(" "), "        "));

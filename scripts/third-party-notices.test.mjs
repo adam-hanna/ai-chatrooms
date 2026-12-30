@@ -181,6 +181,7 @@ describe("the packages", () => {
       source: "src/qr.ts",
       origin: "https://example.com/qr-lib",
       notice: "notices/qr.txt",
+      use: "The encoder follows this library.",
     };
     const [file] = vendoredOf(tree, [entry]);
     expect(file.files[0].text).toBe("Copyright (c) QR author\n\nMIT text");
@@ -191,6 +192,9 @@ describe("the packages", () => {
       /notice file notices\/gone.txt/,
     );
     expect(() => vendoredOf(tree, [{ ...entry, origin: "" }])).toThrow(/has no origin/);
+    expect(() => vendoredOf(tree, [{ ...entry, use: undefined }])).toThrow(/has no use/);
+    // A file that follows a library has no version of it.
+    expect(vendoredOf(tree, [{ ...entry, version: undefined }])[0].version).toBe("");
   });
 });
 
@@ -293,11 +297,11 @@ describe("the text", () => {
     const vendored = vendoredOf(tree, [
       {
         name: "qr-lib",
-        version: "1.0.0",
         license: "MIT",
         source: "src/qr.ts",
         origin: "https://example.com/qr-lib",
         notice: "notices/qr.txt",
+        use: "The encoder follows this library.",
       },
     ]);
     const packages = [...crates, ...npmPackagesOf(tree), ...vendored];
@@ -317,7 +321,9 @@ describe("the text", () => {
     // The three packages with the MIT file share text 1.
     expect(text.split("Permission is hereby granted.").length - 1).toBe(1);
     expect(text).toContain("Used by: crate a-crate 0.1.0, crate b-crate 1.0.0, npm ui 5.0.0\n");
-    expect(text).toContain("  File: src/qr.ts\n  From: https://example.com/qr-lib\n");
+    expect(text).toContain(
+      "\nqr-lib\n  Licence: MIT\n  File: src/qr.ts\n  From: https://example.com/qr-lib\n  Use: The encoder follows this library.\n",
+    );
     expect(text).toContain("QR notice");
     expect(text).toContain("The standard Apache text.");
     expect(text).toContain("Authors from its package data: Carol.");
@@ -379,5 +385,19 @@ describe("the data of the repository", () => {
   test("each vendored entry names a file of the repository", () => {
     const vendored = JSON.parse(readFileSync(join(data, "vendored.json"), "utf8"));
     expect(() => vendoredOf(root, vendored.files)).not.toThrow();
+  });
+
+  test("the notice of the QR encoder is the notice in the comment of qr.ts", () => {
+    const vendored = JSON.parse(readFileSync(join(data, "vendored.json"), "utf8"));
+    const qr = vendoredOf(root, vendored.files).find(
+      (f) => f.source === "src/features/remote/qr.ts",
+    );
+    expect(qr?.license).toBe("MIT");
+    const comment = readFileSync(join(root, qr.source), "utf8")
+      .split("\n")
+      .filter((line) => line.startsWith("//"))
+      .map((line) => line.replace(/^\/\/ ?/, ""))
+      .join("\n");
+    expect(comment).toContain(qr.files[0].text);
   });
 });

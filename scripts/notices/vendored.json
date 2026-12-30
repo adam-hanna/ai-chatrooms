@@ -1,1 +1,12 @@
-{ "files": [] }
+{
+  "files": [
+    {
+      "name": "QR Code generator library of Project Nayuki",
+      "license": "MIT",
+      "source": "src/features/remote/qr.ts",
+      "origin": "https://www.nayuki.io/page/qr-code-generator-library",
+      "notice": "scripts/notices/vendored/qr-code-generator.txt",
+      "use": "The QR encoder of the pairing follows the structure and several formulas of this library."
+    }
+  ]
+}
