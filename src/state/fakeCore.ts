@@ -28,6 +28,7 @@ import type { NewMember } from "../bindings/NewMember";
 import type { NewModerator } from "../bindings/NewModerator";
 import type { NewRoom } from "../bindings/NewRoom";
 import type { NotificationSettings } from "../bindings/NotificationSettings";
+import type { PermissionPreset } from "../bindings/PermissionPreset";
 import type { PostReceipt } from "../bindings/PostReceipt";
 import type { ProviderSettings } from "../bindings/ProviderSettings";
 import type { ProviderStatus } from "../bindings/ProviderStatus";
@@ -112,12 +113,12 @@ type Calls = {
   restartMember: [memberId: string];
   stopTurn: [memberId: string];
   startFresh: [memberId: string];
-  editMember: [memberId: string, settings: AgentSettings];
+  editMember: [memberId: string, settings: AgentSettings, expectedPreset: PermissionPreset];
   getMemberSettings: [memberId: string];
   listSessions: [roomId: string, provider: string];
   describeSession: [provider: string, sessionId: string];
   getAgentDefaults: [];
-  setAgentDefaults: [defaults: AgentDefaults];
+  setAgentDefaults: [defaults: AgentDefaults, expectedPreset: PermissionPreset];
   chooseCliPath: [provider: string];
   clearCliPath: [provider: string];
   getProviderSettings: [];
@@ -337,12 +338,14 @@ export class FakeCore {
     restartMember: (memberId) => this.call("restartMember", memberId),
     stopTurn: (memberId) => this.call("stopTurn", memberId),
     startFresh: (memberId) => this.call("startFresh", memberId),
-    editMember: (memberId, settings) => this.call("editMember", memberId, settings),
+    editMember: (memberId, settings, expectedPreset) =>
+      this.call("editMember", memberId, settings, expectedPreset),
     getMemberSettings: (memberId) => this.call("getMemberSettings", memberId),
     listSessions: (roomId, provider) => this.call("listSessions", roomId, provider),
     describeSession: (provider, sessionId) => this.call("describeSession", provider, sessionId),
     getAgentDefaults: () => this.call("getAgentDefaults"),
-    setAgentDefaults: (defaults) => this.call("setAgentDefaults", defaults),
+    setAgentDefaults: (defaults, expectedPreset) =>
+      this.call("setAgentDefaults", defaults, expectedPreset),
     chooseCliPath: (provider) => this.call("chooseCliPath", provider),
     clearCliPath: (provider) => this.call("clearCliPath", provider),
     getProviderSettings: () => this.call("getProviderSettings"),

@@ -98,14 +98,122 @@ fn is_acl_rejection(name: &str, error: &Value) -> bool {
     })
 }
 
+/// The update service of the test app (`docs/design-updater.md`, section
+/// 4): a build that is not configured, a source that counts its calls (each
+/// test expects none), a life that stops and starts nothing, and an opener
+/// that only keeps the URL. No test sends a request or opens a browser.
+mod update_stand_ins {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use ai_chatrooms::clock::SystemClock;
+    use ai_chatrooms::events;
+    use ai_chatrooms::state::UpdateHold;
+    use ai_chatrooms::update::{
+        AppLife, NoRemoteAccess, OpenPageReason, OpenUrl, Package, PlaceFacts, ProgressFn, Release,
+        ServiceParts, StopError, Timing, UpdateAction, UpdateError, UpdateService, UpdateSource,
+    };
+    use tauri::test::MockRuntime;
+    use tauri::{AppHandle, Manager};
+
+    /// The calls of the source and the opened URLs. Tauri state of the test
+    /// app.
+    #[derive(Debug, Clone, Default)]
+    pub(super) struct Calls {
+        pub(super) source: Arc<AtomicUsize>,
+        pub(super) opened: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl Calls {
+        pub(super) fn source_calls(&self) -> usize {
+            self.source.load(Ordering::SeqCst)
+        }
+
+        pub(super) fn opened(&self) -> Vec<String> {
+            self.opened.lock().unwrap().clone()
+        }
+    }
+
+    struct CountingSource(Arc<AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl UpdateSource for CountingSource {
+        async fn check(&self) -> Result<Option<Release>, UpdateError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(UpdateError::NotConfigured)
+        }
+
+        async fn download(&self, _: &Release, _: ProgressFn) -> Result<Package, UpdateError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(UpdateError::NotConfigured)
+        }
+
+        fn install(&self, _: &Release, _: Package) -> Result<(), UpdateError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(UpdateError::NotConfigured)
+        }
+    }
+
+    struct NoLife;
+
+    #[async_trait::async_trait]
+    impl AppLife for NoLife {
+        async fn stop_core(&self) -> Result<(), StopError> {
+            Err(StopError::Other("a test stops no core".to_owned()))
+        }
+
+        fn restart(&self) {}
+    }
+
+    struct KeepUrl(Arc<Mutex<Vec<String>>>);
+
+    impl OpenUrl for KeepUrl {
+        fn open(&self, url: &str) -> Result<(), String> {
+            self.0.lock().unwrap().push(url.to_owned());
+            Ok(())
+        }
+    }
+
+    /// Manages the service, the hold and the calls, as `lib.rs` manages the
+    /// real ones.
+    pub(super) fn manage(app: &AppHandle<MockRuntime>) {
+        let calls = Calls::default();
+        let hold = app.state::<UpdateHold>().inner().clone();
+        let emit_app = app.clone();
+        let service = UpdateService::new(ServiceParts {
+            current_version: app.package_info().version.to_string(),
+            configured: false,
+            source: Arc::new(CountingSource(Arc::clone(&calls.source))),
+            life: Arc::new(NoLife),
+            remote: Arc::new(NoRemoteAccess),
+            place: Arc::new(|| {
+                PlaceFacts::of(UpdateAction::OpenPage {
+                    reason: OpenPageReason::UnknownPackage,
+                })
+            }),
+            opener: Arc::new(KeepUrl(Arc::clone(&calls.opened))),
+            hold,
+            clock: Arc::new(SystemClock),
+            emit: Arc::new(move |status| {
+                let _ = events::emit_update_changed(&emit_app, status);
+            }),
+            timing: Timing::default(),
+            update_now: false,
+        });
+        app.manage(service);
+        app.manage(calls);
+    }
+}
+
 fn app_with<F>(handler: F) -> App<MockRuntime>
 where
     F: Fn(Invoke<MockRuntime>) -> bool + Send + Sync + 'static,
 {
-    mock_builder()
+    let app = mock_builder()
         .manage(CoreState::new())
         // The state of the app that `lib.rs` also manages: the hold of the
-        // updater (`docs/design-updater.md`, section 7.1), which commands read.
+        // updater (`docs/design-updater.md`, section 7.1), which commands
+        // read, and the update service (section 4), with stand-ins.
         .manage(UpdateHold::default())
         // Phone issue 0.2: the handle of remote access, as in `lib.rs`.
         .manage(ai_chatrooms::remote::RemoteAccess::default())
@@ -113,7 +221,10 @@ where
         // `test = true` stops a second copy of the macOS Info.plist symbol, which
         // the library already embeds.
         .build(tauri::generate_context!(test = true))
-        .unwrap()
+        .unwrap();
+    // A mock app runs no `setup` hook: manage the service here.
+    update_stand_ins::manage(app.handle());
+    app
 }
 
 fn app() -> App<MockRuntime> {
@@ -1011,7 +1122,8 @@ fn valid_args(command: &str) -> Value {
         "describe_session" => json!({ "provider": FAKE, "sessionId": "s1" }),
         "edit_member" => json!({ "memberId": REVIEWER, "settings": {
             "role": "r", "prompt": "", "model": null, "effort": null,
-            "permissionPreset": "full_auto", "contextPolicy": "compact", "compactThreshold": 75 } }),
+            "permissionPreset": "full_auto", "contextPolicy": "compact", "compactThreshold": 75 },
+            "expectedPreset": "full_auto" }),
         "get_agent_defaults" | "list_approvals" => json!({}),
         "get_member_settings"
         | "list_approval_rules"
@@ -1025,7 +1137,8 @@ fn valid_args(command: &str) -> Value {
         "revoke_approval_rule" => json!({ "ruleId": "a1" }),
         "set_agent_defaults" => json!({ "defaults": {
             "permissionPreset": "edit_worktree", "workerPolicy": "compact",
-            "moderatorPolicy": "restart", "compactThreshold": 75, "worktree": false } }),
+            "moderatorPolicy": "restart", "compactThreshold": 75, "worktree": false },
+            "expectedPreset": "edit_worktree" }),
         // M4 (`docs/design-m4.md`, section 14.1).
         "choose_cli_path" | "clear_cli_path" => json!({ "provider": FAKE }),
         "delete_room" => json!({ "roomId": ROOM }),
@@ -1083,8 +1196,7 @@ fn valid_args(command: &str) -> Value {
 
 /// The updater (`docs/design-updater.md`, section 4): the commands that do
 /// not wait for the core. The update service is Tauri state of its own and
-/// works also when the core did not start or stopped. Issue U1: each of
-/// them but `get_update_status` is a stub that answers `internal`.
+/// works also when the core did not start or stopped.
 const UPDATE_COMMANDS_WITHOUT_CORE: &[&str] = &[
     "cancel_update",
     "check_for_update",
@@ -1121,16 +1233,26 @@ fn assert_stub(name: &str, answer: Result<Value, Value>) {
 }
 
 /// Checks the answer of a command of [`UPDATE_COMMANDS_WITHOUT_CORE`] when
-/// the core did not start: a status, or the error of a stub (issue U1).
+/// the core did not start (issue U5): the status, a command that needs no
+/// core, or a refusal (`unavailable`: no core or not configured; `invalid`:
+/// not in this state). Never `startup` or `internal`.
 fn assert_update_answer_without_core(name: &str, answer: Result<Value, Value>) {
-    match answer {
-        Ok(status) => {
-            assert_eq!(name, "get_update_status", "{name}: {status}");
+    match (name, answer) {
+        ("get_update_status", Ok(status)) => {
             assert_command_result(name, &status);
             // The switch cannot be read with no core: no request.
             assert_eq!(status["autoCheck"], false, "{status}");
         }
-        Err(error) => assert_eq!(error_kind(&error), "internal", "{name}: {error}"),
+        ("dismiss_update_result" | "open_release_page", Ok(value)) => {
+            assert_eq!(value, Value::Null, "{name}");
+        }
+        ("check_for_update" | "start_update" | "skip_update", Err(error)) => {
+            assert_eq!(error_kind(&error), "unavailable", "{name}: {error}");
+        }
+        ("confirm_update" | "cancel_update", Err(error)) => {
+            assert_eq!(error_kind(&error), "invalid", "{name}: {error}");
+        }
+        (name, answer) => panic!("{name}: an answer that no rule permits: {answer:?}"),
     }
 }
 
@@ -1226,12 +1348,13 @@ fn app_info_returns_a_startup_error_when_the_store_does_not_open() {
     assert!(error["message"].as_str().unwrap().contains("did not start"));
 }
 
-/// The updater, issue U1 (`docs/design-updater.md`, sections 3, 4.2 and
-/// 5.2): the status says that the build is not configured, the switch is
-/// real and sends `update://changed`, and each other command is a stub that
-/// answers `internal` ("not implemented"). No command sends a request.
+/// The updater, issues U1 and U5 (`docs/design-updater.md`, sections 3,
+/// 4.2 and 5.2): the status says that the build is not configured, the
+/// switch is real and sends `update://changed` with the state of the
+/// service, and each other command answers from the service. No command
+/// sends a request or opens a browser.
 #[test]
-fn the_update_commands_give_the_status_the_switch_and_the_stubs() {
+fn the_update_commands_give_the_status_the_switch_and_the_refusals() {
     let early = Unstarted::new();
     let data_dir = tempfile::tempdir().unwrap();
     let changed = listen(&early, UPDATE_CHANGED);
@@ -1247,7 +1370,16 @@ fn the_update_commands_give_the_status_the_switch_and_the_stubs() {
         ProviderOptions::for_fake_providers(BTreeMap::new(), &[]),
     ));
 
+    // The service starts after `core://ready`: it reads the switch and
+    // sends its state.
+    let started = changed.recv_timeout(LIMIT).unwrap();
+    assert_eq!(
+        started["autoCheck"],
+        ai_chatrooms::model::DEFAULT_UPDATE_AUTO_CHECK,
+        "{started}"
+    );
     let status = invoke(&window, "get_update_status").unwrap();
+    assert_eq!(status, started);
     assert_command_result("get_update_status", &status);
     assert_eq!(
         status,
@@ -1260,7 +1392,12 @@ fn the_update_commands_give_the_status_the_switch_and_the_stubs() {
             "phase": { "kind": "idle" },
             "error": null,
             "lastInstall": null,
+            "system": status["system"],
         })
+    );
+    assert!(
+        ["macos", "windows", "linux", "other"].contains(&status["system"].as_str().unwrap()),
+        "{status}"
     );
 
     // The switch keeps the skipped version (section 4.2).
@@ -1291,22 +1428,32 @@ fn the_update_commands_give_the_status_the_switch_and_the_stubs() {
         );
     }
 
-    for name in UPDATE_COMMANDS_WITHOUT_CORE
-        .iter()
-        .copied()
-        .filter(|name| *name != "get_update_status")
-    {
+    // With the core: a build that is not configured refuses a check and a
+    // download; with no offer and no download the other steps are refused.
+    for (name, kind) in [
+        ("check_for_update", "unavailable"),
+        ("start_update", "unavailable"),
+        ("confirm_update", "invalid"),
+        ("cancel_update", "invalid"),
+        ("skip_update", "invalid"),
+    ] {
         let error = invoke_with(&window, name, valid_args(name)).unwrap_err();
-        assert_eq!(error_kind(&error), "internal", "{name}: {error}");
-        assert!(
-            error["message"]
-                .as_str()
-                .unwrap()
-                .contains("not implemented"),
-            "{name}: {error}"
-        );
+        assert_eq!(error_kind(&error), kind, "{name}: {error}");
     }
-    assert!(changed.try_recv().is_err(), "a stub sent update://changed");
+    assert!(
+        changed.try_recv().is_err(),
+        "a refusal sent update://changed"
+    );
+    assert_eq!(invoke(&window, "dismiss_update_result"), Ok(Value::Null));
+    let dismissed = changed.recv_timeout(LIMIT).unwrap();
+    assert_eq!(dismissed["lastInstall"], Value::Null, "{dismissed}");
+    assert_eq!(invoke(&window, "open_release_page"), Ok(Value::Null));
+    let calls = app.state::<update_stand_ins::Calls>();
+    assert_eq!(
+        calls.opened(),
+        vec![ai_chatrooms::update::RELEASE_PAGE_URL.to_owned()]
+    );
+    assert_eq!(calls.source_calls(), 0, "the source got a call");
 }
 
 #[test]
@@ -3625,7 +3772,13 @@ fn assert_failed_write_sends_none(
     fail_writes(harness, table, true);
     let answer = harness.invoke(command, args);
     fail_writes(harness, table, false);
-    assert!(answer.is_err(), "{command} did not fail: {answer:?}");
+    // The failure must be the one of the write: an error of another kind
+    // (an argument that the command refuses first) proves nothing.
+    let error = match answer {
+        Ok(value) => panic!("{command} did not fail: {value}"),
+        Err(error) => error,
+    };
+    assert_eq!(error_kind(&error), "database", "{command}: {error}");
     assert_no_data_event(harness, received, part);
 }
 
@@ -3650,6 +3803,90 @@ fn the_write_of_the_agent_defaults_sends_data_changed_and_a_failed_write_sends_n
     harness.invoke(command, valid_args(command)).unwrap();
     assert_data_event(&received, part, command);
     assert_no_data_event(&harness, &received, part);
+}
+
+/// Phone issue 1.3 (`docs/design-phone.md`, section 11.2): the argument
+/// `expectedPreset` of the window. A form that loaded another preset than
+/// the stored one gets `conflict` with the text of the design, the core
+/// writes nothing and sends no `data://changed`. Then the form that loaded
+/// the stored preset saves, also Full auto.
+#[test]
+fn a_stale_set_agent_defaults_gives_conflict_and_writes_nothing() {
+    let (harness, received) = data_harness(HubMode::Stopped, None);
+    let part = DataPart::AgentDefaults;
+    let command = "set_agent_defaults";
+    let mut full_auto = valid_args(command);
+    full_auto["defaults"]["permissionPreset"] = json!("full_auto");
+    full_auto["expectedPreset"] = json!("ask");
+    let error = harness.invoke(command, full_auto.clone()).unwrap_err();
+    assert_eq!(error_kind(&error), "conflict", "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("This changed in the meantime. Look at the new values and try again."),
+        "{error}"
+    );
+    assert_no_data_event(&harness, &received, part);
+    let stored = harness.invoke("get_agent_defaults", json!({})).unwrap();
+    assert_eq!(stored["permissionPreset"], json!("edit_worktree"));
+
+    // A call with no `expectedPreset` is refused by the IPC layer.
+    let mut missing = full_auto.clone();
+    missing.as_object_mut().unwrap().remove("expectedPreset");
+    assert!(harness.invoke(command, missing).is_err());
+    assert_no_data_event(&harness, &received, part);
+
+    full_auto["expectedPreset"] = json!("edit_worktree");
+    harness.invoke(command, full_auto).unwrap();
+    assert_data_event(&received, part, command);
+    let stored = harness.invoke("get_agent_defaults", json!({})).unwrap();
+    assert_eq!(stored["permissionPreset"], json!("full_auto"));
+}
+
+/// Phone issue 1.3 (`docs/design-phone.md`, section 11.2): `edit_member`
+/// through the Tauri command compares `expectedPreset` with the stored preset
+/// of the agent. A stale preset gives `conflict` and writes nothing; the
+/// command with no `expectedPreset` is refused; the stored preset saves.
+#[test]
+fn a_stale_edit_member_gives_conflict_and_writes_nothing() {
+    let harness = Harness::with(HubMode::Real, None);
+    let command = "edit_member";
+    let read = |harness: &Harness| {
+        harness
+            .invoke("get_member_settings", json!({ "memberId": REVIEWER }))
+            .unwrap()
+    };
+    // The seeded reviewer runs on Full auto.
+    assert_eq!(read(&harness)["permissionPreset"], json!("full_auto"));
+    let mut ask = valid_args(command);
+    ask["settings"]["permissionPreset"] = json!("ask");
+    ask["settings"]["prompt"] = json!("A new prompt.");
+    ask["expectedPreset"] = json!("edit_worktree");
+    let error = harness.invoke(command, ask.clone()).unwrap_err();
+    assert_eq!(error_kind(&error), "conflict", "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("This changed in the meantime. Look at the new values and try again."),
+        "{error}"
+    );
+    let stored = read(&harness);
+    assert_eq!(stored["permissionPreset"], json!("full_auto"));
+    assert_eq!(stored["prompt"], json!("You are the reviewer."));
+
+    // A call with no `expectedPreset` is refused by the IPC layer.
+    let mut missing = ask.clone();
+    missing.as_object_mut().unwrap().remove("expectedPreset");
+    assert!(harness.invoke(command, missing).is_err());
+    assert_eq!(read(&harness)["permissionPreset"], json!("full_auto"));
+
+    // The expected preset is the stored preset, not the preset of the form.
+    ask["expectedPreset"] = json!("full_auto");
+    let view = harness.invoke(command, ask).unwrap();
+    assert_eq!(view["permissionPreset"], json!("ask"));
+    let stored = read(&harness);
+    assert_eq!(stored["permissionPreset"], json!("ask"));
+    assert_eq!(stored["prompt"], json!("A new prompt."));
 }
 
 #[test]
@@ -3867,10 +4104,16 @@ fn a_new_or_revoked_approval_rule_sends_data_changed_and_a_failed_write_sends_no
 fn the_write_of_a_template_sends_data_changed_and_a_failed_write_sends_none() {
     let (harness, received) = data_harness(HubMode::Stopped, None);
     let part = DataPart::Templates;
+    // The check of a template refuses a repository path that is not
+    // absolute. `/repo` is not absolute on Windows: use the temporary folder
+    // of the harness, as the other template tests do.
+    let mut spec = new_room_spec();
+    spec["repoPath"] = json!(harness.dir.path().to_string_lossy());
+    let save = json!({ "name": "t", "spec": spec, "replace": false });
     let error = harness
         .invoke(
             "save_template",
-            json!({ "name": "  ", "spec": new_room_spec(), "replace": false }),
+            json!({ "name": "  ", "spec": spec, "replace": false }),
         )
         .unwrap_err();
     assert_eq!(error_kind(&error), "invalid", "{error}");
@@ -3881,11 +4124,9 @@ fn the_write_of_a_template_sends_data_changed_and_a_failed_write_sends_none() {
         part,
         "templates",
         "save_template",
-        valid_args("save_template"),
+        save.clone(),
     );
-    let saved = harness
-        .invoke("save_template", valid_args("save_template"))
-        .unwrap();
+    let saved = harness.invoke("save_template", save).unwrap();
     assert_data_event(&received, part, "save_template");
     let error = harness
         .invoke("delete_template", json!({ "id": "nothing" }))

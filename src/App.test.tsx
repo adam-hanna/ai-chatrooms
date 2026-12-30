@@ -99,6 +99,9 @@ async function startApp(rooms = [summary()]) {
   const core = new FakeCore();
   render(<App api={core.api} />);
   await settle(() => core.listen());
+  // Phone issue 1.3: a person is at the window (an input in the last 2
+  // minutes), so the shown room is marked read.
+  fireEvent.pointerDown(window);
   await waitForCall(core, "listRooms");
   await settle(() => {
     core.resolve("appInfo", INFO);
@@ -592,9 +595,9 @@ describe("M3: the approvals tray and the settings page (docs/design-m3.md, 13.4)
     const saved = { ...AGENT_DEFAULTS, compactThreshold: 60 };
     let save: Promise<void> | undefined;
     await settle(() => {
-      save = seen.settings?.onSave(saved);
+      save = seen.settings?.onSave(saved, AGENT_DEFAULTS.permissionPreset);
     });
-    expect(core.calls("setAgentDefaults")).toEqual([[saved]]);
+    expect(core.calls("setAgentDefaults")).toEqual([[saved, AGENT_DEFAULTS.permissionPreset]]);
     await settle(() => core.resolve("setAgentDefaults", saved));
     await expect(save).resolves.toBeUndefined();
     expect(seen.settings?.defaults).toEqual(saved);

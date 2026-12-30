@@ -7,7 +7,7 @@ import type { OpenPageReason } from "../../bindings/OpenPageReason";
 import type { UpdateOffer } from "../../bindings/UpdateOffer";
 import type { UpdateStatus } from "../../bindings/UpdateStatus";
 import type { WorkingMember } from "../../bindings/WorkingMember";
-import { guessSystem, systemOf, type UpdateFacts } from "./facts";
+import { systemOf, type UpdateFacts } from "./facts";
 import {
   coverView,
   type DialogView,
@@ -35,6 +35,7 @@ const OFFER: UpdateOffer = {
   notes: "Fixes a crash.\nAdds a switch.",
   action: { kind: "install" },
   skipped: false,
+  path: null,
 };
 
 function status(change: Partial<UpdateStatus> = {}): UpdateStatus {
@@ -47,12 +48,12 @@ function status(change: Partial<UpdateStatus> = {}): UpdateStatus {
     phase: { kind: "idle" },
     error: null,
     lastInstall: null,
+    system: "linux",
     ...change,
   };
 }
 
 function openPage(reason: OpenPageReason, path: string | null = null): UpdateStatus {
-  // `path` is the field of U5 (#579); the stand-in type of facts.ts reads it.
   const offer = { ...OFFER, action: { kind: "open_page" as const, reason }, path };
   return status({ offer });
 }
@@ -295,7 +296,6 @@ describe("the rows of section 9.2", () => {
   });
 
   test("Broken: the path of the earlier app from previousApp, never from the text", () => {
-    // `previousApp` is the field of U5 (#579); the stand-in type of facts.ts reads it.
     const phase = {
       kind: "broken" as const,
       text: "the earlier app is at /a/path/in/the/text.app",
@@ -310,7 +310,9 @@ describe("the rows of section 9.2", () => {
       quit: "Quit the app. Then install the new version from the release page.",
     });
     // With no previousApp, no path: the text is for the log only.
-    const noPath = status({ phase: { kind: "broken", text: "the earlier app is at /x.app" } });
+    const noPath = status({
+      phase: { kind: "broken", text: "the earlier app is at /x.app", previousApp: null },
+    });
     expect(coverView(noPath)).toMatchObject({ path: null });
   });
 
@@ -386,19 +388,10 @@ describe("the helpers", () => {
     expect(minorChanges("not a version", "0.3.0")).toBe(false);
   });
 
-  test("the system: the field of the core wins over the guess from the user agent", () => {
-    // `system` is the field of U5 (#579).
-    expect(systemOf({ ...status(), system: "windows" } as UpdateStatus)).toBe("windows");
-    expect(systemOf(status())).toBe(guessSystem(navigator.userAgent));
-  });
-
-  test("the system of a user agent", () => {
-    expect(
-      guessSystem("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15"),
-    ).toBe("macos");
-    expect(guessSystem("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Edg/131.0")).toBe("windows");
-    expect(guessSystem("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15")).toBe("linux");
-    expect(guessSystem("")).toBe("other");
+  test("the system: the field of the core; with no status, other", () => {
+    expect(systemOf(status({ system: "windows" }))).toBe("windows");
+    expect(systemOf(status())).toBe("linux");
+    expect(systemOf(null)).toBe("other");
   });
 });
 

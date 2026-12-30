@@ -6,6 +6,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { ModelOptions } from "../../bindings/ModelOptions";
+import type { PermissionPreset } from "../../bindings/PermissionPreset";
 import { CoreError } from "../../core/errors";
 import { deferred, provider } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
@@ -45,7 +46,7 @@ function renderGroup(
   defaults: AgentDefaults = BUILT_IN_DEFAULTS,
   loadModels: (provider: string) => Promise<ModelOptions> = () => Promise.resolve(MODELS),
 ) {
-  const save = vi.fn((_next: AgentDefaults) => Promise.resolve());
+  const save = vi.fn((_next: AgentDefaults, _expected: PermissionPreset) => Promise.resolve());
   const load = vi.fn(loadModels);
   const view = render(
     <AgentDefaultsGroup
@@ -103,10 +104,13 @@ describe("the role defaults", () => {
     expect(select(`Effort for ${ROLE}`).value).toBe("");
     fireEvent.change(select(`Effort for ${ROLE}`), { target: { value: "low" } });
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
-    expect(save).toHaveBeenCalledWith({
-      ...BUILT_IN_DEFAULTS,
-      roles: { [ROLE]: { provider: "b", model: "m-small", effort: "low" } },
-    });
+    expect(save).toHaveBeenCalledWith(
+      {
+        ...BUILT_IN_DEFAULTS,
+        roles: { [ROLE]: { provider: "b", model: "m-small", effort: "low" } },
+      },
+      BUILT_IN_DEFAULTS.permissionPreset,
+    );
   });
 
   test("a new provider clears the model and the effort; No default clears the role", async () => {
@@ -123,7 +127,10 @@ describe("the role defaults", () => {
     expect(select(`Effort for ${ROLE}`).value).toBe("");
     fireEvent.change(select(`Provider for ${ROLE}`), { target: { value: "" } });
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
-    expect(save).toHaveBeenCalledWith({ ...BUILT_IN_DEFAULTS, roles: {} });
+    expect(save).toHaveBeenCalledWith(
+      { ...BUILT_IN_DEFAULTS, roles: {} },
+      BUILT_IN_DEFAULTS.permissionPreset,
+    );
   });
 
   test("a saved model that the list lacks shows its note; an unknown provider shows its ID", async () => {

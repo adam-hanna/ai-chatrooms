@@ -8,16 +8,22 @@
 //!
 //! Each member has at most one token. A new token for a member revokes its
 //! earlier token.
+//!
+//! #431 (`docs/design-agent-identity.md`, sections 7.2 and 9.3): each token
+//! has its own bind slot ([`BusPeer`]). The entry keeps an `Arc` of it, and
+//! the [`BusUrl`] of the token carries the same slot to the driver. A revoke
+//! drops the slot with the token, and a new token gets a new, empty slot.
+//! The bus does not check the slot yet (issue #563).
 
 use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use sha2::{Digest, Sha256};
 
 use super::MemberRef;
-use crate::drivers::BusUrl;
+use crate::drivers::{BusPeer, BusUrl};
 use crate::model::MemberId;
 
 /// The number of random bytes in a token.
@@ -147,10 +153,12 @@ fn redact_after(text: &str, mark: &str) -> String {
     out
 }
 
-/// The hash and the member of one token.
+/// The hash, the member and the bind slot of one token.
 struct Entry {
     hash: TokenHash,
     member: MemberRef,
+    /// #431: the slot that the [`BusUrl`] of this token carries.
+    peer: Arc<BusPeer>,
 }
 
 /// The tokens of the members, as hashes, in memory only.
@@ -186,7 +194,8 @@ impl TokenTable {
     }
 
     /// Makes a new token for the member, keeps its hash, and returns the URL
-    /// with the token. The earlier token of the member is revoked.
+    /// with the token. The earlier token of the member is revoked. #431: the
+    /// token gets a new, empty bind slot; the entry and the URL share it.
     ///
     /// # Errors
     ///
@@ -209,17 +218,19 @@ impl TokenTable {
             return Err(error);
         }
         let token = to_hex(&bytes);
+        let peer = Arc::new(BusPeer::default());
         let entry = Entry {
             hash: hash(&token),
             member: member.clone(),
+            peer: Arc::clone(&peer),
         };
         self.entries().insert(member.member.clone(), entry);
-        Ok(BusUrl::new(format!("{}{token}", self.base)))
+        Ok(BusUrl::with_peer(format!("{}{token}", self.base), peer))
     }
 
-    /// The member of a token. `None` for a token that is unknown, revoked or
-    /// not in the token format.
-    pub fn resolve(&self, token: &str) -> Option<MemberRef> {
+    /// The member and the bind slot (#431) of a token. `None` for a token
+    /// that is unknown, revoked or not in the token format.
+    pub fn resolve(&self, token: &str) -> Option<(MemberRef, Arc<BusPeer>)> {
         if !is_token_text(token) {
             return None;
         }
@@ -229,7 +240,7 @@ impl TokenTable {
         // not depend on the position of the entry.
         for entry in self.entries().values() {
             if hashes_equal(&entry.hash, &hash) {
-                found = Some(entry.member.clone());
+                found = Some((entry.member.clone(), Arc::clone(&entry.peer)));
             }
         }
         found
@@ -240,6 +251,7 @@ impl TokenTable {
         url.expose()
             .strip_prefix(&self.base)
             .and_then(|token| self.resolve(token))
+            .map(|(member, _)| member)
     }
 
     /// Issue #361 (PRD 12): `text` with each live token of this table
@@ -489,7 +501,7 @@ mod tests {
         let token = token(&url);
         assert_eq!(token.len(), 64);
         assert!(is_token_text(&token), "{token}");
-        assert_eq!(table.resolve(&token), Some(member("a")));
+        assert_eq!(table.resolve(&token).map(|(m, _)| m), Some(member("a")));
         assert_eq!(table.resolve_url(&url), Some(member("a")));
         assert_eq!(table.len(), 1);
     }
@@ -500,8 +512,8 @@ mod tests {
         let first = token(&table.issue(&member("a")).unwrap());
         let second = token(&table.issue(&member("a")).unwrap());
         assert_ne!(first, second);
-        assert_eq!(table.resolve(&first), None);
-        assert_eq!(table.resolve(&second), Some(member("a")));
+        assert!(table.resolve(&first).is_none());
+        assert_eq!(table.resolve(&second).map(|(m, _)| m), Some(member("a")));
         assert_eq!(table.len(), 1);
     }
 
@@ -511,14 +523,14 @@ mod tests {
         let a = token(&table.issue(&member("a")).unwrap());
         let b = token(&table.issue(&member("b")).unwrap());
         table.revoke(&MemberId::from("a"));
-        assert_eq!(table.resolve(&a), None);
-        assert_eq!(table.resolve(&b), Some(member("b")));
+        assert!(table.resolve(&a).is_none());
+        assert_eq!(table.resolve(&b).map(|(m, _)| m), Some(member("b")));
         // A revoke of a member with no token does nothing.
         table.revoke(&MemberId::from("a"));
         table.revoke(&MemberId::from("nobody"));
         assert_eq!(table.len(), 1);
         table.clear();
-        assert_eq!(table.resolve(&b), None);
+        assert!(table.resolve(&b).is_none());
         assert!(table.is_empty());
     }
 
@@ -545,7 +557,7 @@ mod tests {
             format!("{}/", &token[..63]),
             format!("{token}?x=1"),
         ] {
-            assert_eq!(table.resolve(&other), None, "{other}");
+            assert!(table.resolve(&other).is_none(), "{other}");
         }
         let foreign = BusUrl::new(format!("http://127.0.0.1:9999/mcp/{token}"));
         assert_eq!(table.resolve_url(&foreign), None);
@@ -580,9 +592,64 @@ mod tests {
             .issue_with(&member("a"), |_| Err(getrandom::Error::UNSUPPORTED))
             .unwrap_err();
         assert_eq!(error, getrandom::Error::UNSUPPORTED);
-        assert_eq!(table.resolve(&old), None, "the old token is revoked");
-        assert_eq!(table.resolve(&other), Some(member("b")));
+        assert!(table.resolve(&old).is_none(), "the old token is revoked");
+        assert_eq!(table.resolve(&other).map(|(m, _)| m), Some(member("b")));
         assert_eq!(table.len(), 1);
+    }
+
+    /// #431: `issue` makes a slot, the entry and the URL share it, and
+    /// `resolve` returns it with the member.
+    #[test]
+    fn issue_shares_a_new_slot_with_the_url_and_resolve_returns_it() {
+        let table = table();
+        let url = table.issue(&member("a")).unwrap();
+        let (found, peer) = table.resolve(&token(&url)).unwrap();
+        assert_eq!(found, member("a"));
+        assert!(std::ptr::eq(&*peer, url.peer()), "one slot");
+        assert!(
+            peer.bound().is_none() && !peer.refused(),
+            "a new slot is empty"
+        );
+        // The entry, the URL and `peer`.
+        assert_eq!(Arc::strong_count(&peer), 3);
+        url.peer().mark_refused();
+        assert!(peer.refused(), "the bus sees the mark of the URL slot");
+    }
+
+    /// #431: a revoke drops the slot with the token.
+    #[test]
+    fn a_revoke_drops_the_slot() {
+        let table = table();
+        let url = table.issue(&member("a")).unwrap();
+        let (_, peer) = table.resolve(&token(&url)).unwrap();
+        assert_eq!(Arc::strong_count(&peer), 3);
+        table.revoke(&MemberId::from("a"));
+        assert_eq!(Arc::strong_count(&peer), 2, "the table holds no slot");
+        let other = table.issue(&member("b")).unwrap();
+        let (_, other_peer) = table.resolve(&token(&other)).unwrap();
+        table.clear();
+        assert_eq!(Arc::strong_count(&other_peer), 2, "a clear drops each slot");
+    }
+
+    /// #431: a new `issue` gives a new, empty slot, and the table drops the
+    /// slot of the revoked token.
+    #[test]
+    fn a_new_issue_gives_a_new_empty_slot() {
+        let table = table();
+        let first = table.issue(&member("a")).unwrap();
+        let (_, first_peer) = table.resolve(&token(&first)).unwrap();
+        first.peer().mark_refused();
+        let second = table.issue(&member("a")).unwrap();
+        assert_eq!(Arc::strong_count(&first_peer), 2, "the old slot is dropped");
+        let (_, second_peer) = table.resolve(&token(&second)).unwrap();
+        assert!(!std::ptr::eq(first.peer(), second.peer()));
+        assert!(std::ptr::eq(&*second_peer, second.peer()));
+        assert!(second.peer().bound().is_none());
+        assert!(
+            !second.peer().refused(),
+            "the mark of the old slot stays there"
+        );
+        assert!(first.peer().refused());
     }
 
     #[test]

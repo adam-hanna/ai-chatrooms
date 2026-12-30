@@ -23,7 +23,14 @@ const OFFERED: UpdateStatus = {
   ...UPDATE_STATUS,
   configured: true,
   currentVersion: "1.2.3",
-  offer: { version: "1.3.0", date: null, notes: null, action: { kind: "install" }, skipped: false },
+  offer: {
+    version: "1.3.0",
+    date: null,
+    notes: null,
+    action: { kind: "install" },
+    skipped: false,
+    path: null,
+  },
 };
 
 function fakeApi() {
