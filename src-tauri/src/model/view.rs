@@ -930,6 +930,13 @@ pub struct DatabaseCopy {
     pub target_version: String,
     pub made_at: UnixMillis,
     pub bytes: u64,
+    /// The version that last started completely in the copy (the key
+    /// `app.lastStartedVersion` in the copy, the base of section 8.3): the
+    /// version that opens the copy. `None` when the copy cannot be read, or
+    /// when it has no such value (the last complete start was by `v0.1.0`)
+    /// (issue #574).
+    #[serde(default)]
+    pub base_version: Option<String>,
 }
 
 /// The format of a room export (`docs/design-m4.md`, section 8).

@@ -82,25 +82,14 @@ pub async fn get_data_info_with(core: &Core) -> Result<DataInfo, CommandError> {
     }
     // The updater (`docs/design-updater.md`, section 8.3): the database
     // copies, newest first.
-    let copies_dir = dir.to_path_buf();
     // A failed list keeps the rest of the data info: the path, "Show in
-    // Finder" and Export room stay usable.
-    let (copies, copies_error) = match tokio::task::spawn_blocking(move || {
-        copy::list_copies(&copies_dir)
-    })
-    .await
-    {
-        Ok(Ok(copies)) => (copies, None),
-        Ok(Err(error)) => {
+    // Finder" and Export room stay usable. A copy that cannot be read does
+    // not fail the list: it has no base version (issue #574).
+    let (copies, copies_error) = match copy::list_copies(dir).await {
+        Ok(copies) => (copies, None),
+        Err(error) => {
             tracing::warn!(command = COMMAND, %error, "cannot list the database copies");
             (Vec::new(), Some(copy::io_reason(&error)))
-        }
-        Err(error) => {
-            tracing::warn!(command = COMMAND, %error, "the list of the database copies stopped");
-            (
-                Vec::new(),
-                Some("the list of the database copies stopped".to_owned()),
-            )
         }
     };
     Ok(DataInfo {
