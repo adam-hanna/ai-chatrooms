@@ -6301,7 +6301,7 @@ After the discovery, Codex lists the tools of the server on the same connection 
 
 L1 of design section 11.2: real turns of each CLI on the real bus with the peer check of R1 on. The test is `l1_turns` in `src-tauri/tests/live_identity.rs`. It runs on macOS only: R1 is on only on macOS in v0.2.0 (O9).
 
-**Status: L1 and L2 passed on 30 December 2026, one run each, on macOS ("The runs of 30 December 2026" below). The release condition of O4 is met.**
+**Status: three runs passed on 30 December 2026 on macOS: L1 with the recording wrapper, L1 with the product launch, and L2 ("The runs of 30 December 2026" below). The release condition of O4 is met.**
 
 **The rig.** The real core (`Core::start_with`) with the product drivers and the subscription login. Each Claude Code process (of `impl` and of the Claude Code moderator) starts through the recording wrapper of `live_common::recorder`, as in S1-T: only the raw output of the CLI tells a call of a subagent from a call of the main agent (`parent_tool_use_id`). The wrapper `exec`s the real CLI, so the CLI keeps the pid, the start time and the process group of the start, and the leader of the record is the CLI. The wrapper adds one `tee` child, which opens no connection. The records stay in the temporary folder of the run, and the test writes only counts from them. With `AICHATROOMS_LIVE_IDENTITY_WRAPPER=off` (no value or any other value: the wrapper), L1 starts each CLI exactly as the product does: no wrapper, no `tee`, the launch of the product unchanged. Then no raw record exists, and criterion 7 falls back to criterion 6 (the successful bus calls of `impl`). `results.md` and the last line name the launch: "the launch: through the recording wrapper" or "the launch: the product launch, no wrapper". A room with the Claude agent `impl` and the Codex agent `rev` on Edit in worktree, in a throwaway repository, and a real moderator: Claude Code first, Codex after a Replace (as in `live_m5`). Each member uses the model of `moderatorDefault` of `providers.json` at its effort (low); `AICHATROOMS_LIVE_MODEL_CLAUDE` and `AICHATROOMS_LIVE_MODEL_CODEX` choose another model for an agent, at the effort low. The test denies each permission request, but the subagent tool of `impl` in the step `calls`. The prompts tell each agent to use no tool but `members`, and never `send`: a message of an agent to another agent would make a gate item and a turn of the moderator.
 
@@ -6392,19 +6392,19 @@ The peak of the open connections of each CLI process is a fact in the table of t
 **Not tested by L1.**
 
 - A resume of a session (a restart of the core): L1 starts each session new.
-- A CLI process with no wrapper. L1 starts each Claude Code process through the wrapper of `live_common::recorder`, and `live_m5` (L2) starts each CLI process through its own recording wrapper (`recording_cli_with_stdin` of `live_common/record.rs`, which also copies the input). Each wrapper `exec`s the CLI, so the CLI is the leader, but `tee` children are in its tree. The product starts the CLI with no wrapper.
+- The wrapper: by default L1 starts each Claude Code process through the wrapper of `live_common::recorder`, and `live_m5` (L2) starts each CLI process through its own recording wrapper (`recording_cli_with_stdin` of `live_common/record.rs`, which also copies the input). Each wrapper `exec`s the CLI, so the CLI is the leader, but `tee` children are in its tree. The run with `AICHATROOMS_LIVE_IDENTITY_WRAPPER=off` covers the product launch of each CLI; it fails when it made a wrapper record or a records folder.
 - The learn step of a direct child with a real CLI: both CLIs are native programs on the machine of the owner, so the leader holds each connection.
 - A helper of Codex that connects. The poll sees a helper only when it lives during a poll (each 0.5 s).
 - Windows and Linux (O9).
 
 #### The runs of 30 December 2026
 
-The orchestrator ran L1 and then L2 on macOS, from the worktree of the branch at head `f9609c69`, with claude 2.1.358 and codex-cli 0.177.4 (native programs), on the subscription login. Each member used the model of `moderatorDefault` at the effort low: `haiku` for Claude Code, `gpt-6-luna` for Codex. Before the runs the orchestrator checked the shell: no `AICHATROOMS_LIVE_MODEL_*`, no `RUST_LOG`, no `BASH_ENV` and no exported shell function. The wrappers of that head ran `bash` with no `-p`. **Both runs passed. The bus peer check refused no request of a real CLI. The release condition of O4 is met.**
+The orchestrator ran L1 and then L2 on macOS, from the worktree of the branch at head `f9609c69`, with claude 2.1.358 and codex-cli 0.177.4 (native programs), on the subscription login. Each member used the model of `moderatorDefault` at the effort low: `haiku` for Claude Code, `gpt-6-luna` for Codex. Before the runs the orchestrator checked the shell: no `AICHATROOMS_LIVE_MODEL_*`, no `RUST_LOG`, no `BASH_ENV` and no exported shell function. The wrappers of that head ran `bash` with no `-p`. **Both runs passed. The bus peer check refused no request of a real CLI.** A third run, L1 with the product launch, followed at head `358240cf` (below). **With the three runs, the release condition of O4 is met.**
 
 | Run | Head | CLI versions | Turn rows (cap) | Refusals | Owner classes | Slots bound, sealed, not refused | Peak (Claude, Codex) | Spawn to first connection (Claude, Codex) | Result |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | L1 (the recording wrapper) | `f9609c69` | claude 2.1.358, codex-cli 0.177.4 | 7 (8), 1 compaction step, 63 s | 0 | leader (each of 9 connections) | 4 of 4 | 1, 1 | 144 ms (moderator) and 169 ms (`impl`), 659 ms | PASS |
-| L1 (the product launch, `AICHATROOMS_LIVE_IDENTITY_WRAPPER=off`) | | | | | | | | | not run yet |
+| L1 (the product launch, `AICHATROOMS_LIVE_IDENTITY_WRAPPER=off`) | `358240cf` | claude 2.1.358, codex-cli 0.177.4 | 7 (8), 1 compaction step, 62 s | 0 | leader (each of 9 connections) | 4 of 4 | 1, 1 | 86 ms (moderator) and 104 ms (`impl`), 556 ms | PASS |
 | L2 | `f9609c69` | claude 2.1.358, codex-cli 0.177.4 | 14 real turns of the plan 14 (16), 30 s | 0 | not recorded (L2 has no recorder) | not recorded | not recorded | not recorded | PASS |
 
 **L1** (`l1_turns`; the output folder `live_identity-<unix seconds>/`, with `results.md` and `core-l1_turns.log`):
@@ -6418,18 +6418,28 @@ The orchestrator ran L1 and then L2 on macOS, from the worktree of the branch at
 - No approval request row: the subagent tool of `impl` on Edit in worktree needed no request.
 - The end: 3 processes seen, 0 left. The settings files did not change. The state file `.claude.json` changed (the CLI writes it). The block "the faults" is empty.
 
+**L1 with the product launch** (`AICHATROOMS_LIVE_IDENTITY_WRAPPER=off`; head `358240cf`; the same CLI versions and models; the output folder `live_identity-<unix seconds>/`, with no records folder): each CLI started exactly as the product starts it, with no wrapper and no `tee`. Before the run the orchestrator checked the shell: no proxy variable, no model variable, no `RUST_LOG`, no `BASH_ENV` and no exported shell function.
+
+- "the launch: the product launch, no wrapper". 7 turn rows of the cap 8, 1 compaction step, 62 s, PASS. The block "the faults" is empty.
+- The steps: 2 checked connections of Claude Code and 3 of Codex in `start`, none in `calls`, 1 of Claude Code in `after-compact`, and 3 of Codex in `replace`. 0 refusals in each step. Each connection had the owner class "leader". The core log has `peer_check=true`.
+- The bind slots of the Claude Code moderator, `impl`, `rev` and the Codex moderator: each one bound, learned "leader", sealed, and `refused()` is false. The sampled peak was 1 for each process.
+- The calls: `impl` 3 successful `members` calls, `rev` 1. "subagent call: not checked" (no raw record in this run); the check is the count of the successful bus calls of `impl`.
+- The bus closed 3 idle connections, and `impl` opened a new connection after the idle time and the compaction. The Codex moderator ran on the app-server of `rev`. The `GET` of each Codex thread and 14 requests with no live token got no refusal. The poll saw the helper `codex-code-mode-host` in the step `calls`.
+- 3 processes seen, 0 left. The settings files did not change; the state file `.claude.json` changed (the CLI writes it).
+
 **L2** (`m5_1_the_done_when`, the default groups `allow`, `refuse`, `replace` and `export`; the output folder `live_m5-<unix seconds>/`):
 
 - 14 real turns of the plan 14 and the cap 16. Each check of the chosen groups passed. X3 did not run, as in the earlier runs: the input of its turn asks for no read.
 - M1 passed with "no refusal of the bus peer check in the core log". The core log has `peer_check=true` and 41 lines of the bus module (39 at the debug level), so the check read real bus lines. Its only line with "refused" is the hub line of K1 (a repeated decision), not the peer check.
 - 30 processes seen, none left. The settings files did not change. The leak check of the output folder found nothing.
 
-**What the runs prove.** On macOS, with these versions of both CLIs as native programs, the peer check of R1 passes each request of a real CLI in these cases: the start connections, the tool calls of a turn, a call from a Claude Code subagent (the subagent uses the connection of its CLI process, so the owner is the leader), a new connection after the idle close and a compaction, a second Codex thread on one app-server with its `GET` and its probe connection, messages of agents through the gate, the decisions of real moderators of each CLI, and a Replace in the middle of a room.
+**What the runs prove.** On macOS, with these versions of both CLIs as native programs, also with the product launch of each CLI (the third run), the peer check of R1 passes each request of a real CLI in these cases: the start connections, the tool calls of a turn, a call from a Claude Code subagent (the subagent uses the connection of its CLI process, so the owner is the leader), a new connection after the idle close and a compaction, a second Codex thread on one app-server with its `GET` and its probe connection, messages of agents through the gate, the decisions of real moderators of each CLI, and a Replace in the middle of a room.
 
 **What the runs do not prove.**
 
 - Windows and Linux: R1 is on only on macOS in v0.2.0 (O9).
-- A repeat: each test ran one time.
-- A CLI with no wrapper: both runs started each recorded CLI through a recording wrapper that `exec`s it ("Not tested by L1" above).
+- A repeat: each mode ran one time. The product launch of each CLI passed once, in L1. L2 ran only through its recording wrapper.
+- The environment that the app builds from the login-shell probe: the runs took the environment of a terminal, with no proxy variable.
+- A release build, and a start of the built app (the proof of the owner with the release candidates).
 - The learn step of a direct child: each connection came from the leader.
 - A resume of a session, and other versions of the CLIs.

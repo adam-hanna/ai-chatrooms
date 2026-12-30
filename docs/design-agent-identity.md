@@ -708,7 +708,7 @@ Pass: each bus call passes the check (no `PeerRefused`), and the result names th
 
 **L2: one run of the default groups of `live_m5`** after issue 4 merges (`allow`, `refuse`, `replace`, `export`: 14 planned real turns, cap 16). Pass: as today, with no `PeerRefused`.
 
-**Release condition (O4).** L1 and L2 pass on macOS before the release PR of v0.2.0 into `main`. **Met on 30 December 2026:** L1 and L2 passed, one run each, on macOS with claude 2.1.358 and codex-cli 0.177.4, with no refusal of the bus peer check (`docs/drivers.md`, "The runs of 30 December 2026"). Cost: 7 turn rows of L1 and 14 planned real turns of L2, and 1 compaction step (cap 8 + 16). If L1 or L2 shows a refusal of a real CLI after issue 4 merged, the release holds R1: revert issue 4 on `develop` before the release PR (there is no switch, O6), and the owner decides the next step. R1 is not on Windows and Linux in v0.2.0 (O9 no), so this release has no Windows or Linux step for R1. The later release that turns R1 on there (issue 9) has its own condition: issue 1b, and on Windows one Claude agent and one Codex agent that answer in a room at the install step.
+**Release condition (O4).** L1 and L2 pass on macOS before the release PR of v0.2.0 into `main`. **Met on 30 December 2026:** three runs passed on macOS with claude 2.1.358 and codex-cli 0.177.4 (L1 with the recording wrapper, L1 with the product launch, and L2), with no refusal of the bus peer check (`docs/drivers.md`, "The runs of 30 December 2026"). Cost: 7 turn rows of L1 and 14 planned real turns of L2, and 1 compaction step (cap 8 + 16). If L1 or L2 shows a refusal of a real CLI after issue 4 merged, the release holds R1: revert issue 4 on `develop` before the release PR (there is no switch, O6), and the owner decides the next step. R1 is not on Windows and Linux in v0.2.0 (O9 no), so this release has no Windows or Linux step for R1. The later release that turns R1 on there (issue 9) has its own condition: issue 1b, and on Windows one Claude agent and one Codex agent that answer in a room at the install step.
 
 No live check tries to take an identity. The refusal path is proven by the unit tests with a fake lookup and by the platform tests.
 
@@ -765,7 +765,7 @@ Each other process is refused. At the start of an agent, a refusal stops the sta
 L1: about 4 real turns and 1 compaction step. L2: the default groups of `live_m5`, 14 planned turns (cap 16).
 - **Owner, 30 December 2026: yes.**
 - Note (#565, after the decision): the built L1 plans 7 turn rows and 1 compaction step, cap 8, not about 4 turns (section 11.2 gives the reason).
-- Met on 30 December 2026: L1 and L2 passed on macOS (section 11.2).
+- Met on 30 December 2026: L1 (with the recording wrapper and with the product launch) and L2 passed on macOS (section 11.2).
 - Recommendation: yes.
 - Yes builds: issue 6 is a release condition. A refusal in a run means a revert of R1 before the release.
 - No builds: R1 does not ship in v0.2.0. With no switch (O6), R1 must not ship with no proof from real turns; it waits for a release that has the runs.

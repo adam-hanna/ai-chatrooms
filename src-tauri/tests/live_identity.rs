@@ -2947,6 +2947,26 @@ mod l1 {
             script
         }
 
+        /// The faults of the launch: with the product launch the run made
+        /// no wrapper record and no records folder, so the run proves its own
+        /// mode (review of PR #615, verify round 3, P3-1).
+        pub(super) fn launch_faults(&self, launch: Launch) -> Vec<String> {
+            let count = self
+                .list
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len();
+            if launch == Launch::Product && (count > 0 || self.root.exists()) {
+                vec![format!(
+                    "the launch is the product launch, but the run made {count} wrapper records \
+                     (the records folder exists: {}): a CLI started through the wrapper",
+                    self.root.exists()
+                )]
+            } else {
+                Vec::new()
+            }
+        }
+
         /// The records of `member`.
         fn of(&self, member: &MemberId) -> Vec<PathBuf> {
             self.list
@@ -4064,6 +4084,7 @@ mod l1 {
             result_block(name, lines);
         }
         let mut faults = report.faults;
+        faults.extend(records.launch_faults(launch));
         if stopped.is_some() {
             faults.push("the run stopped before its end".to_owned());
         }
@@ -4792,6 +4813,7 @@ mod l1_dry {
             assert_eq!(RawRecords::program(chosen.as_deref(), &member, real), real);
         }
         assert!(!root.exists(), "no wrapper script with the product launch");
+        assert_eq!(records.launch_faults(Launch::Product), Vec::<String>::new());
         // The wrapper launch: Claude Code only.
         let codex = RawRecords::for_launch(&records, Launch::Wrapper, "codex");
         assert_eq!(RawRecords::program(codex.as_deref(), &member, real), real);
@@ -4799,6 +4821,11 @@ mod l1_dry {
         let script = RawRecords::program(claude.as_deref(), &member, real);
         assert_ne!(script, real);
         assert!(script.starts_with(&root));
+        // A wrapper record in a run of the product launch is a fault.
+        assert_eq!(records.launch_faults(Launch::Wrapper), Vec::<String>::new());
+        let faults = records.launch_faults(Launch::Product);
+        assert_eq!(faults.len(), 1, "{faults:?}");
+        assert!(faults[0].contains("1 wrapper records"), "{faults:?}");
         assert!(
             std::fs::read_to_string(&script)
                 .unwrap()
