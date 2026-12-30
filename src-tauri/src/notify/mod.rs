@@ -93,6 +93,13 @@ pub struct PhoneNotice {
     /// the kind, and for some kinds the name of one agent, a count or the
     /// names of guardrails. Never a message body, a tool input or a path.
     pub text: String,
+    /// Phone issue 2.1: the name of the room, as the text has it, for the
+    /// field `roomName` of the frame `Notice` (`docs/design-phone.md`,
+    /// section 7.2).
+    pub room_name: String,
+    /// Phone issue 2.1: the name of the one agent of the notice, when the
+    /// text names one (`memberName` of the frame `Notice`).
+    pub member_name: Option<String>,
 }
 
 /// The phones of remote access (`docs/design-phone.md`, section 17).

@@ -14,11 +14,17 @@ import type { DataInfo } from "../../bindings/DataInfo";
 import type { ExportFormat } from "../../bindings/ExportFormat";
 import type { ExportReceipt } from "../../bindings/ExportReceipt";
 import type { RoomSummary } from "../../bindings/RoomSummary";
+import { COMMANDS } from "../../core/commands";
 import { errorText, shortenHome } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { EXPORT_WARNING } from "../../core/exportWarning";
+import { platform } from "../../core/platform";
 import { isolated } from "./isolate";
 import "./settings.css";
+
+/** The phone (phone issue 3.3): the actions of this group that only the computer has. */
+export const AT_THE_COMPUTER =
+  "At the computer, this group also shows the folders in the file manager, deletes the database copies and exports a room.";
 
 export type DataGroupProps = {
   info: DataInfo;
@@ -187,7 +193,9 @@ export function DataGroup(props: DataGroupProps): JSX.Element {
     }
   }
 
-  function revealButton(which: Which, what: string): JSX.Element {
+  function revealButton(which: Which, what: string): JSX.Element | null {
+    // The phone (phone issue 3.3): the file manager is at the computer.
+    if (!platform.canRun(COMMANDS.revealDataDir)) return null;
     return (
       <button
         type="button"
@@ -247,7 +255,8 @@ export function DataGroup(props: DataGroupProps): JSX.Element {
               <li key={`${copy.targetVersion}-${copy.madeAt}`}>{copyText(copy)}</li>
             ))}
           </ul>
-          {copiesPhase === "asking" || copiesPhase === "deleting" ? (
+          {!platform.canRun(COMMANDS.deleteDatabaseCopies) ? null : copiesPhase === "asking" ||
+            copiesPhase === "deleting" ? (
             <div className="settings-actions">
               <p className="settings-warning" id={`${id}-copies-question`} role="note">
                 {DELETE_COPIES_QUESTION}
@@ -298,80 +307,86 @@ export function DataGroup(props: DataGroupProps): JSX.Element {
         </p>
       )}
 
-      <h3 className="settings-subheading">Export a room</h3>
-      {rooms.length === 0 ? (
-        <p className="hint">No room to export.</p>
-      ) : (
+      {platform.canRun(COMMANDS.exportRoom) ? (
         <>
-          <div className="settings-field">
-            <label htmlFor={`${id}-room`}>Room</label>
-            <select
-              id={`${id}-room`}
-              value={roomId ?? ""}
-              onChange={(event) => {
-                setChosen(event.target.value);
-                setExportResult(null);
-              }}
-            >
-              {rooms.map((room) => (
-                <option key={room.id} value={room.id}>
-                  {isolated(room.name)}
-                </option>
-              ))}
-            </select>
-          </div>
-          <fieldset className="settings-plain settings-field">
-            <legend>Format</legend>
-            {FORMATS.map((item) => (
-              <label className="settings-check" key={item.value}>
-                <input
-                  type="radio"
-                  name={`${id}-format`}
-                  value={item.value}
-                  checked={format === item.value}
-                  onChange={() => {
-                    setFormat(item.value);
+          <h3 className="settings-subheading">Export a room</h3>
+          {rooms.length === 0 ? (
+            <p className="hint">No room to export.</p>
+          ) : (
+            <>
+              <div className="settings-field">
+                <label htmlFor={`${id}-room`}>Room</label>
+                <select
+                  id={`${id}-room`}
+                  value={roomId ?? ""}
+                  onChange={(event) => {
+                    setChosen(event.target.value);
                     setExportResult(null);
                   }}
-                />
-                {item.label}
-              </label>
-            ))}
-          </fieldset>
-          <p className="settings-warning" id={`${id}-warning`} role="note">
-            {EXPORT_WARNING}
-          </p>
-          <div className="settings-actions">
-            <button
-              type="button"
-              aria-disabled={exporting}
-              aria-describedby={`${id}-warning`}
-              onClick={() => void exportRoom()}
-            >
-              {exporting ? "Exporting…" : "Export room…"}
-            </button>
+                >
+                  {rooms.map((room) => (
+                    <option key={room.id} value={room.id}>
+                      {isolated(room.name)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <fieldset className="settings-plain settings-field">
+                <legend>Format</legend>
+                {FORMATS.map((item) => (
+                  <label className="settings-check" key={item.value}>
+                    <input
+                      type="radio"
+                      name={`${id}-format`}
+                      value={item.value}
+                      checked={format === item.value}
+                      onChange={() => {
+                        setFormat(item.value);
+                        setExportResult(null);
+                      }}
+                    />
+                    {item.label}
+                  </label>
+                ))}
+              </fieldset>
+              <p className="settings-warning" id={`${id}-warning`} role="note">
+                {EXPORT_WARNING}
+              </p>
+              <div className="settings-actions">
+                <button
+                  type="button"
+                  aria-disabled={exporting}
+                  aria-describedby={`${id}-warning`}
+                  onClick={() => void exportRoom()}
+                >
+                  {exporting ? "Exporting…" : "Export room…"}
+                </button>
+              </div>
+              <p className="hint">The app opens a save panel. You choose the file there.</p>
+            </>
+          )}
+          <div aria-live="polite">
+            {exportResult?.kind === "written" && (
+              <p className="hint">
+                The room is exported to{" "}
+                <bdi className="settings-path" dir="ltr">
+                  {shortenHome(exportResult.receipt.path)}
+                </bdi>{" "}
+                ({sizeText(exportResult.receipt.bytes)}).
+              </p>
+            )}
+            {exportResult?.kind === "cancelled" && (
+              <p className="hint">The export is cancelled. No file was written.</p>
+            )}
           </div>
-          <p className="hint">The app opens a save panel. You choose the file there.</p>
+          {exportResult?.kind === "failed" && (
+            <p className="field-error" role="alert">
+              The room was not exported: {errorText(exportResult.error)}
+            </p>
+          )}
         </>
-      )}
-      <div aria-live="polite">
-        {exportResult?.kind === "written" && (
-          <p className="hint">
-            The room is exported to{" "}
-            <bdi className="settings-path" dir="ltr">
-              {shortenHome(exportResult.receipt.path)}
-            </bdi>{" "}
-            ({sizeText(exportResult.receipt.bytes)}).
-          </p>
-        )}
-        {exportResult?.kind === "cancelled" && (
-          <p className="hint">The export is cancelled. No file was written.</p>
-        )}
-      </div>
-      {exportResult?.kind === "failed" && (
-        <p className="field-error" role="alert">
-          The room was not exported: {errorText(exportResult.error)}
-        </p>
+      ) : (
+        <p className="hint">{AT_THE_COMPUTER}</p>
       )}
     </fieldset>
   );

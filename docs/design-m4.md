@@ -1081,6 +1081,7 @@ An AppImage takes GTK 3, the graphics libraries and some base libraries from the
 - A real login shell with the files of a user. The probe ran with a stand-in shell in the packages, and with bash and zsh in the tests of CI.
 - An update over an older version, and arm64.
 - The update from the app (`docs/design-updater.md`, sections 6 and 6.3): the AppImage install and its restart by `platform::start_app_image`, and the `.deb` that reads the key of the AppImage and opens the release page. The only install on Linux is the install case of `tests/update_server.rs` in CI: it writes an AppImage into a temporary folder and starts nothing.
+- The owner of the bus connection of each CLI (S1 of #431, `docs/design-agent-identity.md`, section 12). In v0.2.0 the bus runs no peer check on Linux (owner decision O9), so the limit of v0.1.0 stays: an agent that can read the data directory can act as another member.
 
 ## 12. Rotating log files (#231, PRD 12)
 

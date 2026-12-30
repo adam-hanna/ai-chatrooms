@@ -160,7 +160,7 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
   const adoptProblem = props.sessions === undefined ? null : adoptError(adopt, room.repoPath);
   const blocked = hasErrors(errors) || catchUpProblem !== null || adoptProblem !== null || full;
 
-  async function submit(): Promise<void> {
+  async function submit(close: () => void): Promise<void> {
     setShowErrors(true);
     if (blocked) {
       return;
@@ -171,7 +171,7 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
       catchUp: catchUpOf(catchUp),
       adopt: props.sessions === undefined ? null : adoptOf(adopt),
     });
-    props.onClose();
+    close();
   }
 
   return (
@@ -182,6 +182,7 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
       roomPromptBytes={otherPromptBytes(members)}
       onSubmit={submit}
       onClose={props.onClose}
+      item={{ key: `agent-dialog:add:${room.id}:${agent.name.trim()}`, roomId: room.id }}
       returnFocus={props.returnFocus}
       failurePrefix="The agent was not added:"
       submitBlocked={blocked && showErrors}

@@ -13,6 +13,7 @@ import type { ApprovalAnswer } from "./bindings/ApprovalAnswer";
 import type { MemberView } from "./bindings/MemberView";
 import type { NewRoom } from "./bindings/NewRoom";
 import type { RoomSettings } from "./bindings/RoomSettings";
+import type { RoomSnapshot } from "./bindings/RoomSnapshot";
 import { COMMANDS } from "./core/commands";
 import { errorText } from "./core/coreText";
 import { type CoreError, toCoreError } from "./core/errors";
@@ -21,7 +22,9 @@ import type { AgentViewApi } from "./features/agentView/controller";
 import { ApprovalsTray } from "./features/approvals/ApprovalsTray";
 import { approvalsWaitText, type RoomCalls, RoomView } from "./features/room/RoomView";
 import { type PageGuard, PageGuardContext, useBackLayer } from "./features/roomSettings/Modal";
+import { type LateFailure, LateFailureContext } from "./features/roomSettings/pageWrite";
 import { RoomDeletedNotice } from "./features/roomSettings/RoomDeletedNotice";
+import { SubPageContext, type SubPageHost } from "./features/roomSettings/subPage";
 import { SettingsPage, type SettingsPageProps } from "./features/settings/SettingsPage";
 import { Sidebar } from "./features/sidebar/Sidebar";
 import { type UpdateApi, updateApi } from "./features/update/api";
@@ -89,6 +92,11 @@ export function App(props: {
     },
     [actions],
   );
+  // The phone: the room shows only when `show` says so at the answer.
+  const createRoomShown = useCallback(
+    (spec: NewRoom, show: () => boolean) => actions.createRoom(spec, { show }),
+    [actions],
+  );
   const showSidebar = state.core.state === "ready" && state.roomsLoaded;
   // The core sends the names with each request. The members of the active
   // room are the second source of the tray.
@@ -118,7 +126,7 @@ export function App(props: {
         findMember={findMember}
         wizardStart={wizardStart}
         onOpenWizard={openWizard}
-        createRoom={createRoom}
+        createRoom={createRoomShown}
         templateNames={templateNames}
         renderMain={renderMain}
         roomRenders={rendersRoomView(state)}
@@ -248,8 +256,9 @@ export function App(props: {
             providers={state.providers}
             templates={state.templates}
             api={actions.wizardApi}
-            onCreate={createRoom}
+            onCreate={phone?.onCreate ?? createRoom}
             onCancel={phone?.onBack ?? actions.closeWizard}
+            createWaiting={phone?.createWaiting ?? false}
             {...wizardM3}
           />
         </div>
@@ -525,14 +534,26 @@ type PhoneMain = {
   onBack: () => void;
   shown: boolean;
   requests: { count: number; onOpen: () => void };
+  /** The wizard: the create of the shell (it shows the room only from the wizard that sent it). */
+  onCreate?: (spec: NewRoom) => Promise<void>;
+  /** The wizard: a create of an earlier wizard still waits. */
+  createWaiting?: boolean;
 };
 
 /**
  * The pages of the phone over the list of rooms (docs/design-phone.md,
  * section 14.2). `main` is the page of `state.view`: a room, the wizard or
- * the settings. `approvals` is the page of the approvals tray.
+ * the settings. `sub` is a page that a component of `main` opens (phone issue
+ * 3.3, `SubPageHost`): the card of an agent, or one settings group.
+ * `approvals` is the page of the approvals tray.
  */
-export type PhonePage = "main" | "approvals";
+export type PhonePage = "main" | "sub" | "approvals";
+
+/** The pages whose writes have a time limit: Back waits for them and says why. */
+const PAGES_THAT_WAIT: readonly PhonePage[] = ["main", "sub"];
+
+/** A notice of the phone shell after a late write; `made`: a room that a create made. */
+type ShellNotice = LateFailure & { made?: boolean };
 
 /**
  * The phone form of the shell (docs/design-phone.md, section 14; phone issue
@@ -574,7 +595,7 @@ function PhoneShell(props: {
   findMember: (memberId: string) => MemberView | null;
   wizardStart: WizardStart;
   onOpenWizard: (start: WizardStart) => void;
-  createRoom: (spec: NewRoom) => Promise<void>;
+  createRoom: (spec: NewRoom, show: () => boolean) => Promise<RoomSnapshot>;
   templateNames: readonly string[];
   renderMain: (phone: PhoneMain) => JSX.Element;
   /** `renderMain` gives a `RoomView`: it has its own Back. */
@@ -585,19 +606,27 @@ function PhoneShell(props: {
   const [, setGuardChanges] = useState(0);
   const [guards] = useState(() => {
     const changed = () => setGuardChanges((count) => count + 1);
-    return { main: createPageGuard(changed), approvals: createPageGuard(changed) };
+    return {
+      main: createPageGuard(changed),
+      sub: createPageGuard(changed),
+      approvals: createPageGuard(changed),
+    };
   });
   const [pages, setPages] = useState<PhonePage[]>([]);
   const top = pages.at(-1) ?? null;
   const topNow = useRef(top);
   topNow.current = top;
   const mainOpen = pages.includes("main");
-  // The text after a refused Back (the page of a room while a send runs).
-  const [refused, setRefused] = useState<string | null>(null);
-  const mainBusy = guards.main.busy();
+  const subOpen = pages.includes("sub");
+  // The sub page (phone issue 3.3): its key, its title and the element of its body.
+  const [sub, setSub] = useState<{ key: string; title: string } | null>(null);
+  const [subBody, setSubBody] = useState<HTMLElement | null>(null);
+  // The text after a refused Back (a write with a time limit runs in the page).
+  const [refused, setRefused] = useState<{ page: PhonePage; text: string } | null>(null);
+  const refusedBusy = refused !== null && guards[refused.page].busy();
   useEffect(() => {
-    if (!mainBusy) setRefused(null);
-  }, [mainBusy]);
+    if (!refusedBusy) setRefused(null);
+  }, [refusedBusy]);
   // The failed answers that came while the approvals page did not show, one
   // for each request. A notice goes when its request leaves the list.
   const [answerFailures, setAnswerFailures] = useState<{ id: string; text: string }[]>([]);
@@ -610,6 +639,57 @@ function PhoneShell(props: {
       return next.length === current.length ? current : next;
     });
   }, [state.approvals]);
+  // The notices of the writes that ended after their form went (review of
+  // PR #608, P1-A and decision 1): a room that a wizard made after the user
+  // left it, and each failed write. One notice for each item. A notice goes
+  // with its own OK or Open, when a new write of its item starts, and when
+  // its room goes. A notice "the room was made" also goes when its room
+  // opens from the list.
+  const [lateNotices, setLateNotices] = useState<ShellNotice[]>([]);
+  const addLateNotice = useCallback((notice: ShellNotice) => {
+    setLateNotices((current) => [...current.filter((item) => item.key !== notice.key), notice]);
+  }, []);
+  const dropLateNotices = useCallback((drop: (notice: ShellNotice) => boolean) => {
+    setLateNotices((current) => {
+      const next = current.filter((notice) => !drop(notice));
+      return next.length === current.length ? current : next;
+    });
+  }, []);
+  // `pnpm dev:phone` only (the mode `PHONE_BROWSER_MODE` of
+  // `src/phone/modules.ts`; the desktop build must not import that folder):
+  // a hook that puts invented notices in the shell, for the screenshots of
+  // many notices. Vite writes the mode as a constant, so each other build
+  // drops this code.
+  useEffect(() => {
+    if (import.meta.env.MODE !== "phone-browser") return;
+    const dev = window as { __aichatroomsDevNotice?: ((notice: ShellNotice) => void) | undefined };
+    dev.__aichatroomsDevNotice = addLateNotice;
+    return () => {
+      dev.__aichatroomsDevNotice = undefined;
+    };
+  }, [addLateNotice]);
+  // The number of the last write of each item that succeeded. A failure of
+  // an older write gives no notice: it would say the opposite of the later
+  // write (for example "not removed" for an agent that is gone).
+  const successes = useRef(new Map<string, number>());
+  const lateFailures = useMemo(
+    () => ({
+      report(notice: LateFailure) {
+        const done = successes.current.get(notice.key);
+        if (done !== undefined && (notice.started ?? 0) < done) return;
+        addLateNotice(notice);
+      },
+      clear: (key: string) => dropLateNotices((notice) => notice.key === key),
+      succeeded(key: string, started: number) {
+        if ((successes.current.get(key) ?? 0) < started) successes.current.set(key, started);
+        dropLateNotices((notice) => notice.key === key && (notice.started ?? 0) < started);
+      },
+    }),
+    [addLateNotice, dropLateNotices],
+  );
+  useEffect(() => {
+    dropLateNotices((notice) => notice.roomId !== null && state.rooms[notice.roomId] === undefined);
+  }, [state.rooms, dropLateNotices]);
   // The control that opened each page, for the focus after Back.
   const openers = useRef<Partial<Record<PhonePage, HTMLElement>>>({});
   const closed = useRef<PhonePage | null>(null);
@@ -619,14 +699,21 @@ function PhoneShell(props: {
   const shownRoom = useRef<string | null>(null);
   const view = useRef(state.view);
   view.current = state.view;
+  const pagesNow = useRef(pages);
+  pagesNow.current = pages;
+  // Each open of the wizard has its own number: a create shows its room only
+  // when the wizard that sent it is still the page (review of PR #608, P1-A).
+  const wizardOpen = useRef(0);
+  const [waitingCreates, setWaitingCreates] = useState<number[]>([]);
 
   const closePage = useCallback(
     (page: PhonePage): boolean => {
-      // A send runs in the page of the room: it stays, and says why. The send
-      // has a time limit, so the page is free again in at most 30 s. The
-      // approvals page leaves at once (its answer has no time limit).
-      if (page === "main" && guards.main.busy()) {
-        setRefused(guards.main.reason());
+      // A write with a time limit runs in the page (a send of the room, a
+      // save of a form: at most 30 s): it stays, and says why. The approvals
+      // page leaves at once (its answer has no time limit).
+      const guard = guards[page];
+      if (PAGES_THAT_WAIT.includes(page) && guard.busy()) {
+        setRefused({ page, text: guard.reason() ?? "" });
         return false;
       }
       closed.current = page;
@@ -643,6 +730,10 @@ function PhoneShell(props: {
     },
     [actions, guards],
   );
+  // The sub page goes with the page under it (a slice of the stack above).
+  useEffect(() => {
+    if (!subOpen) setSub(null);
+  }, [subOpen]);
   const openPage = useCallback((page: PhonePage) => {
     const opener = document.activeElement;
     if (opener instanceof HTMLElement && opener !== document.body) openers.current[page] = opener;
@@ -682,22 +773,74 @@ function PhoneShell(props: {
       ?.querySelector<HTMLElement>("h1")
       ?.focus();
   }, [top]);
+  // A room that opens (from the list or from a notice) takes away only the
+  // notice "the room was made": that notice is done. A failure notice of the
+  // room stays until its own OK or Open, a new write of its item or the end
+  // of its room (review of PR #608, P3 2).
   const openRoom = useCallback(
     (roomId: string) => {
+      dropLateNotices((notice) => notice.made === true && notice.roomId === roomId);
       actions.selectRoom(roomId);
       shownRoom.current = roomId;
       openPage("main");
     },
-    [actions, openPage],
+    [actions, openPage, dropLateNotices],
   );
   const openWizard = useCallback(
     (start: WizardStart) => {
       shownRoom.current = null;
+      wizardOpen.current += 1;
       props.onOpenWizard(start);
       openPage("main");
     },
     [props.onOpenWizard, openPage],
   );
+  // The create of a wizard. It has no time limit (design 7.4), and the user
+  // can leave the wizard after 30 s (`usePageWrite`). The room then does not
+  // take the page that shows: a notice names it, with Open. A failure after
+  // the user left also goes to a notice.
+  const { createRoom: create } = props;
+  const createFromWizard = useCallback(
+    async (spec: NewRoom) => {
+      const sender = wizardOpen.current;
+      const stillOpen = () =>
+        wizardOpen.current === sender &&
+        view.current === "wizard" &&
+        pagesNow.current.includes("main");
+      setWaitingCreates((current) => [...current, sender]);
+      try {
+        let shown = true;
+        const snapshot = await create(spec, () => {
+          shown = stillOpen();
+          return shown;
+        });
+        if (!shown) {
+          addLateNotice({
+            key: `made:${snapshot.room.id}`,
+            text: `The room ${snapshot.room.name} was made.`,
+            roomId: snapshot.room.id,
+            made: true,
+          });
+        }
+      } catch (reason: unknown) {
+        if (!stillOpen()) {
+          addLateNotice({
+            key: `create:${sender}`,
+            text: `The room ${spec.name} was not made: ${errorText(toCoreError(reason))}`,
+            roomId: null,
+          });
+        }
+        throw reason;
+      } finally {
+        setWaitingCreates((current) => {
+          const index = current.indexOf(sender);
+          return index === -1 ? current : [...current.slice(0, index), ...current.slice(index + 1)];
+        });
+      }
+    },
+    [create, addLateNotice],
+  );
+  const createWaiting = waitingCreates.some((sender) => sender !== wizardOpen.current);
   const openSettings = useCallback(() => {
     shownRoom.current = null;
     actions.openSettings();
@@ -712,12 +855,60 @@ function PhoneShell(props: {
     if (shownRoom.current === null) {
       shownRoom.current = activeRoomId;
     } else if (shownRoom.current !== activeRoomId || state.roomDeleted !== null) {
-      // Only the page of the room goes: an approvals page over it stays.
+      // Only the page of the room goes, with its sub page (the card of an
+      // agent of the room): an approvals page over it stays.
       shownRoom.current = null;
-      setPages((current) => current.filter((page) => page !== "main"));
+      setPages((current) => current.filter((page) => page !== "main" && page !== "sub"));
     }
   }, [mainOpen, state.view, activeRoomId, state.roomDeleted]);
 
+  // A delete of the last room turns the view of the room page to the wizard
+  // (the reducer). The phone closes the page and shows the empty list, with
+  // the notice of the delete (review of PR #608, decision 2). The view stays
+  // "wizard" under the list, as after the first list with no room: a change
+  // of the view would take the notice away.
+  useEffect(() => {
+    if (mainOpen && state.view === "wizard" && shownRoom.current !== null) {
+      shownRoom.current = null;
+      setPages((current) => current.filter((page) => page !== "main" && page !== "sub"));
+    }
+  }, [mainOpen, state.view]);
+
+  const subKey = useRef<string | null>(null);
+  subKey.current = sub?.key ?? null;
+  // The view of the page under the sub page. A sub page belongs to it: when
+  // the page under it shows another view or another room (a delete of the
+  // last room gives the wizard), the sub page goes. Only the view of a room
+  // has a room: a room that becomes active under Settings (a late create with
+  // no room before it) does not close a settings group (review of PR #608, P2-C).
+  const ownerNow = state.view === "room" ? `room:${state.activeRoomId ?? ""}` : state.view;
+  const owner = useRef(ownerNow);
+  owner.current = ownerNow;
+  const [subOwner, setSubOwner] = useState<string | null>(null);
+  useEffect(() => {
+    if (subOpen && subOwner !== null && subOwner !== ownerNow) {
+      setPages((current) => current.filter((page) => page !== "sub"));
+    }
+  }, [subOpen, subOwner, ownerNow]);
+  const subHost = useMemo<SubPageHost>(
+    () => ({
+      open(key, title) {
+        setSub({ key, title });
+        setSubOwner(owner.current);
+        openPage("sub");
+      },
+      close(key) {
+        if (subKey.current !== key) return;
+        closed.current = "sub";
+        setPages((current) => current.filter((page) => page !== "sub"));
+      },
+      openKey: sub?.key ?? null,
+      shown: top === "sub",
+      body: subBody,
+      guard: guards.sub,
+    }),
+    [openPage, sub, top, subBody, guards],
+  );
   // The controller marks the active room as read only while its chat shows.
   // The list of rooms does not show it (docs/design-phone.md, section 11.2).
   const roomShows = mainOpen && top === "main" && state.view === "room";
@@ -769,35 +960,68 @@ function PhoneShell(props: {
         <span className="phone-approvals-bar-open"> · Open</span>
       </button>
     ) : null;
+  // The notices of the shell are in one box with a height limit and its own
+  // scroll: many notices never cover the page (review of PR #608, P3 1). The
+  // reason of a refused Back is outside the box, so that it always shows.
   const notices = (
     <>
-      <Notice
-        what="The open approval requests could not be read"
-        error={state.readErrors.approvals}
-        onRetry={actions.reload}
-      />
-      <RoomDeletedNotice deleted={state.roomDeleted} onDismiss={actions.dismissRoomDeleted} />
-      {answerFailures.map((failure) => (
-        <div key={failure.id} className="notice notice-error" role="alert">
-          <span>{failure.text}</span>{" "}
-          <button type="button" onClick={openApprovals}>
-            Open
-          </button>{" "}
-          <button
-            type="button"
-            onClick={() =>
-              setAnswerFailures((current) => current.filter((item) => item.id !== failure.id))
-            }
-          >
-            OK
-          </button>
-        </div>
-      ))}
-      {refused !== null && mainBusy && (
+      {refused !== null && refusedBusy && (
         <p className="notice phone-busy" role="status">
-          {refused}
+          {refused.text}
         </p>
       )}
+      <div className="phone-notices">
+        <Notice
+          what="The open approval requests could not be read"
+          error={state.readErrors.approvals}
+          onRetry={actions.reload}
+        />
+        <RoomDeletedNotice deleted={state.roomDeleted} onDismiss={actions.dismissRoomDeleted} />
+        {answerFailures.map((failure) => (
+          <div key={failure.id} className="notice notice-error" role="alert">
+            <span>{failure.text}</span>{" "}
+            <button type="button" onClick={openApprovals}>
+              Open
+            </button>{" "}
+            <button
+              type="button"
+              onClick={() =>
+                setAnswerFailures((current) => current.filter((item) => item.id !== failure.id))
+              }
+            >
+              OK
+            </button>
+          </div>
+        ))}
+        {lateNotices.map((notice) => (
+          <div
+            key={notice.key}
+            className={notice.made === true ? "notice" : "notice notice-error"}
+            role={notice.made === true ? "status" : "alert"}
+          >
+            <span>{notice.text}</span>{" "}
+            {notice.roomId !== null && state.rooms[notice.roomId] !== undefined && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    dropLateNotices((item) => item.key === notice.key);
+                    if (notice.roomId !== null) openRoom(notice.roomId);
+                  }}
+                >
+                  Open
+                </button>{" "}
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => dropLateNotices((item) => item.key === notice.key)}
+            >
+              OK
+            </button>
+          </div>
+        ))}
+      </div>
     </>
   );
 
@@ -807,36 +1031,49 @@ function PhoneShell(props: {
   };
 
   return (
-    <div className={roomPage ? "app phone-app phone-app-room" : "app phone-app"}>
-      {/* The layers come before the pages (the rule of `useBackLayer`). */}
-      {pages.map((page) => (
-        <PageLayer key={page} onClose={() => closePage(page)} />
-      ))}
-      {notices}
-      {approvalsBar}
-      <PageSlot shown={top === null} slotRef={slotRef("list")}>
-        {renderList()}
-      </PageSlot>
-      {mainOpen && (
-        <PageSlot
-          shown={top === "main"}
-          guard={guards.main}
-          room={props.roomRenders && state.view === "room"}
-          slotRef={slotRef("main")}
-        >
-          {renderMainPage()}
-        </PageSlot>
-      )}
-      {approvalsMounted && (
-        <PageSlot
-          shown={top === "approvals"}
-          guard={guards.approvals}
-          slotRef={slotRef("approvals")}
-        >
-          {renderApprovals()}
-        </PageSlot>
-      )}
-    </div>
+    <SubPageContext.Provider value={subHost}>
+      <LateFailureContext.Provider value={lateFailures}>
+        <div className={roomPage ? "app phone-app phone-app-room" : "app phone-app"}>
+          {/* The layers come before the pages (the rule of `useBackLayer`). */}
+          {pages.map((page) => (
+            <PageLayer key={page} onClose={() => closePage(page)} />
+          ))}
+          {notices}
+          {approvalsBar}
+          <PageSlot shown={top === null} slotRef={slotRef("list")}>
+            {renderList()}
+          </PageSlot>
+          {mainOpen && (
+            <PageSlot
+              shown={top === "main"}
+              guard={guards.main}
+              room={props.roomRenders && state.view === "room"}
+              page={state.view === "wizard" || state.view === "settings"}
+              slotRef={slotRef("main")}
+            >
+              {renderMainPage()}
+            </PageSlot>
+          )}
+          {subOpen && (
+            <PageSlot shown={top === "sub"} guard={guards.sub} page slotRef={slotRef("sub")}>
+              <div className="phone-page">
+                <PageBar title={sub?.title ?? ""} onBack={() => closePage("sub")} />
+                <main className="app-main phone-main phone-sub" ref={setSubBody} />
+              </div>
+            </PageSlot>
+          )}
+          {approvalsMounted && (
+            <PageSlot
+              shown={top === "approvals"}
+              guard={guards.approvals}
+              slotRef={slotRef("approvals")}
+            >
+              {renderApprovals()}
+            </PageSlot>
+          )}
+        </div>
+      </LateFailureContext.Provider>
+    </SubPageContext.Provider>
   );
 
   function renderList(): JSX.Element {
@@ -891,6 +1128,8 @@ function PhoneShell(props: {
             onBack: back,
             shown: top === "main",
             requests,
+            onCreate: createFromWizard,
+            createWaiting,
           })}
         </main>
       </div>
@@ -965,11 +1204,14 @@ function PageSlot(props: {
   guard?: PageGuard;
   /** The slot holds a `RoomView`: on a phone on its side it scrolls as a whole (App.phone.css). */
   room?: boolean;
+  /** The slot holds a page of forms: on a phone on its side it scrolls as a whole too (phone issue 3.3). */
+  page?: boolean;
   slotRef: (element: HTMLDivElement | null) => void;
   children: ReactNode;
 }): JSX.Element {
   const classes = ["phone-slot"];
   if (props.room === true) classes.push("phone-slot-room");
+  if (props.page === true) classes.push("phone-slot-page");
   if (!props.shown) classes.push("phone-slot-under");
   return (
     <PageGuardContext.Provider value={props.guard ?? null}>

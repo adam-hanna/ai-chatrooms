@@ -21,8 +21,8 @@
 //!   A change has a request ID and no limit while the connection is alive.
 //!   It stays open over a break: after a new connection with the same
 //!   `bootId` the phone sends it again with the same ID. After a new `bootId`,
-//!   or 5 minutes with no connection, the phone never sends it again and says
-//!   [`OUTCOME_UNKNOWN`] (section 6.4).
+//!   or 5 minutes after its first send ([`OPEN_CHANGE_LIFE`]), the phone never
+//!   sends it again and says [`OUTCOME_UNKNOWN`] (section 6.4).
 //! - [`begin_pairing`]: the phone part of a pairing (section 8.1). The phone
 //!   refuses a pairing text whose secret is not exactly 32 bytes, derives the
 //!   pairing key with [`pairing::pairing_key_seed`], and connects on an
@@ -78,12 +78,18 @@ pub const OUTCOME_UNKNOWN: &str =
 pub const CODE_USED: &str = "Another device used this code. Choose 'Do not allow' at the computer.";
 
 /// A change that was open at a break is sent again only within this time
-/// with no connection (section 6.4).
+/// from its first send (section 6.4). The ledger of the computer keeps an
+/// ended entry for this time from the end of the change, which is later
+/// than the first send: so the phone never sends a change again after the
+/// computer forgot it.
 pub const OPEN_CHANGE_LIFE: Duration = Duration::from_secs(5 * 60);
 
-/// At most this many changes are open at the same time. The ledger of the
-/// computer keeps 64 entries for each phone; a new change waits in the phone
-/// (section 6.4).
+/// At most this many changes are open at the same time (the 64 entries of
+/// the ledger of the computer). Issue 2.1: the computer also refuses a new
+/// change with `unavailable` when its 64 entries run or ended in the last
+/// 5 minutes, so a phone with fewer open changes can get that refusal; the
+/// phone app shows it (issue 4.1). A change over this count waits in the
+/// phone.
 pub const MAX_OPEN_CHANGES: usize = 64;
 
 /// The reads that keep their own limit in the core, not the 60 s of a read
@@ -391,7 +397,8 @@ pub enum CallError {
     /// A read had no answer in 60 s (section 7.4). Try again.
     TimedOut,
     /// A change whose outcome is not known: the computer restarted (a new
-    /// `bootId`), 5 minutes passed with no connection, or the link stopped.
+    /// `bootId`), 5 minutes passed from its first send with no answer, or the
+    /// link stopped.
     /// The phone never sends it again ([`OUTCOME_UNKNOWN`]).
     OutcomeUnknown,
     /// Only the computer can run this command.
@@ -552,13 +559,21 @@ enum CallFault {
     BadFrame,
 }
 
-/// One call on its own stream: one frame out, one frame back.
-async fn call_on(session: &Session, call: &Call) -> Result<Reply, CallFault> {
+/// One call on its own stream: one frame out, one frame back. `written`
+/// hears when the frame is out (or when the call ends before that).
+async fn call_on(
+    session: &Session,
+    call: &Call,
+    written: Option<oneshot::Sender<()>>,
+) -> Result<Reply, CallFault> {
     let (mut send, mut recv) = session.conn.open_bi().await.map_err(|_| CallFault::Lost)?;
     wire::write_frame(&mut send, call, CALL_FRAME_MAX)
         .await
         .map_err(|_| CallFault::Lost)?;
     let _ = send.shutdown().await;
+    if let Some(written) = written {
+        let _ = written.send(());
+    }
     match wire::read_frame::<Reply, _>(&mut recv, REPLY_FRAME_MAX).await {
         Ok(reply) => Ok(reply),
         Err(error) if error.close_code().is_some() => Err(CallFault::BadFrame),
@@ -667,7 +682,16 @@ struct OpenChange {
     done: oneshot::Sender<Result<Value, CallError>>,
     /// The session whose task runs it now, if one does.
     on_session: Option<u64>,
+    /// The time of its first send. It is never sent again from
+    /// [`OPEN_CHANGE_LIFE`] after it, also when connections come and go.
+    first_sent: i64,
     _slot: OwnedSemaphorePermit,
+}
+
+impl OpenChange {
+    fn end_of_life(&self) -> i64 {
+        self.first_sent.saturating_add(millis(OPEN_CHANGE_LIFE))
+    }
 }
 
 #[derive(Default)]
@@ -676,7 +700,6 @@ struct Inner {
     session: Option<Arc<Session>>,
     open: HashMap<String, OpenChange>,
     boot_id: Option<String>,
-    lost_at: Option<i64>,
     interest: Option<FromPhone>,
 }
 
@@ -734,13 +757,23 @@ impl Shared {
         self.state.send_replace(state);
     }
 
+    /// The first end of life of an open change.
     fn open_deadline(inner: &Inner) -> Option<i64> {
-        if inner.open.is_empty() {
-            return None;
-        }
-        inner
-            .lost_at
-            .map(|lost| lost.saturating_add(millis(OPEN_CHANGE_LIFE)))
+        inner.open.values().map(OpenChange::end_of_life).min()
+    }
+
+    /// Takes each open change at the end of its life at `now`.
+    fn take_expired(inner: &mut Inner, now: i64) -> Vec<OpenChange> {
+        let expired: Vec<String> = inner
+            .open
+            .iter()
+            .filter(|(_, change)| change.end_of_life() <= now)
+            .map(|(id, _)| id.clone())
+            .collect();
+        expired
+            .iter()
+            .filter_map(|id| inner.open.remove(id))
+            .collect()
     }
 
     /// Ends each open change with [`CallError::OutcomeUnknown`].
@@ -785,12 +818,7 @@ impl Shared {
             let now = self.clock.now_ms();
             let deadline = Self::open_deadline(&self.inner());
             if deadline.is_some_and(|deadline| deadline <= now) {
-                let open: Vec<_> = self
-                    .inner()
-                    .open
-                    .drain()
-                    .map(|(_, change)| change)
-                    .collect();
+                let open = Self::take_expired(&mut self.inner(), now);
                 Self::fail_open(open);
                 continue;
             }
@@ -928,15 +956,13 @@ async fn begin(
             .boot_id
             .as_ref()
             .is_some_and(|boot| *boot != session.boot_id);
-        let too_late = Shared::open_deadline(&inner).is_some_and(|deadline| deadline <= now);
-        let stale: Vec<OpenChange> = if restarted || too_late {
+        let stale: Vec<OpenChange> = if restarted {
             inner.open.drain().map(|(_, change)| change).collect()
         } else {
-            Vec::new()
+            Shared::take_expired(&mut inner, now)
         };
         inner.boot_id = Some(session.boot_id.clone());
         inner.session = Some(session.clone());
-        inner.lost_at = None;
         if let Some(relay) = session.conn.relay() {
             inner.relay = Some(relay);
         }
@@ -946,6 +972,37 @@ async fn begin(
         tracing::info!("remote link: the app on the computer restarted");
     }
     Shared::fail_open(stale);
+    // Each open change goes again first, and the app hears the `Welcome` only
+    // after its frame is out (or after a short limit). The app gives its UI a
+    // `core://resync` for the `Welcome`, and the reads of the UI then come
+    // after the changes on the computer (review of the phone design, P2-1).
+    let again: Vec<String> = {
+        let mut inner = shared.inner();
+        inner
+            .open
+            .iter_mut()
+            .filter(|(_, change)| change.on_session != Some(session.id))
+            .map(|(id, change)| {
+                change.on_session = Some(session.id);
+                id.clone()
+            })
+            .collect()
+    };
+    let mut written = Vec::with_capacity(again.len());
+    for id in again {
+        tracing::debug!("remote link: an open change goes again with its request ID");
+        let (out, heard) = oneshot::channel();
+        written.push(heard);
+        shared.spawn(run_change(shared.clone(), session.clone(), id, Some(out)));
+    }
+    if !written.is_empty() {
+        let all_out = async {
+            for heard in written {
+                let _ = heard.await;
+            }
+        };
+        let _ = within(&*shared.clock, CONTROL_WRITE_LIMIT, all_out).await;
+    }
     shared.set_state(LinkState::Connected {
         relayed: session.conn.relayed(),
     });
@@ -961,22 +1018,6 @@ async fn begin(
     shared.spawn(read_events(shared.clone(), session.clone()));
     if let Some(interest) = interest {
         let _ = session.send_control(&*shared.clock, &interest).await;
-    }
-    let again: Vec<String> = {
-        let mut inner = shared.inner();
-        inner
-            .open
-            .iter_mut()
-            .filter(|(_, change)| change.on_session != Some(session.id))
-            .map(|(id, change)| {
-                change.on_session = Some(session.id);
-                id.clone()
-            })
-            .collect()
-    };
-    for id in again {
-        tracing::debug!("remote link: an open change goes again with its request ID");
-        shared.spawn(run_change(shared.clone(), session.clone(), id));
     }
 }
 
@@ -1011,7 +1052,12 @@ async fn read_events(shared: Arc<Shared>, session: Arc<Session>) {
     }
 }
 
-async fn run_change(shared: Arc<Shared>, session: Arc<Session>, id: String) {
+async fn run_change(
+    shared: Arc<Shared>,
+    session: Arc<Session>,
+    id: String,
+    written: Option<oneshot::Sender<()>>,
+) {
     let Some(call) = shared
         .inner()
         .open
@@ -1024,7 +1070,7 @@ async fn run_change(shared: Arc<Shared>, session: Arc<Session>, id: String) {
         let Ok(_permit) = shared.calls.acquire().await else {
             return;
         };
-        call_on(&session, &call).await
+        call_on(&session, &call, written).await
     };
     match outcome {
         Ok(reply) => shared.resolve(&id, reply_result(reply)),
@@ -1052,7 +1098,7 @@ async fn run_read(shared: &Shared, session: &Session, call: &Call) -> Result<Val
     let Ok(_permit) = shared.calls.acquire().await else {
         return Err(CallError::Lost);
     };
-    let work = call_on(session, call);
+    let work = call_on(session, call, None);
     let outcome = if OWN_LIMIT_READS.contains(&call.command.as_str()) {
         Some(work.await)
     } else {
@@ -1087,7 +1133,6 @@ async fn run(shared: Arc<Shared>) {
                 } else {
                     shared.reason_for(&ending)
                 };
-                let now = shared.clock.now_ms();
                 let mut inner = shared.inner();
                 if inner
                     .session
@@ -1096,7 +1141,6 @@ async fn run(shared: Arc<Shared>) {
                 {
                     inner.session = None;
                 }
-                inner.lost_at = Some(now);
                 for change in inner.open.values_mut() {
                     if change.on_session == Some(session.id) {
                         change.on_session = None;
@@ -1235,6 +1279,13 @@ impl Link {
             request_id,
             confirmation,
         };
+        // The arguments alone have a limit of 4 MiB (`wire::CALL_ARGS_MAX`),
+        // not only the frame: a larger call never leaves the phone (review of
+        // the phone design, P3-2).
+        let args_len = serde_json::to_vec(&call.args).map_or(usize::MAX, |bytes| bytes.len());
+        if args_len > wire::CALL_ARGS_MAX {
+            return Err(CallError::TooLarge);
+        }
         wire::encode(&call, CALL_FRAME_MAX).map_err(|_| CallError::TooLarge)?;
         if is_change {
             self.change(call).await
@@ -1266,6 +1317,7 @@ impl Link {
             .await
             .map_err(|_| CallError::NotConnected)?;
         let (done, answer) = oneshot::channel();
+        let first_sent = self.shared.clock.now_ms();
         let session = {
             let mut inner = self.shared.inner();
             let session = inner.session.clone().ok_or(CallError::NotConnected)?;
@@ -1278,13 +1330,14 @@ impl Link {
                     call,
                     done,
                     on_session: Some(session.id),
+                    first_sent,
                     _slot: slot,
                 },
             );
             session
         };
         self.shared
-            .spawn(run_change(self.shared.clone(), session, id));
+            .spawn(run_change(self.shared.clone(), session, id, None));
         answer.await.unwrap_or(Err(CallError::OutcomeUnknown))
     }
 

@@ -1,0 +1,586 @@
+{
+  "computerName": "Mock computer",
+  "answers": {
+    "app_info": {
+      "name": "Test App",
+      "version": "1.2.3",
+      "schemaVersion": 2
+    },
+    "get_agent": {
+      "member": {
+        "id": "moderator",
+        "roomId": "sample-room",
+        "name": "moderator",
+        "kind": "agent",
+        "role": "moderator",
+        "about": "Checks each message between the agents.",
+        "provider": "beta",
+        "model": null,
+        "effort": null,
+        "permissionPreset": "ask",
+        "state": "idle",
+        "error": null,
+        "route": "subscription",
+        "pendingDeliveries": 0,
+        "removed": false,
+        "isModerator": true,
+        "hold": null,
+        "cwd": null,
+        "worktreePath": null,
+        "branch": null,
+        "joinedSeq": 0,
+        "contextPolicy": "compact",
+        "compactThreshold": 75,
+        "context": null,
+        "queued": null,
+        "adopted": false,
+        "promptBytes": 0,
+        "processPreset": null
+      },
+      "roomId": "sample-room",
+      "roomName": "Parser fixes",
+      "roomState": "running"
+    },
+    "get_agent_defaults": {
+      "permissionPreset": "edit_worktree",
+      "workerPolicy": "compact",
+      "moderatorPolicy": "restart",
+      "compactThreshold": 75,
+      "worktree": true,
+      "roles": {}
+    },
+    "get_data_info": {
+      "databasePath": "/data/aichatrooms.sqlite",
+      "logDir": "/data/logs",
+      "databaseBytes": 4096,
+      "copies": [],
+      "copiesError": null
+    },
+    "get_notification_settings": {
+      "approval": true,
+      "agentError": true,
+      "guardrail": true,
+      "quiet": false,
+      "apiKeyRoute": true
+    },
+    "get_provider_settings": {
+      "apiKeyFallback": {}
+    },
+    "get_room": {
+      "room": {
+        "fullAuto": false,
+        "fullAutoEnding": false,
+        "id": "sample-room",
+        "name": "Parser fixes",
+        "brief": "Fix the date parser and add tests for each format.",
+        "repoPath": "/work/sample-repo",
+        "state": "running",
+        "lastSeq": 5,
+        "createdAt": 1767000000,
+        "baseBranch": "main",
+        "settings": {
+          "depthCap": 12,
+          "turnsPerAgentPerHour": 30,
+          "concurrentTurns": 3,
+          "turnBudget": null,
+          "duplicateWindowSecs": 60,
+          "routingTimeoutSecs": 300,
+          "moderatorTurnsPerHour": 120,
+          "waitingPerAgent": 5
+        },
+        "pauseReason": null,
+        "quiet": false,
+        "needsRouting": 0,
+        "readSeq": 5,
+        "closeProposal": null,
+        "hasModerator": true,
+        "needsApproval": 0,
+        "waiting": 0,
+        "moderatorTurns": 2,
+        "turnsUsed": 4
+      },
+      "members": [
+        {
+          "id": "human",
+          "roomId": "sample-room",
+          "name": "human",
+          "kind": "human",
+          "role": "",
+          "about": "",
+          "provider": null,
+          "model": null,
+          "effort": null,
+          "permissionPreset": null,
+          "state": "idle",
+          "error": null,
+          "route": null,
+          "pendingDeliveries": 0,
+          "removed": false,
+          "isModerator": false,
+          "hold": null,
+          "cwd": null,
+          "worktreePath": null,
+          "branch": null,
+          "joinedSeq": 0,
+          "contextPolicy": "compact",
+          "compactThreshold": 75,
+          "context": null,
+          "queued": null,
+          "adopted": false,
+          "promptBytes": 0,
+          "processPreset": null
+        },
+        {
+          "id": "moderator",
+          "roomId": "sample-room",
+          "name": "moderator",
+          "kind": "agent",
+          "role": "moderator",
+          "about": "Checks each message between the agents.",
+          "provider": "beta",
+          "model": null,
+          "effort": null,
+          "permissionPreset": "ask",
+          "state": "idle",
+          "error": null,
+          "route": "subscription",
+          "pendingDeliveries": 0,
+          "removed": false,
+          "isModerator": true,
+          "hold": null,
+          "cwd": null,
+          "worktreePath": null,
+          "branch": null,
+          "joinedSeq": 0,
+          "contextPolicy": "compact",
+          "compactThreshold": 75,
+          "context": null,
+          "queued": null,
+          "adopted": false,
+          "promptBytes": 0,
+          "processPreset": null
+        },
+        {
+          "id": "builder",
+          "roomId": "sample-room",
+          "name": "builder",
+          "kind": "agent",
+          "role": "implementer",
+          "about": "Writes the code.",
+          "provider": "alpha",
+          "model": null,
+          "effort": null,
+          "permissionPreset": "edit_worktree",
+          "state": "running",
+          "error": null,
+          "route": "subscription",
+          "pendingDeliveries": 0,
+          "removed": false,
+          "isModerator": false,
+          "hold": null,
+          "cwd": "/work/sample-repo",
+          "worktreePath": "/work/sample-repo/.aichatrooms/worktrees/builder",
+          "branch": "aichatrooms/builder",
+          "joinedSeq": 0,
+          "contextPolicy": "compact",
+          "compactThreshold": 75,
+          "context": null,
+          "queued": null,
+          "adopted": false,
+          "promptBytes": 0,
+          "processPreset": null
+        },
+        {
+          "id": "checker",
+          "roomId": "sample-room",
+          "name": "checker",
+          "kind": "agent",
+          "role": "reviewer",
+          "about": "Reads each change and runs the tests.",
+          "provider": "beta",
+          "model": null,
+          "effort": null,
+          "permissionPreset": "edit_worktree",
+          "state": "idle",
+          "error": null,
+          "route": "subscription",
+          "pendingDeliveries": 0,
+          "removed": false,
+          "isModerator": false,
+          "hold": null,
+          "cwd": "/work/sample-repo",
+          "worktreePath": "/work/sample-repo/.aichatrooms/worktrees/checker",
+          "branch": "aichatrooms/checker",
+          "joinedSeq": 0,
+          "contextPolicy": "compact",
+          "compactThreshold": 75,
+          "context": null,
+          "queued": null,
+          "adopted": false,
+          "promptBytes": 0,
+          "processPreset": null
+        }
+      ]
+    },
+    "get_room_defaults": {
+      "depthCap": 12,
+      "turnsPerAgentPerHour": 30,
+      "concurrentTurns": 3,
+      "turnBudget": null,
+      "duplicateWindowSecs": 60,
+      "routingTimeoutSecs": 300,
+      "moderatorTurnsPerHour": 120,
+      "waitingPerAgent": 5
+    },
+    "list_approvals": [
+      {
+        "id": "approval-1",
+        "roomId": "sample-room",
+        "memberId": "builder",
+        "memberName": "builder",
+        "roomName": "Parser fixes",
+        "tool": "Bash",
+        "input": "{\"command\":\"git commit -m \\\"Make the seconds optional\\\"\"}",
+        "cwd": "/work/sample-repo/.aichatrooms/worktrees/builder",
+        "note": "Allow once allows the whole line of this request.",
+        "state": "open",
+        "reason": null,
+        "remember": false,
+        "createdAt": 1767000400,
+        "answeredAt": null,
+        "choices": [
+          {
+            "id": "first-words",
+            "kind": "prefix",
+            "starts": [
+              [
+                "git",
+                "commit"
+              ]
+            ],
+            "proposal": true
+          },
+          {
+            "id": "first-word",
+            "kind": "prefix",
+            "starts": [
+              [
+                "git"
+              ]
+            ],
+            "proposal": false
+          },
+          {
+            "id": "exact",
+            "kind": "exact",
+            "starts": [],
+            "proposal": false
+          }
+        ],
+        "unsandboxed": false
+      }
+    ],
+    "list_approval_rules": [],
+    "list_providers": [
+      {
+        "id": "alpha",
+        "displayName": "Alpha CLI",
+        "install": {
+          "state": "installed",
+          "path": "/opt/sample/bin/alpha",
+          "version": "1.0.0"
+        },
+        "missingFlags": [],
+        "credential": "subscription",
+        "loginCommand": "alpha login",
+        "probeFailed": false,
+        "usable": true,
+        "capabilities": {
+          "compact": true,
+          "compactKeep": true,
+          "setModelLive": false,
+          "contextUsage": true,
+          "permissionRequests": true,
+          "listSessions": false,
+          "interrupt": true,
+          "steer": true
+        },
+        "source": null,
+        "versionTested": true,
+        "route": "subscription",
+        "apiKeyFallback": false,
+        "texts": {
+          "presetHelp": {},
+          "settingsNote": null,
+          "adoptNote": null,
+          "approvalNote": null
+        },
+        "catalogNote": null,
+        "moderatorDefault": null
+      },
+      {
+        "id": "beta",
+        "displayName": "Beta CLI",
+        "install": {
+          "state": "installed",
+          "path": "/opt/sample/bin/beta",
+          "version": "1.0.0"
+        },
+        "missingFlags": [],
+        "credential": "subscription",
+        "loginCommand": "beta login",
+        "probeFailed": false,
+        "usable": true,
+        "capabilities": {
+          "compact": true,
+          "compactKeep": true,
+          "setModelLive": false,
+          "contextUsage": true,
+          "permissionRequests": true,
+          "listSessions": false,
+          "interrupt": true,
+          "steer": true
+        },
+        "source": null,
+        "versionTested": true,
+        "route": "subscription",
+        "apiKeyFallback": false,
+        "texts": {
+          "presetHelp": {},
+          "settingsNote": null,
+          "adoptNote": null,
+          "approvalNote": null
+        },
+        "catalogNote": null,
+        "moderatorDefault": null
+      }
+    ],
+    "list_rooms": [
+      {
+        "fullAuto": false,
+        "fullAutoEnding": false,
+        "id": "sample-room",
+        "name": "Parser fixes",
+        "brief": "Fix the date parser and add tests for each format.",
+        "repoPath": "/work/sample-repo",
+        "state": "running",
+        "lastSeq": 5,
+        "createdAt": 1767000000,
+        "baseBranch": "main",
+        "settings": {
+          "depthCap": 12,
+          "turnsPerAgentPerHour": 30,
+          "concurrentTurns": 3,
+          "turnBudget": null,
+          "duplicateWindowSecs": 60,
+          "routingTimeoutSecs": 300,
+          "moderatorTurnsPerHour": 120,
+          "waitingPerAgent": 5
+        },
+        "pauseReason": null,
+        "quiet": false,
+        "needsRouting": 0,
+        "readSeq": 5,
+        "closeProposal": null,
+        "hasModerator": true,
+        "needsApproval": 0,
+        "waiting": 0,
+        "moderatorTurns": 2,
+        "turnsUsed": 4
+      },
+      {
+        "fullAuto": true,
+        "fullAutoEnding": false,
+        "id": "second-room",
+        "name": "Release notes for the next version of the sample tool",
+        "brief": "Write the release notes from the merged changes.",
+        "repoPath": "/work/sample-docs",
+        "state": "running",
+        "lastSeq": 9,
+        "createdAt": 1767000600,
+        "baseBranch": "main",
+        "settings": {
+          "depthCap": 12,
+          "turnsPerAgentPerHour": 30,
+          "concurrentTurns": 3,
+          "turnBudget": null,
+          "duplicateWindowSecs": 60,
+          "routingTimeoutSecs": 300,
+          "moderatorTurnsPerHour": 120,
+          "waitingPerAgent": 5
+        },
+        "pauseReason": null,
+        "quiet": false,
+        "needsRouting": 0,
+        "readSeq": 6,
+        "closeProposal": null,
+        "hasModerator": true,
+        "needsApproval": 1,
+        "waiting": 0,
+        "moderatorTurns": 0,
+        "turnsUsed": 1
+      }
+    ],
+    "list_templates": [],
+    "read_messages": [
+      {
+        "roomId": "sample-room",
+        "seq": 1,
+        "from": "human",
+        "to": [
+          "builder"
+        ],
+        "kind": "task",
+        "body": "The parser refuses dates like `2026-12-30T08:00`. Fix it, and add a test for each format in the README.",
+        "replyTo": null,
+        "depth": 0,
+        "urgent": false,
+        "routingState": "addressed",
+        "failedFor": [],
+        "createdAt": 1767000060,
+        "decision": null
+      },
+      {
+        "roomId": "sample-room",
+        "seq": 2,
+        "from": "builder",
+        "to": [
+          "human"
+        ],
+        "kind": "fyi",
+        "body": "I found the cause: the pattern needs seconds. I make them optional now.",
+        "replyTo": 1,
+        "depth": 1,
+        "urgent": false,
+        "routingState": "addressed",
+        "failedFor": [],
+        "createdAt": 1767000120,
+        "decision": null
+      },
+      {
+        "roomId": "sample-room",
+        "seq": 3,
+        "from": "builder",
+        "to": [
+          "checker"
+        ],
+        "kind": "result",
+        "body": "The fix is ready on my branch. Changed files:\n\n- `src/date.ts`: seconds are optional\n- `tests/date.test.ts`: one test for each format\n\n```ts\nconst PATTERN = /^(\\d{4})-(\\d{2})-(\\d{2})T(\\d{2}):(\\d{2})(?::(\\d{2}))?$/;\n```",
+        "replyTo": 1,
+        "depth": 1,
+        "urgent": false,
+        "routingState": "routed",
+        "failedFor": [],
+        "createdAt": 1767000180,
+        "decision": null
+      },
+      {
+        "roomId": "sample-room",
+        "seq": 4,
+        "from": "checker",
+        "to": [
+          "builder"
+        ],
+        "kind": "question",
+        "body": "Do you also accept a time zone at the end, for example `Z`?",
+        "replyTo": 3,
+        "depth": 2,
+        "urgent": false,
+        "routingState": "routed",
+        "failedFor": [],
+        "createdAt": 1767000240,
+        "decision": null
+      },
+      {
+        "roomId": "sample-room",
+        "seq": 5,
+        "from": "builder",
+        "to": [
+          "checker",
+          "human"
+        ],
+        "kind": "message",
+        "body": "Not yet. I add it now, with two more tests.",
+        "replyTo": 4,
+        "depth": 3,
+        "urgent": false,
+        "routingState": "routed",
+        "failedFor": [],
+        "createdAt": 1767000300,
+        "decision": null
+      }
+    ],
+    "read_room_events": [],
+    "read_transcript": [
+      {
+        "id": "turn-1",
+        "trigger": "delivery",
+        "state": "completed",
+        "input": "The parser refuses dates like 2026-12-30T08:00.",
+        "contextTokens": 12000,
+        "inputTokens": 900,
+        "outputTokens": 300,
+        "startedAt": 1767000100000,
+        "endedAt": 1767000160000,
+        "sessionStart": true,
+        "events": [
+          {
+            "idx": 0,
+            "kind": "thinking",
+            "payload": "{\"text\":\"**The pattern** needs seconds today.\"}"
+          },
+          {
+            "idx": 1,
+            "kind": "tool_call",
+            "payload": "{\"id\":\"call-1\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/date.ts\"}}"
+          },
+          {
+            "idx": 2,
+            "kind": "tool_result",
+            "payload": "{\"id\":\"call-1\",\"ok\":true,\"summary\":\"const PATTERN = /^(\\\\d{4})-(\\\\d{2})-(\\\\d{2})T(\\\\d{2}):(\\\\d{2}):(\\\\d{2})$/;\"}"
+          },
+          {
+            "idx": 3,
+            "kind": "text",
+            "payload": "{\"text\":\"I found the cause: the pattern needs seconds. I make them optional now.\"}"
+          }
+        ]
+      },
+      {
+        "id": "turn-2",
+        "trigger": "delivery",
+        "state": "completed",
+        "input": "Run the tests.",
+        "contextTokens": 15000,
+        "inputTokens": 400,
+        "outputTokens": 200,
+        "startedAt": 1767000300000,
+        "endedAt": 1767000360000,
+        "sessionStart": false,
+        "events": [
+          {
+            "idx": 0,
+            "kind": "tool_call",
+            "payload": "{\"id\":\"call-2\",\"name\":\"Bash\",\"input\":{\"command\":\"npm test\"}}"
+          },
+          {
+            "idx": 1,
+            "kind": "tool_result",
+            "payload": "{\"id\":\"call-2\",\"ok\":true,\"summary\":\"ok 1 - parses the date format number 1\\nok 2 - parses the date format number 2\\nok 3 - parses the date format number 3\\nok 4 - parses the date format number 4\\nok 5 - parses the date format number 5\\nok 6 - parses the date format number 6\\nok 7 - parses the date format number 7\\nok 8 - parses the date format number 8\\nok 9 - parses the date format number 9\\nok 10 - parses the date format number 10\\nok 11 - parses the date format number 11\\nok 12 - parses the date format number 12\\nok 13 - parses the date format number 13\\nok 14 - parses the date format number 14\\nok 15 - parses the date format number 15\\nok 16 - parses the date format number 16\\nok 17 - parses the date format number 17\\nok 18 - parses the date format number 18\\nok 19 - parses the date format number 19\\nok 20 - parses the date format number 20\\nok 21 - parses the date format number 21\\nok 22 - parses the date format number 22\\nok 23 - parses the date format number 23\\nok 24 - parses the date format number 24\\nok 25 - parses the date format number 25\\nok 26 - parses the date format number 26\\nok 27 - parses the date format number 27\\nok 28 - parses the date format number 28\\nok 29 - parses the date format number 29\\nok 30 - parses the date format number 30\\nok 31 - parses the date format number 31\\nok 32 - parses the date format number 32\\nok 33 - parses the date format number 33\\nok 34 - parses the date format number 34\\nok 35 - parses the date format number 35\\nok 36 - parses the date format number 36\\nok 37 - parses the date format number 37\\nok 38 - parses the date format number 38\\nok 39 - parses the date format number 39\\nok 40 - parses the date format number 40\\nok 41 - parses the date format number 41\\nok 42 - parses the date format number 42\\nok 43 - parses the date format number 43\\nok 44 - parses the date format number 44\\nok 45 - parses the date format number 45\\nok 46 - parses the date format number 46\\nok 47 - parses the date format number 47\\nok 48 - parses the date format number 48\\nok 49 - parses the date format number 49\\nok 50 - parses the date format number 50\\nok 51 - parses the date format number 51\\nok 52 - parses the date format number 52\\nok 53 - parses the date format number 53\\nok 54 - parses the date format number 54\\nok 55 - parses the date format number 55\\nok 56 - parses the date format number 56\\nok 57 - parses the date format number 57\\nok 58 - parses the date format number 58\\nok 59 - parses the date format number 59\\nok 60 - parses the date format number 60\\nok 61 - parses the date format number 61\\nok 62 - parses the date format number 62\\nok 63 - parses the date format number 63\\nok 64 - parses the date format number 64\\nok 65 - parses the date format number 65\\nok 66 - parses the date format number 66\\nok 67 - parses the date format number 67\\nok 68 - parses the date format number 68\\nok 69 - parses the date format number 69\\nok 70 - parses the date format number 70\\nok 71 - parses the date format number 71\\nok 72 - parses the date format number 72\\nok 73 - parses the date format number 73\\nok 74 - parses the date format number 74\\nok 75 - parses the date format number 75\\nok 76 - parses the date format number 76\\nok 77 - parses the date format number 77\\nok 78 - parses the date format number 78\\nok 79 - parses the date format number 79\\nok 80 - parses the date format number 80\\nok 81 - parses the date format number 81\\nok 82 - parses the date format number 82\\nok 83 - parses the date format number 83\\nok 84 - parses the date format number 84\\nok 85 - parses the date format number 85\\nok 86 - parses the date format number 86\\nok 87 - parses the date format number 87\\nok 88 - parses the date format number 88\\nok 89 - parses the date format number 89\\nok 90 - parses the date format number 90\\nok 91 - parses the date format number 91\\nok 92 - parses the date format number 92\\nok 93 - parses the date format number 93\\nok 94 - parses the date format number 94\\nok 95 - parses the date format number 95\\nok 96 - parses the date format number 96\\nok 97 - parses the date format number 97\\nok 98 - parses the date format number 98\\nok 99 - parses the date format number 99\\nok 100 - parses the date format number 100\\nok 101 - parses the date format number 101\\nok 102 - parses the date format number 102\\nok 103 - parses the date format number 103\\nok 104 - parses the date format number 104\\nok 105 - parses the date format number 105\\nok 106 - parses the date format number 106\\nok 107 - parses the date format number 107\\nok 108 - parses the date format number 108\\nok 109 - parses the date format number 109\\nok 110 - parses the date format number 110\\nok 111 - parses the date format number 111\\nok 112 - parses the date format number 112\\nok 113 - parses the date format number 113\\nok 114 - parses the date format number 114\\nok 115 - parses the date format number 115\\nok 116 - parses the date format number 116\\nok 117 - parses the date format number 117\\nok 118 - parses the date format number 118\\nok 119 - parses the date format number 119\\nok 120 - parses the date format number 120\\nok 121 - parses the date format number 121\\nok 122 - parses the date format number 122\\nok 123 - parses the date format number 123\\nok 124 - parses the date format number 124\\nok 125 - parses the date format number 125\\nok 126 - parses the date format number 126\\nok 127 - parses the date format number 127\\nok 128 - parses the date format number 128\\nok 129 - parses the date format number 129\\nok 130 - parses the date format number 130\\nok 131 - parses the date format number 131\\nok 132 - parses the date format number 132\\nok 133 - parses the date format number 133\\nok 134 - parses the date format number 134\\nok 135 - parses the date format number 135\\nok 136 - parses the date format number 136\\nok 137 - parses the date format number 137\\nok 138 - parses the date format number 138\\nok 139 - parses the date format number 139\\nok 140 - parses the date format number 140\\nok 141 - parses the date format number 141\\nok 142 - parses the date format number 142\\nok 143 - parses the date format number 143\\nok 144 - parses the date format number 144\\nok 145 - parses the date format number 145\\nok 146 - parses the date format number 146\\nok 147 - parses the date format number 147\\nok 148 - parses the date format number 148\\nok 149 - parses the date format number 149\\nok 150 - parses the date format number 150\\nok 151 - parses the date format number 151\\nok 152 - parses the date format number 152\\nok 153 - parses the date format number 153\\nok 154 - parses the date format number 154\\nok 155 - parses the date format number 155\\nok 156 - parses the date format number 156\\nok 157 - parses the date format number 157\\nok 158 - parses the date format number 158\\nok 159 - parses the date format number 159\\nok 160 - parses the date format number 160\\nok 161 - parses the date format number 161\\nok 162 - parses the date format number 162\\nok 163 - parses the date format number 163\\nok 164 - parses the date format number 164\\nok 165 - parses the date format number 165\\nok 166 - parses the date format number 166\\nok 167 - parses the date format number 167\\nok 168 - parses the date format number 168\\nok 169 - parses the date format number 169\\nok 170 - parses the date format number 170\\nok 171 - parses the date format number 171\\nok 172 - parses the date format number 172\\nok 173 - parses the date format number 173\\nok 174 - parses the date format number 174\\nok 175 - parses the date format number 175\\nok 176 - parses the date format number 176\\nok 177 - parses the date format number 177\\nok 178 - parses the date format number 178\\nok 179 - parses the date format number 179\\nok 180 - parses the date format number 180\\nok 181 - parses the date format number 181\\nok 182 - parses the date format number 182\\nok 183 - parses the date format number 183\\nok 184 - parses the date format number 184\\nok 185 - parses the date format number 185\\nok 186 - parses the date format number 186\\nok 187 - parses the date format number 187\\nok 188 - parses the date format number 188\\nok 189 - parses the date format number 189\\nok 190 - parses the date format number 190\\nok 191 - parses the date format number 191\\nok 192 - parses the date format number 192\\nok 193 - parses the date format number 193\\nok 194 - parses the date format number 194\\nok 195 - parses the date format number 195\\nok 196 - parses the date format number 196\\nok 197 - parses the date format number 197\\nok 198 - parses the date format number 198\\nok 199 - parses the date format number 199\\nok 200 - parses the date format number 200\\nok 201 - parses the date format number 201\\nok 202 - parses the date format number 202\\nok 203 - parses the date format number 203\\nok 204 - parses the date format number 204\\nok 205 - parses the date format number 205\\nok 206 - parses the date format number 206\\nok 207 - parses the date format number 207\\nok 208 - parses the date format number 208\\nok 209 - parses the date format number 209\\nok 210 - parses the date format number 210\\nok 211 - parses the date format number 211\\nok 212 - parses the date format number 212\\nok 213 - parses the date format number 213\\nok 214 - parses the date format number 214\\nok 215 - parses the date format number 215\\nok 216 - parses the date format number 216\\nok 217 - parses the date format number 217\\nok 218 - parses the date format number 218\\nok 219 - parses the date format number 219\\nok 220 - parses the date format number 220\\nok 221 - parses the date format number 221\\nok 222 - parses the date format number 222\\nok 223 - parses the date format number 223\\nok 224 - parses the date format number 224\\nok 225 - parses the date format number 225\\nok 226 - parses the date format number 226\\nok 227 - parses the date format number 227\\nok 228 - parses the date format number 228\\nok 229 - parses the date format number 229\\nok 230 - parses the date format number 230\\nok 231 - parses the date format number 231\\nok 232 - parses the date format number 232\\nok 233 - parses the date format number 233\\nok 234 - parses the date format number 234\\nok 235 - parses the date format number 235\\nok 236 - parses the date format number 236\\nok 237 - parses the date format number 237\\nok 238 - parses the date format number 238\\nok 239 - parses the date format number 239\\nok 240 - parses the date format number 240\\nok 241 - parses the date format number 241\\nok 242 - parses the date format number 242\\nok 243 - parses the date format number 243\\nok 244 - parses the date format number 244\\nok 245 - parses the date format number 245\\nok 246 - parses the date format number 246\\nok 247 - parses the date format number 247\\nok 248 - parses the date format number 248\\nok 249 - parses the date format number 249\\nok 250 - parses the date format number 250\\nok 251 - parses the date format number 251\\nok 252 - parses the date format number 252\\nok 253 - parses the date format number 253\\nok 254 - parses the date format number 254\\nok 255 - parses the date format number 255\\nok 256 - parses the date format number 256\\nok 257 - parses the date format number 257\\nok 258 - parses the date format number 258\\nok 259 - parses the date format number 259\\nok 260 - parses the date format number 260\\nok 261 - parses the date format number 261\\nok 262 - parses the date format number 262\\nok 263 - parses the date format number 263\\nok 264 - parses the date format number 264\\nok 265 - parses the date format number 265\\nok 266 - parses the date format number 266\\nok 267 - parses the date format number 267\\nok 268 - parses the date format number 268\\nok 269 - parses the date format number 269\\nok 270 - parses the date format number 270\\nok 271 - parses the date format number 271\\nok 272 - parses the date format number 272\\nok 273 - parses the date format number 273\\nok 274 - parses the date format number 274\\nok 275 - parses the date format number 275\\nok 276 - parses the date format number 276\\nok 277 - parses the date format number 277\\nok 278 - parses the date format number 278\\nok 279 - parses the date format number 279\\nok 280 - parses the date format number 280\\nok 281 - parses the date format number 281\\nok 282 - parses the date format number 282\\nok 283 - parses the date format number 283\\nok 284 - parses the date format number 284\\nok 285 - parses the date format number 285\\nok 286 - parses the date format number 286\\nok 287 - parses the date format number 287\\nok 288 - parses the date format number 288\\nok 289 - parses the date format number 289\\nok 290 - parses the date format number 290\\nok 291 - parses the date format number 291\\nok 292 - parses the date format number 292\\nok 293 - parses the date format number 293\\nok 294 - parses the date format number 294\\nok 295 - parses the date format number 295\\nok 296 - parses the date format number 296\\nok 297 - parses the date format number 297\\nok 298 - parses the date format number 298\\nok 299 - parses the date format number 299\\nok 300 - parses the date format number 300\\nok 301 - parses the date format number 301\\nok 302 - parses the date format number 302\\nok 303 - parses the date format number 303\\nok 304 - parses the date format number 304\\nok 305 - parses the date format number 305\\nok 306 - parses the date format number 306\\nok 307 - parses the date format number 307\\nok 308 - parses the date format number 308\\nok 309 - parses the date format number 309\\nok 310 - parses the date format number 310\\nok 311 - parses the date format number 311\\nok 312 - parses the date format number 312\\nok 313 - parses the date format number 313\\nok 314 - parses the date format number 314\\nok 315 - parses the date format number 315\\nok 316 - parses the date format number 316\\nok 317 - parses the date format number 317\\nok 318 - parses the date format number 318\\nok 319 - parses the date format number 319\\nok 320 - parses the date format number 320\\nok 321 - parses the date format number 321\\nok 322 - parses the date format number 322\\nok 323 - parses the date format number 323\\nok 324 - parses the date format number 324\\nok 325 - parses the date format number 325\\nok 326 - parses the date format number 326\\nok 327 - parses the date format number 327\\nok 328 - parses the date format number 328\\nok 329 - parses the date format number 329\\nok 330 - parses the date format number 330\\nok 331 - parses the date format number 331\\nok 332 - parses the date format number 332\\nok 333 - parses the date format number 333\\nok 334 - parses the date format number 334\\nok 335 - parses the date format number 335\\nok 336 - parses the date format number 336\\nok 337 - parses the date format number 337\\nok 338 - parses the date format number 338\\nok 339 - parses the date format number 339\\nok 340 - parses the date format number 340\\nok 341 - parses the date format number 341\\nok 342 - parses the date format number 342\\nok 343 - parses the date format number 343\\nok 344 - parses the date format number 344\\nok 345 - parses the date format number 345\\nok 346 - parses the date format number 346\\nok 347 - parses the date format number 347\\nok 348 - parses the date format number 348\\nok 349 - parses the date format number 349\\nok 350 - parses the date format number 350\\nok 351 - parses the date format number 351\\nok 352 - parses the date format number 352\\nok 353 - parses the date format number 353\\nok 354 - parses the date format number 354\\nok 355 - parses the date format number 355\\nok 356 - parses the date format number 356\\nok 357 - parses the date format number 357\\nok 358 - parses the date format number 358\\nok 359 - parses the date format number 359\\nok 360 - parses the date format number 360\\nok 361 - parses the date format number 361\\nok 362 - parses the date format number 362\\nok 363 - parses the date format number 363\\nok 364 - parses the date format number 364\\nok 365 - parses the date format number 365\\nok 366 - parses the date format number 366\\nok 367 - parses the date format number 367\\nok 368 - parses the date format number 368\\nok 369 - parses the date format number 369\\nok 370 - parses the date format number 370\\nok 371 - parses the date format number 371\\nok 372 - parses the date format number 372\\nok 373 - parses the date format number 373\\nok 374 - parses the date format number 374\\nok 375 - parses the date format number 375\\nok 376 - parses the date format number 376\\nok 377 - parses the date format number 377\\nok 378 - parses the date format number 378\\nok 379 - parses the date format number 379\\nok 380 - parses the date format number 380\\nok 381 - parses the date format number 381\\nok 382 - parses the date format number 382\\nok 383 - parses the date format number 383\\nok 384 - parses the date format number 384\\nok 385 - parses the date format number 385\\nok 386 - parses the date format number 386\\nok\\n[22099 more bytes]\"}",
+            "cutBytes": 22099
+          },
+          {
+            "idx": 2,
+            "kind": "text",
+            "payload": "{\"text\":\"Each test passes. The fix is ready on my branch.\"}"
+          }
+        ]
+      }
+    ],
+    "read_turn_row": {
+      "idx": 1,
+      "kind": "tool_result",
+      "payload": "{\"id\":\"call-2\",\"ok\":true,\"summary\":\"ok 1 - parses the date format number 1\\nok 2 - parses the date format number 2\\nok 3 - parses the date format number 3\\nok 4 - parses the date format number 4\\nok 5 - parses the date format number 5\\nok 6 - parses the date format number 6\\nok 7 - parses the date format number 7\\nok 8 - parses the date format number 8\\nok 9 - parses the date format number 9\\nok 10 - parses the date format number 10\\nok 11 - parses the date format number 11\\nok 12 - parses the date format number 12\\nok 13 - parses the date format number 13\\nok 14 - parses the date format number 14\\nok 15 - parses the date format number 15\\nok 16 - parses the date format number 16\\nok 17 - parses the date format number 17\\nok 18 - parses the date format number 18\\nok 19 - parses the date format number 19\\nok 20 - parses the date format number 20\\nok 21 - parses the date format number 21\\nok 22 - parses the date format number 22\\nok 23 - parses the date format number 23\\nok 24 - parses the date format number 24\\nok 25 - parses the date format number 25\\nok 26 - parses the date format number 26\\nok 27 - parses the date format number 27\\nok 28 - parses the date format number 28\\nok 29 - parses the date format number 29\\nok 30 - parses the date format number 30\\nok 31 - parses the date format number 31\\nok 32 - parses the date format number 32\\nok 33 - parses the date format number 33\\nok 34 - parses the date format number 34\\nok 35 - parses the date format number 35\\nok 36 - parses the date format number 36\\nok 37 - parses the date format number 37\\nok 38 - parses the date format number 38\\nok 39 - parses the date format number 39\\nok 40 - parses the date format number 40\\nok 41 - parses the date format number 41\\nok 42 - parses the date format number 42\\nok 43 - parses the date format number 43\\nok 44 - parses the date format number 44\\nok 45 - parses the date format number 45\\nok 46 - parses the date format number 46\\nok 47 - parses the date format number 47\\nok 48 - parses the date format number 48\\nok 49 - parses the date format number 49\\nok 50 - parses the date format number 50\\nok 51 - parses the date format number 51\\nok 52 - parses the date format number 52\\nok 53 - parses the date format number 53\\nok 54 - parses the date format number 54\\nok 55 - parses the date format number 55\\nok 56 - parses the date format number 56\\nok 57 - parses the date format number 57\\nok 58 - parses the date format number 58\\nok 59 - parses the date format number 59\\nok 60 - parses the date format number 60\\nok 61 - parses the date format number 61\\nok 62 - parses the date format number 62\\nok 63 - parses the date format number 63\\nok 64 - parses the date format number 64\\nok 65 - parses the date format number 65\\nok 66 - parses the date format number 66\\nok 67 - parses the date format number 67\\nok 68 - parses the date format number 68\\nok 69 - parses the date format number 69\\nok 70 - parses the date format number 70\\nok 71 - parses the date format number 71\\nok 72 - parses the date format number 72\\nok 73 - parses the date format number 73\\nok 74 - parses the date format number 74\\nok 75 - parses the date format number 75\\nok 76 - parses the date format number 76\\nok 77 - parses the date format number 77\\nok 78 - parses the date format number 78\\nok 79 - parses the date format number 79\\nok 80 - parses the date format number 80\\nok 81 - parses the date format number 81\\nok 82 - parses the date format number 82\\nok 83 - parses the date format number 83\\nok 84 - parses the date format number 84\\nok 85 - parses the date format number 85\\nok 86 - parses the date format number 86\\nok 87 - parses the date format number 87\\nok 88 - parses the date format number 88\\nok 89 - parses the date format number 89\\nok 90 - parses the date format number 90\\nok 91 - parses the date format number 91\\nok 92 - parses the date format number 92\\nok 93 - parses the date format number 93\\nok 94 - parses the date format number 94\\nok 95 - parses the date format number 95\\nok 96 - parses the date format number 96\\nok 97 - parses the date format number 97\\nok 98 - parses the date format number 98\\nok 99 - parses the date format number 99\\nok 100 - parses the date format number 100\\nok 101 - parses the date format number 101\\nok 102 - parses the date format number 102\\nok 103 - parses the date format number 103\\nok 104 - parses the date format number 104\\nok 105 - parses the date format number 105\\nok 106 - parses the date format number 106\\nok 107 - parses the date format number 107\\nok 108 - parses the date format number 108\\nok 109 - parses the date format number 109\\nok 110 - parses the date format number 110\\nok 111 - parses the date format number 111\\nok 112 - parses the date format number 112\\nok 113 - parses the date format number 113\\nok 114 - parses the date format number 114\\nok 115 - parses the date format number 115\\nok 116 - parses the date format number 116\\nok 117 - parses the date format number 117\\nok 118 - parses the date format number 118\\nok 119 - parses the date format number 119\\nok 120 - parses the date format number 120\\nok 121 - parses the date format number 121\\nok 122 - parses the date format number 122\\nok 123 - parses the date format number 123\\nok 124 - parses the date format number 124\\nok 125 - parses the date format number 125\\nok 126 - parses the date format number 126\\nok 127 - parses the date format number 127\\nok 128 - parses the date format number 128\\nok 129 - parses the date format number 129\\nok 130 - parses the date format number 130\\nok 131 - parses the date format number 131\\nok 132 - parses the date format number 132\\nok 133 - parses the date format number 133\\nok 134 - parses the date format number 134\\nok 135 - parses the date format number 135\\nok 136 - parses the date format number 136\\nok 137 - parses the date format number 137\\nok 138 - parses the date format number 138\\nok 139 - parses the date format number 139\\nok 140 - parses the date format number 140\\nok 141 - parses the date format number 141\\nok 142 - parses the date format number 142\\nok 143 - parses the date format number 143\\nok 144 - parses the date format number 144\\nok 145 - parses the date format number 145\\nok 146 - parses the date format number 146\\nok 147 - parses the date format number 147\\nok 148 - parses the date format number 148\\nok 149 - parses the date format number 149\\nok 150 - parses the date format number 150\\nok 151 - parses the date format number 151\\nok 152 - parses the date format number 152\\nok 153 - parses the date format number 153\\nok 154 - parses the date format number 154\\nok 155 - parses the date format number 155\\nok 156 - parses the date format number 156\\nok 157 - parses the date format number 157\\nok 158 - parses the date format number 158\\nok 159 - parses the date format number 159\\nok 160 - parses the date format number 160\\nok 161 - parses the date format number 161\\nok 162 - parses the date format number 162\\nok 163 - parses the date format number 163\\nok 164 - parses the date format number 164\\nok 165 - parses the date format number 165\\nok 166 - parses the date format number 166\\nok 167 - parses the date format number 167\\nok 168 - parses the date format number 168\\nok 169 - parses the date format number 169\\nok 170 - parses the date format number 170\\nok 171 - parses the date format number 171\\nok 172 - parses the date format number 172\\nok 173 - parses the date format number 173\\nok 174 - parses the date format number 174\\nok 175 - parses the date format number 175\\nok 176 - parses the date format number 176\\nok 177 - parses the date format number 177\\nok 178 - parses the date format number 178\\nok 179 - parses the date format number 179\\nok 180 - parses the date format number 180\\nok 181 - parses the date format number 181\\nok 182 - parses the date format number 182\\nok 183 - parses the date format number 183\\nok 184 - parses the date format number 184\\nok 185 - parses the date format number 185\\nok 186 - parses the date format number 186\\nok 187 - parses the date format number 187\\nok 188 - parses the date format number 188\\nok 189 - parses the date format number 189\\nok 190 - parses the date format number 190\\nok 191 - parses the date format number 191\\nok 192 - parses the date format number 192\\nok 193 - parses the date format number 193\\nok 194 - parses the date format number 194\\nok 195 - parses the date format number 195\\nok 196 - parses the date format number 196\\nok 197 - parses the date format number 197\\nok 198 - parses the date format number 198\\nok 199 - parses the date format number 199\\nok 200 - parses the date format number 200\\nok 201 - parses the date format number 201\\nok 202 - parses the date format number 202\\nok 203 - parses the date format number 203\\nok 204 - parses the date format number 204\\nok 205 - parses the date format number 205\\nok 206 - parses the date format number 206\\nok 207 - parses the date format number 207\\nok 208 - parses the date format number 208\\nok 209 - parses the date format number 209\\nok 210 - parses the date format number 210\\nok 211 - parses the date format number 211\\nok 212 - parses the date format number 212\\nok 213 - parses the date format number 213\\nok 214 - parses the date format number 214\\nok 215 - parses the date format number 215\\nok 216 - parses the date format number 216\\nok 217 - parses the date format number 217\\nok 218 - parses the date format number 218\\nok 219 - parses the date format number 219\\nok 220 - parses the date format number 220\\nok 221 - parses the date format number 221\\nok 222 - parses the date format number 222\\nok 223 - parses the date format number 223\\nok 224 - parses the date format number 224\\nok 225 - parses the date format number 225\\nok 226 - parses the date format number 226\\nok 227 - parses the date format number 227\\nok 228 - parses the date format number 228\\nok 229 - parses the date format number 229\\nok 230 - parses the date format number 230\\nok 231 - parses the date format number 231\\nok 232 - parses the date format number 232\\nok 233 - parses the date format number 233\\nok 234 - parses the date format number 234\\nok 235 - parses the date format number 235\\nok 236 - parses the date format number 236\\nok 237 - parses the date format number 237\\nok 238 - parses the date format number 238\\nok 239 - parses the date format number 239\\nok 240 - parses the date format number 240\\nok 241 - parses the date format number 241\\nok 242 - parses the date format number 242\\nok 243 - parses the date format number 243\\nok 244 - parses the date format number 244\\nok 245 - parses the date format number 245\\nok 246 - parses the date format number 246\\nok 247 - parses the date format number 247\\nok 248 - parses the date format number 248\\nok 249 - parses the date format number 249\\nok 250 - parses the date format number 250\\nok 251 - parses the date format number 251\\nok 252 - parses the date format number 252\\nok 253 - parses the date format number 253\\nok 254 - parses the date format number 254\\nok 255 - parses the date format number 255\\nok 256 - parses the date format number 256\\nok 257 - parses the date format number 257\\nok 258 - parses the date format number 258\\nok 259 - parses the date format number 259\\nok 260 - parses the date format number 260\\nok 261 - parses the date format number 261\\nok 262 - parses the date format number 262\\nok 263 - parses the date format number 263\\nok 264 - parses the date format number 264\\nok 265 - parses the date format number 265\\nok 266 - parses the date format number 266\\nok 267 - parses the date format number 267\\nok 268 - parses the date format number 268\\nok 269 - parses the date format number 269\\nok 270 - parses the date format number 270\\nok 271 - parses the date format number 271\\nok 272 - parses the date format number 272\\nok 273 - parses the date format number 273\\nok 274 - parses the date format number 274\\nok 275 - parses the date format number 275\\nok 276 - parses the date format number 276\\nok 277 - parses the date format number 277\\nok 278 - parses the date format number 278\\nok 279 - parses the date format number 279\\nok 280 - parses the date format number 280\\nok 281 - parses the date format number 281\\nok 282 - parses the date format number 282\\nok 283 - parses the date format number 283\\nok 284 - parses the date format number 284\\nok 285 - parses the date format number 285\\nok 286 - parses the date format number 286\\nok 287 - parses the date format number 287\\nok 288 - parses the date format number 288\\nok 289 - parses the date format number 289\\nok 290 - parses the date format number 290\\nok 291 - parses the date format number 291\\nok 292 - parses the date format number 292\\nok 293 - parses the date format number 293\\nok 294 - parses the date format number 294\\nok 295 - parses the date format number 295\\nok 296 - parses the date format number 296\\nok 297 - parses the date format number 297\\nok 298 - parses the date format number 298\\nok 299 - parses the date format number 299\\nok 300 - parses the date format number 300\\nok 301 - parses the date format number 301\\nok 302 - parses the date format number 302\\nok 303 - parses the date format number 303\\nok 304 - parses the date format number 304\\nok 305 - parses the date format number 305\\nok 306 - parses the date format number 306\\nok 307 - parses the date format number 307\\nok 308 - parses the date format number 308\\nok 309 - parses the date format number 309\\nok 310 - parses the date format number 310\\nok 311 - parses the date format number 311\\nok 312 - parses the date format number 312\\nok 313 - parses the date format number 313\\nok 314 - parses the date format number 314\\nok 315 - parses the date format number 315\\nok 316 - parses the date format number 316\\nok 317 - parses the date format number 317\\nok 318 - parses the date format number 318\\nok 319 - parses the date format number 319\\nok 320 - parses the date format number 320\\nok 321 - parses the date format number 321\\nok 322 - parses the date format number 322\\nok 323 - parses the date format number 323\\nok 324 - parses the date format number 324\\nok 325 - parses the date format number 325\\nok 326 - parses the date format number 326\\nok 327 - parses the date format number 327\\nok 328 - parses the date format number 328\\nok 329 - parses the date format number 329\\nok 330 - parses the date format number 330\\nok 331 - parses the date format number 331\\nok 332 - parses the date format number 332\\nok 333 - parses the date format number 333\\nok 334 - parses the date format number 334\\nok 335 - parses the date format number 335\\nok 336 - parses the date format number 336\\nok 337 - parses the date format number 337\\nok 338 - parses the date format number 338\\nok 339 - parses the date format number 339\\nok 340 - parses the date format number 340\\nok 341 - parses the date format number 341\\nok 342 - parses the date format number 342\\nok 343 - parses the date format number 343\\nok 344 - parses the date format number 344\\nok 345 - parses the date format number 345\\nok 346 - parses the date format number 346\\nok 347 - parses the date format number 347\\nok 348 - parses the date format number 348\\nok 349 - parses the date format number 349\\nok 350 - parses the date format number 350\\nok 351 - parses the date format number 351\\nok 352 - parses the date format number 352\\nok 353 - parses the date format number 353\\nok 354 - parses the date format number 354\\nok 355 - parses the date format number 355\\nok 356 - parses the date format number 356\\nok 357 - parses the date format number 357\\nok 358 - parses the date format number 358\\nok 359 - parses the date format number 359\\nok 360 - parses the date format number 360\\nok 361 - parses the date format number 361\\nok 362 - parses the date format number 362\\nok 363 - parses the date format number 363\\nok 364 - parses the date format number 364\\nok 365 - parses the date format number 365\\nok 366 - parses the date format number 366\\nok 367 - parses the date format number 367\\nok 368 - parses the date format number 368\\nok 369 - parses the date format number 369\\nok 370 - parses the date format number 370\\nok 371 - parses the date format number 371\\nok 372 - parses the date format number 372\\nok 373 - parses the date format number 373\\nok 374 - parses the date format number 374\\nok 375 - parses the date format number 375\\nok 376 - parses the date format number 376\\nok 377 - parses the date format number 377\\nok 378 - parses the date format number 378\\nok 379 - parses the date format number 379\\nok 380 - parses the date format number 380\\nok 381 - parses the date format number 381\\nok 382 - parses the date format number 382\\nok 383 - parses the date format number 383\\nok 384 - parses the date format number 384\\nok 385 - parses the date format number 385\\nok 386 - parses the date format number 386\\nok 387 - parses the date format number 387\\nok 388 - parses the date format number 388\\nok 389 - parses the date format number 389\\nok 390 - parses the date format number 390\\nok 391 - parses the date format number 391\\nok 392 - parses the date format number 392\\nok 393 - parses the date format number 393\\nok 394 - parses the date format number 394\\nok 395 - parses the date format number 395\\nok 396 - parses the date format number 396\\nok 397 - parses the date format number 397\\nok 398 - parses the date format number 398\\nok 399 - parses the date format number 399\\nok 400 - parses the date format number 400\\nok 401 - parses the date format number 401\\nok 402 - parses the date format number 402\\nok 403 - parses the date format number 403\\nok 404 - parses the date format number 404\\nok 405 - parses the date format number 405\\nok 406 - parses the date format number 406\\nok 407 - parses the date format number 407\\nok 408 - parses the date format number 408\\nok 409 - parses the date format number 409\\nok 410 - parses the date format number 410\\nok 411 - parses the date format number 411\\nok 412 - parses the date format number 412\\nok 413 - parses the date format number 413\\nok 414 - parses the date format number 414\\nok 415 - parses the date format number 415\\nok 416 - parses the date format number 416\\nok 417 - parses the date format number 417\\nok 418 - parses the date format number 418\\nok 419 - parses the date format number 419\\nok 420 - parses the date format number 420\\nok 421 - parses the date format number 421\\nok 422 - parses the date format number 422\\nok 423 - parses the date format number 423\\nok 424 - parses the date format number 424\\nok 425 - parses the date format number 425\\nok 426 - parses the date format number 426\\nok 427 - parses the date format number 427\\nok 428 - parses the date format number 428\\nok 429 - parses the date format number 429\\nok 430 - parses the date format number 430\\nok 431 - parses the date format number 431\\nok 432 - parses the date format number 432\\nok 433 - parses the date format number 433\\nok 434 - parses the date format number 434\\nok 435 - parses the date format number 435\\nok 436 - parses the date format number 436\\nok 437 - parses the date format number 437\\nok 438 - parses the date format number 438\\nok 439 - parses the date format number 439\\nok 440 - parses the date format number 440\\nok 441 - parses the date format number 441\\nok 442 - parses the date format number 442\\nok 443 - parses the date format number 443\\nok 444 - parses the date format number 444\\nok 445 - parses the date format number 445\\nok 446 - parses the date format number 446\\nok 447 - parses the date format number 447\\nok 448 - parses the date format number 448\\nok 449 - parses the date format number 449\\nok 450 - parses the date format number 450\\nok 451 - parses the date format number 451\\nok 452 - parses the date format number 452\\nok 453 - parses the date format number 453\\nok 454 - parses the date format number 454\\nok 455 - parses the date format number 455\\nok 456 - parses the date format number 456\\nok 457 - parses the date format number 457\\nok 458 - parses the date format number 458\\nok 459 - parses the date format number 459\\nok 460 - parses the date format number 460\\nok 461 - parses the date format number 461\\nok 462 - parses the date format number 462\\nok 463 - parses the date format number 463\\nok 464 - parses the date format number 464\\nok 465 - parses the date format number 465\\nok 466 - parses the date format number 466\\nok 467 - parses the date format number 467\\nok 468 - parses the date format number 468\\nok 469 - parses the date format number 469\\nok 470 - parses the date format number 470\\nok 471 - parses the date format number 471\\nok 472 - parses the date format number 472\\nok 473 - parses the date format number 473\\nok 474 - parses the date format number 474\\nok 475 - parses the date format number 475\\nok 476 - parses the date format number 476\\nok 477 - parses the date format number 477\\nok 478 - parses the date format number 478\\nok 479 - parses the date format number 479\\nok 480 - parses the date format number 480\\nok 481 - parses the date format number 481\\nok 482 - parses the date format number 482\\nok 483 - parses the date format number 483\\nok 484 - parses the date format number 484\\nok 485 - parses the date format number 485\\nok 486 - parses the date format number 486\\nok 487 - parses the date format number 487\\nok 488 - parses the date format number 488\\nok 489 - parses the date format number 489\\nok 490 - parses the date format number 490\\nok 491 - parses the date format number 491\\nok 492 - parses the date format number 492\\nok 493 - parses the date format number 493\\nok 494 - parses the date format number 494\\nok 495 - parses the date format number 495\\nok 496 - parses the date format number 496\\nok 497 - parses the date format number 497\\nok 498 - parses the date format number 498\\nok 499 - parses the date format number 499\\nok 500 - parses the date format number 500\\nok 501 - parses the date format number 501\\nok 502 - parses the date format number 502\\nok 503 - parses the date format number 503\\nok 504 - parses the date format number 504\\nok 505 - parses the date format number 505\\nok 506 - parses the date format number 506\\nok 507 - parses the date format number 507\\nok 508 - parses the date format number 508\\nok 509 - parses the date format number 509\\nok 510 - parses the date format number 510\\nok 511 - parses the date format number 511\\nok 512 - parses the date format number 512\\nok 513 - parses the date format number 513\\nok 514 - parses the date format number 514\\nok 515 - parses the date format number 515\\nok 516 - parses the date format number 516\\nok 517 - parses the date format number 517\\nok 518 - parses the date format number 518\\nok 519 - parses the date format number 519\\nok 520 - parses the date format number 520\\nok 521 - parses the date format number 521\\nok 522 - parses the date format number 522\\nok 523 - parses the date format number 523\\nok 524 - parses the date format number 524\\nok 525 - parses the date format number 525\\nok 526 - parses the date format number 526\\nok 527 - parses the date format number 527\\nok 528 - parses the date format number 528\\nok 529 - parses the date format number 529\\nok 530 - parses the date format number 530\\nok 531 - parses the date format number 531\\nok 532 - parses the date format number 532\\nok 533 - parses the date format number 533\\nok 534 - parses the date format number 534\\nok 535 - parses the date format number 535\\nok 536 - parses the date format number 536\\nok 537 - parses the date format number 537\\nok 538 - parses the date format number 538\\nok 539 - parses the date format number 539\\nok 540 - parses the date format number 540\\nok 541 - parses the date format number 541\\nok 542 - parses the date format number 542\\nok 543 - parses the date format number 543\\nok 544 - parses the date format number 544\\nok 545 - parses the date format number 545\\nok 546 - parses the date format number 546\\nok 547 - parses the date format number 547\\nok 548 - parses the date format number 548\\nok 549 - parses the date format number 549\\nok 550 - parses the date format number 550\\nok 551 - parses the date format number 551\\nok 552 - parses the date format number 552\\nok 553 - parses the date format number 553\\nok 554 - parses the date format number 554\\nok 555 - parses the date format number 555\\nok 556 - parses the date format number 556\\nok 557 - parses the date format number 557\\nok 558 - parses the date format number 558\\nok 559 - parses the date format number 559\\nok 560 - parses the date format number 560\\nok 561 - parses the date format number 561\\nok 562 - parses the date format number 562\\nok 563 - parses the date format number 563\\nok 564 - parses the date format number 564\\nok 565 - parses the date format number 565\\nok 566 - parses the date format number 566\\nok 567 - parses the date format number 567\\nok 568 - parses the date format number 568\\nok 569 - parses the date format number 569\\nok 570 - parses the date format number 570\\nok 571 - parses the date format number 571\\nok 572 - parses the date format number 572\\nok 573 - parses the date format number 573\\nok 574 - parses the date format number 574\\nok 575 - parses the date format number 575\\nok 576 - parses the date format number 576\\nok 577 - parses the date format number 577\\nok 578 - parses the date format number 578\\nok 579 - parses the date format number 579\\nok 580 - parses the date format number 580\\nok 581 - parses the date format number 581\\nok 582 - parses the date format number 582\\nok 583 - parses the date format number 583\\nok 584 - parses the date format number 584\\nok 585 - parses the date format number 585\\nok 586 - parses the date format number 586\\nok 587 - parses the date format number 587\\nok 588 - parses the date format number 588\\nok 589 - parses the date format number 589\\nok 590 - parses the date format number 590\\nok 591 - parses the date format number 591\\nok 592 - parses the date format number 592\\nok 593 - parses the date format number 593\\nok 594 - parses the date format number 594\\nok 595 - parses the date format number 595\\nok 596 - parses the date format number 596\\nok 597 - parses the date format number 597\\nok 598 - parses the date format number 598\\nok 599 - parses the date format number 599\\nok 600 - parses the date format number 600\\nok 601 - parses the date format number 601\\nok 602 - parses the date format number 602\\nok 603 - parses the date format number 603\\nok 604 - parses the date format number 604\\nok 605 - parses the date format number 605\\nok 606 - parses the date format number 606\\nok 607 - parses the date format number 607\\nok 608 - parses the date format number 608\\nok 609 - parses the date format number 609\\nok 610 - parses the date format number 610\\nok 611 - parses the date format number 611\\nok 612 - parses the date format number 612\\nok 613 - parses the date format number 613\\nok 614 - parses the date format number 614\\nok 615 - parses the date format number 615\\nok 616 - parses the date format number 616\\nok 617 - parses the date format number 617\\nok 618 - parses the date format number 618\\nok 619 - parses the date format number 619\\nok 620 - parses the date format number 620\\nok 621 - parses the date format number 621\\nok 622 - parses the date format number 622\\nok 623 - parses the date format number 623\\nok 624 - parses the date format number 624\\nok 625 - parses the date format number 625\\nok 626 - parses the date format number 626\\nok 627 - parses the date format number 627\\nok 628 - parses the date format number 628\\nok 629 - parses the date format number 629\\nok 630 - parses the date format number 630\\nok 631 - parses the date format number 631\\nok 632 - parses the date format number 632\\nok 633 - parses the date format number 633\\nok 634 - parses the date format number 634\\nok 635 - parses the date format number 635\\nok 636 - parses the date format number 636\\nok 637 - parses the date format number 637\\nok 638 - parses the date format number 638\\nok 639 - parses the date format number 639\\nok 640 - parses the date format number 640\\nok 641 - parses the date format number 641\\nok 642 - parses the date format number 642\\nok 643 - parses the date format number 643\\nok 644 - parses the date format number 644\\nok 645 - parses the date format number 645\\nok 646 - parses the date format number 646\\nok 647 - parses the date format number 647\\nok 648 - parses the date format number 648\\nok 649 - parses the date format number 649\\nok 650 - parses the date format number 650\\nok 651 - parses the date format number 651\\nok 652 - parses the date format number 652\\nok 653 - parses the date format number 653\\nok 654 - parses the date format number 654\\nok 655 - parses the date format number 655\\nok 656 - parses the date format number 656\\nok 657 - parses the date format number 657\\nok 658 - parses the date format number 658\\nok 659 - parses the date format number 659\\nok 660 - parses the date format number 660\\nok 661 - parses the date format number 661\\nok 662 - parses the date format number 662\\nok 663 - parses the date format number 663\\nok 664 - parses the date format number 664\\nok 665 - parses the date format number 665\\nok 666 - parses the date format number 666\\nok 667 - parses the date format number 667\\nok 668 - parses the date format number 668\\nok 669 - parses the date format number 669\\nok 670 - parses the date format number 670\\nok 671 - parses the date format number 671\\nok 672 - parses the date format number 672\\nok 673 - parses the date format number 673\\nok 674 - parses the date format number 674\\nok 675 - parses the date format number 675\\nok 676 - parses the date format number 676\\nok 677 - parses the date format number 677\\nok 678 - parses the date format number 678\\nok 679 - parses the date format number 679\\nok 680 - parses the date format number 680\\nok 681 - parses the date format number 681\\nok 682 - parses the date format number 682\\nok 683 - parses the date format number 683\\nok 684 - parses the date format number 684\\nok 685 - parses the date format number 685\\nok 686 - parses the date format number 686\\nok 687 - parses the date format number 687\\nok 688 - parses the date format number 688\\nok 689 - parses the date format number 689\\nok 690 - parses the date format number 690\\nok 691 - parses the date format number 691\\nok 692 - parses the date format number 692\\nok 693 - parses the date format number 693\\nok 694 - parses the date format number 694\\nok 695 - parses the date format number 695\\nok 696 - parses the date format number 696\\nok 697 - parses the date format number 697\\nok 698 - parses the date format number 698\\nok 699 - parses the date format number 699\\nok 700 - parses the date format number 700\\nok 701 - parses the date format number 701\\nok 702 - parses the date format number 702\\nok 703 - parses the date format number 703\\nok 704 - parses the date format number 704\\nok 705 - parses the date format number 705\\nok 706 - parses the date format number 706\\nok 707 - parses the date format number 707\\nok 708 - parses the date format number 708\\nok 709 - parses the date format number 709\\nok 710 - parses the date format number 710\\nok 711 - parses the date format number 711\\nok 712 - parses the date format number 712\\nok 713 - parses the date format number 713\\nok 714 - parses the date format number 714\\nok 715 - parses the date format number 715\\nok 716 - parses the date format number 716\\nok 717 - parses the date format number 717\\nok 718 - parses the date format number 718\\nok 719 - parses the date format number 719\\nok 720 - parses the date format number 720\\nok 721 - parses the date format number 721\\nok 722 - parses the date format number 722\\nok 723 - parses the date format number 723\\nok 724 - parses the date format number 724\\nok 725 - parses the date format number 725\\nok 726 - parses the date format number 726\\nok 727 - parses the date format number 727\\nok 728 - parses the date format number 728\\nok 729 - parses the date format number 729\\nok 730 - parses the date format number 730\\nok 731 - parses the date format number 731\\nok 732 - parses the date format number 732\\nok 733 - parses the date format number 733\\nok 734 - parses the date format number 734\\nok 735 - parses the date format number 735\\nok 736 - parses the date format number 736\\nok 737 - parses the date format number 737\\nok 738 - parses the date format number 738\\nok 739 - parses the date format number 739\\nok 740 - parses the date format number 740\\nok 741 - parses the date format number 741\\nok 742 - parses the date format number 742\\nok 743 - parses the date format number 743\\nok 744 - parses the date format number 744\\nok 745 - parses the date format number 745\\nok 746 - parses the date format number 746\\nok 747 - parses the date format number 747\\nok 748 - parses the date format number 748\\nok 749 - parses the date format number 749\\nok 750 - parses the date format number 750\\nok 751 - parses the date format number 751\\nok 752 - parses the date format number 752\\nok 753 - parses the date format number 753\\nok 754 - parses the date format number 754\\nok 755 - parses the date format number 755\\nok 756 - parses the date format number 756\\nok 757 - parses the date format number 757\\nok 758 - parses the date format number 758\\nok 759 - parses the date format number 759\\nok 760 - parses the date format number 760\\nok 761 - parses the date format number 761\\nok 762 - parses the date format number 762\\nok 763 - parses the date format number 763\\nok 764 - parses the date format number 764\\nok 765 - parses the date format number 765\\nok 766 - parses the date format number 766\\nok 767 - parses the date format number 767\\nok 768 - parses the date format number 768\\nok 769 - parses the date format number 769\\nok 770 - parses the date format number 770\\nok 771 - parses the date format number 771\\nok 772 - parses the date format number 772\\nok 773 - parses the date format number 773\\nok 774 - parses the date format number 774\\nok 775 - parses the date format number 775\\nok 776 - parses the date format number 776\\nok 777 - parses the date format number 777\\nok 778 - parses the date format number 778\\nok 779 - parses the date format number 779\\nok 780 - parses the date format number 780\\nok 781 - parses the date format number 781\\nok 782 - parses the date format number 782\\nok 783 - parses the date format number 783\\nok 784 - parses the date format number 784\\nok 785 - parses the date format number 785\\nok 786 - parses the date format number 786\\nok 787 - parses the date format number 787\\nok 788 - parses the date format number 788\\nok 789 - parses the date format number 789\\nok 790 - parses the date format number 790\\nok 791 - parses the date format number 791\\nok 792 - parses the date format number 792\\nok 793 - parses the date format number 793\\nok 794 - parses the date format number 794\\nok 795 - parses the date format number 795\\nok 796 - parses the date format number 796\\nok 797 - parses the date format number 797\\nok 798 - parses the date format number 798\\nok 799 - parses the date format number 799\\nok 800 - parses the date format number 800\\nok 801 - parses the date format number 801\\nok 802 - parses the date format number 802\\nok 803 - parses the date format number 803\\nok 804 - parses the date format number 804\\nok 805 - parses the date format number 805\\nok 806 - parses the date format number 806\\nok 807 - parses the date format number 807\\nok 808 - parses the date format number 808\\nok 809 - parses the date format number 809\\nok 810 - parses the date format number 810\\nok 811 - parses the date format number 811\\nok 812 - parses the date format number 812\\nok 813 - parses the date format number 813\\nok 814 - parses the date format number 814\\nok 815 - parses the date format number 815\\nok 816 - parses the date format number 816\\nok 817 - parses the date format number 817\\nok 818 - parses the date format number 818\\nok 819 - parses the date format number 819\\nok 820 - parses the date format number 820\\nok 821 - parses the date format number 821\\nok 822 - parses the date format number 822\\nok 823 - parses the date format number 823\\nok 824 - parses the date format number 824\\nok 825 - parses the date format number 825\\nok 826 - parses the date format number 826\\nok 827 - parses the date format number 827\\nok 828 - parses the date format number 828\\nok 829 - parses the date format number 829\\nok 830 - parses the date format number 830\\nok 831 - parses the date format number 831\\nok 832 - parses the date format number 832\\nok 833 - parses the date format number 833\\nok 834 - parses the date format number 834\\nok 835 - parses the date format number 835\\nok 836 - parses the date format number 836\\nok 837 - parses the date format number 837\\nok 838 - parses the date format number 838\\nok 839 - parses the date format number 839\\nok 840 - parses the date format number 840\\nok 841 - parses the date format number 841\\nok 842 - parses the date format number 842\\nok 843 - parses the date format number 843\\nok 844 - parses the date format number 844\\nok 845 - parses the date format number 845\\nok 846 - parses the date format number 846\\nok 847 - parses the date format number 847\\nok 848 - parses the date format number 848\\nok 849 - parses the date format number 849\\nok 850 - parses the date format number 850\\nok 851 - parses the date format number 851\\nok 852 - parses the date format number 852\\nok 853 - parses the date format number 853\\nok 854 - parses the date format number 854\\nok 855 - parses the date format number 855\\nok 856 - parses the date format number 856\\nok 857 - parses the date format number 857\\nok 858 - parses the date format number 858\\nok 859 - parses the date format number 859\\nok 860 - parses the date format number 860\\nok 861 - parses the date format number 861\\nok 862 - parses the date format number 862\\nok 863 - parses the date format number 863\\nok 864 - parses the date format number 864\\nok 865 - parses the date format number 865\\nok 866 - parses the date format number 866\\nok 867 - parses the date format number 867\\nok 868 - parses the date format number 868\\nok 869 - parses the date format number 869\\nok 870 - parses the date format number 870\\nok 871 - parses the date format number 871\\nok 872 - parses the date format number 872\\nok 873 - parses the date format number 873\\nok 874 - parses the date format number 874\\nok 875 - parses the date format number 875\\nok 876 - parses the date format number 876\\nok 877 - parses the date format number 877\\nok 878 - parses the date format number 878\\nok 879 - parses the date format number 879\\nok 880 - parses the date format number 880\\nok 881 - parses the date format number 881\\nok 882 - parses the date format number 882\\nok 883 - parses the date format number 883\\nok 884 - parses the date format number 884\\nok 885 - parses the date format number 885\\nok 886 - parses the date format number 886\\nok 887 - parses the date format number 887\\nok 888 - parses the date format number 888\\nok 889 - parses the date format number 889\\nok 890 - parses the date format number 890\\nok 891 - parses the date format number 891\\nok 892 - parses the date format number 892\\nok 893 - parses the date format number 893\\nok 894 - parses the date format number 894\\nok 895 - parses the date format number 895\\nok 896 - parses the date format number 896\\nok 897 - parses the date format number 897\\nok 898 - parses the date format number 898\\nok 899 - parses the date format number 899\\nok 900 - parses the date format number 900\"}"
+    }
+  }
+}

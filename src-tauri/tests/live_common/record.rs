@@ -1070,7 +1070,9 @@ fn wrapper(dir: &Path, provider: &str, real: &Path, stdin: bool) -> PathBuf {
         String::new()
     };
     let text = format!(
-        "#!/bin/bash\n\
+        // `bash -p`: no `BASH_ENV` file and no imported shell function
+        // (review of PR #615, verify round 2, P3-3; `live_common::recorder`).
+        "#!/bin/bash -p\n\
          case \" $* \" in\n  \
            *\" stream-json \"*|*\" app-server \"*)\n    \
              printf '%s\\0' \"$@\" > {prefix}-\"$$\".argv\n    \

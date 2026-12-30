@@ -325,6 +325,33 @@ pub fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
     }
 }
 
+/// Tells if the system marks the entry as hidden: the attribute "hidden"
+/// ([`super::windows_attributes_are_hidden`]; for example `AppData` and the
+/// old junctions of a profile, such as "My Documents"). `meta` is the
+/// metadata of the entry itself (`symlink_metadata`, or a `DirEntry`).
+pub fn is_hidden_entry(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+    super::windows_attributes_are_hidden(meta.file_attributes())
+}
+
+/// Tells, by the text only, if the path is a network path, a device path or
+/// a path with a part that Windows changes
+/// ([`super::windows_path_is_remote_or_device`]). The folder browser refuses
+/// it before any call of the file system.
+pub fn path_is_remote_or_device(path: &Path) -> bool {
+    path.to_str()
+        .is_none_or(super::windows_path_is_remote_or_device)
+}
+
+/// Tells, by the text only, if the target of a link (from
+/// `std::fs::read_link`) is a network path or a device path
+/// ([`super::windows_link_target_is_remote_or_device`]).
+pub fn link_target_is_remote_or_device(target: &Path) -> bool {
+    target
+        .to_str()
+        .is_none_or(super::windows_link_target_is_remote_or_device)
+}
+
 #[cfg(any(test, feature = "test-support"))]
 /// The facts of a file that tell a change, beyond its size and its
 /// modification time. Windows gives no change time and no inode without an

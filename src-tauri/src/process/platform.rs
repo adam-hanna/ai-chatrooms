@@ -349,6 +349,91 @@ pub fn is_hooks_dir_name(name: &str) -> bool {
     })
 }
 
+/// The device names of Windows: a path component with one of these names,
+/// with or without an extension, opens a device and not a file.
+const WINDOWS_DEVICE_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "CLOCK$", "COM0", "COM1", "COM2", "COM3",
+    "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "COM¹", "COM²", "COM³", "LPT0", "LPT1", "LPT2",
+    "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
+];
+
+/// Tells, by the text only, if a Windows path is a network path or a device
+/// path, or has a part that Windows changes before it opens the path:
+///
+/// - a network path (`\\host\share`, `//host/share`), a verbatim or device
+///   path (`\\?\`, `\\.\`, `//?/`, `//./`) and an object path (`\??\`);
+/// - a component with a device name (`CON`, `NUL`, `COM1`, `LPT1.txt`, ...);
+/// - a component that ends with a dot or a space (Windows removes them, so
+///   two texts name the same folder), or with a `:` after the drive (a data
+///   stream).
+///
+/// The folder browser (`commands/folders.rs`) refuses such a path before any
+/// call of the file system, also under a root. The function is the same on
+/// each system, so that its tests run on each one; only the Windows file
+/// uses it.
+pub fn windows_path_is_remote_or_device(text: &str) -> bool {
+    let unified = text.replace('/', "\\");
+    if unified.starts_with("\\\\") || unified.starts_with("\\??\\") {
+        return true;
+    }
+    let mut parts = unified.split('\\');
+    let first = parts.next().unwrap_or_default();
+    // The drive (`C:`) is the only component with a `:`.
+    let first_is_drive = first.len() == 2
+        && first.as_bytes()[0].is_ascii_alphabetic()
+        && first.as_bytes()[1] == b':';
+    let rest: Vec<&str> = if first_is_drive {
+        parts.collect()
+    } else {
+        std::iter::once(first).chain(parts).collect()
+    };
+    rest.iter().any(|part| {
+        if part.is_empty() {
+            return false;
+        }
+        if part.ends_with('.') && *part != "." && *part != ".." {
+            return true;
+        }
+        if part.ends_with(' ') || part.contains(':') {
+            return true;
+        }
+        let stem = part.split('.').next().unwrap_or_default().trim_end();
+        WINDOWS_DEVICE_NAMES
+            .iter()
+            .any(|name| stem.eq_ignore_ascii_case(name))
+    })
+}
+
+/// Tells if the attributes of a Windows entry hide it in Explorer: the
+/// attribute "hidden" (`FILE_ATTRIBUTE_HIDDEN`). The attribute "system"
+/// alone does not hide a folder there (for example a folder that a program
+/// marked to give it an icon), so it does not hide it in the folder
+/// browser. The function is the same on each system, so that its tests run
+/// on each one; only the Windows file uses it.
+pub fn windows_attributes_are_hidden(attributes: u32) -> bool {
+    /// `FILE_ATTRIBUTE_HIDDEN`.
+    const HIDDEN: u32 = 0x2;
+    attributes & HIDDEN != 0
+}
+
+/// Tells, by the text only, if the target of a Windows link (as
+/// `std::fs::read_link` gives it) is a network path or a device path. The
+/// system gives a local target with the prefix `\??\` or `\\?\` before the
+/// drive: that form counts as local. Each other form is checked by
+/// [`windows_path_is_remote_or_device`].
+pub fn windows_link_target_is_remote_or_device(text: &str) -> bool {
+    for prefix in ["\\??\\", "\\\\?\\"] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+                return windows_path_is_remote_or_device(rest);
+            }
+            return true;
+        }
+    }
+    windows_path_is_remote_or_device(text)
+}
+
 /// The value of `core.hooksPath` for one git run of the app, at which git
 /// finds no hook (issue #451). Make it with `no_hooks_dir` directly before
 /// the run, and drop it after the end of the run.

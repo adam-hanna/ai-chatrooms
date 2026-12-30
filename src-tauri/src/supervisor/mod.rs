@@ -205,6 +205,11 @@ pub enum MemberCommand {
         provider: ProviderId,
         reply: oneshot::Sender<()>,
     },
+    /// #431, issue #566 (`docs/design-agent-identity.md`, section 7.5): the
+    /// bus refused a request of the member after the seal, with the class
+    /// `InTree` or `Unknown`. The actor shows one member warning for each
+    /// bus token. It is no input of the machine: it changes no state.
+    PeerRefused(crate::bus_mcp::RefusedOwner),
 }
 
 /// The text of [`SupervisorError::NotRecorded`] for the human (#577). The

@@ -326,7 +326,7 @@ function EditForm(props: FormProps): JSX.Element {
     setAgent(next);
   }
 
-  async function submit(): Promise<void> {
+  async function submit(close: () => void): Promise<void> {
     setShowErrors(true);
     if (blocked) {
       return;
@@ -335,7 +335,7 @@ function EditForm(props: FormProps): JSX.Element {
       () => props.onEdit(member.id, settingsOf(agent, member), settings.permissionPreset),
       props.onCheck,
     );
-    props.onClose();
+    close();
   }
 
   return (
@@ -346,6 +346,7 @@ function EditForm(props: FormProps): JSX.Element {
       roomPromptBytes={otherPromptBytes(props.members, member.id)}
       onSubmit={submit}
       onClose={props.onClose}
+      item={{ key: `agent-dialog:${member.id}`, roomId: member.roomId }}
       returnFocus={props.returnFocus}
       failurePrefix="The agent was not changed:"
       submitBlocked={blocked && showErrors}
@@ -428,7 +429,7 @@ function ModeratorForm(props: FormProps): JSX.Element {
     props.onReload,
   );
 
-  async function submit(): Promise<void> {
+  async function submit(close: () => void): Promise<void> {
     const { settings } = value;
     if (replace) {
       if (props.onSetModerator === undefined) return;
@@ -463,7 +464,7 @@ function ModeratorForm(props: FormProps): JSX.Element {
         );
       await withCheck(edit, props.onCheck);
     }
-    props.onClose();
+    close();
   }
 
   return (
@@ -479,6 +480,7 @@ function ModeratorForm(props: FormProps): JSX.Element {
       onChange={setValue}
       onSubmit={submit}
       onClose={props.onClose}
+      item={{ key: `agent-dialog:${member.id}`, roomId: member.roomId }}
       returnFocus={props.returnFocus}
       failurePrefix={replace ? "The moderator was not replaced:" : "The moderator was not changed:"}
     >

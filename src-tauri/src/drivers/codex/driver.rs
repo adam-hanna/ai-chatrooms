@@ -84,9 +84,10 @@ use super::protocol::{
 use super::server::{
     APP_STOP_NOT_STEERABLE, AppServer, CodexOptions, MemberHandle, MemberKey, UNLOAD_POLL,
 };
+use crate::bus_mcp::with_peer_cause;
 use crate::drivers::{
-    AgentDriver, Capabilities, Decision, DriverError, DriverEvent, DriverResult, LaunchConfig,
-    ModelInfo, ModelList, SessionSummary, StartCheck, TurnInput,
+    AgentDriver, BusPeer, Capabilities, Decision, DriverError, DriverEvent, DriverResult,
+    LaunchConfig, ModelInfo, ModelList, SessionSummary, StartCheck, TurnInput,
 };
 use crate::model::{Effort, MemberId, PermissionId, PermissionPreset, Route, SessionId, TurnId};
 
@@ -756,7 +757,11 @@ async fn open_checked_thread(
 ) -> DriverResult<SessionId> {
     let read_limit = protocol::has_read_limit(cfg.repo_trust);
     let warnings = server.read_limit_warnings();
-    let (result, isolation) = open_thread(server, key, cfg, resume, options).await?;
+    // #431: a failed bus check names the cause when the bus refused a
+    // request of this process for the token of the thread.
+    let (result, isolation) = open_thread(server, key, cfg, resume, options)
+        .await
+        .map_err(|error| peer_cause(error, cfg.bus_url.peer()))?;
     let thread = protocol::opened_thread(&result)?;
     if let Some(id) = resume
         && thread.id != *id
@@ -781,8 +786,31 @@ async fn open_checked_thread(
         tracing::warn!("Codex did not apply the read limit of the thread");
         return Err(DriverError::InvalidConfig(READ_LIMIT_TEXT.into()));
     }
-    check_servers(server, key, &thread.id, &isolation, options).await?;
+    check_servers(server, key, &thread.id, &isolation, options)
+        .await
+        .map_err(|error| peer_cause(error, cfg.bus_url.peer()))?;
+    // #431 (`docs/design-agent-identity.md`, section 7.2): the first start
+    // check that passes on this process seals its record, before
+    // `SessionReady` and so before the first turn of the process. A later
+    // seal changes nothing; a failed check does not seal.
+    server.peer().seal();
     Ok(thread.id)
+}
+
+/// #431: a failed bus check (`StartCheck::BusConnection`) with the cause and
+/// the next step when the bus refused a request for this token (`peer` has
+/// the mark). Each other error stays as it is.
+fn peer_cause(error: DriverError, peer: &BusPeer) -> DriverError {
+    match error {
+        DriverError::StartCheck {
+            check: StartCheck::BusConnection,
+            message,
+        } => DriverError::StartCheck {
+            check: StartCheck::BusConnection,
+            message: with_peer_cause(message, peer.refused()),
+        },
+        other => other,
+    }
 }
 
 /// `config/read`, then `thread/start` or `thread/resume` with each name
@@ -826,6 +854,11 @@ async fn open_thread(
                 protocol::thread_resume_params(cfg, id, &isolation)?,
             ),
         };
+        // #431: the bind before the write of `thread/start` or
+        // `thread/resume`: Codex connects to the bus for this thread after
+        // the write. A bind of the record that the slot holds already
+        // changes nothing.
+        cfg.bus_url.peer().bind(Arc::clone(server.peer()))?;
         match server
             .open_thread(key, method, params, resume, options.thread_timeout)
             .await?

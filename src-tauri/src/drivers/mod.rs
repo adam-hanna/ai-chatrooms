@@ -96,6 +96,51 @@ pub fn large_result_tool_meta(max_bytes: usize) -> serde_json::Map<String, serde
     claude::launch::large_result_tool_meta(max_bytes)
 }
 
+/// New (#431, R3; `docs/design-agent-identity.md`, section 8.2): the proxy
+/// exceptions of an agent process, for `extra_env`. Both drivers use it. The
+/// value is the union of the entries of the user's `NO_PROXY` and `no_proxy`
+/// (in this order, each entry one time, with no space around it), then
+/// `127.0.0.1` and `localhost` when they are not in it (a loopback name
+/// with another letter case counts as in it). An empty or missing value
+/// adds nothing. It gives one entry for each name, both with the same
+/// value, so that a program that reads only one name sees the same list. On
+/// a system where the two names are one variable (Windows) it gives one
+/// entry. A value that is not UTF-8 is read in its lossy form. Never log the
+/// values: they come from the environment of the user.
+pub fn loopback_no_proxy(env: &AgentEnv) -> Vec<(String, String)> {
+    let mut names: Vec<String> = Vec::new();
+    for name in ["NO_PROXY", "no_proxy"] {
+        let name = platform::normalize_env_name(name.into())
+            .to_string_lossy()
+            .into_owned();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let mut entries: Vec<String> = Vec::new();
+    for name in &names {
+        let Some(value) = env.get(name) else {
+            continue;
+        };
+        for entry in value.to_string_lossy().split(',') {
+            let entry = entry.trim();
+            if !entry.is_empty() && !entries.iter().any(|known| known == entry) {
+                entries.push(entry.to_owned());
+            }
+        }
+    }
+    for host in ["127.0.0.1", "localhost"] {
+        if !entries.iter().any(|known| known.eq_ignore_ascii_case(host)) {
+            entries.push(host.to_owned());
+        }
+    }
+    let value = entries.join(",");
+    names
+        .into_iter()
+        .map(|name| (name, value.clone()))
+        .collect()
+}
+
 /// The capacity of the event channel of one driver.
 pub const EVENT_CHANNEL_CAPACITY: usize = 256;
 
@@ -929,12 +974,12 @@ impl BusPeer {
         self.lock().process.clone()
     }
 
-    /// Waits at most `limit` (tokio time) for a bind. The bus calls it.
-    /// `None` when no bind came in that time.
-    pub async fn wait_bound(&self, limit: Duration) -> Option<Arc<PeerProcess>> {
-        // A limit too large for the clock waits with no deadline, as
-        // `tokio::time::timeout` does.
-        let deadline = tokio::time::Instant::now().checked_add(limit);
+    /// Waits until `deadline` (tokio time) at the latest for a bind. The bus
+    /// calls it with one deadline for the wait for a place and the wait for
+    /// the bind together (`docs/design-agent-identity.md`, section 7.1, step
+    /// 3; issue #563): no wait with no limit exists. `None` when no bind came
+    /// before the deadline.
+    pub async fn wait_bound(&self, deadline: tokio::time::Instant) -> Option<Arc<PeerProcess>> {
         loop {
             let notified = self.bound.notified();
             tokio::pin!(notified);
@@ -944,13 +989,8 @@ impl BusPeer {
             if let Some(process) = self.bound() {
                 return Some(process);
             }
-            match deadline {
-                Some(deadline) => {
-                    if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                        return self.bound();
-                    }
-                }
-                None => notified.await,
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.bound();
             }
         }
     }
@@ -974,6 +1014,77 @@ mod tests {
     use super::*;
 
     const URL: &str = "http://127.0.0.1:4100/mcp/0123456789abcdef";
+
+    fn env_of(vars: &[(&str, &str)]) -> AgentEnv {
+        AgentEnv::from_vars(
+            vars.iter()
+                .map(|(name, value)| {
+                    (
+                        platform::normalize_env_name((*name).into()),
+                        (*value).into(),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// The names that the system tells apart: two on Unix, one on Windows.
+    fn proxy_names() -> Vec<String> {
+        let mut names = vec!["NO_PROXY".to_owned()];
+        let lower = platform::normalize_env_name("no_proxy".into())
+            .to_string_lossy()
+            .into_owned();
+        if !names.contains(&lower) {
+            names.push(lower);
+        }
+        names
+    }
+
+    /// The one value of [`loopback_no_proxy`], and a check that each name
+    /// has it.
+    fn no_proxy_value(env: &AgentEnv) -> String {
+        let set = loopback_no_proxy(env);
+        let names: Vec<String> = set.iter().map(|(name, _)| name.clone()).collect();
+        assert_eq!(names, proxy_names());
+        let value = set[0].1.clone();
+        assert!(set.iter().all(|(_, each)| *each == value), "{set:?}");
+        value
+    }
+
+    /// #431, R3 (design section 8.2): with no value, only the loopback
+    /// names; an empty value adds nothing.
+    #[test]
+    fn no_proxy_with_no_value_of_the_user_holds_the_loopback_names() {
+        assert_eq!(no_proxy_value(&env_of(&[])), "127.0.0.1,localhost");
+        assert_eq!(
+            no_proxy_value(&env_of(&[("NO_PROXY", ""), ("no_proxy", " , ")])),
+            "127.0.0.1,localhost"
+        );
+    }
+
+    /// The union of the two values of the user, in their order, each entry
+    /// one time, then the loopback names that are not in it.
+    #[test]
+    fn no_proxy_keeps_each_value_of_the_user() {
+        let value = no_proxy_value(&env_of(&[
+            ("NO_PROXY", "corp.example, .internal"),
+            ("no_proxy", ".internal,10.0.0.0/8"),
+        ]));
+        if proxy_names().len() == 2 {
+            assert_eq!(
+                value,
+                "corp.example,.internal,10.0.0.0/8,127.0.0.1,localhost"
+            );
+        } else {
+            // One variable: the later value of the map wins in the test env.
+            assert!(value.ends_with("127.0.0.1,localhost"), "{value}");
+        }
+        // Only the lower-case name, and a loopback name that is there.
+        let value = no_proxy_value(&env_of(&[("no_proxy", "LOCALHOST,example.org")]));
+        assert_eq!(value, "LOCALHOST,example.org,127.0.0.1");
+        let value = no_proxy_value(&env_of(&[("NO_PROXY", "127.0.0.1")]));
+        assert_eq!(value, "127.0.0.1,localhost");
+    }
 
     #[test]
     fn debug_and_display_of_bus_url_hold_no_value() {
@@ -1356,6 +1467,11 @@ mod tests {
         }
     }
 
+    /// The deadline of `wait_bound` (issue #563): one tokio instant.
+    fn after(limit: Duration) -> tokio::time::Instant {
+        tokio::time::Instant::now() + limit
+    }
+
     #[tokio::test(start_paused = true)]
     async fn wait_bound_returns_at_the_bind() {
         let slot = Arc::new(BusPeer::default());
@@ -1363,7 +1479,7 @@ mod tests {
             let slot = Arc::clone(&slot);
             async move {
                 let start = tokio::time::Instant::now();
-                let bound = slot.wait_bound(Duration::from_secs(2)).await;
+                let bound = slot.wait_bound(after(Duration::from_secs(2))).await;
                 (bound, start.elapsed())
             }
         });
@@ -1373,38 +1489,34 @@ mod tests {
         let (bound, waited) = waiter.await.unwrap();
         assert!(Arc::ptr_eq(&bound.unwrap(), &process));
         assert_eq!(waited, Duration::from_millis(500));
-        // A slot that is bound already returns at once.
+        // A slot that is bound already returns at once, also after its
+        // deadline.
         let start = tokio::time::Instant::now();
-        assert!(slot.wait_bound(Duration::from_secs(2)).await.is_some());
+        assert!(slot.wait_bound(start).await.is_some());
         assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
     #[tokio::test(start_paused = true)]
-    async fn wait_bound_gives_none_at_the_limit() {
+    async fn wait_bound_gives_none_at_the_deadline() {
         let slot = BusPeer::default();
         let start = tokio::time::Instant::now();
-        assert!(slot.wait_bound(Duration::from_secs(2)).await.is_none());
+        assert!(
+            slot.wait_bound(after(Duration::from_secs(2)))
+                .await
+                .is_none()
+        );
         assert_eq!(start.elapsed(), Duration::from_secs(2));
         // A mark is no bind.
         slot.mark_refused();
-        assert!(slot.wait_bound(Duration::from_millis(10)).await.is_none());
-    }
-
-    /// A limit too large for the clock does not panic: the wait has no
-    /// deadline and ends at the bind.
-    #[tokio::test(start_paused = true)]
-    async fn wait_bound_with_the_largest_limit_waits_for_the_bind() {
-        let slot = Arc::new(BusPeer::default());
-        let waiter = tokio::spawn({
-            let slot = Arc::clone(&slot);
-            async move { slot.wait_bound(Duration::MAX).await }
-        });
-        tokio::time::sleep(Duration::from_secs(3_600)).await;
-        assert!(!waiter.is_finished());
-        let process = live();
-        slot.bind(Arc::clone(&process)).unwrap();
-        assert!(Arc::ptr_eq(&waiter.await.unwrap().unwrap(), &process));
-        assert!(slot.wait_bound(Duration::MAX).await.is_some());
+        assert!(
+            slot.wait_bound(after(Duration::from_millis(10)))
+                .await
+                .is_none()
+        );
+        // A deadline in the past gives `None` at once.
+        let start = tokio::time::Instant::now();
+        assert!(slot.wait_bound(start).await.is_none());
+        assert_eq!(start.elapsed(), Duration::ZERO);
     }
 
     /// Compiles only when the two traits are object safe and the futures are

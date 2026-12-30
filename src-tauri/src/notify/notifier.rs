@@ -478,14 +478,16 @@ async fn send_to_phones(
     let Some(phones) = shared.phones() else {
         return false;
     };
-    let Some(text) = notice_text(merged, store, options).await else {
+    let Some(named) = notice_names(merged, store, options).await else {
         return false;
     };
     phones.notice(&PhoneNotice {
         room: merged.room.clone(),
         kind: merged.kind,
         count: merged.count,
-        text,
+        text: text(merged, &named.room, named.agent.as_deref()),
+        room_name: named.room,
+        member_name: named.agent,
     });
     true
 }
@@ -535,6 +537,20 @@ async fn send_one(
 /// `None` when the switch of its kind is off, when the room or the member
 /// is gone, or when a read fails.
 async fn notice_text(merged: &Merged, store: &Store, options: &NotifierOptions) -> Option<String> {
+    let named = notice_names(merged, store, options).await?;
+    Some(text(merged, &named.room, named.agent.as_deref()))
+}
+
+/// The names of a notice that the rules let go.
+struct Named {
+    room: String,
+    agent: Option<String>,
+}
+
+/// Reads the settings and the names of a notice. `None` when the switch of
+/// its kind is off, when the room or the member is gone, or when a read
+/// fails.
+async fn notice_names(merged: &Merged, store: &Store, options: &NotifierOptions) -> Option<Named> {
     let limit = options.call_limit;
     let kind = merged.kind;
     let settings = match tokio::time::timeout(limit, store.notification_settings()).await {
@@ -592,5 +608,8 @@ async fn notice_text(merged: &Merged, store: &Store, options: &NotifierOptions) 
             }
         },
     };
-    Some(text(merged, &room.name, agent.as_deref()))
+    Some(Named {
+        room: room.name,
+        agent,
+    })
 }
