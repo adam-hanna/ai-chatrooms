@@ -121,6 +121,8 @@ pub struct RemoteSettings {
     /// The file says this value. Not checked.
     pub stay_awake: StayAwake,
     found: Found,
+    /// The mark "off" exists (section 9.2): remote access stays off.
+    off_marked: bool,
     data_dir: Option<PathBuf>,
     key_store: Option<Arc<dyn KeyStore>>,
 }
@@ -132,6 +134,7 @@ impl std::fmt::Debug for RemoteSettings {
             .field("start_at_login", &self.start_at_login)
             .field("stay_awake", &self.stay_awake)
             .field("found", &self.found)
+            .field("off_marked", &self.off_marked)
             .finish_non_exhaustive()
     }
 }
@@ -143,6 +146,7 @@ impl RemoteSettings {
         start_at_login: false,
         stay_awake: StayAwake::WhileAgentsWork,
         found: Found::Missing,
+        off_marked: false,
         data_dir: None,
         key_store: None,
     };
@@ -151,6 +155,8 @@ impl RemoteSettings {
 /// Reads the settings of remote access from `<data_dir>/remote.json`, in a
 /// blocking task. It does not touch the key store. It never fails: each
 /// fault means "off". The caller gives it a time limit ([`SETTINGS_LIMIT`]).
+/// The mark "off" (`remote-off`, section 9.2) wins over the file: with it,
+/// `on` and `start_at_login` are `false`.
 ///
 /// Only `state::start` calls it: it makes the key store of the app
 /// ([`identity::app_store`]).
@@ -166,10 +172,12 @@ pub async fn settings_with(data_dir: &Path, key_store: Arc<dyn KeyStore>) -> Rem
 
 async fn read_settings(data_dir: &Path, key_store: Arc<dyn KeyStore>) -> RemoteSettings {
     let dir = data_dir.to_path_buf();
-    let raw = tokio::task::spawn_blocking(move || settings::read_raw(&dir))
-        .await
-        .unwrap_or(Raw::Unreadable);
+    let (off_marked, raw) =
+        tokio::task::spawn_blocking(move || (settings::off_marked(&dir), settings::read_raw(&dir)))
+            .await
+            .unwrap_or((true, Raw::Unreadable));
     let mut out = RemoteSettings {
+        off_marked,
         data_dir: Some(data_dir.to_path_buf()),
         key_store: Some(key_store),
         ..RemoteSettings::OFF
@@ -186,6 +194,10 @@ async fn read_settings(data_dir: &Path, key_store: Arc<dyn KeyStore>) -> RemoteS
             }
             None => out.found = Found::Unreadable,
         },
+    }
+    if out.off_marked {
+        out.on = false;
+        out.start_at_login = false;
     }
     out
 }
@@ -480,6 +492,9 @@ impl RemoteService {
                     "remote.json cannot be read; remote access stays off, and the file stays as it is"
                 );
             }
+            _ if settings.off_marked => {
+                tracing::info!("the mark \"off\" keeps remote access off");
+            }
             _ => tracing::debug!("remote access is off"),
         }
         inner.emit();
@@ -598,6 +613,16 @@ impl RemoteService {
 
 #[cfg(any(test, feature = "test-support"))]
 impl RemoteService {
+    /// Adds a phone as an "Allow" of a pairing does, with no pairing: a
+    /// test adds a phone while the panel of another pairing is open.
+    ///
+    /// # Errors
+    ///
+    /// The reason of [`Service::add_phone`].
+    pub async fn add_phone_for_test(&self, device: &[u8; 32], name: &str) -> Result<(), Reason> {
+        self.inner.add_phone(device, name).await
+    }
+
     /// Takes `count` slots of `key` from the gate, as connections through a
     /// relay with that key would. `None` with no endpoint; fewer slots when
     /// the gate has no more.
@@ -719,6 +744,9 @@ pub(crate) struct State {
     generation: u64,
     live: HashMap<[u8; 32], Live>,
     seen: BTreeMap<String, i64>,
+    /// The file has a higher counter than the key store: a write of the
+    /// counter failed (section 9.2). The next write tries it first.
+    store_behind: bool,
 }
 
 impl Default for State {
@@ -734,8 +762,24 @@ impl Default for State {
             generation: 0,
             live: HashMap::new(),
             seen: BTreeMap::new(),
+            store_behind: false,
         }
     }
+}
+
+/// What a read of the key store and of the file gave, before it goes into
+/// the state.
+struct Loaded {
+    keys: Option<(DeviceKey, FileKey)>,
+    checked: Option<settings::Checked>,
+}
+
+/// What a write of the file gave.
+#[derive(Clone, Copy, Debug)]
+struct Saved {
+    /// The key store did not take the new counter: an earlier copy of the
+    /// file still passes the check (section 9.2).
+    store_behind: bool,
 }
 
 struct Live {
@@ -888,17 +932,28 @@ impl Service {
     // -----------------------------------------------------------------------
     // Start, check, turn on
 
-    /// The start of the app with remote access on in the file.
+    /// The start of the app with remote access on in the file. The read of
+    /// the key store runs with no lock (a keychain panel can wait for the
+    /// user); the result goes into the state under `op`, and only while the
+    /// state is still `Starting` and no other change checked the file.
     async fn start_from_file(self: Arc<Self>) {
-        let _op = self.op.lock().await;
         if self.stopped.load(Ordering::SeqCst) {
             return;
         }
-        match self.check_file(false).await {
-            Ok(()) => {}
-            Err(reason) => {
-                self.set_remote(RemoteState::Failed { reason });
-                return;
+        let loaded = self.load_file(false).await;
+        let _op = self.op.lock().await;
+        if self.stopped.load(Ordering::SeqCst) || self.lock().remote != RemoteState::Starting {
+            // A "Turn off", a "Reset" or a failed check of another change
+            // came first.
+            return;
+        }
+        if self.lock().known == Known::Unchecked {
+            match loaded {
+                Ok(loaded) => self.apply(loaded).await,
+                Err(reason) => {
+                    self.set_remote(RemoteState::Failed { reason });
+                    return;
+                }
             }
         }
         if !self.lock().settings.on {
@@ -913,16 +968,29 @@ impl Service {
         }
     }
 
+    /// Reads the keys and the file and checks it ([`Service::load_file`]),
+    /// then puts the result into the state ([`Service::apply`]). The caller
+    /// holds `op`.
+    async fn check_file(self: &Arc<Self>, make: bool) -> Result<(), Reason> {
+        let loaded = self.load_file(make).await?;
+        self.apply(loaded).await;
+        Ok(())
+    }
+
     /// Reads the keys and checks the file in a blocking task, with no lock
     /// held (section 9.4). With `make`, a missing file is a first start:
-    /// the keys are made, and the settings in memory stay.
-    async fn check_file(self: &Arc<Self>, make: bool) -> Result<(), Reason> {
+    /// the keys are made. It writes nothing to the file or to the store, but
+    /// the new keys of a first start.
+    async fn load_file(&self, make: bool) -> Result<Loaded, Reason> {
         let (dir, store) = self.dir_and_store().map_err(|_| Reason::EndpointFailed)?;
         let result = tokio::task::spawn_blocking(move || {
             let raw = settings::read_raw(&dir);
             let file_exists = !matches!(raw, Raw::Missing);
             if !file_exists && !make {
-                return Ok((None, None));
+                return Ok(Loaded {
+                    keys: None,
+                    checked: None,
+                });
             }
             let keys = identity::load_keys(store.as_ref(), !file_exists)?;
             let checked = match &raw {
@@ -933,15 +1001,10 @@ impl Service {
                 }
                 Raw::File(file) => Some(settings::check(file, &keys.file)?),
             };
-            let mut file_key = keys.file.clone();
-            // A write stopped between its two steps: finish it.
-            if let Some(checked) = checked.as_ref().filter(|checked| checked.store_behind)
-                && let Ok(key) =
-                    identity::write_counter(store.as_ref(), &keys.file, checked.settings.counter)
-            {
-                file_key = key;
-            }
-            Ok((Some((keys.device, file_key)), checked.map(|c| c.settings)))
+            Ok(Loaded {
+                keys: Some((keys.device, keys.file)),
+                checked,
+            })
         })
         .await
         .map_err(|_| Reason::KeyStoreFailed)?;
@@ -949,19 +1012,45 @@ impl Service {
             Ok(_) => tracing::info!("the key store of remote access answered"),
             Err(reason) => tracing::warn!(?reason, "remote access did not get its keys"),
         }
-        let (keys, checked) = result?;
+        result
+    }
+
+    /// Puts a read of [`Service::load_file`] into the state. A write that
+    /// stopped between its two steps is finished here: the key store gets
+    /// the counter of the file. When that fails, the state remembers it and
+    /// the next write tries again. The caller holds `op`.
+    async fn apply(self: &Arc<Self>, loaded: Loaded) {
+        let Loaded { keys, checked } = loaded;
+        let mut store_behind = false;
+        let mut keys = keys;
+        if let (Some(checked), Some((_, file_key)), Ok((_, store))) =
+            (checked.as_ref(), keys.as_mut(), self.dir_and_store())
+            && checked.store_behind
+        {
+            let key = file_key.clone();
+            let counter = checked.settings.counter;
+            match tokio::task::spawn_blocking(move || {
+                identity::write_counter(store.as_ref(), &key, counter)
+            })
+            .await
+            {
+                Ok(Ok(key)) => *file_key = key,
+                _ => store_behind = true,
+            }
+        }
         let mut st = self.lock();
         if let Some((device, file_key)) = keys {
             st.device = Some(device);
             st.file_key = Some(file_key);
         }
         match checked {
-            Some(settings) => {
-                st.settings = settings;
+            Some(checked) => {
+                st.settings = checked.settings;
                 st.known = Known::Checked;
             }
             None => st.known = Known::NoFile,
         }
+        st.store_behind = store_behind;
         st.seen = self
             .data_dir
             .as_deref()
@@ -969,7 +1058,6 @@ impl Service {
             .unwrap_or_default();
         drop(st);
         self.schedule_sweeps();
-        Ok(())
     }
 
     /// The settings are checked, or no file exists. A change that writes
@@ -1016,6 +1104,22 @@ impl Service {
                 reason: Reason::EndpointFailed,
             });
             return Err(error);
+        }
+        // Only now, after the check and the write, the mark "off" goes. When
+        // it stays, the next start is off: so remote access does not turn on.
+        let (dir, _) = self.dir_and_store()?;
+        let unmarked = tokio::task::spawn_blocking(move || settings::unmark_off(&dir))
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+        if let Err(error) = unmarked {
+            tracing::warn!(%error, "the mark \"off\" of remote access was not removed");
+            self.set_remote(RemoteState::Failed {
+                reason: Reason::EndpointFailed,
+            });
+            return Err(CommandError::new(
+                ErrorKind::Io,
+                "Remote access did not turn on: the app could not save the change.",
+            ));
         }
         self.start_endpoint().await;
         Ok(())
@@ -1071,7 +1175,10 @@ impl Service {
         };
         let refused = {
             let mut st = self.lock();
-            if self.stopped.load(Ordering::SeqCst) {
+            // Only a start or a restart of remote access binds: never after
+            // a "Turn off", a "Reset" or a stop.
+            let wanted = matches!(st.remote, RemoteState::Starting | RemoteState::On);
+            if self.stopped.load(Ordering::SeqCst) || !wanted || st.running.is_some() {
                 Some(running)
             } else {
                 st.running = Some(running);
@@ -1131,9 +1238,14 @@ impl Service {
     // -----------------------------------------------------------------------
     // Turn off, reset, the other switches
 
+    /// "Turn off" (section 9.1), from the page or from a phone (8.4). It
+    /// always turns remote access off for this run. For the next start it
+    /// first writes the mark "off", which needs no key store, and then the
+    /// signed file with `on: false` when the file is checked. It answers
+    /// success only when one of them holds for the next start.
     async fn turn_off(self: &Arc<Self>, by: OffBy) -> Result<(), CommandError> {
         let _op = self.op.lock().await;
-        let write = {
+        let (known, file_on) = {
             let mut st = self.lock();
             if let Some(window) = st.pairing.as_mut() {
                 window.end(PairingStep::Ended {
@@ -1141,75 +1253,135 @@ impl Service {
                 });
             }
             st.remote = RemoteState::Off;
-            st.known == Known::Checked && st.settings.on
+            (st.known, st.settings.on)
         };
+        let marked = self.mark_off().await;
         self.pairing_changed();
         self.shut(CloseCode::RemoteOff).await;
         match by {
             OffBy::User => tracing::info!("the user turned off remote access"),
             OffBy::Phone => tracing::info!("a phone turned off remote access"),
         }
-        let result = if write {
+        let signed = if known == Known::Checked && file_on {
             let mut next = self.lock().settings.clone();
             next.on = false;
             next.start_at_login = false;
-            self.write(next).await
+            Some(self.write(next).await)
         } else {
-            Ok(())
+            None
         };
         self.emit();
-        result
+        match signed {
+            // A failed write, or a counter that the key store did not take:
+            // an earlier copy of the file can still say "on" (section 9.2).
+            Some(Err(error)) => Err(error),
+            Some(Ok(saved)) if saved.store_behind => Err(store_behind_error()),
+            Some(Ok(_)) => Ok(()),
+            // The file was not checked (a fault of the key store), or says
+            // off already, or does not exist: the mark is what holds.
+            None if marked || known == Known::NoFile || (known == Known::Checked && !file_on) => {
+                Ok(())
+            }
+            None => Err(CommandError::new(
+                ErrorKind::Io,
+                "Remote access is off now, but the app could not save it. It can turn on again at the next start.",
+            )),
+        }
     }
 
+    /// Writes the mark "off" (section 9.2). `false` when it was not written.
+    async fn mark_off(&self) -> bool {
+        let Some(dir) = self.data_dir.clone() else {
+            return false;
+        };
+        let result = tokio::task::spawn_blocking(move || settings::mark_off(&dir))
+            .await
+            .unwrap_or_else(|error| Err(error.to_string()));
+        if let Err(error) = &result {
+            tracing::warn!(%error, "the mark \"off\" of remote access was not written");
+        }
+        result.is_ok()
+    }
+
+    /// "Reset remote access" (section 9.2): the mark "off" first, then the
+    /// files, then the keys. The keys go from memory also when a step fails.
     async fn reset(self: &Arc<Self>) -> Result<(), CommandError> {
         let _op = self.op.lock().await;
         let (dir, store) = self.dir_and_store()?;
         if self.ask(|os| os.ask_reset()).await != Answer::Allow {
             return Ok(());
         }
-        self.lock().pairing = None;
+        let marked = self.mark_off().await;
+        {
+            let mut st = self.lock();
+            if let Some(window) = st.pairing.as_mut() {
+                window.end(PairingStep::Ended {
+                    reason: Reason::NoCode,
+                });
+            }
+            st.pairing = None;
+            st.remote = RemoteState::Off;
+        }
         self.pairing_changed();
         self.shut(CloseCode::RemoteOff).await;
         let result = tokio::task::spawn_blocking(move || {
-            identity::forget_keys(store.as_ref())?;
-            settings::delete_files(&dir).map_err(|error| {
+            let deleted = settings::delete_files(&dir).map_err(|error| {
                 tracing::warn!(%error, "the files of remote access were not deleted");
                 Reason::EndpointFailed
-            })
+            });
+            // The keys go also when the files stay: a file with no key
+            // never passes the check again.
+            let forgotten = identity::forget_keys(store.as_ref());
+            match (deleted, forgotten) {
+                (Ok(()), Ok(())) => Ok(()),
+                (Err(reason), _) | (Ok(()), Err(reason)) => Err(reason),
+            }
         })
         .await
         .unwrap_or(Err(Reason::KeyStoreFailed));
         {
             let mut st = self.lock();
-            match &result {
-                Ok(()) => {
-                    st.settings = Settings::new();
-                    st.known = Known::NoFile;
-                    st.file_key = None;
-                    st.device = None;
-                    st.seen.clear();
-                    st.remote = RemoteState::Off;
-                }
-                Err(reason) => {
-                    st.remote = RemoteState::Failed {
-                        reason: reason.clone(),
-                    }
-                }
-            }
+            st.file_key = None;
+            st.device = None;
+            st.settings = Settings::new();
+            st.seen.clear();
+            st.store_behind = false;
+            let file_stays = self
+                .data_dir
+                .as_deref()
+                .is_some_and(|dir| dir.join(settings::FILE).try_exists().unwrap_or(true));
+            st.known = if file_stays {
+                Known::Unchecked
+            } else {
+                Known::NoFile
+            };
+            st.remote = match &result {
+                Ok(()) => RemoteState::Off,
+                Err(reason) => RemoteState::Failed {
+                    reason: reason.clone(),
+                },
+            };
         }
-        tracing::info!(done = result.is_ok(), "the user reset remote access");
+        tracing::info!(
+            done = result.is_ok(),
+            marked,
+            "the user reset remote access"
+        );
         self.emit();
         Ok(())
     }
 
     async fn set_start_at_login(self: &Arc<Self>, on: bool) -> Result<(), CommandError> {
+        let _op = self.op.lock().await;
+        // The state is read under `op`: a "Turn off" cannot come between the
+        // check and the write.
         if on && self.lock().remote != RemoteState::On {
             return Err(CommandError::new(
                 ErrorKind::Conflict,
                 "Start at login works only while remote access is on.",
             ));
         }
-        self.edit_settings(|settings| {
+        self.edit_locked(|settings| {
             settings.start_at_login = on;
             Ok(())
         })
@@ -1224,15 +1396,17 @@ impl Service {
             Some(url) => Some(check_relay_url(&url)?),
             None => None,
         };
+        // The write and the restart are one section under `op`, so that a
+        // "Turn off" cannot come between them.
+        let _op = self.op.lock().await;
         let changed = self.lock().settings.own_relay != url;
-        self.edit_settings(move |settings| {
+        self.edit_locked(move |settings| {
             settings.own_relay = url;
             Ok(())
         })
         .await?;
         // A new relay needs a new endpoint.
         if changed && self.lock().remote == RemoteState::On {
-            let _op = self.op.lock().await;
             self.shut(CloseCode::Stopping).await;
             self.start_endpoint().await;
         }
@@ -1247,6 +1421,14 @@ impl Service {
         edit: impl FnOnce(&mut Settings) -> Result<(), CommandError>,
     ) -> Result<(), CommandError> {
         let _op = self.op.lock().await;
+        self.edit_locked(edit).await
+    }
+
+    /// [`Service::edit_settings`] for a caller that holds `op`.
+    async fn edit_locked(
+        self: &Arc<Self>,
+        edit: impl FnOnce(&mut Settings) -> Result<(), CommandError>,
+    ) -> Result<(), CommandError> {
         self.ensure_checked().await?;
         let (known, mut next) = {
             let st = self.lock();
@@ -1264,36 +1446,72 @@ impl Service {
     }
 
     /// Writes `next` as the new file: counter + 1 in the file, then in the
-    /// key store (section 9.2). The caller holds `op`. On a failure the
-    /// file and the settings in memory stay as they were.
-    async fn write(self: &Arc<Self>, mut next: Settings) -> Result<(), CommandError> {
+    /// key store (section 9.2). The caller holds `op`.
+    ///
+    /// When the key store is behind from an earlier write, it first gets
+    /// the counter of the file. When that fails again, the new file keeps
+    /// the counter of the file now (still "store + 1"), so that the file
+    /// stays valid. When the key store does not take the new counter, the
+    /// file and the state have the change, and [`Saved::store_behind`] says
+    /// that an earlier copy of the file still passes the check: a change
+    /// that removes a phone or turns remote access off then answers an
+    /// error (fail closed).
+    ///
+    /// # Errors
+    ///
+    /// `io` when the file was not written; the file and the settings in
+    /// memory then stay as they were.
+    async fn write(self: &Arc<Self>, mut next: Settings) -> Result<Saved, CommandError> {
         let (dir, store) = self.dir_and_store()?;
-        let Some(key) = self.lock().file_key.clone() else {
+        let (key, behind) = {
+            let st = self.lock();
+            (st.file_key.clone(), st.store_behind)
+        };
+        let Some(key) = key else {
             return Err(CommandError::new(
                 ErrorKind::Conflict,
                 "Remote access has no key yet. Turn it on first.",
             ));
         };
-        let counter = key.counter.saturating_add(1);
-        next.counter = counter;
-        let to_write = next.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let bytes = settings::signed_bytes(&to_write, &key)?;
+            let mut key = key;
+            if behind
+                && let Ok(caught_up) =
+                    identity::write_counter(store.as_ref(), &key, key.counter.saturating_add(1))
+            {
+                key = caught_up;
+            }
+            let counter = key.counter.saturating_add(1);
+            next.counter = counter;
+            let bytes = settings::signed_bytes(&next, &key)?;
             settings::write_file(&dir, &bytes)?;
-            Ok::<_, String>(identity::write_counter(store.as_ref(), &key, counter).ok())
+            let stored = identity::write_counter(store.as_ref(), &key, counter);
+            Ok::<_, String>((next, key, stored))
         })
         .await
         .map_err(|error| error.to_string())
         .and_then(|result| result);
         match result {
-            Ok(new_key) => {
+            Ok((next, key, stored)) => {
                 let mut st = self.lock();
                 st.settings = next;
                 st.known = Known::Checked;
-                if let Some(new_key) = new_key {
-                    st.file_key = Some(new_key);
-                }
-                Ok(())
+                let store_behind = match stored {
+                    Ok(new_key) => {
+                        st.file_key = Some(new_key);
+                        false
+                    }
+                    Err(reason) => {
+                        tracing::warn!(
+                            ?reason,
+                            "the key store did not take the counter of remote.json"
+                        );
+                        st.file_key = Some(key);
+                        true
+                    }
+                };
+                st.store_behind = store_behind;
+                Ok(Saved { store_behind })
             }
             Err(error) => {
                 tracing::warn!(%error, "remote.json was not written");
@@ -1345,7 +1563,7 @@ impl Service {
             return Ok(removed);
         }
         next.phones = kept;
-        self.write(next).await?;
+        let saved = self.write(next).await?;
         let closing: Vec<Connection> = {
             let mut st = self.lock();
             removed
@@ -1362,6 +1580,11 @@ impl Service {
             tracing::info!(phone = %short_of(&entry.key), "a phone was removed");
         }
         self.emit();
+        if saved.store_behind {
+            // The phone is out of the list and its connection is closed, but
+            // an earlier copy of the file still passes the check.
+            return Err(store_behind_error());
+        }
         Ok(removed)
     }
 
@@ -1728,6 +1951,17 @@ impl Service {
     /// the notification and the log line of section 9.7.
     async fn confirm(self: &Arc<Self>, key: &[u8; 32]) {
         let hex = aichatrooms_remote::hex::encode(key);
+        let unconfirmed = |st: &State| {
+            st.settings
+                .phones
+                .iter()
+                .any(|entry| entry.key == hex && !entry.confirmed)
+        };
+        // A confirmed phone does not wait for `op` (a panel of another
+        // change can hold it) before its Welcome.
+        if !unconfirmed(&self.lock()) {
+            return;
+        }
         let _op = self.op.lock().await;
         let mut next = self.lock().settings.clone();
         let Some(entry) = next
@@ -1862,6 +2096,15 @@ impl Handler for LoopHandler {
 
 // ---------------------------------------------------------------------------
 // Small helpers
+
+/// The answer to a change that removes a phone or turns remote access off
+/// when the key store did not take the new counter (section 9.2).
+fn store_behind_error() -> CommandError {
+    CommandError::new(
+        ErrorKind::Io,
+        "The change is in effect, but the key store did not save it. An older copy of the settings could undo it. Try the change again.",
+    )
+}
 
 fn close(connection: &Connection, code: CloseCode, reason: &[u8]) {
     connection.close(VarInt::from_u32(code.code()), reason);

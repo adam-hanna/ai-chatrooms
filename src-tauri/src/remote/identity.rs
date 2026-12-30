@@ -333,15 +333,32 @@ impl OsStore {
 
 #[cfg_attr(debug_assertions, allow(dead_code))]
 fn store_error(error: &keyring::Error) -> StoreError {
+    // The text of `keyring` names the fault of the platform, never the secret.
+    StoreError::new(fault_of(error, std::env::consts::OS), error.to_string())
+}
+
+/// The fault of an error of `keyring` 4.2 on the OS `os` (the table of
+/// section 9.4, read in the source of the stores of `keyring` 4.2:
+/// `apple-native-keyring-store` 1.0.3, `windows-native-keyring-store`
+/// 1.1.0, `zbus-secret-service-keyring-store` 1.0.1).
+///
+/// On macOS the store gives `PlatformFailure` for each code that it does
+/// not know, also for "Deny" in the keychain panel (`errSecUserCanceled`,
+/// `errSecAuthFailed`) and for `errSecInteractionNotAllowed`. A refusal of
+/// the user is final until "Try again" (section 9.4): so on macOS it is
+/// [`StoreFault::Refused`], which is not tried again, and one "Deny" gives
+/// one panel. On Windows and Linux no panel comes from `PlatformFailure`
+/// (Linux gives `NoStorageAccess` for a dismissed prompt), so it can pass.
+#[cfg_attr(debug_assertions, allow(dead_code))]
+fn fault_of(error: &keyring::Error, os: &str) -> StoreFault {
     use keyring::Error as E;
-    let fault = match error {
+    match error {
         E::NoStorageAccess(_) => StoreFault::Locked,
         E::NoDefaultStore | E::NotSupportedByStore(_) => StoreFault::NoStore,
+        E::PlatformFailure(_) if os == "macos" => StoreFault::Refused,
         E::PlatformFailure(_) => StoreFault::Passing,
         _ => StoreFault::Refused,
-    };
-    // The text of `keyring` names the fault of the platform, never the secret.
-    StoreError::new(fault, error.to_string())
+    }
 }
 
 impl KeyStore for OsStore {
@@ -387,6 +404,92 @@ mod tests {
     use aichatrooms_remote::identity::MemoryStore;
 
     use super::*;
+
+    fn platform_failure() -> keyring::Error {
+        keyring::Error::PlatformFailure(Box::new(std::io::Error::other("a fault")))
+    }
+
+    /// The table of section 9.4, with errors made in the test: no key store
+    /// is touched.
+    #[test]
+    fn the_faults_of_keyring_follow_the_table_of_section_9_4() {
+        for os in ["macos", "windows", "linux"] {
+            let locked = keyring::Error::NoStorageAccess(Box::new(std::io::Error::other("locked")));
+            assert_eq!(fault_of(&locked, os), StoreFault::Locked, "{os}");
+            assert_eq!(
+                fault_of(&keyring::Error::NoDefaultStore, os),
+                StoreFault::NoStore,
+                "{os}"
+            );
+            assert_eq!(
+                fault_of(&keyring::Error::NotSupportedByStore("x".into()), os),
+                StoreFault::NoStore,
+                "{os}"
+            );
+            assert_eq!(
+                fault_of(&keyring::Error::BadEncoding(Vec::new()), os),
+                StoreFault::Refused,
+                "{os}"
+            );
+        }
+        // A "Deny" of the macOS keychain is a platform failure: final.
+        assert_eq!(fault_of(&platform_failure(), "macos"), StoreFault::Refused);
+        assert!(!fault_of(&platform_failure(), "macos").can_pass());
+        assert_eq!(
+            fault_of(&platform_failure(), "windows"),
+            StoreFault::Passing
+        );
+        assert_eq!(fault_of(&platform_failure(), "linux"), StoreFault::Passing);
+    }
+
+    /// A store that counts its reads and fails each one with `fault`.
+    struct Counting {
+        fault: StoreFault,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl KeyStore for Counting {
+        fn read(&self, _entry: Entry) -> Result<Option<Vec<u8>>, StoreError> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(fault(self.fault))
+        }
+        fn write(&self, _entry: Entry, _bytes: &[u8]) -> Result<(), StoreError> {
+            Err(fault(self.fault))
+        }
+        fn delete(&self, _entry: Entry) -> Result<(), StoreError> {
+            Err(fault(self.fault))
+        }
+        fn name(&self) -> &'static str {
+            "a counting test store"
+        }
+    }
+
+    /// A refusal is asked one time (one panel on macOS) and ends as
+    /// "refused"; only a fault that can pass is tried again.
+    #[test]
+    fn a_refusal_is_not_tried_again_and_a_passing_fault_is() {
+        let refused = Counting {
+            fault: StoreFault::Refused,
+            reads: 0.into(),
+        };
+        assert_eq!(
+            load_keys(&refused, false).unwrap_err(),
+            Reason::KeyStoreRefused
+        );
+        assert_eq!(refused.reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let passing = Counting {
+            fault: StoreFault::Passing,
+            reads: 0.into(),
+        };
+        assert_eq!(
+            load_keys(&passing, false).unwrap_err(),
+            Reason::KeyStoreFailed
+        );
+        assert_eq!(
+            passing.reads.load(std::sync::atomic::Ordering::SeqCst),
+            PASSING_TRIES as usize
+        );
+    }
 
     #[test]
     fn the_store_of_this_build_follows_debug_assertions_alone() {

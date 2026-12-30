@@ -8,6 +8,13 @@
 //! lines. It never shows an `rmcp` line that `RUST_LOG` hides: with
 //! `RUST_LOG=off`, `error` or `ai_chatrooms=debug`, no `rmcp` warning shows.
 //!
+//! The same filter hides each line of the network crates of remote access
+//! (the targets of [`NET_TARGETS`]: `iroh`, `noq`, `netwatch`, `n0_`) below
+//! WARN, also when `RUST_LOG` names them. Their debug and trace lines hold
+//! endpoint IDs in full, on the computer also the public pairing key, which
+//! must not reach a log at a level that a user can turn on
+//! (`docs/design-phone.md`, section 8.1; phone issue 1.1).
+//!
 //! Rules for every log line in the core (PRD 12):
 //!
 //! - Never log the environment of the core or of a child process. It can contain
@@ -75,6 +82,18 @@ const DEFAULT_FILTER: &str = "info";
 /// The target prefix of the MCP library of the bus.
 const RMCP_TARGET: &str = "rmcp";
 
+/// The target prefixes of the network crates of remote access. Their lines
+/// below WARN never pass, whatever `RUST_LOG` says.
+pub const NET_TARGETS: [&str; 4] = ["iroh", "noq", "netwatch", "n0_"];
+
+/// `true` when the line of `meta` may pass the cap of [`NET_TARGETS`].
+fn net_line_passes(meta: &Metadata<'_>) -> bool {
+    *meta.level() <= tracing::Level::WARN
+        || !NET_TARGETS
+            .iter()
+            .any(|prefix| meta.target().starts_with(prefix))
+}
+
 /// The folder of the log files in the data directory.
 pub const LOG_DIR: &str = "logs";
 
@@ -114,9 +133,13 @@ fn log_filter<S>(rust_log: Option<&str>) -> LogFilter<S> {
     };
     let names_rmcp = user.is_some() && value.contains(RMCP_TARGET);
     let cap: fn(&Metadata<'_>) -> bool = if names_rmcp {
-        |_| true
+        net_line_passes
     } else {
-        |meta| !meta.target().starts_with(RMCP_TARGET) || *meta.level() <= tracing::Level::WARN
+        |meta| {
+            net_line_passes(meta)
+                && (!meta.target().starts_with(RMCP_TARGET)
+                    || *meta.level() <= tracing::Level::WARN)
+        }
     };
     user.unwrap_or_else(|| EnvFilter::new(DEFAULT_FILTER))
         .and(filter_fn(cap))
@@ -561,6 +584,52 @@ mod tests {
         });
         let text = buffer.lock().unwrap().clone();
         String::from_utf8(text).unwrap()
+    }
+
+    /// The lines of the network crates of remote access below WARN never
+    /// pass, also when `RUST_LOG` names them (phone issue 1.1).
+    #[test]
+    fn the_network_crates_of_remote_access_log_only_warnings() {
+        for rust_log in [
+            None,
+            Some("trace"),
+            Some("info,iroh=trace,noq=trace,netwatch=trace,n0_watcher=trace"),
+            Some("trace,rmcp=trace"),
+        ] {
+            KEEPER.get_or_init(|| Dispatch::new(NoSubscriber::default()));
+            let buffer = Arc::new(Mutex::new(Vec::new()));
+            let writer = Arc::clone(&buffer);
+            let subscriber = tracing_subscriber::registry().with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(move || BufferWriter(Arc::clone(&writer)))
+                    .with_filter(log_filter(rust_log)),
+            );
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::callsite::rebuild_interest_cache();
+                tracing::trace!(target: "iroh::socket::mapped_addrs", "iroh trace line");
+                tracing::debug!(target: "iroh::endpoint", "iroh debug line");
+                tracing::info!(target: "iroh_relay::client", "relay info line");
+                tracing::debug!(target: "noq_proto::connection", "noq debug line");
+                tracing::debug!(target: "netwatch::interfaces", "netwatch debug line");
+                tracing::debug!(target: "n0_watcher", "watcher debug line");
+                tracing::warn!(target: "iroh::socket", "iroh warn line");
+                tracing::info!(target: "ai_chatrooms::remote", "app info line");
+            });
+            let text = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+            for hidden in [
+                "iroh trace line",
+                "iroh debug line",
+                "relay info line",
+                "noq debug line",
+                "netwatch debug line",
+                "watcher debug line",
+            ] {
+                assert!(!text.contains(hidden), "{rust_log:?}: {text}");
+            }
+            assert!(text.contains("iroh warn line"), "{rust_log:?}: {text}");
+            assert!(text.contains("app info line"), "{rust_log:?}: {text}");
+        }
     }
 
     /// `rmcp` writes three INFO lines for each bus request (PR #98). The

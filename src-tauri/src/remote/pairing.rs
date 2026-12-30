@@ -32,6 +32,7 @@ use aichatrooms_remote::wire::{
 };
 use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
 use iroh::{PublicKey, SecretKey};
+use zeroize::{Zeroize as _, Zeroizing};
 
 use super::Service;
 use super::notices::{Answer, LATE_ALLOW};
@@ -51,8 +52,10 @@ const PAIR_DONE: u32 = 0;
 pub struct Window {
     /// Each new code, and each end, raises the generation of the service.
     pub generation: u64,
+    /// Zeroed at the end of the pairing window and at the drop.
     secret: [u8; SECRET_BYTES],
-    key: PublicKey,
+    /// `None` after the end of the pairing window.
+    key: Option<PublicKey>,
     text: String,
     pub ends_at: i64,
     /// A session used the code.
@@ -102,7 +105,7 @@ impl Window {
         Ok(Self {
             generation,
             secret,
-            key,
+            key: Some(key),
             text,
             ends_at,
             used: false,
@@ -113,19 +116,23 @@ impl Window {
 
     /// The key that the filter accepts while the pairing window is open.
     pub fn filter_key(&self) -> Option<PublicKey> {
-        self.active.then_some(self.key)
+        self.key.filter(|_| self.active)
     }
 
     /// `true` when `key` is the pairing key of this open pairing window.
     pub fn is_key(&self, key: &PublicKey) -> bool {
-        self.active && self.key == *key
+        self.active && self.key.as_ref() == Some(key)
     }
 
-    /// Ends the pairing window with `step`. The text of the code goes away.
+    /// Ends the pairing window with `step`. The secret, the public pairing
+    /// key and the text of the code go away (section 8.1: memory only, for
+    /// the life of the code).
     pub fn end(&mut self, step: PairingStep) {
         self.active = false;
         self.step = step;
-        self.text.clear();
+        self.secret.zeroize();
+        self.key = None;
+        self.text.zeroize();
     }
 
     /// The live pairing for the page. After the end, the text is empty.
@@ -138,12 +145,19 @@ impl Window {
     }
 }
 
+impl Drop for Window {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+        self.text.zeroize();
+    }
+}
+
 /// What the start of a session found in the window.
 enum Start {
     Refuse(PairRefusal),
     Go {
         generation: u64,
-        secret: [u8; SECRET_BYTES],
+        secret: Zeroizing<[u8; SECRET_BYTES]>,
         pairing: [u8; 32],
     },
 }
@@ -158,18 +172,18 @@ pub async fn session(inner: Arc<Service>, connection: Connection) {
         return;
     };
     let start = inner.with_state(|st| match st.pairing.as_mut() {
-        Some(window) if window.is_key(&connection.remote_id()) => {
-            if window.used {
-                Start::Refuse(PairRefusal::CodeUsed)
-            } else {
+        Some(window) if window.is_key(&connection.remote_id()) => match window.key {
+            Some(_) if window.used => Start::Refuse(PairRefusal::CodeUsed),
+            Some(key) => {
                 window.used = true;
                 Start::Go {
                     generation: window.generation,
-                    secret: window.secret,
-                    pairing: *window.key.as_bytes(),
+                    secret: Zeroizing::new(window.secret),
+                    pairing: *key.as_bytes(),
                 }
             }
-        }
+            None => Start::Refuse(PairRefusal::NoCode),
+        },
         _ => Start::Refuse(PairRefusal::NoCode),
     });
     let (generation, secret, pairing) = match start {
@@ -665,9 +679,9 @@ mod tests {
         let mut window = Window::new(1, &computer, None, "Desk", 10).unwrap();
         let debug = format!("{window:?}");
         assert!(!debug.contains(&hex::encode(&window.secret)));
-        assert!(!debug.contains(&hex::encode(window.key.as_bytes())));
+        let key = window.key.unwrap();
+        assert!(!debug.contains(&hex::encode(key.as_bytes())));
         assert!(window.view().text.starts_with("aichatrooms-pair:1?"));
-        let key = window.key;
         assert_eq!(window.filter_key(), Some(key));
         window.end(PairingStep::Ended {
             reason: Reason::NoCode,
@@ -675,6 +689,9 @@ mod tests {
         assert_eq!(window.filter_key(), None);
         assert!(!window.is_key(&key));
         assert!(window.view().text.is_empty());
+        // The end zeroes the secret and forgets the public pairing key.
+        assert_eq!(window.secret, [0; SECRET_BYTES]);
+        assert!(window.key.is_none());
     }
 
     #[test]
@@ -683,7 +700,10 @@ mod tests {
         let window = Window::new(1, &computer, None, "Desk", 10).unwrap();
         let text = PairingText::parse(&window.view().text).unwrap();
         let seed = pairing_key_seed(&text.secret).unwrap();
-        assert_eq!(SecretKey::from_bytes(seed.bytes()).public(), window.key);
+        assert_eq!(
+            Some(SecretKey::from_bytes(seed.bytes()).public()),
+            window.key
+        );
     }
 
     #[test]

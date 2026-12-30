@@ -512,12 +512,11 @@ async fn a_phone_of_the_list_pairs_again_and_its_new_entry_replaces_the_old_one(
     assert!(!phones[0].confirmed);
 }
 
-#[tokio::test]
-async fn a_ninth_phone_is_refused() {
+/// A rig with `count` phones in the file. (Pairings from 127.0.0.1 would
+/// pass the limit of 5 tries in a minute from one source address, section
+/// 8.5.)
+async fn rig_with_phones(count: usize) -> Rig {
     let rig = rig().await;
-    // Eight phones in the file. (Eight pairings from 127.0.0.1 would pass
-    // the limit of 5 tries in a minute from one source address, section
-    // 8.5.)
     rig.service.stop().await;
     let ai_chatrooms::remote::settings::Raw::File(raw) =
         ai_chatrooms::remote::settings::read_raw(rig.dir.path())
@@ -525,7 +524,7 @@ async fn a_ninth_phone_is_refused() {
         panic!("a file");
     };
     let mut settings = raw.claimed.unwrap();
-    for n in 0..aichatrooms_remote::pairing::MAX_PHONES {
+    for n in 0..count {
         settings
             .phones
             .push(ai_chatrooms::remote::settings::PhoneEntry {
@@ -546,10 +545,68 @@ async fn a_ninth_phone_is_refused() {
     let service = start(rig.dir.path(), &rig.store, &rig.os, short_limits()).await;
     assert_eq!(service.settled(WAIT).await, RemoteState::On);
     let rig = Rig { service, ..rig };
-    assert_eq!(
-        rig.service.view().phones.len(),
-        aichatrooms_remote::pairing::MAX_PHONES
-    );
+    assert_eq!(rig.service.view().phones.len(), count);
+    rig
+}
+
+/// The count of 8 phones also holds at the write, under `op`: a phone that
+/// another way added while the panel was open makes the "Allow" fail.
+#[tokio::test]
+async fn the_count_of_eight_phones_holds_when_a_phone_comes_while_the_panel_is_open() {
+    let max = aichatrooms_remote::pairing::MAX_PHONES;
+    let rig = rig_with_phones(max - 1).await;
+    rig.os.hold_pairing();
+    let text = rig.code().await;
+    let phone = endpoint(test_phone::pairing_key(&text).unwrap()).await;
+    let mut link = test_phone::open_pair(
+        &phone,
+        rig.service.endpoint_addr().unwrap(),
+        &hello_for(&text, &SecretKey::generate(), "Late"),
+        WAIT,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        link.next(WAIT).await,
+        Some(PairFromComputer::Challenge { .. })
+    ));
+    wait_until(|| matches!(rig.step(), Some(PairingStep::Asking { .. }))).await;
+    // The early count passed (7 phones). Now the eighth phone comes.
+    rig.service
+        .add_phone_for_test(SecretKey::generate().public().as_bytes(), "Eighth")
+        .await
+        .unwrap();
+    rig.os.release(Answer::Allow);
+    assert_eq!(link.next(WAIT).await, Some(PairFromComputer::Declined));
+    wait_until(|| {
+        rig.step()
+            == Some(PairingStep::Ended {
+                reason: Reason::TooManyPhones,
+            })
+    })
+    .await;
+    assert_eq!(rig.service.view().phones.len(), max);
+}
+
+/// A direct connection with an address that is not validated gets a Retry
+/// first (section 8.5); only the second `Incoming` is accepted.
+#[tokio::test]
+async fn a_direct_connection_is_retried_before_it_is_accepted() {
+    let rig = rig().await;
+    let device = rig.pair_phone("Pixel").await;
+    let before = rig.service.gate_counts().unwrap();
+    assert!(before.retried >= 1, "{before:?}");
+    let (_phone, _link) = rig.connect(&device).await;
+    let after = rig.service.gate_counts().unwrap();
+    // At least one Retry (a lost or repeated first packet can give more).
+    assert!(after.retried > before.retried, "{after:?}");
+    assert_eq!(after.accepted, before.accepted + 1, "{after:?}");
+    assert_eq!(after.ignored, before.ignored, "{after:?}");
+}
+
+#[tokio::test]
+async fn a_ninth_phone_is_refused() {
+    let rig = rig_with_phones(aichatrooms_remote::pairing::MAX_PHONES).await;
     let text = rig.code().await;
     assert_eq!(
         rig.pair_with(&text, &hello_for(&text, &SecretKey::generate(), "Ninth"))

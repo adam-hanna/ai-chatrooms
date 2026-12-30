@@ -154,6 +154,10 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 # IDs that the core makes are UUID v7 text (docs/design.md, section 2.1).
 uuid = { version = "1.29.3", features = ["v7"] }
+# Remote access zeroes the secret of a pairing code at the end of its pairing
+# window (docs/design-phone.md, section 8.1; phone issue 1.1). `iroh` already
+# uses this version.
+zeroize = "1.9.2"
 
 # Process facts and signals of macOS and Linux. Only
 # `process/platform/unix.rs` calls it.

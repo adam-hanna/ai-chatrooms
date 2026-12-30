@@ -156,6 +156,7 @@ struct GateState {
     key_slots: HashMap<[u8; 32], usize>,
     sources: HashMap<IpAddr, VecDeque<Instant>>,
     ignored: u64,
+    retried: u64,
     accepted: u64,
 }
 
@@ -228,10 +229,21 @@ pub struct GateCounts {
     /// The slots of each key in the list, by its short key.
     pub key_slots: Vec<(String, usize)>,
     pub sources: usize,
-    /// Each `Incoming` that the loop ignored.
+    /// Each `Incoming` on which the loop called `ignore()`: no packet goes
+    /// back.
     pub ignored: u64,
-    /// Each `Incoming` that the loop accepted.
+    /// Each `Incoming` on which the loop called `retry()`.
+    pub retried: u64,
+    /// Each `Incoming` on which the loop called `accept()`.
     pub accepted: u64,
+}
+
+/// What the loop did with an `Incoming`, for [`GateCounts`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Ignored,
+    Retried,
+    Accepted,
 }
 
 impl Gate {
@@ -255,7 +267,7 @@ impl Gate {
     ) -> Verdict {
         let mut state = self.lock();
         state.forget_old(now);
-        let verdict = match seen {
+        match seen {
             Seen::Relay(key) if listed(key) => {
                 if state.take_key(key) {
                     Verdict::Accept(self.slot(SlotKind::Key(*key.as_bytes())))
@@ -288,13 +300,19 @@ impl Gate {
                 }
             }
             Seen::Relay(_) | Seen::Other => Verdict::Ignore,
-        };
-        match verdict {
-            Verdict::Ignore => state.ignored = state.ignored.saturating_add(1),
-            Verdict::Accept(_) => state.accepted = state.accepted.saturating_add(1),
-            Verdict::Retry => {}
         }
-        verdict
+    }
+
+    /// Counts what the loop did with an `Incoming` (not what `decide`
+    /// said), so that a test sees the action itself.
+    pub fn note(&self, action: Action) {
+        let mut state = self.lock();
+        let count = match action {
+            Action::Ignored => &mut state.ignored,
+            Action::Retried => &mut state.retried,
+            Action::Accepted => &mut state.accepted,
+        };
+        *count = count.saturating_add(1);
     }
 
     fn slot(&self, kind: SlotKind) -> Slot {
@@ -320,6 +338,7 @@ impl Gate {
             key_slots,
             sources: state.sources.len(),
             ignored: state.ignored,
+            retried: state.retried,
             accepted: state.accepted,
         }
     }
@@ -527,14 +546,20 @@ pub async fn accept_loop(
                 let listed = |key: &PublicKey| handler.is_listed(key);
                 let now = tokio::time::Instant::now().into_std();
                 match gate.decide(&seen, &listed, pairing.as_ref(), now) {
-                    Verdict::Ignore => incoming.ignore(),
-                    Verdict::Retry => {
-                        if let Err(error) = incoming.retry() {
-                            error.into_incoming().ignore();
-                        }
+                    Verdict::Ignore => {
+                        incoming.ignore();
+                        gate.note(Action::Ignored);
                     }
+                    Verdict::Retry => match incoming.retry() {
+                        Ok(()) => gate.note(Action::Retried),
+                        Err(error) => {
+                            error.into_incoming().ignore();
+                            gate.note(Action::Ignored);
+                        }
+                    },
                     Verdict::Accept(slot) => match incoming.accept() {
                         Ok(accepting) => {
+                            gate.note(Action::Accepted);
                             let handler = Arc::clone(&handler);
                             tasks.spawn(async move {
                                 // The slot drops with a handshake that fails or
@@ -597,7 +622,13 @@ mod tests {
         }
         let counts = gate.counts(now);
         assert_eq!((counts.stranger_tries, counts.stranger_slots), (0, 0));
-        assert_eq!(counts.ignored, 4);
+        // `decide` counts no action: the loop does (`Gate::note`).
+        assert_eq!((counts.ignored, counts.retried, counts.accepted), (0, 0, 0));
+        gate.note(Action::Ignored);
+        gate.note(Action::Retried);
+        gate.note(Action::Accepted);
+        let counts = gate.counts(now);
+        assert_eq!((counts.ignored, counts.retried, counts.accepted), (1, 1, 1));
     }
 
     #[test]

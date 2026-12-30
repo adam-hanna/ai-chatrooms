@@ -232,12 +232,33 @@ fn hello(text: &str, device: &SecretKey, name: &str) -> PairFromPhone {
 }
 
 /// A device gets no answer: the connect does not complete.
+///
+/// "No answer" is the time limit: a refusal (`Incoming::refuse`) or a close
+/// is an answer, and it fails here (review of PR #584, P2-4).
 async fn no_answer(endpoint: &Endpoint, addr: EndpointAddr, alpn: &[u8]) {
     let result = tokio::time::timeout(NO_ANSWER, endpoint.connect(addr, alpn)).await;
-    assert!(
-        !matches!(result, Ok(Ok(_))),
-        "the computer answered a device that it must ignore"
-    );
+    match result {
+        Err(_elapsed) => {}
+        Ok(Ok(_)) => panic!("the computer answered a device that it must ignore"),
+        Ok(Err(error)) => panic!("the computer refused in place of no answer: {error}"),
+    }
+}
+
+/// The handshake of `device` with the computer completes (the control: the
+/// packets went through), and then the computer closes the connection. The
+/// close code.
+async fn handshake_then_close(device: &Endpoint, addr: EndpointAddr, alpn: &[u8]) -> u64 {
+    let connection = tokio::time::timeout(WAIT, device.connect(addr, alpn))
+        .await
+        .expect("no handshake through the liar in time")
+        .expect("the handshake through the liar failed");
+    match tokio::time::timeout(WAIT, connection.closed())
+        .await
+        .expect("the computer did not close the connection")
+    {
+        iroh::endpoint::ConnectionError::ApplicationClosed(close) => close.error_code.into_inner(),
+        other => panic!("not a close of the computer: {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -321,20 +342,16 @@ async fn a_pairing_session_whose_handshake_proves_another_key_is_refused() {
     // The liar carries the packets of B under the pairing key.
     let liar = Liar::start(&rig, pairing_key).await;
     let b = loopback_device(SecretKey::generate()).await;
-    let result = tokio::time::timeout(
-        WAIT,
-        test_phone::pair(
-            &b,
-            liar.as_computer(&rig),
-            &hello(&text, &SecretKey::generate(), "B"),
-            Duration::from_secs(3),
-        ),
+    // The filter let it in (one try of a stranger), the handshake completed
+    // and proved the key of B, and the key check closed it with code 0 and
+    // no frame (section 7.4: a pairing connection has no close code).
+    let code = handshake_then_close(
+        &b,
+        liar.as_computer(&rig),
+        aichatrooms_remote::wire::PAIR_ALPN,
     )
-    .await
-    .unwrap();
-    // The filter let it in (one try of a stranger), and the key check closed
-    // it: no frame.
-    assert!(result.unwrap_or_default().is_empty());
+    .await;
+    assert_eq!(code, 0);
     assert_eq!(rig.counts().stranger_tries, 1);
     wait_until(|| rig.counts().stranger_slots == 0).await;
     // The code is not used: the real phone still pairs.
@@ -365,8 +382,19 @@ async fn a_relay_that_lies_with_a_key_of_the_list_gets_no_session() {
     let liar = Liar::start(&rig, phone_p.clone()).await;
     let b = loopback_device(SecretKey::generate()).await;
     let accepted = rig.counts().accepted;
-    let result = test_phone::connect(&b, liar.as_computer(&rig), APP, Duration::from_secs(3)).await;
-    assert!(result.is_err(), "B got a Welcome under the key of P");
+    // The handshake completes through the liar and proves the key of B, not
+    // a key of the list: the computer closes with `NotPaired`, before any
+    // Welcome.
+    let code = handshake_then_close(
+        &b,
+        liar.as_computer(&rig),
+        aichatrooms_remote::wire::REMOTE_ALPN,
+    )
+    .await;
+    assert_eq!(
+        code,
+        u64::from(aichatrooms_remote::wire::CloseCode::NotPaired.code())
+    );
     // The control: the filter accepted the packets of B by the key of P.
     assert!(
         rig.counts().accepted > accepted,

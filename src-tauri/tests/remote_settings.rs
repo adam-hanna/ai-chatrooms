@@ -448,3 +448,208 @@ async fn wait_until(mut check: impl FnMut() -> bool) {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+/// A file that says "on" with one phone in it, checked by the store.
+async fn on_with_a_phone(rig: &Rig) -> String {
+    rig.turned_on().await;
+    let mut settings = rig.settings();
+    let phone = hex::encode(SecretKey::generate().public().as_bytes());
+    settings.phones.push(file::PhoneEntry {
+        key: phone.clone(),
+        name: "Lost".to_owned(),
+        paired_at: 1,
+        confirmed: true,
+    });
+    // The same counter as the store: a valid file.
+    rig.write_signed(&settings);
+    phone
+}
+
+/// P1 of the review of PR #584: "Turn off" after a failed check at the start
+/// (each fault of the key store) holds at the next start, with a key store
+/// that works again. Only a "Turn on" that checked and wrote the file ends
+/// the mark "off".
+#[tokio::test]
+async fn turn_off_after_each_fault_of_the_key_store_holds_at_the_next_start() {
+    for (store_fault, reason) in [
+        (StoreFault::Locked, Reason::KeyStoreLocked),
+        (StoreFault::Refused, Reason::KeyStoreRefused),
+        (StoreFault::NoStore, Reason::NoKeyStore),
+        (StoreFault::Passing, Reason::KeyStoreFailed),
+    ] {
+        let rig = Rig::new();
+        on_with_a_phone(&rig).await;
+        rig.store.fail_reads(Some(fault(store_fault)));
+        let service = rig.start().await;
+        assert_eq!(service.state(), RemoteState::Failed { reason });
+        let before = rig.bytes();
+        service.change(RemoteAccessChange::TurnOff).await.unwrap();
+        assert_eq!(service.state(), RemoteState::Off);
+        assert!(!service.has_endpoint());
+        // The file was not checked, so it stays; the mark holds.
+        assert_eq!(rig.bytes(), before);
+        assert!(file::off_marked(rig.dir.path()));
+        service.stop().await;
+
+        // The next start, with a key store that works: off, no endpoint, so
+        // no phone of the file can connect.
+        rig.store.fail_reads(None);
+        let settings = settings_with(rig.dir.path(), rig.store.clone()).await;
+        assert!(!settings.on && !settings.start_at_login, "{settings:?}");
+        let service = rig.start().await;
+        assert_eq!(service.state(), RemoteState::Off, "{store_fault:?}");
+        assert!(!service.has_endpoint());
+
+        // "Turn on" checks, writes, and only then removes the mark.
+        service.change(RemoteAccessChange::TurnOn).await.unwrap();
+        assert_eq!(service.state(), RemoteState::On);
+        assert!(!file::off_marked(rig.dir.path()));
+        service.stop().await;
+        let service = rig.start().await;
+        assert_eq!(service.state(), RemoteState::On);
+        service.stop().await;
+    }
+}
+
+/// "Turn off" never answers plain success when nothing holds for the next
+/// start: here the file is not checked and the mark cannot be written.
+#[tokio::test]
+async fn turn_off_answers_an_error_when_nothing_holds_for_the_next_start() {
+    let rig = Rig::new();
+    on_with_a_phone(&rig).await;
+    rig.store.fail_reads(Some(fault(StoreFault::Locked)));
+    let service = rig.start().await;
+    // A folder in the place of the temporary file: the mark cannot be
+    // written (on each OS).
+    std::fs::create_dir(rig.dir.path().join(format!("{}.tmp", file::OFF_FILE))).unwrap();
+    let error = service
+        .change(RemoteAccessChange::TurnOff)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ai_chatrooms::error::ErrorKind::Io);
+    // Off for this run all the same.
+    assert_eq!(service.state(), RemoteState::Off);
+    assert!(!service.has_endpoint());
+    service.stop().await;
+}
+
+/// "Reset" in the same failed state: the mark first, so the next start is
+/// off also when a later step fails.
+#[tokio::test]
+async fn reset_after_a_fault_of_the_key_store_holds_at_the_next_start() {
+    // The store cannot be read, but it can delete.
+    let rig = Rig::new();
+    on_with_a_phone(&rig).await;
+    rig.store.fail_reads(Some(fault(StoreFault::Locked)));
+    let service = rig.start().await;
+    rig.os.answer_reset(Answer::Allow);
+    service.change(RemoteAccessChange::Reset).await.unwrap();
+    assert_eq!(service.state(), RemoteState::Off);
+    assert!(!rig.path().exists());
+    assert!(file::off_marked(rig.dir.path()));
+    assert_eq!(rig.store.get(Entry::FileKey), None);
+    service.stop().await;
+    rig.store.fail_reads(None);
+    let service = rig.start().await;
+    assert_eq!(service.state(), RemoteState::Off);
+    assert!(!service.has_endpoint());
+    service.change(RemoteAccessChange::TurnOn).await.unwrap();
+    assert_eq!(service.state(), RemoteState::On);
+    service.stop().await;
+
+    // The store can neither read nor delete: the reset fails, the file goes,
+    // the mark holds.
+    let rig = Rig::new();
+    on_with_a_phone(&rig).await;
+    rig.store.fail_reads(Some(fault(StoreFault::Locked)));
+    rig.store.fail_writes(Some(fault(StoreFault::Refused)));
+    let service = rig.start().await;
+    rig.os.answer_reset(Answer::Allow);
+    service.change(RemoteAccessChange::Reset).await.unwrap();
+    assert_eq!(
+        service.state(),
+        RemoteState::Failed {
+            reason: Reason::KeyStoreRefused
+        }
+    );
+    assert!(file::off_marked(rig.dir.path()));
+    service.stop().await;
+    rig.store.fail_reads(None);
+    rig.store.fail_writes(None);
+    let service = rig.start().await;
+    assert_eq!(service.state(), RemoteState::Off);
+    assert!(!service.has_endpoint());
+    service.stop().await;
+}
+
+/// P2-1: a counter that the key store does not take makes a revoke answer
+/// an error (an older copy of the file would still pass), but the phone is
+/// out. The next write gives the key store the counter first, and then the
+/// older copy is refused.
+#[tokio::test]
+async fn a_revoke_whose_counter_the_key_store_does_not_take_answers_an_error() {
+    let rig = Rig::new();
+    let phone = on_with_a_phone(&rig).await;
+    let old = rig.bytes();
+    let service = rig.start().await;
+    assert_eq!(service.state(), RemoteState::On);
+    assert_eq!(service.view().phones.len(), 1);
+    rig.store.fail_writes(Some(fault(StoreFault::Refused)));
+    let error = service.revoke_phone(&phone).await.unwrap_err();
+    assert_eq!(error.kind, ai_chatrooms::error::ErrorKind::Io);
+    assert!(service.view().phones.is_empty());
+    assert!(rig.settings().phones.is_empty());
+    assert_eq!(rig.settings().counter, rig.counter_in_store() + 1);
+    // A later change while the store still fails keeps the file valid
+    // ("store + 1"), and answers success: the revoke already said why.
+    service
+        .change(RemoteAccessChange::StayAwake {
+            value: StayAwake::Never,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rig.settings().counter, rig.counter_in_store() + 1);
+    // The store works again: the next write catches up first.
+    rig.store.fail_writes(None);
+    service
+        .change(RemoteAccessChange::StayAwake {
+            value: StayAwake::WhileRemoteAccessIsOn,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rig.settings().counter, rig.counter_in_store());
+    service.stop().await;
+    std::fs::write(rig.path(), &old).unwrap();
+    stays_off(&rig, Reason::SettingsChanged).await;
+}
+
+/// P2-2 and P3-3: "Own relay" or "Start at login" at the same time as "Turn
+/// off" never leaves an endpoint, a state "on", or a file with
+/// `startAtLogin` and no `on`.
+#[tokio::test]
+async fn a_change_at_the_same_time_as_turn_off_leaves_remote_access_off() {
+    let rig = Rig::new();
+    rig.turned_on().await;
+    let service = rig.start().await;
+    for round in 0..5 {
+        assert_eq!(service.state(), RemoteState::On, "round {round}");
+        let relay = format!("https://relay{round}.example.test");
+        let (relay, off, login) = tokio::join!(
+            service.change(RemoteAccessChange::OwnRelay { url: Some(relay) }),
+            service.change(RemoteAccessChange::TurnOff),
+            service.change(RemoteAccessChange::StartAtLogin { on: true }),
+        );
+        relay.unwrap();
+        off.unwrap();
+        // "Start at login" either came first (and "Turn off" cleared it)
+        // or was refused.
+        let _ = login;
+        assert_eq!(service.state(), RemoteState::Off, "round {round}");
+        assert!(!service.has_endpoint(), "round {round}");
+        let settings = rig.settings();
+        assert!(!settings.on, "round {round}");
+        assert!(!settings.start_at_login, "round {round}");
+        service.change(RemoteAccessChange::TurnOn).await.unwrap();
+    }
+    service.stop().await;
+}

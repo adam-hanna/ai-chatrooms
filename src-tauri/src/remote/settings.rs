@@ -38,6 +38,15 @@ pub const FILE: &str = "remote.json";
 /// "Last seen" of each phone, with no check (section 9.2).
 pub const SEEN_FILE: &str = "remote-seen.json";
 
+/// The mark "off" (section 9.2): its presence alone keeps remote access off
+/// at the next start. It has no check, because it can only turn remote
+/// access off. "Turn off" and "Reset" write it before each other step; only
+/// a "Turn on" that checked and wrote [`FILE`] removes it.
+pub const OFF_FILE: &str = "remote-off";
+
+/// The bytes of [`OFF_FILE`]. Only its presence counts.
+const OFF_BYTES: &[u8] = b"off\n";
+
 /// The version of the format of [`FILE`].
 pub const FORMAT: u32 = 1;
 
@@ -273,6 +282,34 @@ pub fn delete_files(data_dir: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// `true` when [`OFF_FILE`] exists, or when the app cannot tell (fail
+/// closed).
+pub fn off_marked(data_dir: &Path) -> bool {
+    data_dir.join(OFF_FILE).try_exists().unwrap_or(true)
+}
+
+/// Writes [`OFF_FILE`].
+///
+/// # Errors
+///
+/// A text for the log.
+pub fn mark_off(data_dir: &Path) -> Result<(), String> {
+    write_private(&data_dir.join(OFF_FILE), OFF_BYTES)
+}
+
+/// Removes [`OFF_FILE`]; no file is not an error.
+///
+/// # Errors
+///
+/// A text for the log.
+pub fn unmark_off(data_dir: &Path) -> Result<(), String> {
+    match std::fs::remove_file(data_dir.join(OFF_FILE)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("cannot delete {OFF_FILE}: {error}")),
+    }
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
