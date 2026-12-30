@@ -382,8 +382,11 @@ async fn the_peer_check_comes_before_the_origin_check() {
     let body = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).to_string();
     let request = format!(
         "{}{body}",
-        head(&rig.bus, &path_of(&url), body.len())
-            .replacen("\r\n\r\n", "\r\norigin: http://example.invalid\r\n\r\n", 1)
+        head(&rig.bus, &path_of(&url), body.len()).replacen(
+            "\r\n\r\n",
+            "\r\norigin: http://example.invalid\r\n\r\n",
+            1
+        )
     );
     for (owner, status) in [(Owner::Nobody, "404"), (Owner::Is(me()), "403")] {
         rig.lookup.set(owner);
