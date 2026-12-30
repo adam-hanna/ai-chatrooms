@@ -29,6 +29,8 @@ const FLAG_SECURE: i32 = 0x0000_2000;
 const ASK_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Sets (`on`) or clears the flag on the main window. It never waits.
+/// A debug build with the mock computer does not call it (`app.rs`).
+#[cfg_attr(all(feature = "mock-computer", debug_assertions), allow(dead_code))]
 pub fn hide_snapshots(app: &AppHandle, on: bool) {
     let Some(window) = app.get_webview_window("main") else {
         tracing::warn!("phone: no main window for the screenshot flag");
