@@ -14,7 +14,7 @@
 // sends the preset of that read (`expectedPreset`). The core refuses a stale
 // form with `conflict`. When another screen changes the agent while the
 // dialog shows, a form with no change reads the settings again. A form with a
-// change keeps its text and shows "This changed on another device.".
+// change keeps its text and shows "This changed while this form was open.".
 
 import { type JSX, type RefObject, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
@@ -79,37 +79,24 @@ type Read =
   | {
       state: "ready";
       settings: AgentSettings;
-      /** `editKey` of the member at the read. */
-      key: string;
-      /** A new number at each read: a new read gives a new form. */
+      /** A new number at each new form: a new form starts from `settings`. */
       count: number;
     };
 
-/**
- * The fields of a member that the Edit dialog shows. A change of one of them
- * while the dialog shows comes from another screen (phone issue 1.3). The
- * state, the queue and the context are not in the key.
- */
-export function editKey(member: MemberView): string {
-  return JSON.stringify([
-    member.role,
-    member.about,
-    member.model,
-    member.effort,
-    member.permissionPreset,
-    member.contextPolicy,
-    member.compactThreshold,
-    member.promptBytes,
-  ]);
+/** Tells if two reads of the settings hold the same values (phone issue 1.3: values, not sizes). */
+export function sameSettings(a: AgentSettings, b: AgentSettings): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
 }
 
 /** The props of a form of the dialog, after the read. */
 type FormProps = EditAgentProps & {
   settings: AgentSettings;
-  /** Another screen changed the agent after the read. */
+  /** Another screen changed the agent after the read: a new read has other values. */
   stale: boolean;
-  /** Reads the settings again: the form gets the new values. */
+  /** Gives the form the new values (the last read, or a new read). */
   onReload: () => void;
+  /** Reads the settings again to compare them, for example after a `conflict`. */
+  onCheck: () => void;
 };
 
 /** The title of the dialog of each use (design-m5 15.2). */
@@ -125,43 +112,52 @@ function titleOf(props: EditAgentProps): string {
  * is always the current prompt or a text that the user chose. While the
  * read runs, or after it failed, a small modal dialog with the same title
  * shows; the agent dialog replaces it when the settings came.
+ *
+ * Phone issue 1.3: each new view of the member while the form shows (an
+ * event of the core) reads the settings again and compares the values with
+ * the read of the form. Other values make the form stale.
  */
 export function EditAgent(props: EditAgentProps): JSX.Element {
   const { member, readSettings } = props;
   const [read, setRead] = useState<Read>({ state: "reading" });
+  /** A read with other values than the read of the form, or `null`. */
+  const [latest, setLatest] = useState<AgentSettings | null>(null);
   const reading = useRef(0);
-  // The key of the member now, for the answer of a read.
-  const keyNow = useRef(editKey(member));
-  keyNow.current = editKey(member);
+  const shown = useRef<AgentSettings | null>(null);
+  shown.current = read.state === "ready" ? read.settings : null;
 
-  /** Reads the settings. `quiet`: the form shows until the answer comes (phone issue 1.3). */
-  const read_ = useCallback(
-    (quiet: boolean) => {
-      reading.current += 1;
-      const mine = reading.current;
-      if (!quiet) setRead({ state: "reading" });
-      // The key before the read: a change during the read gives a stale form.
-      const key = keyNow.current;
-      readSettings(member.id).then(
-        (settings) => {
-          if (reading.current === mine) {
-            setRead({ state: "ready", settings, key, count: mine });
-          }
-        },
-        (reason: unknown) => {
-          if (reading.current === mine) {
-            setRead({
-              state: "failed",
-              text: firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT),
-            });
-          }
-        },
-      );
-    },
-    [member.id, readSettings],
-  );
-  const load = useCallback(() => read_(false), [read_]);
-  const reload = useCallback(() => read_(true), [read_]);
+  const load = useCallback(() => {
+    reading.current += 1;
+    const mine = reading.current;
+    setRead({ state: "reading" });
+    setLatest(null);
+    readSettings(member.id).then(
+      (settings) => {
+        if (reading.current === mine) setRead({ state: "ready", settings, count: mine });
+      },
+      (reason: unknown) => {
+        if (reading.current === mine) {
+          setRead({
+            state: "failed",
+            text: firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT),
+          });
+        }
+      },
+    );
+  }, [member.id, readSettings]);
+
+  // A read that only compares: the form stays. A failed compare changes nothing.
+  const check = useCallback(() => {
+    reading.current += 1;
+    const mine = reading.current;
+    readSettings(member.id).then(
+      (settings) => {
+        if (reading.current !== mine || shown.current === null) return;
+        setLatest(sameSettings(settings, shown.current) ? null : settings);
+      },
+      () => undefined,
+    );
+  }, [member.id, readSettings]);
 
   useEffect(() => {
     load();
@@ -171,14 +167,33 @@ export function EditAgent(props: EditAgentProps): JSX.Element {
     };
   }, [load]);
 
+  // Each new view of the member after the first read: compare again.
+  const firstView = useRef(member);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new view object compares again; `check` reads the latest call.
+  useEffect(() => {
+    if (member === firstView.current || shown.current === null) return;
+    check();
+  }, [member]);
+
+  const reload = useCallback(() => {
+    if (latest === null) {
+      check();
+      return;
+    }
+    reading.current += 1;
+    setRead({ state: "ready", settings: latest, count: reading.current });
+    setLatest(null);
+  }, [latest, check]);
+
   if (read.state !== "ready") {
     return <ReadDialog {...props} read={read} onRetry={load} />;
   }
   const form: FormProps = {
     ...props,
     settings: read.settings,
-    stale: read.key !== editKey(member),
+    stale: latest !== null,
     onReload: reload,
+    onCheck: check,
   };
   if (member.isModerator) {
     return <ModeratorForm key={read.count} {...form} />;
@@ -188,17 +203,24 @@ export function EditAgent(props: EditAgentProps): JSX.Element {
 
 /**
  * The step of a form when another screen changed the agent: a form with no
- * change reads the settings again. A form with a change shows the line.
+ * change takes the new values. A form with a change keeps its text and
+ * shows the line.
  */
 function useStale(stale: boolean, dirty: boolean, onReload: () => void): boolean {
-  const asked = useRef(false);
   useEffect(() => {
-    if (stale && !dirty && !asked.current) {
-      asked.current = true;
-      onReload();
-    }
+    if (stale && !dirty) onReload();
   }, [stale, dirty, onReload]);
   return stale && dirty;
+}
+
+/** A refusal with `conflict`: the form compares the settings again, then shows the error. */
+async function withCheck(send: () => Promise<void>, onCheck: () => void): Promise<void> {
+  try {
+    await send();
+  } catch (reason: unknown) {
+    if (toCoreError(reason).kind === "conflict") onCheck();
+    throw reason;
+  }
 }
 
 /** The dialog while the settings are read, or after the read failed. */
@@ -294,7 +316,10 @@ function EditForm(props: FormProps): JSX.Element {
     if (blocked) {
       return;
     }
-    await props.onEdit(member.id, settingsOf(agent, member), settings.permissionPreset);
+    await withCheck(
+      () => props.onEdit(member.id, settingsOf(agent, member), settings.permissionPreset),
+      props.onCheck,
+    );
     props.onClose();
   }
 
@@ -406,20 +431,22 @@ function ModeratorForm(props: FormProps): JSX.Element {
       // A moderator runs on Ask (design-m5 13.2): the form sends the
       // preset that it read, and the hub keeps it (section 13.7). It is also
       // the preset that the core compares (phone issue 1.3).
-      await props.onEdit(
-        member.id,
-        {
-          role: member.role,
-          about: trimAbout(settings.about),
-          prompt: blankToEmpty(settings.prompt),
-          model: modelOf(settings.model),
-          effort: settings.effort,
-          permissionPreset: loaded.permissionPreset,
-          contextPolicy: settings.contextPolicy ?? member.contextPolicy,
-          compactThreshold: settings.compactThreshold ?? member.compactThreshold,
-        },
-        loaded.permissionPreset,
-      );
+      const edit = () =>
+        props.onEdit(
+          member.id,
+          {
+            role: member.role,
+            about: trimAbout(settings.about),
+            prompt: blankToEmpty(settings.prompt),
+            model: modelOf(settings.model),
+            effort: settings.effort,
+            permissionPreset: loaded.permissionPreset,
+            contextPolicy: settings.contextPolicy ?? member.contextPolicy,
+            compactThreshold: settings.compactThreshold ?? member.compactThreshold,
+          },
+          loaded.permissionPreset,
+        );
+      await withCheck(edit, props.onCheck);
     }
     props.onClose();
   }

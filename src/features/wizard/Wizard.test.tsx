@@ -25,6 +25,7 @@ import { FULL_AUTO_WARNING } from "../members/PresetWarningBadge";
 import { FULL_AUTO_NEW_AGENT_NOTE } from "../roomSettings/FullAutoSwitch";
 import { ROUTING_TIMEOUT_LABEL } from "../roomSettings/form";
 import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "../roomSettings/limits";
+import { CHANGED_ELSEWHERE, USE_NEW_VALUES } from "../settings/ChangedLine";
 import { APPLIES_AT_START, TRUST_LABEL } from "../trust/RepoTrust";
 import type { WizardApi } from "./api";
 import {
@@ -1719,6 +1720,8 @@ describe("the defaults for new agents and rooms", () => {
     rerender(<Wizard {...props} defaults={ASK} />);
     await settle();
     expect(screen.queryByText(/has not read the saved defaults/)).toBeNull();
+    // The first read of the defaults is no change from another screen.
+    expect(screen.queryByText(CHANGED_ELSEWHERE)).toBeNull();
     await fillRoom();
     await start();
     expect(
@@ -1730,6 +1733,66 @@ describe("the defaults for new agents and rooms", () => {
     ).toEqual([
       ["ask", "manual", 60],
       ["full_auto", "manual", 60],
+    ]);
+  });
+
+  test("phone issue 1.3: a new default preset from another screen shows the line, also with no change of the user", async () => {
+    const api = makeApi();
+    const onCreate = vi.fn(() => Promise.resolve());
+    const props = {
+      providers: [READY_A, READY_B],
+      templates: [],
+      api,
+      onCreate,
+      onCancel: () => {},
+    };
+    const { rerender } = render(<Wizard {...props} defaults={ASK} />);
+    await settle();
+    await addAgent("lead");
+    await addAgent("impl", { preset: "edit_worktree" });
+    expect(screen.queryByText(CHANGED_ELSEWHERE)).toBeNull();
+    const fullAuto = { ...ASK, permissionPreset: "full_auto" as const };
+    rerender(<Wizard {...props} defaults={fullAuto} />);
+    await settle();
+    expect(screen.getByText(CHANGED_ELSEWHERE)).toBeTruthy();
+    // A new value of another field shows no new line after Use the new values.
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: USE_NEW_VALUES })));
+    expect(screen.queryByText(CHANGED_ELSEWHERE)).toBeNull();
+    rerender(<Wizard {...props} defaults={{ ...fullAuto, compactThreshold: 70 }} />);
+    await settle();
+    expect(screen.queryByText(CHANGED_ELSEWHERE)).toBeNull();
+    await fillRoom();
+    await start();
+    // Use the new values gave each agent the new default preset, also the
+    // agent with a chosen preset.
+    expect(lastSpec(onCreate).agents.map((agent) => agent.permissionPreset)).toEqual([
+      "full_auto",
+      "full_auto",
+    ]);
+  });
+
+  test("phone issue 1.3: an agent with a chosen preset keeps it while the user does not take the new values", async () => {
+    const api = makeApi();
+    const onCreate = vi.fn(() => Promise.resolve());
+    const props = {
+      providers: [READY_A, READY_B],
+      templates: [],
+      api,
+      onCreate,
+      onCancel: () => {},
+    };
+    const { rerender } = render(<Wizard {...props} defaults={ASK} />);
+    await settle();
+    await addAgent("lead");
+    await addAgent("impl", { preset: "edit_worktree" });
+    rerender(<Wizard {...props} defaults={{ ...ASK, permissionPreset: "full_auto" }} />);
+    await settle();
+    expect(screen.getByText(CHANGED_ELSEWHERE)).toBeTruthy();
+    await fillRoom();
+    await start();
+    expect(lastSpec(onCreate).agents.map((agent) => agent.permissionPreset)).toEqual([
+      "full_auto",
+      "edit_worktree",
     ]);
   });
 

@@ -8,7 +8,7 @@
 // Two screens (docs/design-phone.md, section 11.2; phone issue 1.3): the form
 // keeps the values that it loaded (`base`). New defaults from the core replace
 // a form with no change. A form with a change keeps its text and shows "This
-// changed on another device.". A save sends the preset of `base`: the core
+// changed while this form was open.". A save sends the preset of `base`: the core
 // refuses it with `conflict` when another screen changed the preset.
 
 import { type FormEvent, type JSX, useId, useState } from "react";

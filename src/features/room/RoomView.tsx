@@ -22,6 +22,7 @@ import type { SessionOption } from "../../bindings/SessionOption";
 import type { WorktreeStatus } from "../../bindings/WorktreeStatus";
 import { errorText } from "../../core/coreText";
 import type { CoreError } from "../../core/errors";
+import { useDataRevision } from "../../state/dataSignals";
 import { isRemoved } from "../../state/members";
 import { eventsMissing, type RoomCache } from "../../state/reducer";
 import type { RulesApi, SessionsApi } from "../agentForm/AgentForm";
@@ -769,7 +770,11 @@ function useTrust(
   const read = useRef(getRepoTrust);
   read.current = getRepoTrust;
   const key = folders.map((folder) => folder.path).join("\u0000");
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `key` names the folders; `read` is the latest call.
+  // Phone issue 1.3 (docs/design-phone.md, section 11.2): another screen can
+  // change the trust (`data://changed` with `repo_trust`), and a resync can
+  // follow a lost event. A new count reads each folder again.
+  const changes = useDataRevision("repo_trust");
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `key` names the folders, `changes` counts the changes of the trust; `read` is the latest call.
   useEffect(() => {
     let current = true;
     for (const folder of folders) {
@@ -787,7 +792,7 @@ function useTrust(
     return () => {
       current = false;
     };
-  }, [key]);
+  }, [key, changes]);
   const update = useCallback((info: RepoTrustInfo, change: boolean) => {
     setInfos((known) => {
       const next = { ...known, [info.path]: info };

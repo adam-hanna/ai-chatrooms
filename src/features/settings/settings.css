@@ -220,7 +220,7 @@
   align-self: end;
 }
 
-/* Phone issue 1.3: "This changed on another device." in a form with an edit. */
+/* Phone issue 1.3: "This changed while this form was open." in a form with an edit. */
 .settings-changed {
   display: flex;
   flex-wrap: wrap;

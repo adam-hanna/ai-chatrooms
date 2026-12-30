@@ -8,7 +8,7 @@
 //
 // Two screens (docs/design-phone.md, section 11.2; phone issue 1.3): new
 // defaults from the core replace a form with no change. A form with a change
-// keeps its text and shows "This changed on another device.".
+// keeps its text and shows "This changed while this form was open.".
 
 import { type FormEvent, type JSX, useId, useState } from "react";
 import type { RoomSettings } from "../../bindings/RoomSettings";

@@ -3,11 +3,12 @@
 // keeps the text of the user. "Use the new values" puts the values of the
 // core into the form. A save writes only what the form writes today.
 
-import type { JSX } from "react";
+import { type JSX, useState } from "react";
+import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import "./settings.css";
 
 /** The sentence of the design (section 11.2). */
-export const CHANGED_ELSEWHERE = "This changed on another device.";
+export const CHANGED_ELSEWHERE = "This changed while this form was open.";
 
 /** The button of the line (section 11.2). */
 export const USE_NEW_VALUES = "Use the new values";
@@ -27,4 +28,27 @@ export function ChangedLine(props: ChangedLineProps): JSX.Element {
       </button>
     </div>
   );
+}
+
+/**
+ * A new form (the New room wizard, Add agent) takes each new default that
+ * the user did not change (docs/design-m3.md, section 12). A new default
+ * preset from another screen or window must not come with no visible sign
+ * (phone issue 1.3): `changed` is `true` when the default preset changed
+ * after the form saw the first one. `seen` hides the line until the next
+ * change. The first read of the defaults is no change.
+ */
+export function usePresetChange(defaults: AgentDefaults | undefined): {
+  changed: boolean;
+  seen: () => void;
+} {
+  const now = defaults?.permissionPreset;
+  const [seenPreset, setSeenPreset] = useState(now);
+  if (seenPreset === undefined && now !== undefined) {
+    setSeenPreset(now);
+  }
+  return {
+    changed: seenPreset !== undefined && now !== undefined && now !== seenPreset,
+    seen: () => setSeenPreset(now),
+  };
 }

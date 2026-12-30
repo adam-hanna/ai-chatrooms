@@ -3837,6 +3837,52 @@ fn a_stale_set_agent_defaults_gives_conflict_and_writes_nothing() {
     assert_eq!(stored["permissionPreset"], json!("full_auto"));
 }
 
+/// Phone issue 1.3 (`docs/design-phone.md`, section 11.2): `edit_member`
+/// through the Tauri command compares `expectedPreset` with the stored preset
+/// of the agent. A stale preset gives `conflict` and writes nothing; the
+/// command with no `expectedPreset` is refused; the stored preset saves.
+#[test]
+fn a_stale_edit_member_gives_conflict_and_writes_nothing() {
+    let harness = Harness::with(HubMode::Real, None);
+    let command = "edit_member";
+    let read = |harness: &Harness| {
+        harness
+            .invoke("get_member_settings", json!({ "memberId": REVIEWER }))
+            .unwrap()
+    };
+    // The seeded reviewer runs on Full auto.
+    assert_eq!(read(&harness)["permissionPreset"], json!("full_auto"));
+    let mut ask = valid_args(command);
+    ask["settings"]["permissionPreset"] = json!("ask");
+    ask["settings"]["prompt"] = json!("A new prompt.");
+    ask["expectedPreset"] = json!("edit_worktree");
+    let error = harness.invoke(command, ask.clone()).unwrap_err();
+    assert_eq!(error_kind(&error), "conflict", "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("This changed in the meantime. Look at the new values and try again."),
+        "{error}"
+    );
+    let stored = read(&harness);
+    assert_eq!(stored["permissionPreset"], json!("full_auto"));
+    assert_eq!(stored["prompt"], json!("You are the reviewer."));
+
+    // A call with no `expectedPreset` is refused by the IPC layer.
+    let mut missing = ask.clone();
+    missing.as_object_mut().unwrap().remove("expectedPreset");
+    assert!(harness.invoke(command, missing).is_err());
+    assert_eq!(read(&harness)["permissionPreset"], json!("full_auto"));
+
+    // The expected preset is the stored preset, not the preset of the form.
+    ask["expectedPreset"] = json!("full_auto");
+    let view = harness.invoke(command, ask).unwrap();
+    assert_eq!(view["permissionPreset"], json!("ask"));
+    let stored = read(&harness);
+    assert_eq!(stored["permissionPreset"], json!("ask"));
+    assert_eq!(stored["prompt"], json!("A new prompt."));
+}
+
 #[test]
 fn the_write_of_the_room_defaults_sends_data_changed_and_a_failed_write_sends_none() {
     let (harness, received) = data_harness(HubMode::Stopped, None);

@@ -92,8 +92,6 @@ impl Store {
         Ok(true)
     }
 
-    // A number that is not a `u8` (300, 74.6) does not fail the read.
-
     // ---- M4 (`docs/design-m4.md`, section 4.3) ----
 
     /// The defaults for new rooms. The wizard reads them.
@@ -272,6 +270,7 @@ fn parse_agent_defaults(text: Option<&str>) -> StoreResult<AgentDefaults> {
         return Ok(AgentDefaults::default());
     };
     let mut value: serde_json::Value = rows::parse_json(text, AGENT_DEFAULTS_KEY)?;
+    // A number that is not a `u8` (300, 74.6) does not fail the read.
     let threshold = value
         .as_object_mut()
         .and_then(|fields| match fields.get(THRESHOLD_FIELD) {

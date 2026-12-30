@@ -78,6 +78,7 @@ import {
   worktreeInUse,
 } from "./draft";
 import "./wizard.css";
+import { ChangedLine, usePresetChange } from "../settings/ChangedLine";
 
 /** The hint of the moderator step (design-m5 15.1). */
 export const MODERATOR_STEP_HINT =
@@ -372,6 +373,24 @@ export function Wizard(props: WizardProps): JSX.Element {
       agents: current.agents.map((item) => withNewDefaults(item, stored)),
     }));
   }, [stored]);
+  // Phone issue 1.3: a new default preset while the wizard is open (another
+  // screen or window saved it) shows the line, also when the user changed
+  // nothing. "Use the new values" gives each agent the new defaults.
+  const presetChange = usePresetChange(stored);
+  const takeNewDefaults = () => {
+    if (stored !== undefined) {
+      setDraft((current) => ({
+        ...current,
+        agents: current.agents.map((item) =>
+          withNewDefaults(
+            { ...item, chosen: { ...item.chosen, preset: false, threshold: false } },
+            stored,
+          ),
+        ),
+      }));
+    }
+    presetChange.seen();
+  };
 
   const templates = [
     ...props.templates
@@ -924,6 +943,7 @@ export function Wizard(props: WizardProps): JSX.Element {
           <section className="wizard-card" aria-labelledby={`${id}-agents-title`}>
             <h2 id={`${id}-agents-title`}>3. Agents</h2>
             <p className="hint">{AGENT_STEP_HINT}</p>
+            {presetChange.changed && <ChangedLine onUse={takeNewDefaults} />}
             {stored === undefined && (
               <p className="wizard-warning" role="note">
                 The app has not read the saved defaults for new agents. The agents start with Edit

@@ -247,8 +247,8 @@ pub async fn get_member_settings_with(
 }
 
 /// The settings of an active agent ([`Member::agent_settings`]: a member
-/// with no stored preset is Full auto, decision 8). Each other member gives
-/// the error of `edit_member` for it.
+/// with no stored preset gives Edit in worktree, the preset of its launch,
+/// issue #361). Each other member gives the error of `edit_member` for it.
 fn settings_of(member: Option<Member>, id: &MemberId) -> Result<AgentSettings, HubError> {
     match member {
         Some(member) if member.kind == MemberKind::Agent && member.removed_at.is_none() => {

@@ -25,6 +25,7 @@ import {
 } from "../agentForm/AgentForm";
 import { otherPromptBytes } from "../agentForm/promptSize";
 import { agentErrors, hasErrors, trimAbout } from "../agentForm/validate";
+import { ChangedLine, usePresetChange } from "../settings/ChangedLine";
 import { emptyAgent, MAX_AGENTS } from "../wizard/draft";
 import { BUILT_IN_DEFAULTS, type ChangedDefaults, withDefaults, withPolicy } from "./agentSettings";
 
@@ -121,6 +122,14 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
   // The default fields that the user changed. The defaults that come after
   // the form opened apply to the other ones.
   const changed = useRef<ChangedDefaults>({ permissionPreset: false, compactThreshold: false });
+  // Phone issue 1.3: a new default preset while the form is open shows the
+  // line, also when the user changed nothing.
+  const presetChange = usePresetChange(props.defaults);
+  const takeNewDefaults = () => {
+    changed.current = { permissionPreset: false, compactThreshold: false };
+    setAgent((current) => withDefaults(current, props.defaults, changed.current));
+    presetChange.seen();
+  };
 
   // The defaults or the git state of the room came (or changed) while the
   // form is open. The worktree follows the default only when the user did
@@ -203,6 +212,7 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
         },
       }}
     >
+      {presetChange.changed && <ChangedLine onUse={takeNewDefaults} />}
       {props.defaults === undefined && props.defaultsFailed === true && (
         <p className="hint">
           The defaults for new agents could not be read. The form uses the built-in defaults (Edit

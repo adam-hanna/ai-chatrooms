@@ -197,7 +197,7 @@ describe("data://changed: each part of DataPart reaches the other screen", () =>
 
   test("room_defaults: the other screen reads the room defaults again (the wizard uses them)", async () => {
     const { a, b } = await twoScreens();
-    const next = { ...DEFAULT_ROOM_SETTINGS, maxHops: 3 };
+    const next = { ...DEFAULT_ROOM_SETTINGS, depthCap: 3 };
     await a.saveRoomDefaults(next);
     await flush();
     expect(b.getState().roomDefaults).toEqual(next);
@@ -474,6 +474,26 @@ describe("mark_room_read only while a person can see the window (section 11.2)",
     const { marks } = await startDefault();
     fireEvent.keyDown(window);
     expect(marks).toEqual([]);
+  });
+
+  test("a hidden window marks nothing, also with the focus and an input", async () => {
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    const { marks } = await startDefault();
+    fireEvent.pointerDown(window);
+    expect(marks).toEqual([]);
+    // The same window, visible again: the next input marks.
+    visibility.mockReturnValue("visible");
+    fireEvent.pointerDown(window);
+    expect(marks).toEqual([[ROOM_ID, 2]]);
+  });
+
+  test("the focus of the window counts as an input (a click into the window from another app)", async () => {
+    vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const { marks } = await startDefault();
+    expect(marks).toEqual([]);
+    fireEvent.focus(window);
+    expect(marks).toEqual([[ROOM_ID, 2]]);
   });
 
   test("an input more than 2 minutes ago marks nothing", async () => {

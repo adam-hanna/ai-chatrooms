@@ -312,7 +312,6 @@ describe("the limits of M5 (design-m5 6.2, 15.6)", () => {
 // Phone issue 1.3 (docs/design-phone.md, section 11.2): another screen
 // changes the room while the form shows.
 describe("a change from another screen", () => {
-  const KEY = ROOM_SETTING_FIELDS[0]?.key ?? "maxHops";
   function show(room: ReturnType<typeof summary>, onSave: (patch: RoomPatch) => Promise<void>) {
     return <RoomSettings room={room} onSave={onSave} onClose={() => undefined} />;
   }
@@ -325,12 +324,12 @@ describe("a change from another screen", () => {
     expect(screen.queryByText(CHANGED_ELSEWHERE)).toBeNull();
   });
 
-  test("a form with an edit keeps its text, and sends only the part that the user changed", async () => {
+  test("a form with a new brief keeps its text, and sends no guardrail", async () => {
     const onSave = vi.fn((_patch: RoomPatch) => Promise.resolve());
     const first = summary({ brief: "Fix the parser.", settings: DEFAULT_ROOM_SETTINGS });
     const view = render(show(first, onSave));
     fireEvent.change(field("Brief"), { target: { value: "Fix the parser and the tests." } });
-    const changed = { ...DEFAULT_ROOM_SETTINGS, [KEY]: 3 };
+    const changed = { ...DEFAULT_ROOM_SETTINGS, turnBudget: 50 };
     view.rerender(show(summary({ brief: "Fix the lexer.", settings: changed }), onSave));
     expect(field("Brief").value).toBe("Fix the parser and the tests.");
     expect(screen.getByText(CHANGED_ELSEWHERE)).toBeTruthy();
@@ -338,6 +337,22 @@ describe("a change from another screen", () => {
     // The guardrails of the other screen stay: the form did not change them.
     expect(onSave.mock.calls).toEqual([
       [{ brief: "Fix the parser and the tests.", settings: null }],
+    ]);
+  });
+
+  test("a form with a new guardrail sends the guardrails of the room with only that field changed", async () => {
+    // The probe of the review of PR #583 (P2-1): the user changes the depth
+    // cap, another screen sets a turn budget of 50.
+    const onSave = vi.fn((_patch: RoomPatch) => Promise.resolve());
+    const first = summary({ brief: "Fix the parser.", settings: DEFAULT_ROOM_SETTINGS });
+    const view = render(show(first, onSave));
+    typeIn("depthCap", "3");
+    const changed = { ...DEFAULT_ROOM_SETTINGS, turnBudget: 50 };
+    view.rerender(show(summary({ brief: "Fix the parser.", settings: changed }), onSave));
+    expect(screen.getByText(CHANGED_ELSEWHERE)).toBeTruthy();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    expect(onSave.mock.calls).toEqual([
+      [{ brief: null, settings: { ...DEFAULT_ROOM_SETTINGS, depthCap: 3, turnBudget: 50 } }],
     ]);
   });
 

@@ -2,10 +2,12 @@
 // docs/design-m2.md, sections 5.6, 11.4 and 11.5).
 //
 // Two screens (docs/design-phone.md, section 11.2; phone issue 1.3): the form
-// keeps the values that it loaded (`base`) and sends only the parts that the
-// user changed from them. New values of the room replace a form with no
-// change. A form with a change keeps its text and shows "This changed on
-// another device.".
+// keeps the values that it loaded (`base`). It sends the brief only when the
+// user changed it, and the guardrails only when the user changed one: then
+// the current guardrails of the room with the fields that the user changed
+// (`mergedSettings`). New values of the room replace a form with no change.
+// A form with a change keeps its text and shows "This changed while this form
+// was open.".
 
 import { type FormEvent, type JSX, useEffect, useId, useRef, useState } from "react";
 import type { RoomPatch } from "../../bindings/RoomPatch";
@@ -14,7 +16,14 @@ import type { RoomSummary } from "../../bindings/RoomSummary";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { ChangedLine } from "../settings/ChangedLine";
-import { checkSettings, patchOf, ROOM_SETTING_FIELDS, sameDraft, settingsDraft } from "./form";
+import {
+  checkSettings,
+  mergedSettings,
+  patchOf,
+  ROOM_SETTING_FIELDS,
+  sameDraft,
+  settingsDraft,
+} from "./form";
 import { GuardrailField } from "./GuardrailField";
 import "./roomSettings.css";
 
@@ -29,11 +38,6 @@ export type RoomSettingsProps = {
 /** The note of a changed brief (docs/design-m2.md, 11.4). */
 export const BRIEF_NOTE = "Agents get the new brief with their next turn.";
 
-/**
- * The form of the room settings. It starts with the values of `room` and
- * sends only the parts that changed. A value out of the range of
- * `SETTINGS_LIMITS` shows its error and sends nothing.
- */
 /** The brief and the guardrails of a room. */
 type Loaded = { brief: string; settings: Settings };
 
@@ -46,6 +50,11 @@ function keyOf(loaded: Loaded): string {
   return JSON.stringify([loaded.brief, loaded.settings]);
 }
 
+/**
+ * The form of the room settings. It starts with the values of `room` and
+ * sends only the parts that changed. A value out of the range of
+ * `SETTINGS_LIMITS` shows its error and sends nothing.
+ */
 export function RoomSettings(props: RoomSettingsProps): JSX.Element {
   const { room } = props;
   const id = useId();
@@ -102,7 +111,11 @@ export function RoomSettings(props: RoomSettingsProps): JSX.Element {
       }
       return;
     }
-    const patch = patchOf(base, brief, found.settings);
+    const patch = patchOf(
+      base,
+      brief,
+      mergedSettings(base.settings, current.settings, found.settings),
+    );
     if (patch === null) {
       props.onClose();
       return;
