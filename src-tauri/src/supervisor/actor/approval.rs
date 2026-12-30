@@ -31,7 +31,7 @@ use crate::drivers::{Decision, DriverError};
 use crate::events::{EventSink, UiEvent};
 use crate::model::{
     Approval, ApprovalId, ApprovalOwner, ApprovalRule, ApprovalState, ApprovalView, Member,
-    NewApproval, NewRule, PermissionId, PermissionLog, TurnEventKind, TurnId,
+    NewApproval, NewRule, PermissionBy, PermissionId, PermissionLog, TurnEventKind, TurnId,
 };
 use crate::store::{Store, StoreError};
 use crate::supervisor::SupervisorError;
@@ -152,6 +152,34 @@ pub(super) struct ApprovalHooks {
     /// gives it back to the machine at once, before the reply, so that the
     /// request is open again when the human sees the error.
     pub(super) reopen: Option<Effect>,
+}
+
+impl ApprovalHooks {
+    /// #577: after a failed record of the human answer ([`Self::reopen`]),
+    /// the step does not perform two later effects of the same step:
+    /// - the `PermissionLog` of that answer (`by: human`): the agent got no
+    ///   answer, so the transcript gets no decision row. The row comes only
+    ///   with the answer that the store wrote (review round 2 of PR #588,
+    ///   P2-A);
+    /// - each `SetStatus`: the reopen in the same step sends the status
+    ///   again (`needs_approval`), and the latest status wins. So the
+    ///   member does not show `running` for a moment (P3-A).
+    pub(super) fn skips(&self, effect: &Effect) -> bool {
+        let Some(Effect::AnswerPermission {
+            record: Some((approval, _, _)),
+            ..
+        }) = &self.reopen
+        else {
+            return false;
+        };
+        match effect {
+            Effect::SetStatus(_) => true,
+            Effect::PermissionLog { log, .. } => {
+                log.by == PermissionBy::Human && log.approval.as_ref() == Some(approval)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// Emits `approval://changed` for one row of the member, with the names

@@ -1411,6 +1411,9 @@ impl Actor {
         for effect in effects {
             match effect {
                 Effect::Reply(result) => answer = result,
+                // #577: a failed record of the human answer: no decision
+                // row and no `running` status (`ApprovalHooks::skips`).
+                other if self.approval_hooks.skips(&other) => {}
                 other => self.perform(other).await,
             }
         }

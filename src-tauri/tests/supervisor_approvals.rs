@@ -710,6 +710,44 @@ fn rule_events(sink: &Sink) -> usize {
         .count()
 }
 
+/// The decision rows of the human in the transcript of `member` (#577).
+async fn human_rows(core: &Core, member: &MemberId) -> Vec<String> {
+    permission_rows(core, member)
+        .await
+        .into_iter()
+        .filter(|(_, by)| by == "human")
+        .map(|(decision, _)| decision)
+        .collect()
+}
+
+/// The count of the `MemberChanged` events of `member`, with each repeat.
+fn member_events(sink: &Sink, member: &MemberId) -> usize {
+    sink.events()
+        .iter()
+        .filter(|event| matches!(event, UiEvent::MemberChanged(view) if view.id == *member))
+        .count()
+}
+
+/// After a failed answer, at once: the member is still `needs_approval`
+/// (it never showed `running`: the states are `before`), the status of the
+/// reopen is the only status write of the answer and came before the reply
+/// (`events_before` + 1: the hub sends its event before it answers), and
+/// the transcript has no decision row of the human (#577, review round 2
+/// of PR #588).
+async fn assert_still_asks(
+    h: &Harness,
+    core: &Core,
+    room: &RoomId,
+    member: &MemberId,
+    before: &[MemberState],
+    events_before: usize,
+) {
+    assert_eq!(member_events(&h.sink, member), events_before + 1);
+    assert_eq!(state_of(core, room, "a").await, MemberState::NeedsApproval);
+    assert_eq!(states(&h.sink, member), before);
+    assert_eq!(human_rows(core, member).await, Vec::<String>::new());
+}
+
 /// The trigger that fails each write of the answer `state` (#577).
 fn fail_answers(state: &str) -> String {
     format!(
@@ -738,8 +776,10 @@ async fn a_failed_write_of_always_allow_tells_the_human_and_an_answer_at_once_ke
     let always = ApprovalAnswer::AlwaysAllow {
         choice: "exact".to_owned(),
     };
+    let before = states(&h.sink, a);
 
-    for _ in 0..2 {
+    for _ in 0..3 {
+        let events_before = member_events(&h.sink, a);
         let error = answer_approval_with(&core, open[0].id.clone(), always.clone())
             .await
             .unwrap_err();
@@ -768,6 +808,7 @@ async fn a_failed_write_of_always_allow_tells_the_human_and_an_answer_at_once_ke
         );
         assert!(answers(&h.fake, a).is_empty(), "the agent got no answer");
         assert_eq!(rule_events(&h.sink), 0);
+        assert_still_asks(&h, &core, &room, a, &before, events_before).await;
     }
 
     h.sql("DROP TRIGGER test_fault_answer").await;
@@ -775,6 +816,8 @@ async fn a_failed_write_of_always_allow_tells_the_human_and_an_answer_at_once_ke
         .await
         .unwrap();
     wait_done(&h.sink, &core, &room, task, a).await;
+    // One decision row: the answer that the store wrote and the agent got.
+    assert_eq!(human_rows(&core, a).await, vec!["allowed".to_owned()]);
     let rules = list_approval_rules_with(&core, a.clone()).await.unwrap();
     assert_eq!(rules.len(), 1);
     assert_eq!(rules[0].id, open[0].id);
@@ -788,7 +831,7 @@ async fn a_failed_write_of_always_allow_tells_the_human_and_an_answer_at_once_ke
 
 /// #577: a failed write of Allow once or Deny gives the text with no rule.
 /// The request is open again, and an answer at once after the fault
-/// reaches the agent one time.
+/// reaches the agent one time, with one decision row in the transcript.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_write_of_allow_once_or_deny_gives_the_text_with_no_rule() {
     let cases = [
@@ -809,19 +852,24 @@ async fn a_failed_write_of_allow_once_or_deny_gives_the_text_with_no_rule() {
         let open = wait_open(&h.sink, &core, 1).await;
         wait_state(&h.sink, &core, &room, "a", MemberState::NeedsApproval).await;
         h.sql(&fail_answers(state)).await;
+        let before = states(&h.sink, a);
 
-        let error = answer_approval_with(&core, open[0].id.clone(), answer.clone())
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind, ErrorKind::Database, "{state}");
-        assert_eq!(
-            error.message,
-            SupervisorError::NotRecorded { rule: false }.to_string(),
-            "{state}"
-        );
-        assert!(!error.message.contains("rule"), "{error:?}");
-        assert!(answers(&h.fake, a).is_empty(), "the agent got no answer");
-        assert_eq!(list_approvals_with(&core).await.unwrap().len(), 1);
+        for _ in 0..3 {
+            let events_before = member_events(&h.sink, a);
+            let error = answer_approval_with(&core, open[0].id.clone(), answer.clone())
+                .await
+                .unwrap_err();
+            assert_eq!(error.kind, ErrorKind::Database, "{state}");
+            assert_eq!(
+                error.message,
+                SupervisorError::NotRecorded { rule: false }.to_string(),
+                "{state}"
+            );
+            assert!(!error.message.contains("rule"), "{error:?}");
+            assert!(answers(&h.fake, a).is_empty(), "the agent got no answer");
+            assert_eq!(list_approvals_with(&core).await.unwrap().len(), 1);
+            assert_still_asks(&h, &core, &room, a, &before, events_before).await;
+        }
 
         h.sql("DROP TRIGGER test_fault_answer").await;
         answer_approval_with(&core, open[0].id.clone(), answer)
@@ -834,6 +882,7 @@ async fn a_failed_write_of_allow_once_or_deny_gives_the_text_with_no_rule() {
             "{state}"
         );
         assert_eq!(rule_events(&h.sink), 0);
+        assert_eq!(human_rows(&core, a).await, vec![state.to_owned()]);
         h.shut_down(&core).await;
     }
 }
