@@ -73,6 +73,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
+import { checkNoticesFile, NOTICES_FILE } from "./third-party-notices.mjs";
 
 const INSTALL_LIMIT_MS = 300_000;
 const READY_LIMIT_MS = 90_000;
@@ -479,6 +480,11 @@ function install(file) {
   if (icons.length < 3) {
     fail(`the package has ${icons.length} icons with the name ${entry("Icon")}`);
   }
+  // The notices of the third-party code (#605): a resource of the package.
+  const noticesError = checkNoticesFile(join("/usr/lib", config.productName, NOTICES_FILE));
+  if (noticesError !== undefined) {
+    fail(noticesError);
+  }
   say(`installed ${program}, "${desktops[0]}" and ${icons.length} icons; no library is missing`);
   return { program, files };
 }
@@ -675,6 +681,13 @@ async function start(context, options, probe) {
     );
     if (old.length > 0) {
       fail(`the AppImage holds ${old.join(", ")} of the build machine`);
+    }
+    const config = JSON.parse(readFileSync(join(root, "src-tauri", "tauri.conf.json"), "utf8"));
+    const noticesError = checkNoticesFile(
+      join(run.image, "usr", "lib", config.productName, NOTICES_FILE),
+    );
+    if (noticesError !== undefined) {
+      fail(noticesError);
     }
     say(`the image is ${options.fuse ? "mounted" : "unpacked"} at ${run.image}`);
   }

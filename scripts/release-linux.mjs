@@ -9,7 +9,10 @@
 //    itself. It checks the hash of only one (the GStreamer plugin), and takes
 //    another one from a release that changes. So the script puts the checked
 //    files in the tool cache of Tauri first, and Tauri then downloads nothing.
-// 2. Runs `tauri build --bundles deb,appimage` for x64.
+// 2. Writes the notices file of the third-party code for x64
+//    (scripts/third-party-notices.mjs, #605), and runs
+//    `tauri build --bundles deb,appimage` for x64 with the overlay that puts
+//    the file in the resources of both packages.
 // 3. Removes the libraries in PRUNE from the AppDir that Tauri leaves next to
 //    the AppImage, and packs the AppImage again with the checked tool and the
 //    checked runtime.
@@ -192,9 +195,22 @@ async function main() {
   const runtime = join(cache, TOOLS.runtime.path);
   const before = filesIn(cache);
 
+  run("node", [join("scripts", "third-party-notices.mjs"), "--target", TARGET]);
   run(
     "pnpm",
-    ["exec", "tauri", "build", "--bundles", "deb,appimage", "--target", TARGET, "--", "--locked"],
+    [
+      "exec",
+      "tauri",
+      "build",
+      "--bundles",
+      "deb,appimage",
+      "--target",
+      TARGET,
+      "--config",
+      join("src-tauri", "tauri.notices.conf.json"),
+      "--",
+      "--locked",
+    ],
     {
       // The first pack of Tauri also takes the checked runtime.
       env: { ...process.env, LDAI_RUNTIME_FILE: runtime },
