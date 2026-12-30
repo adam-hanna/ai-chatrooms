@@ -123,12 +123,15 @@ export function EditAgent(props: EditAgentProps): JSX.Element {
   /** A read with other values than the read of the form, or `null`. */
   const [latest, setLatest] = useState<AgentSettings | null>(null);
   const reading = useRef(0);
+  /** A new view of the member came while the read of the form ran (review of PR #583, P3-A). */
+  const viewDuringRead = useRef(false);
   const shown = useRef<AgentSettings | null>(null);
   shown.current = read.state === "ready" ? read.settings : null;
 
   const load = useCallback(() => {
     reading.current += 1;
     const mine = reading.current;
+    viewDuringRead.current = false;
     setRead({ state: "reading" });
     setLatest(null);
     readSettings(member.id).then(
@@ -167,13 +170,25 @@ export function EditAgent(props: EditAgentProps): JSX.Element {
     };
   }, [load]);
 
-  // Each new view of the member after the first read: compare again.
+  // Each new view of the member after the first read: compare again. A view
+  // that comes while the read of the form runs is kept, and the compare runs
+  // when the read answers: the answer can hold the values from before it.
   const firstView = useRef(member);
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new view object compares again; `check` reads the latest call.
   useEffect(() => {
-    if (member === firstView.current || shown.current === null) return;
+    if (member === firstView.current) return;
+    if (shown.current === null) {
+      viewDuringRead.current = true;
+      return;
+    }
     check();
   }, [member]);
+  useEffect(() => {
+    if (read.state === "ready" && viewDuringRead.current) {
+      viewDuringRead.current = false;
+      check();
+    }
+  }, [read, check]);
 
   const reload = useCallback(() => {
     if (latest === null) {

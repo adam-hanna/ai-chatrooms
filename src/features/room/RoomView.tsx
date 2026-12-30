@@ -767,12 +767,17 @@ function useTrust(
   const [failed, setFailed] = useState<Record<string, true>>({});
   const [version, setVersion] = useState(0);
   const [changed, setChanged] = useState(false);
+  // The last known trust of each folder, for the answer of a read.
+  const known = useRef(infos);
+  known.current = infos;
   const read = useRef(getRepoTrust);
   read.current = getRepoTrust;
   const key = folders.map((folder) => folder.path).join("\u0000");
   // Phone issue 1.3 (docs/design-phone.md, section 11.2): another screen can
   // change the trust (`data://changed` with `repo_trust`), and a resync can
-  // follow a lost event. A new count reads each folder again.
+  // follow a lost event. A new count reads each folder again. A read that
+  // gives another trust than the known one is a change of another screen:
+  // the header says that it applies at the next start of each agent.
   const changes = useDataRevision("repo_trust");
   // biome-ignore lint/correctness/useExhaustiveDependencies: `key` names the folders, `changes` counts the changes of the trust; `read` is the latest call.
   useEffect(() => {
@@ -781,6 +786,8 @@ function useTrust(
       read.current(folder.path).then(
         (info) => {
           if (!current) return;
+          const before = known.current[folder.path];
+          if (before !== undefined && before.trusted !== info.trusted) setChanged(true);
           setInfos((known) => ({ ...known, [folder.path]: info }));
           setFailed((known) => without(known, folder.path));
         },

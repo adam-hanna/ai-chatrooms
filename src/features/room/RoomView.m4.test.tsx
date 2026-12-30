@@ -191,11 +191,16 @@ describe("the trust state in the header follows another screen (phone issue 1.3)
     // Another part: no read.
     await settle(() => signalData(["approval_rules"]));
     expect(getRepoTrust.mock.calls.length).toBe(reads);
+    // A signal with no change of the trust: no "Trust changed".
+    await settle(() => signalData(["repo_trust"]));
+    expect(screen.queryByText(TRUST_CHANGED)).toBeNull();
     // Another screen trusts the repository.
     trusted = true;
     await settle(() => signalData(["repo_trust"]));
-    expect(getRepoTrust.mock.calls.length).toBe(reads + 1);
+    expect(getRepoTrust.mock.calls.length).toBe(reads + 2);
     expect(screen.queryByText(NOT_TRUSTED_INDICATOR)).toBeNull();
+    // A running agent keeps the rule of its start (review P3-B).
+    screen.getByText(TRUST_CHANGED);
     // A resync (each part) after the trust went off again.
     trusted = false;
     await settle(() => signalData(DATA_PARTS));

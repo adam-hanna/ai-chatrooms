@@ -25,7 +25,7 @@ import { FULL_AUTO_WARNING } from "../members/PresetWarningBadge";
 import { FULL_AUTO_NEW_AGENT_NOTE } from "../roomSettings/FullAutoSwitch";
 import { ROUTING_TIMEOUT_LABEL } from "../roomSettings/form";
 import { DEFAULT_ROOM_SETTINGS, SETTINGS_LIMITS } from "../roomSettings/limits";
-import { CHANGED_ELSEWHERE, USE_NEW_VALUES } from "../settings/ChangedLine";
+import { CHANGED_ELSEWHERE, CLOSE_LINE, USE_NEW_VALUES } from "../settings/ChangedLine";
 import { APPLIES_AT_START, TRUST_LABEL } from "../trust/RepoTrust";
 import type { WizardApi } from "./api";
 import {
@@ -1736,16 +1736,18 @@ describe("the defaults for new agents and rooms", () => {
     ]);
   });
 
-  test("phone issue 1.3: a new default preset from another screen shows the line, also with no change of the user", async () => {
-    const api = makeApi();
-    const onCreate = vi.fn(() => Promise.resolve());
-    const props = {
+  function wizardProps(change: { templates?: TemplateSummary[] } = {}) {
+    return {
       providers: [READY_A, READY_B],
-      templates: [],
-      api,
-      onCreate,
+      templates: change.templates ?? [],
+      api: makeApi(),
+      onCreate: vi.fn((_spec: NewRoom) => Promise.resolve()),
       onCancel: () => {},
     };
+  }
+
+  test("phone issue 1.3: a new default preset shows the line; an untouched agent follows it, a chosen preset stays, OK changes nothing", async () => {
+    const props = wizardProps();
     const { rerender } = render(<Wizard {...props} defaults={ASK} />);
     await settle();
     await addAgent("lead");
@@ -1755,45 +1757,45 @@ describe("the defaults for new agents and rooms", () => {
     rerender(<Wizard {...props} defaults={fullAuto} />);
     await settle();
     expect(screen.getByText(CHANGED_ELSEWHERE)).toBeTruthy();
-    // A new value of another field shows no new line after Use the new values.
-    await settle(() => fireEvent.click(screen.getByRole("button", { name: USE_NEW_VALUES })));
+    expect(screen.queryByRole("button", { name: USE_NEW_VALUES })).toBeNull();
+    // The untouched agent follows the default: the badge and the warning show.
+    expect(within(row("lead")).getByTitle(FULL_AUTO_WARNING)).toBeTruthy();
+    expect(within(row("impl")).queryByTitle(FULL_AUTO_WARNING)).toBeNull();
+    const warning = screen.getByRole("complementary", { name: "Full auto warning" });
+    expect(warning.textContent).toContain(FULL_AUTO_WARNING);
+    // OK only closes the line.
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: CLOSE_LINE })));
     expect(screen.queryByText(CHANGED_ELSEWHERE)).toBeNull();
-    rerender(<Wizard {...props} defaults={{ ...fullAuto, compactThreshold: 70 }} />);
-    await settle();
-    expect(screen.queryByText(CHANGED_ELSEWHERE)).toBeNull();
-    await fillRoom();
-    await start();
-    // Use the new values gave each agent the new default preset, also the
-    // agent with a chosen preset.
-    expect(lastSpec(onCreate).agents.map((agent) => agent.permissionPreset)).toEqual([
-      "full_auto",
-      "full_auto",
-    ]);
-  });
-
-  test("phone issue 1.3: an agent with a chosen preset keeps it while the user does not take the new values", async () => {
-    const api = makeApi();
-    const onCreate = vi.fn(() => Promise.resolve());
-    const props = {
-      providers: [READY_A, READY_B],
-      templates: [],
-      api,
-      onCreate,
-      onCancel: () => {},
-    };
-    const { rerender } = render(<Wizard {...props} defaults={ASK} />);
-    await settle();
-    await addAgent("lead");
-    await addAgent("impl", { preset: "edit_worktree" });
-    rerender(<Wizard {...props} defaults={{ ...ASK, permissionPreset: "full_auto" }} />);
+    expect(within(row("impl")).queryByTitle(FULL_AUTO_WARNING)).toBeNull();
+    // A second change after OK: the chosen preset still stays, the line comes again.
+    rerender(<Wizard {...props} defaults={{ ...fullAuto, permissionPreset: "ask" }} />);
     await settle();
     expect(screen.getByText(CHANGED_ELSEWHERE)).toBeTruthy();
+    rerender(<Wizard {...props} defaults={fullAuto} />);
+    await settle();
     await fillRoom();
     await start();
-    expect(lastSpec(onCreate).agents.map((agent) => agent.permissionPreset)).toEqual([
+    expect(lastSpec(props.onCreate).agents.map((agent) => agent.permissionPreset)).toEqual([
       "full_auto",
       "edit_worktree",
     ]);
+  });
+
+  test("phone issue 1.3: the agents of a template keep their values at a new default preset and after OK", async () => {
+    const props = wizardProps({ templates: [SUMMARY] });
+    const { rerender } = render(<Wizard {...props} defaults={ASK} />);
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use" })));
+    rerender(<Wizard {...props} defaults={{ ...ASK, permissionPreset: "edit_worktree" }} />);
+    await settle();
+    expect(screen.getByText(CHANGED_ELSEWHERE)).toBeTruthy();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: CLOSE_LINE })));
+    rerender(<Wizard {...props} defaults={{ ...ASK, permissionPreset: "ask" }} />);
+    await settle();
+    await start();
+    expect(lastSpec(props.onCreate).agents.map((agent) => agent.permissionPreset)).toEqual(
+      TEMPLATE_SPEC.agents.map((agent) => agent.permissionPreset),
+    );
   });
 
   const ROOM_DEFAULTS = {
