@@ -212,10 +212,10 @@ pub enum MemberCommand {
 fn not_recorded_text(rule: bool) -> &'static str {
     if rule {
         "the app could not save the answer. The agent did not get it, and the app kept no rule. \
-         If the request is still open, it comes back in a moment: answer it again."
+         The request is still open: answer it again."
     } else {
         "the app could not save the answer. The agent did not get it. \
-         If the request is still open, it comes back in a moment: answer it again."
+         The request is still open: answer it again."
     }
 }
 
@@ -248,8 +248,8 @@ pub enum SupervisorError {
     NotOffered,
     /// #577: the store did not write the answer of the human. The agent got
     /// no answer, and with "Always allow" (`rule`) no rule exists. The
-    /// machine opens the request again at the time of the repeat of the
-    /// effect.
+    /// machine opened the request again in the same step, before this
+    /// reply.
     #[error("{}", not_recorded_text(*.rule))]
     NotRecorded {
         /// The answer was "Always allow".

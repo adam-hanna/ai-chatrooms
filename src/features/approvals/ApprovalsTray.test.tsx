@@ -688,7 +688,7 @@ describe("a request that ends", () => {
     // The text of `SupervisorError::NotRecorded { rule: true }`.
     const text =
       "the app could not save the answer. The agent did not get it, and the app kept no rule. " +
-      "If the request is still open, it comes back in a moment: answer it again.";
+      "The request is still open: answer it again.";
     const reply = deferred<void>();
     const onAnswer = vi.fn(() => reply.promise);
     setup([approval("a")], onAnswer);

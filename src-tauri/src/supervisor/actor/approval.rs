@@ -18,7 +18,9 @@
 //!
 //! #577: the answer of the human gets `Ok` only when the store wrote its
 //! record, with the rule of "Always allow" in the same row. A conflict gives
-//! `NotAnswerable`, and another store failure gives `NotRecorded`.
+//! `NotAnswerable`, and another store failure gives `NotRecorded`. After
+//! such a failure the machine opens the request again in the same step,
+//! before the reply, with no back-off: the human is the retry.
 //!
 //! [`ApprovalHooks`] holds the state of this file in the actor.
 
@@ -143,6 +145,13 @@ pub(super) struct ApprovalHooks {
     /// that `Ok` tells that the store wrote the answer, and with "Always
     /// allow" also the rule. Each step clears it first.
     pub(super) failed_record: Option<SupervisorError>,
+    /// The step of `Input::Answer` runs: a failed record of the answer goes
+    /// to [`Self::reopen`], not to the back-off of `effect_failed`.
+    pub(super) answering: bool,
+    /// #577: the failed `AnswerPermission` of the human answer. The step
+    /// gives it back to the machine at once, before the reply, so that the
+    /// request is open again when the human sees the error.
+    pub(super) reopen: Option<Effect>,
 }
 
 /// Emits `approval://changed` for one row of the member, with the names
@@ -249,19 +258,26 @@ pub(super) async fn answer(
                 return;
             }
             Err(error) => {
-                // #577: the human gets `NotRecorded`, not `Ok`. The machine
-                // opens the request again at the time of the repeat.
+                // #577: the human gets `NotRecorded`, not `Ok`.
                 actor.approval_hooks.failed_record = Some(SupervisorError::NotRecorded {
                     rule: rule.is_some(),
                 });
-                actor.effect_failed(
-                    Effect::AnswerPermission {
-                        id,
-                        decision,
-                        record,
-                    },
-                    &error,
-                );
+                let effect = Effect::AnswerPermission {
+                    id,
+                    decision,
+                    record,
+                };
+                if actor.approval_hooks.answering {
+                    // The answer of the human: the machine opens the request
+                    // again in this step (`Actor::step`). The human is the
+                    // retry, so no back-off.
+                    tracing::warn!(member = %actor.id(), %error, "the answer to a permission request was not recorded; the request is open again");
+                    actor.approval_hooks.reopen = Some(effect);
+                } else {
+                    // Another answer (Stop turn): the machine opens the
+                    // request again at the time of the repeat.
+                    actor.effect_failed(effect, &error);
+                }
                 return;
             }
         }

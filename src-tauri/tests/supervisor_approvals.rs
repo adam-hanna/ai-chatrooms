@@ -115,13 +115,16 @@ impl Harness {
 
     /// Runs `statement` on a second connection to the database of the test
     /// (#577: a fault, or a row that ends behind the actor).
-    async fn sql(&self, statement: &'static str) {
+    async fn sql(&self, statement: &str) {
         use sqlx::sqlite::SqliteConnectOptions;
         let options = SqliteConnectOptions::new()
             .filename(self.data.join(DATABASE_FILE))
             .busy_timeout(std::time::Duration::from_secs(5));
         let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
-        sqlx::query(statement).execute(&pool).await.unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(statement.to_owned()))
+            .execute(&pool)
+            .await
+            .unwrap();
         pool.close().await;
     }
 
@@ -707,21 +710,22 @@ fn rule_events(sink: &Sink) -> usize {
         .count()
 }
 
-/// The count of the times that the member went to `needs_approval`.
-fn asked(sink: &Sink, member: &MemberId) -> usize {
-    states(sink, member)
-        .iter()
-        .filter(|state| **state == MemberState::NeedsApproval)
-        .count()
+/// The trigger that fails each write of the answer `state` (#577).
+fn fail_answers(state: &str) -> String {
+    format!(
+        "CREATE TRIGGER test_fault_answer BEFORE UPDATE OF state ON approvals \
+         WHEN NEW.state = '{state}' BEGIN SELECT RAISE(ABORT, 'test fault: answer'); END"
+    )
 }
 
 /// #577: the store fails the write of an "Always allow" answer. The human
 /// gets an error with a text that says that no rule was kept, no rule
 /// exists, the agent got no answer and no `data://changed` goes. The
-/// request opens again, and a later answer keeps the rule and sends the
-/// event.
+/// request is open again before the reply: a second failed answer at once
+/// gets the same error (not "ended"), and an answer at once after the fault
+/// keeps the rule, reaches the agent one time and sends one event.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_failed_write_of_always_allow_tells_the_human_and_a_later_answer_keeps_the_rule() {
+async fn a_failed_write_of_always_allow_tells_the_human_and_an_answer_at_once_keeps_the_rule() {
     let h = Harness::new();
     h.script("a", vec![turn(vec![ask("p1", "cargo test")])]);
     let core = h.start().await;
@@ -730,38 +734,42 @@ async fn a_failed_write_of_always_allow_tells_the_human_and_a_later_answer_keeps
     let task = post(&core, &room, "a", "Run the tests.").await;
     let open = wait_open(&h.sink, &core, 1).await;
     wait_state(&h.sink, &core, &room, "a", MemberState::NeedsApproval).await;
-    h.sql(
-        "CREATE TRIGGER test_fault_answer BEFORE UPDATE OF state ON approvals \
-         WHEN NEW.state = 'allowed' BEGIN SELECT RAISE(ABORT, 'test fault: answer'); END",
-    )
-    .await;
+    h.sql(&fail_answers("allowed")).await;
     let always = ApprovalAnswer::AlwaysAllow {
         choice: "exact".to_owned(),
     };
 
-    let error = answer_approval_with(&core, open[0].id.clone(), always.clone())
-        .await
-        .unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Database);
-    assert_eq!(
-        error.message,
-        SupervisorError::NotRecorded { rule: true }.to_string()
-    );
-    assert!(error.message.contains("the app kept no rule"), "{error:?}");
-    assert!(
-        list_approval_rules_with(&core, a.clone())
+    for _ in 0..2 {
+        let error = answer_approval_with(&core, open[0].id.clone(), always.clone())
             .await
-            .unwrap()
-            .is_empty()
-    );
-    assert!(answers(&h.fake, a).is_empty(), "the agent got no answer");
-    assert_eq!(rule_events(&h.sink), 0);
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Database);
+        assert_eq!(
+            error.message,
+            SupervisorError::NotRecorded { rule: true }.to_string()
+        );
+        assert!(error.message.contains("the app kept no rule"), "{error:?}");
+        assert!(
+            error
+                .message
+                .ends_with("The request is still open: answer it again."),
+            "{error:?}"
+        );
+        // The row stays open in the tray.
+        let rows = list_approvals_with(&core).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, open[0].id);
+        assert_eq!(rows[0].state, ApprovalState::Open);
+        assert!(
+            list_approval_rules_with(&core, a.clone())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(answers(&h.fake, a).is_empty(), "the agent got no answer");
+        assert_eq!(rule_events(&h.sink), 0);
+    }
 
-    // The machine opens the request again at the time of the repeat.
-    eventually(&h.sink, "the request is open again", async || {
-        asked(&h.sink, a) == 2
-    })
-    .await;
     h.sql("DROP TRIGGER test_fault_answer").await;
     answer_approval_with(&core, open[0].id.clone(), always)
         .await
@@ -775,6 +783,76 @@ async fn a_failed_write_of_always_allow_tells_the_human_and_a_later_answer_keeps
         answers(&h.fake, a),
         vec![(PermissionId::from("p1"), Decision::Allow)]
     );
+    h.shut_down(&core).await;
+}
+
+/// #577: a failed write of Allow once or Deny gives the text with no rule.
+/// The request is open again, and an answer at once after the fault
+/// reaches the agent one time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_write_of_allow_once_or_deny_gives_the_text_with_no_rule() {
+    let cases = [
+        (ApprovalAnswer::AllowOnce, "allowed", Decision::Allow),
+        (
+            ApprovalAnswer::Deny { reason: None },
+            "denied",
+            Decision::Deny { reason: None },
+        ),
+    ];
+    for (answer, state, decision) in cases {
+        let h = Harness::new();
+        h.script("a", vec![turn(vec![ask("p1", "cargo test")])]);
+        let core = h.start().await;
+        let (room, ids) = h.room(&core, &["a"]).await;
+        let a = &ids["a"];
+        let task = post(&core, &room, "a", "Run the tests.").await;
+        let open = wait_open(&h.sink, &core, 1).await;
+        wait_state(&h.sink, &core, &room, "a", MemberState::NeedsApproval).await;
+        h.sql(&fail_answers(state)).await;
+
+        let error = answer_approval_with(&core, open[0].id.clone(), answer.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Database, "{state}");
+        assert_eq!(
+            error.message,
+            SupervisorError::NotRecorded { rule: false }.to_string(),
+            "{state}"
+        );
+        assert!(!error.message.contains("rule"), "{error:?}");
+        assert!(answers(&h.fake, a).is_empty(), "the agent got no answer");
+        assert_eq!(list_approvals_with(&core).await.unwrap().len(), 1);
+
+        h.sql("DROP TRIGGER test_fault_answer").await;
+        answer_approval_with(&core, open[0].id.clone(), answer)
+            .await
+            .unwrap();
+        wait_done(&h.sink, &core, &room, task, a).await;
+        assert_eq!(
+            answers(&h.fake, a),
+            vec![(PermissionId::from("p1"), decision)],
+            "{state}"
+        );
+        assert_eq!(rule_events(&h.sink), 0);
+        h.shut_down(&core).await;
+    }
+}
+
+/// #577: Stop turn in `needs_approval` whose `denied` record fails keeps its
+/// own reply: the failed record goes only to the reply of a human answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_turn_whose_record_fails_keeps_its_own_reply() {
+    let h = Harness::new();
+    h.script("a", vec![turn(vec![ask("p1", "cargo test")])]);
+    let core = h.start().await;
+    let (room, ids) = h.room(&core, &["a"]).await;
+    let a = &ids["a"];
+    post(&core, &room, "a", "Run the tests.").await;
+    wait_open(&h.sink, &core, 1).await;
+    wait_state(&h.sink, &core, &room, "a", MemberState::NeedsApproval).await;
+    h.sql(&fail_answers("denied")).await;
+    stop_turn_with(&core, a.clone()).await.unwrap();
+    h.sql("DROP TRIGGER test_fault_answer").await;
     h.shut_down(&core).await;
 }
 
