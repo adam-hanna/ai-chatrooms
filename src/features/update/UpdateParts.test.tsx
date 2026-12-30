@@ -24,6 +24,7 @@ const OFFER = {
   notes: null,
   action: { kind: "install" as const },
   skipped: false,
+  path: null,
 };
 
 function status(change: Partial<UpdateStatus> = {}): UpdateStatus {
@@ -36,6 +37,7 @@ function status(change: Partial<UpdateStatus> = {}): UpdateStatus {
     phase: { kind: "idle" },
     error: null,
     lastInstall: null,
+    system: "linux",
     ...change,
   };
 }
@@ -292,12 +294,11 @@ describe("the page of Installing and Broken", () => {
     render(
       <UpdateCover
         status={status({
-          // `previousApp` is the field of U5 (#579).
           phase: {
             kind: "broken",
             text: "for the log",
             previousApp: "/Applications/Test App.app",
-          } as UpdatePhase,
+          },
         })}
         api={api}
       />,
@@ -319,7 +320,12 @@ describe("the page of Installing and Broken", () => {
     const api = fakeApi();
     const call = deferred<void>();
     api.openReleasePage.mockReturnValueOnce(call.promise);
-    render(<UpdateCover status={status({ phase: { kind: "broken", text: "x" } })} api={api} />);
+    render(
+      <UpdateCover
+        status={status({ phase: { kind: "broken", text: "x", previousApp: null } })}
+        api={api}
+      />,
+    );
     // With no previousApp, the sentence of the path is left out.
     expect(screen.getByRole("alert").textContent).toBe(
       "The update failed, and the app could not be put back. Your data is safe.",

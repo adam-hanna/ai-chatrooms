@@ -130,6 +130,7 @@ describe("the group", () => {
       notes: null,
       action: { kind: "install" as const },
       skipped: true,
+      path: null,
     };
     const { group, props } = show({ ...CONFIGURED, offer });
     expect(

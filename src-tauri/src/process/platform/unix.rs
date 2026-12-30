@@ -1518,8 +1518,9 @@ pub fn can_write(path: &std::path::Path) -> std::io::Result<bool> {
 /// and of each folder above it (`lstat`, `statfs`, the access lists) and
 /// gives them to [`part_reason`], which holds the rules.
 ///
-/// The call changes nothing. Not checked: another account with the private
-/// group of the user as its primary group, and macOS access control lists.
+/// On macOS the call also reads the access control list of each part
+/// ([`mac_list_reason`], issue #572). The call changes nothing. Not checked:
+/// another account with the private group of the user as its primary group.
 ///
 /// # Errors
 ///
@@ -1558,6 +1559,11 @@ pub fn others_can_change(path: &std::path::Path) -> std::io::Result<Option<Strin
             default_list: !link && depth == 1 && has_list(part, ListKind::Default),
         };
         if let Some(reason) = part_reason(&facts, &account) {
+            return Ok(Some(format!("{}: {reason}", part.display())));
+        }
+        // A link returned a reason above, so `part` is not a link here.
+        #[cfg(target_os = "macos")]
+        if let Some(reason) = mac_list_reason(part, &facts, &account) {
             return Ok(Some(format!("{}: {reason}", part.display())));
         }
     }
@@ -1816,6 +1822,205 @@ fn has_list(path: &std::path::Path, kind: ListKind) -> bool {
     {
         let _ = (path, kind);
         false
+    }
+}
+
+/// macOS: the permissions of an access control list that let an account
+/// change an entry, or the entries of a folder (`sys/acl.h`): write and
+/// append data (on a folder: add a file, add a folder), delete, delete a
+/// child, write the attributes, write the extended attributes, write the
+/// list, and change the owner. The write bit of the mode also lets an
+/// account write the data and the extended attributes; the last four are
+/// powers of the owner.
+#[cfg(any(target_os = "macos", test))]
+const MAC_CHANGE_PERMISSIONS: u64 = (1 << 2) // ACL_WRITE_DATA, ACL_ADD_FILE
+    | (1 << 4) // ACL_DELETE
+    | (1 << 5) // ACL_APPEND_DATA, ACL_ADD_SUBDIRECTORY
+    | (1 << 6) // ACL_DELETE_CHILD
+    | (1 << 8) // ACL_WRITE_ATTRIBUTES
+    | (1 << 10) // ACL_WRITE_EXTATTRIBUTES
+    | (1 << 12) // ACL_WRITE_SECURITY
+    | (1 << 13); // ACL_CHANGE_OWNER
+
+/// macOS: who an entry of an access control list names.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListHolder {
+    Account(u32),
+    Group(u32),
+    /// The system cannot tell the account or the group of the entry.
+    Unknown,
+}
+
+/// macOS: one entry of an access control list, for [`mac_entry_reason`].
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MacEntry {
+    /// `false` only for a deny entry. A tag that the call does not know
+    /// counts as an allow entry.
+    allow: bool,
+    /// The permission bits of the entry.
+    permissions: u64,
+    holder: ListHolder,
+}
+
+/// macOS: why the entry `entry` of the access control list of `part` lets
+/// another account change it, or `None`. The rule for "another account" is
+/// the one of the group bits in [`part_reason`]: the user and root are not
+/// other accounts, and a group counts unless it is the private group of the
+/// user or the group `admin` of a folder of root. A deny entry only takes a
+/// right away, so it is never a reason. Two differences from the mode rule
+/// make the list rule stricter: the sticky bit does not help, and an entry
+/// that only a new entry inherits (`only_inherit`) counts too.
+#[cfg(any(target_os = "macos", test))]
+fn mac_entry_reason(entry: &MacEntry, part: &PartFacts, account: &Account) -> Option<String> {
+    if !entry.allow || entry.permissions & MAC_CHANGE_PERMISSIONS == 0 {
+        return None;
+    }
+    match entry.holder {
+        ListHolder::Account(id) if id == account.me || id == 0 => None,
+        ListHolder::Group(id)
+            if account.private_group == Some(id)
+                || (account.mac && id == MACOS_ADMIN_GROUP && part.owner == 0) =>
+        {
+            None
+        }
+        ListHolder::Account(id) => Some(format!(
+            "an access control list lets the account {id} change it"
+        )),
+        ListHolder::Group(id) => Some(format!(
+            "an access control list lets the group {id} change it"
+        )),
+        ListHolder::Unknown => {
+            Some("an access control list lets an unknown account change it".to_owned())
+        }
+    }
+}
+
+/// macOS: why the access control list of `part` lets another account
+/// change it ([`mac_entry_reason`]), or `None`. A list that the call cannot
+/// read is a reason, for each error but "no list": the safe answer.
+#[cfg(target_os = "macos")]
+fn mac_list_reason(part: &std::path::Path, facts: &PartFacts, account: &Account) -> Option<String> {
+    match mac_list(part) {
+        Ok(entries) => entries
+            .iter()
+            .find_map(|entry| mac_entry_reason(entry, facts, account)),
+        Err(error) => Some(format!("the access control list cannot be read ({error})")),
+    }
+}
+
+// The access control lists of macOS (`sys/acl.h`, `membership.h`). The
+// functions are in the system library; the `libc` crate does not have them.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn acl_get_link_np(path: *const libc::c_char, kind: libc::c_int) -> *mut libc::c_void;
+    fn acl_get_entry(
+        list: *mut libc::c_void,
+        which: libc::c_int,
+        entry: *mut *mut libc::c_void,
+    ) -> libc::c_int;
+    fn acl_get_tag_type(entry: *mut libc::c_void, tag: *mut libc::c_int) -> libc::c_int;
+    fn acl_get_permset_mask_np(entry: *mut libc::c_void, mask: *mut u64) -> libc::c_int;
+    fn acl_get_qualifier(entry: *mut libc::c_void) -> *mut libc::c_void;
+    fn acl_free(object: *mut libc::c_void) -> libc::c_int;
+    fn mbr_uuid_to_id(uuid: *const u8, id: *mut libc::id_t, kind: *mut libc::c_int) -> libc::c_int;
+}
+
+/// An object of the list functions, freed with `acl_free`.
+#[cfg(target_os = "macos")]
+struct ListObject(*mut libc::c_void);
+
+#[cfg(target_os = "macos")]
+impl Drop for ListObject {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: the pointer came from `acl_get_link_np` or
+        // `acl_get_qualifier`, is not null, and is freed only here.
+        unsafe { acl_free(self.0) };
+    }
+}
+
+/// macOS: the entries of the extended access control list of `path`, with
+/// no link followed. An empty list when the entry has none (`ENOENT`).
+///
+/// # Errors
+///
+/// Each other error of the system.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn mac_list(path: &std::path::Path) -> std::io::Result<Vec<MacEntry>> {
+    use std::os::unix::ffi::OsStrExt;
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0100;
+    const ACL_FIRST_ENTRY: libc::c_int = 0;
+    const ACL_NEXT_ENTRY: libc::c_int = -1;
+    const ACL_EXTENDED_DENY: libc::c_int = 2;
+    const ID_TYPE_UID: libc::c_int = 0;
+    const ID_TYPE_GID: libc::c_int = 1;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "the path has a NUL byte")
+    })?;
+    // SAFETY: `name` ends with a NUL and lives until the call returns.
+    let raw = unsafe { acl_get_link_np(name.as_ptr(), ACL_TYPE_EXTENDED) };
+    if raw.is_null() {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENOENT) => Ok(Vec::new()),
+            _ => Err(error),
+        };
+    }
+    let list = ListObject(raw);
+    let mut entries = Vec::new();
+    let mut which = ACL_FIRST_ENTRY;
+    loop {
+        let mut entry: *mut libc::c_void = std::ptr::null_mut();
+        // SAFETY: `list.0` is a live list, and `entry` is a valid place
+        // for the answer. The entry lives as long as the list.
+        if unsafe { acl_get_entry(list.0, which, &raw mut entry) } != 0 {
+            let error = std::io::Error::last_os_error();
+            // `EINVAL` after the last entry.
+            return match error.raw_os_error() {
+                Some(libc::EINVAL) => Ok(entries),
+                _ => Err(error),
+            };
+        }
+        which = ACL_NEXT_ENTRY;
+        let mut tag: libc::c_int = 0;
+        let mut permissions: u64 = 0;
+        // SAFETY: `entry` is an entry of the live list, and each answer
+        // has a valid place.
+        let read = unsafe {
+            acl_get_tag_type(entry, &raw mut tag) == 0
+                && acl_get_permset_mask_np(entry, &raw mut permissions) == 0
+        };
+        if !read {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `entry` is an entry of the live list.
+        let qualifier = unsafe { acl_get_qualifier(entry) };
+        let holder = if qualifier.is_null() {
+            ListHolder::Unknown
+        } else {
+            let qualifier = ListObject(qualifier);
+            let mut id: libc::id_t = 0;
+            let mut kind: libc::c_int = -1;
+            // SAFETY: the qualifier of an extended entry is a `guid_t` of
+            // 16 bytes, which `mbr_uuid_to_id` reads as a `uuid_t`. It
+            // lives until the drop of `qualifier`.
+            let code =
+                unsafe { mbr_uuid_to_id(qualifier.0.cast::<u8>(), &raw mut id, &raw mut kind) };
+            match (code, kind) {
+                (0, ID_TYPE_UID) => ListHolder::Account(id),
+                (0, ID_TYPE_GID) => ListHolder::Group(id),
+                _ => ListHolder::Unknown,
+            }
+        };
+        entries.push(MacEntry {
+            allow: tag != ACL_EXTENDED_DENY,
+            permissions,
+            holder,
+        });
     }
 }
 
@@ -2756,6 +2961,183 @@ mod tests {
         }
         let missing = others_can_change(&folder.join("missing")).unwrap_err();
         assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    /// Issue #572: the rule of an entry of a macOS access control list,
+    /// from its facts alone. "Another account" is the rule of the group
+    /// bits of `part_reason`.
+    #[test]
+    fn a_mac_list_entry_follows_the_rule_of_the_group_bits() {
+        let me = 501;
+        let account = Account {
+            me,
+            private_group: Some(20_501),
+            mac: true,
+        };
+        let folder = private_part(1, me);
+        let root_folder = PartFacts {
+            owner: 0,
+            ..private_part(2, me)
+        };
+        let entry = |allow, permissions, holder| MacEntry {
+            allow,
+            permissions,
+            holder,
+        };
+        let write = 1 << 2;
+        let reason = |entry: MacEntry, part: &PartFacts| mac_entry_reason(&entry, part, &account);
+
+        // Another account, another group, or an account that the system
+        // cannot tell: each permission that changes the entry is a reason.
+        for permission in [
+            1 << 2,
+            1 << 4,
+            1 << 5,
+            1 << 6,
+            1 << 8,
+            1 << 10,
+            1 << 12,
+            1 << 13,
+        ] {
+            let shown = reason(entry(true, permission, ListHolder::Account(502)), &folder);
+            assert!(shown.unwrap().contains("the account 502"), "{permission}");
+        }
+        let shown = reason(entry(true, write, ListHolder::Group(12)), &folder).unwrap();
+        assert!(shown.contains("the group 12"), "{shown}");
+        let shown = reason(entry(true, write, ListHolder::Unknown), &folder).unwrap();
+        assert!(shown.contains("unknown account"), "{shown}");
+
+        // A deny entry, and an entry that only reads, are never a reason.
+        assert_eq!(
+            reason(entry(false, u64::MAX, ListHolder::Group(12)), &folder),
+            None
+        );
+        let read_only = (1 << 1) | (1 << 3) | (1 << 7) | (1 << 9) | (1 << 11) | (1 << 20);
+        assert_eq!(
+            reason(entry(true, read_only, ListHolder::Group(12)), &folder),
+            None
+        );
+
+        // The user, root, the private group of the user, and `admin` on a
+        // folder of root are not other accounts. `admin` on a folder of the
+        // user is.
+        assert_eq!(
+            reason(entry(true, write, ListHolder::Account(me)), &folder),
+            None
+        );
+        assert_eq!(
+            reason(entry(true, write, ListHolder::Account(0)), &folder),
+            None
+        );
+        assert_eq!(
+            reason(entry(true, write, ListHolder::Group(20_501)), &folder),
+            None
+        );
+        let admin = entry(true, write, ListHolder::Group(MACOS_ADMIN_GROUP));
+        assert_eq!(reason(admin, &root_folder), None);
+        assert!(reason(admin, &folder).is_some());
+        // On Linux the exception of `admin` does not exist.
+        let linux = Account {
+            mac: false,
+            ..account
+        };
+        assert!(mac_entry_reason(&admin, &root_folder, &linux).is_some());
+    }
+
+    /// Review of PR #580, P3-2: a list that cannot be read is a reason (the
+    /// safe answer). A path with a NUL byte makes the read fail.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_list_that_cannot_be_read_is_a_reason() {
+        let account = Account {
+            me: 501,
+            private_group: None,
+            mac: true,
+        };
+        let bad = std::path::Path::new("/tmp/with\0nul");
+        assert!(mac_list(bad).is_err());
+        let shown = mac_list_reason(bad, &private_part(0, 501), &account).unwrap();
+        assert!(shown.contains("cannot be read"), "{shown}");
+    }
+
+    /// Issue #572: the macOS check reads the access control list of each
+    /// part of the path. The test sets each list with `/bin/chmod +a` on its
+    /// own temporary folder; `everyone` needs no other account.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn others_can_change_reads_the_mac_access_control_lists() {
+        let (_dir, real) = real_temp_dir();
+        let top = real.join("top");
+        let folder = top.join("AI Chatrooms.app");
+        std::fs::create_dir_all(&folder).unwrap();
+        set_mode(&top, 0o755).unwrap();
+        set_mode(&folder, 0o755).unwrap();
+        let file = folder.join("ai-chatrooms");
+        std::fs::write(&file, b"program").unwrap();
+        set_mode(&file, 0o755).unwrap();
+        let chmod = |args: &[&str], path: &std::path::Path| {
+            let status = std::process::Command::new("/bin/chmod")
+                .args(args)
+                .arg(path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "chmod {args:?}");
+        };
+        let reason = |path: &std::path::Path| others_can_change(path).unwrap();
+        // Review of PR #580, P3-3: a deny entry for `delete` also stops the
+        // owner, so the guard removes each list before the temporary folder
+        // goes, also when an assertion fails. It drops before `_dir`.
+        struct NoLists(Vec<std::path::PathBuf>);
+        impl Drop for NoLists {
+            fn drop(&mut self) {
+                for path in &self.0 {
+                    let _ = std::process::Command::new("/bin/chmod")
+                        .arg("-N")
+                        .arg(path)
+                        .status();
+                }
+            }
+        }
+        let _no_lists = NoLists(vec![file.clone(), folder.clone(), top.clone()]);
+
+        // No list.
+        assert!(mac_list(&file).unwrap().is_empty());
+        assert_eq!(reason(&file), None);
+
+        // A deny entry only, and an allow entry that only reads.
+        chmod(&["+a", "everyone deny delete"], &folder);
+        chmod(&["+a", "everyone allow read"], &file);
+        assert_eq!(mac_list(&folder).unwrap().len(), 1);
+        assert_eq!(reason(&file), None);
+
+        // An allow entry that lets each account write the program, or add
+        // an entry to a folder above it (two levels up too).
+        chmod(&["+a", "everyone allow write"], &file);
+        let shown = reason(&file).unwrap();
+        assert!(
+            shown.contains("access control list lets the group"),
+            "{shown}"
+        );
+        chmod(&["-N"], &file);
+        assert_eq!(reason(&file), None);
+        chmod(&["+a", "everyone allow add_file"], &folder);
+        let shown = reason(&file).unwrap();
+        assert!(shown.starts_with(&folder.display().to_string()), "{shown}");
+        chmod(&["-N"], &folder);
+        chmod(&["+a", "everyone allow delete_child"], &top);
+        let shown = reason(&file).unwrap();
+        assert!(shown.starts_with(&top.display().to_string()), "{shown}");
+        chmod(&["-N"], &top);
+        assert_eq!(reason(&file), None);
+
+        // An entry for the user itself is not another account.
+        let user = std::process::Command::new("/usr/bin/id")
+            .arg("-un")
+            .output()
+            .unwrap();
+        let user = String::from_utf8(user.stdout).unwrap();
+        chmod(&["+a", &format!("user:{} allow write", user.trim())], &file);
+        assert_eq!(reason(&file), None);
     }
 
     /// The facts of a private folder of the user at `depth`, for the tests
