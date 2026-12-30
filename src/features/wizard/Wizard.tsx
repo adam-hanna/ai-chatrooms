@@ -5,12 +5,17 @@
 // summary row for each agent with the agent dialog; (4) the guardrails,
 // folded. Start calls `onCreate`.
 //
+// Enter in a field of the form starts the room, as a click on Start, but not
+// while the Full auto warning above Start shows: then Enter moves the view and
+// the focus to the warning, and only Start starts the room (#593).
+//
 // The dialogs keep no draft: the wizard gives a copy of the value to the
 // dialog and writes it back only on Done (or Add agent).
 
 import {
   type FormEvent,
   type JSX,
+  type KeyboardEvent,
   type RefObject,
   useEffect,
   useId,
@@ -193,11 +198,13 @@ type DialogState =
       /** `worktree` is the wanted value. The dialog shows the value in use. */
       value: NewAgent;
       /**
-       * The value at the open of the dialog. Done compares with it, not with
-       * the agent of the list: a new default that came while the dialog was
-       * open is no choice of the user (phone issue 1.3, review of PR #583).
+       * The default fields that the user changed in this dialog, also when a
+       * later change gave back the value at the open (#593). A new default
+       * that came while the dialog was open changes no field of the dialog,
+       * so it is no choice of the user (phone issue 1.3, review of PR #583).
+       * `worktree` is not used: `worktreeChosen` holds it.
        */
-      opened: NewAgent;
+      touched: ChosenFields;
       /** The user or a template set the worktree toggle. */
       worktreeChosen: boolean;
       showErrors: boolean;
@@ -358,6 +365,8 @@ export function Wizard(props: WizardProps): JSX.Element {
   // #500: the room that waits for the confirmation of the switch.
   const [confirmFullAuto, setConfirmFullAuto] = useState<NewRoom | null>(null);
   const startButton = useRef<HTMLButtonElement>(null);
+  // #593: the Full auto warning above Start, for Enter in a field.
+  const fullAutoWarning = useRef<HTMLElement>(null);
 
   // The room defaults can arrive after the wizard. They fill the guardrails
   // until the user changes one or applies a template (docs/design-m4.md,
@@ -463,7 +472,7 @@ export function Wizard(props: WizardProps): JSX.Element {
       kind: "agent",
       key: item?.key ?? null,
       value,
-      opened: value,
+      touched: NOTHING_CHOSEN,
       worktreeChosen: item?.chosen.worktree ?? false,
       showErrors: item !== null && checked !== false,
     });
@@ -476,22 +485,29 @@ export function Wizard(props: WizardProps): JSX.Element {
     return { ...open.value, worktree };
   }
 
-  /** A change in the dialog. Only a change of the toggle changes the wanted worktree. */
+  /**
+   * A change in the dialog. Only a change of the toggle changes the wanted
+   * worktree. Each change of a default field marks it as touched (#593). The
+   * form changes these fields only on an action of the user: the fills of
+   * the form change only the model and the effort.
+   */
   function changeAgent(open: DialogState & { kind: "agent" }, next: NewAgent): void {
     const toggled = next.worktree !== dialogAgent(open).worktree;
     setDialog({
       ...open,
       value: toggled ? next : { ...next, worktree: open.value.worktree },
+      touched: chosenAfter(open.touched, open.value, { ...next, worktree: open.value.worktree }),
       worktreeChosen: open.worktreeChosen || toggled,
     });
   }
 
   /**
    * Done or Add agent of the agent dialog: the value goes back to the draft.
-   * A field that the user changed in the dialog (from the value at the open)
-   * is chosen. Each other field keeps its earlier state; a field that nobody
-   * chose takes the current default, also when the default changed while the
-   * dialog was open (docs/design-phone.md, section 11.2).
+   * A field that the user changed in the dialog is chosen, also when the
+   * user changed it back to the value at the open (#593). Each other field
+   * keeps its earlier state; a field that nobody chose takes the current
+   * default, also when the default changed while the dialog was open
+   * (docs/design-phone.md, section 11.2).
    */
   async function submitAgent(): Promise<void> {
     if (dialog?.kind !== "agent") return;
@@ -500,9 +516,11 @@ export function Wizard(props: WizardProps): JSX.Element {
       setDialog({ ...dialog, showErrors: true });
       return;
     }
-    const { key, value, opened, worktreeChosen } = dialog;
+    const { key, value, touched, worktreeChosen } = dialog;
     const chosenOf = (chosen: ChosenFields): ChosenFields => ({
-      ...chosenAfter(chosen, opened, value),
+      preset: chosen.preset || touched.preset,
+      policy: chosen.policy || touched.policy,
+      threshold: chosen.threshold || touched.threshold,
       worktree: worktreeChosen,
     });
     const backToDraft = (item: AgentDraft): AgentDraft => withNewDefaults(item, defaults);
@@ -681,6 +699,28 @@ export function Wizard(props: WizardProps): JSX.Element {
     wasSaving.current = saving;
   }, [saving]);
 
+  /**
+   * #593: Enter in a field submits the form (implicit submission). While the
+   * Full auto warning shows, it can be out of view. Then Enter does not start
+   * the room: it moves the view and the focus to the warning, and the user
+   * starts the room with Start. With no warning, Enter works as before.
+   */
+  function keyDown(event: KeyboardEvent<HTMLFormElement>): void {
+    if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+    const target = event.target;
+    // Only an `input`: Enter on a button runs the button (Start starts the
+    // room), and Enter in a text area makes a new line. The form has no
+    // `input` of the type `submit` or `button`.
+    if (!(target instanceof HTMLInputElement)) return;
+    const warning = fullAutoWarning.current;
+    if (warning === null) return;
+    event.preventDefault();
+    if (typeof warning.scrollIntoView === "function") {
+      warning.scrollIntoView({ block: "center" });
+    }
+    warning.focus();
+  }
+
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
     if (busyRef.current) return;
@@ -759,7 +799,7 @@ export function Wizard(props: WizardProps): JSX.Element {
 
   return (
     <div className="wizard">
-      <form noValidate aria-labelledby={`${id}-title`} onSubmit={submit}>
+      <form noValidate aria-labelledby={`${id}-title`} onSubmit={submit} onKeyDown={keyDown}>
         <h1 id={`${id}-title`}>New room</h1>
 
         {list.length > 0 && (
@@ -1053,8 +1093,14 @@ export function Wizard(props: WizardProps): JSX.Element {
         </fieldset>
 
         {(fullAuto.length > 0 || draft.fullAuto) && (
-          <aside className="wizard-warning wizard-full-auto" aria-label="Full auto warning">
-            <p>
+          <aside
+            ref={fullAutoWarning}
+            tabIndex={-1}
+            className="wizard-warning wizard-full-auto"
+            aria-label="Full auto warning"
+            aria-describedby={`${id}-full-auto-summary ${id}-full-auto-text`}
+          >
+            <p id={`${id}-full-auto-summary`}>
               <PresetWarningBadge warning={draft.fullAuto ? "room" : "full_auto"} />{" "}
               <strong>
                 {draft.fullAuto
@@ -1064,7 +1110,7 @@ export function Wizard(props: WizardProps): JSX.Element {
                     : `${fullAuto.length} of ${draft.agents.length} agents run on Full auto.`}
               </strong>
             </p>
-            <p>{FULL_AUTO_WARNING}</p>
+            <p id={`${id}-full-auto-text`}>{FULL_AUTO_WARNING}</p>
           </aside>
         )}
 
@@ -1183,10 +1229,23 @@ export function Wizard(props: WizardProps): JSX.Element {
             defaults,
             mode: "new",
           }}
-        />
+        >
+          <DialogChangedLine defaults={stored} />
+        </AgentDialog>
       )}
     </div>
   );
+}
+
+/**
+ * #593: the line of a new default preset in the agent dialog of the wizard.
+ * The dialog keeps the values of its open, so the line tells that a field
+ * that the user does not change takes the new default at Done. It mounts with
+ * the dialog: the default at the open is no change. "OK" only closes the line.
+ */
+function DialogChangedLine(props: { defaults: AgentDefaults | undefined }): JSX.Element | null {
+  const change = usePresetChange(props.defaults);
+  return change.changed ? <ChangedLine button={CLOSE_LINE} onUse={change.seen} /> : null;
 }
 
 /** The draft with the start values of the moderator in its provider, model and effort. */
