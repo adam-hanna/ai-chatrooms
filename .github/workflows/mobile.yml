@@ -196,7 +196,7 @@ jobs:
         run: |
           set -euo pipefail
           tauri="$GITHUB_WORKSPACE/node_modules/.bin/tauri"
-          "$tauri" ios init --ci
+          scripts/ios-init.sh "$tauri"
           "$tauri" ios build --target aarch64-sim --debug --features mock-computer --ci
 
       # find, not a ** glob: the bash of macOS is 3.2, with no globstar.
@@ -323,7 +323,7 @@ jobs:
         run: |
           set -euo pipefail
           tauri="$GITHUB_WORKSPACE/node_modules/.bin/tauri"
-          "$tauri" ios init --ci
+          scripts/ios-init.sh "$tauri"
           "$tauri" ios build --target aarch64 --no-sign --ci
 
       - name: Check the .ipa

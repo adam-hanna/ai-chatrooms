@@ -1078,6 +1078,18 @@ describe("mobile.yml", () => {
     expect(text("ios_release")).toContain("mobile/scripts/check-ipa.sh");
   });
 
+  test("each iOS build makes its Xcode project with ios-init.sh (libresolv)", () => {
+    for (const text of [mobileJobs.get("ios"), mobileJobs.get("ios_release"), job("ios")]) {
+      const all = text.join("\n");
+      expect(all).toContain('scripts/ios-init.sh "$tauri"\n');
+      expect(all).not.toContain("ios init");
+    }
+    const script = readFileSync(join(root, "mobile", "scripts", "ios-init.sh"), "utf8");
+    expect(script).toContain('"$tauri" ios init --ci');
+    expect(script).toContain("- sdk: libresolv.tbd");
+    expect(script).toContain("xcodegen generate --spec project.yml");
+  });
+
   test("each mobile job adds its targets with rustup target add", () => {
     const targets = {
       android: "x86_64-linux-android",

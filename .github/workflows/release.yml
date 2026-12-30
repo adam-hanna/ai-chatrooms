@@ -1062,7 +1062,7 @@ jobs:
         run: |
           set -euo pipefail
           tauri="$GITHUB_WORKSPACE/node_modules/.bin/tauri"
-          "$tauri" ios init --ci
+          scripts/ios-init.sh "$tauri"
           "$tauri" ios build --target aarch64 --no-sign --ci
 
       # mobile/scripts/check-ipa.sh checks the .ipa (one Payload/<app>.app,
