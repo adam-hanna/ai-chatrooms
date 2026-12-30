@@ -1195,6 +1195,13 @@ export function createCoreController(
       readPart("approvals"),
       readAgentDefaults(),
     ];
+    // The updater (docs/design-updater.md, U7): a build with no
+    // `plugins.updater` sends no `update://changed`, so a resync reads it.
+    // Only after the start of the core, so that the status has the stored
+    // switch.
+    if (state.core.state === "ready") {
+      all.push(readUpdateStatus());
+    }
     if (state.view === "settings") {
       all.push(readSettings());
     } else {
@@ -1563,6 +1570,11 @@ export function createCoreController(
       }
       if (state.readErrors.agentDefaults !== null) {
         all.push(readAgentDefaults());
+      }
+      // A failed read of the updater leaves `update` at `null`, and a build
+      // with no `plugins.updater` sends no event (docs/design-updater.md, U7).
+      if (state.update === null && state.core.state === "ready") {
+        all.push(readUpdateStatus());
       }
       for (const read of SETTINGS_READS) {
         if (state.settingsErrors[read] !== null) {

@@ -1,6 +1,6 @@
 // The rooms sidebar (PRD 11.1; docs/design-m2.md, sections 11.4 and 11.5).
 
-import { type JSX, useMemo } from "react";
+import { type JSX, type ReactNode, useMemo } from "react";
 import type { RoomSummary } from "../../bindings/RoomSummary";
 import {
   FULL_AUTO_ENDING_TEXT,
@@ -16,6 +16,8 @@ export type SidebarProps = {
   onSelect: (roomId: string) => void;
   onNewRoom: () => void;
   onTemplates: () => void;
+  /** The line of the updater at the bottom (docs/design-updater.md, section 9.1). */
+  footer?: ReactNode;
 };
 
 /** The order of the rows: the order of creation. The ID breaks a tie, so the order is stable. */
@@ -67,6 +69,7 @@ export function Sidebar(props: SidebarProps): JSX.Element {
           ))}
         </ul>
       )}
+      {props.footer}
     </nav>
   );
 }
