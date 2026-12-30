@@ -15,8 +15,9 @@
 //    the file in the resources of both packages.
 // 3. Removes the libraries in PRUNE from the AppDir that Tauri leaves next to
 //    the AppImage, checks that the AppDir holds the library of the tray
-//    (TRAY_LIBRARY), and packs the AppImage again with the checked tool and
-//    the checked runtime.
+//    (TRAY_LIBRARY), adds the notices of the system libraries of the AppDir
+//    to its notices file (scripts/appimage-notices.mjs, #607), and packs the
+//    AppImage again with the checked tool and the checked runtime.
 //
 // The tray of remote access (docs/design-phone.md, section 13.1; phone issue
 // 2.3) loads `libayatana-appindicator3` at run time. Because the app crate
@@ -59,6 +60,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
+import { writeAppImageNotices } from "./appimage-notices.mjs";
 
 const TARGET = "x86_64-unknown-linux-gnu";
 const DOWNLOAD_LIMIT_MS = 120_000;
@@ -252,6 +254,18 @@ async function main() {
     fail(`${libraries} has no ${TRAY_LIBRARY}: the tray of remote access needs it`);
   }
   console.log(`release-linux: the AppDir holds ${TRAY_LIBRARY}`);
+  // The notices of the system libraries in the AppImage (#607). The Debian
+  // package keeps the notices file with no such section.
+  const config = JSON.parse(readFileSync(join(root, "src-tauri", "tauri.conf.json"), "utf8"));
+  try {
+    writeAppImageNotices({
+      appDir,
+      productName: config.productName,
+      log: (line) => console.log(`release-linux: ${line}`),
+    });
+  } catch (error) {
+    fail(error.message);
+  }
 
   const packed = `${appImage}.new`;
   run(

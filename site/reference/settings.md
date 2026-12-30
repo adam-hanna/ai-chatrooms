@@ -78,3 +78,5 @@ The app contains code of other projects: the Rust crates of the program and the 
 - **macOS:** `AI Chatrooms.app/Contents/Resources/THIRD-PARTY-NOTICES.txt`.
 - **Windows:** in the install folder, next to the app.
 - **Linux:** `/usr/lib/AI Chatrooms/THIRD-PARTY-NOTICES.txt` for the Debian package, and the same path inside the AppImage.
+
+The AppImage also holds libraries of the system that built it (Ubuntu 22.04), for example WebKitGTK, GTK and GLib. Its notices thus have one more section: for each Ubuntu package of these libraries, its version, its libraries, its licence, its copyright file, and where the source of that exact version is. The Debian package uses the libraries of your system, so its notices do not have this section.

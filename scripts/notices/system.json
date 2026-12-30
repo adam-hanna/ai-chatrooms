@@ -1,0 +1,10 @@
+{
+  "about": [
+    "The reviewed list of the packages of the build machine whose libraries the AppImage holds (scripts/appimage-notices.mjs, #607).",
+    "allowedLicences: the licences of a copyright file of Debian that may ship, as the License fields write them. Add one only with a review. A GPL licence without an exception needs the word of the owner.",
+    "packages: one entry for each package: package (the name with no architecture), licences (for a DEP-5 copyright file: each License field of the header and of the Files paragraphs, as the file writes it; for a free text: the licences that a person found in it), textSha256 (only for a free text: the SHA-256 of the text), choices (the chosen licence of a licence of the form \"A or B\"), notShipped (a licence that covers only files that the AppImage does not hold, with the reason; each one needs the word of the owner) and reason.",
+    "The list starts empty: the first run of the release workflow prints each package with its licences and a proposed entry, and fails. A person reviews each one and adds it."
+  ],
+  "allowedLicences": [],
+  "packages": []
+}

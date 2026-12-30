@@ -77,6 +77,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
+import { checkNoSystemNotices, checkSystemNotices } from "./appimage-notices.mjs";
 import { checkNoticesFile, NOTICES_FILE } from "./third-party-notices.mjs";
 
 const INSTALL_LIMIT_MS = 300_000;
@@ -492,7 +493,9 @@ function install(file) {
     fail(`the package has ${icons.length} icons with the name ${entry("Icon")}`);
   }
   // The notices of the third-party code (#605): a resource of the package.
-  const noticesError = checkNoticesFile(join("/usr/lib", config.productName, NOTICES_FILE));
+  const notices = join("/usr/lib", config.productName, NOTICES_FILE);
+  const noticesError =
+    checkNoticesFile(notices) ?? checkNoSystemNotices(readFileSync(notices, "utf8"));
   if (noticesError !== undefined) {
     fail(noticesError);
   }
@@ -727,9 +730,10 @@ async function start(context, options, probe) {
       fail(`the AppImage holds ${old.join(", ")} of the build machine`);
     }
     const config = JSON.parse(readFileSync(join(root, "src-tauri", "tauri.conf.json"), "utf8"));
-    const noticesError = checkNoticesFile(
-      join(run.image, "usr", "lib", config.productName, NOTICES_FILE),
-    );
+    const notices = join(run.image, "usr", "lib", config.productName, NOTICES_FILE);
+    // The AppImage also lists the system libraries that it holds (#607).
+    const noticesError =
+      checkNoticesFile(notices) ?? checkSystemNotices(readFileSync(notices, "utf8"));
     if (noticesError !== undefined) {
       fail(noticesError);
     }

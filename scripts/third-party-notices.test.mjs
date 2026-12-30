@@ -41,10 +41,14 @@ import {
 } from "./third-party-notices.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
-const MIT_FILE = "MIT License\n\nCopyright (c) Someone\n\nPermission is hereby granted.";
+const MIT_GRANT =
+  "Permission is hereby granted, free of charge, to any person obtaining a copy\nof this software. The above copyright notice and this permission notice shall be included in all copies.";
+const MIT_FILE = `MIT License\n\nCopyright (c) Someone\n\n${MIT_GRANT}`;
 const STANDARD = { MIT: "The standard MIT text.", "Apache-2.0": "The standard Apache text." };
 const MIT_BODY =
-  "Permission is hereby granted, free of charge, to any person obtaining a copy\nof this software.";
+  "Permission is hereby granted, free of charge, to any person obtaining a copy\nof this software.\n\nThe above copyright notice and this permission notice shall be\nincluded in all copies.";
+const ISC_BODY =
+  "Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted, provided that the above copyright notice and this permission notice appear in all copies.";
 const APACHE_BODY = "Licensed under the Apache License, Version 2.0 (the License).";
 const GPL_BODY = "This program is free software under the GNU General Public License.";
 
@@ -251,7 +255,9 @@ describe("the packages", () => {
 
 describe("the check", () => {
   test("a licence that is not on the allow list fails", () => {
-    const pkg = crate("strict", "1.0.0", "GPL-3.0-only", { COPYING: "GPL text" });
+    const pkg = crate("strict", "1.0.0", "GPL-3.0-only", {
+      COPYING: "GNU GENERAL PUBLIC LICENSE Version 3",
+    });
     const { problems } = checkPackages(
       cratesOf("strict v1.0.0", metadataOf([pkg])),
       allowOf("MIT"),
@@ -323,7 +329,7 @@ describe("the check", () => {
   });
 
   test("an expression that waits for the owner passes and is named", () => {
-    const pkg = crate("mpl", "1.0.0", "MPL-2.0", { LICENSE: "MPL text" });
+    const pkg = crate("mpl", "1.0.0", "MPL-2.0", { LICENSE: "Mozilla Public License Version 2.0" });
     const allow = { allowed: [], waitForOwner: [{ expression: "MPL-2.0" }] };
     const result = checkPackages(cratesOf("mpl v1.0.0", metadataOf([pkg])), allow, STANDARD);
     expect(result.problems).toEqual([]);
@@ -373,7 +379,7 @@ describe("the text", () => {
     expect(text.indexOf("\na-crate 0.1.0\n")).toBeLessThan(text.indexOf("\nb-crate 1.0.0\n"));
     expect(text.indexOf("\nb-crate 1.0.0\n")).toBeLessThan(text.indexOf("\nc-crate 2.0.0\n"));
     // The three packages with the MIT file share text 1.
-    expect(text.split("Permission is hereby granted.").length - 1).toBe(1);
+    expect(text.split(MIT_GRANT).length - 1).toBe(1);
     expect(text).toContain("Used by: crate a-crate 0.1.0, crate b-crate 1.0.0, npm ui 5.0.0\n");
     expect(text).toContain(
       "\nqr-lib\n  Licence: MIT\n  File: src/qr.ts\n  From: https://example.com/qr-lib\n  Use: The encoder follows this library.\n",
@@ -463,7 +469,7 @@ describe("licence files in subfolders", () => {
       "1.0.0",
       "Apache-2.0 AND ISC",
       {
-        LICENSE: "own licence",
+        LICENSE: APACHE_BODY,
         "third_party/fiat/LICENSE": `Copyright fiat\n\n${APACHE_BODY}`,
         "src/polyfill/once_cell/LICENSE-MIT": MIT_BODY,
         "src/other/COPYING": MIT_BODY,
@@ -472,7 +478,7 @@ describe("licence files in subfolders", () => {
         "tests/data/NOTICE": "a test notice",
         "vendor/c-lib/COPYING": GPL_BODY,
         "node_modules/inner/LICENSE": "another package",
-        "LICENSES/extra.txt": "extra",
+        "LICENSES/extra.txt": ISC_BODY,
       },
       extra,
     );
@@ -530,7 +536,7 @@ describe("licence files in subfolders", () => {
     ]);
     expect(
       classifyText(
-        "Permission to use, copy, modify, and/or distribute this software for any\npurpose with or without fee is hereby granted",
+        "Permission to use, copy, modify, and/or distribute this software for any\npurpose with or without fee is hereby granted, provided that the above\ncopyright notice and this permission notice appear in all copies.",
       ),
     ).toEqual(["ISC"]);
     expect(
@@ -705,7 +711,7 @@ describe("the parts of the run", () => {
       "mpl",
       "0.2.0",
       "MPL-2.0",
-      { LICENSE: "MPL text" },
+      { LICENSE: "Mozilla Public License Version 2.0" },
       {
         repository: "https://example.com/mpl",
       },
@@ -832,7 +838,7 @@ describe("review round 2", () => {
     // An entry does not hide a licence that the script finds.
     expect(
       problemsOf(GPL_BODY, { accept: [{ ...entry, licence: "MIT" }] }).some((p) =>
-        p.includes("the licence GPL in sub/LICENSE"),
+        p.includes("the text sub/LICENSE has the licence GPL, which its entry"),
       ),
     ).toBe(true);
     // An entry of another version does not count.
@@ -943,5 +949,148 @@ describe("review round 2", () => {
         expect(entry[key]).not.toBe("");
       }
     }
+  });
+});
+
+describe("the texts at the top of a package (#607)", () => {
+  /** The problems and the notes of one crate with `files` at its top. */
+  function resultOf(license, files, accept = []) {
+    // Each call starts with a new folder of the crate.
+    rmSync(join(tree, "registry", "top-1.0.0"), { recursive: true, force: true });
+    const pkg = crate("top", "1.0.0", license, files);
+    return checkPackages(
+      cratesOf("top v1.0.0", metadataOf([pkg])),
+      allowOf(license, "MIT", "BSD-3-Clause"),
+      STANDARD,
+      { accept },
+    );
+  }
+  const entry = { kind: "crate", name: "top", version: "1.0.0", reason: "test" };
+
+  test("a text that fits the licence of the package data passes", () => {
+    expect(resultOf("MIT", { LICENSE: MIT_FILE }).problems).toEqual([]);
+    // A family ID counts as named by a licence of the family.
+    expect(
+      resultOf("GPL-3.0-only", { COPYING: "GNU GENERAL PUBLIC LICENSE Version 3" }).problems,
+    ).toEqual([]);
+  });
+
+  test("an unknown text, or a licence that the package data does not name, fails", () => {
+    expect(resultOf("MIT", { COPYRIGHT: "Our own terms." }).problems).toEqual([
+      "crate top 1.0.0: the script does not know the licence of the text COPYRIGHT. Review the text, and add an entry to scripts/notices/accept.json",
+    ]);
+    // BSD-3-Clause is on the allow list, but the package data names only MIT.
+    const bsd =
+      "Redistribution and use in source and binary forms, with or without modification. Neither the name of the author";
+    expect(resultOf("MIT", { LICENSE: MIT_FILE, "LICENSE-BSD3": bsd }).problems).toEqual([
+      'crate top 1.0.0: the text LICENSE-BSD3 has the licence BSD-3-Clause, which the package data ("MIT") does not name. Review the text, and add an entry to scripts/notices/accept.json',
+    ]);
+  });
+
+  test("an entry of accept.json: the licence of the package data, mentions and notInProgram", () => {
+    expect(
+      resultOf("MIT", { COPYRIGHT: "Our own terms." }, [
+        { ...entry, path: "COPYRIGHT", licence: "MIT" },
+      ]).problems,
+    ).toEqual([]);
+    // An entry can name a licence that the package data does not name; that
+    // licence must then be on the allow list by itself.
+    expect(
+      resultOf("MIT", { COPYRIGHT: "Our own terms." }, [
+        { ...entry, path: "COPYRIGHT", licence: "MIT AND BSD-3-Clause" },
+      ]).problems,
+    ).toEqual([]);
+    expect(
+      resultOf("MIT", { COPYRIGHT: "Our own terms." }, [
+        { ...entry, path: "COPYRIGHT", licence: "EPL-2.0" },
+      ]).problems,
+    ).toEqual([
+      "crate top 1.0.0 has the licence EPL-2.0 in COPYRIGHT; its package data does not name it, and the allow list scripts/notices/allow.json does not have it by itself",
+    ]);
+    // The entry must name each licence that the script finds.
+    expect(
+      resultOf("MIT", { COPYRIGHT: GPL_BODY }, [{ ...entry, path: "COPYRIGHT", licence: "MIT" }])
+        .problems,
+    ).toEqual([
+      "crate top 1.0.0: the text COPYRIGHT has the licence GPL, which its entry of scripts/notices/accept.json does not name",
+    ]);
+    // A header that names the LGPL of a C library.
+    const header = `MIT, see LICENSE. Programs that link the C libraries may be subject to the GNU LGPL.`;
+    expect(resultOf("MIT", { COPYRIGHT: header }).problems).toHaveLength(1);
+    expect(
+      resultOf("MIT", { COPYRIGHT: header }, [
+        { ...entry, path: "COPYRIGHT", licence: "MIT", mentions: ["GPL"] },
+      ]).problems,
+    ).toEqual([]);
+    // A text that covers no code of the program: no check, and a note on each run.
+    const apsl =
+      "This project contains documentation adapted under the APPLE PUBLIC SOURCE LICENSE Version 2.0";
+    const accepted = resultOf("MIT", { LICENSE: MIT_FILE, THIRD_PARTY: apsl }, [
+      { ...entry, path: "THIRD_PARTY", licence: "APSL-2.0", notInProgram: true },
+    ]);
+    expect(accepted.problems).toEqual([]);
+    expect(accepted.notes).toEqual([
+      "crate top 1.0.0: the text THIRD_PARTY has the licence APSL-2.0, which covers no code of the program (scripts/notices/accept.json): test",
+    ]);
+    // notInProgram does not hide a licence that the entry does not name.
+    expect(
+      resultOf("MIT", { LICENSE: MIT_FILE, THIRD_PARTY: `${apsl}\n${GPL_BODY}` }, [
+        { ...entry, path: "THIRD_PARTY", licence: "APSL-2.0", notInProgram: true },
+      ]).problems,
+    ).toEqual([
+      "crate top 1.0.0: the text THIRD_PARTY has the licence GPL, which its entry of scripts/notices/accept.json does not name",
+    ]);
+  });
+
+  test("the forms of the known texts", () => {
+    const zeroBsd =
+      "Permission to use, copy, modify, and/or distribute this software for any purpose with or without fee is hereby granted.";
+    expect(classifyText(zeroBsd)).toEqual(["0BSD"]);
+    expect(classifyText(`// ${ISC_BODY.replace(/ for any /, "\n// for any ")}`)).toEqual(["ISC"]);
+    expect(
+      classifyText(
+        "Permission is hereby granted, free of charge, to any person obtaining a copy of this software, to deal in the Software without restriction.",
+      ),
+    ).toEqual(["MIT-0"]);
+    expect(
+      classifyText(
+        "UNICODE LICENSE V3\n\nPermission is hereby granted, free of charge, to any person obtaining a copy",
+      ),
+    ).toEqual(["Unicode-3.0"]);
+    expect(
+      classifyText(
+        `${APACHE_BODY}\n---- LLVM Exceptions to the Apache 2.0 License ----\nIn addition, if you combine or link compiled forms of this Software with software that is licensed under the GPLv2 ("Combined Software") and if a court determines that a provision conflicts with the conditions of the GPLv2, you may retain the Software.`,
+      ),
+    ).toEqual(["Apache-2.0"]);
+    expect(
+      classifyText(
+        'Mozilla Public License Version 2.0\n1.12. "Secondary License" means either the GNU General Public License, Version 2.0, the GNU Lesser General Public License, Version 2.1, the GNU Affero General Public License, Version 3.0, or any later versions of those licenses.',
+      ),
+    ).toEqual(["MPL-2.0"]);
+    expect(
+      classifyText(
+        "SPDXVersion: SPDX-2.1\nDataLicense: CC0-1.0\nPackageLicenseDeclared: Apache-2.0\nPackageLicenseDeclared: MIT\n",
+      ),
+    ).toEqual(["Apache-2.0", "MIT"]);
+    expect(classifyText("MIT OR Apache-2.0")).toEqual(["MIT", "Apache-2.0"]);
+    expect(classifyText("Some words")).toEqual([]);
+    expect(classifyText("APPLE PUBLIC SOURCE LICENSE Version 2.0")).toEqual(["APSL"]);
+    expect(classifyText("Boost Software License - Version 1.0 - August 17th, 2003")).toEqual([
+      "BSL-1.0",
+    ]);
+    expect(
+      classifyText("This is free and unencumbered software released into the public domain."),
+    ).toEqual(["Unlicense"]);
+  });
+
+  test("accept.json: each entry has its reason; the entry of security-framework", () => {
+    const accept = JSON.parse(
+      readFileSync(join(root, "scripts", "notices", "accept.json"), "utf8"),
+    );
+    const keys = accept.texts.map((e) => `${e.name} ${e.version} ${e.path}`);
+    expect(keys).toEqual([...keys].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)));
+    const apple = accept.texts.find((e) => e.name === "security-framework");
+    expect(apple).toMatchObject({ path: "THIRD_PARTY", licence: "APSL-2.0", notInProgram: true });
+    expect(apple.reason).toContain("documentation adapted from Apple Inc.'s Security Framework");
   });
 });
