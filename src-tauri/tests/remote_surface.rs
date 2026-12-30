@@ -27,6 +27,7 @@ use ai_chatrooms::model::{
     AgentDefaults, AgentSettings, ApprovalAnswer, CatchUp, CatchUpKind, NewAgent, NewMember,
     NewRoom, PermissionPreset, ProviderId, ProviderSettings, RoomSettings,
 };
+use ai_chatrooms::shell_line::{CHOICE_EXACT, CHOICE_FIRST_WORD, CHOICE_FIRST_WORDS};
 use aichatrooms_remote::surface::{
     self, Access, COMMANDS, Confirm, EVENTS, Effect, EventRule, PHONE_COMMANDS,
 };
@@ -343,11 +344,23 @@ fn each_confirm_rule_reads_the_json_of_the_real_types() {
         ));
     }
 
+    // Each choice of "Always allow" (#499) makes a rule, also the exact one,
+    // so each one asks for a proof.
+    let always = [CHOICE_EXACT, CHOICE_FIRST_WORD, CHOICE_FIRST_WORDS].map(|choice| {
+        (
+            ApprovalAnswer::AlwaysAllow {
+                choice: choice.to_owned(),
+            },
+            true,
+        )
+    });
     for (answer, expected) in [
         (ApprovalAnswer::AllowOnce, false),
         (ApprovalAnswer::Deny { reason: None }, false),
-        (ApprovalAnswer::AlwaysAllow, true),
-    ] {
+    ]
+    .into_iter()
+    .chain(always)
+    {
         assert_eq!(
             risky(
                 "answer_approval",

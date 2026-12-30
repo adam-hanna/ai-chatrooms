@@ -1,0 +1,5 @@
+# The site is a project of its own, not a part of the root install
+# (README, "Documentation site"). esbuild comes as a prebuilt binary for each
+# platform, so its install script is not necessary.
+allowBuilds:
+  esbuild: false

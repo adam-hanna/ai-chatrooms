@@ -167,8 +167,11 @@ pub fn add_member_is_risky(args: &Value) -> bool {
     is_full_auto(args.pointer("/member/agent/permissionPreset"))
 }
 
-/// `answer_approval`: the answer is "Always allow". #499 adds the choices of
-/// the rule (section 16.2) and changes this function in its own PR.
+/// `answer_approval`: the answer is "Always allow", with any choice of #499
+/// (`{"kind": "always_allow", "choice": "<id>"}`). Each choice makes a rule
+/// that lets the agent act with no question later, also the exact one, so
+/// each one asks for a proof (section 16.2). Only "Allow once" and "Deny" do
+/// not.
 pub fn answer_approval_is_risky(args: &Value) -> bool {
     !matches!(
         args.pointer("/answer/kind").and_then(Value::as_str),
@@ -176,8 +179,9 @@ pub fn answer_approval_is_risky(args: &Value) -> bool {
     )
 }
 
-/// `create_room`: an agent of the room has the preset Full auto. The
-/// moderator is always on Ask. #500 adds its switch to this function.
+/// `create_room`: an agent of the room has the preset Full auto, or the room
+/// switch "Full auto for every agent" (#500) is on. The moderator is always
+/// on Ask.
 pub fn create_room_is_risky(args: &Value) -> bool {
     // The room switch "Full auto for every agent" (#500). Absent means off,
     // as the serde default of `NewRoom.full_auto`.

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import readme from "../../README.md?raw";
+import exportPage from "../../site/guide/templates-export-delete.md?raw";
 import exportModule from "../../src-tauri/src/export/mod.rs?raw";
 import { EXPORT_WARNING } from "./exportWarning";
 
@@ -14,9 +14,9 @@ function rustWarning(source: string): string {
 }
 
 describe("the export warning (docs/design-m4.md, section 8.2)", () => {
-  test("the UI, the core and the README have the same text", () => {
+  test("the UI, the core and the documentation site have the same text", () => {
     expect(rustWarning(exportModule)).toBe(EXPORT_WARNING);
-    expect(readme.replace(/\s+/g, " ")).toContain(EXPORT_WARNING);
+    expect(exportPage.replace(/\s+/g, " ")).toContain(EXPORT_WARNING);
   });
 
   // docs/design-m5.md, section 12.1: the export is the view of the human.

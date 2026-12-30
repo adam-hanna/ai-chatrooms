@@ -2782,6 +2782,7 @@ impl State {
                 input: input.input,
                 key: input.key,
                 note: input.note,
+                shell: input.shell,
             },
         )));
         None

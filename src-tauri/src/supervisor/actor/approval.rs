@@ -25,7 +25,7 @@ use crate::drivers::{Decision, DriverError};
 use crate::events::{EventSink, UiEvent};
 use crate::model::{
     Approval, ApprovalId, ApprovalOwner, ApprovalRule, ApprovalState, ApprovalView, Member,
-    NewApproval, PermissionId, PermissionLog, TurnEventKind, TurnId,
+    NewApproval, NewRule, PermissionId, PermissionLog, TurnEventKind, TurnId,
 };
 use crate::store::{Store, StoreError};
 use crate::supervisor::machine::{Effect, Input, driver_error_name};
@@ -207,9 +207,9 @@ pub(super) async fn answer(
     actor: &mut Actor,
     id: PermissionId,
     decision: Decision,
-    record: Option<(ApprovalId, ApprovalState, bool)>,
+    record: Option<(ApprovalId, ApprovalState, Option<NewRule>)>,
 ) {
-    if let Some((approval, state, remember)) = &record {
+    if let Some((approval, state, rule)) = &record {
         let reason = match &decision {
             Decision::Deny { reason } => reason.as_deref(),
             // #459 (section 6.4): the reason names who stopped the turn.
@@ -218,13 +218,13 @@ pub(super) async fn answer(
         };
         match actor
             .supervisor_store
-            .answer_approval(approval, *state, *remember, reason)
+            .answer_approval(approval, *state, rule.as_ref(), reason)
             .await
         {
             Ok(row) => {
                 actor.effect_ok("AnswerPermission");
                 emit(actor, &row);
-                if *remember {
+                if rule.is_some() {
                     // Section 7.2: the new rule goes into the machine now
                     // that its row exists. A failed or refused record gives
                     // no rule (review round 1 of PR #297, P2-1).

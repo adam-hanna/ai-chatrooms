@@ -1623,6 +1623,7 @@ fn dry_scripts(kind: ControlDry, texts: &Texts, moderator: &FakeControl, worker:
                     input: json!({ "command": command }),
                     key: json!({ "command": command, "tool": "Bash" }).to_string(),
                     note: None,
+                    shell: None,
                 }]),
                 fake_turn(vec![FakeStep::Text(texts.keep.clone())]),
                 // The handoff request turn.

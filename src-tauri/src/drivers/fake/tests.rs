@@ -1865,6 +1865,7 @@ fn permission(id: &str) -> FakeStep {
         input: json!({ "command": "touch x" }),
         key: format!(r#"{{"command":"touch x","id":"{id}"}}"#),
         note: Some("a note".into()),
+        shell: None,
     }
 }
 
@@ -1876,6 +1877,7 @@ fn unwaited(id: &str) -> FakeStep {
         input,
         key,
         note,
+        shell: _,
     } = permission(id)
     else {
         unreachable!()
@@ -1887,6 +1889,7 @@ fn unwaited(id: &str) -> FakeStep {
             input,
             key,
             note,
+            shell: None,
         },
     )))
 }

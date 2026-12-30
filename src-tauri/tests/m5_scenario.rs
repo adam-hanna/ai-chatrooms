@@ -1619,6 +1619,7 @@ async fn m5_scenario_the_gate_from_create_to_a_crash() {
                     input: json!({ "command": "rm -rf build" }),
                     key: json!({ "command": "rm -rf build", "tool": "Bash" }).to_string(),
                     note: None,
+                    shell: None,
                 },
                 FakeStep::DecideEach(FakeDecision::Allow),
             ])],

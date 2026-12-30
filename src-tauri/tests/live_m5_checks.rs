@@ -2080,6 +2080,7 @@ fn dry_moderator_script(case: DryCase, provider: &str) -> FakeScript {
         input: json!({ "file_path": NOTE_FILE }),
         key: tool.to_owned(),
         note: None,
+        shell: None,
     };
     let (first, second) = match case {
         DryCase::Helper if provider == CODEX => (

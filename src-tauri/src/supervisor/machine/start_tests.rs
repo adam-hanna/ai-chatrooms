@@ -814,6 +814,7 @@ fn a_permission_request_gives_its_transcript_rows() {
                 input: serde_json::json!({}),
                 key: "Bash".to_owned(),
                 note: None,
+                shell: None,
             },
         ))),
     ));
