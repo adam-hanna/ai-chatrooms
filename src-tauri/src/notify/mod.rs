@@ -6,8 +6,9 @@
 //!   section 10 to its task. It is also the [`Notices`] of the core, which
 //!   `send_test_notification` calls through `Core::notices`.
 //! - [`rules`] decides which event gives a notice, merges the notices of
-//!   one room and kind for 10 s, and makes the text: only the room name,
-//!   the agent name and the kind.
+//!   one room and kind for 10 s, and makes the text: the room name and the
+//!   kind, and for some kinds the name of one agent, a count or the names of
+//!   the guardrails.
 //! - [`desktop`] holds the Rust side of the notification plugin and the
 //!   focus check of the main window, behind the trait [`Desktop`].
 //!
