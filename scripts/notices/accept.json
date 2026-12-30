@@ -1,9 +1,231 @@
 {
   "about": [
-    "The texts in the subfolders of a package whose licence the script does not find by itself (scripts/third-party-notices.mjs, #605).",
-    "The script fails on a text in a subfolder when it does not know its licence, or when the text is longer than the known texts of its licences. A person then reads the text and adds an entry here.",
-    "Each entry names the kind (crate or npm), the name, the version and the path of the text in the package, the licence that the review found in the text (an SPDX expression), and the reason. The script checks that licence against the allow list. A new version of the package needs a new review of its entry.",
+    "The licence texts of a package that the script cannot match to the licence of its package data by itself (scripts/third-party-notices.mjs, #605, #607).",
+    "The script fails on a text when it does not know its licence, when the text is longer than the known texts of its licences, or, for a file at the top of the package, when the text has a licence that the package data does not name. A person then reads the text and adds an entry here.",
+    "Each entry names the kind (crate or npm), the name, the version and the path of the text in the package, the licence that the review found in the text (an SPDX expression), and the reason. The entry must name each licence that the script finds in the text. Each licence of the entry that the package data does not name must be on the allow list by itself. A new version of the package needs a new review of its entry.",
+    "mentions: the licences that the text names but that do not apply to the code of the package. notInProgram: true when the text covers no code of the program; the script then does not check its licence against the allow list, and prints the entry as a warning on each run.",
     "Add or change an entry only with a review."
   ],
-  "texts": []
+  "texts": [
+    {
+      "kind": "crate",
+      "name": "aho-corasick",
+      "version": "1.1.5",
+      "path": "COPYING",
+      "licence": "Unlicense OR MIT",
+      "reason": "A header with no licence text: \"This project is dual-licensed under the Unlicense and MIT licenses. You may use this code under the terms of either license.\" The texts of both licences are in the package."
+    },
+    {
+      "kind": "crate",
+      "name": "atk",
+      "version": "0.19.0",
+      "path": "COPYRIGHT",
+      "licence": "MIT",
+      "mentions": ["GPL"],
+      "reason": "A copyright header: the project is under the MIT licence (its LICENSE file). It names the GNU LGPL only for the GNOME C libraries that the bindings call; the crate holds no part of them. The AppImage lists those libraries with their own copyright files (#607)."
+    },
+    {
+      "kind": "crate",
+      "name": "byteorder",
+      "version": "1.5.1",
+      "path": "COPYING",
+      "licence": "Unlicense OR MIT",
+      "reason": "A header with no licence text: \"This project is dual-licensed under the Unlicense and MIT licenses. You may use this code under the terms of either license.\" The texts of both licences are in the package."
+    },
+    {
+      "kind": "crate",
+      "name": "cairo-rs",
+      "version": "0.22.11",
+      "path": "COPYRIGHT",
+      "licence": "MIT",
+      "mentions": ["GPL"],
+      "reason": "A copyright header: the project is under the MIT licence (its LICENSE file). It names the GNU LGPL only for the GNOME C libraries that the bindings call; the crate holds no part of them. The AppImage lists those libraries with their own copyright files (#607)."
+    },
+    {
+      "kind": "crate",
+      "name": "crossbeam-channel",
+      "version": "0.5.17",
+      "path": "LICENSE-THIRD-PARTY",
+      "licence": "CC-BY-3.0 AND BSD-3-Clause AND MIT AND Apache-2.0",
+      "notInProgram": true,
+      "reason": "The licences of code that the crate copied. CC-BY-3.0 covers matching.go, which is examples/matching.rs (an [[example]] target of Cargo.toml). BSD-3-Clause covers the Go code of tests/golang.rs (a test target). The library target (src/) compiles neither file, and no file of src/ names them. The Rust parts are under MIT or Apache-2.0, as the crate. The text stays in the notices. CC-BY-3.0 is not on the allow list."
+    },
+    {
+      "kind": "crate",
+      "name": "gdk",
+      "version": "0.19.0",
+      "path": "COPYRIGHT",
+      "licence": "MIT",
+      "mentions": ["GPL"],
+      "reason": "A copyright header: the project is under the MIT licence (its LICENSE file). It names the GNU LGPL only for the GNOME C libraries that the bindings call; the crate holds no part of them. The AppImage lists those libraries with their own copyright files (#607)."
+    },
+    {
+      "kind": "crate",
+      "name": "gdk-pixbuf",
+      "version": "0.22.11",
+      "path": "COPYRIGHT",
+      "licence": "MIT",
+      "mentions": ["GPL"],
+      "reason": "A copyright header: the project is under the MIT licence (its LICENSE file). It names the GNU LGPL only for the GNOME C libraries that the bindings call; the crate holds no part of them. The AppImage lists those libraries with their own copyright files (#607)."
+    },
+    {
+      "kind": "crate",
+      "name": "gdkx11",
+      "version": "0.19.0",
+      "path": "COPYRIGHT",
+      "licence": "MIT",
+      "mentions": ["GPL"],
+      "reason": "A copyright header: the project is under the MIT licence (its LICENSE file). It names the GNU LGPL only for the GNOME C libraries that the bindings call; the crate holds no part of them. The AppImage lists those libraries with their own copyright files (#607)."
+    },
+    {
+      "kind": "crate",
+      "name": "gio",
+      "version": "0.22.11",
+      "path": "COPYRIGHT",
+      "licence": "MIT",
+      "mentions": ["GPL"],
+      "reason": "A copyright header: the project is under the MIT licence (its LICENSE file). It names the GNU LGPL only for the GNOME C libraries that the bindings call; the crate holds no part of them. The AppImage lists those libraries with their own copyright files (#607)."
+    },
+    {
+      "kind": "crate",
+      "name": "glib",
+      "version": "0.22.11",
+      "path": "COPYRIGHT",
+      "licence": "MIT",
+      "mentions": ["GPL"],
+      "reason": "A copyright header: the project is under the MIT licence (its LICENSE file). It names the GNU LGPL only for the GNOME C libraries that the bindings call; the crate holds no part of them. The AppImage lists those libraries with their own copyright files (#607)."
+    },
+    {
+      "kind": "crate",
+      "name": "gtk",
+      "version": "0.19.0",
+      "path": "COPYRIGHT",
+      "licence": "MIT",
+      "mentions": ["GPL"],
+      "reason": "A copyright header: the project is under the MIT licence (its LICENSE file). It names the GNU LGPL only for the GNOME C libraries that the bindings call; the crate holds no part of them. The AppImage lists those libraries with their own copyright files (#607)."
+    },
+    {
+      "kind": "crate",
+      "name": "iroh",
+      "version": "1.7.0",
+      "path": "LICENSE-BSD3",
+      "licence": "BSD-3-Clause",
+      "reason": "Parts of the code (src/socket*, src/net_report.rs) are derived from tailscale under the BSD 3-Clause licence. The program holds that code, so the licence applies in addition to MIT OR Apache-2.0. BSD-3-Clause is on the allow list."
+    },
+    {
+      "kind": "crate",
+      "name": "iroh-relay",
+      "version": "1.7.0",
+      "path": "LICENSE-BSD3",
+      "licence": "BSD-3-Clause",
+      "reason": "As iroh: parts of the code are derived from tailscale under the BSD 3-Clause licence. The program holds that code, so the licence applies in addition to MIT OR Apache-2.0. BSD-3-Clause is on the allow list."
+    },
+    {
+      "kind": "crate",
+      "name": "jiff",
+      "version": "1.1.0",
+      "path": "COPYING",
+      "licence": "Unlicense OR MIT",
+      "reason": "A header with no licence text: \"This project is dual-licensed under the Unlicense and MIT licenses. You may use this code under the terms of either license.\" The texts of both licences are in the package."
+    },
+    {
+      "kind": "crate",
+      "name": "jiff-core",
+      "version": "1.1.0",
+      "path": "COPYING",
+      "licence": "Unlicense OR MIT",
+      "reason": "A header with no licence text: \"This project is dual-licensed under the Unlicense and MIT licenses. You may use this code under the terms of either license.\" The texts of both licences are in the package."
+    },
+    {
+      "kind": "crate",
+      "name": "memchr",
+      "version": "2.8.3",
+      "path": "COPYING",
+      "licence": "Unlicense OR MIT",
+      "reason": "A header with no licence text: \"This project is dual-licensed under the Unlicense and MIT licenses. You may use this code under the terms of either license.\" The texts of both licences are in the package."
+    },
+    {
+      "kind": "crate",
+      "name": "pango",
+      "version": "0.22.9",
+      "path": "COPYRIGHT",
+      "licence": "MIT",
+      "mentions": ["GPL"],
+      "reason": "A copyright header: the project is under the MIT licence (its LICENSE file). It names the GNU LGPL only for the GNOME C libraries that the bindings call; the crate holds no part of them. The AppImage lists those libraries with their own copyright files (#607)."
+    },
+    {
+      "kind": "crate",
+      "name": "ring",
+      "version": "0.17.14",
+      "path": "LICENSE",
+      "licence": "Apache-2.0 AND ISC",
+      "reason": "A header with no licence text: it names the ISC licence of the new code and the Apache 2.0 licence of the code from BoringSSL, and points to the files with their texts, which are in the package."
+    },
+    {
+      "kind": "crate",
+      "name": "ring",
+      "version": "0.17.14",
+      "path": "LICENSE-BoringSSL",
+      "licence": "Apache-2.0",
+      "mentions": ["BSD-3-Clause"],
+      "reason": "The licence of the BoringSSL code in ring (Apache-2.0, in the package data). The file also gives the Go licence (BSD-3-Clause) for parts of the TLS test suite, and says: \"This code is not included in BoringSSL (i.e. libcrypto and libssl) when compiled\". The crate holds no Go file, so that licence is only a mention."
+    },
+    {
+      "kind": "crate",
+      "name": "rmcp",
+      "version": "3.12.1",
+      "path": "LICENSE",
+      "licence": "Apache-2.0 AND MIT",
+      "reason": "The MCP project moves from MIT to Apache-2.0. Contributions with no consent to relicense stay under MIT, so the program can hold code under both licences. Both are on the allow list, and the text of both is in the notices. The documentation (CC-BY-4.0) is not in the program."
+    },
+    {
+      "kind": "crate",
+      "name": "same-file",
+      "version": "1.0.6",
+      "path": "COPYING",
+      "licence": "Unlicense OR MIT",
+      "reason": "A header with no licence text: \"This project is dual-licensed under the Unlicense and MIT licenses. You may use this code under the terms of either license.\" The texts of both licences are in the package."
+    },
+    {
+      "kind": "crate",
+      "name": "security-framework",
+      "version": "3.7.0",
+      "path": "THIRD_PARTY",
+      "licence": "APSL-2.0",
+      "notInProgram": true,
+      "reason": "The file says: \"This project contains documentation adapted from Apple Inc.'s Security Framework under the following license:\" and then gives the Apple Public Source License 2.0. It covers documentation comments, and no such code is in the program. The owner hears about it (#607)."
+    },
+    {
+      "kind": "crate",
+      "name": "sha1_smol",
+      "version": "1.0.1",
+      "path": "LICENSE",
+      "licence": "BSD-3-Clause AND MIT",
+      "reason": "The file says: \"src/simd.rs is licensed under the MIT license\". src/lib.rs compiles that module, so the program holds MIT code in addition to the BSD-3-Clause code. Both are on the allow list."
+    },
+    {
+      "kind": "crate",
+      "name": "utf_types",
+      "version": "1.0.0",
+      "path": "COPYRIGHT",
+      "licence": "Apache-2.0 OR MIT",
+      "reason": "A copyright header: \"Licensed under the Apache License (Version 2.0), or the MIT license\", as the package data. Its note on test code in the public domain is about tests, which the program does not hold."
+    },
+    {
+      "kind": "crate",
+      "name": "walkdir",
+      "version": "2.5.1",
+      "path": "COPYING",
+      "licence": "Unlicense OR MIT",
+      "reason": "A header with no licence text: \"This project is dual-licensed under the Unlicense and MIT licenses. You may use this code under the terms of either license.\" The texts of both licences are in the package."
+    },
+    {
+      "kind": "crate",
+      "name": "winapi-util",
+      "version": "0.1.11",
+      "path": "COPYING",
+      "licence": "Unlicense OR MIT",
+      "reason": "A header with no licence text: \"This project is dual-licensed under the Unlicense and MIT licenses. You may use this code under the terms of either license.\" The texts of both licences are in the package."
+    }
+  ]
 }

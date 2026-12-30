@@ -3,7 +3,9 @@
     "The licence expressions of the third-party packages that may ship in the app (scripts/third-party-notices.mjs, #605).",
     "An expression is the text of the package data, with the old Cargo form A/B written as A OR B. The list holds each expression of the tree of 30 December 2026 and no other. Unicode-DFS-2016 is the licence of a text in a subfolder (regex-syntax, src/unicode_tables/LICENSE-UNICODE): a licence of a subfolder text that the package data does not name must be in the list by itself.",
     "Add an expression only with a review. Do not add a copyleft licence (GPL, AGPL, LGPL, MPL) without the word of the owner.",
-    "waitForOwner: each expression that waits for a decision of the owner. The script accepts it, and prints each package with it on each run."
+    "waitForOwner: each expression that waits for a decision of the owner. The script accepts it, and prints each package with it on each run.",
+    "allowedFor: a licence that the owner allowed for one package by name (kind and name, each version). Another package with the same licence is not allowed by it: it fails until a person reviews it and asks the owner.",
+    "GPL-3 compatibility (#607): the AppImage runs GPL libraries in the process of the app (JBIG-KIT, the ayatana libraries of the tray), so the code of the Linux build must stay under licences that are compatible with the GPL 3. Each licence of allowed is (gpl3Compatible): MIT, MIT-0, 0BSD, ISC, BSD-2-Clause, BSD-3-Clause, Zlib, BSL-1.0, Unlicense, CC0-1.0, Unicode-3.0 and Unicode-DFS-2016 are permissive with no condition beyond a notice; Apache-2.0 (also WITH LLVM-exception) is compatible with the GPL 3 (not with the GPL 2 only); CDLA-Permissive-2.0 (webpki-roots, data) asks only that its text goes with the data (section 2.1), and puts no restriction on results (section 3.1). The MPL-2.0 of option-ext is compatible: MPL-2.0 section 3.3 allows a larger work under the GPL unless a file carries the notice \"Incompatible With Secondary Licenses\" (Exhibit B), and no file of option-ext 0.2.0 carries it (LICENSE.txt holds the Exhibit only as the template at the end of the licence text). The allow list fails each other licence, so a new licence comes to a person, who checks this too."
   ],
   "allowed": [
     "(MIT OR Apache-2.0) AND Unicode-3.0",
@@ -35,10 +37,32 @@
     "Zlib",
     "Zlib OR Apache-2.0 OR MIT"
   ],
-  "waitForOwner": [
+  "waitForOwner": [],
+  "allowedFor": [
     {
+      "kind": "crate",
+      "name": "option-ext",
       "expression": "MPL-2.0",
-      "packages": "option-ext 0.2.0 (a crate in the program on each target: tauri -> dirs -> dirs-sys -> option-ext)"
+      "decision": "owner decision of 2026-12-30",
+      "reason": "option-ext 0.2.0 is a crate in the program on each target (tauri -> dirs -> dirs-sys -> option-ext). The MPL-2.0 asks that the source of its files is available: the notices give the Source line of each MPL-2.0 crate (its repository and its page of the exact version on crates.io)."
     }
+  ],
+  "gpl3Compatible": [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "LLVM-exception",
+    "MIT",
+    "MIT-0",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Unlicense",
+    "Zlib"
   ]
 }

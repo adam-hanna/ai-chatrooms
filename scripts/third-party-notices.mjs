@@ -41,6 +41,21 @@
 // script, unless an entry of scripts/notices/accept.json (with its review)
 // names the text and its licence.
 //
+// The files with a licence name at the top of a package are checked too
+// (#607): a text whose licence the package data does not name, a text with no
+// licence that the script knows, and a text that is longer than the known
+// texts of its licences stop the script, unless an entry of accept.json names
+// the text. The entry must name each licence that the script finds in the
+// text; a licence of the entry that the package data does not name must be on
+// the allow list by itself. An entry can name the licences that the text only
+// mentions (`mentions`), and can mark a text that covers no code of the
+// program (`notInProgram`; each run prints it as a warning). The texts of the
+// repository (scripts/notices/vendored.json, the standard texts) are not
+// checked here: they have their review in the repository.
+//
+// The notices of the system libraries in the AppImage are in
+// scripts/appimage-notices.mjs.
+//
 // The walk and the file have bounds (LIMITS): over a bound the script fails.
 //
 // The script fails, and writes no file, when a package has no licence
@@ -282,6 +297,20 @@ const KNOWN_TEXTS = [
   ["OSL", /open software licen[cs]e|\bosl[- ]?v?[0-9]/],
   ["CC-BY-SA", /attribution[- ]share ?alike|\bcc[- ]by[- ]sa\b/],
   ["AFL", /academic free licen[cs]e|\bafl[- ]?v?[0-9]/],
+  ["APSL", /apple public source licen[cs]e|\bapsl\b/],
+  ["BSL-1.0", /boost software license - version 1\.0/],
+  ["CC0-1.0", /cc0 1\.0 universal/],
+  ["Unlicense", /this is free and unencumbered software released into the public domain/],
+  ["CDLA-Permissive-2.0", /community data license agreement - permissive - version 2\.0/],
+];
+
+// The sentences of known texts that name a GNU licence as a part of their own
+// terms: the LLVM exception to the Apache licence (the GPLv2 of a combined
+// work), and the "Secondary License" of the MPL-2.0.
+const KNOWN_MENTIONS = [
+  /software that is licensed under the gplv2 \("combined software"\)/g,
+  /conflicts with the conditions of the gplv2/g,
+  /"secondary license" means either the gnu general public license, version 2\.0, the gnu lesser general public license, version 2\.1, the gnu affero general public license, version 3\.0, or any later versions of those licenses\./g,
 ];
 
 // The longest text of each licence that the script finds by its marks, in
@@ -298,6 +327,12 @@ const KNOWN_LENGTH = {
   "Unicode-3.0": 1_900,
   "Unicode-DFS-2016": 3_100,
   "MPL-2.0": 17_000,
+  "0BSD": 700,
+  "MIT-0": 1_000,
+  "BSL-1.0": 1_400,
+  "CC0-1.0": 7_200,
+  Unlicense: 1_300,
+  "CDLA-Permissive-2.0": 3_200,
 };
 const EXTRA_LENGTH = 2_000;
 
@@ -312,15 +347,43 @@ export function classifyText(text) {
     const expression = normalizeExpression(match[1].replace(/\s*(\*\/|-->|#).*$/, ""));
     ids.push(...licenceIds(expression));
   }
-  const flat = text.toLowerCase().replace(/\s+/g, " ");
-  ids.push(...KNOWN_TEXTS.filter(([, mark]) => mark.test(flat)).map(([id]) => id));
+  // An SPDX document (LICENSE.spdx) names the licence of its package. Its
+  // DataLicense is the licence of the document itself, not of the code.
+  for (const match of text.matchAll(/^PackageLicense(Declared|Concluded):\s*(.+)$/gm)) {
+    ids.push(...licenceIds(normalizeExpression(match[2])));
+  }
+  // A text that is only an SPDX expression, for example "MIT OR Apache-2.0".
+  const bare = text.trim();
+  if (/^[A-Za-z0-9.+-]+( (AND|OR|WITH) [A-Za-z0-9.+-]+)*$/.test(bare) && bare.length < 200) {
+    if (/[0-9]|\b(MIT|ISC|Zlib|Unlicense)\b/.test(bare)) ids.push(...licenceIds(bare));
+  }
+  let flat = text
+    .replace(/^[ \t]*(\/\/+|#+|\*+|\/\*+|;+)[ \t]?/gm, "")
+    .toLowerCase()
+    .replace(/\s+/g, " ");
+  // Known texts that name a GNU licence only to describe their own terms.
+  for (const mention of KNOWN_MENTIONS) flat = flat.replace(mention, " ");
+  const marked = KNOWN_TEXTS.filter(([, mark]) => mark.test(flat)).map(([id]) => id);
   if (
-    !ids.includes("BSD-3-Clause") &&
+    !marked.includes("BSD-3-Clause") &&
     /redistribution and use in source and binary forms/.test(flat)
   ) {
-    ids.push("BSD-2-Clause");
+    marked.push("BSD-2-Clause");
   }
-  return [...new Set(ids)];
+  // The Unicode licences hold the MIT sentence of the grant.
+  if (marked.includes("Unicode-3.0") || marked.includes("Unicode-DFS-2016")) {
+    const index = marked.indexOf("MIT");
+    if (index >= 0) marked.splice(index, 1);
+  }
+  // The texts with no condition of notice: 0BSD (the ISC text without it) and
+  // MIT-0 (the MIT text without it).
+  const swap = (from, to, condition) => {
+    const index = marked.indexOf(from);
+    if (index >= 0 && !condition.test(flat)) marked[index] = to;
+  };
+  swap("ISC", "0BSD", /provided that the above copyright notice and this permission notice appear/);
+  swap("MIT", "MIT-0", /the above copyright notice and this permission notice shall be included/);
+  return [...new Set([...ids, ...marked])];
 }
 
 /**
@@ -580,6 +643,12 @@ export function checkPackages(packages, allow, standardTexts, options = {}) {
   const { skip = [], accept = [], cache = new Map(), limits = LIMITS } = options;
   const allowed = new Set(allow.allowed);
   const waitFor = new Set((allow.waitForOwner ?? []).map((entry) => entry.expression));
+  // A licence that the owner allowed for one package by name: another
+  // package with the same licence is still not on the list.
+  const allowedFor = (pkg, expression) =>
+    (allow.allowedFor ?? []).some(
+      (each) => each.kind === pkg.kind && each.name === pkg.name && each.expression === expression,
+    );
   const problems = [];
   const waiting = [];
   const used = new Set();
@@ -595,7 +664,9 @@ export function checkPackages(packages, allow, standardTexts, options = {}) {
       return entry;
     }
     used.add(expression);
-    if (waitFor.has(expression)) {
+    if (allowedFor(pkg, expression)) {
+      used.add(`${pkg.kind} ${pkg.name}: ${expression}`);
+    } else if (waitFor.has(expression)) {
       waiting.push(`${label}: ${expression}`);
     } else if (!allowed.has(expression)) {
       problems.push(
@@ -617,14 +688,44 @@ export function checkPackages(packages, allow, standardTexts, options = {}) {
       files = cache.get(key);
     }
     const named = new Set(licenceIds(expression));
-    for (const file of files.filter((each) => each.nested)) {
-      entry.nestedFiles.push({ path: file.name, text: file.text });
-      const found = classifyText(file.text);
-      const ids = [...found];
+    // A family ID (GPL) counts as named by a licence of the family (GPL-3.0-only).
+    const isNamed = (id) => named.has(id) || [...named].some((each) => each.startsWith(`${id}-`));
+    // The texts of the repository (the notices of copied code, the standard
+    // texts) have their review in the repository; the texts of a package are
+    // checked here.
+    const checked = pkg.files === undefined ? files : [];
+    for (const file of checked) {
+      if (file.nested) entry.nestedFiles.push({ path: file.name, text: file.text });
       const accepted = acceptedText(pkg, file.name, accept);
+      // `mentions`: the licences that the text names, but that do not apply to
+      // the code of the package (for example the licence of a C library that
+      // the bindings call).
+      const mentions = accepted?.mentions ?? [];
+      const found = classifyText(file.text).filter((id) => !mentions.includes(id));
+      let ids = [...found];
       if (accepted !== undefined) {
         usedAccepts.add(accepted);
-        ids.push(...licenceIds(normalizeExpression(accepted.licence)));
+        const reviewed = licenceIds(normalizeExpression(accepted.licence));
+        // The entry must name each licence that the script finds in the text.
+        // A family ID (for example APSL) counts as named by a licence of the
+        // family (APSL-2.0).
+        const hidden = found.filter(
+          (id) => !reviewed.some((each) => each === id || each.startsWith(`${id}-`)),
+        );
+        if (hidden.length > 0) {
+          problems.push(
+            `${label}: the text ${file.name} has the licence ${hidden.join(", ")}, which its entry of scripts/notices/accept.json does not name`,
+          );
+        }
+        if (accepted.notInProgram === true) {
+          // The text covers no code of the program: its licence is not checked
+          // against the allow list, but each run names it.
+          notes.push(
+            `${label}: the text ${file.name} has the licence ${accepted.licence}, which covers no code of the program (scripts/notices/accept.json): ${accepted.reason}`,
+          );
+          continue;
+        }
+        ids = reviewed;
       } else if (found.length === 0) {
         problems.push(
           `${label}: the script does not know the licence of the text ${file.name}. Review the text, and add an entry to scripts/notices/accept.json`,
@@ -635,9 +736,21 @@ export function checkPackages(packages, allow, standardTexts, options = {}) {
         );
       }
       for (const id of new Set(ids)) {
-        if (named.has(id)) continue;
+        if (isNamed(id)) continue;
+        if (!file.nested && accepted === undefined) {
+          // A file of the package itself must fit the licence of its package
+          // data, unless a reviewed entry names the other licence. That
+          // licence must then be on the allow list by itself, as in a
+          // subfolder.
+          problems.push(
+            `${label}: the text ${file.name} has the licence ${id}, which the package data ("${expression}") does not name. Review the text, and add an entry to scripts/notices/accept.json`,
+          );
+          continue;
+        }
         used.add(id);
-        if (waitFor.has(id)) {
+        if (allowedFor(pkg, id)) {
+          used.add(`${pkg.kind} ${pkg.name}: ${id}`);
+        } else if (waitFor.has(id)) {
           waiting.push(`${label}: ${id} in ${file.name}`);
         } else if (!allowed.has(id)) {
           problems.push(
@@ -1001,6 +1114,13 @@ export function main(argv, env = process.env) {
     const listed = [...allow.allowed, ...(allow.waitForOwner ?? []).map((e) => e.expression)];
     for (const expression of listed.filter((e) => !used.has(e))) {
       warnings.push(`no package has the listed licence "${expression}": remove it from allow.json`);
+    }
+    for (const each of allow.allowedFor ?? []) {
+      if (!used.has(`${each.kind} ${each.name}: ${each.expression}`)) {
+        warnings.push(
+          `no ${each.kind} ${each.name} has the licence "${each.expression}": remove its allowedFor entry from allow.json`,
+        );
+      }
     }
     for (const rule of skip.filter((r) => !usedRules.has(r))) {
       warnings.push(
