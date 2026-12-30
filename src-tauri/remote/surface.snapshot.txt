@@ -212,23 +212,29 @@ oldestProtocol 1
 protocol 1
 wire.alpn.pair aichatrooms/pair/1
 wire.alpn.remote aichatrooms/remote/1
-wire.close.badFrame 6 tries_again=false
-wire.close.notPaired 1 tries_again=false
-wire.close.remoteOff 3 tries_again=false
-wire.close.replaced 4 tries_again=false
-wire.close.stopping 5 tries_again=true
+wire.close.code.1 notPaired tries_again=false
+wire.close.code.2 version tries_again=false
+wire.close.code.3 remoteOff tries_again=false
+wire.close.code.4 replaced tries_again=false
+wire.close.code.5 stopping tries_again=true
+wire.close.code.6 badFrame tries_again=false
 wire.close.stoppingForUpdate update
-wire.close.version 2 tries_again=false
 wire.confirm.removePhone remove_phone
 wire.confirm.turnOff turn_off_remote_access
 wire.frame.Call.full {"args":{"roomId":"r"},"command":"post_message","confirmation":{"argsHash":"7605dae84096c06c095e204f6937c7dccc68deeaa0a4926c98192ba126546843","command":"post_message","requestId":"0123456789abcdef0123456789abcdef"},"requestId":"0123456789abcdef0123456789abcdef"}
 wire.frame.Call.read {"args":{},"command":"list_rooms"}
+wire.frame.Call.unknownCommand {"args":{},"command":"zz_unknown_command"}
 wire.frame.ComputerVersion {"appVersion":"0.2.0","oldestProtocol":1,"protocol":1}
+wire.frame.ComputerVersion.max {"appVersion":"0.2.0","oldestProtocol":4294967295,"protocol":4294967295}
 wire.frame.FromComputer.unpaired {"type":"unpaired"}
 wire.frame.FromComputer.welcome {"appVersion":"0.2.0","bootId":"b","computerName":"Desk","protocol":1,"type":"welcome"}
+wire.frame.FromComputer.welcome.max {"appVersion":"0.2.0","bootId":"b","computerName":"Desk","protocol":4294967295,"type":"welcome"}
 wire.frame.FromPhone.ack {"seq":7,"type":"ack"}
+wire.frame.FromPhone.ack.max {"seq":18446744073709551615,"type":"ack"}
 wire.frame.FromPhone.hello {"appVersion":"0.2.0","protocol":1,"type":"hello"}
+wire.frame.FromPhone.hello.max {"appVersion":"0.2.0","protocol":4294967295,"type":"hello"}
 wire.frame.FromPhone.interest {"front":true,"room":"r","type":"interest"}
+wire.frame.FromPhone.interest.noRoom {"front":false,"room":null,"type":"interest"}
 wire.frame.FromPhone.removePhone {"confirmation":{"argsHash":"e8213ac92158fd7cd8b8ac76454d42d50fb83acd52b4fdff156bdc84c60a2a5d","command":"remove_phone","requestId":"0123456789abcdef0123456789abcdef"},"phone":"22222222","type":"removePhone"}
 wire.frame.FromPhone.turnOff {"confirmation":{"argsHash":"44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a","command":"turn_off_remote_access","requestId":"0123456789abcdef0123456789abcdef"},"type":"turnOff"}
 wire.frame.FromPhone.unpair {"type":"unpair"}
@@ -237,16 +243,24 @@ wire.frame.PairFromComputer.declined {"type":"declined"}
 wire.frame.PairFromComputer.paired {"computerName":"Desk","type":"paired"}
 wire.frame.PairFromComputer.refused {"reason":{"kind":"wrongCode"},"type":"refused"}
 wire.frame.PairFromPhone.hello {"appVersion":"0.2.0","deviceKey":"2222222222222222222222222222222222222222222222222222222222222222","phoneName":"Phone","protocol":1,"secret":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f","type":"hello"}
+wire.frame.PairFromPhone.hello.max {"appVersion":"0.2.0","deviceKey":"2222222222222222222222222222222222222222222222222222222222222222","phoneName":"Phone","protocol":4294967295,"secret":"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f","type":"hello"}
 wire.frame.PairRefusal.badDeviceKey {"kind":"badDeviceKey"}
 wire.frame.PairRefusal.codeUsed {"kind":"codeUsed"}
 wire.frame.PairRefusal.noCode {"kind":"noCode"}
 wire.frame.PairRefusal.tooManyPhones {"kind":"tooManyPhones"}
 wire.frame.PairRefusal.version {"kind":"version","side":"phone"}
+wire.frame.PairRefusal.version.computer {"kind":"version","side":"computer"}
 wire.frame.PairRefusal.wrongCode {"kind":"wrongCode"}
 wire.frame.Push.event {"name":"room://changed","payload":{"id":"r"},"seq":1,"type":"event"}
+wire.frame.Push.event.max {"name":"room://changed","payload":{"id":"r"},"seq":18446744073709551615,"type":"event"}
+wire.frame.Push.event.unknownName {"name":"zz://unknown","payload":{"id":"r"},"seq":1,"type":"event"}
 wire.frame.Push.notice {"count":1,"kind":"approval","memberName":"Agent","roomName":"Room","seq":2,"type":"notice"}
+wire.frame.Push.notice.max {"count":4294967295,"kind":"approval","memberName":"Agent","roomName":"Room","seq":18446744073709551615,"type":"notice"}
+wire.frame.Push.notice.noMember {"count":1,"kind":"approval","memberName":null,"roomName":"Room","seq":2,"type":"notice"}
+wire.frame.Push.notice.unknownKind {"count":1,"kind":"zz_unknown_kind","memberName":"Agent","roomName":"Room","seq":2,"type":"notice"}
 wire.frame.Reply.done {"type":"done","value":{"ok":true}}
 wire.frame.Reply.failed {"kind":"invalid","message":"m","type":"failed"}
+wire.frame.Reply.failed.unknownKind {"kind":"zz_unknown_kind","message":"m","type":"failed"}
 wire.hash.argsHash f3827ad7a9f4f3dd18d55f050458842360534516b7968ae1fe9338a8f777c8e7
 wire.hash.canonicalJson {"a":{"c":1.5,"d":true},"b":[1,"x",null]}
 wire.limit.callArgsMax 4194304
@@ -262,6 +276,31 @@ wire.limit.pushFrameMax 1114112
 wire.limit.replyFrameMax 8454144
 wire.limit.replyValueMax 8388608
 wire.limit.requestIdMax 64
+wire.nullable.Call args,confirmation,requestId
+wire.nullable.ComputerVersion -
+wire.nullable.FromComputer.unpaired -
+wire.nullable.FromComputer.welcome -
+wire.nullable.FromPhone.ack -
+wire.nullable.FromPhone.hello -
+wire.nullable.FromPhone.interest room
+wire.nullable.FromPhone.removePhone -
+wire.nullable.FromPhone.turnOff -
+wire.nullable.FromPhone.unpair -
+wire.nullable.PairFromComputer.challenge -
+wire.nullable.PairFromComputer.declined -
+wire.nullable.PairFromComputer.paired -
+wire.nullable.PairFromComputer.refused -
+wire.nullable.PairFromPhone.hello -
+wire.nullable.PairRefusal.badDeviceKey -
+wire.nullable.PairRefusal.codeUsed -
+wire.nullable.PairRefusal.noCode -
+wire.nullable.PairRefusal.tooManyPhones -
+wire.nullable.PairRefusal.version -
+wire.nullable.PairRefusal.wrongCode -
+wire.nullable.Push.event payload
+wire.nullable.Push.notice memberName
+wire.nullable.Reply.done value
+wire.nullable.Reply.failed -
 wire.pair.codeDomain aichatrooms-pair-code/1
 wire.pair.codeLife 300
 wire.pair.keyBytes 32
@@ -277,8 +316,17 @@ wire.pair.secretBytes 32
 wire.pair.shortKey 22222222
 wire.pair.sixDigits 496667
 wire.pair.text aichatrooms-pair:1?id=1111111111111111111111111111111111111111111111111111111111111111&s=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f&r=https%3A%2F%2Frelay.example&n=Desk
+wire.pair.text.bare aichatrooms-pair:1?id=1111111111111111111111111111111111111111111111111111111111111111&s=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
 wire.pair.textVersion 1
 wire.pair.unconfirmedLife 600
+wire.requestId.dot false
+wire.requestId.empty false
+wire.requestId.longest true
+wire.requestId.nonAscii false
+wire.requestId.signs true
+wire.requestId.slash false
+wire.requestId.space false
+wire.requestId.tooLong false
 wire.text.answerTooLarge The answer is too large for the phone.
 wire.text.desktopOnly This action works only at the computer.
 wire.text.needsNewerComputer The computer needs a newer version of the app.
@@ -290,3 +338,82 @@ wire.time.keepAlive 5
 wire.time.readWithNoAnswer 60
 wire.time.retryFirst 1
 wire.time.retryMax 30
+wire.variants.CloseCode badFrame,notPaired,remoteOff,replaced,stopping,version
+wire.variants.FromComputer unpaired,welcome
+wire.variants.FromPhone ack,hello,interest,removePhone,turnOff,unpair
+wire.variants.PairFromComputer challenge,declined,paired,refused
+wire.variants.PairFromPhone hello
+wire.variants.PairRefusal badDeviceKey,codeUsed,noCode,tooManyPhones,version,wrongCode
+wire.variants.Push event,notice
+wire.variants.Reply done,failed
+wire.variants.UpdateSide computer,phone
+wire.version.appVersionSide.build none
+wire.version.appVersionSide.computerOlder "computer"
+wire.version.appVersionSide.fourParts error
+wire.version.appVersionSide.majorDiffers "phone"
+wire.version.appVersionSide.phoneOlder "phone"
+wire.version.appVersionSide.preRelease none
+wire.version.appVersionSide.samePatchDiffers none
+wire.version.appVersionSide.twoParts error
+wire.version.protocolInUse.aboveNewest "computer"
+wire.version.protocolInUse.belowOldest "phone"
+wire.version.protocolInUse.newest ok 1
+wire.version.protocolInUse.oldest ok 1
+wire.version.sideFor.1 "phone"
+wire.version.sideFor.2 none
+wire.version.sideFor.4 none
+wire.version.sideFor.5 "computer"
+wire.when.add_member.empty proof
+wire.when.add_member.risky proof
+wire.when.add_member.riskyOther proof
+wire.when.add_member.riskyThird proof
+wire.when.add_member.safe none
+wire.when.add_member.safeOther none
+wire.when.answer_approval.empty proof
+wire.when.answer_approval.risky proof
+wire.when.answer_approval.riskyOther proof
+wire.when.answer_approval.riskyThird proof
+wire.when.answer_approval.safe none
+wire.when.answer_approval.safeOther none
+wire.when.create_room.empty proof
+wire.when.create_room.risky proof
+wire.when.create_room.riskyOther proof
+wire.when.create_room.riskyThird proof
+wire.when.create_room.safe none
+wire.when.create_room.safeOther none
+wire.when.edit_member.empty proof
+wire.when.edit_member.risky proof
+wire.when.edit_member.riskyOther proof
+wire.when.edit_member.riskyThird proof
+wire.when.edit_member.safe none
+wire.when.edit_member.safeOther none
+wire.when.set_agent_defaults.empty proof
+wire.when.set_agent_defaults.risky proof
+wire.when.set_agent_defaults.riskyOther proof
+wire.when.set_agent_defaults.riskyThird proof
+wire.when.set_agent_defaults.safe none
+wire.when.set_agent_defaults.safeOther none
+wire.when.set_api_key_fallback.empty proof
+wire.when.set_api_key_fallback.risky proof
+wire.when.set_api_key_fallback.riskyOther proof
+wire.when.set_api_key_fallback.riskyThird proof
+wire.when.set_api_key_fallback.safe none
+wire.when.set_api_key_fallback.safeOther none
+wire.when.set_provider_settings.empty proof
+wire.when.set_provider_settings.risky proof
+wire.when.set_provider_settings.riskyOther proof
+wire.when.set_provider_settings.riskyThird proof
+wire.when.set_provider_settings.safe none
+wire.when.set_provider_settings.safeOther none
+wire.when.set_repo_trust.empty proof
+wire.when.set_repo_trust.risky proof
+wire.when.set_repo_trust.riskyOther proof
+wire.when.set_repo_trust.riskyThird proof
+wire.when.set_repo_trust.safe none
+wire.when.set_repo_trust.safeOther none
+wire.when.set_room_full_auto.empty proof
+wire.when.set_room_full_auto.risky proof
+wire.when.set_room_full_auto.riskyOther proof
+wire.when.set_room_full_auto.riskyThird proof
+wire.when.set_room_full_auto.safe none
+wire.when.set_room_full_auto.safeOther none

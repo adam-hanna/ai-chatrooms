@@ -229,7 +229,13 @@ pub const RETRY_MAX: Duration = Duration::from_secs(30);
 /// The application close code of a connection on [`REMOTE_ALPN`]. A stable
 /// number on the wire: an older phone reads the code of a newer computer.
 /// Never renumber.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+///
+/// The wire carries only [`CloseCode::code`]. The serde names exist for the
+/// snapshot of section 7.5: `sample.rs` reads the list of the variants from
+/// serde, so a new variant changes the snapshot also when nobody adds it to
+/// [`CloseCode::ALL`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum CloseCode {
     /// The computer does not have this phone in its list, or removed it.
     NotPaired,
