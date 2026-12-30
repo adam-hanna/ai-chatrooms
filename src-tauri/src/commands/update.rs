@@ -1,202 +1,207 @@
 //! Commands of the in-app updater (`docs/design-updater.md`, section 4.2).
 //!
-//! Issue U1 gives each command of section 4.2. Two of them are real:
-//! `get_update_status` (the build is not configured while `tauri.conf.json`
-//! has no `plugins.updater`, section 3) and `set_update_settings` (the key
-//! `settings.updates`, section 5.2). Each other command returns
-//! "not implemented" (`internal`) until issue U5 builds the update service.
-//! `delete_database_copies` is in `data.rs` (issue U2).
+//! Each command calls the update service (`update::UpdateService`, issue
+//! U5), which is Tauri state of its own next to `CoreState`. Only
+//! `set_update_settings` waits for the core. `skip_update` also writes the
+//! key `settings.updates`, but only to a core that runs now. The others read
+//! or change the memory of the service. `delete_database_copies` is in `data.rs` (issue U2).
 //!
-//! No command sends a request, and no command takes a URL, a path or a
-//! version to install from the UI. No bus tool reaches these commands. Each
-//! command is desktop only (`docs/design-phone.md`, sections 5.1 to 5.3).
+//! No command sends a request itself, and no command takes a URL, a path or
+//! a version to install from the UI. No bus tool reaches these commands.
+//! Each command is desktop only (`docs/design-phone.md`, sections 5.1 to
+//! 5.3).
 
-use tauri::{AppHandle, Runtime, State};
+use std::sync::Arc;
 
-use super::support::{ready, store_error};
+use tauri::State;
+
+use super::support::ready;
 use crate::error::{CommandError, ErrorKind};
-use crate::events;
-use crate::model::{ConfirmWhen, UpdateSettings, UpdateStatus};
-use crate::state::{Core, CoreState};
-use crate::update::UPDATER_CONFIG_KEY;
+use crate::model::{ConfirmWhen, UpdateStatus};
+use crate::state::CoreState;
+use crate::update::{OpenUrl, ServiceError, UpdateCore, UpdateService};
 
-/// The error of a command that a later issue builds.
-fn not_implemented(command: &'static str) -> CommandError {
-    tracing::debug!(command, "the command is not implemented yet");
-    CommandError::new(ErrorKind::Internal, format!("not implemented: {command}"))
+/// [`OpenUrl`] with the Rust side of the opener plugin. The webview gets no
+/// opener permission. Tests use a stand-in that opens nothing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OpenerUrl;
+
+impl OpenUrl for OpenerUrl {
+    fn open(&self, url: &str) -> Result<(), String> {
+        tauri_plugin_opener::open_url(url, None::<&str>).map_err(|error| error.to_string())
+    }
 }
 
-/// `true` when `tauri.conf.json` of this build has `plugins.updater`, with
-/// the public key of the owner (section 3).
-fn configured<R: Runtime>(app: &AppHandle<R>) -> bool {
-    app.config().plugins.0.contains_key(UPDATER_CONFIG_KEY)
+/// The error of a refusal of the service.
+fn service_error(command: &'static str, error: ServiceError) -> CommandError {
+    match error {
+        ServiceError::Unavailable(text) => {
+            tracing::debug!(command, %text, "refused");
+            CommandError::new(ErrorKind::Unavailable, text)
+        }
+        ServiceError::Invalid(text) => {
+            tracing::debug!(command, %text, "refused");
+            CommandError::new(ErrorKind::Invalid, text)
+        }
+        ServiceError::Internal(text) => {
+            tracing::warn!(command, %text, "failed");
+            CommandError::new(ErrorKind::Internal, text)
+        }
+    }
 }
 
-/// The state of the updater. It does not wait for the core.
+/// The state of the updater, from the memory of the service. It does not
+/// wait for the core, and it never fails.
 ///
 /// # Errors
 ///
-/// Returns no error now. The result type keeps the form of the other
-/// commands.
+/// Returns no error. The result type keeps the form of the other commands.
 #[tauri::command]
-pub async fn get_update_status<R: Runtime>(
-    app: AppHandle<R>,
-    core: State<'_, CoreState>,
+pub async fn get_update_status(
+    service: State<'_, UpdateService>,
 ) -> Result<UpdateStatus, CommandError> {
-    let version = app.package_info().version.to_string();
-    Ok(get_update_status_with(version, configured(&app), core.current().as_deref()).await)
-}
-
-/// The body of [`get_update_status`]. With no core (the core starts, or its
-/// start failed) and when the store read fails, `auto_check` is `false`: the
-/// app cannot read the switch, so it sends no request (section 5.2).
-pub async fn get_update_status_with(
-    current_version: String,
-    configured: bool,
-    core: Option<&Core>,
-) -> UpdateStatus {
-    const COMMAND: &str = "get_update_status";
-    tracing::debug!(command = COMMAND, "command");
-    let auto_check = match core {
-        Some(core) => match core.store().update_settings().await {
-            Ok(settings) => settings.auto_check,
-            Err(error) => {
-                tracing::warn!(command = COMMAND, %error, "cannot read the update settings");
-                UpdateSettings::OFF.auto_check
-            }
-        },
-        None => UpdateSettings::OFF.auto_check,
-    };
-    UpdateStatus::idle(current_version, configured, auto_check)
+    tracing::debug!(command = "get_update_status", "command");
+    Ok(service.status())
 }
 
 /// The switch "Check for updates" (section 5.2). It keeps the skipped
-/// version, and sends `update://changed` with the new state.
+/// version. The service sends `update://changed` with its state.
 ///
 /// # Errors
 ///
 /// Returns a [`CommandError`].
 #[tauri::command]
-pub async fn set_update_settings<R: Runtime>(
-    app: AppHandle<R>,
+pub async fn set_update_settings(
     core: State<'_, CoreState>,
+    service: State<'_, UpdateService>,
     auto_check: bool,
 ) -> Result<(), CommandError> {
     const COMMAND: &str = "set_update_settings";
-    let version = app.package_info().version.to_string();
-    let status = set_update_settings_with(
-        &*ready(&core, COMMAND).await?,
-        version,
-        configured(&app),
-        auto_check,
-    )
-    .await?;
-    if let Err(error) = events::emit_update_changed(&app, &status) {
-        tracing::warn!(command = COMMAND, %error, "cannot send update://changed");
-    }
-    Ok(())
+    tracing::debug!(command = COMMAND, auto_check, "command");
+    let core = ready(&core, COMMAND).await?;
+    service
+        .set_auto_check(core as Arc<dyn UpdateCore>, auto_check)
+        .await
+        .map_err(|error| service_error(COMMAND, error))
 }
 
-/// The body of [`set_update_settings`]. Returns the new state.
+/// A check now. Refused with `unavailable` when the switch is off, the
+/// build is not configured or the core has not started.
 ///
 /// # Errors
 ///
 /// Returns a [`CommandError`].
-pub async fn set_update_settings_with(
-    core: &Core,
-    current_version: String,
-    configured: bool,
-    auto_check: bool,
-) -> Result<UpdateStatus, CommandError> {
-    const COMMAND: &str = "set_update_settings";
-    tracing::debug!(command = COMMAND, auto_check, "command");
-    let store = core.store();
-    let settings = UpdateSettings {
-        auto_check,
-        ..store
-            .update_settings()
-            .await
-            .map_err(|error| store_error(COMMAND, error))?
-    };
-    store
-        .set_update_settings(&settings)
+#[tauri::command]
+pub async fn check_for_update(service: State<'_, UpdateService>) -> Result<(), CommandError> {
+    const COMMAND: &str = "check_for_update";
+    tracing::debug!(command = COMMAND, "command");
+    service
+        .check_now()
         .await
-        .map_err(|error| store_error(COMMAND, error))?;
-    Ok(UpdateStatus::idle(current_version, configured, auto_check))
+        .map_err(|error| service_error(COMMAND, error))
 }
 
-/// A check now. Refused when the switch is off or the build is not
-/// configured. Issue U5 builds it.
+/// Starts the download of the offer. Refused when the action is `OpenPage`
+/// or another step runs.
 ///
 /// # Errors
 ///
-/// Until issue U5: "not implemented" (`internal`).
+/// Returns a [`CommandError`].
 #[tauri::command]
-pub async fn check_for_update() -> Result<(), CommandError> {
-    Err(not_implemented("check_for_update"))
-}
-
-/// Starts the download of the offer. Issue U5 builds it.
-///
-/// # Errors
-///
-/// Until issue U5: "not implemented" (`internal`).
-#[tauri::command]
-pub async fn start_update() -> Result<(), CommandError> {
-    Err(not_implemented("start_update"))
+pub async fn start_update(service: State<'_, UpdateService>) -> Result<(), CommandError> {
+    const COMMAND: &str = "start_update";
+    tracing::debug!(command = COMMAND, "command");
+    service
+        .start_update()
+        .await
+        .map_err(|error| service_error(COMMAND, error))
 }
 
 /// The answer to the question after the download: restart now, or when no
-/// agent works. Issue U5 builds it.
+/// agent works. Only in `Confirm` or `Waiting`.
 ///
 /// # Errors
 ///
-/// Until issue U5: "not implemented" (`internal`).
+/// Returns a [`CommandError`].
 #[tauri::command]
-pub async fn confirm_update(when: ConfirmWhen) -> Result<(), CommandError> {
-    let _ = when;
-    Err(not_implemented("confirm_update"))
+pub async fn confirm_update(
+    service: State<'_, UpdateService>,
+    when: ConfirmWhen,
+) -> Result<(), CommandError> {
+    const COMMAND: &str = "confirm_update";
+    tracing::debug!(command = COMMAND, ?when, "command");
+    service
+        .confirm(when)
+        .await
+        .map_err(|error| service_error(COMMAND, error))
 }
 
 /// Back to `Idle` from `Downloading`, `Confirm` or `Waiting`. The offer
-/// stays. Issue U5 builds it.
+/// stays.
 ///
 /// # Errors
 ///
-/// Until issue U5: "not implemented" (`internal`).
+/// Returns a [`CommandError`].
 #[tauri::command]
-pub async fn cancel_update() -> Result<(), CommandError> {
-    Err(not_implemented("cancel_update"))
+pub async fn cancel_update(service: State<'_, UpdateService>) -> Result<(), CommandError> {
+    const COMMAND: &str = "cancel_update";
+    tracing::debug!(command = COMMAND, "command");
+    service
+        .cancel()
+        .await
+        .map_err(|error| service_error(COMMAND, error))
 }
 
-/// Hides the notice for this version. Issue U5 builds it.
+/// Hides the notice of the version of the offer. Each other version is
+/// refused. It does not wait for the core (section 4.2): an offer exists
+/// only after the start of the core.
 ///
 /// # Errors
 ///
-/// Until issue U5: "not implemented" (`internal`).
+/// Returns a [`CommandError`]: `unavailable` while no core runs.
 #[tauri::command]
-pub async fn skip_update(version: String) -> Result<(), CommandError> {
-    let _ = version;
-    Err(not_implemented("skip_update"))
+pub async fn skip_update(
+    core: State<'_, CoreState>,
+    service: State<'_, UpdateService>,
+    version: String,
+) -> Result<(), CommandError> {
+    const COMMAND: &str = "skip_update";
+    tracing::debug!(command = COMMAND, %version, "command");
+    let core = core.current().ok_or_else(|| {
+        service_error(
+            COMMAND,
+            ServiceError::Unavailable(crate::update::STARTING_TEXT.to_owned()),
+        )
+    })?;
+    service
+        .skip(core as Arc<dyn UpdateCore>, version)
+        .await
+        .map_err(|error| service_error(COMMAND, error))
 }
 
-/// Removes `last_install` and `error`. Issue U5 builds it.
+/// Removes `last_install` and `error`.
 ///
 /// # Errors
 ///
-/// Until issue U5: "not implemented" (`internal`).
+/// Returns no error.
 #[tauri::command]
-pub async fn dismiss_update_result() -> Result<(), CommandError> {
-    Err(not_implemented("dismiss_update_result"))
+pub async fn dismiss_update_result(service: State<'_, UpdateService>) -> Result<(), CommandError> {
+    tracing::debug!(command = "dismiss_update_result", "command");
+    service.dismiss();
+    Ok(())
 }
 
-/// Opens the constant release page with the opener plugin. Issue U5 builds
-/// it.
+/// Opens the constant release page with the opener plugin.
 ///
 /// # Errors
 ///
-/// Until issue U5: "not implemented" (`internal`).
+/// Returns a [`CommandError`] when the opener fails.
 #[tauri::command]
-pub async fn open_release_page() -> Result<(), CommandError> {
-    Err(not_implemented("open_release_page"))
+pub async fn open_release_page(service: State<'_, UpdateService>) -> Result<(), CommandError> {
+    const COMMAND: &str = "open_release_page";
+    tracing::debug!(command = COMMAND, "command");
+    service
+        .open_release_page()
+        .await
+        .map_err(|error| service_error(COMMAND, error))
 }

@@ -4,4 +4,4 @@ import type { WorkingMember } from "./WorkingMember";
 /**
  * The step of the updater (section 7).
  */
-export type UpdatePhase = { "kind": "idle" } | { "kind": "checking" } | { "kind": "downloading", done: number, total: number | null, } | { "kind": "confirm", working: Array<WorkingMember>, } | { "kind": "waiting", working: Array<WorkingMember>, } | { "kind": "installing" } | { "kind": "broken", text: string, };
+export type UpdatePhase = { "kind": "idle" } | { "kind": "checking" } | { "kind": "downloading", done: number, total: number | null, } | { "kind": "confirm", working: Array<WorkingMember>, } | { "kind": "waiting", working: Array<WorkingMember>, } | { "kind": "installing" } | { "kind": "broken", text: string, previousApp: string | null, };
