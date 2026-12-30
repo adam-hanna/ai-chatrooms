@@ -429,6 +429,7 @@ mod tests {
             let link = Arc::new(Link::default());
             let (hub, task) = start(&store, &link);
             let spec = NewRoom {
+                full_auto: false,
                 name: "billing".to_owned(),
                 brief: "the first brief".to_owned(),
                 repo_path: dir.path().to_str().unwrap().to_owned(),

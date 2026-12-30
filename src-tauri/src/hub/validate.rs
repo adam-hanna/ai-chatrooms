@@ -1830,6 +1830,7 @@ pub(super) mod fixtures {
     /// A running room whose last `seq` is `last_seq`.
     pub fn room(last_seq: Seq) -> Room {
         Room {
+            full_auto: false,
             id: RoomId::from(ROOM),
             name: "billing".into(),
             brief: String::new(),
@@ -2562,6 +2563,7 @@ mod tests {
 
     fn spec(dir: &Path, names: &[&str]) -> NewRoom {
         NewRoom {
+            full_auto: false,
             name: "billing".into(),
             brief: "Refactor billing.".into(),
             repo_path: dir.to_string_lossy().into_owned(),
@@ -3642,6 +3644,7 @@ mod m2_tests {
 
     fn spec(dir: &Path, names: &[&str]) -> NewRoom {
         NewRoom {
+            full_auto: false,
             name: "billing".into(),
             brief: String::new(),
             repo_path: dir.to_string_lossy().into_owned(),
@@ -4238,6 +4241,7 @@ mod m4_tests {
 
     fn spec(brief: String, agent: NewAgent) -> NewRoom {
         NewRoom {
+            full_auto: false,
             name: "billing".into(),
             brief,
             repo_path: std::env::temp_dir().to_string_lossy().into_owned(),
@@ -4735,6 +4739,7 @@ mod m5_tests {
 
     fn spec(dir: &Path, names: &[&str], moderator: Option<NewModerator>) -> NewRoom {
         NewRoom {
+            full_auto: false,
             name: "billing".into(),
             brief: String::new(),
             repo_path: dir.to_string_lossy().into_owned(),

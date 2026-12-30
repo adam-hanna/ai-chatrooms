@@ -374,6 +374,7 @@ mod tests {
 
     fn room() -> Room {
         Room {
+            full_auto: false,
             id: RoomId::from("room-1"),
             name: "billing-refactor".to_owned(),
             brief: "Refactor the billing module.".to_owned(),

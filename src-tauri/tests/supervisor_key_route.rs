@@ -135,6 +135,7 @@ impl Harness {
     ) -> (RoomId, HashMap<String, MemberId>) {
         let names: Vec<String> = agents.iter().map(|agent| agent.name.clone()).collect();
         let spec = NewRoom {
+            full_auto: false,
             name: "key route".to_owned(),
             brief: "The brief.".to_owned(),
             repo_path: self.repo.to_string_lossy().into_owned(),
@@ -489,6 +490,7 @@ async fn a_stop_of_the_core_during_the_first_turn_gives_no_second_route_changed(
     );
     let core = h.start().await;
     let spec = NewRoom {
+        full_auto: false,
         name: "key route".to_owned(),
         brief: "The brief.".to_owned(),
         repo_path: h.repo.to_string_lossy().into_owned(),

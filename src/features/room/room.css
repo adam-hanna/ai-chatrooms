@@ -41,6 +41,13 @@
   overflow-y: auto;
 }
 
+/* #500: the room switch "Full auto for every agent", below the form. */
+.room-full-auto {
+  margin: var(--space-3) 0;
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--color-border);
+}
+
 /*
  * The switch "Chat" and "Agents" and the two views below it
  * (docs/design-agent-view.md, section 3.1). The views lie in one grid cell.

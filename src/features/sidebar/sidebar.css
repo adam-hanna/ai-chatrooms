@@ -57,6 +57,19 @@
   background: var(--color-surface-muted);
 }
 
+.sidebar-room-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+/* #500: the room switch "Full auto for every agent". It does not shrink. */
+.sidebar-full-auto {
+  flex: none;
+  font-size: 0.8rem;
+}
+
 .sidebar-room-name {
   font-weight: 600;
   overflow-wrap: anywhere;

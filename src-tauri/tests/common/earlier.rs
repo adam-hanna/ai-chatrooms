@@ -34,6 +34,7 @@ pub async fn earlier_room(writer: &mut HubWriter, spec: NewRoom, now: UnixMillis
         "a room of an earlier version has no moderator row of M5"
     );
     let room = Room {
+        full_auto: false,
         id: RoomId::new_v7(),
         name: spec.name,
         brief: spec.brief,

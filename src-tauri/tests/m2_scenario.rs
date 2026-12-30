@@ -493,6 +493,7 @@ async fn create_room(
     // M5: the marked agent moves to `moderator`. A room with no marked agent
     // gets the moderator of room B, on its own fake provider.
     let mut spec = NewRoom {
+        full_auto: false,
         name: name.to_owned(),
         brief: format!("The brief of {name}."),
         repo_path: repo.to_string_lossy().into_owned(),
