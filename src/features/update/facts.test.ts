@@ -1,0 +1,109 @@
+// The facts of the dialog "Update" (docs/design-updater.md, sections 7.6 and
+// 9.2): the state of remote access comes from the core (phone issue 2.2).
+
+import { act, renderHook } from "@testing-library/react";
+import { describe, expect, test, vi } from "vitest";
+import type { RemoteAccessView } from "../../bindings/RemoteAccessView";
+import type { RemoteState } from "../../bindings/RemoteState";
+import { CoreError } from "../../core/errors";
+import { deferred } from "../../state/testing";
+import { failOnConsoleErrors } from "../../state/testingDom";
+import { currentFacts, type RemoteSource, remoteOnOf, useRemoteOn } from "./facts";
+
+failOnConsoleErrors();
+
+function viewOf(state: RemoteState): RemoteAccessView {
+  return {
+    state,
+    startAtLogin: false,
+    stayAwake: "while_agents_work",
+    ownRelay: null,
+    phones: [],
+    pairing: null,
+  };
+}
+
+function fakeSource(first: RemoteState) {
+  let current = viewOf(first);
+  const listeners = new Set<() => void>();
+  const source = {
+    read: vi.fn(() => Promise.resolve(current)),
+    listen: vi.fn((changed: () => void) => {
+      listeners.add(changed);
+      return Promise.resolve(() => {
+        listeners.delete(changed);
+      });
+    }),
+  } satisfies RemoteSource;
+  return {
+    source,
+    listeners,
+    async emit(state: RemoteState) {
+      current = viewOf(state);
+      await act(async () => {
+        for (const listener of listeners) listener();
+      });
+    },
+  };
+}
+
+describe("remoteOnOf", () => {
+  test("on and starting count as on; off and failed do not", () => {
+    expect(remoteOnOf(viewOf({ kind: "on" }))).toBe(true);
+    expect(remoteOnOf(viewOf({ kind: "starting" }))).toBe(true);
+    expect(remoteOnOf(viewOf({ kind: "off" }))).toBe(false);
+    expect(remoteOnOf(viewOf({ kind: "failed", reason: { kind: "no_relay" } }))).toBe(false);
+    expect(remoteOnOf(null)).toBe(false);
+  });
+
+  test("currentFacts passes the state on", () => {
+    expect(currentFacts(null, "App", true).remoteOn).toBe(true);
+    expect(currentFacts(null, "App").remoteOn).toBe(false);
+  });
+});
+
+describe("useRemoteOn", () => {
+  test("reads the core, and follows remote://changed", async () => {
+    const fake = fakeSource({ kind: "on" });
+    const { result } = renderHook(() => useRemoteOn(true, fake.source));
+    await act(async () => undefined);
+    expect(result.current).toBe(true);
+    await fake.emit({ kind: "off" });
+    expect(result.current).toBe(false);
+    await fake.emit({ kind: "starting" });
+    expect(result.current).toBe(true);
+  });
+
+  test("a window that cannot run the command reads nothing and says off", async () => {
+    const fake = fakeSource({ kind: "on" });
+    const { result } = renderHook(() => useRemoteOn(false, fake.source));
+    await act(async () => undefined);
+    expect(result.current).toBe(false);
+    expect(fake.source.read).not.toHaveBeenCalled();
+  });
+
+  test("a failed read keeps the last value, and only the newest read counts", async () => {
+    const fake = fakeSource({ kind: "on" });
+    const { result } = renderHook(() => useRemoteOn(true, fake.source));
+    await act(async () => undefined);
+    fake.source.read.mockRejectedValueOnce(new CoreError("internal", "no answer"));
+    await fake.emit({ kind: "off" });
+    expect(result.current).toBe(true);
+    const late = deferred<RemoteAccessView>();
+    fake.source.read.mockImplementationOnce(() => late.promise);
+    await fake.emit({ kind: "off" });
+    await fake.emit({ kind: "off" });
+    expect(result.current).toBe(false);
+    await act(async () => late.resolve(viewOf({ kind: "on" })));
+    expect(result.current).toBe(false);
+  });
+
+  test("the end stops listening", async () => {
+    const fake = fakeSource({ kind: "off" });
+    const { unmount } = renderHook(() => useRemoteOn(true, fake.source));
+    await act(async () => undefined);
+    expect(fake.listeners.size).toBe(1);
+    unmount();
+    expect(fake.listeners.size).toBe(0);
+  });
+});

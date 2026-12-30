@@ -15,7 +15,7 @@ import { deferred } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { CHANGED_ELSEWHERE, USE_NEW_VALUES } from "../settings/ChangedLine";
 import type { RemoteApi } from "./api";
-import { keptView, RemoteAccessGroup } from "./RemoteAccessGroup";
+import { keptView, outcomeKind, RemoteAccessGroup } from "./RemoteAccessGroup";
 import {
   ADDRESS_TEXT,
   ASKING_TEXT,
@@ -24,9 +24,11 @@ import {
   OTHER_SYSTEM_TEXT,
   PAIRED_PHONE_TEXT,
   PASSWORD_TEXT,
-  PREVIEW_TEXT,
+  previewText,
   RELAY_TEXT,
+  SETTINGS_LATER_TEXT,
   STARTING_TEXT,
+  TURN_OFF_TEXT,
 } from "./remoteText";
 
 failOnConsoleErrors();
@@ -100,12 +102,31 @@ function fakeCore(initial: RemoteAccessView, system: UpdateSystem | Error = "mac
   };
 }
 
-async function show(core: ReturnType<typeof fakeCore>) {
+/** A clock that the test moves: `tick` runs the timer of the group. */
+function testClock() {
+  let time = NOW;
+  let tick: (() => void) | null = null;
+  return {
+    now: () => time,
+    every: (_ms: number, next: () => void) => {
+      tick = next;
+      return () => {
+        tick = null;
+      };
+    },
+    async move(ms: number) {
+      time += ms;
+      await settle(() => tick?.());
+    },
+  };
+}
+
+async function show(core: ReturnType<typeof fakeCore>, clock = testClock()) {
   const view = render(
     <RemoteAccessGroup
       api={core.api}
-      now={() => NOW}
-      every={() => () => undefined}
+      now={clock.now}
+      every={clock.every}
       formatTime={(at) => `time ${at}`}
     />,
   );
@@ -127,7 +148,7 @@ describe("each state of the switch", () => {
       RELAY_TEXT,
       ADDRESS_TEXT,
       LOST_PHONE_TEXT,
-      PREVIEW_TEXT,
+      previewText(null),
     ]) {
       expect(within(group()).getByText(text)).toBeTruthy();
     }
@@ -140,6 +161,10 @@ describe("each state of the switch", () => {
     ).toBeTruthy();
     expect(within(group()).queryByRole("checkbox", { name: "Start at login" })).toBeNull();
     expect(within(group()).queryByRole("button", { name: "Pair a phone" })).toBeNull();
+    // Off: the view holds default values, not the stored ones (design 9.1).
+    expect(within(group()).getByText(SETTINGS_LATER_TEXT)).toBeTruthy();
+    expect(within(group()).queryByLabelText("Keep the computer awake")).toBeNull();
+    expect(within(group()).queryByLabelText("Own relay")).toBeNull();
     await settle(() => fireEvent.click(toggle()));
     expect(core.api.setRemoteAccess).toHaveBeenCalledWith({ kind: "turn_on" });
   });
@@ -151,6 +176,64 @@ describe("each state of the switch", () => {
       `Starting… ${STARTING_TEXT}`,
     );
     expect(STARTING_TEXT).toBe("Your computer can ask for your permission to use the key.");
+    expect(within(group()).getByText(SETTINGS_LATER_TEXT)).toBeTruthy();
+  });
+
+  test("starting: the switch sends turn_off", async () => {
+    const core = fakeCore({ ...OFF, state: { kind: "starting" } });
+    const { toggle } = await show(core);
+    expect(toggle().getAttribute("aria-disabled")).toBe("false");
+    await settle(() => fireEvent.click(toggle()));
+    expect(core.api.setRemoteAccess).toHaveBeenCalledWith({ kind: "turn_off" });
+  });
+
+  test("a Turn off while a Turn on waits: Turn off goes at once, and the conflict of the Turn on is a status", async () => {
+    const core = fakeCore(OFF);
+    const turnOn = deferred<unknown>();
+    core.api.setRemoteAccess.mockImplementation((change) => {
+      if (change.kind === "turn_on") return turnOn.promise;
+      core.set(OFF);
+      return Promise.resolve();
+    });
+    const { group, toggle } = await show(core);
+    await settle(() => fireEvent.click(toggle()));
+    expect(core.api.setRemoteAccess).toHaveBeenCalledWith({ kind: "turn_on" });
+    // The question of the OS: the state is still off, and a click sends nothing.
+    expect(toggle().getAttribute("aria-disabled")).toBe("true");
+    await settle(() => fireEvent.click(toggle()));
+    expect(core.api.setRemoteAccess).toHaveBeenCalledTimes(1);
+    // The key store: the core says `starting`, and the switch turns off.
+    await core.emit({ ...OFF, state: { kind: "starting" } });
+    expect(toggle().checked).toBe(true);
+    expect(toggle().getAttribute("aria-disabled")).toBe("false");
+    await settle(() => fireEvent.click(toggle()));
+    expect(core.api.setRemoteAccess).toHaveBeenLastCalledWith({ kind: "turn_off" });
+    expect(core.api.setRemoteAccess).toHaveBeenCalledTimes(2);
+    expect(toggle().checked).toBe(false);
+    // The overtaken Turn on answers `conflict`: a status, not an error.
+    const text = "Remote access stays off: it was turned off while it turned on.";
+    await settle(() => turnOn.reject(new CoreError("conflict", text)));
+    const line = within(group()).getByText(text);
+    expect(line.getAttribute("role")).toBe("status");
+    expect(line.className).not.toContain("field-error");
+    expect(within(group()).queryByRole("alert")).toBeNull();
+    expect(toggle().checked).toBe(false);
+  });
+
+  test("Try again in failed waits: Turn off stays active and sends turn_off", async () => {
+    const reason: Reason = { kind: "key_store_refused" };
+    const core = fakeCore({ ...OFF, state: { kind: "failed", reason } });
+    const turnOn = deferred<unknown>();
+    core.api.setRemoteAccess.mockImplementation((change) =>
+      change.kind === "turn_on" ? turnOn.promise : Promise.resolve(),
+    );
+    const { group } = await show(core);
+    await settle(() => fireEvent.click(within(group()).getByRole("button", { name: "Try again" })));
+    const off = within(group()).getByRole("button", { name: "Turn off" });
+    expect(off.getAttribute("aria-disabled")).toBe("false");
+    await settle(() => fireEvent.click(off));
+    expect(core.api.setRemoteAccess).toHaveBeenLastCalledWith({ kind: "turn_off" });
+    await settle(() => turnOn.resolve(undefined));
   });
 
   test("on: the switch is on, Pair a phone and Start at login show", async () => {
@@ -195,6 +278,27 @@ describe("each state of the switch", () => {
     "no_relay",
     "endpoint_failed",
   ];
+
+  test.each(REASONS)(
+    "failed { %s }: Turn off sends turn_off, so the next start stays off",
+    async (kind) => {
+      const reason = { kind } as Reason;
+      const core = fakeCore({ ...OFF, state: { kind: "failed", reason } });
+      core.api.setRemoteAccess.mockImplementation(() => {
+        core.set(OFF);
+        return Promise.resolve();
+      });
+      const { group, toggle } = await show(core);
+      expect(within(group()).getByText(TURN_OFF_TEXT)).toBeTruthy();
+      await settle(() =>
+        fireEvent.click(within(group()).getByRole("button", { name: "Turn off" })),
+      );
+      expect(core.api.setRemoteAccess).toHaveBeenCalledWith({ kind: "turn_off" });
+      expect(core.api.setRemoteAccess).toHaveBeenCalledTimes(1);
+      expect(within(group()).getByText("Off")).toBeTruthy();
+      expect(toggle().checked).toBe(false);
+    },
+  );
 
   test.each(REASONS)(
     "failed { %s }: the switch is off with the sentence of the reason",
@@ -245,6 +349,36 @@ describe("each state of the switch", () => {
     );
     expect(within(group()).getByRole("switch")).toBeTruthy();
   });
+
+  test("a read that fails still offers Turn off", async () => {
+    const core = fakeCore(OFF);
+    core.api.getRemoteAccess.mockRejectedValueOnce(new CoreError("internal", "no answer"));
+    const { group } = await show(core);
+    expect(within(group()).getByText(TURN_OFF_TEXT)).toBeTruthy();
+    await settle(() => fireEvent.click(within(group()).getByRole("button", { name: "Turn off" })));
+    expect(core.api.setRemoteAccess).toHaveBeenCalledWith({ kind: "turn_off" });
+  });
+
+  test("failed { no_relay }: the own relay shows, so that the user can change it", async () => {
+    const view: RemoteAccessView = {
+      ...OFF,
+      ownRelay: "https://relay.example.test",
+      state: { kind: "failed", reason: { kind: "no_relay" } },
+    };
+    const { group } = await show(fakeCore(view));
+    expect(within(group()).getByLabelText<HTMLInputElement>("Own relay").value).toBe(
+      "https://relay.example.test",
+    );
+    expect(within(group()).queryByText(SETTINGS_LATER_TEXT)).toBeNull();
+    expect(failedText({ kind: "no_relay" })).toContain("Change it under Own relay");
+  });
+
+  test("the preview text names the public relays only when no own relay is set", async () => {
+    const { group } = await show(fakeCore({ ...ON, ownRelay: "https://relay.example.test" }));
+    expect(within(group()).getByText(previewText("https://relay.example.test"))).toBeTruthy();
+    expect(previewText("https://relay.example.test")).not.toContain("public relays");
+    expect(previewText(null)).toContain("With no own relay, it uses the free public relays");
+  });
 });
 
 describe("the system of the texts of 19.3", () => {
@@ -270,8 +404,84 @@ describe("the answers of the core", () => {
     });
     const { group, toggle } = await show(core);
     await settle(() => fireEvent.click(toggle()));
-    expect(within(group()).getByText(text).getAttribute("role")).toBe("status");
+    const line = within(group()).getByText(text);
+    expect(line.getAttribute("role")).toBe("status");
+    expect(line.className).toContain("settings-warning");
     expect(toggle().checked).toBe(false);
+    // The switch is off, so "Turn off again" tries the save again.
+    core.api.setRemoteAccess.mockImplementation(() => Promise.resolve());
+    await settle(() =>
+      fireEvent.click(within(group()).getByRole("button", { name: "Turn off again" })),
+    );
+    expect(core.api.setRemoteAccess).toHaveBeenLastCalledWith({ kind: "turn_off" });
+    expect(core.api.setRemoteAccess).toHaveBeenCalledTimes(2);
+    expect(within(group()).queryByText(text)).toBeNull();
+  });
+
+  test("an io answer with no change in effect is an error", async () => {
+    const core = fakeCore(ON);
+    const text = "The settings of remote access were not saved.";
+    core.api.setRemoteAccess.mockRejectedValue(new CoreError("io", text));
+    const { group } = await show(core);
+    await settle(() =>
+      fireEvent.change(within(group()).getByLabelText("Keep the computer awake"), {
+        target: { value: "never" },
+      }),
+    );
+    expect(within(group()).getByRole("alert").textContent).toBe(text);
+  });
+
+  test("outcomeKind: each answer of the core", () => {
+    const io = (text: string) => new CoreError("io", text);
+    expect(outcomeKind({ area: "switch", action: "turn_off", error: io("any") })).toBe("warning");
+    expect(
+      outcomeKind({ area: "phones", action: "remove", error: io("The change is in effect, x.") }),
+    ).toBe("warning");
+    expect(
+      outcomeKind({
+        area: "switch",
+        action: "turn_on",
+        error: io("Remote access did not turn on: the app could not save the change."),
+      }),
+    ).toBe("error");
+    expect(
+      outcomeKind({ area: "switch", action: "turn_on", error: new CoreError("conflict", "x") }),
+    ).toBe("status");
+    expect(
+      outcomeKind({
+        area: "login",
+        action: "start_at_login",
+        error: new CoreError("conflict", "x"),
+      }),
+    ).toBe("error");
+  });
+
+  test("one action at a time: two clicks in the same moment send one change", async () => {
+    const core = fakeCore(ON);
+    core.api.setRemoteAccess.mockImplementation(() => deferred<unknown>().promise);
+    const { group } = await show(core);
+    const reset = within(group()).getByRole("button", { name: "Reset remote access…" });
+    const select = within(group()).getByLabelText("Keep the computer awake");
+    // One act: React has not drawn the busy state between the two events.
+    await act(async () => {
+      fireEvent.click(reset);
+      fireEvent.change(select, { target: { value: "never" } });
+    });
+    expect(core.api.setRemoteAccess).toHaveBeenCalledTimes(1);
+    expect(core.api.setRemoteAccess).toHaveBeenCalledWith({ kind: "reset" });
+  });
+
+  test("while Turning off…, the other controls are marked inactive", async () => {
+    const core = fakeCore({ ...ON, phones: [PHONE] });
+    core.api.setRemoteAccess.mockImplementation(() => deferred<unknown>().promise);
+    const { group, toggle } = await show(core);
+    await settle(() => fireEvent.click(toggle()));
+    for (const name of ["Pair a phone", "Remove Test Phone A", "Reset remote access…"]) {
+      expect(within(group()).getByRole("button", { name }).getAttribute("aria-disabled")).toBe(
+        "true",
+      );
+    }
+    expect(toggle().getAttribute("aria-disabled")).toBe("true");
   });
 
   test("an io answer of Remove shows its text, and the phone is out of the list", async () => {
@@ -410,6 +620,62 @@ describe("the pairing", () => {
     expect(core.api.cancelPairing).toHaveBeenCalledTimes(2);
   });
 
+  test("a new code closes Show as text", async () => {
+    const core = fakeCore(showing());
+    const { group, container } = await show(core);
+    await settle(() =>
+      fireEvent.click(within(group()).getByRole("button", { name: "Show as text" })),
+    );
+    expect(within(group()).getByText(PAIRING_TEXT)).toBeTruthy();
+    const next = PAIRING_TEXT.replace("f".repeat(64), "e".repeat(64));
+    await core.emit(showing(next));
+    expect(container.textContent).not.toContain(next);
+    expect(within(group()).getByRole("button", { name: "Show as text" })).toBeTruthy();
+  });
+
+  test("the clock passes the end of the code: the code goes away and cancel_pairing runs", async () => {
+    const core = fakeCore(showing());
+    const clock = testClock();
+    const { group, container } = await show(core, clock);
+    await clock.move(269_000);
+    expect(within(group()).getByText("The code ends in 0:01.")).toBeTruthy();
+    expect(core.api.cancelPairing).not.toHaveBeenCalled();
+    await clock.move(1_000);
+    expect(core.api.cancelPairing).toHaveBeenCalledTimes(1);
+    expect(within(group()).queryByRole("img")).toBeNull();
+    expect(container.innerHTML).not.toContain("f".repeat(64));
+    expect(within(group()).getByText("The code ended. Pair the phone again.")).toBeTruthy();
+    expect(within(group()).getByRole("button", { name: "Pair again" })).toBeTruthy();
+  });
+
+  test("Cancel runs cancel_pairing also while another action waits", async () => {
+    const core = fakeCore(showing());
+    core.api.setRemoteAccess.mockImplementation(() => deferred<unknown>().promise);
+    const { group } = await show(core);
+    await settle(() =>
+      fireEvent.change(within(group()).getByLabelText("Keep the computer awake"), {
+        target: { value: "never" },
+      }),
+    );
+    await settle(() => fireEvent.click(within(group()).getByRole("button", { name: "Cancel" })));
+    expect(core.api.cancelPairing).toHaveBeenCalledTimes(1);
+  });
+
+  test("asking: Cancel runs cancel_pairing", async () => {
+    const view: RemoteAccessView = {
+      ...ON,
+      pairing: {
+        text: "",
+        endsAt: NOW + 200_000,
+        step: { kind: "asking", phoneName: "Test Phone B", digits: "123456" },
+      },
+    };
+    const core = fakeCore(view);
+    const { group } = await show(core);
+    await settle(() => fireEvent.click(within(group()).getByRole("button", { name: "Cancel" })));
+    expect(core.api.cancelPairing).toHaveBeenCalledTimes(1);
+  });
+
   test("asking: the name of the phone and the text; no QR code and no pairing text", async () => {
     const view: RemoteAccessView = {
       ...ON,
@@ -438,16 +704,41 @@ describe("the pairing", () => {
     expect(core.api.cancelPairing).toHaveBeenCalledTimes(1);
   });
 
-  test.each([
+  const ENDED = [
     [{ kind: "no_code" }, "The code ended. Pair the phone again."],
+    [{ kind: "wrong_code" }, "A phone sent a wrong code. The code is ended. Pair the phone again."],
+    [{ kind: "code_used" }, "Another device used this code. Pair the phone again."],
     [{ kind: "declined" }, "You chose Do not allow. The phone was not paired."],
     [
       { kind: "too_many_phones" },
       "This computer has 8 paired phones. Remove a phone, then pair again.",
     ],
+    [
+      { kind: "bad_device_key" },
+      "The computer refused the key of the phone. Pair the phone again.",
+    ],
     [{ kind: "version", side: "phone" }, "Update the phone app, then pair again."],
+    [{ kind: "version", side: "computer" }, "Update the app on the computer, then pair again."],
     [{ kind: "a_new_kind" }, "The pairing ended. Pair the phone again."],
-  ] as [Reason, string][])("ended { %o }: the sentence and Pair again", async (reason, text) => {
+  ] as [Reason, string][];
+
+  // After a wrong code, a version refusal, a refused device key or a ninth
+  // phone, the core shows `ended` but keeps the pairing window open (design
+  // 8.5): Close is the action that ends it.
+  test.each(ENDED)("ended { %o }: Close runs cancel_pairing", async (reason, text) => {
+    const view: RemoteAccessView = {
+      ...ON,
+      pairing: { text: "", endsAt: NOW + 200_000, step: { kind: "ended", reason } },
+    };
+    const core = fakeCore(view);
+    const { group } = await show(core);
+    expect(within(group()).getByText(text)).toBeTruthy();
+    await settle(() => fireEvent.click(within(group()).getByRole("button", { name: "Close" })));
+    expect(core.api.cancelPairing).toHaveBeenCalledTimes(1);
+    expect(core.api.beginPairing).not.toHaveBeenCalled();
+  });
+
+  test.each(ENDED)("ended { %o }: the sentence and Pair again", async (reason, text) => {
     const view: RemoteAccessView = {
       ...ON,
       pairing: { text: "", endsAt: NOW, step: { kind: "ended", reason } },

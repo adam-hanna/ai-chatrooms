@@ -3,15 +3,22 @@
 //
 // - `system`, `UpdateOffer.path` and `Broken.previousApp`: fields of the
 //   core (U5, section 4.1).
-// - `remoteOn` and `adHocSignature`: phone issue 2.2 gives them. Until then,
-//   remote access is off.
+// - `remoteOn`: the state of remote access from `get_remote_access`, read at
+//   the start, at each `remote://changed` and at each `core://resync` (phone
+//   issue 2.2; `useRemoteOn`). The refusal of `confirm_update(when_idle)` in
+//   the core comes with phone issue 2.1.
+// - `adHocSignature`: no fact of the core gives it yet, so it is `false`.
 // - `appName`: the product name from `app_info` (`productName` of
 //   `tauri.conf.json`), for "move AI Chatrooms to the Applications folder".
 
+import { useEffect, useState } from "react";
+import type { RemoteAccessView } from "../../bindings/RemoteAccessView";
 import type { UpdateOffer } from "../../bindings/UpdateOffer";
 import type { UpdatePhase } from "../../bindings/UpdatePhase";
 import type { UpdateStatus } from "../../bindings/UpdateStatus";
 import type { UpdateSystem } from "../../bindings/UpdateSystem";
+import { getRemoteAccess } from "../../core/commands";
+import { EVENTS, onCoreEvent } from "../../core/events";
 
 export type { UpdateSystem };
 
@@ -45,13 +52,83 @@ export function previousAppOf(phase: Extract<UpdatePhase, { kind: "broken" }>): 
   return phase.previousApp;
 }
 
+/** Remote access is `on` or `starting` (section 7.6). */
+export function remoteOnOf(view: RemoteAccessView | null | undefined): boolean {
+  const kind = view?.state.kind;
+  return kind === "on" || kind === "starting";
+}
+
+/** Where the state of remote access comes from. The tests give a fake. */
+export type RemoteSource = {
+  read(): Promise<RemoteAccessView>;
+  /** Calls `changed` at each `remote://changed` and `core://resync`. */
+  listen(changed: () => void): Promise<() => void>;
+};
+
+export const remoteSource: RemoteSource = {
+  read: getRemoteAccess,
+  listen: (changed) =>
+    onCoreEvent((event) => {
+      if (event.name === EVENTS.remoteChanged || event.name === EVENTS.coreResync) changed();
+    }),
+};
+
+/**
+ * Remote access is on or starting, from the core. With `enabled` false (a
+ * window that cannot run `get_remote_access`), or before the first answer,
+ * it is `false`. A failed read keeps the last value: the core refuses
+ * `confirm_update(when_idle)` itself while remote access is on.
+ */
+export function useRemoteOn(enabled: boolean, source: RemoteSource = remoteSource): boolean {
+  const [on, setOn] = useState(false);
+  useEffect(() => {
+    if (!enabled) {
+      setOn(false);
+      return;
+    }
+    let live = true;
+    let count = 0;
+    let unlisten: (() => void) | null = null;
+    const read = () => {
+      const mine = ++count;
+      source.read().then(
+        (view) => {
+          if (live && mine === count) setOn(remoteOnOf(view));
+        },
+        () => {
+          // Keep the last value.
+        },
+      );
+    };
+    source.listen(read).then(
+      (stop) => {
+        if (live) unlisten = stop;
+        else stop();
+      },
+      () => {
+        // With no events, the first read still gives the state.
+      },
+    );
+    read();
+    return () => {
+      live = false;
+      unlisten?.();
+    };
+  }, [enabled, source]);
+  return on;
+}
+
 /** The facts of this window. */
-export function currentFacts(status: UpdateStatus | null, appName: string): UpdateFacts {
+export function currentFacts(
+  status: UpdateStatus | null,
+  appName: string,
+  remoteOn = false,
+): UpdateFacts {
   return {
     system: systemOf(status),
     appName,
-    // TODO(phone 2.2): read remote access and the ad-hoc signature.
-    remoteOn: false,
+    remoteOn,
+    // No fact of the core gives the ad-hoc signature yet.
     adHocSignature: false,
   };
 }

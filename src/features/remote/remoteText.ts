@@ -32,9 +32,21 @@ export const LOST_PHONE_TEXT =
 export const OTHER_SYSTEM_TEXT =
   "On this system, a program that runs as your user can turn on remote access and let in a device of its choice. An agent is such a program when it runs a command with no sandbox: on Full auto, after 'Allow once' or an 'Always allow' rule, and each allowed command of an agent whose CLI runs allowed commands with no sandbox. The app tells you at each start which phones are paired.";
 
-/** Section 18: the relays and their terms. */
-export const PREVIEW_TEXT =
-  "Remote access is a preview with no promise. It uses the free public relays of the company behind iroh. The company says that they are for “development and hobby use only”, with a speed limit and no promise of service, and: “We recommend against using public relays for sensitive or confidential data.” The content of your connections is encrypted from end to end, so the relay cannot read it. But the relay sees the IP addresses, the times and the amounts of data.";
+/**
+ * Section 18: the relays and their terms. With an own relay, the public
+ * relays are not used, so their terms do not apply. The page can know an own
+ * relay only after the check of the settings file; before it, the first
+ * words say when the public relays apply, so the text stays true.
+ */
+export function previewText(ownRelay: string | null): string {
+  const preview = "Remote access is a preview with no promise.";
+  const ends =
+    "The content of your connections is encrypted from end to end, so the relay cannot read it. But the relay sees the IP addresses, the times and the amounts of data.";
+  if (ownRelay !== null) {
+    return `${preview} It uses your own relay. ${ends}`;
+  }
+  return `${preview} With no own relay, it uses the free public relays of the company behind iroh. The company says that they are for “development and hobby use only”, with a speed limit and no promise of service, and: “We recommend against using public relays for sensitive or confidential data.” ${ends}`;
+}
 
 /** The texts next to the switch, in their order. The system text is only for Windows and Linux. */
 export function switchTexts(system: UpdateSystem | null): string[] {
@@ -86,6 +98,29 @@ export const START_AT_LOGIN_TEXT =
 export const OWN_RELAY_TEXT =
   "One https URL of a relay that you run. Leave it empty to use the public relays. The QR code gives it to the phone, and a paired phone finds a new relay through the lookup.";
 
+/**
+ * Next to "Turn off" in the state `failed` and after a failed read (design
+ * 9.2): "Turn off" writes the mark "off", which needs no key store, so the
+ * next start does not turn remote access on.
+ */
+export const TURN_OFF_TEXT = "Remote access stays off until you turn it on again.";
+
+/**
+ * Where "Keep the computer awake" and "Own relay" are not shown: before the
+ * check of the settings file, the core gives default values and not the
+ * stored ones (design 9.1).
+ */
+export const SETTINGS_LATER_TEXT =
+  "“Keep the computer awake” and “Own relay” show when remote access is on. Only then has the app read their stored values.";
+
+/**
+ * The first words of the `io` answer of the core when the key store did not
+ * take the counter (`store_behind_error` in `src-tauri/src/remote/mod.rs`,
+ * design 9.2): the change is in effect, so the page shows it as a warning
+ * and not as an error.
+ */
+export const IN_EFFECT_START = "The change is in effect";
+
 /** Section 9.2. */
 export const RESET_TEXT =
   "Your computer asks first. The app makes a new key and forgets each paired phone. Each phone must pair again.";
@@ -126,11 +161,13 @@ export function failedText(reason: Reason | { kind: string }): string {
     case "key_store_failed":
       return "The key store did not answer. Choose Try again.";
     case "no_key_store":
-      return "This system has no key store (on Linux, a Secret Service), so remote access cannot turn on.";
+      return "This system has no key store (on Linux, a Secret Service), and remote access needs one. Install or start one, then choose Try again.";
     case "key_unreadable":
       return "An entry of the key store cannot be read. The app does not replace it: Reset remote access makes new keys, and each phone must pair again.";
     case "no_relay":
-      return "No relay answers. Phones on the same network can still connect directly.";
+      // The core gives it only when the address of the own relay cannot be
+      // used (`start_endpoint`), before the endpoint starts.
+      return "The address of your own relay cannot be used. Change it under Own relay, then choose Try again.";
     case "endpoint_failed":
       return "Remote access did not start. The log of the app has the cause.";
     default:

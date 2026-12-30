@@ -145,3 +145,56 @@ export const HASHED_VECTORS = [
   { length: 2330, level: "M", mask: 1, version: 40, fnv: 158256598 },
   { length: 2900, level: "L", mask: 4, version: 40, fnv: 2677085751 },
 ] as const;
+
+/**
+ * Level M, one vector for each version 1 to 40 (the pairing text is mostly
+ * in versions 9 to 22). Each text fills the byte capacity of its version,
+ * so each data codeword and each block of the version is in the matrix.
+ * Made with a second independent encoder, python-qrcode 8.2 (Python), in a
+ * scratch environment that is not in the repository: byte mode, border 0,
+ * the version fixed, the mask `(version - 1) % 8`. `blocks` is the count of
+ * blocks of ISO/IEC 18004, table 9, as python-qrcode gives it. The hash is
+ * as in `HASHED_VECTORS`.
+ */
+export const LEVEL_M_VECTORS = [
+  { version: 1, length: 14, mask: 0, blocks: 1, fnv: 931477443 },
+  { version: 2, length: 26, mask: 1, blocks: 1, fnv: 207737859 },
+  { version: 3, length: 42, mask: 2, blocks: 1, fnv: 2643198218 },
+  { version: 4, length: 62, mask: 3, blocks: 2, fnv: 3327062576 },
+  { version: 5, length: 84, mask: 4, blocks: 2, fnv: 1811417497 },
+  { version: 6, length: 106, mask: 5, blocks: 4, fnv: 1546513066 },
+  { version: 7, length: 122, mask: 6, blocks: 4, fnv: 2349036129 },
+  { version: 8, length: 152, mask: 7, blocks: 4, fnv: 2926272583 },
+  { version: 9, length: 180, mask: 0, blocks: 5, fnv: 4294160911 },
+  { version: 10, length: 213, mask: 1, blocks: 5, fnv: 1953652622 },
+  { version: 11, length: 251, mask: 2, blocks: 5, fnv: 1464394781 },
+  { version: 12, length: 287, mask: 3, blocks: 8, fnv: 2602466556 },
+  { version: 13, length: 331, mask: 4, blocks: 9, fnv: 3996634485 },
+  { version: 14, length: 362, mask: 5, blocks: 9, fnv: 837194158 },
+  { version: 15, length: 412, mask: 6, blocks: 10, fnv: 2303498648 },
+  { version: 16, length: 450, mask: 7, blocks: 10, fnv: 2807002358 },
+  { version: 17, length: 504, mask: 0, blocks: 11, fnv: 3738079063 },
+  { version: 18, length: 560, mask: 1, blocks: 13, fnv: 1457192726 },
+  { version: 19, length: 624, mask: 2, blocks: 14, fnv: 1154755353 },
+  { version: 20, length: 666, mask: 3, blocks: 16, fnv: 1292733305 },
+  { version: 21, length: 711, mask: 4, blocks: 17, fnv: 1345373703 },
+  { version: 22, length: 779, mask: 5, blocks: 17, fnv: 2032647317 },
+  { version: 23, length: 857, mask: 6, blocks: 18, fnv: 2185743417 },
+  { version: 24, length: 911, mask: 7, blocks: 20, fnv: 1475643363 },
+  { version: 25, length: 997, mask: 0, blocks: 21, fnv: 1615110989 },
+  { version: 26, length: 1059, mask: 1, blocks: 23, fnv: 3605516116 },
+  { version: 27, length: 1125, mask: 2, blocks: 25, fnv: 2548135603 },
+  { version: 28, length: 1190, mask: 3, blocks: 26, fnv: 2373912434 },
+  { version: 29, length: 1264, mask: 4, blocks: 28, fnv: 2281407682 },
+  { version: 30, length: 1370, mask: 5, blocks: 29, fnv: 416186916 },
+  { version: 31, length: 1452, mask: 6, blocks: 31, fnv: 930707948 },
+  { version: 32, length: 1538, mask: 7, blocks: 33, fnv: 3717046206 },
+  { version: 33, length: 1628, mask: 0, blocks: 35, fnv: 3334453045 },
+  { version: 34, length: 1722, mask: 1, blocks: 37, fnv: 2020881424 },
+  { version: 35, length: 1809, mask: 2, blocks: 38, fnv: 3688551985 },
+  { version: 36, length: 1911, mask: 3, blocks: 40, fnv: 873988900 },
+  { version: 37, length: 1989, mask: 4, blocks: 43, fnv: 363612539 },
+  { version: 38, length: 2099, mask: 5, blocks: 45, fnv: 1747935668 },
+  { version: 39, length: 2213, mask: 6, blocks: 47, fnv: 3840572830 },
+  { version: 40, length: 2331, mask: 7, blocks: 49, fnv: 2903678709 },
+] as const;

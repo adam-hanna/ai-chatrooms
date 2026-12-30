@@ -134,3 +134,14 @@
 .remote-danger {
   color: var(--color-error);
 }
+
+/*
+ * A control that does nothing now (another action runs) looks inactive. The
+ * group uses aria-disabled and not disabled, so that the focus stays.
+ */
+.remote-group button[aria-disabled="true"],
+.remote-group select[aria-disabled="true"],
+.remote-group input[aria-disabled="true"] {
+  cursor: not-allowed;
+  opacity: 0.55;
+}

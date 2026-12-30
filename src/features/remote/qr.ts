@@ -12,6 +12,30 @@
 //
 // The text is a secret for 5 minutes. This module keeps nothing: it returns
 // the matrix, and the caller drops it with the pairing step.
+//
+// The structure and several formulas (the count of raw data modules, the
+// step of the alignment patterns, the zigzag of the codewords, the split into
+// blocks) follow the QR Code generator library of Project Nayuki, which has
+// this license:
+//
+// Copyright (c) Project Nayuki. (MIT License)
+// https://www.nayuki.io/page/qr-code-generator-library
+//
+// Permission is hereby granted, free of charge, to any person obtaining a
+// copy of this software and associated documentation files (the "Software"),
+// to deal in the Software without restriction, including without limitation
+// the rights to use, copy, modify, merge, publish, distribute, sublicense,
+// and/or sell copies of the Software, and to permit persons to whom the
+// Software is furnished to do so, subject to the following conditions:
+// - The above copyright notice and this permission notice shall be included
+//   in all copies or substantial portions of the Software.
+// - The Software is provided "as is", without warranty of any kind, express
+//   or implied, including but not limited to the warranties of
+//   merchantability, fitness for a particular purpose and noninfringement. In
+//   no event shall the authors or copyright holders be liable for any claim,
+//   damages or other liability, whether in an action of contract, tort or
+//   otherwise, arising from, out of or in connection with the Software or the
+//   use or other dealings in the Software.
 
 /** A square of modules, `true` for dark, with no quiet zone. */
 export type QrMatrix = {
@@ -101,6 +125,11 @@ export function rawDataModules(version: number): number {
 
 function table(rows: readonly (readonly number[])[], level: QrLevel, version: number): number {
   return rows[LEVEL_INDEX[level]]?.[version] ?? -1;
+}
+
+/** The count of error correction blocks of a version and level (table 9). */
+export function blockCount(version: number, level: QrLevel): number {
+  return table(ERROR_CORRECTION_BLOCKS, level, version);
 }
 
 /** The count of data codewords of a version and level. */

@@ -6,6 +6,7 @@
 import { describe, expect, test } from "vitest";
 import {
   alignmentPositions,
+  blockCount,
   dataCodewords,
   encodeQr,
   formatBits,
@@ -15,7 +16,7 @@ import {
   reedSolomon,
   versionBits,
 } from "./qr";
-import { FULL_VECTORS, HASHED_VECTORS } from "./qr.vectors";
+import { FULL_VECTORS, HASHED_VECTORS, LEVEL_M_VECTORS } from "./qr.vectors";
 
 function rowsText(rows: readonly (readonly boolean[])[]): string[] {
   return rows.map((row) => row.map((dark) => (dark ? "1" : "0")).join(""));
@@ -86,6 +87,29 @@ describe("whole matrices", () => {
       expect(fnv(rowsText(matrix.rows).join("\n"))).toBe(vector.fnv);
     },
   );
+
+  test.each(LEVEL_M_VECTORS)(
+    "level M, version $version: $blocks blocks, $length characters, mask $mask",
+    (vector) => {
+      expect(blockCount(vector.version, "M")).toBe(vector.blocks);
+      const text = "0123456789abcdef".repeat(200).slice(0, vector.length);
+      const matrix = encodeQr(text, { level: "M", mask: vector.mask });
+      expect(matrix.version).toBe(vector.version);
+      expect(fnv(rowsText(matrix.rows).join("\n"))).toBe(vector.fnv);
+      // The text fills the version: one more character needs the next one.
+      if (vector.version < MAX_VERSION) {
+        expect(encodeQr(`${text}0`, { level: "M", mask: vector.mask }).version).toBe(
+          vector.version + 1,
+        );
+      }
+    },
+  );
+
+  test("the level M vectors cover each version", () => {
+    expect(LEVEL_M_VECTORS.map((vector) => vector.version)).toEqual(
+      Array.from({ length: MAX_VERSION }, (_, index) => index + 1),
+    );
+  });
 
   test("the versions of the vectors reach version 40", () => {
     expect(Math.max(...HASHED_VECTORS.map((vector) => vector.version))).toBe(MAX_VERSION);

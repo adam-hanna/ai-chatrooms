@@ -7,14 +7,23 @@
 // - The state comes only from the core (`RemoteApi`). The group never shows
 //   a change before the core says so: a "Turn off" that takes a moment shows
 //   "Turning off…" with the switch still on.
+// - Each state has a way to off (design 9.2): the switch in `starting` and
+//   `on`, "Turn off" in `failed` and after a failed read. "Turn off" has its
+//   own busy flag: it stays active while a "Turn on" waits for the question
+//   of the OS or the key store. The core then answers the "Turn off" at once,
+//   and the waiting "Turn on" answers `conflict`, which shows as a status.
 // - The questions "Turn on remote access?" and "Reset remote access?" are
 //   panels of the OS that the core opens (design 8.2). The page asks nothing
 //   itself for them, so no click in the webview can answer them.
 // - The pairing text is a secret for 5 minutes. It lives only in the state of
 //   this group, and only while the step "show the code" is open. It is never
 //   in a log, a store of the UI, an error text or the clipboard (no Copy
-//   button). `cancel_pairing` runs when the user leaves the pairing step and
-//   when the group goes away (a close of the settings page).
+//   button). `cancel_pairing` runs when the user leaves the pairing step, when
+//   the clock passes the end of the code, and when the group goes away (a
+//   close of the settings page). It never waits for another action.
+// - "Keep the computer awake" and "Own relay" show only when the core has
+//   read the settings file (`on`, or `failed` because of the own relay):
+//   before that, the view holds default values, not the stored ones.
 
 import { type JSX, type RefObject, useCallback, useEffect, useId, useRef, useState } from "react";
 import type { PairedPhone } from "../../bindings/PairedPhone";
@@ -33,20 +42,23 @@ import {
   canTryAgain,
   endedText,
   failedText,
+  IN_EFFECT_START,
   NOT_CONFIRMED_TEXT,
   networkText,
   OTHER_SYSTEM_TEXT,
   OWN_RELAY_TEXT,
   PASSWORD_TEXT,
-  PREVIEW_TEXT,
+  previewText,
   RESET_TEXT,
   SCAN_TEXT,
+  SETTINGS_LATER_TEXT,
   START_AT_LOGIN_TEXT,
   STARTING_TEXT,
   STAY_AWAKE_LABELS,
   STAY_AWAKE_TEXT,
   stateText,
   switchTexts,
+  TURN_OFF_TEXT,
   timeLeft,
 } from "./remoteText";
 import "../settings/settings.css";
@@ -63,13 +75,31 @@ export type RemoteAccessGroupProps = {
   every?: (ms: number, tick: () => void) => () => void;
 };
 
-/** What runs now. Only one action runs at a time. */
-type Action = RemoteAccessChange["kind"] | "pair" | "leave" | "remove";
+/**
+ * What runs now. Only one of these runs at a time. "Turn off" and the end of
+ * a pairing are not in it: they never wait for another action.
+ */
+type Action = Exclude<RemoteAccessChange["kind"], "turn_off"> | "pair" | "remove";
 
 /** The part of the group where the result of an action shows. */
 type Area = "switch" | "pairing" | "phones" | "login" | "awake" | "relay" | "reset";
 
-type Outcome = { area: Area; error: CoreError };
+export type Outcome = { area: Area; action: Action | "turn_off" | "leave"; error: CoreError };
+
+/** How an error answer shows: an error, a warning (the change is in effect) or a status. */
+export function outcomeKind(outcome: Outcome): "error" | "warning" | "status" {
+  const error = outcome.error;
+  // The core answers `conflict` to a "Turn on" that a "Turn off" overtook:
+  // remote access stays off, as the user asked last.
+  if (outcome.action === "turn_on" && error.kind === "conflict") return "status";
+  if (error.kind !== "io") return "error";
+  // Each `io` answer of a "Turn off" comes after remote access went off for
+  // this run; the other `io` answers are in effect only when they say so.
+  if (outcome.action === "turn_off" || errorText(error).startsWith(IN_EFFECT_START)) {
+    return "warning";
+  }
+  return "error";
+}
 
 function defaultFormatTime(at: number): string {
   return new Date(at).toLocaleString();
@@ -107,12 +137,15 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
   const [system, setSystem] = useState<UpdateSystem | null>(null);
   const [action, setAction] = useState<Action | null>(null);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
+  const [turningOff, setTurningOff] = useState(false);
+  const [offOutcome, setOffOutcome] = useState<Outcome | null>(null);
   const [showText, setShowText] = useState(false);
   const [removing, setRemoving] = useState<PairedPhone | null>(null);
   const [clock, setClock] = useState(now);
 
   const mounted = useRef(true);
   const busy = useRef(false);
+  const offBusy = useRef(false);
   const readCount = useRef(0);
 
   /** Reads the state of the core. Only the newest read counts. */
@@ -187,7 +220,7 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
 
   /** Runs one action of the user, then reads the state again. */
   async function run(next: Action, area: Area, step: () => Promise<unknown>): Promise<boolean> {
-    if (busy.current) return false;
+    if (busy.current || offBusy.current) return false;
     busy.current = true;
     setAction(next);
     setOutcome(null);
@@ -196,7 +229,7 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
       await step();
       ok = true;
     } catch (reason: unknown) {
-      if (mounted.current) setOutcome({ area, error: toCoreError(reason) });
+      if (mounted.current) setOutcome({ area, action: next, error: toCoreError(reason) });
     } finally {
       busy.current = false;
       if (mounted.current) {
@@ -209,8 +242,35 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
     return ok;
   }
 
-  function change(next: RemoteAccessChange, area: Area): Promise<boolean> {
+  function change(
+    next: Exclude<RemoteAccessChange, { kind: "turn_off" }>,
+    area: Area,
+  ): Promise<boolean> {
     return run(next.kind, area, () => api.setRemoteAccess(next));
+  }
+
+  /**
+   * "Turn off", with its own busy flag: it runs also while another action
+   * waits (a "Turn on" at the question of the OS or the key store).
+   */
+  async function turnOff(): Promise<void> {
+    if (offBusy.current) return;
+    offBusy.current = true;
+    setTurningOff(true);
+    setOffOutcome(null);
+    try {
+      await api.setRemoteAccess({ kind: "turn_off" });
+    } catch (reason: unknown) {
+      if (mounted.current) {
+        setOffOutcome({ area: "switch", action: "turn_off", error: toCoreError(reason) });
+      }
+    } finally {
+      offBusy.current = false;
+      if (mounted.current) {
+        setTurningOff(false);
+        refresh();
+      }
+    }
   }
 
   async function pair(): Promise<void> {
@@ -223,25 +283,72 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
     });
   }
 
-  function leavePairing(): void {
+  /**
+   * Ends the pairing window. `cancel_pairing` is safe at each time, so it
+   * never waits for another action.
+   */
+  const leavePairing = useCallback(() => {
     setShowText(false);
-    void run("leave", "pairing", () => api.cancelPairing());
+    api.cancelPairing().then(
+      () => {
+        if (mounted.current) refresh();
+      },
+      (reason: unknown) => {
+        if (!mounted.current) return;
+        setOutcome({ area: "pairing", action: "leave", error: toCoreError(reason) });
+        refresh();
+      },
+    );
+  }, [api, refresh]);
+
+  // The clock passed the end of the code: hide it and end the window. The
+  // timer of the core can end later, for example after a sleep of the
+  // computer.
+  const expired = showingCode && pairing !== null && clock >= pairing.endsAt;
+  useEffect(() => {
+    if (expired) leavePairing();
+  }, [expired, leavePairing]);
+
+  function line(item: Outcome): JSX.Element {
+    // The texts of the core are whole sentences: show them as they are.
+    switch (outcomeKind(item)) {
+      case "status":
+        return (
+          <p className="hint remote-outcome" role="status">
+            {errorText(item.error)}
+          </p>
+        );
+      case "warning":
+        return (
+          <p className="settings-warning remote-outcome" role="status">
+            {errorText(item.error)}
+          </p>
+        );
+      case "error":
+        return (
+          <p className="field-error" role="alert">
+            {errorText(item.error)}
+          </p>
+        );
+    }
   }
 
   function outcomeLine(area: Area): JSX.Element | null {
     if (outcome === null || outcome.area !== area) return null;
-    // The texts of the core are whole sentences: show them as they are. An
-    // `io` answer can say that the change is in effect, so it is a warning.
-    return outcome.error.kind === "io" ? (
-      <p className="settings-warning remote-outcome" role="status">
-        {errorText(outcome.error)}
-      </p>
-    ) : (
-      <p className="field-error" role="alert">
-        {errorText(outcome.error)}
-      </p>
-    );
+    return line(outcome);
   }
+
+  const turnOffButton = (label: string) => (
+    <button
+      type="button"
+      aria-disabled={turningOff}
+      onClick={() => {
+        if (!turningOff) void turnOff();
+      }}
+    >
+      {turningOff ? "Turning off…" : label}
+    </button>
+  );
 
   const legend = <legend>Remote access</legend>;
 
@@ -260,7 +367,10 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
               <button type="button" onClick={refresh}>
                 Read again
               </button>
+              {turnOffButton("Turn off")}
             </div>
+            <p className="hint">{TURN_OFF_TEXT}</p>
+            {offOutcome !== null && line(offOutcome)}
           </>
         )}
       </fieldset>
@@ -269,14 +379,23 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
 
   const state = view.state;
   const switchedOn = state.kind === "on" || state.kind === "starting";
-  const isBusy = action !== null;
+  // Each other control waits while an action or a "Turn off" runs.
+  const isBusy = action !== null || turningOff;
+  // The switch turns off in `starting` and `on`, also while a "Turn on"
+  // waits; it turns on only when nothing runs.
+  const switchInactive = switchedOn ? turningOff : isBusy;
   const network = networkText(system);
+  // The stored values of these two are known only after the check of the
+  // file: in `on`, and in `failed` because of the own relay (the core checks
+  // the file before it reads the relay).
+  const settingsKnown =
+    state.kind === "on" || (state.kind === "failed" && state.reason.kind === "no_relay");
 
   return (
     <fieldset className="settings-group remote-group" aria-describedby={`${id}-preview`}>
       {legend}
       <p className="hint" id={`${id}-preview`}>
-        {PREVIEW_TEXT}
+        {previewText(view.ownRelay)}
       </p>
 
       <div className="settings-field">
@@ -286,17 +405,18 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
             role="switch"
             checked={switchedOn}
             aria-checked={switchedOn}
-            aria-disabled={isBusy}
+            aria-disabled={switchInactive}
             aria-describedby={`${id}-state ${id}-texts`}
             onChange={() => {
-              if (isBusy) return;
-              void change({ kind: switchedOn ? "turn_off" : "turn_on" }, "switch");
+              if (switchInactive) return;
+              if (switchedOn) void turnOff();
+              else void change({ kind: "turn_on" }, "switch");
             }}
           />
           Remote access
         </label>
         <div id={`${id}-state`} aria-live="polite" className="remote-state">
-          {action === "turn_off" ? (
+          {turningOff ? (
             <p>Turning off…</p>
           ) : action === "turn_on" ? (
             <p>Turning on… Answer the question of your computer.</p>
@@ -306,24 +426,42 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
               {state.kind === "starting" && <> {STARTING_TEXT}</>}
             </p>
           )}
-          {state.kind === "failed" && action === null && (
+          {state.kind === "failed" && action === null && !turningOff && (
             <p className="remote-failed">{failedText(state.reason)}</p>
           )}
         </div>
-        {state.kind === "failed" && canTryAgain(state.reason) && (
-          <div className="settings-actions settings-actions-top">
-            <button
-              type="button"
-              aria-disabled={isBusy}
-              onClick={() => {
-                if (!isBusy) void change({ kind: "turn_on" }, "switch");
-              }}
-            >
-              Try again
-            </button>
-          </div>
+        {state.kind === "failed" && (
+          <>
+            <div className="settings-actions settings-actions-top">
+              {canTryAgain(state.reason) && (
+                <button
+                  type="button"
+                  aria-disabled={isBusy}
+                  onClick={() => {
+                    if (!isBusy) void change({ kind: "turn_on" }, "switch");
+                  }}
+                >
+                  Try again
+                </button>
+              )}
+              {turnOffButton("Turn off")}
+            </div>
+            <p className="hint">{TURN_OFF_TEXT}</p>
+          </>
         )}
         {outcomeLine("switch")}
+        {offOutcome !== null && line(offOutcome)}
+        {offOutcome !== null &&
+          outcomeKind(offOutcome) === "warning" &&
+          !switchedOn &&
+          state.kind !== "failed" && (
+            // The `io` answers of "Turn off": off for this run, but the next
+            // start can still read "on" (design 9.2). The switch is off, so
+            // this button is the way to try the save again.
+            <div className="settings-actions settings-actions-top">
+              {turnOffButton("Turn off again")}
+            </div>
+          )}
         <ul className="hint remote-texts" id={`${id}-texts`}>
           {switchTexts(system).map((text) => (
             <li
@@ -341,6 +479,7 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
         <PairingPart
           view={view}
           clock={clock}
+          expired={expired}
           busy={isBusy}
           making={action === "pair"}
           showText={showText}
@@ -381,39 +520,49 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
         </div>
       )}
 
-      <div className="settings-field">
-        <label htmlFor={`${id}-awake`}>Keep the computer awake</label>
-        <select
-          id={`${id}-awake`}
-          value={view.stayAwake}
-          aria-disabled={isBusy}
-          aria-describedby={`${id}-awake-hint`}
-          onChange={(event) => {
-            if (isBusy) return;
-            const value = event.target.value as StayAwake;
-            void change({ kind: "stay_awake", value }, "awake");
-          }}
-        >
-          {STAY_AWAKE_ORDER.map((value) => (
-            <option key={value} value={value}>
-              {STAY_AWAKE_LABELS[value]}
-            </option>
-          ))}
-        </select>
-        <p className="hint" id={`${id}-awake-hint`}>
-          {STAY_AWAKE_TEXT}
-        </p>
-        {outcomeLine("awake")}
-      </div>
+      {!settingsKnown && (
+        <div className="settings-field">
+          <p className="hint">{SETTINGS_LATER_TEXT}</p>
+        </div>
+      )}
 
-      <OwnRelayForm
-        coreValue={view.ownRelay}
-        busy={isBusy}
-        outcome={outcomeLine("relay")}
-        onSave={(url) =>
-          run("own_relay", "relay", () => api.setRemoteAccess({ kind: "own_relay", url }))
-        }
-      />
+      {settingsKnown && (
+        <div className="settings-field">
+          <label htmlFor={`${id}-awake`}>Keep the computer awake</label>
+          <select
+            id={`${id}-awake`}
+            value={view.stayAwake}
+            aria-disabled={isBusy}
+            aria-describedby={`${id}-awake-hint`}
+            onChange={(event) => {
+              if (isBusy) return;
+              const value = event.target.value as StayAwake;
+              void change({ kind: "stay_awake", value }, "awake");
+            }}
+          >
+            {STAY_AWAKE_ORDER.map((value) => (
+              <option key={value} value={value}>
+                {STAY_AWAKE_LABELS[value]}
+              </option>
+            ))}
+          </select>
+          <p className="hint" id={`${id}-awake-hint`}>
+            {STAY_AWAKE_TEXT}
+          </p>
+          {outcomeLine("awake")}
+        </div>
+      )}
+
+      {settingsKnown && (
+        <OwnRelayForm
+          coreValue={view.ownRelay}
+          busy={isBusy}
+          outcome={outcomeLine("relay")}
+          onSave={(url) =>
+            run("own_relay", "relay", () => api.setRemoteAccess({ kind: "own_relay", url }))
+          }
+        />
+      )}
 
       <div className="settings-field">
         <div className="settings-actions settings-actions-top">
@@ -455,6 +604,8 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
 function PairingPart(props: {
   view: RemoteAccessView;
   clock: number;
+  /** The clock passed the end of the code: the code is hidden. */
+  expired: boolean;
   busy: boolean;
   making: boolean;
   showText: boolean;
@@ -487,7 +638,18 @@ function PairingPart(props: {
       {pairing === null && (
         <div className="settings-actions settings-actions-top">{pairButton("Pair a phone")}</div>
       )}
-      {pairing !== null && pairing.step.kind === "show_code" && (
+      {pairing !== null && pairing.step.kind === "show_code" && props.expired && (
+        <>
+          <p role="status">{endedText({ kind: "no_code" })}</p>
+          <div className="settings-actions settings-actions-top">
+            {on && pairButton("Pair again")}
+            <button type="button" onClick={props.onLeave}>
+              Close
+            </button>
+          </div>
+        </>
+      )}
+      {pairing !== null && pairing.step.kind === "show_code" && !props.expired && (
         <div className="remote-code">
           <QrCode text={pairing.text} label="The pairing code as a QR code" />
           <div className="remote-code-side">
