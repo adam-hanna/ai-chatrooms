@@ -139,6 +139,7 @@ export const COMMANDS = {
   startFresh: "start_fresh",
   startUpdate: "start_update",
   stopTurn: "stop_turn",
+  thirdPartyNotices: "third_party_notices",
   updateRoom: "update_room",
   worktreeStatus: "worktree_status",
 } as const;
@@ -663,6 +664,15 @@ export async function dismissUpdateResult(): Promise<void> {
 /** Opens the release page in the browser. The core has the URL. */
 export async function openReleasePage(): Promise<void> {
   await call<null>(COMMANDS.openReleasePage);
+}
+
+/**
+ * The text of the file with the licence notices of the third-party code in
+ * the package of the app (#605). The core reads the file itself. A build with
+ * no file rejects with `not_found`.
+ */
+export function thirdPartyNotices(): Promise<string> {
+  return call<string>(COMMANDS.thirdPartyNotices);
 }
 
 /** The switch "Check for updates". */
