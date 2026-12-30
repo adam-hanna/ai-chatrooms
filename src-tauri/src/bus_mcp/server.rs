@@ -61,12 +61,14 @@
 //!
 //!    Each other result is `404`: a refusal, an error, a time limit or an
 //!    unknown state (fail closed). A refused request takes no member slot.
-//!    Only the first refusal of each token, bound record and phase (before
-//!    and after the seal) is reported: one warning (the member and the
+//!    Only the first refusal of each token, bound record, phase (before and
+//!    after the seal) and class is reported: one warning (the member and the
 //!    class, never the token or an address) and one [`BusEvent::PeerRefused`]
-//!    with `try_send` only; only it reads each process for the class. Each
-//!    later one writes a debug line. The classes "in the tree" and "unknown"
-//!    mark the slot while it still holds the process of the check.
+//!    with `try_send` only. Each later one writes a debug line. When no
+//!    candidate holds the socket, only the first such refusal of a phase
+//!    reads each process for the class; each later one looks only in the
+//!    tree of the member. The classes "in the tree" and "unknown" mark the
+//!    slot while it still holds the process of the check.
 //! 3. The request must have exactly one `Host`, `127.0.0.1:<port>` or
 //!    `localhost:<port>`, a request target with no authority, and no
 //!    `Origin` header. Else `403`. A browser sends `Origin` with each
@@ -419,23 +421,26 @@ impl BusCore {
         }
     }
 
-    /// #431: `true` for the first refusal of `slot` with `process` in the
-    /// phase `after_seal`: only that refusal is reported (one warning, one
-    /// [`BusEvent::PeerRefused`]) and gets the class of its owner. Each later
-    /// call for the same key gives `false`. The claim and the record are one
-    /// step under the lock, so two refusals at the same time cannot both be
-    /// the first.
+    /// #431: `true` for the first claim of `key` for `slot` with `process`
+    /// in the phase `after_seal` (design section 7.5). For a class, only
+    /// that refusal is reported (one warning, one [`BusEvent::PeerRefused`]):
+    /// at most one report for each class, so at most three for each slot,
+    /// record and phase. For [`ReportKey::WideRead`], only that refusal reads
+    /// each process for its class. Each later call for the same key gives
+    /// `false`. The claim and the record are one step under the lock, so two
+    /// refusals at the same time cannot both be the first.
     fn claim_report(
         &self,
         slot: &Arc<BusPeer>,
         process: Option<&Arc<PeerProcess>>,
         after_seal: bool,
+        key: ReportKey,
     ) -> bool {
         let mut reported = self.reported.lock().unwrap_or_else(PoisonError::into_inner);
         reported.retain(Reported::is_live);
         if reported
             .iter()
-            .any(|known| known.is(slot, process, after_seal))
+            .any(|known| known.is(slot, process, after_seal, key))
         {
             return false;
         }
@@ -443,6 +448,7 @@ impl BusCore {
             slot: Arc::downgrade(slot),
             process: process.map(Arc::downgrade),
             after_seal,
+            key,
         });
         true
     }
@@ -477,12 +483,23 @@ impl BusCore {
     }
 }
 
-/// #431: the key of one reported refusal (see [`BusCore::claim_report`]).
+/// #431: what a claim of [`BusCore::claim_report`] is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportKey {
+    /// The one report of a class.
+    Class(RefusedOwner),
+    /// The one read of each process for the class of a refusal where no
+    /// candidate holds the socket ([`classify_owner`]).
+    WideRead,
+}
+
+/// #431: the key of one claim (see [`BusCore::claim_report`]).
 struct Reported {
     slot: Weak<BusPeer>,
     /// `None`: a refusal with no bound process (no bind, no address).
     process: Option<Weak<PeerProcess>>,
     after_seal: bool,
+    key: ReportKey,
 }
 
 impl Reported {
@@ -500,6 +517,7 @@ impl Reported {
         slot: &Arc<BusPeer>,
         process: Option<&Arc<PeerProcess>>,
         after_seal: bool,
+        key: ReportKey,
     ) -> bool {
         let same_process = match (&self.process, process) {
             (None, None) => true,
@@ -509,6 +527,7 @@ impl Reported {
             _ => false,
         };
         self.after_seal == after_seal
+            && self.key == key
             && same_process
             && self
                 .slot
@@ -1341,7 +1360,7 @@ impl PeerCheck<'_> {
     }
 
     /// A refusal of a request with a valid token, with a known class: the
-    /// first refusal of its slot, record and phase is reported (see
+    /// first refusal of its slot, record, phase and class is reported (see
     /// [`PeerCheck::finish_refusal`]). Returns `false` for the caller.
     fn refuse(
         &self,
@@ -1349,17 +1368,22 @@ impl PeerCheck<'_> {
         reason: PeerRefusal,
         owner: RefusedOwner,
     ) -> bool {
-        let first = self
-            .core
-            .claim_report(self.slot, process, after_seal(process));
+        let first = self.core.claim_report(
+            self.slot,
+            process,
+            after_seal(process),
+            ReportKey::Class(owner),
+        );
         self.finish_refusal(process, reason, Some(owner), first)
     }
 
     /// The end of each refusal (design section 7.5). `owner` is `None` for a
-    /// later refusal that the bus did not classify (no second read of all
-    /// processes). Only the first refusal of the slot, record and phase
-    /// (`first`, from [`BusCore::claim_report`]) gives the one warning and
-    /// the one [`BusEvent::PeerRefused`]; each later one only a debug line.
+    /// refusal that the bus could not classify: no candidate holds the
+    /// socket, the one read of each process of the phase was used already,
+    /// and no process of the tree of the member holds it. Only the first
+    /// refusal of the slot, record, phase and class (`first`, from
+    /// [`BusCore::claim_report`]) gives the one warning and the one
+    /// [`BusEvent::PeerRefused`]; each later one only a debug line.
     /// The classes "in the tree" and "unknown" mark the slot, but only while
     /// the slot still holds the process of the check: a late refusal of the
     /// old process after a new bind (the #490 retry) does not mark the slot
@@ -1425,6 +1449,8 @@ struct OwnerRead {
     all: Vec<ProcessFacts>,
     /// The record was `Learning` at the read.
     learning: bool,
+    /// The candidates of the lookup.
+    candidates: Vec<ProcessIdentity>,
 }
 
 /// #431: the steps 2 to 5 of `docs/design-agent-identity.md`, section 7.1,
@@ -1531,36 +1557,50 @@ async fn check_peer(check: PeerCheck<'_>, connection: Option<&Connection>) -> bo
             connection.keep_proof(owner);
             true
         }
-        // No candidate holds the client end. Only the first refusal of the
-        // slot, record and phase needs the class, and so the second read of
-        // each process (review of PR #597, P2-1): a loop of requests with a
-        // copy of a token costs one lookup of the candidates each.
+        // No candidate holds the client end. Only the first such refusal of
+        // the slot, record and phase reads each process for the class
+        // (review of PR #597, P2-1): a loop of requests with a copy of a
+        // token cannot make a read of each process for each request. Each
+        // later one looks only in the tree of the member (review round 2,
+        // P1-1), so a refusal of the CLI itself (a shim, a process of its
+        // commands) still gets the class "in the tree", its report and the
+        // mark after a first refusal of another class.
         Ok(None) => {
-            let first =
-                check
-                    .core
-                    .claim_report(check.slot, Some(&process), after_seal(Some(&process)));
-            if !first {
-                return check.finish_refusal(
-                    Some(&process),
-                    PeerRefusal::OtherProcess,
-                    None,
-                    false,
-                );
-            }
+            let wide = check.core.claim_report(
+                check.slot,
+                Some(&process),
+                after_seal(Some(&process)),
+                ReportKey::WideRead,
+            );
             let lookup = Arc::clone(&check.lookup);
             let task_process = Arc::clone(&process);
+            let candidates = read.candidates;
             let task = tokio::task::spawn_blocking(move || {
-                classify_owner(lookup.as_ref(), &task_process, client, server)
+                if wide {
+                    Some(classify_owner(
+                        lookup.as_ref(),
+                        &task_process,
+                        client,
+                        server,
+                    ))
+                } else {
+                    tree_owner(lookup.as_ref(), &task_process, &candidates, client, server)
+                }
             });
             let owner = match tokio::time::timeout(check.limits.lookup, task).await {
                 Ok(Ok(owner)) => owner,
-                Ok(Err(_)) | Err(_) => RefusedOwner::Unknown,
+                // A panic or the time limit: cannot tell.
+                Ok(Err(_)) | Err(_) => Some(RefusedOwner::Unknown),
             };
             if !check.token_still_live() {
                 return false;
             }
-            check.finish_refusal(Some(&process), PeerRefusal::OtherProcess, Some(owner), true)
+            match owner {
+                Some(owner) => check.refuse(Some(&process), PeerRefusal::OtherProcess, owner),
+                None => {
+                    check.finish_refusal(Some(&process), PeerRefusal::OtherProcess, None, false)
+                }
+            }
         }
     }
 }
@@ -1588,6 +1628,61 @@ fn read_owner(
         owner: lookup.owner(&candidates, client, server),
         all,
         learning,
+        candidates,
+    }
+}
+
+/// #431: the most processes of the tree of a member that [`tree_owner`]
+/// reads. A tree with more processes is cut: a process past the limit is
+/// not found, and its refusal stays with no class.
+const MAX_TREE_PROCESSES: usize = 256;
+
+/// #431 (review round 2 of PR #597, P1-1): `Some(InTree)` when a process of
+/// the tree of the member holds the client end: a descendant of the leader
+/// or of the bound identity, not in `candidates` (the lookup of the
+/// candidates found nothing). `Some(Unknown)` for an error of the lookup
+/// (cannot tell, as in design section 7.5). `None` when no process of the
+/// tree holds it, or the tree has no process besides the roots and the
+/// candidates (then it does no lookup). It reads the children of each
+/// process of the tree (`platform::children_of`), at most
+/// [`MAX_TREE_PROCESSES`], and not each process of the system. On macOS
+/// that is one call of the system for each process of the tree.
+fn tree_owner(
+    lookup: &dyn PeerLookup,
+    process: &PeerProcess,
+    candidates: &[ProcessIdentity],
+    client: SocketAddrV4,
+    server: SocketAddrV4,
+) -> Option<RefusedOwner> {
+    let mut roots = vec![process.leader()];
+    if let PeerState::Bound(identity) = process.state()
+        && identity != process.leader()
+    {
+        roots.push(identity);
+    }
+    let mut tree: Vec<ProcessIdentity> = Vec::new();
+    let mut index = 0;
+    let mut parents = roots.clone();
+    while let Some(parent) = parents.get(index).copied() {
+        index += 1;
+        for child in platform::children_of(&parent) {
+            if tree.len() >= MAX_TREE_PROCESSES {
+                break;
+            }
+            if !roots.contains(&child) && !tree.contains(&child) {
+                tree.push(child);
+                parents.push(child);
+            }
+        }
+    }
+    tree.retain(|identity| !candidates.contains(identity));
+    if tree.is_empty() {
+        return None;
+    }
+    match lookup.owner(&tree, client, server) {
+        Ok(Some(_)) => Some(RefusedOwner::InTree),
+        Ok(None) => None,
+        Err(_) => Some(RefusedOwner::Unknown),
     }
 }
 

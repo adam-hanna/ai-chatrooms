@@ -51,6 +51,10 @@ struct FakeLookup {
     queue: StdMutex<std::collections::VecDeque<Owner>>,
     delay: StdMutex<Duration>,
     calls: AtomicUsize,
+    /// The calls that got the parent of the test process as a candidate:
+    /// the reads of each process (the parent is never in the tree of a
+    /// member of a test).
+    wide: AtomicUsize,
     held: StdMutex<bool>,
     wake: Condvar,
 }
@@ -62,6 +66,7 @@ impl FakeLookup {
             queue: StdMutex::new(std::collections::VecDeque::new()),
             delay: StdMutex::new(Duration::ZERO),
             calls: AtomicUsize::new(0),
+            wide: AtomicUsize::new(0),
             held: StdMutex::new(false),
             wake: Condvar::new(),
         })
@@ -73,6 +78,10 @@ impl FakeLookup {
 
     fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
+    }
+
+    fn wide(&self) -> usize {
+        self.wide.load(Ordering::SeqCst)
     }
 
     /// Holds each call until the returned guard is dropped: also when an
@@ -106,6 +115,9 @@ impl PeerLookup for FakeLookup {
     ) -> std::io::Result<Option<ProcessIdentity>> {
         let queued = self.queue.lock().unwrap().pop_front();
         self.calls.fetch_add(1, Ordering::SeqCst);
+        if candidates.contains(&parent()) {
+            self.wide.fetch_add(1, Ordering::SeqCst);
+        }
         let mut held = self.held.lock().unwrap();
         while *held {
             held = self.wake.wait(held).unwrap();
@@ -215,6 +227,16 @@ async fn call_on(stream: &mut TcpStream, bus: &BusServer, url: &BusUrl) -> u16 {
 /// The identity of the test process.
 fn me() -> ProcessIdentity {
     test_process_peer().leader()
+}
+
+/// The identity of the parent of the test process: a live process that is
+/// in the tree of no member of a test.
+fn parent() -> ProcessIdentity {
+    static PARENT: std::sync::OnceLock<ProcessIdentity> = std::sync::OnceLock::new();
+    *PARENT.get_or_init(|| {
+        let ppid = platform::facts(std::process::id()).unwrap().ppid;
+        platform::facts(ppid).unwrap().identity()
+    })
 }
 
 /// A refusal event of the implementer.
@@ -984,60 +1006,87 @@ async fn a_full_event_channel_drops_the_event_and_the_answer_comes_at_once() {
     let core = &rig.bus.core;
     let slot = Arc::new(BusPeer::default());
     let process = PeerProcess::own_process();
-    assert!(core.claim_report(&slot, Some(&process), false));
-    assert!(!core.claim_report(&slot, Some(&process), false));
-    assert!(core.claim_report(&slot, Some(&process), true));
-    assert!(!core.claim_report(&slot, Some(&process), true));
-    assert!(core.claim_report(&slot, None, false));
-    assert!(core.claim_report(&slot, Some(&PeerProcess::own_process()), false));
-    assert!(core.claim_report(&Arc::new(BusPeer::default()), Some(&process), false));
+    let other = ReportKey::Class(RefusedOwner::Other);
+    assert!(core.claim_report(&slot, Some(&process), false, other));
+    assert!(!core.claim_report(&slot, Some(&process), false, other));
+    assert!(core.claim_report(&slot, Some(&process), true, other));
+    assert!(!core.claim_report(&slot, Some(&process), true, other));
+    assert!(core.claim_report(&slot, None, false, other));
+    assert!(core.claim_report(&slot, Some(&PeerProcess::own_process()), false, other));
+    assert!(core.claim_report(&Arc::new(BusPeer::default()), Some(&process), false, other));
+    // One report for each class, and one read of each process.
+    for key in [
+        ReportKey::Class(RefusedOwner::InTree),
+        ReportKey::Class(RefusedOwner::Unknown),
+        ReportKey::WideRead,
+    ] {
+        assert!(core.claim_report(&slot, Some(&process), false, key));
+        assert!(!core.claim_report(&slot, Some(&process), false, key));
+    }
 }
 
-/// Review of PR #597, P2-1 (design 7.5 and 11.1): many refused requests of
-/// one token give one warning and one event for each phase (before the
-/// seal, after the seal), and only the first refusal of a phase reads each
-/// process for its class: each later one costs the one lookup of the
-/// candidates. Each request still gets `404`.
+/// Review of PR #597, P2-1, and review round 2, P1-1 (design 7.5 and
+/// 11.1): many refused requests of one token give at most one warning and
+/// one event for each class in each phase (before the seal, after the
+/// seal), whatever their order, and only one read of each process for each
+/// phase. Each request still gets `404`. The classes: "other" (a copy in
+/// another process, from the one read of each process), "unknown" (a
+/// lookup error) and "in the tree" (a grandchild of the leader, where the
+/// test can start one), then a request that no process of the tree holds
+/// (no class).
 #[tokio::test]
 async fn many_refusals_give_one_report_and_one_wide_lookup_for_each_phase() {
     let logs = crate::logging::capture(tracing::Level::WARN);
     let mut rig = Rig::new(PEER_LIMITS, Owner::Nobody).await;
     let process = PeerProcess::own_process();
     let url = rig.bound(&process);
+    let tree = has_unix_tools().then(|| Tree::launcher(1));
     const COUNT: usize = 20;
-    for _ in 0..COUNT {
-        assert_eq!(call(&rig.bus, &url).await, 404);
-    }
-    // One lookup of the candidates for each request, and one lookup of the
-    // class for the first one.
-    assert_eq!(rig.lookup.calls(), COUNT + 1);
-    process.seal();
-    for _ in 0..COUNT {
-        assert_eq!(call(&rig.bus, &url).await, 404);
-    }
-    assert_eq!(rig.lookup.calls(), 2 * (COUNT + 1));
-    assert_eq!(
-        rig.drain(),
-        [
-            refused(
-                &rig.fixture,
-                PeerRefusal::OtherProcess,
-                RefusedOwner::Unknown,
-                true
+    let mut expected = Vec::new();
+    let mut requests = 0;
+    for after_seal in [false, true] {
+        if after_seal {
+            process.seal();
+        }
+        let mut owners = vec![
+            (
+                Owner::Is(parent()),
+                Some((PeerRefusal::OtherProcess, RefusedOwner::Other)),
             ),
-            refused(
-                &rig.fixture,
-                PeerRefusal::OtherProcess,
-                RefusedOwner::Unknown,
-                false
+            (
+                Owner::Fails,
+                Some((PeerRefusal::Unknown, RefusedOwner::Unknown)),
             ),
-        ]
-    );
+        ];
+        if let Some(tree) = &tree {
+            owners.push((
+                Owner::Is(tree.children[0]),
+                Some((PeerRefusal::OtherProcess, RefusedOwner::InTree)),
+            ));
+        }
+        owners.push((Owner::Nobody, None));
+        for (owner, report) in owners {
+            rig.lookup.set(owner);
+            for _ in 0..COUNT {
+                assert_eq!(call(&rig.bus, &url).await, 404);
+                requests += 1;
+            }
+            if let Some((reason, class)) = report {
+                expected.push(refused(&rig.fixture, reason, class, !after_seal));
+            }
+        }
+        // One read of each process in the phase.
+        assert_eq!(rig.lookup.wide(), usize::from(after_seal) + 1);
+    }
+    // At most one more lookup for each request than the lookup of the
+    // candidates: the read of each process or the lookup of the tree.
+    assert!(rig.lookup.calls() <= 2 * requests, "{}", rig.lookup.calls());
+    assert_eq!(rig.drain(), expected);
     let text = logs.text();
     assert_eq!(
         text.matches("the bus refused a request with the token of a member")
             .count(),
-        2,
+        expected.len(),
         "{text}"
     );
     assert!(!text.contains(&token_of(&url)), "{text}");
@@ -1045,6 +1094,128 @@ async fn many_refusals_give_one_report_and_one_wide_lookup_for_each_phase() {
     let again = rig.bound(&PeerProcess::own_process());
     assert_eq!(call(&rig.bus, &again).await, 404);
     assert_eq!(rig.drain().len(), 1);
+}
+
+/// Review round 2 of PR #597, P1-1, case 1: a report of the class "other"
+/// (a copy of the token in another process) does not take the report of a
+/// later lookup error after the seal: the event of the class "unknown"
+/// comes, and the slot gets the mark.
+#[tokio::test]
+async fn an_other_report_does_not_hide_a_later_unknown_report() {
+    let mut rig = Rig::new(PEER_LIMITS, Owner::Is(parent())).await;
+    let process = PeerProcess::own_process();
+    process.seal();
+    let url = rig.bound(&process);
+    assert_eq!(call(&rig.bus, &url).await, 404);
+    assert!(!url.peer().refused());
+    rig.lookup.set(Owner::Fails);
+    assert_eq!(call(&rig.bus, &url).await, 404);
+    assert_eq!(
+        rig.drain(),
+        [
+            refused(
+                &rig.fixture,
+                PeerRefusal::OtherProcess,
+                RefusedOwner::Other,
+                false
+            ),
+            refused(
+                &rig.fixture,
+                PeerRefusal::Unknown,
+                RefusedOwner::Unknown,
+                false
+            ),
+        ]
+    );
+    assert!(url.peer().refused());
+}
+
+/// Review round 2 of PR #597, P1-1, case 2: after a report of the class
+/// "other", a child of the sealed bound process (no candidate after the
+/// seal) still gets the class "in the tree", its event and the mark.
+#[tokio::test]
+async fn an_other_report_does_not_hide_a_later_process_of_the_tree() {
+    if !has_unix_tools() {
+        return;
+    }
+    let tree = Tree::launcher(1);
+    let process = PeerProcess::new(tree.leader);
+    process.seal();
+    // The test process is the parent of the leader: outside the tree.
+    let mut rig = Rig::new(PEER_LIMITS, Owner::Is(me())).await;
+    let url = rig.bound(&process);
+    assert_eq!(call(&rig.bus, &url).await, 404);
+    assert!(!url.peer().refused());
+    rig.lookup.set(Owner::Is(tree.children[0]));
+    assert_eq!(call(&rig.bus, &url).await, 404);
+    assert_eq!(
+        rig.drain(),
+        [
+            refused(
+                &rig.fixture,
+                PeerRefusal::OtherProcess,
+                RefusedOwner::Other,
+                false
+            ),
+            refused(
+                &rig.fixture,
+                PeerRefusal::OtherProcess,
+                RefusedOwner::InTree,
+                false
+            ),
+        ]
+    );
+    assert!(url.peer().refused());
+}
+
+/// Review round 2 of PR #597, P1-1, case 3 (design 11.1, a CLI that
+/// connects through a shim): before the seal, after a report of the class
+/// "other", the connection of the CLI itself through a grandchild of the
+/// leader (no candidate) gets the class "in the tree", its event and the
+/// mark, so the failed start check of the driver names the cause.
+#[tokio::test]
+async fn an_other_report_does_not_hide_the_cause_of_a_failed_start() {
+    if !has_unix_tools() {
+        return;
+    }
+    // The test process starts the `sh`, which starts the `cat`: with the
+    // test process as the leader, the `cat` is a grandchild.
+    let tree = Tree::launcher(1);
+    let process = PeerProcess::own_process();
+    let mut rig = Rig::new(PEER_LIMITS, Owner::Is(parent())).await;
+    let url = rig.bound(&process);
+    assert_eq!(call(&rig.bus, &url).await, 404);
+    assert!(!url.peer().refused());
+    rig.lookup.set(Owner::Is(tree.children[0]));
+    assert_eq!(call(&rig.bus, &url).await, 404);
+    assert_eq!(process.state(), PeerState::Learning);
+    assert_eq!(
+        rig.drain(),
+        [
+            refused(
+                &rig.fixture,
+                PeerRefusal::OtherProcess,
+                RefusedOwner::Other,
+                true
+            ),
+            refused(
+                &rig.fixture,
+                PeerRefusal::OtherProcess,
+                RefusedOwner::InTree,
+                true
+            ),
+        ]
+    );
+    assert!(url.peer().refused());
+    // The text of the failed start check, as the drivers make it.
+    let message = crate::bus_mcp::with_peer_cause(
+        "The bus MCP server did not connect.".to_owned(),
+        url.peer().refused(),
+    );
+    assert!(
+        message.ends_with(crate::bus_mcp::PEER_REFUSED_CAUSE),
+        "{message}"
+    );
 }
 
 /// Review of PR #597, P3-1: a lookup that passed its limit changes nothing
