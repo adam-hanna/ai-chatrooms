@@ -73,6 +73,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use sqlx::SqlitePool;
 use sqlx::migrate::Migrator;
@@ -300,11 +301,14 @@ pub(super) async fn make_copy(
         )));
     }
     let dir = data_dir.clone();
-    let existing = blocking(move || list_copies(&dir))
+    let existing = blocking(move || copies_by_name(&dir))
         .await
         .map_err(&failure)?;
     // The list is newest first.
-    let same_target = existing.iter().find(|copy| copy.target_version == version);
+    let same_target = existing
+        .iter()
+        .map(|(copy, _)| copy)
+        .find(|copy| copy.target_version == version);
     let mut at = now;
     let mut same_as = None;
     if let Some(copy) = same_target {
@@ -552,28 +556,66 @@ async fn check_copy(partial: &Path, last_migration: i64) -> Result<(), StepError
     checked.and(closed)
 }
 
+/// The time limit of the read of the base version of one copy in
+/// [`list_copies`] (issue #574). The read opens a local file; a copy that
+/// does not answer in this time shows no base version.
+const BASE_READ_LIMIT: Duration = Duration::from_secs(2);
+
 /// Each database copy in the data directory `data_dir`, newest first
 /// (`DataInfo.copies`). Only regular files with the name form
 /// `before-<version>-<YYYYMMDDTHHMMSSZ>.db` count. A partial copy does not.
+///
+/// The base version of each copy (`DatabaseCopy::base_version`, issue #574)
+/// comes from one read of the copy with [`facts_of`]: read-only and
+/// `immutable`, so the read changes no file and makes no side file. Each
+/// read has the time limit [`BASE_READ_LIMIT`]. A copy that cannot be read
+/// in time gets `None`, and the list goes on.
 ///
 /// # Errors
 ///
 /// Returns an I/O error when `backups/` is a link or not a folder, or when
 /// the folder cannot be read. No `backups/` gives an empty list.
-pub fn list_copies(data_dir: &Path) -> std::io::Result<Vec<DatabaseCopy>> {
+pub async fn list_copies(data_dir: &Path) -> std::io::Result<Vec<DatabaseCopy>> {
+    let dir = data_dir.to_path_buf();
+    let found = tokio::task::spawn_blocking(move || copies_by_name(&dir))
+        .await
+        .map_err(std::io::Error::other)??;
+    let mut copies = Vec::with_capacity(found.len());
+    for (mut copy, path) in found {
+        copy.base_version = match tokio::time::timeout(BASE_READ_LIMIT, facts_of(&path)).await {
+            Ok(Ok(facts)) => facts.base,
+            Ok(Err(error)) => {
+                tracing::warn!(error = %StepError::Sql(error), "cannot read the base version of a database copy");
+                None
+            }
+            Err(_) => {
+                tracing::warn!("the read of the base version of a database copy took too long");
+                None
+            }
+        };
+        copies.push(copy);
+    }
+    Ok(copies)
+}
+
+/// [`list_copies`] from the names alone, with the path of each copy, and
+/// with no base version.
+fn copies_by_name(data_dir: &Path) -> std::io::Result<Vec<(DatabaseCopy, PathBuf)>> {
     let mut copies = Vec::new();
     for (name, path) in entries(data_dir)? {
         let Some((target_version, made_at)) = parse_copy_name(&name) else {
             continue;
         };
         let bytes = std::fs::symlink_metadata(&path)?.len();
-        copies.push(DatabaseCopy {
+        let copy = DatabaseCopy {
             target_version,
             made_at,
             bytes,
-        });
+            base_version: None,
+        };
+        copies.push((copy, path));
     }
-    copies.sort_by(|a, b| {
+    copies.sort_by(|(a, _), (b, _)| {
         b.made_at
             .cmp(&a.made_at)
             .then_with(|| b.target_version.cmp(&a.target_version))
@@ -1314,8 +1356,13 @@ mod tests {
             removed
         }
 
+        /// The copies by their names, with no base version.
         fn copies(&self) -> Vec<DatabaseCopy> {
-            list_copies(self.data()).unwrap()
+            copies_by_name(self.data())
+                .unwrap()
+                .into_iter()
+                .map(|(copy, _)| copy)
+                .collect()
         }
 
         /// The names of each entry in `backups/`, sorted.
@@ -2475,6 +2522,58 @@ mod tests {
         assert_eq!(rig.copies(), three);
     }
 
+    /// Issue #574: `list_copies` gives the base version of each copy: the
+    /// version that last started completely in it, which opens it. A copy of
+    /// a database of `v0.1.0` (no key) and a copy that cannot be read have
+    /// none, and the list does not fail. The read changes no copy and makes
+    /// no side file.
+    #[tokio::test]
+    async fn the_list_gives_the_base_version_of_each_copy() {
+        let rig = Rig::new();
+        // `v0.1.0` writes no key, so the copy for 0.2.0 has no base.
+        rig.open("0.1.0", &v010()).await.unwrap().close().await;
+        rig.clock.advance(DAY);
+        rig.start("0.2.0", &v010()).await;
+        // 0.2.0 started completely, so the copy for 0.3.0 has the base 0.2.0.
+        rig.clock.advance(DAY);
+        rig.open("0.3.0", &v010()).await.unwrap().close().await;
+        let damaged = rig
+            .backups()
+            .join(copy_file_name("0.1.5", t0() - 1000).unwrap());
+        std::fs::write(&damaged, b"not a database").unwrap();
+
+        let stamp = || {
+            rig.backup_names()
+                .into_iter()
+                .map(|name| {
+                    let meta = std::fs::metadata(rig.backups().join(&name)).unwrap();
+                    (name, meta.len(), meta.modified().unwrap())
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = stamp();
+        let listed = list_copies(rig.data()).await.unwrap();
+        let shown: Vec<(&str, Option<&str>)> = listed
+            .iter()
+            .map(|copy| (copy.target_version.as_str(), copy.base_version.as_deref()))
+            .collect();
+        assert_eq!(
+            shown,
+            [("0.3.0", Some("0.2.0")), ("0.2.0", None), ("0.1.5", None)]
+        );
+        // The same copies as the names give, with the base version added.
+        let by_name: Vec<DatabaseCopy> = listed
+            .iter()
+            .map(|copy| DatabaseCopy {
+                base_version: None,
+                ..copy.clone()
+            })
+            .collect();
+        assert_eq!(by_name, rig.copies());
+        assert_eq!(stamp(), before, "the list changed a file in backups/");
+        assert_eq!(std::fs::read(&damaged).unwrap(), b"not a database");
+    }
+
     #[tokio::test]
     async fn the_copy_of_the_running_version_goes_after_30_days() {
         let rig = Rig::new();
@@ -2612,7 +2711,7 @@ mod tests {
         std::fs::write(&foreign, b"not of the app").unwrap();
         dir_link(outside.path(), &rig.backups()).unwrap();
 
-        assert!(list_copies(rig.data()).is_err());
+        assert!(list_copies(rig.data()).await.is_err());
         assert!(delete_copies(rig.data()).is_err());
         let text = rig.open("0.2.0", &v010()).await.unwrap_err().to_string();
         assert!(text.contains("the copy failed"), "{text}");
@@ -2627,7 +2726,7 @@ mod tests {
 
         let file = Rig::new();
         std::fs::write(file.backups(), b"a file").unwrap();
-        assert!(list_copies(file.data()).is_err());
+        assert!(list_copies(file.data()).await.is_err());
         assert!(delete_copies(file.data()).is_err());
     }
 

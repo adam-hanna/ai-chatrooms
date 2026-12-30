@@ -22,11 +22,12 @@
 //! be `true`. It sets its own version rule ("newer only"), and the public
 //! key comes only from `tauri.conf.json`.
 //!
-//! The plugin reads the body of `latest.json` with no size limit, and it
-//! gives the source no hook to set one (reqwest has no limit for a body,
-//! and a layer of the connection cannot see the bytes). The 30 s limit of a
-//! check and the address rules (the first request goes only to the release
-//! prefix) bound it.
+//! The source reads `latest.json` itself, with at most
+//! [`MAX_MANIFEST_BYTES`], and gives the parsed manifest to the plugin
+//! (`Updater::restore_update`). The check of the plugin reads the body with
+//! no size limit and gives the source no hook to set one (issue #571).
+//! `restore_update` applies the same target and version rules as the check
+//! of the plugin, and it always needs a signature that names the version.
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
@@ -61,6 +62,17 @@ pub const MAX_PACKAGE_BYTES: u64 = 500_000_000;
 /// The most redirects of one request. GitHub makes two for
 /// `releases/latest/download/…`.
 pub const MAX_REDIRECTS: usize = 10;
+
+/// The largest `latest.json`, in bytes (1 MiB, issue #571). A manifest of
+/// section 10.4 has about 2 KB: 3 packages and notes of at most a few
+/// hundred characters. The source counts the bytes as they come, also with
+/// no `Content-Length` or a false one, and never holds more than this.
+pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+
+/// The `User-Agent` of the request of the manifest: the same text as the
+/// plugin sends (section 5.3). The plugin does not give its constant; a
+/// test checks this version against `Cargo.lock`.
+const MANIFEST_USER_AGENT: &str = "tauri-plugin-updater/2.14.1";
 
 /// Makes the plugin (section 4, "Who registers the plugin"). It reads
 /// `plugins.updater` of `tauri.conf.json`: register it only when that key
@@ -300,8 +312,9 @@ impl<R: Runtime> PluginSource<R> {
         self.app.config().plugins.0.get(UPDATER_CONFIG_KEY).cloned()
     }
 
-    /// The updater of the plugin with the rules and the limits.
-    fn updater(&self) -> Result<tauri_plugin_updater::Updater, UpdateError> {
+    /// The updater of the plugin with the rules and the limits, and the
+    /// endpoints of a check.
+    fn updater(&self) -> Result<(tauri_plugin_updater::Updater, Vec<Url>), UpdateError> {
         // The plugin is registered only with its configuration, and
         // `updater_builder` needs the plugin.
         let Some(config) = self.updater_config() else {
@@ -322,14 +335,43 @@ impl<R: Runtime> PluginSource<R> {
         if endpoints.iter().all(is_loopback) {
             builder = builder.no_proxy();
         }
-        builder = builder.endpoints(endpoints).map_err(check)?;
+        builder = builder.endpoints(endpoints.clone()).map_err(check)?;
         if let Some(key) = manifest_key(self.settings.package) {
             builder = builder.target(key);
         }
         if let Some(path) = &self.settings.executable_path {
             builder = builder.executable_path(path);
         }
-        builder.build().map_err(check)
+        Ok((builder.build().map_err(check)?, endpoints))
+    }
+
+    /// Reads `latest.json` from the first endpoint that gives one, with the
+    /// rules of the check of the plugin: `204 No Content` is no offer, and
+    /// a failed endpoint lets the next one answer. `None`: no offer.
+    async fn manifest(&self, endpoints: &[Url]) -> Result<Option<serde_json::Value>, UpdateError> {
+        let mut client = reqwest::ClientBuilder::new()
+            .user_agent(MANIFEST_USER_AGENT)
+            .timeout(self.settings.limits.check_timeout);
+        // A system proxy must not see a request to the loopback address.
+        if endpoints.iter().all(is_loopback) {
+            client = client.no_proxy();
+        }
+        install_tls_provider();
+        let client = client_rules(client, self.settings.rules)
+            .build()
+            .map_err(|error| UpdateError::Check(error_text(&error)))?;
+        let mut last_error = "no endpoint".to_owned();
+        for url in endpoints {
+            match read_manifest(&client, url, MAX_MANIFEST_BYTES).await {
+                Ok(Manifest::NoContent) => return Ok(None),
+                Ok(Manifest::Json(value)) => return Ok(Some(value)),
+                Err(error) => {
+                    tracing::warn!(%url, %error, "the check of updates failed at this endpoint");
+                    last_error = error;
+                }
+            }
+        }
+        Err(UpdateError::Check(last_error))
     }
 
     /// A copy of the update of the last check, for `release`.
@@ -405,11 +447,85 @@ fn client_rules(client: reqwest::ClientBuilder, rules: UrlRules) -> reqwest::Cli
         }))
 }
 
+/// The client of the plugin uses rustls with no crypto provider of its own:
+/// the check of the plugin installs `ring` before it makes a client, and a
+/// download makes its client with no such step. The source makes the client
+/// of the manifest, and so it installs the provider in the same way. A
+/// provider that is already there stays.
+///
+/// rustls 0.23.48 marks the `ring` provider as deprecated (no post-quantum
+/// key exchange). It is the provider that the check of the plugin installs,
+/// so the source keeps the behaviour of the plugin. A change of the
+/// provider is a change of the plugin features, in its own PR.
+#[allow(deprecated)]
+fn install_tls_provider() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        // An error means that another thread installed a provider first.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+}
+
+/// The answer of one endpoint for the manifest.
+#[derive(Debug, Clone, PartialEq)]
+enum Manifest {
+    /// `204 No Content`: no offer.
+    NoContent,
+    /// The parsed body.
+    Json(serde_json::Value),
+}
+
+/// Reads the manifest at `url` with `client`, with at most `limit` bytes of
+/// body (issue #571). A `Content-Length` over the limit stops the read before
+/// the body. With no `Content-Length`, or a false one, the read counts each
+/// part as it comes and stops before the body in memory would pass the
+/// limit. A status that is not a success is an error.
+///
+/// # Errors
+///
+/// A text that says why: the request, the status, the size or the JSON.
+async fn read_manifest(
+    client: &reqwest::Client,
+    url: &Url,
+    limit: usize,
+) -> Result<Manifest, String> {
+    let mut response = client
+        .get(url.clone())
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .await
+        .map_err(|error| error_text(&error))?;
+    let status = response.status();
+    if status == reqwest::StatusCode::NO_CONTENT {
+        return Ok(Manifest::NoContent);
+    }
+    if !status.is_success() {
+        return Err(format!("the endpoint answered {status}"));
+    }
+    let too_large = || format!("latest.json is larger than the limit of {limit} bytes");
+    let limit_u64 = u64::try_from(limit).unwrap_or(u64::MAX);
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit_u64)
+    {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(part) = response.chunk().await.map_err(|error| error_text(&error))? {
+        if part.len() > limit.saturating_sub(body.len()) {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&part);
+    }
+    serde_json::from_slice(&body)
+        .map(Manifest::Json)
+        .map_err(|error| format!("latest.json is not valid JSON: {error}"))
+}
+
 /// The text of `error` with the text of each cause, so that the log and the
 /// UI see why a request failed (for example the redirect rule).
-fn error_text(error: &PluginError) -> String {
+fn error_text(error: &(dyn std::error::Error + 'static)) -> String {
     let mut text = error.to_string();
-    let mut cause = std::error::Error::source(error);
+    let mut cause = error.source();
     while let Some(next) = cause {
         let next_text = next.to_string();
         if !text.contains(&next_text) {
@@ -436,11 +552,13 @@ fn is_signature_error(error: &PluginError) -> bool {
 #[async_trait]
 impl<R: Runtime> UpdateSource for PluginSource<R> {
     async fn check(&self) -> Result<Option<super::Release>, UpdateError> {
-        let updater = self.updater()?;
-        let found = updater
-            .check()
-            .await
-            .map_err(|error| UpdateError::Check(error_text(&error)))?;
+        let (updater, endpoints) = self.updater()?;
+        let found = match self.manifest(&endpoints).await? {
+            None => None,
+            Some(manifest) => updater
+                .restore_update(manifest)
+                .map_err(|error| UpdateError::Check(error_text(&error)))?,
+        };
         let mut offer = self.offer.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(update) = found else {
             *offer = None;
@@ -797,6 +915,118 @@ mod tests {
         assert_eq!(control.status().as_u16(), 204);
         // Only the request of the debug client reached the server.
         assert_eq!(server.await.unwrap(), 1);
+    }
+
+    /// Section 5.3: the request of the manifest has the `User-Agent` of the
+    /// plugin, with the version of the plugin in `Cargo.lock`.
+    #[test]
+    fn the_user_agent_of_the_manifest_is_that_of_the_plugin() {
+        let lock = include_str!("../../Cargo.lock");
+        let start = lock
+            .find("name = \"tauri-plugin-updater\"\nversion = \"")
+            .unwrap();
+        let version = lock[start..].lines().nth(1).unwrap();
+        let version = version
+            .trim_start_matches("version = \"")
+            .trim_end_matches('"');
+        assert_eq!(
+            MANIFEST_USER_AGENT,
+            format!("tauri-plugin-updater/{version}")
+        );
+        assert_eq!(MAX_MANIFEST_BYTES, 1_048_576);
+    }
+
+    /// A server on 127.0.0.1 that answers each request with `head` and then
+    /// `body`, and closes the connection. With no `content-length` in
+    /// `head`, the end of the connection ends the body.
+    async fn raw_server(head: String, body: Vec<u8>) -> Url {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}/latest.json", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let head = head.clone();
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut request = Vec::new();
+                    let mut buffer = [0_u8; 1024];
+                    while !request.windows(4).any(|part| part == b"\r\n\r\n") {
+                        match stream.read(&mut buffer).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => request.extend_from_slice(&buffer[..read]),
+                        }
+                    }
+                    let _ = stream.write_all(head.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        url(&address)
+    }
+
+    /// A JSON text of exactly `size` bytes.
+    fn json_of(size: usize) -> Vec<u8> {
+        let mut text = br#"{"version":"0.3.0","pad":""#.to_vec();
+        let end = br#""}"#;
+        text.resize(size - end.len(), b'x');
+        text.extend_from_slice(end);
+        text
+    }
+
+    /// Issue #571: the read stops at the limit, with a true, a false or no
+    /// `Content-Length`. A body of exactly the limit passes.
+    #[tokio::test]
+    async fn the_manifest_read_stops_at_its_limit() {
+        let limit = 4096;
+        let client = client_rules(reqwest::ClientBuilder::new().no_proxy(), UrlRules::Debug)
+            .build()
+            .unwrap();
+        let read = |url: Url| {
+            let client = client.clone();
+            async move { read_manifest(&client, &url, limit).await }
+        };
+        let ok = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n";
+        let cases = [
+            // (the length header, the size of the body, a success)
+            (Some(limit), limit, true),
+            (None, limit, true),
+            (Some(limit + 1), limit + 1, false),
+            (None, limit + 1, false),
+            (None, limit * 64, false),
+            // A false length: the header states less than the limit. The
+            // client then reads only the stated bytes, so the limit holds.
+            (Some(10), limit * 64, false),
+        ];
+        for (length, size, good) in cases {
+            let head = match length {
+                Some(length) => format!("{ok}content-length: {length}\r\n\r\n"),
+                None => format!("{ok}\r\n"),
+            };
+            let result = read(raw_server(head, json_of(size)).await).await;
+            if good {
+                let Ok(Manifest::Json(value)) = result else {
+                    panic!("{length:?} {size}: {result:?}");
+                };
+                assert_eq!(value["version"], "0.3.0");
+            } else {
+                let error = result.unwrap_err();
+                if length != Some(10) {
+                    assert!(error.contains("larger than the limit"), "{error}");
+                }
+            }
+        }
+        // `204 No Content` is no offer, and another status is an error.
+        let no_content = "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n".to_owned();
+        assert_eq!(
+            read(raw_server(no_content, Vec::new()).await).await,
+            Ok(Manifest::NoContent)
+        );
+        let missing = "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n".to_owned();
+        let error = read(raw_server(missing, Vec::new()).await)
+            .await
+            .unwrap_err();
+        assert!(error.contains("404"), "{error}");
     }
 
     #[test]
