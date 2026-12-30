@@ -44,7 +44,8 @@ export const FORMAT_LABELS: Record<ExportFormat, string> = {
 const FORMATS: readonly ExportFormat[] = ["markdown", "json"];
 
 /**
- * What the delete does not remove: the list of the README ("Export a room")
+ * What the delete does not remove: the list of the documentation site
+ * (site/guide/templates-export-delete.md, "Delete a room")
  * and of design-m4 8.3, "What the delete guarantees". The confirmation must
  * not promise more, so it gives each item of that list.
  */

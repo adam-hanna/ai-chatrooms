@@ -14,7 +14,8 @@
 use super::rows::{self, approval_columns};
 use super::{Store, StoreError, StoreResult, SupervisorStore};
 use crate::model::{
-    Approval, ApprovalId, ApprovalOwner, ApprovalState, MemberId, NewApproval, PermissionId,
+    Approval, ApprovalId, ApprovalOwner, ApprovalState, MemberId, NewApproval, NewRule,
+    PermissionId,
 };
 
 /// The open requests of all rooms, oldest first. It uses `approvals_open`.
@@ -81,8 +82,9 @@ impl SupervisorStore {
         }
         let row = sqlx::query(concat!(
             "INSERT INTO approvals (id, member_id, room_id, turn_id, permission_id, tool, \
-               input_json, match_key, note, state, remember, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?) RETURNING ",
+               input_json, match_key, note, state, remember, created_at, shell_line, \
+               unsandboxed) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?) RETURNING ",
             approval_columns!()
         ))
         .bind(ApprovalId::new_v7().as_str())
@@ -96,6 +98,8 @@ impl SupervisorStore {
         .bind(approval.note.as_deref())
         .bind(ApprovalState::Open.as_str())
         .bind(self.clock.now())
+        .bind(approval.shell_line.as_deref())
+        .bind(approval.unsandboxed)
         .fetch_one(&mut *tx)
         .await
         .map_err(|error| {
@@ -115,22 +119,34 @@ impl SupervisorStore {
         Ok(approval)
     }
 
-    /// `open` -> `allowed` or `denied`, with `answered_at`. `remember` makes
-    /// the row an "Always allow" rule; only `allowed` can have it.
+    /// `open` -> `allowed` or `denied`, with `answered_at`. `rule` makes the
+    /// row an "Always allow" rule (`remember = 1`); only `allowed` can have
+    /// it. #499: a prefix rule also writes its starts to `rule_starts`; an
+    /// exact rule leaves `rule_starts` `NULL`.
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Conflict`] when the row is not open (an answer
-    /// after a close), when `state` is not `allowed` or `denied`, or when
-    /// `remember` comes with `denied`. Returns [`StoreError::NotFound`] when
-    /// the row does not exist.
+    /// after a close), when `state` is not `allowed` or `denied`, when a rule
+    /// comes with `denied`, or when a prefix rule has no start or an empty
+    /// start. Returns [`StoreError::NotFound`] when the row does not exist.
     pub async fn answer_approval(
         &self,
         id: &ApprovalId,
         state: ApprovalState,
-        remember: bool,
+        rule: Option<&NewRule>,
         reason: Option<&str>,
     ) -> StoreResult<Approval> {
+        let remember = rule.is_some();
+        let starts = match rule.and_then(NewRule::starts) {
+            Some(starts) if starts.is_empty() || starts.iter().any(Vec::is_empty) => {
+                return Err(StoreError::Conflict(
+                    "a prefix rule needs a start of at least one word for each command".to_owned(),
+                ));
+            }
+            Some(starts) => Some(rows::to_json(starts, "rule_starts")?),
+            None => None,
+        };
         match state {
             ApprovalState::Allowed => {}
             ApprovalState::Denied if !remember => {}
@@ -147,7 +163,8 @@ impl SupervisorStore {
         }
         let mut tx = rows::begin_write(&self.writer).await?;
         let row = sqlx::query(concat!(
-            "UPDATE approvals SET state = ?, remember = ?, reason = ?, answered_at = ? \
+            "UPDATE approvals SET state = ?, remember = ?, reason = ?, answered_at = ?, \
+               rule_starts = ? \
              WHERE id = ? AND state = 'open' RETURNING ",
             approval_columns!()
         ))
@@ -155,6 +172,7 @@ impl SupervisorStore {
         .bind(remember)
         .bind(reason)
         .bind(self.clock.now())
+        .bind(starts)
         .bind(id.as_str())
         .fetch_optional(&mut *tx)
         .await?;
@@ -344,6 +362,8 @@ mod tests {
             input_json: r#"{"command":"touch x"}"#.to_owned(),
             match_key: format!(r#"{{"command":"touch x","tool":"Bash","p":"{permission}"}}"#),
             note: Some("a note".to_owned()),
+            shell_line: Some("touch x".to_owned()),
+            unsandboxed: false,
         }
     }
 
@@ -427,19 +447,24 @@ mod tests {
         let denied = supervisor.open_approval(&request(&a, "p3")).await.unwrap();
 
         let allowed = supervisor
-            .answer_approval(&once.id, ApprovalState::Allowed, false, None)
+            .answer_approval(&once.id, ApprovalState::Allowed, None, None)
             .await
             .unwrap();
         assert_eq!(allowed.state, ApprovalState::Allowed);
         assert!(!allowed.remember);
         assert!(allowed.answered_at.is_some());
         let kept = supervisor
-            .answer_approval(&rule.id, ApprovalState::Allowed, true, None)
+            .answer_approval(
+                &rule.id,
+                ApprovalState::Allowed,
+                Some(&NewRule::Exact),
+                None,
+            )
             .await
             .unwrap();
         assert!(kept.remember);
         let refused = supervisor
-            .answer_approval(&denied.id, ApprovalState::Denied, false, Some("no"))
+            .answer_approval(&denied.id, ApprovalState::Denied, None, Some("no"))
             .await
             .unwrap();
         assert_eq!(refused.state, ApprovalState::Denied);
@@ -449,7 +474,7 @@ mod tests {
         // A second answer, an unknown row, and answers that are not valid.
         assert!(matches!(
             supervisor
-                .answer_approval(&once.id, ApprovalState::Denied, false, None)
+                .answer_approval(&once.id, ApprovalState::Denied, None, None)
                 .await,
             Err(StoreError::Conflict(_))
         ));
@@ -458,26 +483,30 @@ mod tests {
                 .answer_approval(
                     &ApprovalId::from("none"),
                     ApprovalState::Allowed,
-                    false,
+                    None,
                     None
                 )
                 .await,
             Err(StoreError::NotFound(_))
         ));
         let open = supervisor.open_approval(&request(&a, "p4")).await.unwrap();
-        for (state, remember) in [
-            (ApprovalState::Open, false),
-            (ApprovalState::Closed, false),
-            (ApprovalState::Denied, true),
+        let empty = NewRule::Prefix(Vec::new());
+        let empty_start = NewRule::Prefix(vec![Vec::new()]);
+        for (state, rule) in [
+            (ApprovalState::Open, None),
+            (ApprovalState::Closed, None),
+            (ApprovalState::Denied, Some(&NewRule::Exact)),
+            (ApprovalState::Allowed, Some(&empty)),
+            (ApprovalState::Allowed, Some(&empty_start)),
         ] {
             assert!(
                 matches!(
                     supervisor
-                        .answer_approval(&open.id, state, remember, None)
+                        .answer_approval(&open.id, state, rule, None)
                         .await,
                     Err(StoreError::Conflict(_))
                 ),
-                "{state} {remember}"
+                "{state} {rule:?}"
             );
         }
         assert_eq!(store.open_approvals().await.unwrap(), [open]);
@@ -494,7 +523,7 @@ mod tests {
         let other = supervisor.open_approval(&request(&b, "p2")).await.unwrap();
         let answered = supervisor.open_approval(&request(&a, "p4")).await.unwrap();
         supervisor
-            .answer_approval(&answered.id, ApprovalState::Allowed, false, None)
+            .answer_approval(&answered.id, ApprovalState::Allowed, None, None)
             .await
             .unwrap();
 
@@ -508,7 +537,7 @@ mod tests {
         // An answer after the close.
         assert!(matches!(
             supervisor
-                .answer_approval(&p2.id, ApprovalState::Allowed, false, None)
+                .answer_approval(&p2.id, ApprovalState::Allowed, None, None)
                 .await,
             Err(StoreError::Conflict(_))
         ));
@@ -559,14 +588,14 @@ mod tests {
                 .unwrap();
             rules.push(
                 supervisor
-                    .answer_approval(&row.id, ApprovalState::Allowed, true, None)
+                    .answer_approval(&row.id, ApprovalState::Allowed, Some(&NewRule::Exact), None)
                     .await
                     .unwrap(),
             );
         }
         let once = supervisor.open_approval(&request(&a, "p4")).await.unwrap();
         supervisor
-            .answer_approval(&once.id, ApprovalState::Allowed, false, None)
+            .answer_approval(&once.id, ApprovalState::Allowed, None, None)
             .await
             .unwrap();
         assert_eq!(
@@ -598,6 +627,52 @@ mod tests {
             store.approval_rules(&b.id).await.unwrap(),
             [rules[2].clone()]
         );
+    }
+
+    /// #499: a prefix rule keeps its starts, its shell line and its sandbox
+    /// fact; an exact rule keeps no starts.
+    #[tokio::test]
+    async fn a_prefix_rule_keeps_its_starts_and_an_exact_rule_keeps_none() {
+        let (_dir, store, _writer, _alpha, [a, _b, _c]) = setup().await;
+        let supervisor = store.supervisor();
+        let mut new = request(&a, "p1");
+        new.unsandboxed = true;
+        let row = supervisor.open_approval(&new).await.unwrap();
+        assert_eq!(row.shell_line.as_deref(), Some("touch x"));
+        assert!(row.unsandboxed);
+        assert_eq!(row.rule_starts, None);
+        let starts = vec![vec!["git".to_owned(), "commit".to_owned()]];
+        let prefix = supervisor
+            .answer_approval(
+                &row.id,
+                ApprovalState::Allowed,
+                Some(&NewRule::Prefix(starts.clone())),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(prefix.remember);
+        assert_eq!(prefix.rule_starts, Some(starts.clone()));
+        let exact = supervisor.open_approval(&request(&a, "p2")).await.unwrap();
+        let exact = supervisor
+            .answer_approval(
+                &exact.id,
+                ApprovalState::Allowed,
+                Some(&NewRule::Exact),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(exact.rule_starts, None);
+        let rules = store.approval_rules(&a.id).await.unwrap();
+        assert_eq!(rules, [prefix, exact]);
+        let view = crate::model::ApprovalRuleView::from_approval(&rules[0]);
+        assert_eq!(view.kind, crate::model::RuleKind::Prefix);
+        assert_eq!(view.starts, starts);
+        assert!(view.unsandboxed);
+        let view = crate::model::ApprovalRuleView::from_approval(&rules[1]);
+        assert_eq!(view.kind, crate::model::RuleKind::Exact);
+        assert!(view.starts.is_empty());
     }
 
     /// The query plan of `query`, with `binds` as its parameters.

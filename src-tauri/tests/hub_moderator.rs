@@ -29,7 +29,7 @@ use ai_chatrooms::model::{
     AgentSettings, ApprovalState, CatchUp, CatchUpKind, DecisionDraft, Delivery, DeliveryState,
     InputId, MAX_ROSTER_PROMPT_BYTES, MODERATOR_ROLE, Member, MemberId, MemberKind, MemberState,
     MemberStatus, MessageDraft, ModeratorSettings, NewAgent, NewApproval, NewMember, NewModerator,
-    NewRoom, PermissionId, PermissionPreset, ProviderId, Room, RoomAction, RoomEventKind,
+    NewRoom, NewRule, PermissionId, PermissionPreset, ProviderId, Room, RoomAction, RoomEventKind,
     RoomSettings, RoomState, RoutingState, Seq, SessionId, SessionOrigin, UnixMillis,
 };
 use ai_chatrooms::store::{DATABASE_FILE, HubWriter, InputOutcome, Store};
@@ -1291,11 +1291,18 @@ async fn earlier_with_moderator() -> (Earlier, Seq, std::path::PathBuf) {
             input_json: "{}".into(),
             match_key: "Bash:ls".into(),
             note: None,
+            shell_line: None,
+            unsandboxed: false,
         })
         .await
         .unwrap();
     supervisor
-        .answer_approval(&approval.id, ApprovalState::Allowed, true, None)
+        .answer_approval(
+            &approval.id,
+            ApprovalState::Allowed,
+            Some(&NewRule::Exact),
+            None,
+        )
         .await
         .unwrap();
     // The M2 rule 4: a message of an agent to nobody waits for the moderator.

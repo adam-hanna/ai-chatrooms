@@ -1700,6 +1700,7 @@ impl Dry {
             input: json!({ "file_path": "probe.txt", "content": "probe" }),
             key: json!({ "tool": "Write", "file": "probe.txt" }).to_string(),
             note: None,
+            shell: None,
         });
         steps
     }
