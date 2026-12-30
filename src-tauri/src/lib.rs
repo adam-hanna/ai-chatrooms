@@ -86,26 +86,18 @@ pub fn run() {
     if context.config().plugins.0.contains_key(UPDATER_CONFIG_KEY) {
         builder = builder.plugin(update::source::plugin());
     }
-    // Phone issue 0.2 (`docs/design-phone.md`, section 5.4): the handle of
-    // remote access. It lives longer than the core: the commands of remote
-    // access read it with no wait for the core, and `state::start` gives a
-    // clone to the core. Issue #604: the update service gets a clone of the
-    // same handle in `setup`, so the rule of `docs/design-updater.md`,
-    // section 7.6, reads the real state, and no stand-in exists.
-    let remote_access = remote::RemoteAccess::default();
+    // The hold on new work of the updater and the handle of remote access,
+    // and in `setup` the update service with the same handle (issue #604).
+    let (builder, update_wiring) = UpdateWiring::manage(builder);
     let app = builder
         .manage(CoreState::new())
-        // The hold on new work of the updater (`docs/design-updater.md`,
-        // section 7.1). It lives longer than the core.
-        .manage(UpdateHold::default())
         // The AppImage that the app starts at its exit after an update
         // (section 6.3).
         .manage(RestartAtExit::default())
-        .manage(remote_access.clone())
         .invoke_handler(commands::handler())
         .on_window_event(on_window_event)
         .setup(move |app| {
-            setup(app, remote_access);
+            setup(app, update_wiring);
             Ok(())
         })
         .build(context);
@@ -180,7 +172,7 @@ fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
     }
 }
 
-fn setup<R: Runtime>(app: &App<R>, remote_access: remote::RemoteAccess) {
+fn setup<R: Runtime>(app: &App<R>, update_wiring: UpdateWiring) {
     let package = app.package_info();
     tracing::info!(name = %package.name, version = %package.version, "starting");
 
@@ -194,7 +186,7 @@ fn setup<R: Runtime>(app: &App<R>, remote_access: remote::RemoteAccess) {
     // The update service (`docs/design-updater.md`, section 4): Tauri state
     // of its own, next to `CoreState`. `state::launch` starts it after
     // `core://ready`.
-    app.manage(update_service(app, remote_access));
+    update_wiring.install(app);
     // Phone issue 2.3 (`docs/design-phone.md`, section 13): the window by the
     // argument `--hidden` (the window starts hidden in `tauri.conf.json`),
     // the tray, the login item and the stay awake.
@@ -217,6 +209,40 @@ fn setup<R: Runtime>(app: &App<R>, remote_access: remote::RemoteAccess) {
         // shell of the user (`docs/design.md`, section 6).
         state::start(&startup_handle, cli_env::ProviderOptions::login_shell()).await;
     }));
+}
+
+/// The state that the updater and remote access share (issue #604;
+/// `docs/design-updater.md`, sections 7.1 and 7.6). `run` uses it, and a
+/// test uses it with the mock runtime of Tauri, so the test checks the same
+/// wiring as the app.
+pub struct UpdateWiring {
+    remote_access: remote::RemoteAccess,
+}
+
+impl UpdateWiring {
+    /// Manages two values on `builder`. Both live longer than the core.
+    ///
+    /// - The hold on new work of the updater (section 7.1).
+    /// - The one handle of remote access (phone issue 0.2;
+    ///   `docs/design-phone.md`, section 5.4). The commands of remote access
+    ///   read it with no wait for the core, and `state::start` gives a clone
+    ///   to the core.
+    pub fn manage<R: Runtime>(builder: tauri::Builder<R>) -> (tauri::Builder<R>, Self) {
+        let remote_access = remote::RemoteAccess::default();
+        let builder = builder
+            .manage(UpdateHold::default())
+            .manage(remote_access.clone());
+        (builder, Self { remote_access })
+    }
+
+    /// In `setup`: manages the update service (`docs/design-updater.md`,
+    /// section 4), Tauri state of its own next to `CoreState`. It gets a
+    /// clone of the managed handle of remote access, so the rule of section
+    /// 7.6 and the stop before the restart read the real state. No stand-in
+    /// exists.
+    pub fn install<R: Runtime>(self, app: &App<R>) {
+        app.manage(update_service(app, self.remote_access));
+    }
 }
 
 /// The update service of this app, with the real parts.

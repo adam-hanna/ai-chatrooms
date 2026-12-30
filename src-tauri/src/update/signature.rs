@@ -54,6 +54,9 @@ const MAX_COMMANDS_BYTES: u32 = 1024 * 1024;
 const MAX_SLICES: u32 = 16;
 /// The most blob entries of a super blob that the read accepts.
 const MAX_BLOBS: u32 = 64;
+/// The bytes of a code directory up to and with its flags: magic, length,
+/// version, flags. A shorter code directory gives `None`.
+const DIRECTORY_HEAD: u32 = 16;
 
 /// The fact for this app: [`ad_hoc_signature_of`] for the program that runs,
 /// only on macOS. A short blocking read of the program file.
@@ -147,11 +150,14 @@ fn thin<R: Read + Seek>(file: &mut R, start: u64) -> Option<bool> {
     None
 }
 
-/// The flags of the first code directory of the super blob at `blob`.
+/// The flags of the first code directory of the super blob at `blob`. The
+/// code directory must be at least [`DIRECTORY_HEAD`] bytes long by its own
+/// length, and lie inside the super blob by the length of the super blob.
 fn code_directory_flags<R: Read + Seek>(file: &mut R, blob: u64) -> Option<u32> {
     if read_u32_at(file, blob, Order::Big)? != EMBEDDED_SIGNATURE {
         return None;
     }
+    let blob_length = u64::from(read_u32_at(file, blob + 4, Order::Big)?);
     let count = read_u32_at(file, blob + 8, Order::Big)?;
     if count > MAX_BLOBS {
         return None;
@@ -160,11 +166,16 @@ fn code_directory_flags<R: Read + Seek>(file: &mut R, blob: u64) -> Option<u32> 
         // `CS_BlobIndex`: type, offset from the start of the super blob.
         let entry = blob + 12 + index * 8;
         if read_u32_at(file, entry, Order::Big)? == SLOT_CODE_DIRECTORY {
-            let directory = blob + u64::from(read_u32_at(file, entry + 4, Order::Big)?);
+            let offset = u64::from(read_u32_at(file, entry + 4, Order::Big)?);
+            let directory = blob + offset;
             if read_u32_at(file, directory, Order::Big)? != CODE_DIRECTORY {
                 return None;
             }
             // `CS_CodeDirectory`: magic, length, version, flags.
+            let length = read_u32_at(file, directory + 4, Order::Big)?;
+            if length < DIRECTORY_HEAD || offset + u64::from(length) > blob_length {
+                return None;
+            }
             return read_u32_at(file, directory + 12, Order::Big);
         }
     }
@@ -287,6 +298,16 @@ mod tests {
         let mut wrong = thin_file(Some(0x2_0002));
         wrong[96] = 0;
         assert_eq!(fact(wrong, None), None);
+        // Review of PR #627, P3-3: a code directory of length 8 ends before
+        // its flags; the bytes after it are not flags.
+        let mut short_directory = thin_file(Some(0x2_0002));
+        let length_at = 96 + 36 + 4;
+        short_directory[length_at..length_at + 4].copy_from_slice(&8_u32.to_be_bytes());
+        assert_eq!(fact(short_directory, None), None);
+        // A code directory that goes past the end of the super blob.
+        let mut outside = thin_file(Some(0x2_0002));
+        outside[length_at..length_at + 4].copy_from_slice(&29_u32.to_be_bytes());
+        assert_eq!(fact(outside, None), None);
     }
 
     #[test]

@@ -24,7 +24,7 @@ import type { UpdatePhase } from "../../bindings/UpdatePhase";
 import type { UpdateStatus } from "../../bindings/UpdateStatus";
 import type { UpdateSystem } from "../../bindings/UpdateSystem";
 import { getRemoteAccess } from "../../core/commands";
-import { EVENTS, onCoreEvent } from "../../core/events";
+import { type CoreEvent, EVENTS, onCoreEvent } from "../../core/events";
 
 export type { UpdateSystem };
 
@@ -74,8 +74,11 @@ export function remoteOnOf(view: RemoteAccessView | null | undefined): boolean {
 /** Where the state of remote access comes from. The tests give a fake. */
 export type RemoteSource = {
   read(): Promise<RemoteAccessView>;
-  /** Calls `changed` at each `remote://changed` and `core://resync`. */
-  listen(changed: () => void): Promise<() => void>;
+  /**
+   * Calls `changed` at each `remote://changed`, with the view of its
+   * payload, and at each `core://resync`, with no view (then read again).
+   */
+  listen(changed: (view?: RemoteAccessView) => void): Promise<() => void>;
 };
 
 /** The events after which the state of remote access is read again. */
@@ -83,11 +86,25 @@ export function readsRemoteAgain(name: string): boolean {
   return name === EVENTS.remoteChanged || name === EVENTS.coreResync;
 }
 
+/**
+ * What an event of the core tells about remote access: the view of
+ * `remote://changed` (its payload is the whole view, review of PR #627,
+ * P3-4, so a failed read cannot keep an old state), "read" at
+ * `core://resync`, else `null`.
+ */
+export function remoteChangeOf(event: CoreEvent): RemoteAccessView | "read" | null {
+  if (event.name === EVENTS.remoteChanged) return event.payload;
+  if (readsRemoteAgain(event.name)) return "read";
+  return null;
+}
+
 export const remoteSource: RemoteSource = {
   read: getRemoteAccess,
   listen: (changed) =>
     onCoreEvent((event) => {
-      if (readsRemoteAgain(event.name)) changed();
+      const change = remoteChangeOf(event);
+      if (change === "read") changed();
+      else if (change !== null) changed(change);
     }),
 };
 
@@ -95,7 +112,8 @@ export const remoteSource: RemoteSource = {
  * The state of remote access from the core: `on`, `off` or `unknown`. It is
  * `unknown` before the first answer, after a failed first read, and with
  * `enabled` false (a window that cannot run `get_remote_access`). A later
- * failed read keeps the last known value (issue #598). The dialog offers
+ * failed read keeps the last known value (issue #598). A `remote://changed`
+ * gives the view of its payload with no read; a `core://resync` reads again. The dialog offers
  * "Restart when they finish" only for `off` (section 7.6); the core refuses
  * it anyway while remote access is on or starting (issue #604).
  */
@@ -107,6 +125,16 @@ export function useRemoteState(enabled: boolean, source: RemoteSource = remoteSo
     let live = true;
     let count = 0;
     let unlisten: (() => void) | null = null;
+    const changed = (view?: RemoteAccessView) => {
+      if (view === undefined) {
+        read();
+        return;
+      }
+      if (!live) return;
+      // The view of the event is newer than each read that runs.
+      ++count;
+      setState(remoteOnOf(view) ? "on" : "off");
+    };
     const read = () => {
       const mine = ++count;
       source.read().then(
@@ -120,7 +148,7 @@ export function useRemoteState(enabled: boolean, source: RemoteSource = remoteSo
         },
       );
     };
-    source.listen(read).then(
+    source.listen(changed).then(
       (stop) => {
         if (live) unlisten = stop;
         else stop();

@@ -67,6 +67,7 @@ use aichatrooms_remote::wire::{self as remote_wire, CloseCode};
 use async_trait::async_trait;
 use common::{Sink, WAIT, eventually};
 use serde_json::json;
+use tauri::Manager;
 use tauri::test::{mock_builder, mock_context, noop_assets};
 
 /// The version of the app in the fake tests.
@@ -1604,6 +1605,41 @@ async fn when_idle_is_refused_while_the_real_remote_access_is_on_or_starting() {
             assert_eq!(rig.source.installs.load(Ordering::SeqCst), 1);
             live.stop().await;
         }
+    }
+}
+
+/// Issue #604, the wiring of `lib.rs` with the mock runtime of Tauri:
+/// `UpdateWiring` manages the handle of remote access, and the update
+/// service gets that same handle (no stand-in, no second handle), and the
+/// ad-hoc fact of the program. A service in the managed handle, on or
+/// starting, is on for the rule of section 7.6.
+///
+/// The mock app has no `plugins.updater`, so its service can never reach
+/// `Confirm`: the test reads `remote_is_on`, the value that
+/// `confirm(WhenIdle)` reads. The tests above show the refusal with that
+/// value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_app_gives_the_update_service_its_managed_handle_and_the_ad_hoc_fact() {
+    for mode in REMOTE_MODES {
+        let (builder, wiring) = ai_chatrooms::UpdateWiring::manage(mock_builder());
+        let app = builder.build(mock_context(noop_assets())).unwrap();
+        wiring.install(&app);
+        let service = app.state::<UpdateService>().inner().clone();
+        assert!(!service.remote_is_on(), "{mode:?}");
+        let status = service.status();
+        assert_eq!(
+            status.ad_hoc_signature,
+            ai_chatrooms::update::signature::ad_hoc_signature_of_this_app()
+        );
+        if (std::env::consts::OS, std::env::consts::ARCH) == ("macos", "aarch64") {
+            // The linker signs the test program ad hoc.
+            assert_eq!(status.ad_hoc_signature, Some(true));
+        }
+        let live = LiveRemote::start(mode).await;
+        live.attach(&app.state::<RemoteHandle>());
+        assert!(service.remote_is_on(), "{mode:?}");
+        live.stop().await;
+        assert!(!service.remote_is_on(), "{mode:?}");
     }
 }
 

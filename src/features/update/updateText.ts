@@ -90,9 +90,10 @@ export const REMOTE_TEXT =
   "Remote access is on. After the restart, this computer can show a question, and the phone waits until someone answers it.";
 export const REMOTE_AD_HOC_TEXT =
   "Remote access is on. After the restart, the phone cannot connect until somebody types the password at this computer.";
-// Issue #604: the state of remote access is not known (a failed first read).
-// The design has no sentence for it; the row stays on the safe side of
-// section 7.6, with no "Restart when they finish".
+// Issue #604: the state of remote access is not known (before the first
+// answer, or after a failed first read). Section 9.2, the bullet "Remote
+// access not known": the row stays on the safe side of section 7.6, with no
+// "Restart when they finish".
 export const REMOTE_UNKNOWN_TEXT =
   "The app cannot tell if remote access is on. If it is on, after the restart this computer can show a question, and the phone waits until someone answers it.";
 export const REMOTE_UNKNOWN_AD_HOC_TEXT =

@@ -621,6 +621,13 @@ impl UpdateService {
         self.inner.configured
     }
 
+    /// Remote access as the rule of section 7.6 reads it: `true` when the
+    /// handle of [`ServiceParts::remote`] says on or starting. The same value
+    /// that `confirm(WhenIdle)` and the end of `Waiting` read (issue #604).
+    pub fn remote_is_on(&self) -> bool {
+        self.inner.remote.is_on()
+    }
+
     /// `true` while the app must hold back an exit that it did not ask for
     /// (section 7.2, "No exit during the install"): the phase is
     /// `Installing`, the service did not ask for the restart, and the install
@@ -1826,28 +1833,6 @@ mod tests {
             !updater["pubkey"].as_str().unwrap().is_empty(),
             "a configured build needs the public key of the owner"
         );
-    }
-
-    /// Section 7.6 (issue #604): the app gives the update service the same
-    /// handle of remote access that it manages as Tauri state, and no
-    /// stand-in. A check of the source text of `lib.rs`, because no test can
-    /// run its `setup`: one handle, managed, then given to the service.
-    #[test]
-    fn the_app_gives_the_update_service_the_managed_handle_of_remote_access() {
-        let lib = std::fs::read_to_string(manifest_dir().join("src/lib.rs")).unwrap();
-        let code: String = lib
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert_eq!(code.matches("RemoteAccess::default()").count(), 1);
-        assert!(code.contains("let remote_access = remote::RemoteAccess::default();"));
-        assert!(code.contains(".manage(remote_access.clone())"));
-        assert!(code.contains("setup(app, remote_access);"));
-        assert!(code.contains("update_service(app, remote_access)"));
-        assert!(code.contains("Arc::new(remote_access);"));
-        assert!(!code.contains("try_state::<remote::RemoteAccess>"));
-        assert!(!code.contains("NoRemoteAccess"));
     }
 
     /// Section 4.3 (review of PR #579): no log line of the updater above
