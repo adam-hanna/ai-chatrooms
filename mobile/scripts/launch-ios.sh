@@ -23,6 +23,10 @@ app=${1:?usage: launch-ios.sh <app> <out folder>}
 out=${2:?usage: launch-ios.sh <app> <out folder>}
 bundle=dev.aichatrooms.phone
 mkdir -p "$out"
+# An absolute path: simctl gives --stdout and --stderr to the launchd of the
+# simulator, which reads a relative path from its own folder "/" and refuses
+# the start ("Read-only file system", run 52853303210).
+out=$(cd "$out" && pwd)
 log="$out/app-log.txt"
 
 # When the start fails: the system log of the simulator for the app, the
