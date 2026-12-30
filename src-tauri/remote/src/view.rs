@@ -45,6 +45,37 @@ pub struct RemoteAccessView {
     pub pairing: Option<LivePairing>,
 }
 
+/// One change of the settings group "Remote access" of the computer: the
+/// argument of the command `set_remote_access` (`docs/design-phone.md`,
+/// sections 5.4 and 9.1; phone issue 0.2). One change for each call, so
+/// that a save of one switch never writes an old value of another one.
+/// Only the window of the computer sends it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+pub enum RemoteAccessChange {
+    /// Turn remote access on. The first time, the core makes the keys
+    /// (section 9.4).
+    TurnOn,
+    /// Turn remote access off: no endpoint, no socket, no lookup, no relay
+    /// (section 10).
+    TurnOff,
+    /// The switch "Start at login" (section 13.2).
+    StartAtLogin { on: bool },
+    /// The setting "Keep the computer awake" (section 13.3).
+    StayAwake { value: StayAwake },
+    /// The own relay: one `https` URL, or `None` for the public relays
+    /// (section 18).
+    OwnRelay { url: Option<String> },
+    /// "Reset remote access": a new file and a new key; each phone must
+    /// pair again (section 9.2). The core asks first, in a panel of the OS.
+    Reset,
+}
+
 /// The state of remote access on the computer.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]

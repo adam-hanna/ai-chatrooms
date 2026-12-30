@@ -12,6 +12,11 @@
 //! - [`desktop`] holds the Rust side of the notification plugin and the
 //!   focus check of the main window, behind the trait [`Desktop`].
 //!
+//! - [`PhoneNotices`]: the hook of the phones (`docs/design-phone.md`,
+//!   section 17). The notifier gives each notice that the rules decide also
+//!   to the phones, before the rule about the window in front. Remote access
+//!   sets it with [`Notices::set_phone_notices`] (issue 2.1).
+//!
 //! `state::start` makes the notifier with the store of the core and gives it
 //! to the core with `CoreParts::with_notices`. A core with no notifier (the
 //! tests of the commands) has [`NoNotices`], and the command returns an
@@ -25,6 +30,9 @@ pub mod rules;
 
 pub use desktop::{Desktop, Permission, TauriDesktop};
 pub use notifier::{Notifier, NotifierOptions, StartState, TEST_TEXT};
+pub use rules::NoticeDraft;
+
+use std::sync::Arc;
 
 use async_trait::async_trait;
 
@@ -59,6 +67,25 @@ pub trait Notices: Send + Sync {
     /// Stops the notifier: `Core::shutdown` calls it first, so that its
     /// task ends before the wait for the tasks of the core.
     fn close(&self) {}
+
+    /// Phone issue 0.2 (`docs/design-phone.md`, section 17): the phones
+    /// that get each notice that the rules decide, also while the main
+    /// window has the focus. `None` removes them. A core with no notifier
+    /// ignores the call.
+    fn set_phone_notices(&self, phones: Option<Arc<dyn PhoneNotices>>) {
+        let _ = phones;
+    }
+}
+
+/// The phones of remote access (`docs/design-phone.md`, section 17). The
+/// notifier gives each notice that the rules decide to [`Self::notice`],
+/// before the rule "no notice while the main window is in front", which
+/// applies only to the computer. So the rules exist one time. The notice
+/// holds IDs only; the receiver reads the room name and the agent name, and
+/// never a message body, a tool input or a path.
+pub trait PhoneNotices: Send + Sync {
+    /// One notice. The task of the notifier calls it, so it must not wait.
+    fn notice(&self, draft: &NoticeDraft);
 }
 
 /// The notices of a core with no notifier: each call gives

@@ -9,6 +9,7 @@ use tauri::State;
 
 use super::support::{hub_error, ready, room_not_found, store_error};
 use crate::error::{CommandError, ErrorKind};
+use crate::events::DataPart;
 use crate::hub::HubError;
 use crate::hub::validate::validate_template;
 use crate::model::{
@@ -135,6 +136,7 @@ pub async fn save_template_with(
         .save_template(name, &spec, replace)
         .await
         .map_err(|error| store_error(COMMAND, error))?;
+    core.data_changed(DataPart::Templates);
     Ok(TemplateSummary::from_template(&template))
 }
 
@@ -179,7 +181,9 @@ pub async fn delete_template_with(core: &Core, id: TemplateId) -> Result<(), Com
     core.store()
         .delete_template(&id)
         .await
-        .map_err(|error| store_error(COMMAND, error))
+        .map_err(|error| store_error(COMMAND, error))?;
+    core.data_changed(DataPart::Templates);
+    Ok(())
 }
 
 /// Returns the spec of a room as a template spec (Save as template, PRD

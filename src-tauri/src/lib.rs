@@ -4,6 +4,7 @@
 //! follows PRD 5, "Suggested crates and layout", and `docs/design.md`,
 //! section 1.
 
+pub mod background;
 pub mod bus_mcp;
 pub mod catalog;
 pub mod cli_env;
@@ -20,6 +21,7 @@ pub mod logging;
 pub mod model;
 pub mod notify;
 pub mod process;
+pub mod remote;
 pub mod shell_line;
 pub mod state;
 pub mod store;
@@ -27,7 +29,7 @@ pub mod supervisor;
 pub mod update;
 pub mod worktree;
 
-use tauri::{App, AppHandle, Manager, RunEvent, Runtime};
+use tauri::{App, AppHandle, Manager, RunEvent, Runtime, Window, WindowEvent};
 
 pub use error::{Error, Result};
 
@@ -71,6 +73,7 @@ pub fn run() {
         // issue U6 (section 3). So the app sends no request.
         .manage(UpdateHold::default())
         .invoke_handler(commands::handler())
+        .on_window_event(on_window_event)
         .setup(|app| {
             setup(app);
             Ok(())
@@ -79,6 +82,10 @@ pub fn run() {
 
     match app {
         Ok(app) => app.run(|app, event| {
+            // Phone issue 0.2 (`docs/design-phone.md`, section 13.1): each run
+            // event goes to `background`, for the click on the icon in the
+            // Dock. The stub does nothing.
+            background::on_run_event(app, &event);
             if ends_core(&event) {
                 shutdown(app);
             }
@@ -102,6 +109,21 @@ pub fn ends_core(event: &RunEvent) -> bool {
     matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit)
 }
 
+/// Phone issue 0.2 (`docs/design-phone.md`, section 13.1): a close request
+/// of the main window asks `background::on_close`. The stub says "close", so
+/// the close ends the app as today.
+fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
+    if let WindowEvent::CloseRequested { api, .. } = event
+        && window.label() == MAIN_WINDOW
+        && background::on_close(window) == background::CloseAction::Hide
+    {
+        api.prevent_close();
+        if let Err(error) = window.hide() {
+            tracing::warn!(%error, "cannot hide the window");
+        }
+    }
+}
+
 fn setup<R: Runtime>(app: &App<R>) {
     let package = app.package_info();
     tracing::info!(name = %package.name, version = %package.version, "starting");
@@ -112,6 +134,10 @@ fn setup<R: Runtime>(app: &App<R>) {
     {
         tracing::warn!(%error, "cannot set the window title");
     }
+
+    // Phone issue 0.2: the tray and the start at login. The stub does
+    // nothing.
+    background::on_setup(app);
 
     let handle = app.handle().clone();
     // An exit signal (`SIGTERM`, `SIGINT`, `SIGHUP`) ends the app through the

@@ -15,9 +15,11 @@
 //! stops (`docs/design-updater.md`, section 4.2), so it uses
 //! `AppHandle::emit` ([`emit_update_changed`]). The
 //! hub, the supervisor and `cli_env` hold an `Arc<dyn EventSink>`. The app gives
-//! them a [`TauriSink`]. Tests give them a [`RecordingSink`].
+//! them a [`TauriSink`] behind a [`FanoutSink`] (`docs/design-phone.md`,
+//! section 6.2). Tests give them a [`RecordingSink`].
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::marker::PhantomData;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -25,6 +27,9 @@ use std::thread;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Runtime};
+
+use aichatrooms_remote::surface::phone_may_get;
+use aichatrooms_remote::view::RemoteAccessView;
 
 use crate::commands::AppInfo;
 use crate::error::Result;
@@ -44,6 +49,11 @@ pub const CORE_READY: &str = "core://ready";
 /// enough, or Tauri could not send them. The UI must read each snapshot
 /// again. The payload is [`CoreResync`].
 pub const CORE_RESYNC: &str = "core://resync";
+/// Phone issue 0.2 (`docs/design-phone.md`, section 11.1): a command wrote a
+/// part of the data that has no event of its own, for example the defaults
+/// for new agents. The payload is [`DataChanged`]. It holds no value: a
+/// screen that shows the part reads it again with its command.
+pub const DATA_CHANGED: &str = "data://changed";
 /// A driver event of a turn. The payload is [`ActivityEvent`]. It is the only
 /// event with no command that returns the same state: it is a live view. A
 /// lost activity event loses only live text. `get_room` gives the state of
@@ -57,6 +67,11 @@ pub const MEMBER_CHANGED: &str = "member://changed";
 pub const MESSAGE_APPENDED: &str = "message://appended";
 /// A refresh of the providers ended. The payload is a list of [`ProviderStatus`].
 pub const PROVIDERS_CHANGED: &str = "providers://changed";
+/// Phone issue 0.2 (`docs/design-phone.md`, section 5.3): the state of remote
+/// access changed. The payload is the full [`RemoteAccessView`]. The command
+/// `get_remote_access` returns the same state. Desktop only: it holds the
+/// live pairing code, so [`FanoutSink`] gives it to no phone.
+pub const REMOTE_CHANGED: &str = "remote://changed";
 /// A room is made, or its state, settings, brief, quiet flag, needs-routing
 /// count, read `seq` or close proposal changed. The payload is
 /// [`RoomSummary`].
@@ -107,6 +122,40 @@ pub struct CoreResync {
     pub lost: u32,
 }
 
+/// The part of the data that a [`DATA_CHANGED`] event names
+/// (`docs/design-phone.md`, section 11.1). Each part has its read command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum DataPart {
+    /// `get_agent_defaults`. `set_agent_defaults` changes it.
+    AgentDefaults,
+    /// `get_room_defaults`. `set_room_defaults` changes it.
+    RoomDefaults,
+    /// `get_notification_settings`. `set_notification_settings` changes it.
+    Notifications,
+    /// `get_provider_settings`. `set_provider_settings` and
+    /// `set_api_key_fallback` change it.
+    Providers,
+    /// `get_repo_trust`. `set_repo_trust` changes it.
+    RepoTrust,
+    /// `list_approval_rules`. "Always allow" in `answer_approval` and
+    /// `revoke_approval_rule` change it.
+    ApprovalRules,
+    /// `list_templates`. `save_template` and `delete_template` change it.
+    Templates,
+    /// `worktree_status`. `delete_worktree` changes it.
+    Worktrees,
+}
+
+/// The payload of [`DATA_CHANGED`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct DataChanged {
+    pub part: DataPart,
+}
+
 /// An event of the core for the UI, except `core://ready` and
 /// `core://resync`. Only the sink makes `core://resync`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +170,10 @@ pub enum UiEvent {
     ApprovalChanged(ApprovalView),
     /// M4 (`docs/design-m4.md`, section 3.4).
     RoomDeleted(RoomDeleted),
+    /// Phone issue 0.2 (`docs/design-phone.md`, section 11.1).
+    DataChanged(DataChanged),
+    /// Phone issue 0.2 (`docs/design-phone.md`, section 5.3). Desktop only.
+    RemoteChanged(Box<RemoteAccessView>),
 }
 
 impl UiEvent {
@@ -135,6 +188,8 @@ impl UiEvent {
             Self::RoomEvent(_) => ROOM_EVENT,
             Self::ApprovalChanged(_) => APPROVAL_CHANGED,
             Self::RoomDeleted(_) => ROOM_DELETED,
+            Self::DataChanged(_) => DATA_CHANGED,
+            Self::RemoteChanged(_) => REMOTE_CHANGED,
         }
     }
 
@@ -150,6 +205,101 @@ impl UiEvent {
 /// when it sees a gap or gets `core://resync` (design 8.2 and 8.3).
 pub trait EventSink: Send + Sync {
     fn emit(&self, event: UiEvent);
+}
+
+/// The fan-out point of the events (`docs/design-phone.md`, section 6.2).
+///
+/// It holds one target for the window (the [`TauriSink`] of the app) and a
+/// list of other targets: the lanes of each connected phone (issue 2.1).
+/// `emit` takes one lock, gives the event to the window and to each other
+/// target, and returns. It does no other work under the lock and never
+/// waits, so each screen sees the same order and a slow phone never delays
+/// the window, the hub or another phone. Each target must therefore keep
+/// the rule of [`EventSink::emit`]: it never waits.
+///
+/// An add or a remove of a target takes the same lock, so a new target gets
+/// each event that `emit` starts after the add, and no event before it.
+///
+/// The window gets each event. Another target gets only an event that the
+/// surface lets a phone get ([`phone_may_get`]): never `remote://changed`,
+/// which holds the live pairing code. The target of a phone applies the
+/// rule of the open room itself (section 6.3).
+pub struct FanoutSink {
+    targets: Mutex<Targets>,
+}
+
+/// The targets of a [`FanoutSink`].
+struct Targets {
+    window: Arc<dyn EventSink>,
+    others: Vec<(TargetId, Arc<dyn EventSink>)>,
+    next: u64,
+}
+
+/// The ID of a target that [`FanoutSink::add_target`] added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TargetId(u64);
+
+impl FanoutSink {
+    /// A fan-out point with the window as its only target.
+    pub fn new(window: Arc<dyn EventSink>) -> Self {
+        Self {
+            targets: Mutex::new(Targets {
+                window,
+                others: Vec::new(),
+                next: 0,
+            }),
+        }
+    }
+
+    /// Adds a target, under the lock of `emit`. It gets each event that
+    /// `emit` starts after this call.
+    pub fn add_target(&self, target: Arc<dyn EventSink>) -> TargetId {
+        let mut targets = self.lock();
+        let id = TargetId(targets.next);
+        targets.next += 1;
+        targets.others.push((id, target));
+        id
+    }
+
+    /// Removes a target, under the lock of `emit`. It gets no event that
+    /// `emit` starts after this call. `false` when the target is not there.
+    pub fn remove_target(&self, id: TargetId) -> bool {
+        let mut targets = self.lock();
+        let before = targets.others.len();
+        targets.others.retain(|(target, _)| *target != id);
+        targets.others.len() != before
+    }
+
+    /// The count of targets other than the window.
+    pub fn target_count(&self) -> usize {
+        self.lock().others.len()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Targets> {
+        self.targets.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl fmt::Debug for FanoutSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FanoutSink")
+            .field("targets", &self.target_count())
+            .finish_non_exhaustive()
+    }
+}
+
+impl EventSink for FanoutSink {
+    fn emit(&self, event: UiEvent) {
+        let targets = self.lock();
+        if targets.others.is_empty() || !phone_may_get(event.name()) {
+            targets.window.emit(event);
+            return;
+        }
+        targets.window.emit(event.clone());
+        for (_, target) in &targets.others {
+            target.emit(event.clone());
+        }
+    }
 }
 
 /// The sink of the app: it sends each event to the webview.
@@ -234,6 +384,8 @@ fn send_to_webview<R: Runtime>(app: &AppHandle<R>, outgoing: &Outgoing) -> tauri
         Outgoing::Event(UiEvent::RoomEvent(event)) => app.emit(name, event),
         Outgoing::Event(UiEvent::ApprovalChanged(approval)) => app.emit(name, approval),
         Outgoing::Event(UiEvent::RoomDeleted(deleted)) => app.emit(name, deleted),
+        Outgoing::Event(UiEvent::DataChanged(changed)) => app.emit(name, changed),
+        Outgoing::Event(UiEvent::RemoteChanged(view)) => app.emit(name, view),
         Outgoing::Resync(resync) => app.emit(name, resync),
     }
 }
@@ -1145,6 +1297,118 @@ mod tests {
         );
         drop(queue);
         assert!(notice_rx.recv_timeout(LIMIT).is_err());
+    }
+
+    /// The view of remote access that is off.
+    fn remote_off() -> UiEvent {
+        UiEvent::RemoteChanged(Box::new(RemoteAccessView {
+            state: aichatrooms_remote::view::RemoteState::Off,
+            start_at_login: false,
+            stay_awake: aichatrooms_remote::view::StayAwake::default(),
+            own_relay: None,
+            phones: Vec::new(),
+            pairing: None,
+        }))
+    }
+
+    fn data(part: DataPart) -> UiEvent {
+        UiEvent::DataChanged(DataChanged { part })
+    }
+
+    fn names(sink: &RecordingSink) -> Vec<&'static str> {
+        sink.events().iter().map(UiEvent::name).collect()
+    }
+
+    #[test]
+    fn the_fanout_gives_the_window_each_event_in_the_order_of_emit() {
+        let window = Arc::new(RecordingSink::new());
+        let fanout = FanoutSink::new(window.clone());
+        let events = [
+            state(1),
+            activity(1),
+            data(DataPart::Templates),
+            remote_off(),
+            state(2),
+        ];
+        for event in events.clone() {
+            fanout.emit(event);
+        }
+        // With no other target, the window gets the same events as the sink
+        // of today, in the same order.
+        assert_eq!(window.events(), events);
+        assert_eq!(fanout.target_count(), 0);
+    }
+
+    #[test]
+    fn a_target_gets_only_what_a_phone_may_get_and_the_window_order_does_not_change() {
+        let window = Arc::new(RecordingSink::new());
+        let fanout = FanoutSink::new(window.clone());
+        let phone = Arc::new(RecordingSink::new());
+        fanout.emit(state(0));
+        let id = fanout.add_target(phone.clone());
+        let events = [
+            state(1),
+            remote_off(),
+            activity(1),
+            data(DataPart::AgentDefaults),
+            state(2),
+        ];
+        for event in events.clone() {
+            fanout.emit(event);
+        }
+        let mut expected_window = vec![state(0)];
+        expected_window.extend(events);
+        assert_eq!(window.events(), expected_window);
+        // No event before the add, and never remote://changed.
+        assert_eq!(
+            names(&phone),
+            [ROOM_CHANGED, MEMBER_ACTIVITY, DATA_CHANGED, ROOM_CHANGED]
+        );
+
+        assert!(fanout.remove_target(id));
+        assert!(!fanout.remove_target(id));
+        fanout.emit(state(3));
+        assert_eq!(phone.events().len(), 4, "no event after the remove");
+        assert_eq!(window.events().len(), 7);
+    }
+
+    #[test]
+    fn two_targets_and_the_window_see_one_order_also_from_many_threads() {
+        let window = Arc::new(RecordingSink::new());
+        let fanout = Arc::new(FanoutSink::new(window.clone()));
+        let first = Arc::new(RecordingSink::new());
+        let second = Arc::new(RecordingSink::new());
+        fanout.add_target(first.clone());
+        fanout.add_target(second.clone());
+        let threads: Vec<_> = (0..4)
+            .map(|worker| {
+                let fanout = Arc::clone(&fanout);
+                thread::spawn(move || {
+                    for n in 0..200 {
+                        fanout.emit(state(worker * 1000 + n));
+                    }
+                })
+            })
+            .collect();
+        for handle in threads {
+            handle.join().unwrap();
+        }
+        let window = window.events();
+        assert_eq!(window.len(), 800);
+        assert_eq!(first.events(), window);
+        assert_eq!(second.events(), window);
+    }
+
+    #[test]
+    fn the_data_payload_names_the_part_in_snake_case() {
+        let json = serde_json::to_value(DataChanged {
+            part: DataPart::ApprovalRules,
+        })
+        .unwrap();
+        assert_eq!(json, serde_json::json!({ "part": "approval_rules" }));
+        assert_eq!(data(DataPart::Worktrees).name(), DATA_CHANGED);
+        assert_eq!(remote_off().name(), REMOTE_CHANGED);
+        assert!(data(DataPart::Providers).is_state());
     }
 
     #[test]

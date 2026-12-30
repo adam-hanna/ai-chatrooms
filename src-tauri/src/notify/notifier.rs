@@ -14,8 +14,8 @@
 //! or send gives no notice and a log line, never an error of the sink.
 
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -24,8 +24,10 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::desktop::{Desktop, Permission};
-use super::rules::{Merged, Pending, Rules, Signal, WINDOW, decide, named_member, text};
-use super::{Notices, NotifyError};
+use super::rules::{
+    Merged, NoticeDraft, Pending, Rules, Signal, WINDOW, decide, named_member, text,
+};
+use super::{Notices, NotifyError, PhoneNotices};
 use crate::events::{EventSink, UiEvent};
 use crate::store::Store;
 
@@ -73,9 +75,25 @@ struct Shared {
     asked: AtomicBool,
     /// The log has the line of a denied permission.
     denied_logged: AtomicBool,
+    /// Phone issue 0.2: the phones that get each decided notice
+    /// (`docs/design-phone.md`, section 17).
+    phones: Mutex<Option<Arc<dyn PhoneNotices>>>,
 }
 
 impl Shared {
+    /// Gives a decided notice to the phones, when remote access set them.
+    /// The lock is held only for the copy of the handle.
+    fn to_phones(&self, draft: &NoticeDraft) {
+        let phones = self
+            .phones
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(phones) = phones {
+            phones.notice(draft);
+        }
+    }
+
     /// Runs one desktop call in a blocking task, with the time limit.
     async fn call<T, F>(&self, what: &'static str, f: F) -> Result<T, String>
     where
@@ -198,6 +216,7 @@ impl Notifier {
             call_limit: options.call_limit,
             asked: AtomicBool::new(false),
             denied_logged: AtomicBool::new(false),
+            phones: Mutex::new(None),
         });
         let work = run(rx, rules, store, Arc::clone(&shared), options);
         let task = tokio::spawn(until_stop(stop_rx, work));
@@ -252,6 +271,14 @@ impl Notices for Notifier {
 
     fn close(&self) {
         Notifier::close(self);
+    }
+
+    fn set_phone_notices(&self, phones: Option<Arc<dyn PhoneNotices>>) {
+        *self
+            .shared
+            .phones
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = phones;
     }
 }
 
@@ -336,6 +363,10 @@ async fn run(
                 let Some(draft) = decide(&mut rules, &signal) else {
                     continue;
                 };
+                // Phone issue 0.2 (`docs/design-phone.md`, section 17): the
+                // phones get each decided notice, before the rule about the
+                // window in front, which applies only to the computer.
+                shared.to_phones(&draft);
                 // The window is in front: the UI shows the same fact, also
                 // while the view "Agents" hides the chat (section 10.1).
                 if focus.is_focused(&shared).await {
@@ -479,5 +510,125 @@ async fn send_one(
             tracing::warn!(%error, ?kind, "the desktop did not take the notice");
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+    use crate::events::RecordingSink;
+    use crate::model::{ApprovalId, ApprovalState, ApprovalView, MemberId, RoomId};
+    use crate::notify::rules::NoticeKind;
+
+    /// A desktop whose main window always has the focus.
+    struct FocusedDesktop {
+        shown: AtomicUsize,
+    }
+
+    impl Desktop for FocusedDesktop {
+        fn is_focused(&self) -> bool {
+            true
+        }
+        fn permission(&self) -> Result<Permission, String> {
+            Ok(Permission::Granted)
+        }
+        fn request_permission(&self) -> Result<Permission, String> {
+            Ok(Permission::Granted)
+        }
+        fn show(&self, _text: &str) -> Result<(), String> {
+            self.shown.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingPhones {
+        drafts: Mutex<Vec<NoticeDraft>>,
+    }
+
+    impl PhoneNotices for RecordingPhones {
+        fn notice(&self, draft: &NoticeDraft) {
+            self.drafts.lock().unwrap().push(draft.clone());
+        }
+    }
+
+    fn approval(id: &str) -> UiEvent {
+        UiEvent::ApprovalChanged(ApprovalView {
+            id: ApprovalId::from(id),
+            room_id: RoomId::from("r1"),
+            member_id: MemberId::from("m1"),
+            member_name: Some("impl".into()),
+            room_name: Some("billing".into()),
+            tool: "Bash".into(),
+            input: "{}".into(),
+            cwd: None,
+            note: None,
+            state: ApprovalState::Open,
+            reason: None,
+            remember: false,
+            created_at: 0,
+            answered_at: None,
+            choices: Vec::new(),
+            unsandboxed: false,
+        })
+    }
+
+    /// Phone issue 0.2: the phones get each decided notice also while the
+    /// main window has the focus, and the desktop rule does not change.
+    #[tokio::test]
+    async fn the_phones_get_each_decided_notice_before_the_rule_of_the_window_in_front() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join(crate::store::DATABASE_FILE))
+            .await
+            .unwrap();
+        let sink = Arc::new(RecordingSink::new());
+        let desktop = Arc::new(FocusedDesktop {
+            shown: AtomicUsize::new(0),
+        });
+        let options = NotifierOptions {
+            window: Duration::from_millis(50),
+            focus_cache: Duration::ZERO,
+            ..NotifierOptions::default()
+        };
+        let (notifier, task) = Notifier::start(
+            sink.clone(),
+            store.clone(),
+            desktop.clone(),
+            StartState::empty(),
+            options,
+        )
+        .await;
+        let phones = Arc::new(RecordingPhones::default());
+        notifier.set_phone_notices(Some(phones.clone()));
+        notifier.emit(approval("a1"));
+        let limit = Instant::now() + Duration::from_secs(10);
+        while phones.drafts.lock().unwrap().is_empty() {
+            assert!(Instant::now() < limit, "the phones got no notice");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let drafts = phones.drafts.lock().unwrap().clone();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].kind, NoticeKind::Approval);
+        assert_eq!(drafts[0].approval, Some(ApprovalId::from("a1")));
+
+        // The window has the focus: the desktop shows nothing, as today.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(desktop.shown.load(Ordering::SeqCst), 0);
+        // The event still went to the wrapped sink.
+        assert_eq!(sink.events().len(), 1);
+
+        // A remove: no later notice goes to the old phones, and a notice
+        // with no phones fails nothing.
+        notifier.set_phone_notices(None);
+        notifier.emit(approval("a2"));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(phones.drafts.lock().unwrap().len(), 1);
+        assert_eq!(desktop.shown.load(Ordering::SeqCst), 0);
+
+        notifier.close();
+        task.await.unwrap();
+        store.close().await;
     }
 }

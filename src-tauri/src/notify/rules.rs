@@ -166,9 +166,11 @@ impl Signal {
             UiEvent::RoomDeleted(deleted) => Some(Self::RoomDeleted {
                 room: deleted.room_id.clone(),
             }),
-            UiEvent::MessageAppended(_) | UiEvent::Activity(_) | UiEvent::ProvidersChanged(_) => {
-                None
-            }
+            UiEvent::MessageAppended(_)
+            | UiEvent::Activity(_)
+            | UiEvent::ProvidersChanged(_)
+            | UiEvent::DataChanged(_)
+            | UiEvent::RemoteChanged(_) => None,
         }
     }
 

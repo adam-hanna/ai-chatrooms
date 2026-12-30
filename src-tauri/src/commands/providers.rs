@@ -19,6 +19,7 @@ use super::support::{ready, store_error, supervisor_error};
 
 use crate::cli_env::service::{CliPathError, SettingsLock};
 use crate::error::{CommandError, ErrorKind};
+use crate::events::DataPart;
 use crate::model::{
     CredentialState, ModelOption, ModelOptions, ProviderId, ProviderSettings, ProviderStatus,
 };
@@ -479,6 +480,8 @@ async fn write_release_refresh(
     lock.write(settings)
         .await
         .map_err(|error| store_error(command, error))?;
+    // Phone issue 0.2: the write is done, also when a release below is late.
+    core.data_changed(DataPart::Providers);
     let off: Vec<(ProviderId, String)> = core
         .providers()
         .statuses()
