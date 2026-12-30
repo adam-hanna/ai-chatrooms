@@ -1160,6 +1160,59 @@ async function caseBadSignature(ctx) {
   await stop(app, "badsig");
 }
 
+// After a failed start of 0.0.2: what the script can see, for the report.
+// It changes nothing, but it tracks a process of the installed app that a
+// log names, so that the clean-up ends it.
+function diagnoseNoStart(ctx, since) {
+  try {
+    say(`diagnosis: the installed app has the version ${ctx.system.version(ctx)}`);
+  } catch (error) {
+    say(`diagnosis: cannot read the version of the installed app: ${error.message}`);
+  }
+  if (process.platform === "win32") {
+    const running = parseWindows(
+      powershell(
+        `Get-CimInstance -ClassName Win32_Process | Where-Object { $_.ExecutablePath -and ($_.ExecutablePath.StartsWith($env:SMOKE_DIR, [StringComparison]::OrdinalIgnoreCase) -or $_.ExecutablePath.StartsWith($env:TEMP, [StringComparison]::OrdinalIgnoreCase)) } | ${WINDOWS_PROCESS}`,
+        { SMOKE_DIR: ctx.installed ?? "?" },
+      ),
+    );
+    say(
+      `diagnosis: ${running.length} processes run from the install folder or the temporary folder`,
+    );
+    for (const one of running) {
+      say(`  pid ${one.pid}, parent ${one.parent}: ${one.args || one.path}`);
+    }
+  }
+  // A debug build with no AICHATROOMS_DATA_DIR uses `.dev-data/` of its
+  // source tree (src-tauri/src/data_dir.rs): did the new start lose it?
+  const devLog = join(root, ".dev-data", LOG_FILE);
+  if (existsSync(devLog) && statSync(devLog).mtimeMs >= since - 60_000) {
+    say(`diagnosis: the log of the debug data directory ${devLog} changed during the test:`);
+    const lines = readFileSync(devLog, "utf8")
+      .replace(/\r/g, "")
+      .split("\n")
+      .filter((line) =>
+        [
+          "the core starts",
+          "data directory",
+          "the core is ready",
+          "the last start installed an update",
+        ].some((message) => isLine(line, message)),
+      );
+    for (const line of lines.slice(-12)) {
+      say(`  ${line}`);
+    }
+    for (const line of linesOf(lines, "the core starts")) {
+      const record = processOf(Number(field(line, "pid")));
+      if (field(line, "version") === NEW && record && ctx.system.runsHere(ctx, record)) {
+        track(ctx, record);
+      }
+    }
+  } else {
+    say("diagnosis: the debug data directory of the source tree has no new log");
+  }
+}
+
 async function caseUpdate(ctx) {
   say("case update: latest.json offers 0.0.2 with a true signature");
   const old = await launch(ctx, "good", OLD);
@@ -1168,7 +1221,14 @@ async function caseUpdate(ctx) {
   // The script only watches: the app downloads, installs and ends by itself.
   const ended = await until(() => (stillRuns(old.core) ? undefined : true), UPDATE_LIMIT_MS);
   check(ctx, "update: 0.0.1 ends by itself", ended === true, describe(old.core));
-  const fresh = await waitForStart(ctx, { offset: old.offset, version: NEW, notPid: old.core.pid });
+  const endedAt = Date.now();
+  let fresh;
+  try {
+    fresh = await waitForStart(ctx, { offset: old.offset, version: NEW, notPid: old.core.pid });
+  } catch (error) {
+    diagnoseNoStart(ctx, endedAt);
+    throw error;
+  }
   check(
     ctx,
     'update: the new start has "the core starts" with version 0.0.2 and "the core is ready" with the same pid',
