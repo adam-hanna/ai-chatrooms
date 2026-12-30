@@ -18,7 +18,6 @@
 mod common;
 
 use std::collections::{BTreeMap, VecDeque};
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -254,7 +253,7 @@ impl UpdateCore for FakeCore {
         if !on
             && self
                 .off_failures
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
                     left.checked_sub(1)
                 })
                 .is_ok()

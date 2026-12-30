@@ -623,7 +623,8 @@ impl UpdateService {
         });
         if self.inner.configured && !self.inner.scheduled.swap(true, Ordering::SeqCst) {
             let inner = Arc::clone(&self.inner);
-            tokio::spawn(inner.schedule());
+            let started = inner.clock.now();
+            tokio::spawn(inner.schedule(started));
         }
     }
 
@@ -638,13 +639,13 @@ impl UpdateService {
         let inner = &self.inner;
         let core = inner.usable_core().await?;
         drop(core);
-        let run = inner.change(|state| {
+        let run = inner.change_if(|state| {
             if state.phase != UpdatePhase::Idle {
-                return Err(ServiceError::Invalid(BUSY_TEXT.to_owned()));
+                return (Err(ServiceError::Invalid(BUSY_TEXT.to_owned())), false);
             }
             state.run += 1;
             state.phase = UpdatePhase::Checking;
-            Ok(state.run)
+            (Ok(state.run), true)
         })?;
         let done = inner.spawn_step(run, true, Arc::clone(inner).run_check(run));
         let _ = done.await;
@@ -685,16 +686,20 @@ impl UpdateService {
     /// [`ServiceError::Invalid`] in each other state.
     pub async fn cancel(&self) -> Result<(), ServiceError> {
         let inner = &self.inner;
-        inner.change(|state| match state.phase {
+        // A refusal changes nothing and sends no event.
+        inner.change_if(|state| match state.phase {
             UpdatePhase::Downloading { .. }
             | UpdatePhase::Confirm { .. }
             | UpdatePhase::Waiting { .. } => {
                 state.run += 1;
                 state.phase = UpdatePhase::Idle;
                 state.package = None;
-                Ok(())
+                (Ok(()), true)
             }
-            _ => Err(ServiceError::Invalid(NOTHING_TO_CANCEL_TEXT.to_owned())),
+            _ => (
+                Err(ServiceError::Invalid(NOTHING_TO_CANCEL_TEXT.to_owned())),
+                false,
+            ),
         })?;
         inner.abort_task();
         if inner.wants_hold() {
@@ -1049,8 +1054,7 @@ impl Inner {
     /// The schedule of section 5.1: the first check 10 s after the start,
     /// then 6 hours after the last check. It looks at the wall clock each
     /// 10 minutes, so that a computer that slept checks soon after it wakes.
-    async fn schedule(self: Arc<Self>) {
-        let start = self.clock.now();
+    async fn schedule(self: Arc<Self>, start: UnixMillis) {
         loop {
             let now = self.clock.now();
             let last = lock(&self.state).last_check;
@@ -1272,7 +1276,34 @@ impl Inner {
     /// Rows 8, 9 and 12.
     async fn confirm(self: Arc<Self>, when: ConfirmWhen) -> Result<(), ServiceError> {
         let remote_on = self.remote.is_on();
-        let next = self.change(|state| match (state.phase.clone(), when) {
+        // A refusal and a second "when idle" change nothing and send no
+        // event.
+        let next = self.change_if(|state| {
+            let next = Self::confirm_step(state, when, remote_on);
+            let send = matches!(next, Ok(Next::Install(_) | Next::Wait(_)));
+            (next, send)
+        })?;
+        match next {
+            Next::Install(run) => {
+                // The task of `Waiting`, if any: its run is old now.
+                self.abort_task();
+                drop(self.spawn_step(run, false, Arc::clone(&self).run_install(run)));
+            }
+            Next::Wait(run) => {
+                drop(self.spawn_step(run, true, Arc::clone(&self).run_waiting(run)));
+            }
+            Next::Nothing => {}
+        }
+        Ok(())
+    }
+
+    /// The change of the state for a confirm (rows 8, 9 and 12).
+    fn confirm_step(
+        state: &mut State,
+        when: ConfirmWhen,
+        remote_on: bool,
+    ) -> Result<Next, ServiceError> {
+        match (state.phase.clone(), when) {
             (UpdatePhase::Confirm { .. }, ConfirmWhen::WhenIdle) if remote_on => {
                 Err(ServiceError::Invalid(REMOTE_ON_TEXT.to_owned()))
             }
@@ -1288,19 +1319,7 @@ impl Inner {
             }
             (UpdatePhase::Waiting { .. }, ConfirmWhen::WhenIdle) => Ok(Next::Nothing),
             _ => Err(ServiceError::Invalid(NOT_ASKED_TEXT.to_owned())),
-        })?;
-        match next {
-            Next::Install(run) => {
-                // The task of `Waiting`, if any: its run is old now.
-                self.abort_task();
-                drop(self.spawn_step(run, false, Arc::clone(&self).run_install(run)));
-            }
-            Next::Wait(run) => {
-                drop(self.spawn_step(run, true, Arc::clone(&self).run_waiting(run)));
-            }
-            Next::Nothing => {}
         }
-        Ok(())
     }
 
     /// `Waiting` (rows 9 and 11): the hold is on; the service asks the hub

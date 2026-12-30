@@ -208,21 +208,20 @@ fn app_with<F>(handler: F) -> App<MockRuntime>
 where
     F: Fn(Invoke<MockRuntime>) -> bool + Send + Sync + 'static,
 {
-    mock_builder()
+    let app = mock_builder()
         .manage(CoreState::new())
         // The state of the app that `lib.rs` also manages: the hold of the
         // updater (`docs/design-updater.md`, section 7.1), which commands
         // read, and the update service (section 4), with stand-ins.
         .manage(UpdateHold::default())
-        .setup(|app| {
-            update_stand_ins::manage(app.handle());
-            Ok(())
-        })
         .invoke_handler(handler)
         // `test = true` stops a second copy of the macOS Info.plist symbol, which
         // the library already embeds.
         .build(tauri::generate_context!(test = true))
-        .unwrap()
+        .unwrap();
+    // A mock app runs no `setup` hook: manage the service here.
+    update_stand_ins::manage(app.handle());
+    app
 }
 
 fn app() -> App<MockRuntime> {
