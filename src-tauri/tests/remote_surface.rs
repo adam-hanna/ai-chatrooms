@@ -678,7 +678,7 @@ fn difference(
                 if aichatrooms_remote::sample::decode_frame(kind, old).is_err() {
                     Some(
                         "this build does not read the frame of an old writer (a new field with no \
-                         #[serde(default)], or a renamed or removed variant)",
+                         #[serde(default)], a changed type, or a renamed or removed variant)",
                     )
                 } else {
                     match parsed {
