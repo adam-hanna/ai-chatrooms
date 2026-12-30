@@ -1724,7 +1724,7 @@ mod pure {
     }
 
     #[test]
-    fn a_row_of_the_client_end_wins_over_the_exit_code_of_lsof() {
+    fn lsof_rows_count_only_with_exit_code_0_or_1() {
         use super::identity_spike::owner::lsof_result;
         let row = "p100\nf5\nn127.0.0.1:50000->127.0.0.1:8080\n";
         let (client, server) = (v4(50000), v4(8080));
@@ -1737,18 +1737,17 @@ mod pure {
             lsof_result(Some(0), row, client, server).unwrap(),
             vec![100]
         );
-        assert_eq!(
-            lsof_result(Some(2), row, client, server).unwrap(),
-            vec![100]
-        );
-        // No row: 0 and 1 are "no holder", each other end is an error.
+        // No row: 0 and 1 are "no holder".
         assert!(lsof_result(Some(1), "", client, server).unwrap().is_empty());
         assert!(
             lsof_result(Some(0), "p7\n", client, server)
                 .unwrap()
                 .is_empty()
         );
+        // Each other end is an error, also with a row (P3-D).
+        assert!(lsof_result(Some(2), row, client, server).is_err());
         assert!(lsof_result(Some(2), "", client, server).is_err());
+        assert!(lsof_result(None, row, client, server).is_err());
         assert!(lsof_result(None, "", client, server).is_err());
     }
 

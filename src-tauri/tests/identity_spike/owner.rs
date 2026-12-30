@@ -184,22 +184,19 @@ pub fn lsof_holders(
 /// The result of one `lsof` from its exit code and its output (run 1 of
 /// S1, 30 December 2026). `lsof` exits with 1 when one item of its search
 /// list finds nothing: a pid of `-p` that ended between the list and the
-/// search gives 1, also when `lsof` printed the row of the socket. So the
-/// spike reads the rows first: a row of the client end is the answer, with
-/// any exit code. With no such row, exit code 0 or 1 means "no holder", and
-/// each other code (or a kill by a signal) is an error.
+/// search gives 1, also when `lsof` printed the row of the socket. So exit
+/// code 0 and exit code 1 both give the rows of the client end (none means
+/// "no holder"). Each other code, and a kill by a signal, is an error, also
+/// with a row: such a run of `lsof` is not a run to trust (review round 3
+/// of PR #576, P3-D).
 pub fn lsof_result(
     code: Option<i32>,
     text: &str,
     client: SocketAddrV4,
     server: SocketAddrV4,
 ) -> std::io::Result<Vec<u32>> {
-    let pids = parse_lsof(text, client, server);
-    if !pids.is_empty() {
-        return Ok(pids);
-    }
     match code {
-        Some(0 | 1) => Ok(Vec::new()),
+        Some(0 | 1) => Ok(parse_lsof(text, client, server)),
         Some(code) => Err(std::io::Error::other(format!(
             "lsof ended with exit code {code}"
         ))),
