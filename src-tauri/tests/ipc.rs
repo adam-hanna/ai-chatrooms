@@ -1190,6 +1190,8 @@ fn valid_args(command: &str) -> Value {
         "list_folders" => json!({ "query": { "path": null } }),
         "revoke_phone" => json!({ "key": "k1" }),
         "set_remote_access" => json!({ "change": { "kind": "turn_off" } }),
+        // #605: the notices file of the package.
+        "third_party_notices" => json!({}),
         other => panic!("give the arguments of the new command {other} in valid_args"),
     }
 }
@@ -1218,6 +1220,18 @@ const REMOTE_COMMANDS_WITHOUT_CORE: &[&str] = &[
     "revoke_phone",
     "set_remote_access",
 ];
+
+/// #605: the commands that read a file of the package and need no core.
+const PACKAGE_COMMANDS_WITHOUT_CORE: &[&str] = &["third_party_notices"];
+
+/// Checks the answer of `third_party_notices`: the text, or `not_found` in a
+/// build with no notices file (each test binary).
+fn assert_notices_answer(name: &str, answer: Result<Value, Value>) {
+    match answer {
+        Ok(text) => assert_command_result(name, &text),
+        Err(error) => assert_eq!(error_kind(&error), "not_found", "{name}: {error}"),
+    }
+}
 
 /// Checks the answer of a command of remote access with no service (the
 /// core did not start, or starts no remote access): `get_remote_access`
@@ -1505,6 +1519,19 @@ fn the_acl_rejects_a_registered_command_that_is_not_in_the_list() {
     assert!(is_acl_rejection("unlisted_command", &error), "{error}");
 }
 
+/// #605: the command takes no argument and reads the notices file of the
+/// resources. A test binary has no notices file next to it, so the answer is
+/// `not_found`; a text must have the type of the wrapper.
+#[test]
+fn third_party_notices_gives_the_text_or_not_found() {
+    let app = app();
+    let window = main_window(&app);
+    assert_notices_answer(
+        "third_party_notices",
+        invoke(&window, "third_party_notices"),
+    );
+}
+
 #[test]
 fn app_info_payload_matches_the_typescript_binding_fields() {
     // The UI reads these field names (src/bindings/AppInfo.ts).
@@ -1593,6 +1620,10 @@ fn only_the_main_window_can_call_an_app_command() {
         }
         if REMOTE_COMMANDS_WITHOUT_CORE.contains(name) {
             assert_remote_without_service(name, invoke_with(&main, name, valid_args(name)));
+            continue;
+        }
+        if PACKAGE_COMMANDS_WITHOUT_CORE.contains(name) {
+            assert_notices_answer(name, invoke_with(&main, name, valid_args(name)));
             continue;
         }
         let error = invoke_with(&main, name, valid_args(name)).unwrap_err();
@@ -2075,6 +2106,10 @@ fn each_command_rejects_with_startup_when_the_startup_failed() {
         }
         if REMOTE_COMMANDS_WITHOUT_CORE.contains(name) {
             assert_remote_without_service(name, invoke_with(&window, name, valid_args(name)));
+            continue;
+        }
+        if PACKAGE_COMMANDS_WITHOUT_CORE.contains(name) {
+            assert_notices_answer(name, invoke_with(&window, name, valid_args(name)));
             continue;
         }
         let error = invoke_with(&window, name, valid_args(name)).unwrap_err();

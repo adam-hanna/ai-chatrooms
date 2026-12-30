@@ -89,4 +89,4 @@ The workflow `.github/workflows/pages.yml` builds the site and checks its links 
 
 ## License
 
-See `LICENSE`.
+See `LICENSE`. The licences of the third-party code in the app are in `THIRD-PARTY-NOTICES.txt` in each package, and in the app under Settings, Updates, **Third-party notices** ([Third-party notices](https://adam-hanna.github.io/ai-chatrooms/reference/settings#third-party-notices)). `pnpm notices` writes the file and checks each licence against `scripts/notices/allow.json`; `pnpm bundle` and the release builds run it.

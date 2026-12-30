@@ -105,7 +105,16 @@ sqlx = { version = "0.9.1", default-features = false, features = [
   "migrate",
   "macros",
 ] }
-tauri = { version = "~2.13.0", features = [] }
+# `tray-icon`: the tray of remote access (docs/design-phone.md, section
+# 13.1; phone issue 2.3). Core code only: no plugin and no permission of the
+# webview. On Linux the tray loads `libayatana-appindicator3` at run time.
+tauri = { version = "~2.13.0", features = ["tray-icon"] }
+# Start at login (docs/design-phone.md, section 13.2; phone issue 2.3): the
+# login item of the OS that starts the app with `--hidden`. Only
+# `background/autostart.rs` calls it, from Rust: the webview gets no
+# permission of it (capabilities/main.json). 2.7 needs the `tauri` minor
+# above. On Linux it names the AppImage file when the app runs as one.
+tauri-plugin-autostart = "~2.7.0"
 # M4 (docs/design-m4.md, sections 6.5 and 10): the Rust side of the file
 # panels, of the opener and of the desktop notifications. The webview gets no
 # permission of these plugins (capabilities/main.json). Each plugin has its
@@ -136,6 +145,12 @@ reqwest = { version = "0.13.5", default-features = false }
 # adds no crate and no feature.
 rustls = { version = "0.23.48", default-features = false, features = ["ring"] }
 thiserror = "2.0.17"
+# "Keep the computer awake" (docs/design-phone.md, section 13.3; phone issue
+# 2.3): it stops only the sleep of an idle computer, never that of the
+# screen. IOKit power assertions on macOS, SetThreadExecutionState on
+# Windows, logind over D-Bus on Linux. Each ends with the process. Only the
+# thread of `background/awake.rs` calls it.
+keepawake = { version = "0.6.1", default-features = false }
 tokio = { version = "1.54.1", features = [
   "fs",
   "io-util",
