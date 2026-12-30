@@ -740,10 +740,23 @@ function PhoneShell(props: {
 
   const subKey = useRef<string | null>(null);
   subKey.current = sub?.key ?? null;
+  // The view of the page under the sub page. A sub page belongs to it: when
+  // the page under it shows another view or another room (a delete of the
+  // last room gives the wizard), the sub page goes.
+  const ownerNow = `${state.view}:${state.activeRoomId ?? ""}`;
+  const owner = useRef(ownerNow);
+  owner.current = ownerNow;
+  const [subOwner, setSubOwner] = useState<string | null>(null);
+  useEffect(() => {
+    if (subOpen && subOwner !== null && subOwner !== ownerNow) {
+      setPages((current) => current.filter((page) => page !== "sub"));
+    }
+  }, [subOpen, subOwner, ownerNow]);
   const subHost = useMemo<SubPageHost>(
     () => ({
       open(key, title) {
         setSub({ key, title });
+        setSubOwner(owner.current);
         openPage("sub");
       },
       close(key) {
@@ -863,13 +876,14 @@ function PhoneShell(props: {
             shown={top === "main"}
             guard={guards.main}
             room={props.roomRenders && state.view === "room"}
+            page={state.view === "wizard" || state.view === "settings"}
             slotRef={slotRef("main")}
           >
             {renderMainPage()}
           </PageSlot>
         )}
         {subOpen && (
-          <PageSlot shown={top === "sub"} guard={guards.sub} slotRef={slotRef("sub")}>
+          <PageSlot shown={top === "sub"} guard={guards.sub} page slotRef={slotRef("sub")}>
             <div className="phone-page">
               <PageBar title={sub?.title ?? ""} onBack={() => closePage("sub")} />
               <main className="app-main phone-main phone-sub" ref={setSubBody} />
@@ -1015,13 +1029,14 @@ function PageSlot(props: {
   guard?: PageGuard;
   /** The slot holds a `RoomView`: on a phone on its side it scrolls as a whole (App.phone.css). */
   room?: boolean;
-
+  /** The slot holds a page of forms: on a phone on its side it scrolls as a whole too (phone issue 3.3). */
+  page?: boolean;
   slotRef: (element: HTMLDivElement | null) => void;
   children: ReactNode;
 }): JSX.Element {
   const classes = ["phone-slot"];
   if (props.room === true) classes.push("phone-slot-room");
-
+  if (props.page === true) classes.push("phone-slot-page");
   if (!props.shown) classes.push("phone-slot-under");
   return (
     <PageGuardContext.Provider value={props.guard ?? null}>

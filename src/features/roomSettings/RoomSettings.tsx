@@ -131,6 +131,8 @@ export function RoomSettings(props: RoomSettingsProps): JSX.Element {
     setSaving(true);
     try {
       await props.onSave(patch);
+      // The form ends its hold of the page also when the caller keeps it.
+      setSaving(false);
       props.onClose();
     } catch (reason: unknown) {
       setError(toCoreError(reason));

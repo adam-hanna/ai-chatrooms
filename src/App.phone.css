@@ -139,6 +139,23 @@
     overflow: visible;
   }
 
+  /*
+   * A page of forms (the wizard, the settings, a sub page; phone issue 3.3)
+   * also scrolls as a whole in its slot: with the keyboard open, the page
+   * bar scrolls away and the field keeps the little height that is left.
+   */
+  [data-form="phone"] .phone-slot.phone-slot-page {
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  [data-form="phone"] .phone-slot-page > .phone-page,
+  [data-form="phone"] .phone-slot-page > .phone-page > .phone-main {
+    flex: none;
+    min-height: auto;
+    overflow: visible;
+  }
+
   /* The line at the top of the room has the count of the open requests (room.phone.css). */
   [data-form="phone"] .phone-app-room > .phone-approvals-bar {
     display: none;
