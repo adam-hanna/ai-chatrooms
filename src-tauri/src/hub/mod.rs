@@ -28,9 +28,9 @@ use crate::model::{
     AgentSettings, ContextRequest, ContextRevs, ContextTrigger, ControlKind, ControlStatus,
     DecisionDraft, Hold, InputId, MAX_CONTROLS_PER_AGENT_HOUR, MAX_CONTROLS_PER_ROOM_HOUR,
     MemberId, MemberKind, MemberState, MemberStatus, MemberView, MessageDraft, MessageKind,
-    NewMember, NewModerator, NewRoom, PostReceipt, RoomAction, RoomEvent, RoomEventKind, RoomId,
-    RoomPatch, RoomSnapshot, RoomState, RoomSummary, RoutingState, Seq, StopBy, TurnId,
-    WorkingMember,
+    NewMember, NewModerator, NewRoom, PermissionPreset, PostReceipt, RoomAction, RoomEvent,
+    RoomEventKind, RoomId, RoomPatch, RoomSnapshot, RoomState, RoomSummary, RoutingState, Seq,
+    StopBy, TurnId, WorkingMember,
 };
 use crate::store::{DeletedRoom, InputOutcome, StoreError};
 
@@ -147,10 +147,13 @@ pub enum HubCommand {
         reply: Reply<()>,
     },
     // M3 (`docs/design-m3.md`, section 11.1).
-    /// Edit of a running agent (section 10.1).
+    /// Edit of a running agent (section 10.1). Phone issue 1.3
+    /// (`docs/design-phone.md`, section 11.2): `expected_preset` is the
+    /// preset that the form of the caller loaded.
     EditMember {
         member: MemberId,
         settings: AgentSettings,
+        expected_preset: PermissionPreset,
         reply: Reply<MemberView>,
     },
     /// `seen` := the smaller value of `seen` and `card` (section 8.5).
@@ -904,19 +907,24 @@ impl HubHandle {
     }
 
     /// Replaces the settings of an active agent (`docs/design-m3.md`,
-    /// section 10.1).
+    /// section 10.1). `expected_preset` is the preset that the form of the
+    /// caller loaded (phone issue 1.3; `docs/design-phone.md`, section
+    /// 11.2).
     ///
     /// # Errors
     ///
-    /// Returns a [`HubError`].
+    /// Returns a [`HubError`]: [`HubError::Changed`] when the stored preset
+    /// of the agent is not `expected_preset`. The hub then wrote nothing.
     pub async fn edit_member(
         &self,
         member: MemberId,
         settings: AgentSettings,
+        expected_preset: PermissionPreset,
     ) -> Result<MemberView, HubError> {
         self.request(|reply| HubCommand::EditMember {
             member,
             settings,
+            expected_preset,
             reply,
         })
         .await

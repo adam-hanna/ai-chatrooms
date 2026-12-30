@@ -1048,9 +1048,11 @@ mod tests {
             ..member.agent_settings()
         };
         let id = member.id.clone();
+        let expected_preset = member.launch_preset();
         rig.call(|reply| HubCommand::EditMember {
             member: id,
             settings,
+            expected_preset,
             reply,
         })
         .await

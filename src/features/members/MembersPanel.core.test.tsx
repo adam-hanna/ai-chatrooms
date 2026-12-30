@@ -177,6 +177,8 @@ describe("the agent dialog with the real controller", () => {
           contextPolicy: "compact",
           compactThreshold: 75,
         },
+        // Phone issue 1.3: the preset that `get_member_settings` gave.
+        "full_auto",
       ],
     ]);
     // Busy until the answer.

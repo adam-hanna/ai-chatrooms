@@ -18,8 +18,8 @@ use serde::de::DeserializeOwned;
 
 use super::{Store, StoreError, StoreResult, rows};
 use crate::model::{
-    AGENT_DEFAULTS_KEY, AgentDefaults, NotificationSettings, ProviderSettings, RoomSettings,
-    UpdateSettings, clamp_compact_threshold,
+    AGENT_DEFAULTS_KEY, AgentDefaults, NotificationSettings, PermissionPreset, ProviderSettings,
+    RoomSettings, UpdateSettings, clamp_compact_threshold,
 };
 
 /// M4: the `app_meta` key of the defaults for new rooms (`RoomSettings`).
@@ -45,46 +45,51 @@ impl Store {
     /// Returns [`StoreError::Corrupt`](super::StoreError::Corrupt) when the
     /// value is not JSON of the type.
     pub async fn agent_defaults(&self) -> StoreResult<AgentDefaults> {
-        let Some(text) = self.setting(AGENT_DEFAULTS_KEY).await? else {
-            return Ok(AgentDefaults::default());
-        };
-        let mut value: serde_json::Value = rows::parse_json(&text, AGENT_DEFAULTS_KEY)?;
-        // A number that is not a `u8` (300, 74.6) does not fail the read.
-        let threshold =
-            value
-                .as_object_mut()
-                .and_then(|fields| match fields.get(THRESHOLD_FIELD) {
-                    Some(serde_json::Value::Number(number)) => {
-                        let number = number.as_f64();
-                        fields.remove(THRESHOLD_FIELD);
-                        number
-                    }
-                    _ => None,
-                });
-        let mut defaults: AgentDefaults = serde_json::from_value(value)
-            .map_err(|error| StoreError::Corrupt(format!("{AGENT_DEFAULTS_KEY}: {error}")))?;
-        defaults.compact_threshold = clamp_compact_threshold(
-            threshold.unwrap_or_else(|| f64::from(defaults.compact_threshold)),
-        );
-        Ok(defaults)
+        parse_agent_defaults(self.setting(AGENT_DEFAULTS_KEY).await?.as_deref())
     }
 
-    /// Writes the defaults for new agents. The caller checks the range of
-    /// the threshold.
+    /// Writes the defaults for new agents when the stored preset is
+    /// `expected_preset`, the preset that the form loaded (phone issue 1.3;
+    /// `docs/design-phone.md`, section 11.2). The read, the compare and the
+    /// write are one transaction with `BEGIN IMMEDIATE` on the write
+    /// connection, so no other write comes between them. Returns `false`,
+    /// and writes nothing, when the stored preset differs. The caller checks
+    /// the range of the threshold.
+    ///
+    /// The role defaults (`roles`) hold no preset, so the one preset of the
+    /// defaults is the only value to compare.
     ///
     /// # Errors
     ///
-    /// Returns a [`StoreError`](super::StoreError).
-    pub async fn set_agent_defaults(&self, defaults: &AgentDefaults) -> StoreResult<()> {
+    /// Returns a [`StoreError`](super::StoreError):
+    /// [`StoreError::Corrupt`] when the stored value is not JSON of the type
+    /// (as [`Store::agent_defaults`]). Then the store writes nothing.
+    pub async fn set_agent_defaults(
+        &self,
+        defaults: &AgentDefaults,
+        expected_preset: PermissionPreset,
+    ) -> StoreResult<bool> {
+        let json = rows::to_json(defaults, AGENT_DEFAULTS_KEY)?;
+        let mut tx = rows::begin_write(&self.writer).await?;
+        let stored: Option<String> = sqlx::query_scalar("SELECT value FROM app_meta WHERE key = ?")
+            .bind(AGENT_DEFAULTS_KEY)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let stored = parse_agent_defaults(stored.as_deref())?;
+        if stored.permission_preset != expected_preset {
+            // The drop of `tx` rolls back. Nothing was written.
+            return Ok(false);
+        }
         sqlx::query(
             "INSERT INTO app_meta (key, value) VALUES (?, ?) \
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
         )
         .bind(AGENT_DEFAULTS_KEY)
-        .bind(rows::to_json(defaults, AGENT_DEFAULTS_KEY)?)
-        .execute(&self.writer)
+        .bind(json)
+        .execute(&mut *tx)
         .await?;
-        Ok(())
+        tx.commit().await?;
+        Ok(true)
     }
 
     // ---- M4 (`docs/design-m4.md`, section 4.3) ----
@@ -256,11 +261,38 @@ impl Store {
     }
 }
 
+/// The defaults for new agents from the stored text of
+/// [`AGENT_DEFAULTS_KEY`]. `None` (no key) and a missing field give the
+/// default. The threshold is read as a number, rounded and clamped to its
+/// range, as the row mapping of `members.compact_threshold` does.
+fn parse_agent_defaults(text: Option<&str>) -> StoreResult<AgentDefaults> {
+    let Some(text) = text else {
+        return Ok(AgentDefaults::default());
+    };
+    let mut value: serde_json::Value = rows::parse_json(text, AGENT_DEFAULTS_KEY)?;
+    // A number that is not a `u8` (300, 74.6) does not fail the read.
+    let threshold = value
+        .as_object_mut()
+        .and_then(|fields| match fields.get(THRESHOLD_FIELD) {
+            Some(serde_json::Value::Number(number)) => {
+                let number = number.as_f64();
+                fields.remove(THRESHOLD_FIELD);
+                number
+            }
+            _ => None,
+        });
+    let mut defaults: AgentDefaults = serde_json::from_value(value)
+        .map_err(|error| StoreError::Corrupt(format!("{AGENT_DEFAULTS_KEY}: {error}")))?;
+    defaults.compact_threshold =
+        clamp_compact_threshold(threshold.unwrap_or_else(|| f64::from(defaults.compact_threshold)));
+    Ok(defaults)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::hub::testing::open;
     use super::*;
-    use crate::model::{ContextPolicy, PermissionPreset};
+    use crate::model::ContextPolicy;
 
     async fn write_raw(store: &Store, value: &str) {
         sqlx::query("INSERT OR REPLACE INTO app_meta (key, value) VALUES (?, ?)")
@@ -286,15 +318,88 @@ mod tests {
             worktree: false,
             roles: Default::default(),
         };
-        store.set_agent_defaults(&defaults).await.unwrap();
+        // No key: the stored preset is the default, Edit in worktree.
+        assert!(
+            store
+                .set_agent_defaults(&defaults, PermissionPreset::EditWorktree)
+                .await
+                .unwrap()
+        );
         assert_eq!(store.agent_defaults().await.unwrap(), defaults);
         // A second write replaces the first.
         let again = AgentDefaults {
             compact_threshold: 90,
-            ..defaults
+            ..defaults.clone()
         };
-        store.set_agent_defaults(&again).await.unwrap();
+        assert!(
+            store
+                .set_agent_defaults(&again, PermissionPreset::FullAuto)
+                .await
+                .unwrap()
+        );
         assert_eq!(store.agent_defaults().await.unwrap(), again);
+    }
+
+    /// Phone issue 1.3 (`docs/design-phone.md`, section 11.2): a write with
+    /// a preset that is not the stored preset writes nothing, also with no
+    /// key and also when the new value has the stored preset.
+    #[tokio::test]
+    async fn a_write_with_another_expected_preset_writes_nothing() {
+        let (_dir, store, _writer) = open().await;
+        let full_auto = AgentDefaults {
+            permission_preset: PermissionPreset::FullAuto,
+            compact_threshold: 60,
+            ..AgentDefaults::default()
+        };
+        // No key: a form that loaded Ask is stale.
+        assert!(
+            !store
+                .set_agent_defaults(&full_auto, PermissionPreset::Ask)
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.setting(AGENT_DEFAULTS_KEY).await.unwrap(), None);
+
+        let ask = AgentDefaults {
+            permission_preset: PermissionPreset::Ask,
+            ..AgentDefaults::default()
+        };
+        assert!(
+            store
+                .set_agent_defaults(&ask, PermissionPreset::EditWorktree)
+                .await
+                .unwrap()
+        );
+        // The stored preset is Ask now: a form that loaded Edit in worktree
+        // cannot write Full auto, and cannot write Ask with other fields.
+        for stale in [
+            full_auto.clone(),
+            AgentDefaults {
+                compact_threshold: 90,
+                ..ask.clone()
+            },
+        ] {
+            assert!(
+                !store
+                    .set_agent_defaults(&stale, PermissionPreset::EditWorktree)
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(store.agent_defaults().await.unwrap(), ask);
+        }
+        // A stored value that is not JSON of the type is `Corrupt`, and
+        // stays.
+        write_raw(&store, "not json").await;
+        assert!(matches!(
+            store
+                .set_agent_defaults(&full_auto, PermissionPreset::Ask)
+                .await,
+            Err(StoreError::Corrupt(_))
+        ));
+        assert_eq!(
+            store.setting(AGENT_DEFAULTS_KEY).await.unwrap().as_deref(),
+            Some("not json")
+        );
     }
 
     #[tokio::test]

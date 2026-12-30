@@ -6,9 +6,10 @@
 //! a pairing, or when a device key is made. The desktop crate depends on it.
 //! The phone crate depends only on it, never on the desktop crate.
 //!
-//! The crate has no Tauri type, no type of `ai_chatrooms`, no network code
-//! and no provider name. It knows a command by its name and its arguments as
-//! JSON. `tests/architecture.rs` of the desktop crate checks these rules.
+//! The crate has no Tauri type, no type of `ai_chatrooms` and no provider
+//! name. It knows a command by its name and its arguments as JSON.
+//! `tests/architecture.rs` of the desktop crate checks these rules. Its only
+//! network code is the phone side in [`client`], on `iroh`.
 //!
 //! - [`wire`]: the frames, the framing, the limits, the close codes, the time
 //!   limits and the version range (sections 6.5 and 7).
@@ -24,9 +25,15 @@
 //! - [`sample`]: one sample of each frame and each constant, for the
 //!   snapshot of section 7.5.
 //! - [`hex`]: lowercase hex, for keys, secrets and hashes.
+//! - [`client`]: the phone side of the protocol: dial, try again, call,
+//!   events and pairing, with the connection and the clock behind traits
+//!   (sections 6.3, 6.4, 7 and 8).
+//! - [`paired`]: the list of computers of a phone.
 
+pub mod client;
 pub mod hex;
 pub mod identity;
+pub mod paired;
 pub mod pairing;
 pub mod sample;
 pub mod surface;

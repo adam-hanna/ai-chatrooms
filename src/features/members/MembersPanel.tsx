@@ -15,6 +15,7 @@ import type { MemberView } from "../../bindings/MemberView";
 import type { ModelOptions } from "../../bindings/ModelOptions";
 import type { NewMember } from "../../bindings/NewMember";
 import type { NewModerator } from "../../bindings/NewModerator";
+import type { PermissionPreset } from "../../bindings/PermissionPreset";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
 import type { RoomSummary } from "../../bindings/RoomSummary";
@@ -113,7 +114,14 @@ export function MembersPanel(
     onRestart?: ((memberId: string) => Promise<void>) | undefined;
     onStopTurn?: ((memberId: string) => Promise<void>) | undefined;
     onStartFresh?: ((memberId: string) => Promise<void>) | undefined;
-    onEdit?: ((memberId: string, settings: AgentSettings) => Promise<void>) | undefined;
+    /** `expectedPreset`: the preset that the Edit form loaded (phone issue 1.3). */
+    onEdit?:
+      | ((
+          memberId: string,
+          settings: AgentSettings,
+          expectedPreset: PermissionPreset,
+        ) => Promise<void>)
+      | undefined;
     /** The Edit dialog: the current settings of an agent, with its prompt (`get_member_settings`). */
     readSettings?: ((memberId: string) => Promise<AgentSettings>) | undefined;
     onOpenAgent?: ((memberId: string) => void) | undefined;

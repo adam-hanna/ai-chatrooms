@@ -3114,11 +3114,13 @@ impl Run<'_> {
         let settings = get_member_settings_with(self.core, member.clone())
             .await
             .must("get_member_settings");
+        // The form loaded this preset (phone issue 1.3).
+        let loaded = settings.permission_preset;
         let ask = ai_chatrooms::model::AgentSettings {
             permission_preset: PermissionPreset::Ask,
             ..settings
         };
-        edit_member_with(self.core, member.clone(), ask)
+        edit_member_with(self.core, member.clone(), ask, loaded)
             .await
             .must("edit_member (Ask)");
         self.wait_idle(CLEO).await;

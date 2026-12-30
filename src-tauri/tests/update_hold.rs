@@ -66,7 +66,7 @@ fn refused() -> Vec<(&'static str, Value)> {
             json!({ "memberId": MEMBER, "settings": {
                 "role": "r", "prompt": "", "model": null, "effort": null,
                 "permissionPreset": "full_auto", "contextPolicy": "compact",
-                "compactThreshold": 75 } }),
+                "compactThreshold": 75 }, "expectedPreset": "full_auto" }),
         ),
         ("retry_member", json!({ "memberId": MEMBER })),
         ("start_fresh", json!({ "memberId": MEMBER })),
