@@ -14,9 +14,13 @@
 //! 5. A fixed list in this file names each command that a phone must never
 //!    get. It equals the set of `DesktopOnly` commands exactly.
 //! 6. The snapshot `remote/surface.snapshot.txt` holds the protocol numbers,
-//!    the rule of each command and event, a hash of each binding file, and a
-//!    sample of each frame and constant of the wire (section 7.5).
+//!    the rule of each command and event, the arguments of each phone
+//!    command, a hash of each binding file, and a sample of each frame and
+//!    constant of the wire (section 7.5).
 //! 7. Each function of `Confirm` reads the JSON of the real Rust types.
+//! 8. The test reads the arguments of each command from the signature of its
+//!    `#[tauri::command]` function, and stops at a signature that it does not
+//!    read (issue #587).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -411,6 +415,545 @@ fn each_confirm_rule_reads_the_json_of_the_real_types() {
 }
 
 // ---------------------------------------------------------------------------
+// Test 8: the arguments of each command (issue #587)
+//
+// The one source is the signature of each `#[tauri::command]` function in
+// `src/commands/<area>.rs`. Tauri reads each argument of a call by that
+// signature: the key in the JSON is the Rust name in camelCase, and only an
+// `Option<T>` may be missing (Tauri reads a missing key as `None`). So the
+// list cannot differ from the handler. The phone runs the same UI, which
+// sends the same keys. The reader is strict: a form that it does not know
+// fails the test, so that it never skips an argument in silence.
+
+/// The folder of the command functions, in the crate.
+const COMMANDS_DIR: &str = "src/commands";
+
+/// One argument that the UI, and so the phone, sends to a command.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WireArgument {
+    /// The key in the JSON of the call: the Rust name in camelCase.
+    name: String,
+    /// `false` for an `Option<T>`.
+    required: bool,
+    /// The Rust type, with no `Option<..>` and no spaces.
+    ty: String,
+}
+
+/// The arguments that Tauri gives to a command itself. They are not in the
+/// JSON of a call.
+fn injected(ty: &str) -> bool {
+    Regex::new(r"^(?:tauri::)?(?:State|AppHandle|Window|Webview|WebviewWindow)(?:<.*>)?$")
+        .unwrap()
+        .is_match(ty)
+}
+
+/// The other arguments that Tauri makes itself. The test does not know how
+/// they read the call, so it refuses them.
+fn unknown_injection(ty: &str) -> bool {
+    Regex::new(r"^(?:tauri::)?(?:ipc::)?(?:Request|InvokeMessage|CommandScope|GlobalScope)\b")
+        .unwrap()
+        .is_match(ty)
+}
+
+/// The index of the bracket that closes the one at the start of `text`.
+/// It counts `()`, `[]`, `{}` and `<>`, and skips `->`.
+fn closing(text: &str) -> Result<usize, String> {
+    let mut open = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            '-' if chars.peek().is_some_and(|(_, next)| *next == '>') => {
+                chars.next();
+            }
+            '(' | '[' | '{' | '<' => open.push(ch),
+            ')' | ']' | '}' | '>' => {
+                let expected = match open.pop() {
+                    Some('(') => ')',
+                    Some('[') => ']',
+                    Some('{') => '}',
+                    Some('<') => '>',
+                    _ => return Err(format!("a `{ch}` with no open bracket")),
+                };
+                if ch != expected {
+                    return Err(format!("a `{ch}` where `{expected}` closes the bracket"));
+                }
+                if open.is_empty() {
+                    return Ok(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    Err("a bracket that does not close".to_owned())
+}
+
+/// The parts of `text` between the commas that are not in a bracket.
+fn top_level_parts(text: &str) -> Result<Vec<&str>, String> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut index = 0;
+    while index < text.len() {
+        let ch = text[index..].chars().next().unwrap();
+        if matches!(ch, '(' | '[' | '{' | '<') {
+            index += closing(&text[index..])?;
+        } else if ch == ',' {
+            parts.push(&text[start..index]);
+            start = index + 1;
+        } else if matches!(ch, ')' | ']' | '}' | '>') {
+            return Err(format!("a `{ch}` with no open bracket"));
+        }
+        index += ch.len_utf8();
+    }
+    parts.push(&text[start..]);
+    Ok(parts
+        .into_iter()
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect())
+}
+
+/// The type with no spaces. A space between two words (`&'a str`,
+/// `dyn Trait`) is not a form of a command argument: an error.
+fn type_text(ty: &str) -> Result<String, String> {
+    let word = |ch: char| ch.is_alphanumeric() || ch == '_' || ch == '\'';
+    let mut out = String::new();
+    for token in ty.split_whitespace() {
+        let joins_words =
+            out.chars().last().is_some_and(word) && token.chars().next().is_some_and(word);
+        if joins_words {
+            return Err(format!("the test does not read the type `{}`", ty.trim()));
+        }
+        out.push_str(token);
+    }
+    if out.is_empty() {
+        return Err("an argument with no type".to_owned());
+    }
+    Ok(out)
+}
+
+/// The key that Tauri reads for the Rust name of an argument (camelCase, as
+/// `heck::ToLowerCamelCase` in `tauri-macros`).
+fn wire_name(rust: &str) -> String {
+    let mut out = String::new();
+    let mut upper = false;
+    for ch in rust.chars() {
+        if ch == '_' {
+            upper = true;
+        } else if upper {
+            out.extend(ch.to_uppercase());
+            upper = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// One argument of the signature, or `None` for an argument that Tauri
+/// gives itself.
+fn wire_argument(param: &str) -> Result<Option<WireArgument>, String> {
+    let shape = || format!("the argument `{param}` is not `<snake_case name>: <type>`");
+    let (name, ty) = param.split_once(':').ok_or_else(shape)?;
+    let name = name.trim();
+    if !Regex::new(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$")
+        .unwrap()
+        .is_match(name)
+    {
+        return Err(shape());
+    }
+    let ty = type_text(ty)?;
+    if injected(&ty) {
+        return Ok(None);
+    }
+    if unknown_injection(&ty) {
+        return Err(format!(
+            "the test does not know how Tauri reads `{ty}`: add the rule to tests/remote_surface.rs"
+        ));
+    }
+    if ty.starts_with("std::option::") || ty.starts_with("core::option::") {
+        return Err(format!("write `Option<..>`, not `{ty}`"));
+    }
+    let (required, ty) = match ty
+        .strip_prefix("Option<")
+        .and_then(|inner| inner.strip_suffix('>'))
+    {
+        Some(inner) => (false, inner.to_owned()),
+        None => (true, ty),
+    };
+    Ok(Some(WireArgument {
+        name: wire_name(name),
+        required,
+        ty,
+    }))
+}
+
+/// The name and the parameter text of the function after an attribute.
+/// It skips other attributes and comments before it.
+fn function_after(rest: &str) -> Result<(String, &str), String> {
+    let mut rest = rest.trim_start();
+    loop {
+        if rest.starts_with("#[") {
+            let end = closing(&rest[1..])? + 1;
+            rest = rest[end + 1..].trim_start();
+        } else if rest.starts_with("//") {
+            rest = rest
+                .split_once('\n')
+                .map_or("", |(_, after)| after)
+                .trim_start();
+        } else {
+            break;
+        }
+    }
+    let head = Regex::new(r"^pub\s+(?:async\s+)?fn\s+([a-z][a-z0-9_]*)\s*").unwrap();
+    let found = head
+        .captures(rest)
+        .ok_or("the attribute is not followed by `pub fn <name>` or `pub async fn <name>`")?;
+    let name = found[1].to_owned();
+    let mut after = &rest[found[0].len()..];
+    if after.starts_with('<') {
+        after = after[closing(after)? + 1..].trim_start();
+    }
+    if !after.starts_with('(') {
+        return Err(format!("`fn {name}` has no `(` after its name"));
+    }
+    let end = closing(after)?;
+    Ok((name, &after[1..end]))
+}
+
+/// Each `#[tauri::command]` function of a source file, with its arguments
+/// on the wire in the order of the signature.
+fn parse_commands(file: &str, source: &str) -> Result<Vec<(String, Vec<WireArgument>)>, String> {
+    let mut found = Vec::new();
+    let mut offset = 0;
+    for (index, line) in source.split_inclusive('\n').enumerate() {
+        offset += line.len();
+        let trimmed = line.trim();
+        if !trimmed.starts_with("#[tauri::command") {
+            continue;
+        }
+        let at = format!("{file}:{}", index + 1);
+        if trimmed != "#[tauri::command]" {
+            return Err(format!(
+                "{at}: the test reads only `#[tauri::command]` with no arguments (`rename_all` \
+                 changes the names on the wire)"
+            ));
+        }
+        let (name, params) =
+            function_after(&source[offset..]).map_err(|why| format!("{at}: {why}"))?;
+        let mut arguments = Vec::new();
+        for param in top_level_parts(params).map_err(|why| format!("{at}: {why}"))? {
+            if let Some(argument) =
+                wire_argument(param).map_err(|why| format!("{at}: `{name}`: {why}"))?
+            {
+                arguments.push(argument);
+            }
+        }
+        found.push((name, arguments));
+    }
+    Ok(found)
+}
+
+/// The arguments of each command of `command_list.rs`, from the files of
+/// `src/commands/`. Each command is there exactly one time.
+fn command_arguments() -> BTreeMap<String, Vec<WireArgument>> {
+    let dir = manifest_dir().join(COMMANDS_DIR);
+    let mut paths: Vec<PathBuf> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
+        .collect();
+    paths.sort();
+    let mut out = BTreeMap::new();
+    let mut errors = Vec::new();
+    for path in paths {
+        let file = format!(
+            "{COMMANDS_DIR}/{}",
+            path.file_name().unwrap().to_string_lossy()
+        );
+        match parse_commands(&file, &fs::read_to_string(&path).unwrap()) {
+            Ok(found) => {
+                for (name, arguments) in found {
+                    if out.insert(name.clone(), arguments).is_some() {
+                        errors.push(format!("{name}: two #[tauri::command] functions"));
+                    }
+                }
+            }
+            Err(error) => errors.push(error),
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "the test cannot read the arguments of the commands (docs/design-phone.md, section \
+         7.5). Write the function in the form of the other commands:\n{}",
+        errors.join("\n")
+    );
+    let names = sorted(out.keys().cloned());
+    let listed = sorted(COMMAND_NAMES.iter().copied());
+    assert!(
+        names == listed,
+        "the #[tauri::command] functions of {COMMANDS_DIR}/ differ from command_list.rs (not \
+         found: {:?}; not in the list: {:?})",
+        missing(&listed, &names),
+        missing(&names, &listed)
+    );
+    out
+}
+
+/// The value of a `command.<name>.args` line: `<name>:<type>` for a
+/// required argument and `<name>?:<type>` for an optional one, in the order
+/// of the names, or `-`.
+fn arguments_text(arguments: &[WireArgument]) -> String {
+    let mut parts: Vec<String> = arguments
+        .iter()
+        .map(|argument| {
+            let mark = if argument.required { "" } else { "?" };
+            format!("{}{mark}:{}", argument.name, argument.ty)
+        })
+        .collect();
+    parts.sort();
+    if parts.is_empty() {
+        "-".to_owned()
+    } else {
+        parts.join(" ")
+    }
+}
+
+/// The arguments of a `command.<name>.args` line, as `name -> (required,
+/// type)`, or `None` when the line does not read.
+fn read_arguments(text: &str) -> Option<BTreeMap<String, (bool, String)>> {
+    if text == "-" {
+        return Some(BTreeMap::new());
+    }
+    let mut out = BTreeMap::new();
+    for part in text.split(' ') {
+        let (name, ty) = part.split_once(':')?;
+        let (name, required) = match name.strip_suffix('?') {
+            Some(name) => (name, false),
+            None => (name, true),
+        };
+        if name.is_empty() || ty.is_empty() {
+            return None;
+        }
+        if out
+            .insert(name.to_owned(), (required, ty.to_owned()))
+            .is_some()
+        {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// `true` for a type that has no binding file: its text is all that the
+/// snapshot has of it.
+fn plain_type(ty: &str) -> bool {
+    matches!(
+        ty,
+        "String"
+            | "str"
+            | "&str"
+            | "bool"
+            | "char"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "u128"
+            | "usize"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "i128"
+            | "isize"
+            | "f32"
+            | "f64"
+    )
+}
+
+/// The value of one argument in the text of a difference.
+fn argument_value(required: bool, ty: &str) -> String {
+    let need = if required { "required" } else { "optional" };
+    format!("{need} {ty}")
+}
+
+/// The differences of the arguments of one phone command, one for each
+/// argument (issue #587). Tauri ignores a key that a command does not read.
+/// - A new required argument breaks: an old phone does not send it.
+/// - A new optional argument is compatible.
+/// - A removed argument breaks: an old phone still sends it, and the
+///   computer ignores it.
+/// - An optional argument that becomes required breaks; a required one that
+///   becomes optional is compatible.
+/// - A changed type breaks when one of the two types is a plain type (text,
+///   number, bool), which has no binding file. A change from one type with
+///   a binding to another is listed, and the author decides, as for a
+///   binding hash.
+fn argument_differences(key: &str, old: &str, new: &str) -> Vec<Difference> {
+    let (Some(old_args), Some(new_args)) = (read_arguments(old), read_arguments(new)) else {
+        return vec![Difference {
+            line: format!("{key}: {old} -> {new}"),
+            breaks: Some("the line of the arguments does not read"),
+        }];
+    };
+    let names: BTreeSet<&String> = old_args.keys().chain(new_args.keys()).collect();
+    let mut out = Vec::new();
+    for name in names {
+        let entry = format!("{key}.{name}");
+        let (line, breaks) = match (old_args.get(name), new_args.get(name)) {
+            (None, Some((required, ty))) => (
+                format!("{entry}: added ({})", argument_value(*required, ty)),
+                required.then_some("an old phone does not send this argument"),
+            ),
+            (Some(_), None) => (
+                format!("{entry}: removed"),
+                Some("an old phone still sends this argument, and the computer ignores it"),
+            ),
+            (Some((old_required, old_ty)), Some((new_required, new_ty))) => {
+                if old_required == new_required && old_ty == new_ty {
+                    continue;
+                }
+                let line = format!(
+                    "{entry}: {} -> {}",
+                    argument_value(*old_required, old_ty),
+                    argument_value(*new_required, new_ty)
+                );
+                let breaks = if old_ty != new_ty && (plain_type(old_ty) || plain_type(new_ty)) {
+                    Some("an old phone sends a value of the old type")
+                } else if !old_required && *new_required {
+                    Some("an old phone can leave this argument out")
+                } else {
+                    None
+                };
+                (line, breaks)
+            }
+            (None, None) => continue,
+        };
+        out.push(Difference { line, breaks });
+    }
+    out
+}
+
+#[test]
+fn each_command_has_its_arguments() {
+    let arguments = command_arguments();
+    // Each command of the phone surface has its arguments (also none).
+    for rule in COMMANDS.iter().filter(|rule| rule.phone()) {
+        assert!(
+            arguments.contains_key(rule.name),
+            "{}: no arguments found",
+            rule.name
+        );
+    }
+    // Known signatures, so that a reader that skips an argument fails here.
+    let of = |name: &str| arguments_text(&arguments[name]);
+    assert_eq!(of("list_rooms"), "-");
+    assert_eq!(
+        of("set_room_full_auto"),
+        "expected:bool on:bool roomId:RoomId"
+    );
+    assert_eq!(of("revoke_phone"), "key:String");
+    assert!(
+        arguments
+            .values()
+            .flatten()
+            .any(|argument| !argument.required),
+        "the test finds an optional argument"
+    );
+}
+
+#[test]
+fn the_reader_of_a_signature_is_strict() {
+    let one = |source: &str| parse_commands("x.rs", source);
+    let read = one(
+        "#[tauri::command]\n#[allow(clippy::too_many_arguments)]\npub async fn run<R: Runtime>(\n    \
+         app: AppHandle<R>,\n    core: State<'_, CoreState>,\n    room_id: RoomId,\n    limit: \
+         Option<u32>,\n    pairs: Vec<(String, u32)>,\n    map: BTreeMap<String, Option<u32>>,\n) \
+         -> Result<(), CommandError> {\n}\n\n#[tauri::command]\npub fn bare() -> u32 { 1 }\n",
+    )
+    .unwrap();
+    assert_eq!(read.len(), 2);
+    assert_eq!(read[0].0, "run");
+    assert_eq!(
+        arguments_text(&read[0].1),
+        "limit?:u32 map:BTreeMap<String,Option<u32>> pairs:Vec<(String,u32)> roomId:RoomId"
+    );
+    assert_eq!(
+        (read[1].0.as_str(), arguments_text(&read[1].1)),
+        ("bare", "-".to_owned())
+    );
+    assert_eq!(wire_name("expected_preset"), "expectedPreset");
+    assert_eq!(wire_name("part2_id"), "part2Id");
+
+    // Each form that the reader does not know fails, with no skip.
+    for source in [
+        "#[tauri::command(rename_all = \"snake_case\")]\npub fn a(room_id: RoomId) {}\n",
+        "#[tauri::command(async)]\npub fn a() {}\n",
+        "#[tauri::command]\nfn a(room_id: RoomId) {}\n",
+        "#[tauri::command]\npub(crate) fn a() {}\n",
+        "#[tauri::command]\npub fn a(mut room_id: RoomId) {}\n",
+        "#[tauri::command]\npub fn a((x, y): (u32, u32)) {}\n",
+        "#[tauri::command]\npub fn a(roomId: RoomId) {}\n",
+        "#[tauri::command]\npub fn a(_room: RoomId) {}\n",
+        "#[tauri::command]\npub fn a(#[allow(unused)] room_id: RoomId) {}\n",
+        "#[tauri::command]\npub fn a(text: &'a str) {}\n",
+        "#[tauri::command]\npub fn a(request: tauri::ipc::Request<'_>) {}\n",
+        "#[tauri::command]\npub fn a(limit: std::option::Option<u32>) {}\n",
+        "#[tauri::command]\npub fn a(limit: Vec<u32) {}\n",
+        "#[tauri::command]\npub fn a(room_id) {}\n",
+        "#[tauri::command]\n",
+    ] {
+        assert!(one(source).is_err(), "the reader must refuse: {source}");
+    }
+    // A doc comment that names the attribute is not a command.
+    assert!(
+        one("/// `#[tauri::command]`\npub fn a() {}\n")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+/// The two signatures of PR #583 (phone issue 1.3), before and after: each
+/// gets the new required argument `expected_preset`.
+const SIGNATURES_BEFORE_583: &str = "\
+#[tauri::command]
+pub async fn edit_member(
+    core: State<'_, CoreState>,
+    hold: State<'_, UpdateHold>,
+    member_id: MemberId,
+    settings: AgentSettings,
+) -> Result<MemberView, CommandError> {
+}
+
+#[tauri::command]
+pub async fn set_agent_defaults(
+    core: State<'_, CoreState>,
+    defaults: AgentDefaults,
+) -> Result<AgentDefaults, CommandError> {
+}
+";
+
+const SIGNATURES_AFTER_583: &str = "\
+#[tauri::command]
+pub async fn edit_member(
+    core: State<'_, CoreState>,
+    hold: State<'_, UpdateHold>,
+    member_id: MemberId,
+    settings: AgentSettings,
+    expected_preset: PermissionPreset,
+) -> Result<MemberView, CommandError> {
+}
+
+#[tauri::command]
+pub async fn set_agent_defaults(
+    core: State<'_, CoreState>,
+    defaults: AgentDefaults,
+    expected_preset: PermissionPreset,
+) -> Result<AgentDefaults, CommandError> {
+}
+";
+
+// ---------------------------------------------------------------------------
 // Test 6: the snapshot of section 7.5
 //
 // The file has one entry on each line, `<key> <value>`, in the order of the
@@ -475,6 +1018,8 @@ fn event_text(rule: &EventRule) -> &'static str {
 /// The snapshot of this tree, as `key -> value`:
 /// - `protocol` and `oldestProtocol`;
 /// - `command.<name>`: can a phone call it, read or change, the proof;
+/// - `command.<name>.args`: for a phone command, the key and the Rust type of
+///   each argument on the wire, with `?` after an optional key (test 8);
 /// - `event.<name>`: the rule of the event;
 /// - `binding.<file>`: the SHA-256 of each `.ts` file of `src/bindings/`.
 ///   The phone runs its own copy of the UI and of these files, and no list in
@@ -488,8 +1033,15 @@ fn current_snapshot() -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     out.insert("protocol".to_owned(), PROTOCOL.to_string());
     out.insert("oldestProtocol".to_owned(), OLDEST_PROTOCOL.to_string());
+    let arguments = command_arguments();
     for rule in COMMANDS {
         out.insert(format!("command.{}", rule.name), command_text(rule));
+        if rule.phone() {
+            out.insert(
+                format!("command.{}.args", rule.name),
+                arguments_text(&arguments[rule.name]),
+            );
+        }
     }
     for (name, rule) in EVENTS {
         out.insert(format!("event.{name}"), event_text(rule).to_owned());
@@ -641,7 +1193,13 @@ fn difference(
         (None, None) => key.to_owned(),
     };
     let was_desktop_only = old.is_some_and(|old| old.starts_with("desktop_only"));
-    let breaks = if key.starts_with("binding.") {
+    let breaks = if is_arguments_key(key) {
+        // A first line (a new phone command, a command that was desktop
+        // only, or the first snapshot with arguments) and a removed line (the
+        // `command.<name>` line decides) only add. A changed line has its own
+        // differences, one for each argument (`argument_differences`).
+        None
+    } else if key.starts_with("binding.") {
         // The author decides: a new optional field, or a type of a desktop
         // command, is compatible.
         None
@@ -717,8 +1275,20 @@ fn differences(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -
     let keys: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
     keys.into_iter()
         .filter(|key| old.get(*key) != new.get(*key))
-        .map(|key| difference(key, old.get(key), new.get(key), old))
+        .flat_map(|key| match (old.get(key), new.get(key)) {
+            (Some(old_args), Some(new_args)) if is_arguments_key(key) => {
+                argument_differences(key, old_args, new_args)
+            }
+            (old_value, new_value) => vec![difference(key, old_value, new_value, old)],
+        })
         .collect()
+}
+
+/// `true` for a `command.<name>.args` line.
+fn is_arguments_key(key: &str) -> bool {
+    key.strip_prefix("command.")
+        .and_then(|rest| rest.strip_suffix(".args"))
+        .is_some_and(|name| !name.contains('.'))
 }
 
 fn listing(changes: &[Difference]) -> String {
@@ -1012,5 +1582,157 @@ fn the_snapshot_rules_find_each_breaking_change() {
     assert_eq!(
         read_snapshot("<<<<<<< HEAD\na 1\n=======\na 2\n>>>>>>> x\n"),
         None
+    );
+}
+
+/// The snapshot entries of a command `x` with the arguments of `args`.
+fn args_entry(access: &str, args: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([
+        (
+            "command.x".to_owned(),
+            format!("{access} change confirm=never"),
+        ),
+        ("command.x.args".to_owned(), args.to_owned()),
+    ])
+}
+
+/// The text of each difference, with `[breaking]` after a breaking one.
+fn marked(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -> Vec<String> {
+    differences(old, new)
+        .iter()
+        .map(|change| match change.breaks {
+            Some(_) => format!("{} [breaking]", change.line),
+            None => change.line.clone(),
+        })
+        .collect()
+}
+
+#[test]
+fn the_snapshot_rules_find_each_argument_change() {
+    let phone = |old: &str, new: &str| marked(&args_entry("phone", old), &args_entry("phone", new));
+    // A new required argument breaks.
+    assert_eq!(
+        phone("roomId:RoomId", "body:String roomId:RoomId"),
+        ["command.x.args.body: added (required String) [breaking]"]
+    );
+    assert_eq!(
+        phone("-", "roomId:RoomId"),
+        ["command.x.args.roomId: added (required RoomId) [breaking]"]
+    );
+    // A removed argument breaks.
+    assert_eq!(
+        phone("body:String roomId:RoomId", "roomId:RoomId"),
+        ["command.x.args.body: removed [breaking]"]
+    );
+    assert_eq!(
+        phone("roomId:RoomId", "-"),
+        ["command.x.args.roomId: removed [breaking]"]
+    );
+    // A new optional argument is compatible.
+    assert_eq!(
+        phone("roomId:RoomId", "limit?:u32 roomId:RoomId"),
+        ["command.x.args.limit: added (optional u32)"]
+    );
+    // An optional argument that becomes required breaks.
+    assert_eq!(
+        phone("limit?:u32 roomId:RoomId", "limit:u32 roomId:RoomId"),
+        ["command.x.args.limit: optional u32 -> required u32 [breaking]"]
+    );
+    // A required argument that becomes optional is compatible.
+    assert_eq!(
+        phone("limit:u32 roomId:RoomId", "limit?:u32 roomId:RoomId"),
+        ["command.x.args.limit: required u32 -> optional u32"]
+    );
+    // A changed plain type breaks; a change from one binding type to another
+    // is listed, and the author decides with the binding hashes.
+    assert_eq!(
+        phone("limit:u32", "limit:String"),
+        ["command.x.args.limit: required u32 -> required String [breaking]"]
+    );
+    assert_eq!(
+        phone("member:MemberId", "member:String"),
+        ["command.x.args.member: required MemberId -> required String [breaking]"]
+    );
+    assert_eq!(
+        phone("spec:NewRoom", "spec:RoomSpec"),
+        ["command.x.args.spec: required NewRoom -> required RoomSpec"]
+    );
+    // Two changes of one command give two lines.
+    assert_eq!(
+        phone("a:u32 b?:u32", "b?:u32 c?:u32"),
+        [
+            "command.x.args.a: removed [breaking]",
+            "command.x.args.c: added (optional u32)"
+        ]
+    );
+    // A line that does not read breaks.
+    assert_eq!(
+        phone("a:u32", "a:u32 a?:u32"),
+        ["command.x.args: a:u32 -> a:u32 a?:u32 [breaking]"]
+    );
+
+    // The first line of a command only adds: a new phone command, a desktop
+    // command that a phone can now call, and the first snapshot with
+    // arguments (the command line is there, the arguments line is not).
+    let first = args_entry("phone", "roomId:RoomId");
+    assert_eq!(
+        marked(&BTreeMap::new(), &first),
+        [
+            "command.x: added (phone change confirm=never)",
+            "command.x.args: added (roomId:RoomId)"
+        ]
+    );
+    let desktop = BTreeMap::from([(
+        "command.x".to_owned(),
+        "desktop_only change confirm=never".to_owned(),
+    )]);
+    assert_eq!(
+        marked(&desktop, &first),
+        [
+            "command.x: desktop_only change confirm=never -> phone change confirm=never",
+            "command.x.args: added (roomId:RoomId)"
+        ]
+    );
+    let without_args = BTreeMap::from([(
+        "command.x".to_owned(),
+        "phone change confirm=never".to_owned(),
+    )]);
+    assert_eq!(
+        marked(&without_args, &first),
+        ["command.x.args: added (roomId:RoomId)"]
+    );
+    // A phone command that becomes desktop only: its command line breaks,
+    // and the arguments line goes with no second mark.
+    assert_eq!(
+        marked(&args_entry("phone", "roomId:RoomId"), &BTreeMap::new()),
+        ["command.x: removed [breaking]", "command.x.args: removed"]
+    );
+
+    // The real case of PR #583, from its two signatures: the guard reports
+    // `expectedPreset` of each command as breaking.
+    let snapshot_of = |source: &str| -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for (name, arguments) in parse_commands("pr583.rs", source).unwrap() {
+            out.insert(
+                format!("command.{name}"),
+                "phone change confirm=when".to_owned(),
+            );
+            out.insert(format!("command.{name}.args"), arguments_text(&arguments));
+        }
+        out
+    };
+    let before = snapshot_of(SIGNATURES_BEFORE_583);
+    assert_eq!(
+        before["command.edit_member.args"],
+        "memberId:MemberId settings:AgentSettings"
+    );
+    assert_eq!(
+        marked(&before, &snapshot_of(SIGNATURES_AFTER_583)),
+        [
+            "command.edit_member.args.expectedPreset: added (required PermissionPreset) \
+             [breaking]",
+            "command.set_agent_defaults.args.expectedPreset: added (required \
+             PermissionPreset) [breaking]"
+        ]
     );
 }
