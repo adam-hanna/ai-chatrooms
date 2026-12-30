@@ -97,6 +97,11 @@ use crate::model::{
 use crate::state::CoreToken;
 use crate::store::{InputOutcome, StoreError};
 
+/// #565: the log message of the supervisor for each `PeerRefused` event of
+/// the bus. The live tests find each refusal by this text.
+pub const PEER_REFUSED_LOG: &str =
+    "supervisor: the bus refused a request of the member (peer check)";
+
 /// Answers a command that reaches no actor. A command with no reply is
 /// dropped.
 ///
@@ -404,7 +409,7 @@ fn on_bus_event(event: &BusEvent) {
             reason = reason.as_str(),
             owner = owner.as_str(),
             before_seal,
-            "supervisor: the bus refused a request of the member (peer check)"
+            "{PEER_REFUSED_LOG}"
         ),
     }
 }

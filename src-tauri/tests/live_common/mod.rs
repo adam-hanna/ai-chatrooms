@@ -25,6 +25,7 @@ pub mod groups;
 pub mod guard;
 pub mod moderator;
 pub mod record;
+pub mod refusals;
 pub mod stand_in_bus;
 
 use std::collections::BTreeMap;
@@ -411,12 +412,20 @@ pub fn choose_model(provider: &str, models: &[ModelInfo]) -> (Option<String>, Op
 /// process group of the start. Only the recording tests use it. The record
 /// can hold a bus URL with a token: it stays in the temporary directory of
 /// the test, and the test prints only facts from it.
+///
+/// The script runs `bash -p` (review of PR #615, verify round 2, P3-3): bash
+/// then reads no `BASH_ENV` file and imports no shell function from the
+/// environment, so no file of the shell of the run can change the
+/// environment that the product gives the CLI. The environment passes to the
+/// CLI unchanged (an exported `SHELLOPTS` gets the option `privileged`).
+/// `-p` also keeps the effective user ID when it differs from the real one;
+/// in a test both are the same, so that changes nothing.
 pub fn recorder(dir: &Path, real: &Path) -> (PathBuf, PathBuf) {
     let record = dir.join("stdout.jsonl");
     let script = dir.join("record-cli");
     let quote = |path: &Path| format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"));
     let text = format!(
-        "#!/bin/bash\nexec > >(exec /usr/bin/tee -a {} )\nexec {} \"$@\"\n",
+        "#!/bin/bash -p\nexec > >(exec /usr/bin/tee -a {} )\nexec {} \"$@\"\n",
         quote(&record),
         quote(real)
     );

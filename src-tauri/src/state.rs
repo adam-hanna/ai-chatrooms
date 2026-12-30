@@ -43,7 +43,8 @@ use crate::instance::{
 use crate::logging::shown_path;
 use crate::model::{InstallResult, MemberId, ProviderId, UpdateSettings, WorkingMember};
 use crate::notify::{
-    Desktop, NoNotices, Notices, Notifier, NotifierOptions, StartState, TauriDesktop,
+    Desktop, NoNotices, NoticeKind, Notices, Notifier, NotifierOptions, PhoneNotice, PhoneNotices,
+    StartState, TauriDesktop,
 };
 use crate::process::{ProcessManager, ProcessSpawner, QUIT_GRACE, platform};
 use crate::remote::{self, RemoteAccess, RemoteService, RemoteSettings};
@@ -1958,16 +1959,75 @@ async fn launch_with_remote<R: Runtime>(
     }
     // Phone issue 0.2: remote access starts after the core is ready.
     if let Some((access, settings)) = remote {
-        let service = RemoteService::start(&core, settings);
-        if let Err(service) = access.attach(service) {
-            // The core stops already: remote access stops at once.
-            remote::stop_service(&service).await;
-        }
+        // Issue 2.1: the bridge reads the update hold of the app before the
+        // commands that start new work (`docs/design-updater.md`, 7.1).
+        let hold = app
+            .try_state::<UpdateHold>()
+            .map(|hold| hold.inner().clone())
+            .unwrap_or_default();
+        start_remote(&core, &access, settings, hold).await;
     }
     // The updater starts after `core://ready` (`docs/design-updater.md`,
     // section 4). It does not start when the start of the core failed.
     if let Some(service) = app.try_state::<UpdateService>() {
         service.start(core as Arc<dyn UpdateCore>).await;
+    }
+}
+
+/// Starts remote access in its place `access`, and gives the notifier its
+/// hook for the phones. `false` when the core stops already: then remote
+/// access stops at once and the notifier gets no hook.
+async fn start_remote(
+    core: &Arc<Core>,
+    access: &RemoteAccess,
+    settings: RemoteSettings,
+    hold: UpdateHold,
+) -> bool {
+    let service = RemoteService::start(core, settings, hold);
+    let hook = Arc::new(PhoneNoticeHook(Arc::downgrade(&service)));
+    match access.attach(service) {
+        Err(service) => {
+            remote::stop_service(&service).await;
+            false
+        }
+        Ok(()) => {
+            // Issue 2.1 (`docs/design-phone.md`, section 17, the first way):
+            // `state.rs` sets the hook of the notifier; `src/remote/` never
+            // gets the `Notices` object.
+            core.notices().set_phone_notices(Some(hook));
+            true
+        }
+    }
+}
+
+/// Phone issue 2.1 (`docs/design-phone.md`, section 17): the hook of the
+/// notifier for the phones. The notifier applies each rule of the desktop
+/// (also the switches and "quiet") before it calls the hook, so a phone
+/// never gets a kind that the computer turned off. It holds the service
+/// only weakly and never waits.
+struct PhoneNoticeHook(std::sync::Weak<RemoteService>);
+
+impl PhoneNotices for PhoneNoticeHook {
+    fn notice(&self, notice: &PhoneNotice) {
+        if let Some(service) = self.0.upgrade() {
+            service.phone_notice(
+                notice_kind_text(notice.kind),
+                &notice.room_name,
+                notice.member_name.as_deref(),
+                notice.count,
+            );
+        }
+    }
+}
+
+/// The text of a notice kind in the frame `Notice` (`kind`, section 7.2).
+fn notice_kind_text(kind: NoticeKind) -> &'static str {
+    match kind {
+        NoticeKind::Approval => "approval",
+        NoticeKind::AgentError => "agent_error",
+        NoticeKind::Guardrail => "guardrail",
+        NoticeKind::Quiet => "quiet",
+        NoticeKind::ApiKeyRoute => "api_key_route",
     }
 }
 
@@ -2450,15 +2510,65 @@ mod tests {
         ));
         assert!(core.remote_access().is_some());
         access
-            .attach(RemoteService::start(&core, RemoteSettings::OFF))
+            .attach(RemoteService::start(
+                &core,
+                RemoteSettings::OFF,
+                UpdateHold::default(),
+            ))
             .unwrap();
         assert!(access.service().is_some());
         core.shutdown().await;
         assert!(access.service().is_none());
         assert!(
             access
-                .attach(RemoteService::start(&core, RemoteSettings::OFF))
+                .attach(RemoteService::start(
+                    &core,
+                    RemoteSettings::OFF,
+                    UpdateHold::default()
+                ))
                 .is_err()
+        );
+    }
+
+    /// Round 1 review of PR #600 (mutation R19): the start of remote access
+    /// gives the notifier its hook for the phones, and a core that stops
+    /// already gives none.
+    #[tokio::test]
+    async fn the_start_of_remote_access_gives_the_notifier_its_phone_hook() {
+        #[derive(Default)]
+        struct Recording(std::sync::Mutex<Vec<bool>>);
+        #[async_trait::async_trait]
+        impl Notices for Recording {
+            async fn send_test(&self) -> std::result::Result<(), crate::notify::NotifyError> {
+                Ok(())
+            }
+            fn set_phone_notices(&self, phones: Option<Arc<dyn PhoneNotices>>) {
+                self.0.lock().unwrap().push(phones.is_some());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let base = base(dir.path()).await;
+        let recording = Arc::new(Recording::default());
+        let access = RemoteAccess::default();
+        let core = Arc::new(Core::from_parts(
+            parts(&base)
+                .with_remote_access(access.clone())
+                .with_notices(Arc::clone(&recording) as Arc<dyn Notices>),
+        ));
+        assert!(start_remote(&core, &access, RemoteSettings::OFF, UpdateHold::default()).await);
+        assert_eq!(*recording.0.lock().unwrap(), vec![true]);
+        core.shutdown().await;
+        // After the shutdown the place is closed: no hook.
+        assert!(!start_remote(&core, &access, RemoteSettings::OFF, UpdateHold::default()).await);
+        assert_eq!(
+            recording
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|set| **set)
+                .count(),
+            1
         );
     }
 
@@ -2473,13 +2583,21 @@ mod tests {
             parts(&base).with_remote_access(access.clone()),
         ));
         access
-            .attach(RemoteService::start(&core, RemoteSettings::OFF))
+            .attach(RemoteService::start(
+                &core,
+                RemoteSettings::OFF,
+                UpdateHold::default(),
+            ))
             .unwrap();
         core.abort().await;
         assert!(access.service().is_none());
         assert!(
             access
-                .attach(RemoteService::start(&core, RemoteSettings::OFF))
+                .attach(RemoteService::start(
+                    &core,
+                    RemoteSettings::OFF,
+                    UpdateHold::default()
+                ))
                 .is_err()
         );
     }
