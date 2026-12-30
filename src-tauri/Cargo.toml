@@ -49,6 +49,9 @@ tauri-build = { version = "~2.8.0", features = [] }
 [dependencies]
 # The M1 issues add no dependency. Wave 0 (#56) added each crate that M1
 # needs, so that only one branch edits this file.
+# The shared crate of the phone app: the surface and the view types
+# (docs/design-phone.md, section 4.1; phone issue 0.2).
+aichatrooms-remote = { path = "remote" }
 async-trait = "0.1.92"
 # The HTTP server of the bus (docs/design.md, section 5.1).
 axum = "0.8.9"

@@ -12,6 +12,14 @@
 //! - [`desktop`] holds the Rust side of the notification plugin and the
 //!   focus check of the main window, behind the trait [`Desktop`].
 //!
+//! - [`PhoneNotices`]: the hook of the phones (`docs/design-phone.md`,
+//!   section 17). The phones get each merged notice after the same rules as
+//!   the desktop (the merge with its count, "still true", the limit for each
+//!   window and the switches of the user), with one exception: the rule
+//!   about the main window in front applies only to the computer. One
+//!   function of the notifier applies these rules for both. `state.rs`
+//!   sets the hook with [`Notices::set_phone_notices`] (issue 2.1).
+//!
 //! `state::start` makes the notifier with the store of the core and gives it
 //! to the core with `CoreParts::with_notices`. A core with no notifier (the
 //! tests of the commands) has [`NoNotices`], and the command returns an
@@ -25,6 +33,11 @@ pub mod rules;
 
 pub use desktop::{Desktop, Permission, TauriDesktop};
 pub use notifier::{Notifier, NotifierOptions, StartState, TEST_TEXT};
+pub use rules::NoticeKind;
+
+use std::sync::Arc;
+
+use crate::model::RoomId;
 
 use async_trait::async_trait;
 
@@ -59,6 +72,42 @@ pub trait Notices: Send + Sync {
     /// Stops the notifier: `Core::shutdown` calls it first, so that its
     /// task ends before the wait for the tasks of the core.
     fn close(&self) {}
+
+    /// Phone issue 0.2 (`docs/design-phone.md`, section 17): the phones
+    /// that get each notice that the rules decide, also while the main
+    /// window has the focus. `None` removes them. A core with no notifier
+    /// ignores the call.
+    fn set_phone_notices(&self, phones: Option<Arc<dyn PhoneNotices>>) {
+        let _ = phones;
+    }
+}
+
+/// One notice for the phones (`docs/design-phone.md`, section 17).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhoneNotice {
+    pub room: RoomId,
+    pub kind: NoticeKind,
+    /// The count of the merged drafts (section 10 of `docs/design-m4.md`).
+    pub count: u32,
+    /// The text of the notice, the same as on the desktop: the room name,
+    /// the kind, and for some kinds the name of one agent, a count or the
+    /// names of guardrails. Never a message body, a tool input or a path.
+    pub text: String,
+}
+
+/// The phones of remote access (`docs/design-phone.md`, section 17).
+///
+/// The notifier keeps a second merge window for the phones, only while the
+/// phones are set. At its end it applies the same rules as for the desktop:
+/// the merge (one notice with a count), "still true", the limit of notices
+/// in each window, and the switches of the user (also "quiet"); a room or a
+/// member that is gone gives no notice. Then it calls [`Self::notice`]. The
+/// rule "no notice while the main window is in front" and the permission of
+/// the OS apply only to the computer. So the rules exist one time.
+pub trait PhoneNotices: Send + Sync {
+    /// One merged notice. The task of the notifier calls it, so it must not
+    /// wait and must not panic.
+    fn notice(&self, notice: &PhoneNotice);
 }
 
 /// The notices of a core with no notifier: each call gives

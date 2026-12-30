@@ -1150,7 +1150,7 @@ async fn m4_scenario() {
     h.wait_state(&core, &main, IMPL, MemberState::Idle).await;
     assert_eq!(counted_turns(&core, &impl_id).await, counted + 1);
     assert_eq!(turns_used(&core, &main).await, used + 1, "one counted turn");
-    let turns = read_transcript_with(&core, impl_id.clone(), None, None)
+    let turns = read_transcript_with(&core, impl_id.clone(), None, None, None)
         .await
         .unwrap();
     let steered_turn = turns
@@ -1204,7 +1204,7 @@ async fn m4_scenario() {
     assert_eq!(counted_turns(&core, &holder).await, counted + 2);
     // The held turn holds only an urgent delivery, and it is a room turn.
     assert_eq!(turns_used(&core, &main).await, used + 2, "two room turns");
-    let turns = read_transcript_with(&core, holder.clone(), None, None)
+    let turns = read_transcript_with(&core, holder.clone(), None, None, None)
         .await
         .unwrap();
     let held_turn = turns

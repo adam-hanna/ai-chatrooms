@@ -5,7 +5,7 @@ use tauri::State;
 
 use super::support::{core_error, ready};
 use crate::error::CommandError;
-use crate::state::CoreState;
+use crate::state::{Core, CoreState};
 
 /// The facts about the app that the UI shows. The `core://ready` event carries
 /// the same value.
@@ -28,9 +28,18 @@ pub struct AppInfo {
 /// Returns a [`CommandError`] when the core did not start or the database fails.
 #[tauri::command]
 pub async fn app_info(core: State<'_, CoreState>) -> Result<AppInfo, CommandError> {
+    app_info_with(&*ready(&core, "app_info").await?).await
+}
+
+/// The body of [`app_info`]. Remote access calls it for a phone
+/// (`docs/design-phone.md`, section 4.2).
+///
+/// # Errors
+///
+/// Returns a [`CommandError`] when the database fails.
+pub async fn app_info_with(core: &Core) -> Result<AppInfo, CommandError> {
     const COMMAND: &str = "app_info";
     tracing::debug!(command = COMMAND, "command");
-    let core = ready(&core, COMMAND).await?;
     core.app_info()
         .await
         .map_err(|error| core_error(COMMAND, error))

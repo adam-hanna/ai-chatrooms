@@ -10,6 +10,7 @@ use tauri::State;
 
 use super::support::{hub_error, ready, store_error};
 use crate::error::{CommandError, ErrorKind};
+use crate::events::DataPart;
 use crate::hub::validate::validate_settings;
 use crate::model::{AgentDefaults, COMPACT_THRESHOLD_RANGE, RoomSettings};
 use crate::state::{Core, CoreState};
@@ -77,6 +78,7 @@ pub async fn set_agent_defaults_with(
         .set_agent_defaults(&defaults)
         .await
         .map_err(|error| store_error(COMMAND, error))?;
+    core.data_changed(DataPart::AgentDefaults);
     Ok(defaults)
 }
 
@@ -145,5 +147,7 @@ pub async fn set_room_defaults_with(
     core.store()
         .set_room_defaults(&settings)
         .await
-        .map_err(|error| store_error(COMMAND, error))
+        .map_err(|error| store_error(COMMAND, error))?;
+    core.data_changed(DataPart::RoomDefaults);
+    Ok(())
 }
