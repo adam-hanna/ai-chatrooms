@@ -29,11 +29,19 @@ pub mod supervisor;
 pub mod update;
 pub mod worktree;
 
+use std::sync::Arc;
+
 use tauri::{App, AppHandle, Manager, RunEvent, Runtime, Window, WindowEvent};
 
 pub use error::{Error, Result};
 
-use crate::state::{CoreState, UpdateHold};
+use crate::state::{CoreState, RestartAtExit, TauriLife, UpdateHold};
+use crate::update::place::{self, PackageType, Place};
+use crate::update::source::{Endpoint, PluginSource, SourceSettings};
+use crate::update::{
+    NoRemoteAccess, NotConfiguredSource, PlaceFacts, RemoteAccess, ServiceParts, Timing,
+    UPDATE_NOW_VARIABLE, UPDATER_CONFIG_KEY, UpdateService, UpdateSource,
+};
 
 /// The label of the main window in `tauri.conf.json`.
 pub const MAIN_WINDOW: &str = "main";
@@ -57,21 +65,30 @@ pub fn run() {
     // notification plugin replaces `window.Notification` and logs one
     // refused call at each page load. The UI must not use these three names.
     // The opener does not open the links of the webview by itself.
-    let app = tauri::Builder::default()
+    let context = tauri::generate_context!();
+    let mut builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .plugin(
             tauri_plugin_opener::Builder::new()
                 .open_js_links_on_click(false)
                 .build(),
-        )
+        );
+    // The updater plugin (`docs/design-updater.md`, section 4), only when
+    // `tauri.conf.json` has `plugins.updater` (section 3). Only
+    // `update/source.rs` names it, and only the update service calls it:
+    // the webview gets no permission of it.
+    if context.config().plugins.0.contains_key(UPDATER_CONFIG_KEY) {
+        builder = builder.plugin(update::source::plugin());
+    }
+    let app = builder
         .manage(CoreState::new())
         // The hold on new work of the updater (`docs/design-updater.md`,
-        // section 7.1). It lives longer than the core. The updater plugin
-        // is not registered: only `update/source.rs` (issue U3) names it,
-        // and the build has no `plugins.updater` until the key commit of
-        // issue U6 (section 3). So the app sends no request.
+        // section 7.1). It lives longer than the core.
         .manage(UpdateHold::default())
+        // The AppImage that the app starts at its exit after an update
+        // (section 6.3).
+        .manage(RestartAtExit::default())
         // Phone issue 0.2 (`docs/design-phone.md`, section 5.4): the handle
         // of remote access. It lives longer than the core: the commands of
         // remote access read it with no wait for the core, and
@@ -83,7 +100,7 @@ pub fn run() {
             setup(app);
             Ok(())
         })
-        .build(tauri::generate_context!());
+        .build(context);
 
     match app {
         Ok(app) => app.run(|app, event| {
@@ -91,8 +108,24 @@ pub fn run() {
             // event goes to `background`, for the click on the icon in the
             // Dock. The stub does nothing.
             background::on_run_event(app, &event);
+            // The updater (`docs/design-updater.md`, section 7.2, "No exit
+            // during the install"): an exit that the app did not ask for
+            // waits for the end of the install, at most its limit. The
+            // restart itself is never held back.
+            if let RunEvent::ExitRequested { api, .. } = &event
+                && update_holds_exit(app)
+            {
+                tracing::warn!(
+                    "the app installs an update; the exit waits for the end of the install"
+                );
+                api.prevent_exit();
+                return;
+            }
             if ends_core(&event) {
                 shutdown(app);
+            }
+            if matches!(event, RunEvent::Exit) {
+                start_app_image_at_exit(app);
             }
         }),
         Err(error) => {
@@ -118,6 +151,15 @@ pub fn ends_core(event: &RunEvent) -> bool {
 /// of the main window asks `background::on_close`. The stub says "close", so
 /// the close ends the app as today.
 fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
+    // The updater: the window that shows "Installing" stays open until the
+    // app starts again (section 7.2, "No exit during the install").
+    if let WindowEvent::CloseRequested { api, .. } = event
+        && window.label() == MAIN_WINDOW
+        && update_holds_exit(window.app_handle())
+    {
+        api.prevent_close();
+        return;
+    }
     if let WindowEvent::CloseRequested { api, .. } = event
         && window.label() == MAIN_WINDOW
         && background::on_close(window) == background::CloseAction::Hide
@@ -140,6 +182,10 @@ fn setup<R: Runtime>(app: &App<R>) {
         tracing::warn!(%error, "cannot set the window title");
     }
 
+    // The update service (`docs/design-updater.md`, section 4): Tauri state
+    // of its own, next to `CoreState`. `state::launch` starts it after
+    // `core://ready`.
+    app.manage(update_service(app));
     // Phone issue 0.2: the tray and the start at login. The stub does
     // nothing.
     background::on_setup(app);
@@ -158,6 +204,100 @@ fn setup<R: Runtime>(app: &App<R>) {
         // shell of the user (`docs/design.md`, section 6).
         state::start(&startup_handle, cli_env::ProviderOptions::login_shell()).await;
     }));
+}
+
+/// The update service of this app, with the real parts.
+///
+/// The build is configured when `tauri.conf.json` has `plugins.updater` and
+/// the source has an endpoint (section 3: a debug build with no valid
+/// `AICHATROOMS_UPDATE_ENDPOINT` has none). Else the service gets
+/// [`NotConfiguredSource`] and never asks for an update.
+fn update_service<R: Runtime>(app: &App<R>) -> UpdateService {
+    let handle = app.handle().clone();
+    let settings = SourceSettings::for_this_app();
+    let configured = app.config().plugins.0.contains_key(UPDATER_CONFIG_KEY)
+        && settings.endpoint != Endpoint::Off;
+    let package = settings.package;
+    let executable = settings.executable_path.clone();
+    let source: Arc<dyn UpdateSource> = if configured {
+        Arc::new(PluginSource::new(handle.clone(), settings))
+    } else {
+        Arc::new(NotConfiguredSource)
+    };
+    // Until the phone issues 1.1 and 2.1 give `RemoteService`: always off.
+    let remote: Arc<dyn RemoteAccess> = Arc::new(NoRemoteAccess);
+    let life = Arc::new(TauriLife::new(
+        handle.clone(),
+        Arc::clone(&remote),
+        package,
+        executable,
+    ));
+    // The smoke test of section 12.3. A release build ignores the variable.
+    let update_now = cfg!(debug_assertions)
+        && std::env::var_os(UPDATE_NOW_VARIABLE).is_some_and(|value| value == "1");
+    if update_now {
+        tracing::warn!("{UPDATE_NOW_VARIABLE}=1: an update installs with no click");
+    }
+    let emit_handle = handle;
+    UpdateService::new(ServiceParts {
+        current_version: app.package_info().version.to_string(),
+        configured,
+        source,
+        life,
+        remote,
+        place: Arc::new(place_of_this_app),
+        opener: Arc::new(commands::OpenerUrl),
+        hold: app.state::<UpdateHold>().inner().clone(),
+        clock: Arc::new(clock::SystemClock),
+        emit: Arc::new(move |status| {
+            if let Err(error) = events::emit_update_changed(&emit_handle, status) {
+                tracing::warn!(%error, "cannot send update://changed");
+            }
+        }),
+        timing: Timing::default(),
+        update_now,
+    })
+}
+
+/// The action of the place of this app (section 6), and the path that the
+/// dialog shows (section 9.2): the `.app` bundle on macOS, the file of
+/// `$APPIMAGE`, else the program.
+fn place_of_this_app() -> PlaceFacts {
+    let place = Place::of_this_app();
+    let action = place::action(&place);
+    let path = match place.package {
+        PackageType::AppImage => place.app_image.clone(),
+        PackageType::MacApp => place::mac_bundle(&place.exe),
+        _ => Some(place.exe.clone()),
+    }
+    .filter(|path| !path.as_os_str().is_empty())
+    .map(|path| path.to_string_lossy().into_owned());
+    PlaceFacts { action, path }
+}
+
+/// `true` while the update service holds back an exit (section 7.2).
+fn update_holds_exit<R: Runtime>(app: &AppHandle<R>) -> bool {
+    app.try_state::<UpdateService>()
+        .is_some_and(|service| service.holds_exit())
+}
+
+/// The last step of the app after an update of an AppImage (section 6.3):
+/// it starts the new file. The core and the watchdog have ended.
+fn start_app_image_at_exit<R: Runtime>(app: &AppHandle<R>) {
+    let Some(path) = app
+        .try_state::<RestartAtExit>()
+        .and_then(|slot| slot.take())
+    else {
+        return;
+    };
+    match process::platform::start_app_image(&path) {
+        Ok(()) => tracing::info!("the new AppImage starts"),
+        // The text of the error can name the path: only at debug level.
+        Err(error) => {
+            tracing::error!(kind = ?error.kind(), "cannot start the AppImage again");
+            tracing::debug!(%error, "the error of the start of the AppImage");
+        }
+    }
 }
 
 /// Stops the core (`Core::shutdown`, at most 5 s): the agents, the actors,
