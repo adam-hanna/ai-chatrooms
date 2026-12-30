@@ -1112,3 +1112,88 @@ async fn close_code_0_tries_again_with_the_back_off_and_only_a_welcome_resets_it
     );
     rig.link.stop().await;
 }
+
+#[tokio::test]
+async fn a_poke_or_a_network_change_during_a_failed_dial_tries_again_at_once() {
+    for network in [true, false] {
+        // Four tries fail at once, so that the wait has grown to 16 s.
+        let rig = rig(
+            None,
+            vec![
+                Plan::Fail(Ending::Lost),
+                Plan::Fail(Ending::Lost),
+                Plan::Fail(Ending::Lost),
+                Plan::Fail(Ending::Lost),
+            ],
+        );
+        for _ in 0..4 {
+            rig.sleepers(1).await;
+            let wait = rig.clock.waits()[0];
+            rig.clock.advance(wait);
+            turns(50).await;
+        }
+        // The fifth try hangs: a dial of 20 s.
+        rig.sleepers(1).await;
+        assert_eq!(rig.clock.waits(), [wire::DIAL_WITH_LOOKUP]);
+        let dials = rig.net.routes().len();
+        // The network changes, or the app comes to the front, during the dial.
+        if network {
+            rig.link.network_changed().await;
+        } else {
+            rig.link.poke();
+        }
+        turns(50).await;
+        // The dial ends with no answer: the next try starts at once, with no
+        // wait of 16 s.
+        rig.net.plan([Plan::Hang]);
+        rig.clock.advance(wire::DIAL_WITH_LOOKUP);
+        guard("a try at once", async {
+            while rig.net.routes().len() == dials {
+                turns(1).await;
+            }
+        })
+        .await;
+        assert_eq!(rig.net.routes().len(), dials + 1);
+        rig.link.stop().await;
+    }
+
+    // A poke during a dial that ends with a close code that stops does not
+    // undo the stop.
+    let (net, _accepted) = StandIn::new([1; 32]);
+    let clock = ManualClock::new(START);
+    let (link, _events) = Link::start(
+        LinkConfig {
+            computer: COMPUTER,
+            relay: Some(RELAY.to_owned()),
+            app_version: PHONE_APP.to_owned(),
+        },
+        Arc::new(net.clone()),
+        clock.clone(),
+    );
+    // The relay dial hangs (no plan), and the app comes to the front.
+    assert!(clock.until_sleepers(1).await);
+    link.poke();
+    turns(20).await;
+    // The dial with the lookup gets a close code that stops.
+    net.plan([Plan::Fail(Ending::Closed {
+        code: u64::from(CloseCode::RemoteOff.code()),
+        reason: Vec::new(),
+    })]);
+    clock.advance(wire::DIAL_WITH_RELAY);
+    let mut state = link.state();
+    guard(
+        "stopped",
+        state.wait_for(|state| matches!(state, LinkState::Stopped { .. })),
+    )
+    .await
+    .unwrap();
+    turns(200).await;
+    assert_eq!(net.routes().len(), 2, "the poke undid the stop");
+    assert!(matches!(
+        *link.state().borrow(),
+        LinkState::Stopped {
+            reason: Reason::RemoteOff
+        }
+    ));
+    link.stop().await;
+}

@@ -696,9 +696,11 @@ struct Shared {
     inner: Mutex<Inner>,
     tasks: Mutex<Tasks>,
     poke: tokio::sync::Notify,
-    /// The count of pokes. A wait takes only a poke that came after the end
-    /// of the session or of the try: a poke while connected is not kept for
-    /// later (else a stop after a close code would dial again at once).
+    /// The count of pokes. The wait after a failed try takes a poke that
+    /// came after the start of that try (a poke during a dial tries again at
+    /// once). The wait after a session takes only a poke after its end, and
+    /// a stop only a poke after the stop: a poke while connected is not kept
+    /// for later (else a stop after a close code would dial again at once).
     pokes: AtomicU64,
     calls: Semaphore,
     open_slots: Arc<Semaphore>,
@@ -1070,11 +1072,16 @@ async fn run_read(shared: &Shared, session: &Session, call: &Call) -> Result<Val
 async fn run(shared: Arc<Shared>) {
     let mut failures: u32 = 0;
     loop {
+        // A poke after this point ends the wait after a failed try: a poke
+        // or a change of the network during a dial tries again at once.
+        let mut seen = shared.pokes.load(Ordering::SeqCst);
         shared.set_state(LinkState::Connecting);
         let (reason, next) = match connect(&shared).await {
             Ok(session) => {
                 failures = 0;
                 let ending = session.conn.closed().await;
+                // A poke while connected is not kept for later.
+                seen = shared.pokes.load(Ordering::SeqCst);
                 let ended = if session.bad_frame.load(Ordering::SeqCst) {
                     (Reason::BadFrame, Next::Stop)
                 } else {
@@ -1099,8 +1106,6 @@ async fn run(shared: Arc<Shared>) {
             }
             Err(ended) => ended,
         };
-        // Only a poke from now on ends the wait.
-        let seen = shared.pokes.load(Ordering::SeqCst);
         let wake_at = match next {
             Next::TryAgain => {
                 let wait = retry_wait(failures);
@@ -1113,6 +1118,8 @@ async fn run(shared: Arc<Shared>) {
                 Some(at)
             }
             Next::Stop => {
+                // No earlier poke undoes a stop: only a poke from now on.
+                seen = shared.pokes.load(Ordering::SeqCst);
                 shared.set_state(LinkState::Stopped { reason });
                 None
             }

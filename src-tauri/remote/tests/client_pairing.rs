@@ -509,3 +509,22 @@ async fn the_first_answer_of_a_pairing_has_the_limit_of_a_welcome() {
     assert!(computer.conn.ending().is_some());
     assert!(rig.net.pairings()[0].shut.load(Ordering::SeqCst));
 }
+
+#[tokio::test]
+async fn a_pairing_stream_that_ends_before_the_first_answer_is_unreachable() {
+    let mut rig = rig();
+    rig.net.plan([Plan::Accept]);
+    let text = qr_text(vector_secret());
+    let phone = begin_pairing(&rig.net, &*rig.clock, &rig.list, &text, "Phone", PHONE_APP);
+    let accepted = &mut rig.accepted;
+    let computer = async move {
+        let (computer, stream, _hello) = computer_hello(accepted).await;
+        // The stream ends with no answer; the connection lives on.
+        drop(stream);
+        computer
+    };
+    let (result, computer) = guard("the pairing", async { tokio::join!(phone, computer) }).await;
+    assert_eq!(result.unwrap_err(), PairError::Reason(Reason::Unreachable));
+    assert_eq!(computer.conn.phone_code(), Some(0));
+    assert!(rig.net.pairings()[0].shut.load(Ordering::SeqCst));
+}

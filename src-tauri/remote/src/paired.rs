@@ -405,12 +405,21 @@ mod tests {
     fn a_file_over_the_size_limit_cannot_be_read_and_is_not_written_over() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(FILE);
-        let text = " ".repeat(usize::try_from(MAX_FILE_BYTES).unwrap() + 1);
-        fs::write(&path, &text).unwrap();
+        // A valid list: JSON permits white space at the end.
         let list = PairedList::at(path.clone());
+        list.add(entry(1, "Desk")).unwrap();
+        let valid = fs::read_to_string(&path).unwrap();
+        let limit = usize::try_from(MAX_FILE_BYTES).unwrap();
+        // At the limit, the list reads.
+        let at_limit = format!("{valid}{}", " ".repeat(limit - valid.len()));
+        fs::write(&path, &at_limit).unwrap();
+        assert_eq!(list.read().unwrap().computers.len(), 1);
+        // One byte more, and it cannot be read and is not written over.
+        let over = format!("{at_limit} ");
+        fs::write(&path, &over).unwrap();
         assert!(matches!(list.read(), Err(ListError::Unreadable(_))));
-        assert!(list.add(entry(1, "Desk")).is_err());
-        assert_eq!(fs::metadata(&path).unwrap().len(), MAX_FILE_BYTES + 1);
+        assert!(list.add(entry(2, "Laptop")).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), over);
     }
 
     #[test]

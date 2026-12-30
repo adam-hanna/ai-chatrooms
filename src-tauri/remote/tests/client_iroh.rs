@@ -107,6 +107,19 @@ async fn a_session_and_a_close_code_of_the_computer_reach_the_phone_over_iroh() 
         )
         .await
         .unwrap();
+        // The phone permits no bidirectional stream and no second
+        // unidirectional stream from the computer (design 7.1): each open
+        // waits for a credit that never comes. A short real wait; a stream
+        // that the limits permit opens with no network step at all.
+        let short = std::time::Duration::from_millis(300);
+        assert!(
+            tokio::time::timeout(short, conn.open_bi()).await.is_err(),
+            "the computer opened a bidirectional stream"
+        );
+        assert!(
+            tokio::time::timeout(short, conn.open_uni()).await.is_err(),
+            "the computer opened a second unidirectional stream"
+        );
         // One call.
         let (mut send, mut recv) = conn.accept_bi().await.unwrap();
         let call: Call = wire::read_frame(&mut recv, CALL_FRAME_MAX).await.unwrap();
