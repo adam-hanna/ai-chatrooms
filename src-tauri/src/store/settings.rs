@@ -7,6 +7,11 @@
 //! missing key gives the `Default`. A value that does not parse gives the
 //! `Default` and a warning in the log, with the key and no value. (The M3
 //! key keeps its M3 rule: a bad value is `Corrupt`.)
+//!
+//! The updater (`docs/design-updater.md`, section 5.2): the key
+//! [`UPDATE_SETTINGS_KEY`]. A missing key gives the `Default`, but a value
+//! that does not parse gives [`UpdateSettings::OFF`], so that the app sends
+//! no request when it cannot read the switch.
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -14,7 +19,7 @@ use serde::de::DeserializeOwned;
 use super::{Store, StoreError, StoreResult, rows};
 use crate::model::{
     AGENT_DEFAULTS_KEY, AgentDefaults, NotificationSettings, ProviderSettings, RoomSettings,
-    clamp_compact_threshold,
+    UpdateSettings, clamp_compact_threshold,
 };
 
 /// M4: the `app_meta` key of the defaults for new rooms (`RoomSettings`).
@@ -23,6 +28,9 @@ pub const ROOM_DEFAULTS_KEY: &str = "settings.room_defaults";
 pub const PROVIDER_SETTINGS_KEY: &str = "settings.providers";
 /// M4: the `app_meta` key of the notification settings (decision 6).
 pub const NOTIFICATION_SETTINGS_KEY: &str = "settings.notifications";
+/// The updater: the `app_meta` key of [`UpdateSettings`]
+/// (`docs/design-updater.md`, section 5.2).
+pub const UPDATE_SETTINGS_KEY: &str = "settings.updates";
 
 /// The JSON name of `AgentDefaults::compact_threshold`.
 const THRESHOLD_FIELD: &str = "compactThreshold";
@@ -142,6 +150,41 @@ impl Store {
     ) -> StoreResult<()> {
         self.write_setting(NOTIFICATION_SETTINGS_KEY, settings)
             .await
+    }
+
+    /// The settings of the updater (`docs/design-updater.md`, section 5.2).
+    /// The updater reads them before each request.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`] when the read fails: then the caller sends no
+    /// request. A missing key gives the default. A value that does not parse
+    /// gives [`UpdateSettings::OFF`], with a warning that names only the key.
+    pub async fn update_settings(&self) -> StoreResult<UpdateSettings> {
+        let Some(text) = self.setting(UPDATE_SETTINGS_KEY).await? else {
+            return Ok(UpdateSettings::default());
+        };
+        match serde_json::from_str(&text) {
+            Ok(value) => Ok(value),
+            Err(error) => {
+                tracing::warn!(
+                    key = UPDATE_SETTINGS_KEY,
+                    line = error.line(),
+                    column = error.column(),
+                    "a setting does not parse; the app checks for no update"
+                );
+                Ok(UpdateSettings::OFF)
+            }
+        }
+    }
+
+    /// Writes the settings of the updater.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StoreError`].
+    pub async fn set_update_settings(&self, settings: &UpdateSettings) -> StoreResult<()> {
+        self.write_setting(UPDATE_SETTINGS_KEY, settings).await
     }
 
     /// The value of an M4 key: the `Default` for a missing key, and for a
@@ -370,6 +413,75 @@ mod tests {
         assert_eq!(
             store.agent_defaults().await.unwrap(),
             AgentDefaults::default()
+        );
+    }
+
+    /// The updater (`docs/design-updater.md`, section 5.2): the default,
+    /// a write, a second write and the other keys.
+    #[tokio::test]
+    async fn the_update_settings_give_the_default_then_the_written_value() {
+        let (_dir, store, _writer) = open().await;
+        let default = store.update_settings().await.unwrap();
+        assert_eq!(default, UpdateSettings::default());
+        assert_eq!(default.auto_check, crate::model::DEFAULT_UPDATE_AUTO_CHECK);
+        assert_eq!(default.skipped_version, None);
+
+        let off = UpdateSettings {
+            auto_check: false,
+            skipped_version: Some("0.3.0".into()),
+        };
+        store.set_update_settings(&off).await.unwrap();
+        assert_eq!(store.update_settings().await.unwrap(), off);
+        // The stored JSON has the form of the design.
+        assert_eq!(
+            store.setting(UPDATE_SETTINGS_KEY).await.unwrap().unwrap(),
+            r#"{"autoCheck":false,"skippedVersion":"0.3.0"}"#
+        );
+        let on = UpdateSettings {
+            auto_check: true,
+            ..off
+        };
+        store.set_update_settings(&on).await.unwrap();
+        assert_eq!(store.update_settings().await.unwrap(), on);
+        // The keys do not mix.
+        assert_eq!(
+            store.notification_settings().await.unwrap(),
+            NotificationSettings::default()
+        );
+    }
+
+    /// A stored value that does not parse turns the check off: when the
+    /// switch cannot be read, the app sends no request (section 5.2). A
+    /// missing field gives its default.
+    #[tokio::test]
+    async fn a_bad_update_setting_turns_the_check_off() {
+        let (_dir, store, _writer) = open().await;
+        for bad in ["not json", r#"{"autoCheck":"yes"}"#, "null", "true"] {
+            write_key(&store, UPDATE_SETTINGS_KEY, bad).await;
+            assert_eq!(
+                store.update_settings().await.unwrap(),
+                UpdateSettings::OFF,
+                "{bad}"
+            );
+        }
+        write_key(&store, UPDATE_SETTINGS_KEY, r#"{"skippedVersion":"0.4.0"}"#).await;
+        assert_eq!(
+            store.update_settings().await.unwrap(),
+            UpdateSettings {
+                skipped_version: Some("0.4.0".into()),
+                ..UpdateSettings::default()
+            }
+        );
+        write_key(&store, UPDATE_SETTINGS_KEY, r#"{"autoCheck":false}"#).await;
+        assert_eq!(store.update_settings().await.unwrap(), UpdateSettings::OFF);
+        // A write after a bad value replaces it.
+        store
+            .set_update_settings(&UpdateSettings::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            store.update_settings().await.unwrap(),
+            UpdateSettings::default()
         );
     }
 

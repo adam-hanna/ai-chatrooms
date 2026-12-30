@@ -1781,6 +1781,9 @@ fn the_heartbeat_is_written_and_the_sweep_kills_only_identified_group_members() 
 // ---------------------------------------------------------------------------
 // The source check.
 
+/// The one stub line of issue U1 in `manager.rs`.
+const UPDATER_STUB_U5: &str = "Err(ProcessError::NotImplemented(\"end_watchdog\"))";
+
 fn no_owned_file_returns_not_implemented() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/process");
     for file in [
@@ -1791,6 +1794,10 @@ fn no_owned_file_returns_not_implemented() {
         "sweep.rs",
     ] {
         let source = std::fs::read_to_string(dir.join(file)).unwrap();
+        // The updater, issue U1 (`docs/design-updater.md`, section 4): the
+        // stub of `ProcessManager::end_watchdog` until issue U5 builds it.
+        // U5 removes this exception (`STUBS_UPD_U5` in `m1_scenario.rs`).
+        let source = source.replace(UPDATER_STUB_U5, "");
         assert!(
             !source.contains("NotImplemented"),
             "{file} names NotImplemented"
