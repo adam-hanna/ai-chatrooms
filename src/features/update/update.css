@@ -1,0 +1,135 @@
+/*
+ * The updater UI (docs/design-updater.md, section 9). It uses the tokens on
+ * :root and the classes of src/styles.css. The dialog box is the modal of the
+ * room actions (`room-actions-dialog` in roomSettings.css). Each class here
+ * starts with "update-".
+ */
+
+.update-dialog-content {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.update-lines {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+/* The plain text notes of the release: the first lines show, the rest scrolls. */
+.update-notes {
+  max-height: 9em;
+  overflow-y: auto;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background: var(--color-surface-muted);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.update-working {
+  margin: 0;
+  padding-inline-start: var(--space-4);
+  overflow-wrap: anywhere;
+}
+
+/* A path of the core: its direction stays inside it. */
+.update-path {
+  unicode-bidi: isolate;
+  overflow-wrap: anywhere;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.87rem;
+}
+
+/*
+ * The line at the bottom of the sidebar. It is outside the list of rooms, so
+ * it does not scroll with the list. `.app-sidebar > *` of App.css makes each
+ * child grow; the dock keeps its own height.
+ */
+.app-sidebar > .update-sidebar-dock {
+  flex: none;
+  padding: var(--space-2) var(--space-3);
+  border-top: 1px solid var(--color-border);
+  border-right: 1px solid var(--color-border);
+  background: var(--color-surface);
+}
+
+.update-sidebar-line {
+  width: 100%;
+  padding: var(--space-2);
+  border: 1px solid var(--color-accent);
+  border-radius: var(--radius);
+  background: var(--color-surface);
+  color: inherit;
+  font: inherit;
+  font-size: 0.87rem;
+  text-align: left;
+  cursor: pointer;
+}
+
+.update-sidebar-line:hover {
+  background: var(--color-surface-muted);
+}
+
+/* The line after a restart. */
+.update-result {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  overflow-wrap: anywhere;
+}
+
+.update-result-ok {
+  border: 1px solid var(--color-border);
+  background: var(--color-surface);
+}
+
+.update-result-buttons {
+  display: flex;
+  gap: var(--space-2);
+}
+
+/* The page of `Installing` and `Broken`: it covers the whole window. */
+.update-cover {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-4);
+  background: var(--color-bg);
+  color: var(--color-text);
+}
+
+.update-cover-box {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-3);
+  max-width: 36rem;
+}
+
+.update-cover-box h1 {
+  margin: 0;
+  font-size: 1.3rem;
+}
+
+.update-cover-box p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+/* The settings group "Updates". */
+.update-group-offer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-3);
+}
