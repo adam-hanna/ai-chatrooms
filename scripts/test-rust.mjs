@@ -11,10 +11,19 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
+const args = process.argv.slice(2);
+// The workspace has the core and the shared crate `aichatrooms-remote`
+// (docs/design-phone.md, section 4.1). Test both, unless the arguments name
+// a package (`-p`, `--package`). A name of a test (`--test <name>`) needs no
+// change: cargo builds it in the package that has it.
+const names = args.indexOf("--") === -1 ? args : args.slice(0, args.indexOf("--"));
+const packages = names.some((arg) => arg.startsWith("-p") || arg.startsWith("--package"))
+  ? []
+  : ["--workspace"];
 const keeper = process.platform === "win32" ? await keepShellRuntime() : null;
 const result = spawnSync(
   "cargo",
-  ["test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", ...process.argv.slice(2)],
+  ["test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", ...packages, ...args],
   {
     cwd: root,
     stdio: "inherit",

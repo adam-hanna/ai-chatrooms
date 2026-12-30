@@ -98,10 +98,14 @@ Faults and limits of `vibe-code` that this design must not repeat:
 src-tauri/
   Cargo.toml        gets [workspace] members = ["remote"]
   remote/           new crate `aichatrooms-remote`, used by the desktop app and by the phone app
-    src/wire.rs       frames, limits, close codes, the version range
+    surface.snapshot.txt   the snapshot of section 7.5, one entry on each line
+    src/wire.rs       frames, framing, limits, close codes, time limits, the version range
     src/surface.rs    the rule of each command and each event (section 5)
-    src/pairing.rs    the QR text and the six digits
-    src/identity.rs   the trait and the rule of a key store (load, make, never replace)
+    src/pairing.rs    the QR text, the pairing frames, the six digits, the clean-up of a name
+    src/identity.rs   the trait and the rule of a key store (load, make, never replace);
+                      the store in memory with the feature `test-support`
+    src/sample.rs     one sample of each frame and each constant, for the snapshot
+    src/hex.rs        lowercase hex
     src/client.rs     dial, retry, call, events: the phone side
     src/paired.rs     the list of computers of a phone
     src/view.rs       the types that the UI sees (ts-rs)
@@ -127,11 +131,12 @@ src/
 - `aichatrooms-remote` has no Tauri type and no type of `ai_chatrooms`. It knows a command by its name and its arguments as JSON. The desktop crate depends on it. The phone crate depends only on it, never on the desktop crate.
 - `mobile/src-tauri` is not in the workspace: its targets and its lock file are its own. A test with a small copy of this layout built both sides, and the build folder of the desktop stays `src-tauri/target`.
 - `pnpm test:rust`, `lint:rust`, `fmt:rust` and `bindings` include the new crate (`--workspace`, or `-p` where a feature needs it). The name of each exported type stays unique over both crates.
+- Built in issue 0.1: `[workspace] members = ["remote"]` comes after `[package]` in `src-tauri/Cargo.toml`, so the first `version =` line, which the release workflow reads, is still that of the app. Cargo builds and tests only the app package by default, so `tauri build`, `tauri dev` and `cargo run` do not change. `test:rust` adds `--workspace` unless its arguments name a package; `pnpm test:rust --test <name>` builds the test in the package that has it. `fmt:rust` uses `--all`. The crate repeats each version of the app crate and inherits nothing from the workspace, so that the phone crate can use it as a path dependency. A plain `cargo test` of the crate writes its bindings into `src-tauri/remote/bindings/`, which git ignores. In issue 0.1 the app has the crate only as a dev-dependency (for `tests/remote_surface.rs`, with the feature `test-support`); the first issue whose app code uses it (0.2) adds it to `[dependencies]`.
 
 ### 4.2 Rules for the new modules
 
-- `hub/`, `supervisor/`, `drivers/`, `bus_mcp/`, `store/`, `worktree/`, `catalog/`, `export/` do not use `crate::remote` or `crate::background`. `tests/architecture.rs` checks it. `remote/` has no provider name.
-- `remote/` never writes to the store and never calls the hub or the supervisor. It calls the bodies of the commands (`commands::<name>_with(&Core, …)`), as the window does. `app_info` gets such a body too.
+- `hub/`, `supervisor/`, `drivers/`, `bus_mcp/`, `store/`, `worktree/`, `catalog/`, `export/` do not use `crate::remote`, `crate::background` or the crate `aichatrooms_remote`. `tests/architecture.rs` checks it. `remote/`, `src/remote/` and `src/background/` have no provider name. The crate `remote/` has no name of Tauri or of `ai_chatrooms` in its code, no such dependency, and the lint `unsafe_code = "forbid"`.
+- `remote/` never writes to the store and never calls the hub or the supervisor. It calls the bodies of the commands (`commands::<name>_with(&Core, …)`), as the window does. `app_info` gets such a body too. `tests/architecture.rs` refuses each path `crate::store`, `crate::hub` and `crate::supervisor` in `src/remote/`.
 - Remote access starts after the core is ready. A failure of remote access never fails the start of the core.
 - Each new process rule of `AGENTS.md` stays: this feature starts no program.
 
@@ -157,6 +162,8 @@ The phone build exchanges four modules by name in the Vite configuration, and a 
 
 `src/core/platform.ts` gives the surface to the UI: a button of a desktop-only command does not show on the phone. The table comes from Rust (a generated binding), so the UI and the bridge cannot differ.
 
+**The data source (issue 0.1).** `pnpm bindings` also writes `src/bindings/RemoteSurface.json`: the JSON of `aichatrooms_remote::view::surface_view()` (type `SurfaceView`), one command on each line. The test `export_bindings_remote_surface_json` of the crate writes it in the same run as the `.ts` files, so `bindings:check` in CI fails when it differs from the Rust table. Issue 0.3 imports this file in `src/core/platform.ts` (it owns `tsconfig*.json`, and turns on `resolveJsonModule` for it). No command returns the table, and the phone build in a browser needs no core for it.
+
 ## 5. The surface: a decision for each command and each event
 
 ### 5.1 The contract
@@ -164,8 +171,9 @@ The phone build exchanges four modules by name in the Vite configuration, and a 
 ```rust
 // src-tauri/remote/src/surface.rs
 pub enum Access { Phone, DesktopOnly(&'static str) }   // the text says why, for the log and the test
-pub enum Effect { Read, Change }
-pub enum Confirm { Never, Always, When(fn(&serde_json::Value) -> bool) }
+pub enum Effect { Read, Change }   // a read changes no state that a screen shows, and a second run does no harm
+pub enum Confirm { Never, Always, When(fn(&serde_json::Value) -> bool) } // true also for arguments it cannot read
+impl Confirm { pub fn needed(&self, args: &serde_json::Value) -> bool }
 
 pub struct CommandRule {
     pub name: &'static str,
@@ -179,61 +187,88 @@ pub struct CommandRule {
 pub enum EventRule { Forward, ForwardForOpenRoom, DesktopOnly(&'static str) }
 
 pub const COMMANDS: &[CommandRule] = &[/* one entry for each command, in alphabetical order */];
-pub const EVENTS: &[(&str, EventRule)] = &[/* one entry for each event */];
+pub const EVENTS: &[(&str, EventRule)] = &[/* one entry for each event, in alphabetical order */];
+pub fn command(name: &str) -> Option<&'static CommandRule>;
+pub fn event(name: &str) -> Option<EventRule>;
+// The defaults in one place (issue 0.1): a name with no entry is refused,
+// needs a proof, and is not forwarded. The bridge (2.1) and the phone (3.1)
+// use these, never their own default.
+pub fn phone_may_call(name: &str) -> bool;
+pub fn needs_proof(name: &str, args: &serde_json::Value) -> bool;
+pub fn phone_may_get(name: &str) -> bool;
+
+/// The one macro list of the phone commands (issue 0.1): calls `$callback!` with
+/// the name of each `Phone` command as an identifier. The bridge makes its arms
+/// from it (test 4).
+#[macro_export] macro_rules! with_phone_commands { ($callback:ident) => { /* … */ } }
+pub const PHONE_COMMANDS: &[&str] = with_phone_commands!(names);
+
+// One pub fn for each `Confirm::When`, so that the phone Rust and the bridge use
+// the same one: add_member_is_risky, answer_approval_is_risky, create_room_is_risky,
+// edit_member_is_risky, set_agent_defaults_is_risky, set_api_key_fallback_is_risky,
+// set_provider_settings_is_risky, set_repo_trust_is_risky, set_room_full_auto_is_risky.
 ```
 
 The tests that force a decision (`src-tauri/tests/remote_surface.rs`):
 
-1. The names in `COMMANDS` equal `commands::COMMAND_NAMES`, in both directions. A new command fails the test until its author writes a rule.
-2. The names in `EVENTS` equal the constants of `events.rs`, in both directions.
-3. Each `Change` names an event, or says why no other screen needs it.
-4. The bridge has an arm for each `Phone` command, and for no `DesktopOnly` command. The arms come from one macro list, so a missing arm does not compile.
+1. The names in `COMMANDS` equal `commands::COMMAND_NAMES`, in both directions. A new command fails the test until its author writes a rule. The text of the failure names `src-tauri/remote/src/surface.rs`.
+2. The names in `EVENTS` equal the constants of `events.rs` (each `pub const NAME: &str = "…"`, as the frontend test reads them), in both directions.
+3. Each `Change` names an event of `EVENTS`, or says why no other screen needs it (not both). A `Read` has neither.
+4. The bridge has an arm for each `Phone` command, and for no `DesktopOnly` command. The arms come from one macro list, `with_phone_commands!`, so a missing body does not compile. Until the bridge exists (issue 2.1), the test checks that the list equals the `Phone` entries, and that each phone command has a `pub fn <name>_with` in `src/commands/`. Its list `BODY_COMES_LATER` names the one exception, `app_info`; issue 0.2 adds `app_info_with` and removes it, and the test fails while a listed command has its body.
 5. A fixed list in the test names each command that a phone must never get. It must equal the set of `DesktopOnly` commands exactly, so a new desktop-only command (for example each command of the updater, #485) also changes the list. A change of the list is thus a change on purpose, in a review.
 
-### 5.2 The commands of today (61)
+Issue 0.1 adds two more tests to the file: the snapshot of section 7.5, and a test that calls each `Confirm::When` function with the JSON of the real Rust types (`NewMember`, `NewRoom`, `AgentSettings`, `AgentDefaults`, `ApprovalAnswer`, `ProviderSettings`), so that a renamed field fails a test and does not make each call risky in silence.
 
-"Data" in the column "Tells" is the new event of section 11.1.
+### 5.2 The commands of today (73)
 
-**Reads (27), all allowed:** `app_info`, `describe_session`, `get_agent`, `get_agent_defaults`, `get_data_info`, `get_member_settings`, `get_notification_settings`, `get_provider_settings`, `get_repo_trust`, `get_room`, `get_room_defaults`, `get_template`, `inspect_repo`, `list_approval_rules`, `list_approvals`, `list_models`, `list_providers`, `list_rooms`, `list_sessions`, `list_templates`, `read_messages`, `read_room_events`, `read_transcript`, `read_turn`, `read_turn_row`, `room_template`, `worktree_status`.
+The design was written at commit `68c3055` with 61 commands. Issue 0.1 found 73 on `develop`: `send_open_part` (#493), the 10 commands of the updater (#485, issue U1) and `set_room_full_auto` (#500, PR #516). `src-tauri/remote/src/surface.rs` holds the rules; this section explains them.
 
-**Changes (29), all allowed:**
+"Data" in the column "Tells" is the new event of section 11.1. The column lists each event that the command can send for a change, also one that it sends only in some cases or after the answer. Issue 0.1 checked it against the code; the corrections are in the notes below the table.
+
+**Reads (28), all allowed:** `app_info`, `describe_session`, `get_agent`, `get_agent_defaults`, `get_data_info`, `get_member_settings`, `get_notification_settings`, `get_provider_settings`, `get_repo_trust`, `get_room`, `get_room_defaults`, `get_template`, `inspect_repo`, `list_approval_rules`, `list_approvals`, `list_models`, `list_providers`, `list_rooms`, `list_sessions`, `list_templates`, `read_messages`, `read_room_events`, `read_transcript`, `read_turn`, `read_turn_row`, `room_template`, `send_open_part`, `worktree_status`.
+
+`send_open_part` (#493) asks the actor of a member to send its open text as one `member://activity`. It changes no state, so it is a read.
+
+**Changes (30), all allowed:**
 
 | Command | Tells | Asks again on the phone (section 16) |
 | --- | --- | --- |
-| `add_member` | `member://changed`, `room://changed` | When the preset is Full auto |
-| `answer_approval` | `approval://changed`; for "Always allow" also Data (`approval_rules`) | When the answer is "Always allow", with each choice of #499 |
-| `answer_close` | `room://changed` | No |
-| `compact_member` | `member://changed` | No |
-| `continue_message` | `message://appended`, `room://changed` | No |
+| `add_member` | `member://changed`, `room://changed`, `room://event`; `message://appended` for a summary catch-up | When the preset is Full auto |
+| `answer_approval` | `approval://changed`, `member://changed`, `room://changed` (when the last request is answered); for "Always allow" also Data (`approval_rules`) | When the answer is "Always allow", with each choice of #499 |
+| `answer_close` | `room://changed`, `room://event` | No |
+| `compact_member` | `member://changed`, `room://event` (at the end of the step) | No |
+| `continue_message` | `message://appended`, `member://changed`, `room://event`, `room://changed` (in some cases) | No |
 | `create_room` | `room://changed` | When an agent has Full auto, or the switch of #500 is on |
-| `decide_message` | `message://appended`, `room://changed` | No |
+| `decide_message` | `message://appended`, `member://changed`, `room://changed` | No |
 | `delete_room` | `room://deleted` | Always |
 | `delete_template` | Data (`templates`) | No (the dialog of today) |
 | `delete_worktree` | Data (`worktrees`) | Always |
-| `edit_member` | `member://changed` | When the preset is Full auto. It carries the preset that the form loaded (section 11.2) |
+| `edit_member` | `member://changed`, `room://event`, `room://changed` (when the role changed) | When the preset is Full auto. It carries the preset that the form loaded (section 11.2) |
 | `mark_room_read` | `room://changed` | No |
-| `post_message` | `message://appended` | No |
-| `remove_member` | `member://changed`, `room://changed` | No (the dialog of today) |
-| `restart_member` | `member://changed` | No |
+| `post_message` | `message://appended`, `member://changed` | No |
+| `remove_member` | `member://changed`, `room://changed`, `room://event`, `message://appended` | No (the dialog of today) |
+| `restart_member` | `member://changed`, `room://event` (at the end of the step) | No |
 | `retry_member` | `member://changed` | No |
 | `revoke_approval_rule` | Data (`approval_rules`) | No: it takes a right away |
 | `save_template` | Data (`templates`) | No: `create_room` asks |
-| `set_agent_defaults` | Data (`agent_defaults`) | When a preset is Full auto. It carries the preset that the form loaded (section 11.2) |
+| `set_agent_defaults` | Data (`agent_defaults`) | When the preset is Full auto. It carries the preset that the form loaded (section 11.2) |
 | `set_api_key_fallback` | `providers://changed`, Data (`providers`) | When it turns the key on |
-| `set_moderator` | `member://changed`, `room://changed` | No: a moderator is always on Ask |
+| `set_moderator` | `member://changed`, `room://changed`, `room://event`, `message://appended` | No: a moderator is always on Ask |
 | `set_notification_settings` | Data (`notifications`) | No |
-| `set_provider_settings` | `providers://changed`, Data (`providers`) | When it turns a key on |
+| `set_provider_settings` | `providers://changed`, Data (`providers`) | When a key is on in the new settings: the phone does not know the stored settings, so each save with a key on asks |
 | `set_repo_trust` | Data (`repo_trust`) | When it sets "trusted" |
 | `set_room_defaults` | Data (`room_defaults`) | No |
-| `set_room_full_auto` | `room://changed` | When it turns the switch on. It carries the value that the form loaded (`expected`, section 11.2; #500, `docs/design-m3.md`, section 19.3) |
-| `set_room_state` | `room://changed` | No |
-| `start_fresh` | `member://changed` | No (the dialog of today) |
-| `stop_turn` | `member://changed` | No |
-| `update_room` | `room://changed` | No. The switch of #500 has its own command, `set_room_full_auto` |
+| `set_room_full_auto` | `room://changed`, `room://event`, `member://changed` (each agent, when its new preset applies) | When it turns the switch on. It carries the value that the form loaded (`expected`, section 11.2; #500, `docs/design-m3.md`, section 19.3) |
+| `set_room_state` | `room://changed`, `room://event`; `member://changed` at a reopen | No |
+| `start_fresh` | `member://changed`, `room://event` | No (the dialog of today) |
+| `stop_turn` | `member://changed` (when the turn ends, after the answer), `approval://changed` (each open request) | No |
+| `update_room` | `room://changed`, `room://event` | No. The switch of #500 has its own command, `set_room_full_auto` |
 
-The issue that writes the table checks the column "Tells" against the code of each command, and corrects this table in its PR where it is wrong.
+The corrections of issue 0.1 against the code: `add_member`, `answer_close`, `compact_member`, `continue_message`, `edit_member`, `remove_member`, `restart_member`, `set_moderator`, `set_room_state`, `start_fresh` and `update_room` also send `room://event`. `answer_approval`, `continue_message`, `decide_message` and `post_message` also send `member://changed`. `remove_member`, `set_moderator` and `add_member` (summary catch-up) also send `message://appended`. `stop_turn` sends no `member://changed` before its answer: the event comes when the stopped turn ends. An edit, a patch or a read mark that changes nothing sends no event. `retry_member` sends its event after the answer.
 
-**Only at the computer (5):**
+The events of `data://changed` do not exist before issue 0.2. Until then, the entries of the Data commands have no event and the `why_silent` text `DATA_EVENT_IN_0_2`; issue 0.2 replaces each one with `data://changed` (and adds it to `answer_approval`, `set_api_key_fallback` and `set_provider_settings`).
+
+**Only at the computer (15):**
 
 | Command | Why |
 | --- | --- |
@@ -241,6 +276,9 @@ The issue that writes the table checks the column "Tells" against the code of ea
 | `export_room` | It opens a save panel on the computer. An export on the phone is out of the first version |
 | `reveal_data_dir` | It opens a folder on the computer |
 | `send_test_notification` | It shows a notification on the computer. The phone has its own test |
+| `cancel_update`, `check_for_update`, `confirm_update`, `delete_database_copies`, `dismiss_update_result`, `get_update_status`, `open_release_page`, `set_update_settings`, `skip_update`, `start_update` | The updater acts only at the computer (`docs/design-updater.md`, section 4.2, and section 5.4 here). Each change tells `update://changed`, which is desktop only; `delete_database_copies` has no event, because only the settings group "Data" of the computer shows the copies and reads them again after the call |
+
+`export_room`, `reveal_data_dir`, `send_test_notification`, `get_update_status` and `open_release_page` are reads in the table: they change no state of the app that a screen shows.
 
 ### 5.3 The events of today (10) and the new ones
 
@@ -260,7 +298,7 @@ The issue that writes the table checks the column "Tells" against the code of ea
 | --- | --- |
 | `get_remote_access`, `set_remote_access`, `begin_pairing`, `cancel_pairing`, `revoke_phone` | Only at the computer. A phone cannot let in another phone, turn remote access on or change its settings. It can only take rights away, with control frames and the proof of section 16: remove itself (`Unpair`), remove another phone (`RemovePhone`), turn remote access off (`TurnOff`) (section 8.4) |
 | `list_folders` | Allowed, a read (section 15) |
-| The commands of the in-app update (#485) | Only at the computer: a check, an install and a restart. After an update, the OS can ask a question at the computer (section 9.5), and nobody is there to answer. The design of #485 names the commands; the test of section 5.1 forces the entries in the PR that merges second (updater issue U1 or issue 0.2 here) |
+| The commands of the in-app update (#485) | Only at the computer: a check, an install and a restart. After an update, the OS can ask a question at the computer (section 9.5), and nobody is there to answer. U1 merged first; issue 0.1 wrote the entries of its 10 commands (section 5.2) |
 | The wide rule of #499 | No new command is expected: the choice is a part of the answer in `answer_approval` (section 16.2) |
 | The switch of #500 | Allowed. The phone asks again when it turns the switch on, not when it turns it off (section 16.3). The command is `set_room_full_auto` (#500, `docs/design-m3.md`, section 19.3) |
 
@@ -376,6 +414,18 @@ pub enum Push {
 
 A reader ignores a field that it does not know. A frame `type` that it does not know closes the connection with `BadFrame`. `Debug` of `Call`, `Reply` and `Push` shows the name and the size, never the content.
 
+What issue 0.1 added to the contract of `wire.rs`:
+
+- The fields of each frame are camelCase on the wire (`appVersion`, `bootId`, `requestId`, `argsHash`), with `rename_all_fields = "camelCase"` on each enum. `Call.request_id` and `Call.confirmation` are left out when they are `None`.
+- `args_hash` is the lowercase hex of SHA-256 of `canonical_json(args)`: the keys of each object in the order of their bytes, no white space, strings and numbers as `serde_json` writes them. It does not depend on the order of the keys in a map, so both sides get the same text. `Confirmation::for_call` makes one and `Confirmation::matches` checks one.
+- A request ID: `new_request_id()` gives 32 lowercase hex characters from the random source of the OS. The computer accepts 1 to 64 characters of `A-Z`, `a-z`, `0-9`, `-` and `_` (`is_request_id`).
+- The framing: `encode` and `write_frame` refuse a frame over the limit of the stream, so a writer never sends what the reader refuses. `read_frame` reads from each `tokio::io::AsyncRead` (the streams of `iroh` are one): it checks the length first, and the buffer grows only with the bytes that arrive (at most 64 KiB more than arrived). `decode` reads one whole frame from bytes. `FrameError` is `Ended` (the stream ended before a frame), `Cut`, `TooLarge`, `BadJson { fault, line, column }` or `Io`; it never holds content, and `close_code()` gives `BadFrame` for `Cut`, `TooLarge` and `BadJson`.
+- The limits of a whole frame: the limit of section 6.5 for the arguments, the answer or the payload, plus 64 KiB for the rest of the frame (`ENVELOPE_MAX`): `CALL_FRAME_MAX`, `REPLY_FRAME_MAX`, `PUSH_FRAME_MAX`. `CONTROL_FRAME_MAX` and `PAIR_FRAME_MAX` are the whole frame. `MAX_CALLS` is 32 and `MAX_BIDI_STREAMS` is 33.
+- The time limits of section 7.4 are constants of `wire.rs`, so that both sides use the same keep-alive and the same end of a connection with no traffic.
+- The texts of the bridge are constants: `DESKTOP_ONLY`, `ANSWER_TOO_LARGE`, `NEEDS_NEWER_COMPUTER`.
+- `decode` gives `FrameError::Trailing { extra }` for bytes after a whole frame (a `BadFrame`).
+- **The confirmation of a control frame.** `RemovePhone` and `TurnOff` carry a `Confirmation` with the command name `remove_phone` (`REMOVE_PHONE_COMMAND`) with the arguments `{"phone": "<short key>"}`, or `turn_off_remote_access` (`TURN_OFF_COMMAND`) with the arguments `{}`. These names are not commands of `command_list.rs`. The phone makes it with `Confirmation::for_remove_phone(request_id, phone)` or `Confirmation::for_turn_off(request_id)` after the prompt of the OS; the computer checks it with `confirms_remove_phone(phone)` or `confirms_turn_off()`. A control frame has no call around it, so its `request_id` is a new random ID (`new_request_id()`). The computer refuses an ID that it saw before in this boot, also the ID of a call.
+
 ### 7.3 Close codes
 
 | Code | Name | What the phone does |
@@ -388,6 +438,8 @@ A reader ignores a field that it does not know. A frame `type` that it does not 
 | 6 | `BadFrame` | Stops, with a line in the log |
 
 "Stops" means that the phone tries again only when the user asks, or when the app comes to the front.
+
+The reason bytes of a close: for `Version`, a `ComputerVersion { oldestProtocol, protocol, appVersion }` as JSON, so that the phone names the side to update (`ComputerVersion::side_for`); for `Stopping` before a restart for an update, the bytes `update` (`STOPPING_FOR_UPDATE`); else empty. `CloseCode::tries_again()` is true only for `Stopping`.
 
 ### 7.4 Time limits
 
@@ -405,7 +457,14 @@ A reader ignores a field that it does not know. A frame `type` that it does not 
 - `PROTOCOL` starts at 1. The computer accepts each version from `OLDEST_PROTOCOL` to `PROTOCOL`. The phone sends its number, and the Welcome says the number in use.
 - A change that adds a command, an event or an optional field keeps the number. A phone does not know a new event and ignores it. An old computer answers a command that it does not know with `invalid` and "The computer needs a newer version of the app.".
 - A change that removes, renames or changes something raises `PROTOCOL`. The author then says in the PR how long the old one works.
-- A test keeps this true: `src-tauri/remote/surface.snapshot.json` holds the rules and a hash of each binding type that a phone command or event uses. When the code differs, the test fails until the author runs `pnpm remote:snapshot -- --compatible` or raises the number.
+- A test keeps this true: `src-tauri/remote/surface.snapshot.txt` (built in issue 0.1). It has one entry on each line, `<key> <value>`, in the order of the keys, with no count and no hash over everything, so that git merges two PRs that each add something (`AGENTS.md`, "Parallel work"):
+  - `protocol` and `oldestProtocol`;
+  - `command.<name>`: can a phone call it, read or change, and the proof (`never`, `always`, `when`), with no text of a reason and no event list;
+  - `event.<name>`: the rule of the event;
+  - `binding.<file>`: the SHA-256 of each file of `src/bindings/` (not `RemoteSurface.json`, which the `command.*` lines already cover). The phone runs its own copy of the whole UI and of each of these files, and no list in the code maps a command to its types, so each file has a line. The cost: a PR that changes a type of a desktop-only command also runs the script;
+  - `wire.<key>`: `aichatrooms_remote::sample::protocol_sample()`, the JSON of one sample of each frame and each variant of `wire.rs` and `pairing.rs`, the close codes, the ALPNs, the limits, the time limits, the texts of the bridge, the rule of `canonical_json` and `args_hash`, and the pairing values (the QR text, the six digits, the pairing key). Each enum has an exhaustive `match` in `sample.rs`, so a new variant does not compile until it has a name there, and a test fails until it has a sample.
+- When the tree differs from the file, the test fails, lists each difference, marks each breaking one, and names the command to run. `pnpm remote:snapshot -- --compatible` writes the file only when no difference is breaking. Breaking: a removed or changed rule of a command or event that a phone can reach (from read to change an old phone sends no request ID; from `never` to `when` it sends no proof), a new frame variant (an old reader closes with `BadFrame`), a frame sample whose old fields are not all in the new sample with the same values (a removed or renamed field), and a changed or removed constant. Not breaking: each addition of a command, an event or a constant, a new field of a frame (give it a serde default, because the sample cannot show that), a change of a desktop-only rule, and a changed binding hash (the author decides). For a breaking change, raise `PROTOCOL` and run `pnpm remote:snapshot` with no flag; it writes the file only when `PROTOCOL` or `OLDEST_PROTOCOL` changed. `pnpm remote:snapshot` writes `src/bindings/` first. After a merge conflict in the file, keep the lines of `develop` in each conflict and run the script again, so that the test compares the change with `develop`; a file with a merge marker or a key on two lines does not read, and the test says so.
+- `app_version_side(phone, computer)` compares the major and minor versions (a pre-release part such as `-beta.1` does not count) and gives the side with the older version. `protocol_in_use(phone)` gives the number in use, or the side to update.
 - When the numbers do not fit, the sentence names the side to update: "Update the phone app" or "Update AI Chatrooms on the computer". The button opens the release page, a constant of the app.
 - **The UI types.** The phone runs its own copy of the React UI and of the binding types. So the Welcome also compares the app versions: the phone and the computer must have the same major and minor version (for example 0.2.1 and 0.2.4). Else the phone stops with the sentence of the side to update, as above. The release check refuses a patch release whose snapshot differs from the snapshot of the first release of its minor version. So a patch release never changes a type that the phone uses, and the person does not decide it.
 - The update notice of the desktop (#485) says "Update the phone app too" when the minor version changes (section 22.1).
@@ -440,6 +499,37 @@ pairing key:
 One function in `remote/src/pairing.rs` (issue 0.1) makes the pairing key, with this test vector. The computer (issue 1.1) and the phone (issue 1.2) both use it. The test vector was computed two times: with the crates `hkdf` 0.13, `sha2` 0.11 and `iroh-base` 1.7.0, and with the Python package `cryptography`.
 
 The ID of the phone (`id phone` above) is the public key of the device key that the phone sent in the pairing session. The pairing session proves only the pairing key. The device key is proved by the first connection on `aichatrooms/remote/1` (section 8.3: the entry stays "not confirmed" until then). So the app gives rights to a phone ID only after a connection proved it, never to a value that the phone sent alone. The six digits and the entry "not confirmed" use the device key before that proof; they give it no right.
+
+What issue 0.1 fixed in `pairing.rs`, so that issues 1.1 and 1.2 can run at the same time:
+
+- `id` and `s` are lowercase hex (64 characters each); a reader also takes upper case. `r` and `n` are percent-encoded, and the writer leaves out each one that has no value. `r` must be an `https` URL with a host. A reader ignores white space at the start and at the end, and a field that it does not know. It refuses a field that is there two times. The name `n` goes through the same clean-up as a phone name. `Debug` of `PairingText` does not show the secret.
+- The clean-up of a name (`clean_name`) also removes white space at the start and at the end, and it gives `None` when nothing is left. The six digits use the domain `aichatrooms-pair-code/1`; a test value fixes them.
+- The frames on `aichatrooms/pair/1` (one each, at most 4 KiB, with `type` and camelCase fields as in section 7.2):
+
+```rust
+pub enum PairFromPhone {
+    Hello { secret: String, phone_name: String, device_key: String, protocol: u32, app_version: String }, // Debug hides the secret
+}
+pub enum PairFromComputer {
+    Challenge { nonce: String },          // the hex of 16 random bytes, after a right secret
+    Paired { computer_name: String },     // "Allow"
+    Declined,                             // "Do not allow", or the panel closed
+    Refused { reason: PairRefusal },
+}
+pub enum PairRefusal { WrongCode, CodeUsed, NoCode, Version { side: UpdateSide }, TooManyPhones, BadDeviceKey } // tag "kind"
+
+pub const PAIR_KEY_INFO: &[u8] = b"aichatrooms-pair-key/1";
+pub const PAIR_KEY_SALT: Option<&[u8]> = None;      // RFC 5869: 32 zero bytes
+pub const PAIR_KEY_SEED_BYTES: usize = 32;
+pub struct PairingKeySeed(/* 32 bytes */);          // Debug shows no byte
+pub fn pairing_key_seed(secret: &[u8; 32]) -> Result<PairingKeySeed, PairingKeyError>;
+pub fn device_key_is_allowed(device_key: &[u8; 32], pairing_key: &[u8; 32], computer: &[u8; 32]) -> bool;
+pub fn read_device_key(text: &str) -> Result<[u8; 32], HexError>;
+```
+
+- The pairing key: `pairing_key_seed` is the one derivation of the pairing key above. It gives the `okm` (the 32 bytes of the Ed25519 seed), because the crate has no `iroh`; issues 1.1 and 1.2 call `iroh::SecretKey::from_bytes(seed.bytes())`, test the public key of the test vector, and build no derivation of their own. The test of the crate has the test vector above (`okm`) and a second value: the secret of 32 bytes `ff` gives `6a1127508c156cc412a98956aef4e3f6c10b49529a969db630e83a466026946a`. `PairingText::parse` refuses a secret that is not exactly 32 bytes, and `PairingKeySeed` has no `Debug` of its bytes. `device_key` in `Hello` is the hex of the public key of the lasting device key of the phone. The computer refuses it with `BadDeviceKey` when it is not 32 bytes of hex, or when `device_key_is_allowed` is false: it is the public key of the pairing key or the key of the computer.
+
+- `secret_matches` compares the secret in constant time. The `Hello` of a pairing carries the protocol and the app version, so that the computer refuses a phone of another minor version at the pairing, not only at the first connection.
 
 ### 8.2 The question is not in the webview
 
@@ -531,6 +621,8 @@ pub struct RemoteAccessView {       // to the UI of the computer only
 }
 ```
 
+Issue 0.1 built these types in `src-tauri/remote/src/view.rs`, with TypeScript bindings: `RemoteState` (`off`, `starting`, `on`, `failed { reason }`, with the tag `kind`), `StayAwake` (`never`, `while_agents_work`, `while_remote_access_is_on`), `PairedPhone { key, name, pairedAt, lastSeen, connected, confirmed }` (`key` is the short key, the first 8 hex characters), `LivePairing { text, endsAt, step }` (`Debug` hides `text`) with `PairingStep` (`show_code`, `asking { phoneName, digits }`, `paired { phoneName }`, `ended { reason }`), `LinkState` of the phone (`connecting`, `connected { relayed }`, `retrying { reason, nextTryAt }`, `stopped { reason }`), `UpdateSide`, and `Reason`: the one closed list of why something does not work, on both sides, with the sentence of this design in the comment of each kind. `SurfaceView` (`surface_view()`) is the surface as a list for the UI of section 4.3. A time is milliseconds since the Unix epoch. A new kind of `Reason` is a change of the snapshot (section 7.5).
+
 They are not in the database, because remote access must know them with no core, and because the file has a check. The file is `<data dir>/remote.json` with mode 0600. The core writes a new file and then renames it.
 
 ### 9.2 The check of the file
@@ -544,13 +636,13 @@ Each program of the same OS user can write to the data directory. So a changed f
 
 ### 9.3 The exception to "the app stores no credentials"
 
-This changes a rule of `AGENTS.md`, so the owner decides it (decision 4). Until then, issue 0.1 does not start. The text for `AGENTS.md` and for PRD D3 and 12:
+This changes a rule of `AGENTS.md`, so the owner decides it (decision 4). **Decided by the owner on 29 December 2026: yes, as `vibe-code` does, and only for the keys of remote access.** Issue 0.1 wrote the text into `AGENTS.md`. The text for `AGENTS.md` and for PRD D3 and 12:
 
 > The app stores no credentials, with one exception (#486, owner decision 4): the keys of remote access. The desktop app stores its own device key and the key that checks `remote.json`. The phone app stores its own device key. They are only in the key store of the OS (the macOS Keychain, the Windows Credential Manager, the Secret Service on Linux, the Android Keystore, the iOS Keychain). The app never logs, shows or exports them and never gives them to a child process. The app never stores a login, an API key or a token of a provider.
 
 ### 9.4 The key store
 
-- Two entries for each data directory: the device key, and the file key with the counter. A write of the counter never rewrites the device key. The core makes them when the user turns on remote access for the first time, and only when the store says that no entry exists. A store that is locked or not there gives an error, never a new key.
+- Two entries for each data directory: the device key, and the file key with the counter. A write of the counter never rewrites the device key. The core makes them when the user turns on remote access for the first time, and only when the store says that no entry exists. A store that is locked or not there gives an error, never a new key. Issue 0.1 built the rule in `src-tauri/remote/src/identity.rs`: the trait `KeyStore` (`read`, `write`, `delete`, `name`) with the entries `DeviceKey` (32 bytes) and `FileKey` (the 32 bytes of the key, then the counter as 8 bytes, big endian), the faults `Passing`, `Locked`, `Refused` and `NoStore`, and the functions `load_or_make_device_key`, `load_or_make_file_key`, `write_counter` (it writes only `FileKey`) and `forget_keys` (only for "Reset remote access" and "Start again on this phone"). An entry of another length is `Unreadable`, and the app does not write over it. `MemoryStore` is behind the feature `test-support`, so an app build does not have it.
 - The crates: `keyring` 4 with its native store for each system: the macOS Keychain, the Windows Credential Manager, and the Secret Service on Linux (not the kernel key store, which does not keep a key after a restart). The phone app: on iOS the Keychain with "this device only"; on Android a key that the Android Keystore wraps, as in `vibe-code` (`keyring` 4 has an Android store; it is not verified that it uses the Keystore in this way, section 24).
 - The read runs in a blocking task with no lock held. The state stays `Starting`, and the page says "Your computer can ask for your permission to use the key.". The shutdown of the app does not wait for this task: it drops its result. A blocking task cannot be stopped, and the task holds no lock.
 - A failure that can pass (the service does not answer) is tried again up to 5 times. A refusal of the user is final until "Try again".
@@ -887,7 +979,7 @@ The control of the agents, which run with the rights of the user. The content of
   - The signing tool gets the Apple ID login and the app (section 19.2). Use a tool that you trust.
   - At the first start the phone asks for "Local Network" access. Without it, a direct path on Wi-Fi does not work, and the relay works.
   - The pairing should stay when the same Apple ID signs again; the owner step proves it (section 21.4, step 13).
-- **Android from 2027.** Google starts to require a registered developer for each app on certified phones. It started on 30 September 2026 in Brazil, Indonesia, Singapore and Thailand, and comes "in 2027 and beyond" for all countries. The vendor pages do not agree on these four countries: the FAQ says that only some stores are affected now, and the guide for small accounts says that an app that is not registered cannot be installed there. Then an app that is not registered needs a long way with a wait of 24 hours, one time for each phone. Owner decision 3.
+- **Android from 2027.** Google starts to require a registered developer for each app on certified phones. It started on 30 September 2026 in Brazil, Indonesia, Singapore and Thailand, and comes "in 2027 and beyond" for all countries. The vendor pages do not agree on these four countries: the FAQ says that only some stores are affected now, and the guide for small accounts says that an app that is not registered cannot be installed there. Then an app that is not registered needs a long way with a wait of 24 hours, one time for each phone. Owner decision 3 (29 December 2026): no registration and no store; the app is for developers, who install it with the developer tools or build it from source (section 23).
 
 ### 20.3 Where the jobs run
 
@@ -982,14 +1074,17 @@ The PR of this design changes the PRD (sections 1, 2, 5, 11, 12, 13 and 14). `AG
 
 ## 23. Decisions that only the owner can make
 
-| # | Question | Recommendation |
-| --- | --- | --- |
-| 1 | While remote access is on, does a close of the window keep the app running in the tray? | **Yes.** Else the phone loses the computer with each close. With remote access off, nothing changes |
-| 2 | Which relay do we use? The free public ones ("development and hobby use only", no promise, and the vendor recommends against them for "sensitive or confidential data"), a paid one for 19 USD each month, or one of your own | **The free ones for `v0.2.0`**, called a preview in the README, with a setting for an own relay and the vendor sentence in the README. Our content is encrypted from end to end. Look again when more people use it |
-| 3 | Do you register the Android app with Google? Full account: 25 USD one time and an identity check. Free account: at most 50 phones | **Not for `v0.2.0`. Decide in the first half of 2027**, before it applies everywhere. Until then the `.apk` installs as today, perhaps not in the four countries of section 20.2 |
-| 4 | May the app store its own keys for remote access in the key store of the OS? This is an exception to the rule "The app stores no credentials" of `AGENTS.md` (section 9.3) | **Yes.** A connection to a fixed public key needs a secret key that stays. It is not a login and not a key of a provider. Issue 0.1 waits for this answer |
-| 5 | Pairing and turning remote access on only at the computer? And may a paired phone take rights away: remove another phone, and turn remote access off? | **Yes to both.** Only the computer lets a phone in. A second phone can then remove a lost one. The cost: a user with one phone, who loses it while away, can do nothing until they are at the computer (section 8.4) |
-| 6 | On the phone, a tap to load a long tool result, in place of the automatic load of the desktop? | **Yes**, because of mobile data |
+**Each decision of this section is decided by the owner on 29 December 2026** (the comment with the table of decisions on issue #486). The column "Recommendation" keeps the proposal of this design; the column "Decided" has the answer of the owner.
+
+| # | Question | Recommendation | Decided (29 December 2026) |
+| --- | --- | --- | --- |
+| 1 | While remote access is on, does a close of the window keep the app running in the tray? | **Yes.** Else the phone loses the computer with each close. With remote access off, nothing changes | **Yes.** |
+| 2 | Which relay do we use? The free public ones ("development and hobby use only", no promise, and the vendor recommends against them for "sensitive or confidential data"), a paid one for 19 USD each month, or one of your own | **The free ones for `v0.2.0`**, called a preview in the README, with a setting for an own relay and the vendor sentence in the README. Our content is encrypted from end to end. Look again when more people use it | **As `vibe-code` does:** the public relays of the `iroh` preset, with a setting for one relay of the user. No paid relay. The README has the sentence of the vendor on the public relays |
+| 3 | Do you register the Android app with Google? Full account: 25 USD one time and an identity check. Free account: at most 50 phones | **Not for `v0.2.0`. Decide in the first half of 2027**, before it applies everywhere. Until then the `.apk` installs as today, perhaps not in the four countries of section 20.2 | **No. No store and no registration, for Android and for the iPhone.** The app is for developers: they download the files of the release page, or build from source and use the developer tools to run the app on their own phone. The docs give both ways (`adb install`, a build from source with Xcode), as `docs/phone.md` of `vibe-code` does. This is not a question for 2027 any more |
+| 4 | May the app store its own keys for remote access in the key store of the OS? This is an exception to the rule "The app stores no credentials" of `AGENTS.md` (section 9.3) | **Yes.** A connection to a fixed public key needs a secret key that stays. It is not a login and not a key of a provider. Issue 0.1 waits for this answer | **Yes, as `vibe-code` does.** The owner approved the exception to the rule "The app stores no credentials" of `AGENTS.md`, only for the keys of remote access (section 9.3) |
+| 5 | Pairing and turning remote access on only at the computer? And may a paired phone take rights away: remove another phone, and turn remote access off? | **Yes to both.** Only the computer lets a phone in. A second phone can then remove a lost one. The cost: a user with one phone, who loses it while away, can do nothing until they are at the computer (section 8.4) | **Yes to both.** |
+| 6 | On the phone, a tap to load a long tool result, in place of the automatic load of the desktop? | **Yes**, because of mobile data | **Yes.** |
+| - | The iPhone with no paid Apple account | | **Ship it, as experimental:** an unsigned `.ipa` in the release, as `vibe-code` does |
 
 Decided by the owner on 29 December 2026:
 
@@ -1018,7 +1113,7 @@ Not verified:
 - The speed limit of the public relays. The vendor gives no number.
 - If a direct install of the `.apk` works today in the four countries of section 20.2.
 - The version 0.1.8 of `num_threads` on iOS (section 20.1).
-- The names of the update commands, and the types of #500: their designs were not written yet. Section 16 says what this design needs from #500. The types of #499 are in `docs/design-always-allow.md`, section 8.
+- The types of #499 are in `docs/design-always-allow.md`, section 8, and the types of #500 in `docs/design-m3.md`, section 19. Both merged after this design was written (#514, #516). Section 16 says what this design needs from them. The names of the update commands are known (section 5.2).
 - The times of section 20.3 for this repository: they come from `vibe-code`.
 
 Open, with no block for the first version: mDNS, an Android service for notifications, an export on the phone, a tablet layout, compression, a key on the phone that needs the proof of the user for each use, so that the core checks a signature and not only a confirmation (section 16.1).
