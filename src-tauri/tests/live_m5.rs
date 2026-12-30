@@ -750,7 +750,7 @@ const CHECKS: &[Check] = &[
         group: "end",
         live_only: false,
         what: "no process left; the settings files of the CLIs did not change; no bus token in \
-               an argument or the core log",
+               an argument or the core log; no refusal of the bus peer check in the core log",
     },
 ];
 
@@ -7315,6 +7315,12 @@ async fn run(test: &'static str, setup: Setup, dry_case: Option<DryCase>) -> Out
     let label = dry_case.map_or_else(|| "m5".to_owned(), |case| format!("m5-dry-{}", case.name()));
     let summary = save_recordings(&label, &record_dir, &versions);
     let token_lines = finish_log(&label, &log);
+    // #565 (L2): each refusal of the bus peer check in the core log. None on
+    // a system with no peer check.
+    let refusal_faults = live_common::refusals::log_faults(&log);
+    for fault in &refusal_faults {
+        result("bus peer check", fault);
+    }
     let changed = state.changed();
     let settings_changed = SettingsFiles::snapshot() != settings;
     let mut end_verdicts: Vec<(&'static str, Verdict)> = Vec::new();
@@ -7346,6 +7352,7 @@ async fn run(test: &'static str, setup: Setup, dry_case: Option<DryCase>) -> Out
     if !summary.argv_faults.is_empty() {
         faults.push(format!("launch arguments: {:?}", summary.argv_faults));
     }
+    faults.extend(refusal_faults);
     end_verdicts.push((
         "M1",
         verdict_of(
@@ -7647,6 +7654,56 @@ async fn m5_dry_cases() {
     // The group `control` (#459): its own rooms. In the same test, because
     // the live runs of one binary run one at a time (`one_at_a_time`).
     live_m5_control::run_dry().await;
+}
+
+/// #565 (L2): the end check of the core log finds each refusal line of the
+/// bus peer check (the warning and the debug line of the bus, the
+/// `PeerRefused` line of the supervisor) and names the member, the reason,
+/// the class and the phase. A log with no such line passes. Invented lines.
+#[test]
+fn m5_0_the_refusal_check_of_the_core_log() {
+    use live_common::refusals::{PEER_REFUSED_TEXT, REFUSAL_TEXT, log_faults};
+    let folder = tempfile::tempdir().unwrap();
+    let clean = folder.path().join("clean.log");
+    std::fs::write(
+        &clean,
+        "2026-12-30T10:00:00.000001Z DEBUG ai_chatrooms::bus_mcp::tools: bus tool call \
+         tool=members member=m-impl\n\
+         2026-12-30T10:00:00.000002Z DEBUG ai_chatrooms::bus_mcp::server: a bus request with a \
+         method other than POST member=m-rev\n",
+    )
+    .unwrap();
+    assert_eq!(log_faults(&clean), Vec::<String>::new());
+    let refused = folder.path().join("refused.log");
+    std::fs::write(
+        &refused,
+        format!(
+            "2026-12-30T10:00:00.000001Z  WARN ai_chatrooms::bus_mcp::server: {REFUSAL_TEXT}: \
+             the request did not come from the process of its CLI member=m-rev \
+             reason=\"other_process\" owner=\"in_tree\" before_seal=true\n\
+             2026-12-30T10:00:00.000002Z  INFO ai_chatrooms::supervisor::manager: supervisor: \
+             {PEER_REFUSED_TEXT} member=m-rev reason=\"other_process\" owner=\"in_tree\" \
+             before_seal=true\n\
+             2026-12-30T10:00:00.000003Z DEBUG ai_chatrooms::bus_mcp::server: {REFUSAL_TEXT} \
+             member=m-impl reason=\"gone\" before_seal=false\n"
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        log_faults(&refused),
+        [
+            "a refusal of the bus of the member m-rev: reason other_process, class in_tree, \
+             before the seal",
+            "a PeerRefused event of the member m-rev: reason other_process, class in_tree, \
+             before the seal",
+            "a refusal of the bus of the member m-impl: reason gone, class not classified, after \
+             the seal",
+        ]
+    );
+    // A log that the test cannot read: the check saw nothing.
+    let missing = log_faults(&folder.path().join("missing.log"));
+    assert_eq!(missing.len(), 1);
+    assert!(missing[0].contains("cannot be read"), "{missing:?}");
 }
 
 /// The helpers with no process: the groups and the cap, the texts, the

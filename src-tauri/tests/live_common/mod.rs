@@ -25,6 +25,7 @@ pub mod groups;
 pub mod guard;
 pub mod moderator;
 pub mod record;
+pub mod refusals;
 pub mod stand_in_bus;
 
 use std::collections::BTreeMap;

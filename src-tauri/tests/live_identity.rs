@@ -2423,12 +2423,12 @@ mod fake_processes {
 /// | `after-compact` | The human asks `impl` to call `members` (L1 step 4; also a new connection after the idle close) | 1 |
 /// | `replace` | Replace with a Codex moderator: its first turn, a second thread on the app-server of `rev` | 1 |
 ///
-/// The plan is 7 turn rows and 1 compaction step. Each new session has a
-/// first turn, and the first turn text of the product says "Do not call a
-/// bus tool now", so the bus calls need turns of their own. The cap that
-/// the owner approved for L1 (5) is below the plan: the run needs
-/// `AICHATROOMS_LIVE_IDENTITY_CAP` (from the plan to [`l1::HARD_CAP`]), set
-/// only with the approval of the owner.
+/// The plan is 7 turn rows and 1 compaction step, cap 8. That is more than
+/// the first estimate of design section 11.2 (about 4 turns): each new
+/// session has a first turn, and the first turn text of the product says
+/// "Do not call a bus tool now", so the bus calls need turns of their own.
+/// The run needs `AICHATROOMS_LIVE_IDENTITY_CAP` (from the plan to
+/// [`l1::HARD_CAP`]); with no variable the test starts no process.
 ///
 /// ```sh
 /// AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_IDENTITY_CAP=8 pnpm --dir <worktree> test:rust --test live_identity l1_turns -- --nocapture --test-threads=1
@@ -2470,6 +2470,7 @@ mod l1 {
     use super::live_common::record::{
         Scrubber, one_at_a_time, out_dir, result, result_block, result_heading,
     };
+    use super::live_common::refusals::{Refusal, Source, field, refusals_in};
     use super::live_common::{
         STATE_FILES, SettingsFiles, Sink, live, model_var, provider_options, wait_gone,
     };
@@ -2483,14 +2484,15 @@ mod l1 {
     const REV: &str = "rev";
     const MODERATOR: &str = "moderator";
 
-    /// The variable of the cap of a run (an approval of the owner).
+    /// The variable of the cap of a run.
     pub(super) const CAP_VAR: &str = "AICHATROOMS_LIVE_IDENTITY_CAP";
-
-    /// The cap of L1 that the owner approved (design section 11.2).
-    pub(super) const OWNER_CAP: usize = 5;
 
     /// The turn rows over the plan that a run can spend.
     pub(super) const MARGIN: usize = 1;
+
+    /// The cap of the run of the release: the plan and [`MARGIN`]
+    /// (`docs/drivers.md`, "L1: the real bus with the check on (#565)").
+    pub(super) const RUN_CAP: usize = 8;
 
     /// The highest cap that the variable can set.
     pub(super) const HARD_CAP: usize = 9;
@@ -2523,16 +2525,13 @@ mod l1 {
     }
 
     /// The cap of the run from [`CAP_VAR`] (`value` is its value). It starts
-    /// no process. With no variable the run stops: the plan is over the cap
-    /// that the owner approved.
+    /// no process. With no variable the run stops before any process starts.
     pub(super) fn cap_of(value: Option<OsString>) -> Result<usize, String> {
         let Some(value) = value.filter(|value| !value.is_empty()) else {
             return Err(format!(
-                "L1 plans {} turn rows and 1 compaction step, over the cap of {OWNER_CAP} that \
-                 the owner approved for L1. Run it only with the approval of the owner, with \
-                 {CAP_VAR}={} (from {} to {HARD_CAP})",
+                "L1 plans {} turn rows and 1 compaction step (each new session has a first turn \
+                 with no bus call). Set {CAP_VAR}={RUN_CAP} (from {} to {HARD_CAP}) to run it",
                 plan(),
-                plan() + MARGIN,
                 plan()
             ));
         };
@@ -2938,15 +2937,6 @@ mod l1 {
     /// whole crate at the debug level, so this logs less.
     pub(super) const LOG_FILTER: &str = "ai_chatrooms=info,ai_chatrooms::bus_mcp=debug";
 
-    /// The text of each refusal line of the bus (the warning and the debug
-    /// line of `finish_refusal`).
-    pub(super) const REFUSAL_TEXT: &str = "the bus refused a request with the token of a member";
-
-    /// The text of the log line of the supervisor for each `PeerRefused`
-    /// event that it gets.
-    pub(super) const PEER_REFUSED_TEXT: &str =
-        "the bus refused a request of the member (peer check)";
-
     static RAW_LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
 
     struct RawWriter;
@@ -2996,21 +2986,12 @@ mod l1 {
         *RAW_LOG.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    /// One refusal line of the log.
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub(super) struct Refusal {
-        pub(super) member: Option<String>,
-        pub(super) reason: Option<String>,
-        pub(super) owner: Option<String>,
-        pub(super) before_seal: Option<String>,
-    }
-
     /// The facts of a part of the log.
     #[derive(Debug, Default, Clone, PartialEq, Eq)]
     pub(super) struct LogFacts {
+        /// The refusal lines of the bus and the `PeerRefused` lines of the
+        /// supervisor (`live_common::refusals`, shared with `live_m5`).
         pub(super) refusals: Vec<Refusal>,
-        /// The `PeerRefused` events that the supervisor logged.
-        pub(super) peer_refused: Vec<Refusal>,
         /// The successful `members` calls of each member ID.
         pub(super) members_ok: BTreeMap<String, usize>,
         /// The bus calls of each member ID, each tool.
@@ -3026,37 +3007,15 @@ mod l1 {
         pub(super) bus_lines: usize,
     }
 
-    /// The value of the field `name` of a log line, with no quotes.
-    pub(super) fn field(line: &str, name: &str) -> Option<String> {
-        let start = line.find(&format!(" {name}="))? + name.len() + 2;
-        let value: String = line[start..]
-            .chars()
-            .take_while(|c| !c.is_whitespace())
-            .collect();
-        Some(value.trim_matches('"').to_owned())
-    }
-
-    fn refusal_of(line: &str) -> Refusal {
-        Refusal {
-            member: field(line, "member"),
-            reason: field(line, "reason"),
-            owner: field(line, "owner"),
-            before_seal: field(line, "before_seal"),
-        }
-    }
-
     /// The facts of the log text `text`.
     pub(super) fn log_facts(text: &str) -> LogFacts {
-        let mut facts = LogFacts::default();
+        let mut facts = LogFacts {
+            refusals: refusals_in(text),
+            ..LogFacts::default()
+        };
         for line in text.lines() {
             if line.contains("ai_chatrooms::bus_mcp") {
                 facts.bus_lines += 1;
-            }
-            if line.contains(REFUSAL_TEXT) {
-                facts.refusals.push(refusal_of(line));
-            }
-            if line.contains(PEER_REFUSED_TEXT) {
-                facts.peer_refused.push(refusal_of(line));
             }
             if line.contains("bus tool result")
                 && let Some(member) = field(line, "member")
@@ -4068,6 +4027,7 @@ mod l1 {
                 let refusals = facts
                     .refusals
                     .iter()
+                    .filter(|refusal| refusal.source == Source::Bus)
                     .filter(|refusal| {
                         refusal
                             .member
@@ -4230,21 +4190,8 @@ mod l1 {
                 ));
             }
         }
-        for refusal in all.refusals.iter().chain(&all.peer_refused) {
-            let name = refusal
-                .member
-                .as_deref()
-                .map_or_else(|| "(no member)".to_owned(), |id| name_of(members, id));
-            let phase = match refusal.before_seal.as_deref() {
-                Some("true") => "before the seal",
-                Some("false") => "after the seal",
-                _ => "unknown phase",
-            };
-            faults.push(format!(
-                "a refusal of {name}: reason {}, class {}, {phase}",
-                refusal.reason.as_deref().unwrap_or("-"),
-                refusal.owner.as_deref().unwrap_or("not classified"),
-            ));
+        for refusal in &all.refusals {
+            faults.push(refusal.describe(&|id| name_of(members, id)));
         }
         if all.bus_lines == 0 {
             faults.push("the log has no line of the bus: the log check saw nothing".to_owned());
@@ -4372,9 +4319,10 @@ mod l1_dry {
     use std::sync::{Arc, Mutex};
 
     use super::l1::{
-        Answer, CAP_VAR, HARD_CAP, MARGIN, OWNER_CAP, Os, OwnerClass, PEER_REFUSED_TEXT,
-        REFUSAL_TEXT, Recorder, STEPS, cap_of, cli_at, field, log_facts, plan,
+        Answer, CAP_VAR, HARD_CAP, MARGIN, Os, OwnerClass, RUN_CAP, Recorder, STEPS, cap_of,
+        cli_at, log_facts, plan,
     };
+    use super::live_common::refusals::{PEER_REFUSED_TEXT, REFUSAL_TEXT, Source, field};
     use ai_chatrooms::bus_mcp::PeerLookup as _;
     use ai_chatrooms::drivers::{BusUrl, PeerProcess};
     use ai_chatrooms::model::MemberId;
@@ -4486,7 +4434,11 @@ mod l1_dry {
     #[test]
     fn the_cap_needs_the_variable_and_a_value_in_the_range() {
         assert_eq!(plan(), 7, "the plan of the docs: {STEPS:?}");
-        assert!(OWNER_CAP < plan(), "the plan is over the cap of the owner");
+        assert_eq!(
+            RUN_CAP,
+            plan() + MARGIN,
+            "the cap of the docs: the plan and the margin"
+        );
         let stop = cap_of(None).unwrap_err();
         assert!(stop.contains(CAP_VAR) && stop.contains("7"), "{stop}");
         assert!(cap_of(Some(OsString::new())).is_err());
@@ -4630,14 +4582,23 @@ mod l1_dry {
              2026-12-30T10:00:00.000009Z  INFO ai_chatrooms::hub: a line of another module\n"
         );
         let facts = log_facts(&text);
-        assert_eq!(facts.refusals.len(), 2);
+        assert_eq!(facts.refusals.len(), 3);
         assert_eq!(facts.refusals[0].member.as_deref(), Some(member));
         assert_eq!(facts.refusals[0].reason.as_deref(), Some("other_process"));
         assert_eq!(facts.refusals[0].owner.as_deref(), Some("other"));
         assert_eq!(facts.refusals[0].before_seal.as_deref(), Some("false"));
         assert_eq!(facts.refusals[1].owner, None);
         assert_eq!(facts.refusals[1].before_seal.as_deref(), Some("true"));
-        assert_eq!(facts.peer_refused.len(), 1);
+        assert_eq!(facts.refusals[0].source, Source::Bus);
+        assert_eq!(facts.refusals[1].source, Source::Bus);
+        assert_eq!(facts.refusals[2].source, Source::Supervisor);
+        assert_eq!(
+            facts.refusals[2].describe(&|id| format!("<{id}>")),
+            format!(
+                "a PeerRefused event of <{member}>: reason other_process, class other, after \
+                 the seal"
+            )
+        );
         assert_eq!(facts.members_ok.get(member), Some(&1));
         assert_eq!(facts.calls.get(member), Some(&2));
         assert_eq!(facts.idle_closes, 1);

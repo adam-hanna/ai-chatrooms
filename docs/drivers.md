@@ -5405,6 +5405,8 @@ Some messages are posted by the test with the identity of a member, through the 
 
 The export (XP) and the end checks (C0, P1, P2, P3, J1, M1) spend no turn.
 
+From #565 (L2 of the bus identity), M1 and E1 of the group `control` also read the core log of the run and fail on each refusal line of the bus peer check ("the bus refused a request with the token of a member", the warning or the debug line) and on each `PeerRefused` line of the supervisor. The result names the member, the reason, the class and the phase of each (`live_common/refusals.rs`). On a system with no peer check the bus writes no such line, and the check passes. The check spends no turn and does not change the plan or the cap.
+
 ### The groups, the plan and the cap
 
 | Set | Groups | Planned real turns | Cap (the plan and the margin of 2) |
@@ -5479,7 +5481,7 @@ Each check is "passed", "FAILED", "not answered" (the agents did not do the step
 | P2 | end | As P1 for `rev`, with the tasks task A and task B. The answer to the main question of the second run. FAILED when `rev` does no task, as in the run of 22 December 2026. The turn of `rev-sizes` is not judged (it reads each prompt by the tool, with the padding; Z5 and Z6 judge its steps); what `rev` did there is a fact |
 | P3 | end | The moderators write no sign of the prompt of `impl` or of `rev`. Their cards and the `[member prompts]` blocks have those prompts. Not answered: no text and no call of a moderator |
 | J1 | end | Each recorded `thread/start` and `thread/resume` (the line that the driver sent, before the filter) has the three helper-agent keys `false`; each helper item comes only with the group `helper`, in the recording of the control turn, after its input and before the next turn of `rev`, and not in a thread of the moderator (an item in a thread that no recorded call opened is accepted: a V2 helper can report in its own thread, not verified live). A helper item in the control turn is the expected event of J2, not a fault of J1 |
-| M1 | end | No process left; the settings files of the CLIs did not change (size, modification time, change time, inode; never read); no bus token in an argument or the core log; `~/.claude.json` is reported only |
+| M1 | end | No process left; the settings files of the CLIs did not change (size, modification time, change time, inode; never read); no bus token in an argument or the core log; no refusal of the bus peer check in the core log (#565); `~/.claude.json` is reported only |
 
 ### The test-only switch of the control turn (J2)
 
@@ -6312,7 +6314,7 @@ At the end it reads the bind slot of each token that a driver got (also the slot
 
 The core of the test logs with the filter `ai_chatrooms=info,ai_chatrooms::bus_mcp=debug`: the bus module at the debug level (the refusal lines, each tool call with no arguments, the idle closes, the `GET` and the metadata requests of Codex), each other module at the info level. That is less than the other live tests log (`ai_chatrooms=debug`). Message bodies go to no line at the info level.
 
-**The plan.** 7 turn rows and 1 compaction step. Each new session has a first turn, and the first turn text of the product says "Do not call a bus tool now". So the bus calls need turns of their own, and the plan is over the cap of 5 of design section 11.2.
+**The plan.** 7 turn rows and 1 compaction step, cap 8. That is more than the "about 4 real turns" of the first text of design section 11.2. Each new session has a first turn, and the first turn text of the product says "Do not call a bus tool now". So the four sessions (two agents, the Claude Code moderator, and the Codex moderator after the Replace) spend 4 first turns with no bus call, and the bus calls need 3 turns of their own.
 
 | Step | What | Turn rows |
 | --- | --- | --- |
@@ -6323,7 +6325,7 @@ The core of the test logs with the filter `ai_chatrooms=info,ai_chatrooms::bus_m
 | `after-compact` | The human asks `impl` to call `members` (design step 4). This is also a new connection after the idle close | 1 |
 | `replace` | Replace of the moderator with a Codex moderator. Its first turn is a second thread on the app-server of `rev`, with the `GET` and the probe connection of `mcpServerStatus/list` | 1 |
 
-**The cap.** The meter reads the turn rows of each member (the moderators too, a compaction not) each 0.5 s, and stops the run at once over the cap. Before each step it checks that the plan of the step fits. The room turn budget is 3: the delivery turns of `calls` and `after-compact`. With no `AICHATROOMS_LIVE_IDENTITY_CAP`, the test starts no process and fails with a message: the plan is over the cap that the owner approved. The variable takes a value from 7 to 9. Set it only with the approval of the owner.
+**The cap.** The meter reads the turn rows of each member (the moderators too, a compaction not) each 0.5 s, and stops the run at once over the cap. Before each step it checks that the plan of the step fits. The room turn budget is 3: the delivery turns of `calls` and `after-compact`. With no `AICHATROOMS_LIVE_IDENTITY_CAP`, the test starts no process and fails with a message that names the variable. The variable takes a value from 7 to 9; the run of the release uses 8 (the plan and a margin of 1), under the standing approval of the owner for small live runs with a stated cap.
 
 **The command.**
 
@@ -6346,7 +6348,7 @@ AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_IDENTITY_CAP=8 \
 
 **What it writes.** `results.md` in `src-tauri/target/tmp/live/live_identity-<unix seconds>/` (or `AICHATROOMS_LIVE_OUT`), with three tables: the steps (step, CLI, connections, owner class, peak, refusals, turn rows), the bind slots, and the CLI processes (members, connections, owner classes, peak, time from the start to the first connection). It also writes the facts (the calls, the idle closes, the `GET` and the metadata requests of Codex, the turn rows), the approval requests, and if the poll saw the helper `codex-code-mode-host` (design section 14). The poll reads the command name of each descendant of a Codex app-server of the test with `ps`, and records only "seen" and the step. The core log is `core-l1_turns.log`, with the record filter and the scrub of the other live tests, and with `<session>` for each session ID. No file holds a home path, a user name, a host name, a session ID, a token or a bus URL.
 
-**What L1 does not cover, and L2 does.** L2 is one run of the default groups of `live_m5` (`allow`, `refuse`, `replace`, `export`) on the product bus with the check on. It adds: messages of agents to agents through the gate, decisions of real moderators of each CLI (tool calls of a moderator), more turns for each CLI process, and the Replace in the middle of a room with traffic. `live_m5` logs at `ai_chatrooms=debug` by default, so its core log holds each refusal line. It has no check of its own for them: a refusal after the seal fails one tool call of an agent, and the run can still pass. Check its core log for the two texts of criteria 1 and 2.
+**What L1 does not cover, and L2 does.** L2 is one run of the default groups of `live_m5` (`allow`, `refuse`, `replace`, `export`) on the product bus with the check on. It adds: messages of agents to agents through the gate, decisions of real moderators of each CLI (tool calls of a moderator), more turns for each CLI process, and the Replace in the middle of a room with traffic. At the end of each run, `live_m5` reads its core log and fails its end check (M1, and E1 of the group `control`) on each line of criteria 1 and 2, with the member, the reason, the class and the phase of each (`live_common/refusals.rs`, the same parse as L1). So no person has to search a log by hand.
 
 **Not tested by L1.**
 
