@@ -192,6 +192,12 @@ type DialogState =
       key: number | null;
       /** `worktree` is the wanted value. The dialog shows the value in use. */
       value: NewAgent;
+      /**
+       * The value at the open of the dialog. Done compares with it, not with
+       * the agent of the list: a new default that came while the dialog was
+       * open is no choice of the user (phone issue 1.3, review of PR #583).
+       */
+      opened: NewAgent;
       /** The user or a template set the worktree toggle. */
       worktreeChosen: boolean;
       showErrors: boolean;
@@ -451,10 +457,13 @@ export function Wizard(props: WizardProps): JSX.Element {
 
   function openAgent(item: AgentDraft | null, button: HTMLButtonElement | null): void {
     rowButton.current = button;
+    const value =
+      item?.agent ?? emptyAgent(defaultProvider(providers, draft.agents.length), defaults);
     setDialog({
       kind: "agent",
       key: item?.key ?? null,
-      value: item?.agent ?? emptyAgent(defaultProvider(providers, draft.agents.length), defaults),
+      value,
+      opened: value,
       worktreeChosen: item?.chosen.worktree ?? false,
       showErrors: item !== null && checked !== false,
     });
@@ -477,7 +486,13 @@ export function Wizard(props: WizardProps): JSX.Element {
     });
   }
 
-  /** Done or Add agent of the agent dialog: the value goes back to the draft. */
+  /**
+   * Done or Add agent of the agent dialog: the value goes back to the draft.
+   * A field that the user changed in the dialog (from the value at the open)
+   * is chosen. Each other field keeps its earlier state; a field that nobody
+   * chose takes the current default, also when the default changed while the
+   * dialog was open (docs/design-phone.md, section 11.2).
+   */
   async function submitAgent(): Promise<void> {
     if (dialog?.kind !== "agent") return;
     const taken = otherNames(draft, dialog.key);
@@ -485,11 +500,12 @@ export function Wizard(props: WizardProps): JSX.Element {
       setDialog({ ...dialog, showErrors: true });
       return;
     }
-    const { key, value, worktreeChosen } = dialog;
-    const chosenOf = (chosen: ChosenFields, before: NewAgent): ChosenFields => ({
-      ...chosenAfter(chosen, before, value),
+    const { key, value, opened, worktreeChosen } = dialog;
+    const chosenOf = (chosen: ChosenFields): ChosenFields => ({
+      ...chosenAfter(chosen, opened, value),
       worktree: worktreeChosen,
     });
+    const backToDraft = (item: AgentDraft): AgentDraft => withNewDefaults(item, defaults);
     const addedKey = key === null ? newKey() : null;
     // The eleventh agent disables "Add agent": the focus goes to the Edit
     // button of the new row, not to the disabled button.
@@ -498,28 +514,23 @@ export function Wizard(props: WizardProps): JSX.Element {
     }
     setDraft((current) => {
       if (addedKey !== null) {
-        const added: AgentDraft = {
+        const added = backToDraft({
           key: addedKey,
           agent: value,
-          chosen: chosenOf(NOTHING_CHOSEN, emptyAgentFor(current)),
-        };
+          chosen: chosenOf(NOTHING_CHOSEN),
+        });
         return { ...current, agents: [...current.agents, added] };
       }
       return {
         ...current,
         agents: current.agents.map((item) =>
           item.key === key
-            ? { ...item, agent: value, chosen: chosenOf(item.chosen, item.agent) }
+            ? backToDraft({ ...item, agent: value, chosen: chosenOf(item.chosen) })
             : item,
         ),
       };
     });
     closeDialog();
-  }
-
-  /** The new agent that the dialog started from, for the fields that the user chose. */
-  function emptyAgentFor(current: WizardDraft): NewAgent {
-    return emptyAgent(defaultProvider(providers, current.agents.length), defaults);
   }
 
   /**
