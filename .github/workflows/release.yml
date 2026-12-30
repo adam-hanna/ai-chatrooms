@@ -15,9 +15,10 @@ name: Release
 # runs the smoke test, and makes the update file of macOS. It builds the
 # Windows installer for x64, checks it, installs it and runs the smoke test of
 # Windows. It builds the Debian package and the AppImage for x64, checks them
-# and runs the smoke test of Linux on several distributions. It attests the
-# build provenance of the five files, and makes a DRAFT release with them and
-# SHA256SUMS. A person installs the draft, and then publishes it. The workflow
+# and runs the smoke test of Linux on several distributions, and makes the
+# source archive of the GPL and LGPL code in the AppImage (#619). It attests
+# the build provenance of the six files, and makes a DRAFT release with them
+# and SHA256SUMS. A person installs the draft, and then publishes it. The workflow
 # never publishes. Only a run from `develop`, `main` or a tag `v*` makes the
 # draft release, and only with `draft_release` on. A run from another ref, or
 # with `draft_release` off, builds, checks and attests only. The first job
@@ -52,7 +53,10 @@ name: Release
 #   code of the repository or of a dependency: the checks, the build, the
 #   smoke test. Each one uploads its release files as a workflow artifact of
 #   its own (`release-macos`, `release-windows`, `release-linux`), and gives
-#   the name and the SHA-256 of each file as job outputs.
+#   the name and the SHA-256 of each file as job outputs. The job `linux` puts
+#   the source archive of the AppImage into one more artifact,
+#   `release-linux-sources`: it is not an update file, so only `attest` and
+#   `release` download it, and latest.json does not name it.
 # - `sign` (no permission, the environment `release-signing`) runs no
 #   checkout, no npm and no cargo. It checks each value of another job against
 #   a strict pattern, checks the three update files against the outputs of the
@@ -74,7 +78,8 @@ name: Release
 #   build code. It downloads each artifact by its name into a folder of its
 #   own, checks the file names and compares the hash of each file with the
 #   output of the job that made it. Then it makes a signed build provenance
-#   attestation of the five files (issue #361), and of the `.sig` files and
+#   attestation of the six files (issue #361, the source archive from #619),
+#   and of the `.sig` files and
 #   `latest.json` of `sign` and `verify`. A user checks it with
 #   `gh attestation verify` (https://adam-hanna.github.io/ai-chatrooms/install#verify).
 # - `release` (contents: write) runs no checkout and no build code. It makes
@@ -694,6 +699,8 @@ jobs:
       deb_sha256: ${{ steps.files.outputs.deb_sha256 }}
       appimage_name: ${{ steps.files.outputs.appimage_name }}
       appimage_sha256: ${{ steps.files.outputs.appimage_sha256 }}
+      sources_name: ${{ steps.files.outputs.sources_name }}
+      sources_sha256: ${{ steps.files.outputs.sources_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -770,12 +777,19 @@ jobs:
         run: pnpm check:ci
 
       # The script checks the SHA-256 of each tool that makes the AppImage
-      # (scripts/release-linux.mjs).
+      # (scripts/release-linux.mjs). It also makes the source archive of the
+      # GPL and LGPL code in the AppImage (scripts/appimage-sources.mjs,
+      # #619): it downloads each source package from Launchpad and the pinned
+      # runtime sources from GitHub, each with a time limit and at most three
+      # tries, and checks the size and the SHA-256 of each file.
       - name: Build the release (Debian package and AppImage, no signature)
         run: pnpm release:linux
 
       # Names with no space, as for the DMG. The name and the SHA-256 of each
-      # file are outputs of this job.
+      # file are outputs of this job. The source archive (#619) goes into a
+      # folder and an artifact of its own: the update files and the jobs of
+      # the update key never get it. Its name is the one that the notices in
+      # the AppImage give (sourceArchiveName of scripts/appimage-notices.mjs).
       - name: Make the release files
         id: files
         shell: bash
@@ -786,38 +800,51 @@ jobs:
           shopt -s nullglob
           debs=("$base"/deb/*.deb)
           appimages=("$base"/appimage/*.AppImage)
-          if [ "${#debs[@]}" -ne 1 ] || [ "${#appimages[@]}" -ne 1 ]; then
-            echo "::error::Expected one .deb and one .AppImage in $base, found ${#debs[@]} and ${#appimages[@]}"
+          sources=("$base"/appimage-sources/*)
+          if [ "${#debs[@]}" -ne 1 ] || [ "${#appimages[@]}" -ne 1 ] || [ "${#sources[@]}" -ne 1 ]; then
+            echo "::error::Expected one .deb, one .AppImage and one source archive in $base, found ${#debs[@]}, ${#appimages[@]} and ${#sources[@]}"
             ls -l "$base"/* || true
             exit 1
           fi
-          mkdir -p release-files
+          mkdir -p release-files release-sources
           deb="AI-Chatrooms_${VERSION}_amd64.deb"
           appimage="AI-Chatrooms_${VERSION}_x86_64.AppImage"
+          source_archive="AI-Chatrooms_${VERSION}_AppImage-sources.tar"
+          if [ "${sources[0]}" != "$base/appimage-sources/$source_archive" ]; then
+            echo "::error::The source archive must have the name $source_archive"
+            exit 1
+          fi
           cp "${debs[0]}" "release-files/$deb"
           cp "${appimages[0]}" "release-files/$appimage"
+          cp "${sources[0]}" "release-sources/$source_archive"
           chmod 755 "release-files/$appimage"
           deb_sha256=$(sha256sum "release-files/$deb" | cut -d ' ' -f 1)
           appimage_sha256=$(sha256sum "release-files/$appimage" | cut -d ' ' -f 1)
-          printf '%s  %s\n' "$deb_sha256" "$deb" "$appimage_sha256" "$appimage"
+          sources_sha256=$(sha256sum "release-sources/$source_archive" | cut -d ' ' -f 1)
+          printf '%s  %s\n' "$deb_sha256" "$deb" "$appimage_sha256" "$appimage" \
+            "$sources_sha256" "$source_archive"
           {
             echo "deb_name=$deb"
             echo "deb_sha256=$deb_sha256"
             echo "appimage_name=$appimage"
             echo "appimage_sha256=$appimage_sha256"
+            echo "sources_name=$source_archive"
+            echo "sources_sha256=$sources_sha256"
           } >> "$GITHUB_OUTPUT"
 
       # The AppImage as a user starts it: with a mount (FUSE). A container has
       # no FUSE, so this part runs on the runner itself
-      # (scripts/release-smoke-linux.mjs).
+      # (scripts/release-smoke-linux.mjs). It also unpacks the source archive
+      # and checks it against the notices in the AppImage (#619).
       - name: Run the smoke test on the mounted AppImage
         timeout-minutes: 12
         shell: bash
         env:
           APPIMAGE: release-files/${{ steps.files.outputs.appimage_name }}
+          SOURCES: release-sources/${{ steps.files.outputs.sources_name }}
           VERSION: ${{ steps.version.outputs.version }}
           OUT: ${{ runner.temp }}/smoke-linux
-        run: node scripts/release-smoke-linux.mjs --version "$VERSION" --out "$OUT/appimage-mounted" --fuse "$APPIMAGE"
+        run: node scripts/release-smoke-linux.mjs --version "$VERSION" --out "$OUT/appimage-mounted" --fuse --sources "$SOURCES" "$APPIMAGE"
 
       # Install, start, crash, stop and remove the package, and start the
       # AppImage, each on new containers of several distributions. A container
@@ -851,6 +878,15 @@ jobs:
         with:
           name: release-linux
           path: release-files/
+          if-no-files-found: error
+          retention-days: 7
+
+      # Only the jobs attest and release download it (#619).
+      - name: Upload the source archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux-sources
+          path: release-sources/
           if-no-files-found: error
           retention-days: 7
 
@@ -1625,6 +1661,12 @@ jobs:
           name: release-linux
           path: linux
 
+      - name: Download the source archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-linux-sources
+          path: linux-sources
+
       # The `.sig` files and latest.json only of a run with `sign`, never of a
       # proof run.
       - name: Download the signatures
@@ -1662,6 +1704,8 @@ jobs:
           DEB_SHA256: ${{ needs.linux.outputs.deb_sha256 }}
           APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
           APPIMAGE_SHA256: ${{ needs.linux.outputs.appimage_sha256 }}
+          SOURCES_NAME: ${{ needs.linux.outputs.sources_name }}
+          SOURCES_SHA256: ${{ needs.linux.outputs.sources_sha256 }}
           SIGNED: ${{ needs.sign.result == 'success' }}
           MACOS_SIG_NAME: ${{ needs.sign.outputs.macos_sig_name }}
           MACOS_SIG_SHA256: ${{ needs.sign.outputs.macos_sig_sha256 }}
@@ -1720,14 +1764,17 @@ jobs:
           installer="AI-Chatrooms_${VERSION}_x64-setup.exe"
           deb="AI-Chatrooms_${VERSION}_amd64.deb"
           appimage="AI-Chatrooms_${VERSION}_x86_64.AppImage"
+          source_archive="AI-Chatrooms_${VERSION}_AppImage-sources.tar"
           check_folder macos "$dmg" "$update"
           check_folder windows "$installer"
           check_folder linux "$deb" "$appimage"
+          check_folder linux-sources "$source_archive"
           check macos "$DMG_NAME" "$DMG_SHA256" "$dmg"
           check macos "$UPDATE_NAME" "$UPDATE_SHA256" "$update"
           check windows "$INSTALLER_NAME" "$INSTALLER_SHA256" "$installer"
           check linux "$DEB_NAME" "$DEB_SHA256" "$deb"
           check linux "$APPIMAGE_NAME" "$APPIMAGE_SHA256" "$appimage"
+          check linux-sources "$SOURCES_NAME" "$SOURCES_SHA256" "$source_archive"
           if [ "$SIGNED" = true ]; then
             check_folder signatures "$update.sig" "$installer.sig" "$appimage.sig"
             check_folder latest latest.json
@@ -1737,8 +1784,10 @@ jobs:
             check latest latest.json "$LATEST_SHA256" latest.json
           fi
 
-      # The paths are the names that the check above compared.
-      - name: Attest the five files
+      # The paths are the names that the check above compared. The source
+      # archive (#619) is a release file like the others, so it has an
+      # attestation too.
+      - name: Attest the six files
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
@@ -1747,6 +1796,7 @@ jobs:
             windows/${{ needs.windows.outputs.installer_name }}
             linux/${{ needs.linux.outputs.deb_name }}
             linux/${{ needs.linux.outputs.appimage_name }}
+            linux-sources/${{ needs.linux.outputs.sources_name }}
 
       - name: Attest the signatures and latest.json
         if: needs.sign.result == 'success'
@@ -1824,6 +1874,12 @@ jobs:
           name: release-linux
           path: linux
 
+      - name: Download the source archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-linux-sources
+          path: linux-sources
+
       - name: Download the signatures
         if: needs.sign.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1856,6 +1912,8 @@ jobs:
           DEB_SHA256: ${{ needs.linux.outputs.deb_sha256 }}
           APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
           APPIMAGE_SHA256: ${{ needs.linux.outputs.appimage_sha256 }}
+          SOURCES_NAME: ${{ needs.linux.outputs.sources_name }}
+          SOURCES_SHA256: ${{ needs.linux.outputs.sources_sha256 }}
           SIGNED: ${{ needs.sign.result == 'success' }}
           MACOS_SIG_NAME: ${{ needs.sign.outputs.macos_sig_name }}
           MACOS_SIG_SHA256: ${{ needs.sign.outputs.macos_sig_sha256 }}
@@ -1914,14 +1972,17 @@ jobs:
           installer="AI-Chatrooms_${VERSION}_x64-setup.exe"
           deb="AI-Chatrooms_${VERSION}_amd64.deb"
           appimage="AI-Chatrooms_${VERSION}_x86_64.AppImage"
+          source_archive="AI-Chatrooms_${VERSION}_AppImage-sources.tar"
           check_folder macos "$dmg" "$update"
           check_folder windows "$installer"
           check_folder linux "$deb" "$appimage"
+          check_folder linux-sources "$source_archive"
           check macos "$DMG_NAME" "$DMG_SHA256" "$dmg"
           check macos "$UPDATE_NAME" "$UPDATE_SHA256" "$update"
           check windows "$INSTALLER_NAME" "$INSTALLER_SHA256" "$installer"
           check linux "$DEB_NAME" "$DEB_SHA256" "$deb"
           check linux "$APPIMAGE_NAME" "$APPIMAGE_SHA256" "$appimage"
+          check linux-sources "$SOURCES_NAME" "$SOURCES_SHA256" "$source_archive"
           if [ "$SIGNED" = true ]; then
             check_folder signatures "$update.sig" "$installer.sig" "$appimage.sig"
             check_folder latest latest.json
@@ -1932,8 +1993,9 @@ jobs:
           fi
 
       # SHA256SUMS from the outputs of the jobs: the DMG, the macOS update
-      # file, the installer, the Debian package, the AppImage, and in a run
-      # with `sign` the three `.sig` files and latest.json.
+      # file, the installer, the Debian package, the AppImage, the source
+      # archive of the AppImage, and in a run with `sign` the three `.sig`
+      # files and latest.json.
       - name: Make SHA256SUMS
         shell: bash
         env:
@@ -1947,6 +2009,8 @@ jobs:
           DEB_SHA256: ${{ needs.linux.outputs.deb_sha256 }}
           APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
           APPIMAGE_SHA256: ${{ needs.linux.outputs.appimage_sha256 }}
+          SOURCES_NAME: ${{ needs.linux.outputs.sources_name }}
+          SOURCES_SHA256: ${{ needs.linux.outputs.sources_sha256 }}
           SIGNED: ${{ needs.sign.result == 'success' }}
           MACOS_SIG_NAME: ${{ needs.sign.outputs.macos_sig_name }}
           MACOS_SIG_SHA256: ${{ needs.sign.outputs.macos_sig_sha256 }}
@@ -1961,9 +2025,10 @@ jobs:
             "$UPDATE_SHA256" "$UPDATE_NAME" \
             "$INSTALLER_SHA256" "$INSTALLER_NAME" \
             "$DEB_SHA256" "$DEB_NAME" \
-            "$APPIMAGE_SHA256" "$APPIMAGE_NAME" > SHA256SUMS
+            "$APPIMAGE_SHA256" "$APPIMAGE_NAME" \
+            "$SOURCES_SHA256" "$SOURCES_NAME" > SHA256SUMS
           cp macos/"$DMG_NAME" macos/"$UPDATE_NAME" windows/"$INSTALLER_NAME" \
-            linux/"$DEB_NAME" linux/"$APPIMAGE_NAME" .
+            linux/"$DEB_NAME" linux/"$APPIMAGE_NAME" linux-sources/"$SOURCES_NAME" .
           if [ "$SIGNED" = true ]; then
             printf '%s  %s\n' \
               "$MACOS_SIG_SHA256" "$MACOS_SIG_NAME" \
@@ -2013,6 +2078,7 @@ jobs:
           INSTALLER_NAME: ${{ needs.windows.outputs.installer_name }}
           DEB_NAME: ${{ needs.linux.outputs.deb_name }}
           APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
+          SOURCES_NAME: ${{ needs.linux.outputs.sources_name }}
           SIGNED: ${{ needs.sign.result == 'success' }}
           MACOS_SIG_NAME: ${{ needs.sign.outputs.macos_sig_name }}
           WINDOWS_SIG_NAME: ${{ needs.sign.outputs.windows_sig_name }}
@@ -2023,7 +2089,7 @@ jobs:
           else
             signature="an ad-hoc signature. The first start needs \"Open Anyway\" (https://adam-hanna.github.io/ai-chatrooms/install#first-start)"
           fi
-          assets=("$DMG_NAME" "$UPDATE_NAME" "$INSTALLER_NAME" "$DEB_NAME" "$APPIMAGE_NAME")
+          assets=("$DMG_NAME" "$UPDATE_NAME" "$INSTALLER_NAME" "$DEB_NAME" "$APPIMAGE_NAME" "$SOURCES_NAME")
           if [ "$SIGNED" = true ]; then
             assets+=("$MACOS_SIG_NAME" "$WINDOWS_SIG_NAME" "$LINUX_SIG_NAME" latest.json)
             update="**Update from the app:** an installed app with the updater finds this version after it is published as the latest release. The app installs an update only when it has a signature of the update key of this repository for a newer version: \`$UPDATE_NAME\` on macOS, the installer on Windows, the AppImage on Linux. The Debian package opens the release page."
@@ -2046,7 +2112,7 @@ jobs:
 
           **Windows (preview):** \`$INSTALLER_NAME\`, for Windows on x64. Preview, unsigned. The owner of this repository ran the app by hand on Windows with the real Claude Code and Codex CLIs. The automated tests on Windows use simulated CLIs, and no live test suite ran on Windows. Windows SmartScreen warns when you start the installer: click \"More info\", then \"Run anyway\". With Smart App Control on, Windows blocks the installer, and the preview cannot be installed. The installer installs the app for your user account only and needs no administrator rights. The app needs Git for Windows (https://adam-hanna.github.io/ai-chatrooms/install#windows).
 
-          **Linux (preview):** \`$DEB_NAME\` for Debian 12 or later and Ubuntu 22.04 or later, and \`$APPIMAGE_NAME\` for other distributions with glibc 2.35 or later, both for x64. Preview: built and tested with simulated CLIs only, on a virtual screen with no graphics card; not yet run with the real Claude Code and Codex CLIs on Linux, and not yet started by a person on a Linux desktop. The app needs git (https://adam-hanna.github.io/ai-chatrooms/install#linux).
+          **Linux (preview):** \`$DEB_NAME\` for Debian 12 or later and Ubuntu 22.04 or later, and \`$APPIMAGE_NAME\` for other distributions with glibc 2.35 or later, both for x64. Preview: built and tested with simulated CLIs only, on a virtual screen with no graphics card; not yet run with the real Claude Code and Codex CLIs on Linux, and not yet started by a person on a Linux desktop. The app needs git (https://adam-hanna.github.io/ai-chatrooms/install#linux). \`$SOURCES_NAME\` holds the source of the GPL and LGPL libraries in the AppImage (its THIRD-PARTY-NOTICES.txt names each one); it is not an installer.
 
           $update
 

@@ -2,7 +2,7 @@
   "about": [
     "The reviewed list of the files of other projects in the AppImage (scripts/appimage-notices.mjs, #607).",
     "packages: one entry for each Ubuntu package that gives a file to the AppDir. class: permissive, lgpl, library-not-gpl, gpl-library or needs-owner (CLASSES of scripts/appimage-notices.mjs), from a reading of its copyright file; reason: what the reading found; choice: the chosen licence of a licence with alternatives; note: a text for the notices. A package with no entry fails the run. A gpl-library or needs-owner entry fails the run until the owner sets ownerAccepted to true; decision names the decision of the owner (the owner decided on 2026-12-30 to keep the AppImage and meet the terms of each licence). copyrightSha256 (the SHA-256 of the copyright file after cleanText) and reviewedVersion are of the copyright file that a person read: another SHA-256 fails the run until a person reads the new file (the class and the decision belong to that text); a new version with the same SHA-256 is a warning.",
-    "tools: the files that the tools of the AppImage add, with the project, the pin of scripts/release-linux.mjs, the licence, the texts in scripts/notices/system-texts and the source of a part that is under a licence that asks for it. A tool with a sha256 must have it in the AppDir.",
+    "tools: the files that the tools of the AppImage add, with the project, the pin of scripts/release-linux.mjs, the licence, the texts in scripts/notices/system-texts and the source of a part that is under a licence that asks for it. A tool with a sha256 must have it in the AppDir. sourceArchive: the files of the source archive of the release for the LGPL part of the runtime (#619; scripts/appimage-sources.mjs), each with its URL and its SHA-256; the version of each one is the version that the runtime release uses (versionsFrom).",
     "buildFiles: the files that the build makes from the files of the packages (caches). They hold no code of their own.",
     "licenceTexts: the licence texts of /usr/share/common-licenses that the copyright files name, committed in scripts/notices/system-texts/common-licenses with their SHA-256. The run puts each named text at usr/share/common-licenses of the AppImage and in the notices; a name with no text fails the run. app: the repository of the app (the source of each release is the tag v<version>) and the issue tracker, where a user asks when a link of a source does not work.",
     "The readings are of proof runs 1 and 2 of the release workflow (runs 52828961919 and 52841488523, 30 December 2026), with the copyright files of the same versions from changelogs.ubuntu.com and the Ubuntu packages."
@@ -898,6 +898,20 @@
         "https://github.com/facebook/zstd/releases/tag/v1.5.6",
         "https://github.com/madler/zlib/releases/tag/v1.3.1",
         "https://github.com/microsoft/mimalloc/releases/tag/v2.1.7"
+      ],
+      "sourceArchive": [
+        {
+          "file": "fuse-3.15.0.tar.xz",
+          "url": "https://github.com/libfuse/libfuse/releases/download/fuse-3.15.0/fuse-3.15.0.tar.xz",
+          "sha256": "70589cfd5e1cff7ccd6ac91c86c01be340b227285c5e200baa284e401eea2ca0",
+          "part": "libfuse 3.15.0 (LGPL 2.1), the file and the SHA-256 of scripts/common/install-dependencies.sh of type2-runtime 20251108"
+        },
+        {
+          "file": "type2-runtime-20251108.tar.gz",
+          "url": "https://github.com/AppImage/type2-runtime/archive/refs/tags/20251108.tar.gz",
+          "sha256": "4c4f6df4647c9f01f871d7edd3716d8aeeffda9d22ffbebe3fccd95a6ab52c95",
+          "part": "type2-runtime 20251108 (MIT): the runtime, the libfuse patch patches/libfuse/mount.c.diff and the build scripts"
+        }
       ],
       "versionsFrom": "libfuse 3.15.0 from scripts/common/install-dependencies.sh of type2-runtime 20251108; zlib 1.3.1, zstd 1.5.6 and squashfuse 0.5.2 from the strings of the pinned runtime file; musl 1.2.5 and mimalloc 2.1.7 from the Alpine 3.21 packages of its Dockerfile"
     }

@@ -5,7 +5,8 @@
 // (scripts/release-smoke-linux-containers.mjs).
 //
 // Usage: `node scripts/release-smoke-linux.mjs --version <version> --out <folder>
-//   [--fuse] [--keep] [--on-this-machine] <path of the .deb or the .AppImage>`.
+//   [--fuse] [--sources <source archive>] [--keep] [--on-this-machine]
+//   <path of the .deb or the .AppImage>`.
 //
 // It needs Xvfb. For a .deb, it needs root and apt: it installs and removes
 // the package. The script thus runs only when `GITHUB_ACTIONS` or `CI` is
@@ -19,7 +20,12 @@
 // program does not list it). At the end it removes the package, and checks
 // that its files are gone. For an .AppImage, the image must hold the library
 // of the tray, and each library that it needs must be found, in the image or
-// in the system (docs/design-phone.md, section 13.1; phone issue 2.3). An .AppImage starts as it is: with `--fuse` through a
+// in the system (docs/design-phone.md, section 13.1; phone issue 2.3). With
+// `--sources`, the script also unpacks the source archive of the release, and
+// checks it against the notices in the image (#619, checkSourceArchive of
+// scripts/appimage-sources.mjs): one source package with a valid .dsc file
+// for each package of the classes gpl-library and lgpl, each file with its
+// SHA-256, and the pinned runtime sources. An .AppImage starts as it is: with `--fuse` through a
 // mount, as for a user, else unpacked in a temporary folder
 // (APPIMAGE_EXTRACT_AND_RUN=1), because a container has no FUSE.
 //
@@ -74,10 +80,15 @@ import {
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
-import { checkNoSystemNotices, checkSystemNotices } from "./appimage-notices.mjs";
+import {
+  checkNoSystemNotices,
+  checkSystemNotices,
+  copyleftSourcesOfNotices,
+} from "./appimage-notices.mjs";
+import { checkSourceArchive, unpackSourceArchive } from "./appimage-sources.mjs";
 import { checkNoticesFile, NOTICES_FILE } from "./third-party-notices.mjs";
 
 const INSTALL_LIMIT_MS = 300_000;
@@ -141,7 +152,7 @@ async function until(test, limitMs) {
 function usage(message) {
   console.error(`release-smoke-linux: ${message}`);
   console.error(
-    "usage: node scripts/release-smoke-linux.mjs --version <version> --out <folder> [--fuse] [--keep] [--on-this-machine] <.deb or .AppImage>",
+    "usage: node scripts/release-smoke-linux.mjs --version <version> --out <folder> [--fuse] [--sources <source archive>] [--keep] [--on-this-machine] <.deb or .AppImage>",
   );
   process.exit(2);
 }
@@ -152,7 +163,7 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === "--") {
       // pnpm can pass the separator on.
-    } else if (arg === "--version" || arg === "--out") {
+    } else if (arg === "--version" || arg === "--out" || arg === "--sources") {
       options[arg.slice(2)] = argv[i + 1];
       i += 1;
     } else if (arg === "--fuse") {
@@ -174,6 +185,14 @@ function parseArgs(argv) {
   }
   if (!/\.(deb|AppImage)$/.test(options.file) || !existsSync(options.file)) {
     usage(`no .deb or .AppImage at ${options.file}`);
+  }
+  if (
+    options.sources !== undefined &&
+    (!options.file.endsWith(".AppImage") ||
+      !options.sources.endsWith(".tar") ||
+      !existsSync(options.sources))
+  ) {
+    usage("--sources needs an .AppImage and the .tar file of its source archive");
   }
   return options;
 }
@@ -740,6 +759,28 @@ async function start(context, options, probe) {
       );
     if (noticesError !== undefined) {
       fail(noticesError);
+    }
+    // The source archive of the release (#619), one time.
+    if (options.sources !== undefined && probe) {
+      const text = readFileSync(notices, "utf8");
+      const unpacked = join(work, "sources");
+      const sourcesError =
+        unpackSourceArchive(options.sources, unpacked) ??
+        checkSourceArchive({
+          noticesText: text,
+          folder: unpacked,
+          archiveName: basename(options.sources),
+          data: JSON.parse(readFileSync(join(root, "scripts", "notices", "system.json"), "utf8")),
+        });
+      if (sourcesError !== undefined) {
+        fail(`the source archive ${basename(options.sources)}: ${sourcesError}`);
+      }
+      rmSync(unpacked, { recursive: true, force: true });
+      const copyleft = copyleftSourcesOfNotices(text).packages;
+      const folders = new Set(copyleft.map((entry) => entry.folder));
+      say(
+        `the source archive ${basename(options.sources)} holds the source of each of the ${copyleft.length} packages of the classes gpl-library and lgpl (${folders.size} source packages) and the runtime sources; each file has the SHA-256 that its .dsc file or its pin gives`,
+      );
     }
     // The library of the tray comes with the image: a system with GTK 3 often
     // lacks it. Each library that it needs is in the image or in the system,
