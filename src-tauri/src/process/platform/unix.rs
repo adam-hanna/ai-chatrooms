@@ -1740,6 +1740,49 @@ pub fn git_stub_without_tools(stderr: &str) -> bool {
     false
 }
 
+// The tray of remote access (`docs/design-phone.md`, section 13.1; phone
+// issue 2.3).
+
+/// The libraries that the tray of Tauri loads on Linux, in its order
+/// (`libappindicator-sys` 0.10 with its default feature `backcompat`).
+#[cfg(target_os = "linux")]
+pub const TRAY_LIBRARIES: [&str; 4] = [
+    "libayatana-appindicator3.so.1",
+    "libappindicator3.so.1",
+    "libayatana-appindicator3.so",
+    "libappindicator3.so",
+];
+
+/// Tells if the tray can load its library. On Linux the tray of Tauri
+/// loads `libayatana-appindicator3` at run time and panics when no library
+/// of [`TRAY_LIBRARIES`] loads, so the app asks first, with the same search
+/// of the dynamic loader. The first library that loads stays loaded, as the
+/// tray then needs it. The answer of the first call holds for the run.
+#[cfg(target_os = "linux")]
+pub fn tray_library_loads() -> bool {
+    static LOADS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LOADS.get_or_init(|| TRAY_LIBRARIES.iter().any(|name| library_loads(name)))
+}
+
+/// `dlopen` of `name`. The handle stays open.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn library_loads(name: &str) -> bool {
+    let Ok(name) = std::ffi::CString::new(name) else {
+        return false;
+    };
+    // SAFETY: `name` is a valid C string for the call. The handle is not
+    // closed, so the library and each type it registered stay valid.
+    let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+    !handle.is_null()
+}
+
+/// Tells if the tray can load its library. macOS has its tray in the OS.
+#[cfg(target_os = "macos")]
+pub fn tray_library_loads() -> bool {
+    true
+}
+
 // File and byte helpers of `cli_env` (issue #58): the bytes of an `OsString`,
 // the check that a file is executable, and helpers of its tests. The block
 // of issue #68 below has the descriptor code of the watchdog pipe.

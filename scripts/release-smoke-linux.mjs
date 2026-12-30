@@ -14,8 +14,12 @@
 //
 // For a .deb, the script first checks the fields and the files of the
 // package, installs it with `apt-get install`, and checks that each library
-// of the program is found. At the end it removes the package, and checks that
-// its files are gone. An .AppImage starts as it is: with `--fuse` through a
+// of the program is found, and that the dynamic loader finds the library of
+// the tray (TRAY_LIBRARY; the app loads it at run time, so `ldd` of the
+// program does not list it). At the end it removes the package, and checks
+// that its files are gone. For an .AppImage, the image must hold the library
+// of the tray, and each library that it needs must be found, in the image or
+// in the system (docs/design-phone.md, section 13.1; phone issue 2.3). An .AppImage starts as it is: with `--fuse` through a
 // mount, as for a user, else unpacked in a temporary folder
 // (APPIMAGE_EXTRACT_AND_RUN=1), because a container has no FUSE.
 //
@@ -77,6 +81,12 @@ import { checkNoticesFile, NOTICES_FILE } from "./third-party-notices.mjs";
 
 const INSTALL_LIMIT_MS = 300_000;
 const READY_LIMIT_MS = 90_000;
+// The library of the tray of remote access, and the package of the
+// distribution that has it (docs/design-phone.md, section 13.1). The app
+// loads it at run time, only when remote access is on: the starts of this
+// test have remote access off, so they show no tray.
+const TRAY_LIBRARY = "libayatana-appindicator3.so.1";
+const TRAY_PACKAGE = "libayatana-appindicator3-1";
 const RECORD_LIMIT_MS = 30_000;
 const DRAW_LIMIT_MS = 60_000;
 const STOP_LIMIT_MS = 30_000;
@@ -425,7 +435,7 @@ function checkPackage(file, version) {
     }
   }
   const depends = field("Depends").split(/,\s*/);
-  for (const name of ["libwebkit2gtk-4.1-0", "libgtk-3-0", "libc6 (>= 2.35)"]) {
+  for (const name of ["libwebkit2gtk-4.1-0", "libgtk-3-0", TRAY_PACKAGE, "libc6 (>= 2.35)"]) {
     if (!depends.includes(name)) {
       fail(`the package does not depend on ${name}: ${depends.join(", ")}`);
     }
@@ -462,6 +472,7 @@ function install(file) {
   if (missing.length > 0) {
     fail(`the dependencies of the package lack a library: ${missing.join("; ")}`);
   }
+  checkTrayLibrary();
 
   const desktops = files.filter((path) => path.endsWith(".desktop"));
   if (desktops.length !== 1 || !desktops[0].startsWith("/usr/share/applications/")) {
@@ -487,6 +498,39 @@ function install(file) {
   }
   say(`installed ${program}, "${desktops[0]}" and ${icons.length} icons; no library is missing`);
   return { program, files };
+}
+
+// The dynamic loader of the system finds the library of the tray, and each
+// library that it needs. The .deb runs as root, so `ldconfig` is on the path
+// of root; the second name is for a path with no /sbin.
+function checkTrayLibrary() {
+  const result = ["ldconfig", "/sbin/ldconfig"]
+    .map((command) => spawnSync(command, ["-p"], { encoding: "utf8" }))
+    .find((one) => !one.error && one.status === 0);
+  const line = result?.stdout
+    .split("\n")
+    .find((entry) => entry.trim().startsWith(`${TRAY_LIBRARY} `) && entry.includes("x86-64"));
+  const path = line?.split("=>")[1]?.trim();
+  if (!path) {
+    fail(`the dynamic loader does not find ${TRAY_LIBRARY}: the tray of remote access needs it`);
+  }
+  checkLibrariesOf(path, {});
+  say(`the tray library is ${path}; each library that it needs is found`);
+}
+
+// `ldd` of a library finds each library that it needs, with `env`.
+function checkLibrariesOf(path, env) {
+  const result = spawnSync("ldd", [path], {
+    encoding: "utf8",
+    env: { PATH: process.env.PATH, ...env },
+  });
+  if (result.error || result.status !== 0) {
+    fail(`ldd ${path} failed (${result.error?.message ?? `status ${result.status}`})`);
+  }
+  const missing = result.stdout.split("\n").filter((line) => line.includes("not found"));
+  if (missing.length > 0) {
+    fail(`${path} lacks a library: ${missing.join("; ")}`);
+  }
 }
 
 function readdirable(path) {
@@ -689,6 +733,15 @@ async function start(context, options, probe) {
     if (noticesError !== undefined) {
       fail(noticesError);
     }
+    // The library of the tray comes with the image: a system with GTK 3 often
+    // lacks it. Each library that it needs is in the image or in the system,
+    // with the library path of the image.
+    const tray = join(run.image, "usr", "lib", TRAY_LIBRARY);
+    if (!existsSync(tray)) {
+      fail(`the AppImage does not hold ${TRAY_LIBRARY}: the tray of remote access needs it`);
+    }
+    checkLibrariesOf(tray, { LD_LIBRARY_PATH: inside.LD_LIBRARY_PATH });
+    say(`the image holds ${TRAY_LIBRARY}; each library that it needs is found`);
     say(`the image is ${options.fuse ? "mounted" : "unpacked"} at ${run.image}`);
   }
   run.watchdog = tree.find(

@@ -14,8 +14,18 @@
 //    `tauri build --bundles deb,appimage` for x64 with the overlay that puts
 //    the file in the resources of both packages.
 // 3. Removes the libraries in PRUNE from the AppDir that Tauri leaves next to
-//    the AppImage, and packs the AppImage again with the checked tool and the
-//    checked runtime.
+//    the AppImage, checks that the AppDir holds the library of the tray
+//    (TRAY_LIBRARY), and packs the AppImage again with the checked tool and
+//    the checked runtime.
+//
+// The tray of remote access (docs/design-phone.md, section 13.1; phone issue
+// 2.3) loads `libayatana-appindicator3` at run time. Because the app crate
+// has the Tauri feature `tray-icon`, `tauri build` finds the library with
+// pkg-config (the package libayatana-appindicator3-dev of the build machine),
+// adds `libayatana-appindicator3-1` to the dependencies of the Debian package,
+// and copies the library into the AppDir; linuxdeploy then copies the
+// libraries that it needs. The smoke test checks both packages
+// (scripts/release-smoke-linux.mjs).
 //
 // Why step 3 (a lesson of the earlier app of the owner, vibe-code #331):
 // linuxdeploy copies each library of the program that is not on the exclude
@@ -56,6 +66,9 @@ const DOWNLOAD_TRIES = 3;
 
 // The libraries that must agree with the graphics driver of the system.
 const PRUNE = ["libwayland-client.so", "libwayland-cursor.so", "libwayland-egl.so"];
+
+// The library of the tray that the AppImage must hold (see the header).
+const TRAY_LIBRARY = "libayatana-appindicator3.so.1";
 
 // `path` is in the tool cache. The first four are the paths of Tauri
 // (tauri-cli 2.13.0).
@@ -233,6 +246,12 @@ async function main() {
     rmSync(join(libraries, name));
   }
   console.log(`release-linux: removed ${pruned.join(", ")}`);
+  // With no library of the tray, the tray of remote access is not made on a
+  // system that lacks it, and a close only minimizes the window.
+  if (!existsSync(join(libraries, TRAY_LIBRARY))) {
+    fail(`${libraries} has no ${TRAY_LIBRARY}: the tray of remote access needs it`);
+  }
+  console.log(`release-linux: the AppDir holds ${TRAY_LIBRARY}`);
 
   const packed = `${appImage}.new`;
   run(
