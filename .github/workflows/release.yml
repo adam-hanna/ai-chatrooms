@@ -1058,15 +1058,23 @@ jobs:
             # The CLI gets only the two key variables, through the environment
             # only: the subshell removes each other exported variable and each
             # function, then becomes the CLI. An unset that fails stops the
-            # step.
+            # step. The names come first: when compgen fails or is not there,
+            # the step stops, and the CLI never starts with the whole
+            # environment. An entry whose name is not a shell name would stay,
+            # but nothing in this job can set one (rule 6; the env: of the
+            # workflow has only CARGO_TERM_COLOR).
             (
-              for name in $(compgen -e); do
+              if ! names=$(compgen -e) || [ -z "$names" ] ||
+                ! functions=$(compgen -A function); then
+                fail "The step cannot list the variables and the functions of the shell. The Tauri CLI did not start."
+              fi
+              for name in $names; do
                 case "$name" in
                   TAURI_SIGNING_PRIVATE_KEY | TAURI_SIGNING_PRIVATE_KEY_PASSWORD) ;;
                   *) unset "$name" ;;
                 esac
               done
-              for name in $(compgen -A function); do
+              for name in $functions; do
                 unset -f "$name"
               done
               exec "$tool" signer sign --app-version "$version" "$file" > /dev/null
@@ -1330,15 +1338,23 @@ jobs:
             # The CLI gets only the two key variables, through the environment
             # only: the subshell removes each other exported variable and each
             # function, then becomes the CLI. An unset that fails stops the
-            # step.
+            # step. The names come first: when compgen fails or is not there,
+            # the step stops, and the CLI never starts with the whole
+            # environment. An entry whose name is not a shell name would stay,
+            # but nothing in this job can set one (rule 6; the env: of the
+            # workflow has only CARGO_TERM_COLOR).
             (
-              for name in $(compgen -e); do
+              if ! names=$(compgen -e) || [ -z "$names" ] ||
+                ! functions=$(compgen -A function); then
+                fail "The step cannot list the variables and the functions of the shell. The Tauri CLI did not start."
+              fi
+              for name in $names; do
                 case "$name" in
                   TAURI_SIGNING_PRIVATE_KEY | TAURI_SIGNING_PRIVATE_KEY_PASSWORD) ;;
                   *) unset "$name" ;;
                 esac
               done
-              for name in $(compgen -A function); do
+              for name in $functions; do
                 unset -f "$name"
               done
               exec "$tool" signer sign --app-version "$version" "$file" > /dev/null

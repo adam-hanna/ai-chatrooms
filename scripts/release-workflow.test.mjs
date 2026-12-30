@@ -6,7 +6,8 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: the tests read the GitHub expressions (`${{ }}`) of the workflow as text.
 
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
@@ -199,13 +200,17 @@ describe("the job sign", () => {
     expect(lines).toContain('version="$VERSION"');
     const subshell = [
       "(",
-      "for name in $(compgen -e); do",
+      'if ! names=$(compgen -e) || [ -z "$names" ] ||',
+      "! functions=$(compgen -A function); then",
+      'fail "The step cannot list the variables and the functions of the shell. The Tauri CLI did not start."',
+      "fi",
+      "for name in $names; do",
       'case "$name" in',
       "TAURI_SIGNING_PRIVATE_KEY | TAURI_SIGNING_PRIVATE_KEY_PASSWORD) ;;",
       '*) unset "$name" ;;',
       "esac",
       "done",
-      "for name in $(compgen -A function); do",
+      "for name in $functions; do",
       'unset -f "$name"',
       "done",
       'exec "$tool" signer sign --app-version "$version" "$file" > /dev/null',
@@ -238,38 +243,48 @@ describe("the job sign", () => {
   });
 
   // The subshell of the key step with /usr/bin/env in place of the CLI: only
-  // the two key variables reach the program.
+  // the two key variables reach the program. Two exported functions test the
+  // loop that removes the functions. With no compgen, the step stops before
+  // the program.
+  const runSubshell = (prefix) => {
+    const script = keyScript();
+    const start = script.search(/^ *\($/m);
+    const end = script.indexOf("\n", script.search(/^ *\)$/m));
+    expect(start).toBeGreaterThan(-1);
+    const subshell = script
+      .slice(start, end)
+      .replace(
+        'exec "$tool" signer sign --app-version "$version" "$file" > /dev/null',
+        'exec "$tool"',
+      );
+    expect(subshell).toContain('exec "$tool"\n');
+    const shell = [
+      prefix,
+      'fail() { echo "::error::$1"; exit 1; }',
+      "helper() { :; }",
+      "export -f fail helper",
+      "tool=/usr/bin/env",
+      subshell,
+    ].join("\n");
+    return spawnSync("bash", ["-e", "-c", shell], {
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH,
+        OTHER: "x",
+        TAURI_SIGNING_PRIVATE_KEY: "k",
+        TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "p",
+      },
+    });
+  };
+
   test.runIf(process.platform !== "win32")(
     "the subshell gives the program only the key variables",
     () => {
-      const script = keyScript();
-      const start = script.search(/^ *\($/m);
-      const end = script.indexOf("\n", script.search(/^ *\)$/m));
-      expect(start).toBeGreaterThan(-1);
-      const subshell = script
-        .slice(start, end)
-        .replace(
-          'exec "$tool" signer sign --app-version "$version" "$file" > /dev/null',
-          'exec "$tool"',
-        );
-      expect(subshell).toContain('exec "$tool"\n');
-      const result = spawnSync(
-        "bash",
-        ["-e", "-c", `helper() { :; }\ntool=/usr/bin/env\n${subshell}`],
-        {
-          encoding: "utf8",
-          env: {
-            PATH: process.env.PATH,
-            OTHER: "x",
-            TAURI_SIGNING_PRIVATE_KEY: "k",
-            TAURI_SIGNING_PRIVATE_KEY_PASSWORD: "p",
-          },
-        },
-      );
+      const result = runSubshell("");
       expect(result.status, result.stderr).toBe(0);
       const names = result.stdout
         .split("\n")
-        .filter((line) => line !== "")
+        .filter((line) => /^[A-Za-z_][A-Za-z0-9_%]*=/.test(line))
         .map((line) => line.split("=")[0])
         // Set by bash itself for each program (bash 3.2 of macOS).
         .filter((name) => name !== "SHLVL" && name !== "_");
@@ -277,6 +292,23 @@ describe("the job sign", () => {
         "TAURI_SIGNING_PRIVATE_KEY",
         "TAURI_SIGNING_PRIVATE_KEY_PASSWORD",
       ]);
+      expect(result.stdout).not.toMatch(/BASH_FUNC|helper|OTHER/);
+    },
+  );
+
+  test.runIf(process.platform !== "win32")(
+    "the subshell stops before the program when compgen is not there",
+    () => {
+      // The exported functions reach the program when the function loop
+      // does nothing: this checks the test itself.
+      const control = runSubshell("unset() { :; }");
+      expect(control.stdout).toMatch(/BASH_FUNC_helper/);
+      const result = runSubshell("enable -n compgen");
+      expect(result.status).not.toBe(0);
+      expect(result.stdout).toContain(
+        "::error::The step cannot list the variables and the functions of the shell. The Tauri CLI did not start.",
+      );
+      expect(result.stdout).not.toMatch(/TAURI_SIGNING_PRIVATE_KEY=|OTHER=/);
     },
   );
 
@@ -438,13 +470,39 @@ describe("the whole workflow", () => {
   // builds pass. A job with no status function in its condition (`sign`,
   // `sign_proof`) runs only when each job of its `needs` passed, as in GitHub.
   const ORDER = ["sign", "sign_proof", "verify", "attest", "release"];
+  // The output `sign` of the job `version`: the script of its step "Check the
+  // updater configuration", run with a stand-in for the configuration check.
+  const updaterStep = stepsOf(job("version")).find(
+    (step) => nameOf(step) === "Check the updater configuration",
+  );
+  function versionSign({ ref, draft, proof, configured }) {
+    const folder = mkdtempSync(join(tmpdir(), "release-workflow-"));
+    try {
+      const output = join(folder, "output");
+      const stand = `node() { echo ${configured ? "configured" : "absent"}; }`;
+      const result = spawnSync("bash", ["-e", "-c", `${stand}\n${runScripts(updaterStep)[0]}`], {
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          GITHUB_OUTPUT: output,
+          REF_TYPE: ref.startsWith("refs/tags/") ? "tag" : "branch",
+          VERSION: "0.2.0",
+          DRAFT_RELEASE: String(draft),
+          SIGNING_PROOF: String(proof),
+        },
+      });
+      expect(result.status, result.stderr).toBe(0);
+      return /^sign=(.*)$/m.exec(readFileSync(output, "utf8"))?.[1];
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  }
   function simulate({ ref, draft, proof, configured = false, fail = [] }) {
     const run = {
       ref,
       inputs: { draft_release: draft, signing_proof: proof },
       result: { version: "success", macos: "success", windows: "success", linux: "success" },
-      // The rule of the step "Check the updater configuration" of `version`.
-      outputs: { version: { sign: String(ref.startsWith("refs/tags/") && configured && draft) } },
+      outputs: { version: { sign: versionSign({ ref, draft, proof, configured }) } },
     };
     for (const name of ORDER) {
       const lines = job(name);
@@ -465,7 +523,10 @@ describe("the whole workflow", () => {
   const develop = "refs/heads/develop";
   const branch = "refs/heads/feature";
   const tag = "refs/tags/v0.2.0";
-  test.each([
+  // The step runs in bash: not on Windows, where the bash of the path can be
+  // the stub of WSL.
+  const onBash = test.skipIf(process.platform === "win32");
+  onBash.each([
     ["a draft from develop", { ref: develop, draft: true }, ["attest", "release"]],
     ["develop with draft off", { ref: develop, draft: false }, ["attest"]],
     ["another branch with draft on", { ref: branch, draft: true }, ["attest"]],
@@ -500,7 +561,7 @@ describe("the whole workflow", () => {
     expect(simulate({ proof: false, ...run })).toEqual(expected);
   });
 
-  test("a failure of a signing job or of verify stops attest and release", () => {
+  onBash("a failure of a signing job or of verify stops attest and release", () => {
     const signed = { ref: tag, draft: true, proof: false, configured: true };
     expect(simulate({ ...signed, fail: ["sign"] })).toEqual([]);
     expect(simulate({ ...signed, fail: ["verify"] })).toEqual(["sign"]);
