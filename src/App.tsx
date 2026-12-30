@@ -25,7 +25,7 @@ import { RoomDeletedNotice } from "./features/roomSettings/RoomDeletedNotice";
 import { SettingsPage, type SettingsPageProps } from "./features/settings/SettingsPage";
 import { Sidebar } from "./features/sidebar/Sidebar";
 import { type UpdateApi, updateApi } from "./features/update/api";
-import { currentFacts } from "./features/update/facts";
+import { currentFacts, useRemoteOn } from "./features/update/facts";
 import { UpdateDialog } from "./features/update/UpdateDialog";
 import {
   UpdateCover,
@@ -67,7 +67,12 @@ export function App(props: {
   const update = platform.canRun(COMMANDS.getUpdateStatus) ? (state.update ?? null) : null;
   const updateCalls = props.updateApi ?? updateApi;
   const updateDialog = useUpdateDialog(update);
-  const updateFacts = useMemo(() => currentFacts(update, appName ?? ""), [update, appName]);
+  // The state of remote access for the dialog "Update" (design-updater 7.6).
+  const remoteOn = useRemoteOn(platform.canRun(COMMANDS.getRemoteAccess));
+  const updateFacts = useMemo(
+    () => currentFacts(update, appName ?? "", remoteOn),
+    [update, appName, remoteOn],
+  );
   const roomId = state.activeRoomId;
   const calls = useMemo(
     () => (roomId === null ? null : roomCalls(actions, roomId)),
