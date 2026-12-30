@@ -2400,3 +2400,2251 @@ mod fake_processes {
         drop(fake);
     }
 }
+
+// ---------------------------------------------------------------------------
+// L1 (issue #565): the tool calls of real turns, with the real check
+// ---------------------------------------------------------------------------
+
+/// L1 of design section 11.2 (issue #565): the real core with the real
+/// drivers, one Claude agent and one Codex agent on Edit in worktree, and a
+/// real moderator of each CLI (Claude Code first, then Codex after a
+/// Replace). The bus runs the real peer check: the lookup of the OS, through
+/// [`l1::Recorder`], which records each answer and changes none. The test
+/// counts each turn row of each member in its cap (the moderator too).
+///
+/// The steps and the planned turn rows ([`l1::STEPS`]):
+///
+/// | Step | What | Turn rows |
+/// | --- | --- | --- |
+/// | `start` | The create. The first turn of `impl`, `rev` and the Claude moderator (the product asks for "ready" and no bus tool) | 3 |
+/// | `calls` | The human asks `impl` to call `members` and then to start one subagent that calls `members` (L1 steps 1 and 2), and asks `rev` to call `members` (L1 step 3) | 2 |
+/// | `idle` | No turn for [`IDLE_LIMIT`] and 5 s: the bus closes each idle connection | 0 |
+/// | `compact` | A compaction of `impl` (1 compaction step, no turn row) | 0 |
+/// | `after-compact` | The human asks `impl` to call `members` (L1 step 4; also a new connection after the idle close) | 1 |
+/// | `replace` | Replace with a Codex moderator: its first turn, a second thread on the app-server of `rev` | 1 |
+///
+/// The plan is 7 turn rows and 1 compaction step. Each new session has a
+/// first turn, and the first turn text of the product says "Do not call a
+/// bus tool now", so the bus calls need turns of their own. The cap that
+/// the owner approved for L1 (5) is below the plan: the run needs
+/// `AICHATROOMS_LIVE_IDENTITY_CAP` (from the plan to [`l1::HARD_CAP`]), set
+/// only with the approval of the owner.
+///
+/// ```sh
+/// AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_IDENTITY_CAP=8 pnpm --dir <worktree> test:rust --test live_identity l1_turns -- --nocapture --test-threads=1
+/// ```
+mod l1 {
+    use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+    use std::ffi::OsString;
+    use std::net::SocketAddrV4;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use ai_chatrooms::bus_mcp::PeerLookup;
+    use ai_chatrooms::bus_mcp::server::{IDLE_LIMIT, MAX_PEER_PENDING};
+    use ai_chatrooms::cli_env::AgentEnv;
+    use ai_chatrooms::commands::{
+        answer_approval_with, compact_member_with, create_room_with, list_approvals_with,
+        list_models_with, post_message_with, read_room_events_with, set_moderator_with,
+    };
+    use ai_chatrooms::drivers::{
+        AgentDriver, BusUrl, Capabilities, CredentialState, Decision, DriverContext, DriverFactory,
+        DriverResult, LaunchConfig, ModelList, PeerState, ProviderDescriptor, SessionSummary,
+        TurnInput, claude, codex,
+    };
+    use ai_chatrooms::events::EventSink;
+    use ai_chatrooms::model::{
+        ApprovalAnswer, ApprovalState, ContextTrigger, Effort, MemberId, MessageDraft,
+        ModeratorSettings, NewAgent, NewModerator, NewRoom, PermissionId, PermissionPreset,
+        ProviderId, ProviderInstall, RoomEventKind, RoomId, RoomSettings, SessionId, TurnId,
+        TurnState, TurnTrigger,
+    };
+    use ai_chatrooms::process::platform::{self, IdentityCheck};
+    use ai_chatrooms::process::{ProcessFacts, ProcessIdentity, ProcessManager, ProcessSpawner};
+    use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig};
+    use ai_chatrooms::store::TurnRow;
+    use async_trait::async_trait;
+
+    use super::live_common::filter::{all_leaks, filter_text};
+    use super::live_common::record::{
+        Scrubber, one_at_a_time, out_dir, result, result_block, result_heading,
+    };
+    use super::live_common::{
+        STATE_FILES, SettingsFiles, Sink, live, model_var, provider_options, wait_gone,
+    };
+    use super::{PROMPT_SUBAGENT, SUBAGENT_TOOLS};
+
+    const CLAUDE: &str = claude::factory::PROVIDER_ID;
+    const CODEX: &str = codex::factory::PROVIDER_ID;
+
+    /// The names of the members.
+    const IMPL: &str = "impl";
+    const REV: &str = "rev";
+    const MODERATOR: &str = "moderator";
+
+    /// The variable of the cap of a run (an approval of the owner).
+    pub(super) const CAP_VAR: &str = "AICHATROOMS_LIVE_IDENTITY_CAP";
+
+    /// The cap of L1 that the owner approved (design section 11.2).
+    pub(super) const OWNER_CAP: usize = 5;
+
+    /// The turn rows over the plan that a run can spend.
+    pub(super) const MARGIN: usize = 1;
+
+    /// The highest cap that the variable can set.
+    pub(super) const HARD_CAP: usize = 9;
+
+    /// The steps: the name and the planned turn rows.
+    pub(super) const STEPS: &[(&str, usize)] = &[
+        ("start", 3),
+        ("calls", 2),
+        ("idle", 0),
+        ("compact", 0),
+        ("after-compact", 1),
+        ("replace", 1),
+    ];
+
+    /// The delivery turns of the plan: the turns that the room turn budget
+    /// of the hub counts (`calls` and `after-compact`). The first turns of
+    /// the sessions are not delivery turns.
+    const DELIVERY_TURNS: u32 = 3;
+
+    /// The planned turn rows.
+    pub(super) fn plan() -> usize {
+        STEPS.iter().map(|(_, turns)| turns).sum()
+    }
+
+    fn step_plan(name: &str) -> usize {
+        STEPS
+            .iter()
+            .find(|(step, _)| *step == name)
+            .map_or(0, |(_, turns)| *turns)
+    }
+
+    /// The cap of the run from [`CAP_VAR`] (`value` is its value). It starts
+    /// no process. With no variable the run stops: the plan is over the cap
+    /// that the owner approved.
+    pub(super) fn cap_of(value: Option<OsString>) -> Result<usize, String> {
+        let Some(value) = value.filter(|value| !value.is_empty()) else {
+            return Err(format!(
+                "L1 plans {} turn rows and 1 compaction step, over the cap of {OWNER_CAP} that \
+                 the owner approved for L1. Run it only with the approval of the owner, with \
+                 {CAP_VAR}={} (from {} to {HARD_CAP})",
+                plan(),
+                plan() + MARGIN,
+                plan()
+            ));
+        };
+        let cap: usize = value
+            .to_str()
+            .and_then(|text| text.trim().parse().ok())
+            .ok_or_else(|| format!("{CAP_VAR} is not a number"))?;
+        if cap < plan() || cap > HARD_CAP {
+            return Err(format!("{CAP_VAR}={cap} is not in {}..={HARD_CAP}", plan()));
+        }
+        Ok(cap)
+    }
+
+    // -----------------------------------------------------------------------
+    // The recorder of the peer check
+    // -----------------------------------------------------------------------
+
+    /// The reads of the OS that the recorder uses. Tests give a fake.
+    pub(super) trait Os: Send + Sync {
+        /// The lookup of the product (`platform::loopback_connection_owner`).
+        fn owner(
+            &self,
+            candidates: &[ProcessIdentity],
+            client: SocketAddrV4,
+            server: SocketAddrV4,
+        ) -> std::io::Result<Option<ProcessIdentity>>;
+        /// The facts of one live process.
+        fn facts(&self, pid: u32) -> Option<ProcessFacts>;
+        /// The time now in the clock of the start times of the OS, in
+        /// microseconds. `None` when the clocks differ.
+        fn now_us(&self) -> Option<i64>;
+    }
+
+    /// The OS of the machine.
+    pub(super) struct RealOs;
+
+    impl Os for RealOs {
+        fn owner(
+            &self,
+            candidates: &[ProcessIdentity],
+            client: SocketAddrV4,
+            server: SocketAddrV4,
+        ) -> std::io::Result<Option<ProcessIdentity>> {
+            platform::loopback_connection_owner(candidates, client, server)
+        }
+
+        fn facts(&self, pid: u32) -> Option<ProcessFacts> {
+            platform::facts(pid)
+        }
+
+        fn now_us(&self) -> Option<i64> {
+            // On macOS the start time of a process is a time of the
+            // calendar. L1 runs on macOS only.
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+            i64::try_from(now.as_micros()).ok()
+        }
+    }
+
+    /// The relation of the owner of a connection to the started CLI
+    /// process. Never a path, a pid or a user name.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    pub(super) enum OwnerClass {
+        Leader,
+        Child,
+        Other,
+    }
+
+    impl OwnerClass {
+        pub(super) fn label(self) -> &'static str {
+            match self {
+                Self::Leader => "leader",
+                Self::Child => "child of the leader",
+                Self::Other => "other",
+            }
+        }
+    }
+
+    /// The answer of one lookup.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Answer {
+        Owner(OwnerClass),
+        /// No candidate holds the client end: the bus refuses.
+        NoOwner,
+        /// The lookup failed: the bus refuses.
+        Error,
+    }
+
+    /// One call of the lookup.
+    #[derive(Debug, Clone)]
+    pub(super) struct Lookup {
+        pub(super) step: String,
+        /// The leader of the CLI process of the token, when the recorder
+        /// found it.
+        pub(super) leader: Option<ProcessIdentity>,
+        /// The lookup of step 5 (the candidates of the record), not a
+        /// lookup for the class of a refusal.
+        pub(super) primary: bool,
+        pub(super) answer: Answer,
+        /// The connections of the CLI process that were open with this one
+        /// (this one too). 0 for a lookup that is not a passing primary one.
+        pub(super) parallel: usize,
+    }
+
+    /// One token that a driver got: the member, the provider and the URL
+    /// with the bind slot. The URL never goes to an output.
+    struct Slot {
+        member: MemberId,
+        provider: String,
+        url: BusUrl,
+    }
+
+    #[derive(Default)]
+    struct RecState {
+        step: String,
+        slots: Vec<Slot>,
+        lookups: Vec<Lookup>,
+        /// For each leader: the client end and the owner of each connection
+        /// that can still be open.
+        clients: HashMap<ProcessIdentity, Vec<(SocketAddrV4, ProcessIdentity)>>,
+        /// For each leader: the time from its start to its first connection.
+        first: HashMap<ProcessIdentity, Option<Duration>>,
+    }
+
+    /// The lookup of the bus of L1: the lookup of the OS, with a record of
+    /// each answer. It returns the answer of the OS and changes nothing.
+    pub(super) struct Recorder {
+        os: Box<dyn Os>,
+        state: Mutex<RecState>,
+    }
+
+    impl Recorder {
+        pub(super) fn new(os: Box<dyn Os>) -> Self {
+            Self {
+                os,
+                state: Mutex::new(RecState::default()),
+            }
+        }
+
+        fn lock(&self) -> MutexGuard<'_, RecState> {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        pub(super) fn set_step(&self, step: &str) {
+            step.clone_into(&mut self.lock().step);
+        }
+
+        pub(super) fn add_slot(&self, member: MemberId, provider: &str, url: BusUrl) {
+            self.lock().slots.push(Slot {
+                member,
+                provider: provider.to_owned(),
+                url,
+            });
+        }
+
+        pub(super) fn lookups(&self) -> Vec<Lookup> {
+            self.lock().lookups.clone()
+        }
+
+        fn first_connection(&self, leader: ProcessIdentity) -> Option<Duration> {
+            self.lock().first.get(&leader).copied().flatten()
+        }
+
+        /// Each slot: the member, the provider, and a clone of the URL (it
+        /// shares the slot).
+        fn slots(&self) -> Vec<(MemberId, String, BusUrl)> {
+            self.lock()
+                .slots
+                .iter()
+                .map(|slot| (slot.member.clone(), slot.provider.clone(), slot.url.clone()))
+                .collect()
+        }
+
+        /// The class of `owner` for the CLI process with the leader `leader`.
+        fn class(&self, owner: ProcessIdentity, leader: ProcessIdentity) -> OwnerClass {
+            if owner == leader {
+                return OwnerClass::Leader;
+            }
+            match self.os.facts(owner.pid) {
+                Some(facts)
+                    if facts.started_at_us == owner.started_at_us
+                        && platform::is_child_of(&facts, &leader) =>
+                {
+                    OwnerClass::Child
+                }
+                _ => OwnerClass::Other,
+            }
+        }
+
+        fn note(
+            &self,
+            candidates: &[ProcessIdentity],
+            client: SocketAddrV4,
+            server: SocketAddrV4,
+            answer: &std::io::Result<Option<ProcessIdentity>>,
+        ) {
+            let answer_raw = answer;
+            let mut state = self.lock();
+            let process = state
+                .slots
+                .iter()
+                .filter_map(|slot| slot.url.peer().bound())
+                .find(|process| {
+                    candidates.contains(&process.leader())
+                        || matches!(process.state(),
+                            PeerState::Bound(identity) if candidates.contains(&identity))
+                });
+            let step = state.step.clone();
+            let Some(process) = process else {
+                state.lookups.push(Lookup {
+                    step,
+                    leader: None,
+                    primary: false,
+                    answer: answer_of(answer, None, self),
+                    parallel: 0,
+                });
+                return;
+            };
+            let leader = process.leader();
+            // The lookup of step 5 has the candidates of the record: the
+            // leader first while it learns, or the bound identity alone. A
+            // lookup for the class of a refusal has other lists. The record
+            // can learn between the read of the candidates and this note
+            // (two connections at one time), so each form counts.
+            let primary = candidates.first() == Some(&leader)
+                || matches!(process.state(), PeerState::Bound(identity) if candidates == [identity]);
+            let answer = answer_of(answer, Some(leader), self);
+            let mut parallel = 0;
+            if primary
+                && let Answer::Owner(_) = answer
+                && let Ok(Some(owner)) = answer_raw
+            {
+                let owner = *owner;
+                let first = self
+                    .os
+                    .now_us()
+                    .and_then(|now| u64::try_from(now - leader.started_at_us).ok())
+                    .map(Duration::from_micros);
+                state.first.entry(leader).or_insert(first);
+                let list = state.clients.entry(leader).or_default();
+                list.retain(|(old, old_owner)| self.owner_is(*old_owner, *old, server));
+                list.push((client, owner));
+                parallel = list.len();
+            }
+            state.lookups.push(Lookup {
+                step,
+                leader: Some(leader),
+                primary,
+                answer,
+                parallel,
+            });
+        }
+
+        /// `true` when `owner` holds the client end `client` now.
+        fn owner_is(
+            &self,
+            owner: ProcessIdentity,
+            client: SocketAddrV4,
+            server: SocketAddrV4,
+        ) -> bool {
+            matches!(self.os.owner(&[owner], client, server), Ok(Some(found)) if found == owner)
+        }
+    }
+
+    fn answer_of(
+        answer: &std::io::Result<Option<ProcessIdentity>>,
+        leader: Option<ProcessIdentity>,
+        recorder: &Recorder,
+    ) -> Answer {
+        match answer {
+            Err(_) => Answer::Error,
+            Ok(None) => Answer::NoOwner,
+            Ok(Some(owner)) => Answer::Owner(
+                leader.map_or(OwnerClass::Other, |leader| recorder.class(*owner, leader)),
+            ),
+        }
+    }
+
+    impl PeerLookup for Recorder {
+        fn owner(
+            &self,
+            candidates: &[ProcessIdentity],
+            client: SocketAddrV4,
+            server: SocketAddrV4,
+        ) -> std::io::Result<Option<ProcessIdentity>> {
+            let answer = self.os.owner(candidates, client, server);
+            self.note(candidates, client, server, &answer);
+            answer
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // The factories that keep the URL of each token
+    // -----------------------------------------------------------------------
+
+    /// A factory of the product, with a driver that gives the recorder the
+    /// URL of each start and resume (a clone shares the bind slot). It
+    /// changes no call.
+    struct Capture {
+        inner: Arc<dyn DriverFactory>,
+        provider: &'static str,
+        recorder: Arc<Recorder>,
+    }
+
+    #[async_trait]
+    impl DriverFactory for Capture {
+        fn descriptor(&self) -> &ProviderDescriptor {
+            self.inner.descriptor()
+        }
+
+        async fn credential_state(
+            &self,
+            executable: &Path,
+            env: &AgentEnv,
+            spawner: &dyn ProcessSpawner,
+        ) -> CredentialState {
+            self.inner.credential_state(executable, env, spawner).await
+        }
+
+        async fn create(&self, ctx: DriverContext) -> DriverResult<Box<dyn AgentDriver>> {
+            let member = ctx.member.clone();
+            let inner = self.inner.create(ctx).await?;
+            Ok(Box::new(CaptureDriver {
+                inner,
+                member,
+                provider: self.provider,
+                recorder: Arc::clone(&self.recorder),
+            }))
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+    }
+
+    struct CaptureDriver {
+        inner: Box<dyn AgentDriver>,
+        member: MemberId,
+        provider: &'static str,
+        recorder: Arc<Recorder>,
+    }
+
+    #[async_trait]
+    impl AgentDriver for CaptureDriver {
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+        async fn list_models(&mut self) -> DriverResult<ModelList> {
+            self.inner.list_models().await
+        }
+        async fn start(&mut self, cfg: &LaunchConfig) -> DriverResult<SessionId> {
+            self.recorder
+                .add_slot(self.member.clone(), self.provider, cfg.bus_url.clone());
+            self.inner.start(cfg).await
+        }
+        async fn resume(&mut self, cfg: &LaunchConfig, id: &SessionId) -> DriverResult<()> {
+            self.recorder
+                .add_slot(self.member.clone(), self.provider, cfg.bus_url.clone());
+            self.inner.resume(cfg, id).await
+        }
+        async fn list_sessions(&mut self, cwd: &Path) -> DriverResult<Vec<SessionSummary>> {
+            self.inner.list_sessions(cwd).await
+        }
+        async fn prompt(&mut self, input: TurnInput) -> DriverResult<TurnId> {
+            self.inner.prompt(input).await
+        }
+        async fn steer(&mut self, input: TurnInput) -> DriverResult<()> {
+            self.inner.steer(input).await
+        }
+        async fn interrupt(&mut self) -> DriverResult<()> {
+            self.inner.interrupt().await
+        }
+        async fn compact(&mut self, keep: Option<String>) -> DriverResult<()> {
+            self.inner.compact(keep).await
+        }
+        async fn answer_permission(&mut self, id: PermissionId, d: Decision) -> DriverResult<()> {
+            self.inner.answer_permission(id, d).await
+        }
+        async fn set_model(
+            &mut self,
+            model: Option<&str>,
+            effort: Option<Effort>,
+        ) -> DriverResult<()> {
+            self.inner.set_model(model, effort).await
+        }
+        async fn set_permission_preset(&mut self, preset: PermissionPreset) -> DriverResult<()> {
+            self.inner.set_permission_preset(preset).await
+        }
+        async fn shutdown(&mut self) -> DriverResult<()> {
+            self.inner.shutdown().await
+        }
+        async fn describe_session(&mut self, id: &SessionId) -> DriverResult<SessionSummary> {
+            self.inner.describe_session(id).await
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // The log of the core
+    // -----------------------------------------------------------------------
+
+    /// The filter of the log of L1: the bus module at the debug level (the
+    /// refusal lines, the tool calls with no arguments, the idle closes),
+    /// each other module at the info level. The other live tests log the
+    /// whole crate at the debug level, so this logs less.
+    pub(super) const LOG_FILTER: &str = "ai_chatrooms=info,ai_chatrooms::bus_mcp=debug";
+
+    /// The text of each refusal line of the bus (the warning and the debug
+    /// line of `finish_refusal`).
+    pub(super) const REFUSAL_TEXT: &str = "the bus refused a request with the token of a member";
+
+    /// The text of the log line of the supervisor for each `PeerRefused`
+    /// event that it gets.
+    pub(super) const PEER_REFUSED_TEXT: &str =
+        "the bus refused a request of the member (peer check)";
+
+    static RAW_LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+    struct RawWriter;
+
+    impl std::io::Write for RawWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if let Ok(mut file) = RAW_LOG.lock()
+                && let Some(file) = file.as_mut()
+            {
+                let _ = file.write_all(bytes);
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Installs the log subscriber of L1 with [`LOG_FILTER`] and opens the
+    /// raw file at `path` (in the temporary folder of the test).
+    fn start_raw_log(path: &Path) -> Result<(), String> {
+        static INSTALLED: OnceLock<bool> = OnceLock::new();
+        let installed = *INSTALLED.get_or_init(|| {
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_env_filter(tracing_subscriber::EnvFilter::new(LOG_FILTER))
+                .with_writer(|| RawWriter)
+                .try_init()
+                .is_ok()
+        });
+        if !installed {
+            return Err(
+                "another log subscriber runs: the test cannot read the bus lines".to_owned(),
+            );
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .map_err(|error| format!("the raw log: {error}"))?;
+        *RAW_LOG.lock().unwrap_or_else(PoisonError::into_inner) = Some(file);
+        Ok(())
+    }
+
+    fn stop_raw_log() {
+        *RAW_LOG.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// One refusal line of the log.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) struct Refusal {
+        pub(super) member: Option<String>,
+        pub(super) reason: Option<String>,
+        pub(super) owner: Option<String>,
+        pub(super) before_seal: Option<String>,
+    }
+
+    /// The facts of a part of the log.
+    #[derive(Debug, Default, Clone, PartialEq, Eq)]
+    pub(super) struct LogFacts {
+        pub(super) refusals: Vec<Refusal>,
+        /// The `PeerRefused` events that the supervisor logged.
+        pub(super) peer_refused: Vec<Refusal>,
+        /// The successful `members` calls of each member ID.
+        pub(super) members_ok: BTreeMap<String, usize>,
+        /// The bus calls of each member ID, each tool.
+        pub(super) calls: BTreeMap<String, usize>,
+        /// The idle connections that the bus closed.
+        pub(super) idle_closes: usize,
+        /// The requests with a live token and a method other than `POST`
+        /// (the `GET` of Codex), for each member ID.
+        pub(super) gets: BTreeMap<String, usize>,
+        /// The requests with no live token (the metadata paths of Codex).
+        pub(super) no_token: usize,
+        /// The lines of the bus module.
+        pub(super) bus_lines: usize,
+    }
+
+    /// The value of the field `name` of a log line, with no quotes.
+    pub(super) fn field(line: &str, name: &str) -> Option<String> {
+        let start = line.find(&format!(" {name}="))? + name.len() + 2;
+        let value: String = line[start..]
+            .chars()
+            .take_while(|c| !c.is_whitespace())
+            .collect();
+        Some(value.trim_matches('"').to_owned())
+    }
+
+    fn refusal_of(line: &str) -> Refusal {
+        Refusal {
+            member: field(line, "member"),
+            reason: field(line, "reason"),
+            owner: field(line, "owner"),
+            before_seal: field(line, "before_seal"),
+        }
+    }
+
+    /// The facts of the log text `text`.
+    pub(super) fn log_facts(text: &str) -> LogFacts {
+        let mut facts = LogFacts::default();
+        for line in text.lines() {
+            if line.contains("ai_chatrooms::bus_mcp") {
+                facts.bus_lines += 1;
+            }
+            if line.contains(REFUSAL_TEXT) {
+                facts.refusals.push(refusal_of(line));
+            }
+            if line.contains(PEER_REFUSED_TEXT) {
+                facts.peer_refused.push(refusal_of(line));
+            }
+            if line.contains("bus tool result")
+                && let Some(member) = field(line, "member")
+            {
+                if field(line, "tool").as_deref() == Some("members")
+                    && field(line, "ok").as_deref() == Some("true")
+                {
+                    *facts.members_ok.entry(member.clone()).or_default() += 1;
+                }
+                *facts.calls.entry(member).or_default() += 1;
+            }
+            if line.contains("the bus closes an idle connection") {
+                facts.idle_closes += 1;
+            }
+            if line.contains("a bus request with a method other than POST")
+                && let Some(member) = field(line, "member")
+            {
+                *facts.gets.entry(member).or_default() += 1;
+            }
+            if line.contains("a bus request with no valid token") {
+                facts.no_token += 1;
+            }
+        }
+        facts
+    }
+
+    // -----------------------------------------------------------------------
+    // The texts of the run
+    // -----------------------------------------------------------------------
+
+    const BRIEF: &str = "A live test of the bus identity (L1). Keep each reply short.";
+
+    const AGENT_PROMPT: &str = "This is a live test of the bus of the app. Do only what each \
+         message of the human asks. Never use the tool send. Keep each reply short.";
+
+    const MODERATOR_PROMPT: &str = "This is a live test of the bus of the app. No agent sends a \
+         message to another agent. Decide nothing unless a message waits for you. Keep each \
+         reply short.";
+
+    fn calls_impl() -> String {
+        format!(
+            "Call the tool mcp__room__members one time. Then do this: {PROMPT_SUBAGENT} Do not use \
+             the tool send."
+        )
+    }
+
+    const CALLS_REV: &str = "Call the tool members of the MCP server room one time. Use no other \
+         tool and run no command. Do not use the tool send. Then reply with the word done.";
+
+    const AFTER_COMPACT: &str = "Call the tool mcp__room__members one time. Use no other tool. \
+         Do not use the tool send. Then reply with the word done.";
+
+    // -----------------------------------------------------------------------
+    // The run
+    // -----------------------------------------------------------------------
+
+    /// The time limit of each step that waits for turns.
+    const STEP_LIMIT: Duration = Duration::from_secs(300);
+
+    /// The time limit of the whole run.
+    const RUN_LIMIT: Duration = Duration::from_secs(25 * 60);
+
+    /// The poll of the meter, the approvals and the processes.
+    const POLL: Duration = Duration::from_millis(500);
+
+    /// Stops each child of the core at the end of a failed test.
+    struct ChildGuard {
+        manager: Option<Arc<ProcessManager>>,
+        seen: Arc<Mutex<Vec<ProcessIdentity>>>,
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(manager) = &self.manager
+                && !manager.live_children().is_empty()
+            {
+                manager.stop_all_blocking(Duration::from_secs(3));
+            }
+            let seen = self
+                .seen
+                .lock()
+                .map(|seen| seen.clone())
+                .unwrap_or_default();
+            for identity in &seen {
+                if platform::check(identity) == IdentityCheck::Same {
+                    platform::signal(identity, ai_chatrooms::process::Signal::Kill);
+                }
+            }
+        }
+    }
+
+    /// One step of the run, for the result table.
+    struct StepRecord {
+        name: &'static str,
+        /// The length of the raw log at the start of the step.
+        log_start: u64,
+        /// The turn rows of each member ID that started in the step.
+        rows: BTreeMap<MemberId, usize>,
+    }
+
+    struct Run<'a> {
+        core: &'a Core,
+        room: RoomId,
+        /// The member ID of each name. The moderator after the Replace keeps
+        /// its name.
+        ids: BTreeMap<&'static str, MemberId>,
+        /// Each member ID that the room had, with its name and its CLI.
+        members: BTreeMap<MemberId, String>,
+        cap: usize,
+        recorder: Arc<Recorder>,
+        seen: Arc<Mutex<Vec<ProcessIdentity>>>,
+        sessions: BTreeSet<String>,
+        steps: Vec<StepRecord>,
+        log: PathBuf,
+        deadline: Instant,
+        step: &'static str,
+        /// The tools of each approval request that the test answered.
+        approvals: Vec<String>,
+        /// The descendants of each Codex app-server that the poll saw.
+        codex_children: HashSet<ProcessIdentity>,
+        /// The steps in which the poll saw the helper `codex-code-mode-host`
+        /// (design section 14).
+        helper_steps: BTreeSet<&'static str>,
+    }
+
+    impl Run<'_> {
+        /// The turn rows of each member of the room.
+        async fn rows(&self) -> Result<BTreeMap<MemberId, Vec<TurnRow>>, String> {
+            let mut all = BTreeMap::new();
+            for member in self.members.keys() {
+                let rows = self
+                    .core
+                    .store()
+                    .supervisor()
+                    .turns_of(member)
+                    .await
+                    .map_err(|error| format!("the meter cannot read the turns: {error}"))?;
+                all.insert(member.clone(), rows);
+            }
+            Ok(all)
+        }
+
+        /// The turn rows that count in the cap: each row but a compaction.
+        fn counted(rows: &BTreeMap<MemberId, Vec<TurnRow>>) -> usize {
+            rows.values()
+                .flatten()
+                .filter(|row| row.trigger != TurnTrigger::Compact)
+                .count()
+        }
+
+        /// The meter, the approvals, the processes and the session IDs.
+        async fn poll(&mut self) -> Result<BTreeMap<MemberId, Vec<TurnRow>>, String> {
+            if Instant::now() > self.deadline {
+                return Err(format!("the run passed its limit of {RUN_LIMIT:?}"));
+            }
+            let rows = self.rows().await?;
+            let counted = Self::counted(&rows);
+            if counted > self.cap {
+                return Err(format!(
+                    "the meter: {counted} turn rows, over the cap {}",
+                    self.cap
+                ));
+            }
+            if let Ok(approvals) = list_approvals_with(self.core).await {
+                for approval in approvals {
+                    if approval.state != ApprovalState::Open || approval.room_id != self.room {
+                        continue;
+                    }
+                    let subagent = self.step == "calls"
+                        && approval.member_id == self.ids[IMPL]
+                        && SUBAGENT_TOOLS.contains(&approval.tool.as_str());
+                    let answer = if subagent {
+                        ApprovalAnswer::AllowOnce
+                    } else {
+                        ApprovalAnswer::Deny {
+                            reason: Some("A live test: use no other tool.".to_owned()),
+                        }
+                    };
+                    self.approvals.push(format!(
+                        "{} {}: {}",
+                        self.step,
+                        approval.tool,
+                        if subagent { "allowed" } else { "denied" }
+                    ));
+                    let _ = answer_approval_with(self.core, approval.id, answer).await;
+                }
+            }
+            if let Some(manager) = self.core.processes() {
+                let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+                for child in manager.live_children() {
+                    if !seen.contains(&child.leader) {
+                        seen.push(child.leader);
+                    }
+                }
+            }
+            for (_, provider, url) in self.recorder.slots() {
+                let Some(process) = url.peer().bound() else {
+                    continue;
+                };
+                if provider != CODEX {
+                    continue;
+                }
+                for child in platform::descendants(&process.leader()) {
+                    if self.codex_children.insert(child) && is_code_mode_host(child.pid) {
+                        self.helper_steps.insert(self.step);
+                    }
+                }
+            }
+            for member in self.members.keys() {
+                if let Ok(Some(session)) =
+                    self.core.store().supervisor().open_session_of(member).await
+                {
+                    self.sessions.insert(session.vendor.0.clone());
+                }
+            }
+            Ok(rows)
+        }
+
+        /// Starts a step: the reserve of its plan, the mark in the
+        /// recorder, and the start of its part of the log.
+        async fn begin(&mut self, name: &'static str) -> Result<(), String> {
+            let rows = self.poll().await?;
+            let counted = Self::counted(&rows);
+            let plan = step_plan(name);
+            if counted + plan > self.cap {
+                return Err(format!(
+                    "the reserve: {counted} turn rows and the step {name} plans {plan}, over the \
+                     cap {}",
+                    self.cap
+                ));
+            }
+            self.step = name;
+            self.recorder.set_step(name);
+            // The step `start` holds the create: the log from its start and
+            // each turn row of the new members.
+            let start = name == "start";
+            let log_start = if start {
+                0
+            } else {
+                std::fs::metadata(&self.log).map_or(0, |meta| meta.len())
+            };
+            let before: BTreeMap<MemberId, usize> = rows
+                .iter()
+                .map(|(member, rows)| (member.clone(), if start { 0 } else { rows.len() }))
+                .collect();
+            self.steps.push(StepRecord {
+                name,
+                log_start,
+                rows: before,
+            });
+            Ok(())
+        }
+
+        /// Ends a step: the turn rows that started in it.
+        async fn end(&mut self) -> Result<(), String> {
+            let rows = self.poll().await?;
+            if let Some(step) = self.steps.last_mut() {
+                for (member, rows) in &rows {
+                    let before = step.rows.get(member).copied().unwrap_or(0);
+                    step.rows
+                        .insert(member.clone(), rows.len() - before.min(rows.len()));
+                }
+            }
+            Ok(())
+        }
+
+        /// Waits until `done` holds for the rows and no turn runs.
+        async fn wait(
+            &mut self,
+            what: &str,
+            done: impl Fn(&BTreeMap<MemberId, Vec<TurnRow>>) -> bool,
+        ) -> Result<(), String> {
+            let limit = Instant::now() + STEP_LIMIT;
+            loop {
+                let rows = self.poll().await?;
+                let running = rows
+                    .values()
+                    .flatten()
+                    .any(|row| row.state == TurnState::Running);
+                if done(&rows) && !running {
+                    return Ok(());
+                }
+                if Instant::now() > limit {
+                    return Err(format!("{what}: not done in {STEP_LIMIT:?}"));
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        }
+
+        /// Polls for `time` with no step of its own.
+        async fn idle(&mut self, time: Duration) -> Result<(), String> {
+            let end = Instant::now() + time;
+            while Instant::now() < end {
+                self.poll().await?;
+                tokio::time::sleep(POLL).await;
+            }
+            Ok(())
+        }
+
+        async fn post(&self, to: &str, body: String) -> Result<(), String> {
+            post_message_with(
+                self.core,
+                self.room.clone(),
+                MessageDraft {
+                    to: vec![to.to_owned()],
+                    body,
+                    kind: None,
+                    reply_to: None,
+                    urgent: false,
+                },
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("post to {to}: {error:?}"))
+        }
+
+        /// The ended turn rows of `member`, but compactions.
+        fn ended(rows: &BTreeMap<MemberId, Vec<TurnRow>>, member: &MemberId) -> usize {
+            rows.get(member).map_or(0, |rows| {
+                rows.iter()
+                    .filter(|row| {
+                        row.state != TurnState::Running && row.trigger != TurnTrigger::Compact
+                    })
+                    .count()
+            })
+        }
+
+        /// Each step of the plan.
+        async fn steps(&mut self, codex_moderator: ModeratorSettings) -> Result<(), String> {
+            let (impl_, rev, moderator) = (
+                self.ids[IMPL].clone(),
+                self.ids[REV].clone(),
+                self.ids[MODERATOR].clone(),
+            );
+            self.begin("start").await?;
+            self.wait("the first turns", |rows| {
+                [&impl_, &rev, &moderator]
+                    .iter()
+                    .all(|member| Self::ended(rows, member) >= 1)
+            })
+            .await?;
+            self.end().await?;
+
+            self.begin("calls").await?;
+            self.post(IMPL, calls_impl()).await?;
+            self.post(REV, CALLS_REV.to_owned()).await?;
+            self.wait("the calls of impl and rev", |rows| {
+                Self::ended(rows, &impl_) >= 2 && Self::ended(rows, &rev) >= 2
+            })
+            .await?;
+            self.end().await?;
+
+            self.begin("idle").await?;
+            self.idle(IDLE_LIMIT + Duration::from_secs(5)).await?;
+            self.end().await?;
+
+            self.begin("compact").await?;
+            tokio::time::timeout(
+                STEP_LIMIT,
+                compact_member_with(self.core, impl_.clone(), None),
+            )
+            .await
+            .map_err(|_| format!("the compaction of impl: not done in {STEP_LIMIT:?}"))?
+            .map_err(|error| format!("the compaction of impl: {error:?}"))?;
+            // The end of the compaction: the room event `Compacted` (a
+            // compaction of the human) or `CompactionFailed` of impl.
+            let limit = Instant::now() + STEP_LIMIT;
+            let compacted = loop {
+                self.poll().await?;
+                let events = read_room_events_with(self.core, self.room.clone(), None, None, None)
+                    .await
+                    .map(|events| {
+                        events
+                            .into_iter()
+                            .map(|event| event.kind)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                let end = events.iter().find_map(|kind| match kind {
+                    RoomEventKind::Compacted {
+                        member,
+                        trigger: Some(ContextTrigger::Human),
+                        ..
+                    } if *member == impl_ => Some(true),
+                    RoomEventKind::CompactionFailed { member, .. } if *member == impl_ => {
+                        Some(false)
+                    }
+                    _ => None,
+                });
+                if let Some(end) = end {
+                    break end;
+                }
+                if Instant::now() > limit {
+                    return Err(format!("the compaction of impl: no end in {STEP_LIMIT:?}"));
+                }
+                tokio::time::sleep(POLL).await;
+            };
+            if !compacted {
+                return Err(
+                    "the compaction of impl failed (CompactionFailed): L1 cannot see a call \
+                     after a compaction"
+                        .to_owned(),
+                );
+            }
+            self.wait("the compaction of impl", |_| true).await?;
+            self.end().await?;
+
+            self.begin("after-compact").await?;
+            self.post(IMPL, AFTER_COMPACT.to_owned()).await?;
+            self.wait("the call of impl after the compaction", |rows| {
+                Self::ended(rows, &impl_) >= 3
+            })
+            .await?;
+            self.end().await?;
+
+            self.begin("replace").await?;
+            let old_rows = self.rows().await?;
+            let sessions_of = |rows: &BTreeMap<MemberId, Vec<TurnRow>>, member: &MemberId| {
+                rows.get(member).map_or(0, |rows| {
+                    rows.iter()
+                        .map(|row| row.session.clone())
+                        .collect::<BTreeSet<_>>()
+                        .len()
+                })
+            };
+            let view = set_moderator_with(
+                self.core,
+                self.room.clone(),
+                NewModerator {
+                    name: MODERATOR.to_owned(),
+                    settings: codex_moderator,
+                },
+            )
+            .await
+            .map_err(|error| format!("the Replace of the moderator: {error:?}"))?;
+            // The Replace keeps the member ID (as in live_m5); a new ID
+            // also works.
+            let new = view.id.clone();
+            self.members.insert(new.clone(), MODERATOR.to_owned());
+            self.ids.insert(MODERATOR, new.clone());
+            let (ended_before, sessions_before) = if new == moderator {
+                (Self::ended(&old_rows, &new), sessions_of(&old_rows, &new))
+            } else {
+                (0, 0)
+            };
+            // The first turn of the new session: a new session and one more
+            // ended row of the moderator than before.
+            let mut done = false;
+            let limit = Instant::now() + STEP_LIMIT;
+            while !done {
+                let rows = self.poll().await?;
+                let running = rows
+                    .values()
+                    .flatten()
+                    .any(|row| row.state == TurnState::Running);
+                done = Self::ended(&rows, &new) > ended_before
+                    && sessions_of(&rows, &new) > sessions_before
+                    && !running;
+                if Instant::now() > limit {
+                    return Err(format!(
+                        "the first turn of the Codex moderator: not done in {STEP_LIMIT:?}"
+                    ));
+                }
+                if !done {
+                    tokio::time::sleep(POLL).await;
+                }
+            }
+            self.end().await?;
+            Ok(())
+        }
+    }
+
+    /// The name of the helper of Codex that design section 14 names.
+    const CODE_MODE_HOST: &str = "codex-code-mode-host";
+
+    /// `true` when the process `pid` (a descendant of a Codex app-server of
+    /// the test) runs the helper [`CODE_MODE_HOST`]. It reads the command
+    /// name with `ps`; only the answer goes to the output, never the path.
+    fn is_code_mode_host(pid: u32) -> bool {
+        std::process::Command::new("ps")
+            .args(["-o", "comm=", "-p", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|output| {
+                String::from_utf8_lossy(&output.stdout)
+                    .trim()
+                    .ends_with(CODE_MODE_HOST)
+            })
+    }
+
+    /// The model and the effort of a member: the variable of its CLI, else
+    /// the model of `moderatorDefault` of the catalog; the effort low.
+    fn model_of(provider: &str, agent: bool) -> Option<(String, Effort)> {
+        let suggestion = ai_chatrooms::catalog::builtin_entry(provider)
+            .ok()?
+            .moderator_default?;
+        let effort = suggestion.effort.unwrap_or(Effort::Low);
+        if agent
+            && let Some(model) = std::env::var_os(model_var(provider))
+                .and_then(|value| value.into_string().ok())
+                .filter(|value| !value.is_empty())
+        {
+            return Some((model, Effort::Low));
+        }
+        Some((suggestion.model, effort))
+    }
+
+    fn agent(name: &str, provider: &str, model: Option<String>, effort: Effort) -> NewAgent {
+        NewAgent {
+            about: format!("The {name} agent of a live test."),
+            name: name.to_owned(),
+            role: "tester".to_owned(),
+            provider: ProviderId::from(provider),
+            model,
+            effort: Some(effort),
+            prompt: AGENT_PROMPT.to_owned(),
+            is_moderator: false,
+            worktree: true,
+            permission_preset: PermissionPreset::EditWorktree,
+            context_policy: None,
+            compact_threshold: None,
+        }
+    }
+
+    fn moderator(provider: &str, model: String, effort: Effort) -> ModeratorSettings {
+        ModeratorSettings {
+            about: "The moderator of a live test.".to_owned(),
+            provider: ProviderId::from(provider),
+            model: Some(model),
+            effort: Some(effort),
+            prompt: MODERATOR_PROMPT.to_owned(),
+            context_policy: None,
+            compact_threshold: None,
+        }
+    }
+
+    /// The environment of a git command of the test: no user or system
+    /// configuration, a fixed author, a ceiling above the repository.
+    fn git(dir: &Path, args: &[&str]) -> bool {
+        let ceiling = dir.parent().unwrap_or(dir);
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Live Test")
+            .env("GIT_AUTHOR_EMAIL", "live@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Live Test")
+            .env("GIT_COMMITTER_EMAIL", "live@example.invalid")
+            .env("GIT_CEILING_DIRECTORIES", ceiling)
+            .env_remove("ANTHROPIC_API_KEY")
+            .env_remove("OPENAI_API_KEY")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|output| output.status.success())
+    }
+
+    /// A throwaway repository with one commit: the agents work in
+    /// worktrees of it.
+    fn repo() -> tempfile::TempDir {
+        let repo = super::live_common::work_dir();
+        std::fs::write(repo.path().join("README.md"), "A live test of L1.\n").unwrap();
+        assert!(git(repo.path(), &["add", "README.md"]), "git add");
+        assert!(
+            git(
+                repo.path(),
+                &[
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit",
+                    "-q",
+                    "--no-verify",
+                    "-m",
+                    "init"
+                ]
+            ),
+            "the first commit of the test repository failed"
+        );
+        repo
+    }
+
+    /// The name of a member ID, for the output.
+    fn name_of(members: &BTreeMap<MemberId, String>, id: &str) -> String {
+        members
+            .iter()
+            .find(|(member, _)| member.0 == id)
+            .map_or_else(|| "(unknown member)".to_owned(), |(_, name)| name.clone())
+    }
+
+    /// The CLI of the member `name` in the step `step`: the moderator runs
+    /// on Claude Code until the Replace and on Codex from it.
+    pub(super) fn cli_at(name: &str, step: &str) -> &'static str {
+        let index = |of: &str| STEPS.iter().position(|(step, _)| *step == of);
+        match name {
+            IMPL => CLAUDE,
+            REV => CODEX,
+            _ if index(step) < index("replace") => CLAUDE,
+            _ => CODEX,
+        }
+    }
+
+    /// The test. Without `AICHATROOMS_LIVE_TESTS=1` it prints "skipped" and
+    /// starts no process.
+    #[allow(clippy::too_many_lines, reason = "One run, step by step, as live_m5.")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn l1_turns() {
+        const TEST: &str = "l1_turns";
+        if !live(TEST) {
+            return;
+        }
+        if !cfg!(target_os = "macos") {
+            println!("skipped: {TEST} runs on macOS only (R1 is on only on macOS in v0.2.0)");
+            return;
+        }
+        let cap = match cap_of(std::env::var_os(CAP_VAR)) {
+            Ok(cap) => cap,
+            Err(stop) => {
+                println!("LIVE {TEST}: no process started: {stop}");
+                panic!("{stop}");
+            }
+        };
+        let _one = one_at_a_time(TEST);
+        let started = Instant::now();
+        result_heading(TEST);
+        result(
+            "plan",
+            &format!(
+                "{} turn rows and 1 compaction step (steps {STEPS:?}); the cap {cap}",
+                plan()
+            ),
+        );
+        let settings = SettingsFiles::snapshot();
+        let state_files = SettingsFiles::snapshot_of(STATE_FILES);
+        let data = tempfile::Builder::new()
+            .prefix("aichatrooms-live-l1-")
+            .tempdir()
+            .unwrap();
+        let temp = platform::canonicalize(data.path()).unwrap();
+        let repo_dir = repo();
+        let repo = platform::canonicalize(repo_dir.path()).unwrap();
+        let log = temp.join("core.log");
+        if let Err(stop) = start_raw_log(&log) {
+            println!("LIVE {TEST}: no process started: {stop}");
+            panic!("{stop}");
+        }
+
+        let recorder = Arc::new(Recorder::new(Box::new(RealOs)));
+        let factories: Vec<Arc<dyn DriverFactory>> = [CLAUDE, CODEX]
+            .into_iter()
+            .map(|id| {
+                let entry = ai_chatrooms::catalog::builtin_entry(id).unwrap();
+                let inner = if id == CLAUDE {
+                    claude::factory::new_factory(entry)
+                } else {
+                    codex::factory::new_factory(entry)
+                };
+                Arc::new(Capture {
+                    inner,
+                    provider: id,
+                    recorder: Arc::clone(&recorder),
+                }) as Arc<dyn DriverFactory>
+            })
+            .collect();
+        let core_dir = temp.join("core");
+        std::fs::create_dir(&core_dir).unwrap();
+        let sink = Arc::new(Sink::default());
+        let config = CoreConfig::new(
+            "live",
+            "0",
+            &core_dir,
+            factories,
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            provider_options(&[]),
+        )
+        .with_bus_peer_lookup(Arc::clone(&recorder) as Arc<dyn PeerLookup>);
+        let core = Core::start_with(config)
+            .await
+            .expect("the start of the core");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let guard = ChildGuard {
+            manager: core.processes().cloned(),
+            seen: Arc::clone(&seen),
+        };
+
+        // The CLIs, the login and the models.
+        let mut stopped: Option<String> = None;
+        let mut versions = BTreeMap::new();
+        for status in core.providers().statuses() {
+            if !(status.usable && status.credential == CredentialState::Subscription) {
+                stopped = Some(format!(
+                    "{} is not usable on the subscription: missing flags {:?}, credential {:?}",
+                    status.id, status.missing_flags, status.credential
+                ));
+            }
+            if let ProviderInstall::Installed { version, .. } = &status.install {
+                versions.insert(
+                    status.id.as_str().to_owned(),
+                    super::live_common::record::version_number(version),
+                );
+            }
+        }
+        result("CLI versions", &format!("{versions:?}"));
+        let mut chosen = BTreeMap::new();
+        if stopped.is_none() {
+            for (provider, what, agent) in [
+                (CLAUDE, "agent", true),
+                (CODEX, "agent", true),
+                (CLAUDE, "moderator", false),
+                (CODEX, "moderator", false),
+            ] {
+                let Some((model, effort)) = model_of(provider, agent) else {
+                    stopped = Some(format!(
+                        "the catalog has no moderatorDefault for {provider}"
+                    ));
+                    break;
+                };
+                let list = list_models_with(&core, ProviderId::from(provider), false)
+                    .await
+                    .map(|list| list.models)
+                    .unwrap_or_default();
+                if !list.iter().any(|info| info.id == model) {
+                    stopped = Some(format!(
+                        "the {what} model of {provider} is not in the model list of the CLI"
+                    ));
+                    break;
+                }
+                chosen.insert(format!("{provider} {what}"), (model, effort));
+            }
+            result(
+                "models",
+                &format!(
+                    "{:?}",
+                    chosen
+                        .iter()
+                        .map(|(key, (model, effort))| format!("{key}: {model} {effort:?}"))
+                        .collect::<Vec<_>>()
+                ),
+            );
+        }
+
+        // The room and the steps.
+        let mut run = None;
+        if stopped.is_none() {
+            let pick = |key: &str| chosen[key].clone();
+            let (claude_model, claude_effort) = pick("claude agent");
+            let (codex_model, codex_effort) = pick("codex agent");
+            let (claude_mod, claude_mod_effort) = pick("claude moderator");
+            let spec = NewRoom {
+                full_auto: false,
+                name: "l1".to_owned(),
+                brief: BRIEF.to_owned(),
+                repo_path: repo.to_string_lossy().into_owned(),
+                base_branch: None,
+                settings: RoomSettings {
+                    turn_budget: Some(DELIVERY_TURNS),
+                    ..RoomSettings::default()
+                },
+                agents: vec![
+                    agent(IMPL, CLAUDE, Some(claude_model), claude_effort),
+                    agent(REV, CODEX, Some(codex_model), codex_effort),
+                ],
+                moderator: Some(NewModerator {
+                    name: MODERATOR.to_owned(),
+                    settings: moderator(CLAUDE, claude_mod, claude_mod_effort),
+                }),
+            };
+            // The connections of the create belong to the step `start`.
+            recorder.set_step("start");
+            match create_room_with(&core, spec).await {
+                Ok(snapshot) => {
+                    let mut ids = BTreeMap::new();
+                    let mut members = BTreeMap::new();
+                    for name in [IMPL, REV, MODERATOR] {
+                        let id = snapshot
+                            .members
+                            .iter()
+                            .find(|member| member.name == name)
+                            .map(|member| member.id.clone())
+                            .unwrap();
+                        ids.insert(name, id.clone());
+                        members.insert(id, name.to_owned());
+                    }
+                    run = Some(Run {
+                        core: &core,
+                        room: snapshot.room.id.clone(),
+                        ids,
+                        members,
+                        cap,
+                        recorder: Arc::clone(&recorder),
+                        seen: Arc::clone(&seen),
+                        sessions: BTreeSet::new(),
+                        steps: Vec::new(),
+                        log: log.clone(),
+                        deadline: started + RUN_LIMIT,
+                        step: "create",
+                        approvals: Vec::new(),
+                        codex_children: HashSet::new(),
+                        helper_steps: BTreeSet::new(),
+                    });
+                }
+                Err(error) => stopped = Some(format!("create_room: {error:?}")),
+            }
+        }
+        let mut members = BTreeMap::new();
+        let mut steps = Vec::new();
+        let mut sessions = BTreeSet::new();
+        let mut approvals = Vec::new();
+        let mut turn_rows = 0;
+        if let Some(mut run) = run {
+            let (codex_mod, codex_mod_effort) = chosen["codex moderator"].clone();
+            if let Err(stop) = run
+                .steps(moderator(CODEX, codex_mod, codex_mod_effort))
+                .await
+            {
+                stopped = Some(stop);
+            }
+            // A turn that starts late (a CLI turn after a background task)
+            // still counts.
+            run.step = "end";
+            recorder.set_step("end");
+            if let Err(stop) = run.idle(Duration::from_secs(3)).await {
+                stopped.get_or_insert(stop);
+            }
+            if let Ok(rows) = run.rows().await {
+                turn_rows = Run::counted(&rows);
+            }
+            members = std::mem::take(&mut run.members);
+            steps = std::mem::take(&mut run.steps);
+            sessions = std::mem::take(&mut run.sessions);
+            approvals = std::mem::take(&mut run.approvals);
+            result(
+                "codex-code-mode-host",
+                &format!(
+                    "{} descendants of the Codex app-server seen by the poll (each {POLL:?}); the \
+                     helper seen in the steps {:?} (a helper that ends between two polls is not \
+                     seen; a connection of it would show as the class child or other)",
+                    run.codex_children.len(),
+                    run.helper_steps
+                ),
+            );
+        }
+        if let Some(stop) = &stopped {
+            result("the run stopped", stop);
+        }
+
+        // The end: shutdown, no process left.
+        tokio::time::timeout(
+            CORE_SHUTDOWN_LIMIT + Duration::from_secs(1),
+            core.shutdown(),
+        )
+        .await
+        .expect("the shutdown returns in its limit");
+        let mut processes = seen.lock().unwrap().clone();
+        processes.sort_by_key(|identity| identity.pid);
+        processes.dedup();
+        wait_gone(&processes).await;
+        tokio::time::timeout(Duration::from_secs(30), core.abort())
+            .await
+            .expect("no task of the core is left after the shutdown");
+        let left = core
+            .processes()
+            .map_or(0, |manager| manager.live_children().len());
+        drop(guard);
+        stop_raw_log();
+
+        let report = report(&recorder, &members, &steps, &log, cap, turn_rows);
+        let mut faults = report.faults;
+        if stopped.is_some() {
+            faults.push("the run stopped before its end".to_owned());
+        }
+        result_block("the approval requests", &approvals);
+
+        // The core log, as `finish_log_in` of live_common writes it: the
+        // filter of the records, the scrub, and no session ID.
+        let raw = std::fs::read_to_string(&log).unwrap_or_default();
+        let scrubber = Scrubber::get();
+        let token_lines: Vec<usize> = raw
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| scrubber.has_token(line))
+            .map(|(index, _)| index + 1)
+            .collect();
+        if !token_lines.is_empty() {
+            faults.push(format!(
+                "the core log holds a bus token on the lines {token_lines:?}"
+            ));
+        }
+        let mut text = scrubber.scrub(&filter_text(&raw));
+        for session in &sessions {
+            if session.len() >= 8 {
+                text = text.replace(session.as_str(), "<session>");
+            }
+        }
+        let leaks = scrubber.leaks(&text);
+        if !leaks.is_empty() || scrubber.has_token(&text) {
+            faults.push(format!(
+                "the core log is not written: it still holds {leaks:?} after the scrub"
+            ));
+        } else if let Err(error) = std::fs::write(out_dir().join(format!("core-{TEST}.log")), text)
+        {
+            faults.push(format!("the core log cannot be written: {error}"));
+        }
+
+        if left > 0 {
+            faults.push(format!("{left} processes left"));
+        }
+        if SettingsFiles::snapshot() != settings {
+            faults.push("a settings file of a CLI changed".to_owned());
+        }
+        result(
+            "processes and files",
+            &format!(
+                "{} processes seen, {left} left; the state files {:?} changed (the CLI writes \
+                 them; not a failure)",
+                processes.len(),
+                state_files.changed()
+            ),
+        );
+        let leaks = all_leaks();
+        if !leaks.is_empty() {
+            faults.push(format!("the output folder holds data to remove: {leaks:?}"));
+        }
+        result_block("the faults", &faults);
+        drop(repo_dir);
+        drop(data);
+        println!(
+            "LIVE {TEST}: {turn_rows} turn rows of the cap {cap}; {:.0?}; {}",
+            started.elapsed(),
+            if faults.is_empty() { "PASS" } else { "FAIL" }
+        );
+        assert!(faults.is_empty(), "L1 failed: {faults:#?}");
+    }
+
+    /// The result of the end checks.
+    pub(super) struct Report {
+        pub(super) faults: Vec<String>,
+    }
+
+    /// The tables of `results.md` and the faults of the pass rule.
+    fn report(
+        recorder: &Recorder,
+        members: &BTreeMap<MemberId, String>,
+        steps: &[StepRecord],
+        log: &Path,
+        cap: usize,
+        turn_rows: usize,
+    ) -> Report {
+        let mut faults = Vec::new();
+        let raw = std::fs::read_to_string(log).unwrap_or_default();
+        let all = log_facts(&raw);
+        let lookups = recorder.lookups();
+        let slots = recorder.slots();
+        // The CLI of each leader.
+        let mut cli_of: HashMap<ProcessIdentity, &str> = HashMap::new();
+        for (_, provider, url) in &slots {
+            if let Some(process) = url.peer().bound() {
+                cli_of.insert(
+                    process.leader(),
+                    if provider == CLAUDE { CLAUDE } else { CODEX },
+                );
+            }
+        }
+
+        // The table of the steps.
+        let mut lines = vec![
+            "| Step | CLI | Connections | Owner class | Peak open | Refusals | Turn rows |"
+                .to_owned(),
+            "| --- | --- | --- | --- | --- | --- | --- |".to_owned(),
+        ];
+        // The facts of the log part of each step.
+        let parts: Vec<LogFacts> = steps
+            .iter()
+            .enumerate()
+            .map(|(index, step)| {
+                let end = steps.get(index + 1).map_or(raw.len(), |next| {
+                    usize::try_from(next.log_start).unwrap_or(raw.len())
+                });
+                let start = usize::try_from(step.log_start).unwrap_or(0).min(end);
+                log_facts(raw.get(start..end).unwrap_or(""))
+            })
+            .collect();
+        let cli_of_id = |id: &str, step: &str| cli_at(&name_of(members, id), step);
+        for (step, facts) in steps.iter().zip(&parts) {
+            for cli in [CLAUDE, CODEX] {
+                let of_step: Vec<&Lookup> = lookups
+                    .iter()
+                    .filter(|lookup| {
+                        lookup.step == step.name
+                            && lookup.primary
+                            && lookup
+                                .leader
+                                .is_some_and(|leader| cli_of.get(&leader) == Some(&cli))
+                    })
+                    .collect();
+                let classes: BTreeSet<&str> = of_step
+                    .iter()
+                    .map(|lookup| match lookup.answer {
+                        Answer::Owner(class) => class.label(),
+                        Answer::NoOwner => "no owner",
+                        Answer::Error => "lookup error",
+                    })
+                    .collect();
+                let peak = of_step
+                    .iter()
+                    .map(|lookup| lookup.parallel)
+                    .max()
+                    .unwrap_or(0);
+                let refusals = facts
+                    .refusals
+                    .iter()
+                    .filter(|refusal| {
+                        refusal
+                            .member
+                            .as_deref()
+                            .is_none_or(|id| cli_of_id(id, step.name) == cli)
+                    })
+                    .count();
+                let rows: usize = step
+                    .rows
+                    .iter()
+                    .filter(|(member, _)| cli_of_id(&member.0, step.name) == cli)
+                    .map(|(_, rows)| rows)
+                    .sum();
+                lines.push(format!(
+                    "| {} | {cli} | {} | {} | {peak} | {refusals} | {rows} |",
+                    step.name,
+                    of_step.len(),
+                    if classes.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        classes.into_iter().collect::<Vec<_>>().join(", ")
+                    },
+                ));
+            }
+        }
+        result_block("the steps", &lines);
+
+        // The table of the slots.
+        let mut lines = vec![
+            "| Member | CLI | Bound | Learned | Sealed | refused() | Process |".to_owned(),
+            "| --- | --- | --- | --- | --- | --- | --- |".to_owned(),
+        ];
+        let mut process_names: Vec<ProcessIdentity> = Vec::new();
+        for (member, provider, url) in &slots {
+            let name = name_of(members, &member.0);
+            let peer = url.peer();
+            let refused = peer.refused();
+            if refused {
+                faults.push(format!("the slot of {name} has the refused mark"));
+            }
+            let Some(process) = peer.bound() else {
+                faults.push(format!("the slot of {name} has no bound process"));
+                lines.push(format!(
+                    "| {name} | {provider} | no | - | - | {refused} | - |"
+                ));
+                continue;
+            };
+            let leader = process.leader();
+            if !process_names.contains(&leader) {
+                process_names.push(leader);
+            }
+            let number = process_names
+                .iter()
+                .position(|known| *known == leader)
+                .map_or(0, |index| index + 1);
+            let learned = match process.state() {
+                PeerState::Bound(identity) if identity == leader => "leader",
+                PeerState::Bound(_) => "child of the leader",
+                PeerState::Learning => "nothing (learning)",
+            };
+            if matches!(process.state(), PeerState::Learning) {
+                faults.push(format!("the record of {name} learned no process"));
+            }
+            if !process.is_sealed() {
+                faults.push(format!("the record of {name} is not sealed"));
+            }
+            lines.push(format!(
+                "| {name} | {provider} | yes | {learned} | {} | {refused} | {provider} process \
+                 {number} |",
+                process.is_sealed()
+            ));
+        }
+        result_block("the bind slots", &lines);
+
+        // The table of the CLI processes.
+        let mut lines = vec![
+            "| Process | Members | Connections | Owner classes | Peak open | Spawn to first \
+             connection |"
+                .to_owned(),
+            "| --- | --- | --- | --- | --- | --- |".to_owned(),
+        ];
+        for (index, leader) in process_names.iter().enumerate() {
+            let cli = cli_of.get(leader).copied().unwrap_or("?");
+            let names: Vec<String> = slots
+                .iter()
+                .filter(|(_, _, url)| {
+                    url.peer()
+                        .bound()
+                        .is_some_and(|process| process.leader() == *leader)
+                })
+                .map(|(member, _, _)| name_of(members, &member.0))
+                .collect();
+            let of_process: Vec<&Lookup> = lookups
+                .iter()
+                .filter(|lookup| lookup.primary && lookup.leader == Some(*leader))
+                .collect();
+            let classes: BTreeSet<&str> = of_process
+                .iter()
+                .map(|lookup| match lookup.answer {
+                    Answer::Owner(class) => class.label(),
+                    Answer::NoOwner => "no owner",
+                    Answer::Error => "lookup error",
+                })
+                .collect();
+            let peak = of_process
+                .iter()
+                .map(|lookup| lookup.parallel)
+                .max()
+                .unwrap_or(0);
+            // The recorder counts the open connections of a process, not of
+            // a token: a Claude process has one token, a Codex app-server
+            // one token for each thread. So the limit is MAX_PEER_PENDING
+            // for each token of the process. The count is an upper bound: a
+            // socket that the bus closed and the CLI did not yet close counts.
+            if of_process.is_empty() {
+                faults.push(format!(
+                    "{cli} process {} ({}): no checked connection",
+                    index + 1,
+                    names.join(", ")
+                ));
+            }
+            let tokens = names.len().max(1);
+            if peak > MAX_PEER_PENDING * tokens {
+                faults.push(format!(
+                    "{cli} process {}: {peak} open connections at one time for {tokens} tokens, \
+                     over MAX_PEER_PENDING {MAX_PEER_PENDING} for each token",
+                    index + 1
+                ));
+            }
+            lines.push(format!(
+                "| {cli} process {} | {} | {} | {} | {peak} | {} |",
+                index + 1,
+                names.join(", "),
+                of_process.len(),
+                classes.into_iter().collect::<Vec<_>>().join(", "),
+                recorder
+                    .first_connection(*leader)
+                    .map_or_else(|| "-".to_owned(), |time| format!("{} ms", time.as_millis())),
+            ));
+        }
+        result_block("the CLI processes", &lines);
+
+        // The pass rule.
+        for lookup in &lookups {
+            match lookup.answer {
+                Answer::Owner(OwnerClass::Other) if lookup.primary => faults.push(format!(
+                    "step {}: a passing lookup with an owner of the class other",
+                    lookup.step
+                )),
+                Answer::NoOwner | Answer::Error if lookup.primary => faults.push(format!(
+                    "step {}: a lookup with {:?}: the bus refused the connection",
+                    lookup.step, lookup.answer
+                )),
+                _ => {}
+            }
+            if lookup.leader.is_none() {
+                faults.push(format!(
+                    "step {}: a lookup for no known CLI process",
+                    lookup.step
+                ));
+            }
+        }
+        for refusal in all.refusals.iter().chain(&all.peer_refused) {
+            let name = refusal
+                .member
+                .as_deref()
+                .map_or_else(|| "(no member)".to_owned(), |id| name_of(members, id));
+            let phase = match refusal.before_seal.as_deref() {
+                Some("true") => "before the seal",
+                Some("false") => "after the seal",
+                _ => "unknown phase",
+            };
+            faults.push(format!(
+                "a refusal of {name}: reason {}, class {}, {phase}",
+                refusal.reason.as_deref().unwrap_or("-"),
+                refusal.owner.as_deref().unwrap_or("not classified"),
+            ));
+        }
+        if all.bus_lines == 0 {
+            faults.push("the log has no line of the bus: the log check saw nothing".to_owned());
+        }
+        // The calls of the plan.
+        // The successful `members` calls of the member `name` while it ran
+        // on `cli`, from the log part of each step.
+        let calls_of = |name: &str, cli: &str| -> usize {
+            steps
+                .iter()
+                .zip(&parts)
+                .filter(|(step, _)| cli_at(name, step.name) == cli)
+                .map(|(_, facts)| {
+                    members
+                        .iter()
+                        .filter(|(_, member)| member.as_str() == name)
+                        .map(|(id, _)| facts.members_ok.get(&id.0).copied().unwrap_or(0))
+                        .sum::<usize>()
+                })
+                .sum()
+        };
+        let impl_calls = calls_of(IMPL, CLAUDE);
+        let rev_calls = calls_of(REV, CODEX);
+        let mut lines = vec![
+            format!(
+                "impl: {impl_calls} successful members calls (planned 3: the call, the \
+                 subagent, the call after the compaction)"
+            ),
+            format!("rev: {rev_calls} successful members calls (planned 1)"),
+            format!(
+                "the moderators: {} and {} bus calls (the first turn text asks for none)",
+                calls_of(MODERATOR, CLAUDE),
+                calls_of(MODERATOR, CODEX)
+            ),
+            format!(
+                "the idle connections that the bus closed: {}",
+                all.idle_closes
+            ),
+            format!(
+                "the requests with a live token and a method other than POST (the GET of \
+                 Codex): {:?}",
+                all.gets
+                    .iter()
+                    .map(|(id, count)| format!("{}: {count}", name_of(members, id)))
+                    .collect::<Vec<_>>()
+            ),
+            format!(
+                "the requests with no live token (the metadata paths of Codex): {}",
+                all.no_token
+            ),
+            format!("{turn_rows} turn rows of the cap {cap}"),
+        ];
+        // The idle close, then a new connection of impl after it.
+        let impl_leaders: HashSet<ProcessIdentity> = slots
+            .iter()
+            .filter(|(member, _, _)| members.get(member).is_some_and(|name| name == IMPL))
+            .filter_map(|(_, _, url)| url.peer().bound().map(|process| process.leader()))
+            .collect();
+        let reconnect = lookups.iter().any(|lookup| {
+            lookup.step == "after-compact"
+                && lookup.primary
+                && lookup
+                    .leader
+                    .is_some_and(|leader| impl_leaders.contains(&leader))
+        });
+        lines.push(format!(
+            "a new connection of impl after the idle time and the compaction: {}",
+            if reconnect { "yes" } else { "no" }
+        ));
+        // The Codex moderator on the app-server of rev.
+        let leader_of = |name: &str, cli: &str| -> Option<ProcessIdentity> {
+            slots
+                .iter()
+                .filter(|(member, provider, _)| {
+                    provider == cli && members.get(member).is_some_and(|n| n == name)
+                })
+                .find_map(|(_, _, url)| url.peer().bound().map(|process| process.leader()))
+        };
+        let same =
+            leader_of(REV, CODEX).is_some() && leader_of(REV, CODEX) == leader_of(MODERATOR, CODEX);
+        lines.push(format!(
+            "the Codex moderator on the app-server of rev (a second thread on one app-server): {}",
+            if same { "yes" } else { "no" }
+        ));
+        result_block("the facts", &lines);
+        if !same {
+            faults.push(
+                "the Codex moderator did not run on the app-server of rev: L1 did not see a \
+                 second thread on one app-server"
+                    .to_owned(),
+            );
+        }
+        let replace_codex = lookups.iter().any(|lookup| {
+            lookup.step == "replace"
+                && lookup.primary
+                && lookup.leader.is_some()
+                && lookup.leader == leader_of(MODERATOR, CODEX)
+        });
+        if !replace_codex {
+            faults.push(
+                "no checked connection of the Codex app-server in the step replace: L1 did not \
+                 see the check of the Codex moderator"
+                    .to_owned(),
+            );
+        }
+        if impl_calls < 3 {
+            faults.push(format!(
+                "impl made {impl_calls} successful members calls of the 3 of the plan: L1 did \
+                 not see each case"
+            ));
+        }
+        if rev_calls < 1 {
+            faults.push("rev made no successful members call: L1 did not see it".to_owned());
+        }
+        Report { faults }
+    }
+}
+
+/// The dry tests of L1: the cap, the recorder with a fake OS, and the
+/// parse of the log lines. They start no process and run in CI.
+mod l1_dry {
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+    use std::net::{Ipv4Addr, SocketAddrV4};
+    use std::sync::{Arc, Mutex};
+
+    use super::l1::{
+        Answer, CAP_VAR, HARD_CAP, MARGIN, OWNER_CAP, Os, OwnerClass, PEER_REFUSED_TEXT,
+        REFUSAL_TEXT, Recorder, STEPS, cap_of, cli_at, field, log_facts, plan,
+    };
+    use ai_chatrooms::bus_mcp::PeerLookup as _;
+    use ai_chatrooms::drivers::{BusUrl, PeerProcess};
+    use ai_chatrooms::model::MemberId;
+    use ai_chatrooms::process::{ProcessFacts, ProcessIdentity};
+
+    const LEADER: ProcessIdentity = ProcessIdentity {
+        pid: 100,
+        started_at_us: 1_000_000,
+    };
+    const CHILD: ProcessIdentity = ProcessIdentity {
+        pid: 101,
+        started_at_us: 2_000_000,
+    };
+    const OTHER: ProcessIdentity = ProcessIdentity {
+        pid: 200,
+        started_at_us: 500_000,
+    };
+    const LEADER2: ProcessIdentity = ProcessIdentity {
+        pid: 300,
+        started_at_us: 3_000_000,
+    };
+    const CHILD2: ProcessIdentity = ProcessIdentity {
+        pid: 301,
+        started_at_us: 4_000_000,
+    };
+
+    fn facts(identity: ProcessIdentity, ppid: u32) -> ProcessFacts {
+        ProcessFacts {
+            pid: identity.pid,
+            ppid,
+            pgid: identity.pid,
+            started_at_us: identity.started_at_us,
+        }
+    }
+
+    /// A fake OS: the owner of each client end, and the process table.
+    struct FakeOs {
+        held: Arc<Mutex<HashMap<SocketAddrV4, ProcessIdentity>>>,
+        table: Vec<ProcessFacts>,
+    }
+
+    impl Os for FakeOs {
+        fn owner(
+            &self,
+            candidates: &[ProcessIdentity],
+            client: SocketAddrV4,
+            _server: SocketAddrV4,
+        ) -> std::io::Result<Option<ProcessIdentity>> {
+            Ok(self
+                .held
+                .lock()
+                .unwrap()
+                .get(&client)
+                .copied()
+                .filter(|owner| candidates.contains(owner)))
+        }
+
+        fn facts(&self, pid: u32) -> Option<ProcessFacts> {
+            self.table.iter().copied().find(|facts| facts.pid == pid)
+        }
+
+        fn now_us(&self) -> Option<i64> {
+            Some(LEADER.started_at_us + 1_500)
+        }
+    }
+
+    fn port(port: u16) -> SocketAddrV4 {
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)
+    }
+
+    const SERVER: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9000);
+
+    struct Rig {
+        recorder: Recorder,
+        held: Arc<Mutex<HashMap<SocketAddrV4, ProcessIdentity>>>,
+        first: Arc<PeerProcess>,
+        second: Arc<PeerProcess>,
+    }
+
+    /// Two CLI processes: `LEADER` (with the child `CHILD`) for the member
+    /// `a`, and `LEADER2` (with the child `CHILD2`) for the member `b`.
+    fn rig() -> Rig {
+        let held = Arc::new(Mutex::new(HashMap::new()));
+        let recorder = Recorder::new(Box::new(FakeOs {
+            held: Arc::clone(&held),
+            table: vec![
+                facts(LEADER, 1),
+                facts(CHILD, LEADER.pid),
+                facts(OTHER, 1),
+                facts(LEADER2, 1),
+                facts(CHILD2, LEADER2.pid),
+            ],
+        }));
+        let first = PeerProcess::new(LEADER);
+        let second = PeerProcess::new(LEADER2);
+        for (member, process) in [("a", &first), ("b", &second)] {
+            let url = BusUrl::new(format!("http://127.0.0.1:9000/mcp/{member}"));
+            url.peer().bind(Arc::clone(process)).unwrap();
+            recorder.add_slot(MemberId(member.to_owned()), "claude", url);
+        }
+        Rig {
+            recorder,
+            held,
+            first,
+            second,
+        }
+    }
+
+    #[test]
+    fn the_cap_needs_the_variable_and_a_value_in_the_range() {
+        assert_eq!(plan(), 7, "the plan of the docs: {STEPS:?}");
+        assert!(OWNER_CAP < plan(), "the plan is over the cap of the owner");
+        let stop = cap_of(None).unwrap_err();
+        assert!(stop.contains(CAP_VAR) && stop.contains("7"), "{stop}");
+        assert!(cap_of(Some(OsString::new())).is_err());
+        assert_eq!(cap_of(Some(OsString::from("8"))), Ok(plan() + MARGIN));
+        assert_eq!(cap_of(Some(OsString::from("7"))), Ok(7));
+        assert_eq!(cap_of(Some(OsString::from("9"))), Ok(HARD_CAP));
+        assert!(cap_of(Some(OsString::from("6"))).is_err());
+        assert!(cap_of(Some(OsString::from("10"))).is_err());
+        assert!(cap_of(Some(OsString::from("eight"))).is_err());
+    }
+
+    #[test]
+    fn the_moderator_is_on_claude_until_the_replace() {
+        assert_eq!(cli_at("impl", "replace"), "claude");
+        assert_eq!(cli_at("rev", "start"), "codex");
+        assert_eq!(cli_at("moderator", "start"), "claude");
+        assert_eq!(cli_at("moderator", "after-compact"), "claude");
+        assert_eq!(cli_at("moderator", "replace"), "codex");
+    }
+
+    #[test]
+    fn the_recorder_gives_the_answer_of_the_os_and_records_the_class() {
+        let rig = rig();
+        rig.recorder.set_step("start");
+        rig.held.lock().unwrap().insert(port(1), LEADER);
+        rig.held.lock().unwrap().insert(port(2), CHILD2);
+        // The lookups of step 5 while the records learn.
+        let answer = rig.recorder.owner(&[LEADER, CHILD], port(1), SERVER);
+        assert_eq!(answer.unwrap(), Some(LEADER));
+        let answer = rig.recorder.owner(&[LEADER2, CHILD2], port(2), SERVER);
+        assert_eq!(answer.unwrap(), Some(CHILD2));
+        rig.first
+            .learn(LEADER, &[facts(LEADER, 1), facts(CHILD, LEADER.pid)]);
+        rig.first.seal();
+        // A lookup with no owner: the bus refuses.
+        rig.recorder.set_step("calls");
+        let answer = rig.recorder.owner(&[LEADER], port(3), SERVER);
+        assert_eq!(answer.unwrap(), None);
+        // A lookup for the class of a refusal (each process of the system):
+        // not of step 5.
+        rig.held.lock().unwrap().insert(port(3), OTHER);
+        let _ = rig
+            .recorder
+            .owner(&[OTHER, LEADER2, CHILD2], port(3), SERVER);
+        // A lookup of a process that no slot holds.
+        let _ = rig.recorder.owner(&[OTHER], port(3), SERVER);
+
+        let lookups = rig.recorder.lookups();
+        assert_eq!(lookups.len(), 5);
+        assert_eq!(lookups[0].step, "start");
+        assert_eq!(lookups[0].leader, Some(LEADER));
+        assert!(lookups[0].primary);
+        assert_eq!(lookups[0].answer, Answer::Owner(OwnerClass::Leader));
+        assert_eq!(lookups[1].leader, Some(LEADER2));
+        assert_eq!(lookups[1].answer, Answer::Owner(OwnerClass::Child));
+        assert_eq!(lookups[2].step, "calls");
+        assert!(lookups[2].primary, "the bound identity alone is step 5");
+        assert_eq!(lookups[2].answer, Answer::NoOwner);
+        assert_eq!(lookups[3].leader, Some(LEADER2));
+        assert!(!lookups[3].primary);
+        assert_eq!(lookups[4].leader, None);
+        drop(rig.second);
+    }
+
+    #[test]
+    fn the_class_other_is_a_process_outside_the_tree() {
+        let rig = rig();
+        // A fake answer of the OS that names a process that is not a
+        // candidate: the recorder reports its class, never its pid.
+        struct Wrong;
+        impl Os for Wrong {
+            fn owner(
+                &self,
+                _candidates: &[ProcessIdentity],
+                _client: SocketAddrV4,
+                _server: SocketAddrV4,
+            ) -> std::io::Result<Option<ProcessIdentity>> {
+                Ok(Some(OTHER))
+            }
+            fn facts(&self, pid: u32) -> Option<ProcessFacts> {
+                (pid == OTHER.pid).then(|| facts(OTHER, 1))
+            }
+            fn now_us(&self) -> Option<i64> {
+                None
+            }
+        }
+        let recorder = Recorder::new(Box::new(Wrong));
+        let url = BusUrl::new("http://127.0.0.1:9000/mcp/c".to_owned());
+        url.peer().bind(Arc::clone(&rig.first)).unwrap();
+        recorder.add_slot(MemberId("c".to_owned()), "codex", url);
+        let _ = recorder.owner(&[LEADER, CHILD], port(5), SERVER);
+        let lookups = recorder.lookups();
+        assert_eq!(lookups[0].answer, Answer::Owner(OwnerClass::Other));
+        assert_eq!(OwnerClass::Other.label(), "other");
+    }
+
+    #[test]
+    fn the_peak_counts_the_connections_that_are_still_open() {
+        let rig = rig();
+        rig.recorder.set_step("calls");
+        for client in 10..14 {
+            rig.held.lock().unwrap().insert(port(client), LEADER);
+            let _ = rig.recorder.owner(&[LEADER, CHILD], port(client), SERVER);
+        }
+        // Two connections close; the next one counts the open ones only.
+        rig.held.lock().unwrap().remove(&port(10));
+        rig.held.lock().unwrap().remove(&port(11));
+        rig.held.lock().unwrap().insert(port(14), LEADER);
+        let _ = rig.recorder.owner(&[LEADER, CHILD], port(14), SERVER);
+        let parallel: Vec<usize> = rig
+            .recorder
+            .lookups()
+            .iter()
+            .map(|lookup| lookup.parallel)
+            .collect();
+        assert_eq!(parallel, [1, 2, 3, 4, 3]);
+    }
+
+    #[test]
+    fn the_log_facts_find_each_refusal_and_each_call() {
+        let member = "0b1c-member";
+        let text = format!(
+            "2026-12-30T10:00:00.000001Z  WARN ai_chatrooms::bus_mcp::server: {REFUSAL_TEXT}: \
+             the request did not come from the process of its CLI member={member} \
+             reason=\"other_process\" owner=\"other\" before_seal=false\n\
+             2026-12-30T10:00:00.000002Z DEBUG ai_chatrooms::bus_mcp::server: {REFUSAL_TEXT} \
+             member={member} reason=\"unknown\" before_seal=true\n\
+             2026-12-30T10:00:00.000003Z  INFO ai_chatrooms::supervisor::manager: supervisor: \
+             {PEER_REFUSED_TEXT} member={member} reason=\"other_process\" owner=\"other\" \
+             before_seal=false\n\
+             2026-12-30T10:00:00.000004Z DEBUG ai_chatrooms::bus_mcp::tools: bus tool result \
+             tool=members member={member} ok=true\n\
+             2026-12-30T10:00:00.000005Z DEBUG ai_chatrooms::bus_mcp::tools: bus tool result \
+             tool=send member={member} ok=false\n\
+             2026-12-30T10:00:00.000006Z DEBUG ai_chatrooms::bus_mcp::server: the bus closes \
+             an idle connection\n\
+             2026-12-30T10:00:00.000007Z DEBUG ai_chatrooms::bus_mcp::server: a bus request \
+             with a method other than POST member={member}\n\
+             2026-12-30T10:00:00.000008Z DEBUG ai_chatrooms::bus_mcp::server: a bus request \
+             with no valid token\n\
+             2026-12-30T10:00:00.000009Z  INFO ai_chatrooms::hub: a line of another module\n"
+        );
+        let facts = log_facts(&text);
+        assert_eq!(facts.refusals.len(), 2);
+        assert_eq!(facts.refusals[0].member.as_deref(), Some(member));
+        assert_eq!(facts.refusals[0].reason.as_deref(), Some("other_process"));
+        assert_eq!(facts.refusals[0].owner.as_deref(), Some("other"));
+        assert_eq!(facts.refusals[0].before_seal.as_deref(), Some("false"));
+        assert_eq!(facts.refusals[1].owner, None);
+        assert_eq!(facts.refusals[1].before_seal.as_deref(), Some("true"));
+        assert_eq!(facts.peer_refused.len(), 1);
+        assert_eq!(facts.members_ok.get(member), Some(&1));
+        assert_eq!(facts.calls.get(member), Some(&2));
+        assert_eq!(facts.idle_closes, 1);
+        assert_eq!(facts.gets.get(member), Some(&1));
+        assert_eq!(facts.no_token, 1);
+        assert_eq!(facts.bus_lines, 7);
+        assert_eq!(field("a b=\"c\" d=e", "b").as_deref(), Some("c"));
+        assert_eq!(field("a b=c", "x"), None);
+    }
+}
