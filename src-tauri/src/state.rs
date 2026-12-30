@@ -46,6 +46,7 @@ use crate::notify::{
     Desktop, NoNotices, Notices, Notifier, NotifierOptions, StartState, TauriDesktop,
 };
 use crate::process::{ProcessManager, ProcessSpawner, QUIT_GRACE, platform};
+use crate::store::copy::Removed;
 use crate::store::{DATABASE_FILE, Store};
 use crate::supervisor::manager::{SupervisorOptions, spawn_supervisor_with};
 use crate::supervisor::{SupervisorDeps, SupervisorError, SupervisorHandle, supervisor_channel};
@@ -1695,6 +1696,18 @@ pub async fn launch<R: Runtime>(app: &AppHandle<R>, config: CoreConfig) {
         core.shutdown().await;
         return;
     };
+    // The updater (`docs/design-updater.md`, sections 8.1 and 8.3): the
+    // start is complete. The key `app.lastStartedVersion`, then the removal
+    // of the older database copies. A failure is only logged.
+    match core.store().complete_start().await {
+        Ok(removed) if removed != Removed::default() => {
+            tracing::info!(?removed, "older database copies are removed");
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(%error, "the end of the start could not clean the database copies")
+        }
+    }
     state.set_ready(Arc::clone(&core));
     // The smoke test of the release reads the pid from this line
     // (`docs/design-m4.md`, section 11.3).
