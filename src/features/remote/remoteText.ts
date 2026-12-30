@@ -1,0 +1,181 @@
+// The texts of the settings group "Remote access" (docs/design-phone.md,
+// sections 8, 9, 10, 13, 18 and 19.3). The sentences of sections 19.3 and 18
+// are approved by the owner: keep them word for word.
+
+import type { Reason } from "../../bindings/Reason";
+import type { RemoteState } from "../../bindings/RemoteState";
+import type { StayAwake } from "../../bindings/StayAwake";
+import type { UpdateSystem } from "../../bindings/UpdateSystem";
+
+/** Section 19.3: the sentences for each system, next to the switch. */
+export const PAIRED_PHONE_TEXT =
+  "A paired phone can do almost all that you can do at this computer. Pair only your own phone.";
+
+export const RELAY_TEXT =
+  "The company that runs the relay can see your IP address and when you use the app, but not what you write. A relay that does not follow its protocol can also show all the IP addresses of this computer, also those of your local network, to a device of its choice.";
+
+export const ADDRESS_TEXT =
+  "While remote access is on, a device that knows the address of this computer in the app can find its IP addresses. A removed phone and a person who saw the QR code know this address.";
+
+export const LOST_PHONE_TEXT =
+  "If you lose your phone, remove it at the computer as soon as you can. From the phone app you cannot let a phone in, only remove one.";
+
+/**
+ * Section 19.3, on Windows and Linux, next to the switch and in the question
+ * "Turn on remote access?". The design names the CLI whose allowed commands
+ * run with no sandbox. No file of `src/features/` may hold a provider name
+ * (`src/core/providerNames.test.ts`), so this text has the words of the
+ * question of the core (`OTHER_SYSTEM_WARNING` in
+ * `src-tauri/src/remote/notices.rs`), and the page and the question say the
+ * same.
+ */
+export const OTHER_SYSTEM_TEXT =
+  "On this system, a program that runs as your user can turn on remote access and let in a device of its choice. An agent is such a program when it runs a command with no sandbox: on Full auto, after 'Allow once' or an 'Always allow' rule, and each allowed command of an agent whose CLI runs allowed commands with no sandbox. The app tells you at each start which phones are paired.";
+
+/** Section 18: the relays and their terms. */
+export const PREVIEW_TEXT =
+  "Remote access is a preview with no promise. It uses the free public relays of the company behind iroh. The company says that they are for “development and hobby use only”, with a speed limit and no promise of service, and: “We recommend against using public relays for sensitive or confidential data.” The content of your connections is encrypted from end to end, so the relay cannot read it. But the relay sees the IP addresses, the times and the amounts of data.";
+
+/** The texts next to the switch, in their order. The system text is only for Windows and Linux. */
+export function switchTexts(system: UpdateSystem | null): string[] {
+  const texts = [PAIRED_PHONE_TEXT, RELAY_TEXT, ADDRESS_TEXT];
+  // As the question of the core (`turn_on_question`): each system that is
+  // not macOS gets the warning, also when the system is not known.
+  if (system !== "macos") {
+    texts.push(OTHER_SYSTEM_TEXT);
+  }
+  texts.push(LOST_PHONE_TEXT);
+  return texts;
+}
+
+/** Section 10: the questions of the OS at the first start, before the user turns remote access on. */
+export function networkText(system: UpdateSystem | null): string | null {
+  switch (system) {
+    case "macos":
+      return "macOS can ask if the app may find devices on your local network. If you refuse, the relay still works.";
+    case "windows":
+      return "The Windows firewall can ask at the first start. If you refuse, the relay still works.";
+    case "linux":
+      return null;
+    default:
+      return "Your system can ask if the app may use the local network, or its firewall can ask. If you refuse, the relay still works.";
+  }
+}
+
+/** Section 9.4: the page in the state `starting`. */
+export const STARTING_TEXT = "Your computer can ask for your permission to use the key.";
+
+/** Section 8.1, step 2. */
+export const PASSWORD_TEXT = "This text is like a password for 5 minutes.";
+
+/** Section 13.3. */
+export const STAY_AWAKE_TEXT =
+  "It has an effect only while remote access is on. It stops only the sleep of an idle computer, not of the screen. A laptop still sleeps when it is closed, and a computer that sleeps cannot be reached.";
+
+export const STAY_AWAKE_LABELS: Record<StayAwake, string> = {
+  while_agents_work: "While agents work",
+  while_remote_access_is_on: "While remote access is on",
+  never: "Never",
+};
+
+/** Section 13.2. */
+export const START_AT_LOGIN_TEXT =
+  "The app starts with no window when you log in. It turns off when remote access turns off.";
+
+/** Section 18. */
+export const OWN_RELAY_TEXT =
+  "One https URL of a relay that you run. Leave it empty to use the public relays. The QR code gives it to the phone, and a paired phone finds a new relay through the lookup.";
+
+/** Section 9.2. */
+export const RESET_TEXT =
+  "Your computer asks first. The app makes a new key and forgets each paired phone. Each phone must pair again.";
+
+/** Section 8.3. */
+export const NOT_CONFIRMED_TEXT =
+  "Not confirmed: the phone did not connect since it was paired. The entry ends after 10 minutes with no connection.";
+
+/** The state of the switch, in a few words. */
+export function stateText(state: RemoteState): string {
+  switch (state.kind) {
+    case "off":
+      return "Off";
+    case "starting":
+      return "Starting…";
+    case "on":
+      return "On";
+    case "failed":
+      return "Not on";
+  }
+}
+
+/**
+ * Why remote access is not on (`RemoteState::Failed`). Each kind of the core
+ * has its sentence; a kind that this build does not know (a newer core) gets
+ * a general sentence that is true for each one. `endpoint_failed` also covers
+ * a mark "off" that the app could not remove and a core that did not start:
+ * its sentence never says that the app stops.
+ */
+export function failedText(reason: Reason | { kind: string }): string {
+  switch (reason.kind) {
+    case "settings_changed":
+      return "The settings of remote access changed outside the app. Reset remote access makes a new file and a new key, and each phone must pair again.";
+    case "key_store_refused":
+      return "The access to the key store was refused. Choose Try again, then allow the access in the question of your computer.";
+    case "key_store_locked":
+      return "The key store is locked. Unlock it, then choose Try again.";
+    case "key_store_failed":
+      return "The key store did not answer. Choose Try again.";
+    case "no_key_store":
+      return "This system has no key store (on Linux, a Secret Service), so remote access cannot turn on.";
+    case "key_unreadable":
+      return "An entry of the key store cannot be read. The app does not replace it: Reset remote access makes new keys, and each phone must pair again.";
+    case "no_relay":
+      return "No relay answers. Phones on the same network can still connect directly.";
+    case "endpoint_failed":
+      return "Remote access did not start. The log of the app has the cause.";
+    default:
+      return "Remote access does not work now. The log of the app has the cause.";
+  }
+}
+
+/** The failed states where "Try again" (a "Turn on") can help. */
+export function canTryAgain(reason: Reason | { kind: string }): boolean {
+  return reason.kind !== "settings_changed" && reason.kind !== "key_unreadable";
+}
+
+/** Why a pairing ended (`PairingStep::Ended`). Unknown kinds get a general sentence. */
+export function endedText(reason: Reason | { kind: string; side?: string }): string {
+  switch (reason.kind) {
+    case "no_code":
+      return "The code ended. Pair the phone again.";
+    case "wrong_code":
+      return "A phone sent a wrong code. The code is ended. Pair the phone again.";
+    case "code_used":
+      return "Another device used this code. Pair the phone again.";
+    case "declined":
+      return "You chose Do not allow. The phone was not paired.";
+    case "too_many_phones":
+      return "This computer has 8 paired phones. Remove a phone, then pair again.";
+    case "bad_device_key":
+      return "The computer refused the key of the phone. Pair the phone again.";
+    case "version":
+      return "side" in reason && reason.side === "phone"
+        ? "Update the phone app, then pair again."
+        : "Update the app on the computer, then pair again.";
+    default:
+      return "The pairing ended. Pair the phone again.";
+  }
+}
+
+/** The line under the QR code (section 8.1, step 3). */
+export const SCAN_TEXT = "Scan this code with the phone app, or type the text into it.";
+
+/** The pairing step `asking` (section 8.1, step 5): the question is a panel of the OS, not of this page. */
+export const ASKING_TEXT =
+  "Answer the question of your computer. Allow only when your phone shows the same number. If your phone shows an error or no number, choose Do not allow.";
+
+/** The time left of a code, as "m:ss". */
+export function timeLeft(endsAt: number, now: number): string {
+  const seconds = Math.max(0, Math.ceil((endsAt - now) / 1000));
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
