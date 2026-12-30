@@ -16,6 +16,7 @@ import { NotificationsGroup, type NotificationsGroupProps } from "./Notification
 import { ProvidersGroup, type ProvidersGroupProps } from "./ProvidersGroup";
 import { ReadFailedGroup } from "./ReadFailedGroup";
 import { RoomDefaultsGroup, type RoomDefaultsGroupProps } from "./RoomDefaultsGroup";
+import { UpdatesGroup, type UpdatesGroupProps } from "./UpdatesGroup";
 import "./settings.css";
 
 export type SettingsPageProps = {
@@ -35,6 +36,8 @@ export type SettingsPageProps = {
   roomDefaultsGroup?: RoomDefaultsGroupProps | null;
   notificationsGroup?: NotificationsGroupProps | null;
   dataGroup?: DataGroupProps | null;
+  /** The group "Updates" (docs/design-updater.md, section 9.1). `null`: no status yet. */
+  updatesGroup?: UpdatesGroupProps | null;
   /**
    * The error of the last read of each M4 group, or `null`. A group whose
    * read failed shows the error text in its place.
@@ -140,6 +143,7 @@ export function SettingsPage(props: SettingsPageProps): JSX.Element {
           props.notificationsGroup != null && <NotificationsGroup {...props.notificationsGroup} />,
         )}
         {group("dataGroup", props.dataGroup != null && <DataGroup {...props.dataGroup} />)}
+        {props.updatesGroup != null && <UpdatesGroup {...props.updatesGroup} />}
       </div>
     </section>
   );

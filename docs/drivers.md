@@ -6155,3 +6155,142 @@ Evidence: the public source of openai/codex, `codex-rs/features/src/lib.rs` at t
   - `codex_4_kill_in_a_turn_then_resume`: each step passed with the keys: the turn, the kill in a turn, the `thread/resume` in 0.6 s with the start checks, and the turn after it. Then the test failed at its end: one process was left after 15 s. The keys do not cause this failure. The same test failed the same way on `develop` with no keys. The cause is the limit of `docs/design.md`, section 4.5 (issue #454; PR #455 changes the test).
 - **Not tested:** the keys on Linux, the keys with 0.158.0, and which key is sufficient alone.
 - **Before a recording goes into `tests/fixtures/`:** by the source of 0.177.4 (`thread_processor.rs`), with plugins off the results of `thread/start` and `thread/resume` can list the plugin IDs of the user in `disabledPluginIds`. No run has shown it. The scrub of the live records does not know this field: look at it before you commit a recording, because the repository is public.
+
+## The bus identity (#431)
+
+Spike S1 and S1-T of issue #560 (`docs/design-agent-identity.md`, section 11.2): which process opens each bus connection of each real CLI. The test is `src-tauri/tests/live_identity.rs`, with its parts in `src-tauri/tests/identity_spike/`. It runs on macOS only.
+
+### How the test records
+
+- The bus of the test is a recording server on loopback (`identity_spike/bus.rs`). It has the server name `room`, the URL form `/mcp/<64 hex characters>`, the transport settings of the real bus (`rmcp`, stateless, JSON responses) and the agent tools `send`, `members` and `read_log` with fixed results. It refuses nothing. The real `BusServer` has no place for a lookup before issue #563, so the test does not use it. The connections of the CLI do not depend on the result of a tool.
+- For each accepted connection, the server first asks `/usr/sbin/lsof` (no admin right) which process holds the client end, and serves the connection after the answer. R1 does the same before the first request. One `lsof` gets 6 s; at the limit the test kills it through its own handle, and the connection gets the result "cannot tell". With exit code 0 or 1, the rows of the client end are the answer: `lsof` exits with 1 when a pid of its list ended, also when it printed the row (run 1 below). Each other exit code is "cannot tell".
+- The results name only the relation of the owner to the CLI process that the test started: "leader", "child", "grandchild", "deeper" or "other". No pid, token or bus URL goes to the results.
+- Pass criterion (design section 11.2): each connection of one CLI process has one and the same owner, and that owner is the leader or a direct child of it.
+- Each case has one of three results. PASS: the criterion holds. FAIL: a found owner breaks it (a grandchild, a deeper or another process, two owners for one CLI process, or a socket with more than one holder). NOT DECIDED: the run could not decide (no connection, an `lsof` error or time-out, no known CLI process, a client that closed before the lookup, or a missing tool call). The verdict line of each group says "yes", "no" or "not decided" for each CLI. "Not decided" is never "R1 cannot ship".
+
+### Differences of the recording bus from the real bus
+
+- The recording bus closes no idle connection. The real bus closes one after `IDLE_LIMIT` (30 s). A CLI can thus keep more connections open on the recording bus, and it does not reconnect after an idle close. The count of case 7 can be higher than on the real bus: do not take it for `MAX_PEER_PENDING` with no margin of judgement.
+- The lookup takes milliseconds (`lsof`; a search of all processes when the CLI process is not known yet), not microseconds as the system call of issue #561. A CLI waits that long for the first answer of each connection.
+- The owner result does not depend on these differences: each connection shows its holder, and a shared socket shows each holder.
+
+### The groups
+
+| Group | Command | Cost | Login |
+| --- | --- | --- | --- |
+| S1 | `AICHATROOMS_LIVE_TESTS=1 pnpm --dir <worktree> test:rust --test live_identity s1_no_turn -- --nocapture --test-threads=1` | 0 turns | none expected: throwaway `HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `TMPDIR` and XDG folders; the run records if each CLI found a login |
+| S1-T | `AICHATROOMS_LIVE_TESTS=1 pnpm --dir <worktree> test:rust --test live_identity s1t_turns -- --nocapture --test-threads=1` | 3 real turns and 1 compaction step (a hard cap in the code) | the subscription login |
+
+- **S1.** Each CLI gets a short pass list of the variables of the test (`PATH`, `LANG`, `LC_*`, `TERM`, `USER`, `LOGNAME`, `SHELL`) from the base environment of the product for a child, then the throwaway folders, then the build of the product, which removes the API-key variables. The test reads no file of the CLI folders of the user and never reads the Keychain. Claude Code can look in the Keychain for an entry of the throwaway folder. The case "login found" records yes or no for each CLI, with no value. The test stamps the size and time of `~/.claude.json`, `~/.claude`, `~/.claude/projects`, `~/.codex` and `~/.codex/sessions` before and after (`stat` only). A change is INFO: another CLI session of the user can run at the same time. Case 6 runs only with `AICHATROOMS_LIVE_NPM_CLAUDE` and `AICHATROOMS_LIVE_NPM_CODEX`: the absolute path of the npm launcher of each CLI.
+- **S1-T.** The model is `moderatorDefault` of `providers.json` at the effort `low`, with the preset Ask, in an empty folder outside any repository that is not trusted. Before any process starts, the test checks that this folder is not below the home folder and not inside a git repository; else the group writes NOT DECIDED and starts no process. The test denies each permission request and stops the turn (`DenyAndStop`), but a request for the subagent tool of Claude Code in t1. The results list each denied request, and a case with a denied request is NOT DECIDED. Each `TurnStarted` counts: a turn with no planned prompt, a second turn in a planned turn or in the compaction step, or a subagent call with `run_in_background: true` stops the test and each process at once. t1 reads the raw output of the CLI (a recording wrapper in the temporary folder of the test): it passes only when a `members` call has the ID of the subagent call in `parent_tool_use_id` and the main agent made no `members` call. As each live test with the login, S1-T writes the state and the session files of both CLIs to the CLI folders of the user. A Codex session file can hold the bus URL of the test with its token. That token is of no use after the run, because the recording bus stops with the test.
+
+Each group writes `results.md` and `connections.md` to `src-tauri/target/tmp/live/live_identity-<unix seconds>/`.
+
+### Results
+
+<!-- RESULTS OF #560: write the results of the runs of the owner here. For each case on macOS: the CLI versions, the answer, and if R1 as designed can ship for each CLI. The number for MAX_PEER_PENDING (case 7). Windows and Linux: not verified. -->
+
+The verdict below is for macOS. It comes from run 2 of S1 and run 1 of S1-T (head `9add1f3`) and run 3 of S1 (head `6bffe51`), all on 30 December 2026. Run 1 of S1 had a fault of the spike, and is kept below for the history.
+
+| CLI, install and version (macOS) | S1 (no turn) | S1-T (turns) | R1 as designed can ship |
+| --- | --- | --- | --- |
+| Claude Code 2.1.358, native program | yes: c1 PASS | yes: t1 PASS, t3 PASS | yes |
+| Codex 0.177.4, native program | yes: c2 PASS, c5 with R3 PASS | yes: t2 PASS | yes |
+| Claude Code 2.1.358, npm package (a native program behind the link of `node_modules/.bin`) | yes: c6 PASS | not run | yes, for the cases of S1 |
+| Codex 0.180.0, npm package (the Node launcher `bin/codex.js`) | yes: c6 PASS | not run | yes, for the cases of S1 |
+
+Each connection of each CLI process had one owner, and that owner was the leader: the process with the pid and the start time of the process that the test started. No connection had a child, a grandchild or another process as its owner. The largest number of parallel connections at a start (case 7) was 1 for Claude Code and 2 for Codex (one for each thread). For the Codex launcher, "leader" does not say which program ran at that pid: see "The npm launcher of Codex and O3" below.
+
+**Not tested.** Run S1 and S1-T again for each later version of a CLI: the verdict holds only for the versions above.
+
+- The learn step of a direct child (design section 7.2, O3) with a real CLI. In run 3 the Codex launcher made no child that connected (see below). The case of a child happens with a Node that has no `process.execve`, and on Windows. Issues #562 and #563 test it with a fake launcher.
+- A version manager shim in front of Node or of a CLI.
+- The turn cases (S1-T) with an npm install.
+- Windows and Linux: no run (design section 12; R1 is on macOS only in v0.2.0, O9).
+- The real bus: the recording bus closes no idle connection, and it refuses nothing. L1 and L2 of issue #565 run the real bus with the check on.
+- The helper `codex-code-mode-host` of Codex: the test does not record if it ran in t2. No connection came from a process other than the leader.
+
+#### Run 2 of S1, 30 December 2026
+
+- **The run.** `s1_no_turn` on the head `9add1f3`, macOS, claude 2.1.358 and codex-cli 0.177.4 (native programs). 0 turns. The test saw 9 processes, and none was left. The two settings files did not change, and the stamps of the CLI folders of the user did not change. Exit code 0.
+- **c1 (Claude Code start): PASS.** One connection, owner "leader". The CLI sent `server/discover` and `tools/list`, two times, on that one connection.
+- **c3 (reconnect with no launch file): INFO.** The same as in run 1: after the test removed the MCP configuration file, `mcp_reconnect` succeeded (bus state `connected`) with 2 requests on the open connection and no new connection.
+- **c2 (Codex, two threads and `mcpServer/tool/call`): PASS.** Both threads started, and both tool calls (`members`) succeeded. Codex opened one connection for each thread: 2 connections, owner "leader" for each, one owner process. Each connection carried `initialize`, `notifications/initialized`, `tools/list` and `tools/call`. The lookup took 28 to 43 ms for each connection.
+- **Login found with the throwaway folders:** no for Claude Code, no for Codex.
+- **c4 (the token in the folders of the CLI): INFO.** Not found, for either CLI.
+- **c5 (proxy variables).** With `HTTP_PROXY` and no `NO_PROXY`, each CLI sends the bus requests to the proxy, and the bus saw no connection: Claude Code gets the bus state `failed`, and the Codex `thread/start` fails, because the bus is a required server and the proxy answered 502. With the value of R3 (`NO_PROXY` and `no_proxy` = `127.0.0.1,localhost`), each CLI connects to the bus directly, and the owner is "leader": PASS for both. Codex still sent 4 other connections to the proxy. None was to the bus.
+- **c6 (npm install): SKIPPED.** Both CLIs on the machine are native programs.
+- **c7 (parallel connections at the start): INFO.** Claude Code 1, Codex 2.
+- **Verdict of the run:** Claude Code "yes", Codex "yes".
+
+#### Run 3 of S1, 30 December 2026: case 6, the npm packages
+
+- **The run.** `s1_no_turn` on the head `6bffe51`, macOS. The owner installed the npm packages of both vendors into a scratch folder (no global install) and gave the two files of `node_modules/.bin` in `AICHATROOMS_LIVE_NPM_CLAUDE` and `AICHATROOMS_LIVE_NPM_CODEX`. 0 turns. The test saw 16 processes, and none was left. The settings files and the stamps of the CLI folders of the user did not change. Exit code 0.
+- **Cases 1 to 5 and 7** with the native programs: the same results as run 2 (c1 PASS, c2 PASS, c5 with R3 PASS for both CLIs, c7 Claude Code 1 and Codex 2). Verdict "yes" for both CLIs.
+- **c6 Claude Code npm package: PASS.** Version 2.1.358. Bus state `connected`. 1 connection, owner "leader", 1 owner process. The file `node_modules/.bin/claude` is a link to `bin/claude.exe` of the package. On macOS that file is a native Mach-O program, not a Node script. So this package version starts no launcher process on macOS: the test started the native program.
+- **c6 Codex npm package: PASS.** Version codex-cli 0.180.0 (newer than the native 0.177.4 of the other cases). Both tool calls succeeded. 2 connections (one for each thread), owner "leader" for each, 1 owner process. The file `node_modules/.bin/codex` is a link to `bin/codex.js` of the package, a Node script (`#!/usr/bin/env node`).
+
+#### The npm launcher of Codex and O3
+
+- **What the spike calls "leader".** The spike takes the identity (pid and start time) of the process that `ProcessManager` started, right after the start (`identity_spike/cli.rs`, `Proc::spawn`). "Leader" means that the process that holds the client end has that pid and that start time (`identity_spike/owner.rs`, `relation`). The result does not record the program that runs at that pid. An `exec` keeps the pid and the start time. So the classes of the spike cannot tell the Node launcher from a program that replaced it by `exec` at the same pid.
+- **What the record shows.** The holder of each Codex connection had the pid of the started process. It was not a child of it. So the launcher did not start a separate process that opened the bus connections.
+- **What the launcher source says** [vendor: `bin/codex.js` of the package 0.180.0, read on 30 December 2026]. On a system other than Windows, with a Node that has `process.execve`, the launcher replaces its own process with the native program (`execve`, the same pid). Else it starts the native program as a child and forwards the signals. The kernel also runs `/usr/bin/env` and then Node at the same pid, for the `#!` line. The Node launcher has no MCP client. So the holder at the leader pid was, most likely, the native program after the `execve`. The run did not record the Node version or the program image, so this is an inference from the source and the record, not a recorded fact.
+- **What it means for R1.** In this run R1 binds the leader, and no learn step is needed. A bind taken at the start stays valid after the `execve`, because the pid and the start time stay the same. Thus the identity of a bind must stay the pid and the start time only, never the path or the image of the program. The learn step of a direct child (O3: "accept the one program that an npm launcher starts directly, before the first turn") did not run in this test. It runs on Windows (always a child, design section 12) and on Unix with a Node that has no `process.execve`.
+- **Tests for #562 and #563** (fake processes, no real CLI). A fake launcher that:
+  1. replaces itself by `exec` with a program that connects: the bind of the leader passes, with no learn;
+  2. starts one child that connects before the seal: the child is learned and bound; later requests of the child pass; a request from the launcher itself after the learn gets `404`;
+  3. starts one child that connects only after the seal: `404`;
+  4. starts the connecting program as a grandchild (a shim): `404`, and the start check fails with the error of section 7.5;
+  5. starts two children that both connect before the seal: only the first one is learned, and the second one gets `404`.
+
+#### Run 1 of S1-T, 30 December 2026
+
+- **The run.** `s1t_turns` on the head `9add1f3`, macOS, the same versions, the subscription login, the model of `moderatorDefault` at the effort `low`, the preset Ask. 3 real turns and 1 compaction step (the cap). Claude Code: 2 turns in 17 s, 2 processes seen. Codex: 1 turn in 6 s, 5 processes seen. None was left. The settings files did not change. Exit code 0.
+- **t1 (a Claude Code subagent calls `members`): PASS.** One subagent call. In the raw output of the CLI, the subagent made 1 `members` call and the main agent made none. The bus saw 1 `members` call in that turn. No permission request came in the turn: Claude Code ran the subagent tool on Ask with no request, and the launch settings allow the bus tools. So the case passed with no request: the test allowed nothing ("allowed requests []") and denied nothing.
+- **t3 (Claude Code calls `members` after a compaction): PASS.** The same CLI process after the compaction step. The bus saw 1 `members` call. No denied request.
+- **The Claude Code connections of t1 and t3.** One connection for the whole process, owner "leader", open for the life of the process. It carried the start requests, the `members` call of the subagent and the `members` call after the compaction. The subagent used the connection of its CLI process: it opened no connection of its own.
+- **t2 (Codex calls `members` in a turn): PASS.** The bus saw 1 `members` call. No denied request. 2 connections, owner "leader" for each, one owner process.
+- **The Codex connections of t2.** Connection 1 is the connection of the thread: `initialize`, `notifications/initialized`, `tools/list`, and later the `tools/call` of the turn. Connection 2 was open for 52 ms in the start, before the turn. It carried one `GET` of the bus URL, then seven `GET` requests to other paths (the results show them as "unknown token"), then `initialize`, `notifications/initialized` and `tools/list`. See "The `GET` requests of Codex" below.
+- **Verdict of the run:** Claude Code "yes", Codex "yes".
+
+#### The `GET` requests of Codex
+
+The product driver of Codex sends `mcpServerStatus/list` at each start and each resume of a thread. This is step 6 of the start: the check that only the bus started. The spike case c2 does not send it, so S1 saw no `GET`. For `mcpServerStatus/list`, Codex computes the authorization state of each streamable HTTP server. When the server entry has no bearer token and no `Authorization` header, as the bus entry, Codex asks the server if it supports an OAuth login [vendor: `codex-rs/rmcp-client/src/auth_status.rs`]. That is the metadata discovery of the `rmcp` client [vendor: `rmcp` 3.12.1, `transport/auth.rs`, read on 30 December 2026; the build of Codex can use another version of `rmcp`, but the count of the requests agrees]:
+
+- One `GET` of the server URL itself, to look for an authorization challenge. This path holds the token, so the results show the label of the member.
+- Seven `GET` requests to the well-known metadata paths, one after the other: three for the metadata of a protected resource (RFC 9728) and four for the metadata of an authorization server (RFC 8414 and OpenID Connect). Each one adds a well-known part to the path of the bus URL, at the start or at the end of the path. The path is thus not `/mcp/<token>`, and the bus finds no token in it. The results show these requests as "unknown token". The count 3 + 4 = 7 agrees with the run.
+
+After the discovery, Codex lists the tools of the server on the same connection (`initialize`, `tools/list`). This is a recording of real requests of the CLI, not an artefact of the spike. It is not a retry. Each request went to the bus on loopback only. With no `NO_PROXY`, the proxy gets these requests too, and R3 covers that.
+
+**The real bus today** (`bus_mcp/server.rs`, `handle`). The `GET` of the bus URL has a live token. It passes the `Host` and `Origin` checks and gets `405` with `Allow: POST`. Each `GET` to a well-known path has no live token and gets `404` at once. Each refusal sends `connection: close`. So on the real bus each of these eight requests ends its connection, and Codex opens the next connection for the next request: one connection after the other, never in parallel. Codex takes the result as "no OAuth login", and the start goes on, as each start of the product today.
+
+#### For issues #562 and #563 (the bind slot and the bus check)
+
+- **The `GET` requests do not change R1.** A `GET` to a well-known path has no live token. It stops at step 1 of design section 7.1 (`404` at once): no lookup, no place in the peer steps, no effect on the bind. It is not "another connection" of the member. The `GET` of the bus URL has a live token. It goes through steps 3 to 5 like a `POST`, then gets `405` at step 6. In this run its owner was the leader, so it passes the peer check, and it does not change the process that the bind learns. The probe connection (`initialize`, `tools/list`) also came from the leader.
+- **Keep the order of section 7.1.** A move of the method check before step 3 would save one lookup for each start of a Codex thread. But then a request with a copied token from another process would get `405` and not `404`, and so learn that the token is live. Section 7.5 forbids that: a refused request with a valid token gets `404`, as an unknown token.
+- **Tests for #563.** A `GET` with a live token from the bound process gets `405`, and the bind and the seal do not change. A `GET` with the token and a suffix in the path gets `404` with no lookup and no place.
+- **Cost on the real bus.** Each start and each resume of a Codex thread adds two lookups: the connection of the `GET` with a live token, and the connection of the probe. They come one after the other.
+- **Case 7 and `MAX_PEER_PENDING`.** The largest number of parallel connections at a start was 2 (Codex, one for each thread). The probe connections of Codex come one after the other. Claude Code used one connection for the whole process, also for a subagent and after a compaction. The design value 4 of `MAX_PEER_PENDING` is above each count. The recording bus closes no idle connection, so the counts on the real bus can be different: L1 and L2 check them.
+
+#### For issue #565 (L1 and L2)
+
+- The release condition of O4 stays: L1 and L2 pass on macOS before the release PR of v0.2.0. S1 and S1-T used a recording bus that refuses nothing and closes no idle connection, with native installs only. L1 and L2 run the real bus with the check on. They must show no `PeerRefused`, also for the `GET` requests of the Codex start.
+
+#### Run 1 of S1, 30 December 2026: a fault of the spike
+
+- **The run.** `s1_no_turn` on the head `dd34423`, macOS, claude 2.1.358 and codex-cli 0.177.4 (native programs). 0 turns. The test saw 9 processes, and none was left. The settings files and the stamps of the CLI folders of the user did not change. Exit code 0.
+- **c1 (Claude Code start): PASS.** One connection, owner "leader". The CLI sent `server/discover` and `tools/list` two times on that one connection.
+- **c3 (reconnect with no launch file): INFO.** After the test removed the MCP configuration file, `mcp_reconnect` succeeded, and the bus state was `connected`. The CLI sent 2 requests on the open connection and opened no new connection. The CLI keeps the bus URL in memory: a reconnect does not need the file.
+- **c2 (Codex, two threads): NOT DECIDED, a fault of the spike.** Codex opened one connection for each thread. The owner of connection 1 was "leader". For connection 2, `lsof` ended with exit code 1, so the spike recorded "cannot tell". The tool call of each thread succeeded.
+- **Cause of the fault.** `lsof` exits with 1 when one item of its search list finds nothing. The spike gave `lsof` the pid of the CLI process and of each descendant (`-a -p`). A descendant of Codex ended between that list and the search. `lsof` then printed the row of the socket and still exited with 1, and the spike treated each exit code other than 0 with output as an error. A test with fake processes shows the same: a pid list with one ended pid gives exit code 1 and the good row. The spike now takes the rows of the client end for exit code 0 and for exit code 1, and each other exit code is an error (`identity_spike/owner.rs`, `lsof_result`). The same fault gave "cannot tell" for the connection of c5 with the value of R3 for Codex.
+- **c4 (the token in the folders of the CLI): INFO.** Not found, for either CLI.
+- **c5 (proxy variables): INFO and PASS.** With `HTTP_PROXY` and no `NO_PROXY`, each CLI sends the bus request to the proxy. Claude Code: bus state `failed`. Codex: `thread/start` fails, because the bus is a required server and the proxy answered 502. With the value of R3 (`NO_PROXY` and `no_proxy` = `127.0.0.1,localhost`) no bus request goes to the proxy for either CLI (PASS). Codex still sent other connections to the proxy. They were not to the bus.
+- **c6 (npm install): SKIPPED.** Both CLIs on the machine are native programs.
+- **c7 (parallel connections): INFO.** Claude Code 1, Codex 2 (one for each thread).
+- **Login found with the throwaway folders:** no for Claude Code, no for Codex.
+- **Verdict of the run:** Claude Code "yes" for the cases of S1; Codex "not decided" (the fault above). S1-T did not run.
+
+#### For issue #561 (the product lookup)
+
+- A process of the tree of a CLI can end between the list of candidates and the lookup (run 1 of S1). Codex has such short-lived descendants near the start of a thread. The product lookup must skip a pid that it cannot read (it ended), and decide with the pids that it read. It must not give "cannot tell" for the whole connection because of one ended pid.
+- The lookup with `lsof` took 28 to 60 ms for each connection in these runs. The system call of #561 reads only the candidates, so it is much faster.

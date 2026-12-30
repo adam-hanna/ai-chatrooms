@@ -117,8 +117,10 @@ import type { SessionOption } from "../bindings/SessionOption";
 import type { TemplateSummary } from "../bindings/TemplateSummary";
 import type { UpdateStatus } from "../bindings/UpdateStatus";
 import type { WorktreeStatus } from "../bindings/WorktreeStatus";
+import { COMMANDS } from "../core/commands";
 import { CoreError, toCoreError } from "../core/errors";
 import type { CoreEvent } from "../core/events";
+import { platform } from "../core/platform";
 import type { WizardApi } from "../features/wizard/api";
 import { DATA_PARTS, signalData } from "./dataSignals";
 import { EventGate } from "./gate";
@@ -834,6 +836,11 @@ export function createCoreController(
    * gives the state.
    */
   async function readUpdateStatus(): Promise<void> {
+    // Each update command is desktop only (section 4.2): the phone never
+    // sends it, at the start, at a resync or at a reload.
+    if (!platform.canRun(COMMANDS.getUpdateStatus)) {
+      return;
+    }
     const seen = updateEvents;
     try {
       const status = await api.getUpdateStatus();
@@ -1322,6 +1329,13 @@ export function createCoreController(
       readAgentDefaults(),
       readTemplates(),
     ];
+    // The updater (docs/design-updater.md, U7): a build with no
+    // `plugins.updater` sends no `update://changed`, so a resync reads it.
+    // Only after the start of the core, so that the status has the stored
+    // switch.
+    if (state.core.state === "ready") {
+      all.push(readUpdateStatus());
+    }
     if (state.view === "settings") {
       all.push(readSettings());
     } else {
@@ -1728,6 +1742,11 @@ export function createCoreController(
       }
       if (state.readErrors.agentDefaults !== null) {
         all.push(readAgentDefaults());
+      }
+      // A failed read of the updater leaves `update` at `null`, and a build
+      // with no `plugins.updater` sends no event (docs/design-updater.md, U7).
+      if (state.update === null && state.core.state === "ready") {
+        all.push(readUpdateStatus());
       }
       for (const read of SETTINGS_READS) {
         if (state.settingsErrors[read] !== null) {
