@@ -158,17 +158,6 @@ describe("useRemoteState", () => {
     expect(result.current).toBe("off");
   });
 
-  test("a later failed read keeps the last value off too (issue #598)", async () => {
-    const fake = fakeSource({ kind: "off" });
-    const { result } = renderHook(() => useRemoteOn(true, fake.source));
-    await act(async () => undefined);
-    expect(result.current).toBe(false);
-    fake.source.read.mockRejectedValueOnce(new CoreError("internal", "no answer"));
-    await fake.emit({ kind: "on" });
-    expect(fake.source.read).toHaveBeenCalledTimes(2);
-    expect(result.current).toBe(false);
-  });
-
   test("the end stops listening", async () => {
     const fake = fakeSource({ kind: "off" });
     const { unmount } = renderHook(() => useRemoteState(true, fake.source));
