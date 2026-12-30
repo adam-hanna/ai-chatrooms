@@ -477,6 +477,10 @@ impl RemoteService {
             }),
             op: tokio::sync::Mutex::new(()),
             mark: Mutex::new(()),
+            #[cfg(any(test, feature = "test-support"))]
+            bind_hold: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(any(test, feature = "test-support"))]
+            binds_waiting: std::sync::atomic::AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
             start_notice: AtomicBool::new(false),
             next_connection: AtomicU64::new(1),
@@ -540,23 +544,31 @@ impl RemoteService {
         &self,
         change: RemoteAccessChange,
     ) -> Result<RemoteAccessView, CommandError> {
-        let inner = &self.inner;
-        match change {
-            RemoteAccessChange::TurnOn => inner.turn_on().await?,
-            RemoteAccessChange::TurnOff => inner.turn_off(OffBy::User).await?,
-            RemoteAccessChange::StartAtLogin { on } => inner.set_start_at_login(on).await?,
-            RemoteAccessChange::StayAwake { value } => {
-                inner
-                    .edit_settings(|settings| {
-                        settings.stay_awake = value;
-                        Ok(())
-                    })
-                    .await?;
-            }
-            RemoteAccessChange::OwnRelay { url } => inner.set_own_relay(url).await?,
-            RemoteAccessChange::Reset => inner.reset().await?,
-        }
-        Ok(inner.view())
+        // A task of its own: a caller that drops this future does not cut
+        // the change in the middle of a write (section 9.4).
+        self.inner
+            .whole(move |inner| async move {
+                match change {
+                    RemoteAccessChange::TurnOn => inner.turn_on().await?,
+                    RemoteAccessChange::TurnOff => inner.turn_off(OffBy::User).await?,
+                    RemoteAccessChange::StartAtLogin { on } => {
+                        inner.set_start_at_login(on).await?;
+                    }
+                    RemoteAccessChange::StayAwake { value } => {
+                        inner
+                            .edit_settings(|settings| {
+                                settings.stay_awake = value;
+                                Ok(())
+                            })
+                            .await?;
+                    }
+                    RemoteAccessChange::OwnRelay { url } => inner.set_own_relay(url).await?,
+                    RemoteAccessChange::Reset => inner.reset().await?,
+                }
+                Ok(inner.view())
+            })
+            .await
+            .unwrap_or_else(|| Err(change_stopped()))
     }
 
     /// A new pairing code for [`Limits::code_life`] (section 8.1). A new
@@ -593,7 +605,7 @@ impl RemoteService {
         let key = key.trim().to_ascii_lowercase();
         self.inner
             .remove_phones(
-                |entry| entry.key == key || short_of(&entry.key) == key,
+                move |entry| entry.key == key || short_of(&entry.key) == key,
                 true,
             )
             .await?;
@@ -720,6 +732,17 @@ impl RemoteService {
         }
     }
 
+    /// Keeps each bind of the endpoint waiting until the guard drops, as a
+    /// slow network would. `None` when a test already holds it.
+    pub fn hold_bind(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        Arc::clone(&self.inner.bind_hold).try_lock_owned().ok()
+    }
+
+    /// The count of binds that wait for [`RemoteService::hold_bind`].
+    pub fn binds_waiting(&self) -> usize {
+        self.inner.binds_waiting.load(Ordering::SeqCst)
+    }
+
     /// Waits until no change holds `op`, or the time ends. `false` when the
     /// time ended.
     pub async fn idle(&self, limit: Duration) -> bool {
@@ -768,6 +791,11 @@ pub(crate) struct State {
     /// The last checked or written file says `on: true`. A "Turn off" that
     /// did not get `op` at once writes the file later when it is set.
     on_in_file: bool,
+    /// The count [`State::offs`] at the start of the last "Turn on" that
+    /// wrote the file and removed the mark. The later write of a "Turn off"
+    /// with the count `n` does nothing when this is `n` or more: a "Turn
+    /// on" came after that "Turn off".
+    last_on: Option<u64>,
 }
 
 impl Default for State {
@@ -787,6 +815,7 @@ impl Default for State {
             offs: 0,
             turned_off: false,
             on_in_file: false,
+            last_on: None,
         }
     }
 }
@@ -865,6 +894,12 @@ pub struct Service {
     /// blocking thread, so that a removal and its check of
     /// [`State::offs`] are one step against a "Turn off".
     mark: Mutex<()>,
+    /// A test holds it to keep a bind of the endpoint waiting
+    /// ([`RemoteService::hold_bind`]).
+    #[cfg(any(test, feature = "test-support"))]
+    bind_hold: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(any(test, feature = "test-support"))]
+    binds_waiting: std::sync::atomic::AtomicUsize,
     stopped: AtomicBool,
     /// The notification of the start is due (section 9.7).
     start_notice: AtomicBool,
@@ -1084,6 +1119,12 @@ impl Service {
             Some(checked) => {
                 st.on_in_file = checked.settings.on;
                 st.settings = checked.settings;
+                if st.turned_off {
+                    // A "Turn off" came after the file was written: the
+                    // settings in memory say off, also for the page.
+                    st.settings.on = false;
+                    st.settings.start_at_login = false;
+                }
                 st.known = Known::Checked;
             }
             None => {
@@ -1150,19 +1191,22 @@ impl Service {
             }
             return Ok(());
         }
-        let next = {
+        let (next, was_off) = {
             let mut st = self.lock();
             if st.offs != offs {
                 drop(st);
                 return Err(turned_off_meanwhile());
             }
             // From here a write may say "on" again.
-            st.turned_off = false;
+            let was_off = std::mem::replace(&mut st.turned_off, false);
             let mut next = st.settings.clone();
             next.on = true;
-            next
+            (next, was_off)
         };
         if let Err(error) = self.write(next).await {
+            // The file stays as it was: the "off" of an earlier "Turn off"
+            // still holds for each later write.
+            self.keep_off_after_failed_turn_on(was_off);
             self.set_remote_unless_off(
                 offs,
                 RemoteState::Failed {
@@ -1174,7 +1218,7 @@ impl Service {
         // Only now, after the check and the write, the mark "off" goes. When
         // it stays, the next start is off: so remote access does not turn on.
         match self.unmark_unless_off(offs).await {
-            Unmark::Removed => {}
+            Unmark::Removed => self.lock().last_on = Some(offs),
             Unmark::TurnedOff => {
                 // The mark stays; the "Turn off" writes the file when it
                 // gets `op`.
@@ -1182,6 +1226,9 @@ impl Service {
             }
             Unmark::Failed(error) => {
                 tracing::warn!(%error, "the mark \"off\" of remote access was not removed");
+                // The mark holds, so remote access is off at the next start:
+                // the settings in memory say so too.
+                self.keep_off_after_failed_turn_on(was_off);
                 self.set_remote_unless_off(
                     offs,
                     RemoteState::Failed {
@@ -1198,8 +1245,24 @@ impl Service {
                 ));
             }
         }
-        self.start_endpoint().await;
+        if !self.start_endpoint().await && self.lock().offs != offs {
+            // A "Turn off" came during the bind.
+            return Err(turned_off_meanwhile());
+        }
         Ok(())
+    }
+
+    /// After a "Turn on" whose write or removal of the mark failed: the
+    /// mark stays, so the "off" of the "Turn off" (or of the mark at the
+    /// start) before it holds again for each later write and for the page.
+    fn keep_off_after_failed_turn_on(&self, was_off: bool) {
+        if !was_off {
+            return;
+        }
+        let mut st = self.lock();
+        st.turned_off = true;
+        st.settings.on = false;
+        st.settings.start_at_login = false;
     }
 
     /// Sets `remote` only when no "Turn off" came after the count `offs`.
@@ -1263,6 +1326,12 @@ impl Service {
             None => None,
         };
         let key = SecretKey::from_bytes(device.secret_bytes());
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let _ = self.binds_waiting.fetch_add(1, Ordering::SeqCst);
+            drop(self.bind_hold.lock().await);
+            let _ = self.binds_waiting.fetch_sub(1, Ordering::SeqCst);
+        }
         let endpoint = match endpoint::bind(&self.net, own_relay.as_ref(), key).await {
             Ok(endpoint) => endpoint,
             Err(error) => {
@@ -1364,7 +1433,7 @@ impl Service {
     /// the next start. With the mark written and `op` busy, it answers at
     /// once.
     async fn turn_off(self: &Arc<Self>, by: OffBy) -> Result<(), CommandError> {
-        let known = self.off_now();
+        let (known, count) = self.off_now();
         let marked = self.mark_off().await;
         self.pairing_changed();
         self.shut(CloseCode::RemoteOff).await;
@@ -1374,14 +1443,14 @@ impl Service {
         }
         self.emit();
         let signed = match self.op.try_lock() {
-            Ok(_op) => self.save_off().await,
+            Ok(_op) => self.save_off(count).await,
             Err(_) if marked => {
                 // Another change holds `op` (it can wait for a panel). The
                 // mark holds for the next start; the file follows.
                 let inner = Arc::clone(self);
                 tokio::spawn(async move {
                     let _op = inner.op.lock().await;
-                    if let Some(Err(error)) = inner.save_off().await {
+                    if let Some(Err(error)) = inner.save_off(count).await {
                         tracing::warn!(
                             message = %error.message,
                             "remote.json does not say off yet; the mark \"off\" holds"
@@ -1394,7 +1463,7 @@ impl Service {
             Err(_) => {
                 // Nothing holds yet: wait for `op` to write the file.
                 let _op = self.op.lock().await;
-                self.save_off().await
+                self.save_off(count).await
             }
         };
         self.emit();
@@ -1426,8 +1495,8 @@ impl Service {
     /// The part of "Turn off" and "Reset" that needs no lock but the state:
     /// the count [`State::offs`], the state `off`, the end of the pairing
     /// window, and the settings in memory say off. Returns what is known of
-    /// the file.
-    fn off_now(&self) -> Known {
+    /// the file, and the new count.
+    fn off_now(&self) -> (Known, u64) {
         let mut st = self.lock();
         st.offs = st.offs.wrapping_add(1);
         st.turned_off = true;
@@ -1439,19 +1508,20 @@ impl Service {
         st.remote = RemoteState::Off;
         st.settings.on = false;
         st.settings.start_at_login = false;
-        st.known
+        (st.known, st.offs)
     }
 
-    /// The signed write of "Turn off", for a caller that holds `op`: the
-    /// file gets `on: false` when it is checked and says on, and no later
-    /// "Turn on" turned remote access on again. `None` when no write was
-    /// due.
-    async fn save_off(self: &Arc<Self>) -> Option<Result<Saved, CommandError>> {
+    /// The signed write of the "Turn off" with the count `count`, for a
+    /// caller that holds `op`: the file gets `on: false` when it is checked
+    /// and says on, and no "Turn on" came after this "Turn off" (one that
+    /// came wrote the file itself, also when its endpoint then failed).
+    /// `None` when no write was due.
+    async fn save_off(self: &Arc<Self>, count: u64) -> Option<Result<Saved, CommandError>> {
         let next = {
             let st = self.lock();
             let due = st.known == Known::Checked
                 && st.on_in_file
-                && !matches!(st.remote, RemoteState::On | RemoteState::Starting);
+                && st.last_on.is_none_or(|on| on < count);
             if !due {
                 return None;
             }
@@ -1721,10 +1791,36 @@ impl Service {
     // -----------------------------------------------------------------------
     // The phones
 
+    /// Runs `work`, a change that takes `op`, as a task of its own, and
+    /// waits for its end (section 9.4). A caller that is aborted (a phone
+    /// session that "Turn off" or "Reset" closes) or that drops the future
+    /// drops only the handle: the change runs to its end, so the file, the
+    /// counter of the key store and the state in memory always agree, and
+    /// `op` is free only after them. `None` when the task panicked.
+    async fn whole<T, F>(self: &Arc<Self>, work: impl FnOnce(Arc<Self>) -> F) -> Option<T>
+    where
+        F: Future<Output = T> + Send + 'static,
+        T: Send + 'static,
+    {
+        tokio::spawn(work(Arc::clone(self))).await.ok()
+    }
+
     /// Removes each phone for which `select` is true; with `exactly_one`,
     /// the selection must hold one phone. Writes the file, then closes the
-    /// connection of each removed phone with `NotPaired` (section 8.4).
+    /// connection of each removed phone with `NotPaired` (section 8.4). It
+    /// runs as a task of its own ([`Service::whole`]).
     async fn remove_phones(
+        self: &Arc<Self>,
+        select: impl Fn(&PhoneEntry) -> bool + Send + 'static,
+        exactly_one: bool,
+    ) -> Result<Vec<PhoneEntry>, CommandError> {
+        self.whole(move |inner| async move { inner.remove_phones_now(select, exactly_one).await })
+            .await
+            .unwrap_or_else(|| Err(change_stopped()))
+    }
+
+    /// [`Service::remove_phones`] in its own task.
+    async fn remove_phones_now(
         self: &Arc<Self>,
         select: impl Fn(&PhoneEntry) -> bool,
         exactly_one: bool,
@@ -1786,12 +1882,22 @@ impl Service {
 
     /// Writes a new phone after "Allow" (section 8.1, step 6). A phone of
     /// the list replaces its old entry (section 8.3). It stays "not
-    /// confirmed" until its first connection.
+    /// confirmed" until its first connection. It runs as a task of its own
+    /// ([`Service::whole`]): the pairing session can end while it writes.
     pub(crate) async fn add_phone(
         self: &Arc<Self>,
         device: &[u8; 32],
         name: &str,
     ) -> Result<(), Reason> {
+        let device = *device;
+        let name = name.to_owned();
+        self.whole(move |inner| async move { inner.add_phone_now(&device, &name).await })
+            .await
+            .unwrap_or(Err(Reason::EndpointFailed))
+    }
+
+    /// [`Service::add_phone`] in its own task.
+    async fn add_phone_now(self: &Arc<Self>, device: &[u8; 32], name: &str) -> Result<(), Reason> {
         let _op = self.op.lock().await;
         if self.lock().known != Known::Checked {
             return Err(Reason::SettingsChanged);
@@ -1852,7 +1958,7 @@ impl Service {
                 return;
             }
             let _ = inner
-                .remove_phones(|entry| entry.key == key && !entry.confirmed, false)
+                .remove_phones(move |entry| entry.key == key && !entry.confirmed, false)
                 .await;
         });
     }
@@ -2147,6 +2253,17 @@ impl Service {
         if !unconfirmed(&self.lock()) {
             return;
         }
+        // A task of its own: "Turn off" can close this session while the
+        // confirm writes ([`Service::whole`]).
+        let key = *key;
+        let _ = self
+            .whole(move |inner| async move { inner.confirm_now(&key).await })
+            .await;
+    }
+
+    /// The write of [`Service::confirm`], in its own task.
+    async fn confirm_now(self: &Arc<Self>, key: &[u8; 32]) {
+        let hex = aichatrooms_remote::hex::encode(key);
         let _op = self.op.lock().await;
         let mut next = self.lock().settings.clone();
         let Some(entry) = next
@@ -2197,7 +2314,9 @@ impl Service {
                     // Take the live entry first, so that the removal does
                     // not close the connection before the answer.
                     self.lock().live.remove(key.as_bytes());
-                    let _ = self.remove_phones(|entry| entry.key == hex, false).await;
+                    let _ = self
+                        .remove_phones(move |entry| entry.key == hex, false)
+                        .await;
                     let _ = write_frame(send, &FromComputer::Unpaired, CONTROL_FRAME_MAX).await;
                     let _ = send.finish();
                     let _ =
@@ -2214,7 +2333,7 @@ impl Service {
                     {
                         let phone = phone.to_ascii_lowercase();
                         let removed = self
-                            .remove_phones(|entry| short_of(&entry.key) == phone, true)
+                            .remove_phones(move |entry| short_of(&entry.key) == phone, true)
                             .await;
                         if removed.is_err() {
                             tracing::info!(
@@ -2288,6 +2407,14 @@ fn store_behind_error() -> CommandError {
     CommandError::new(
         ErrorKind::Io,
         "The change is in effect, but the key store did not save it. An older copy of the settings could undo it. Try the change again.",
+    )
+}
+
+/// The answer when the task of a change panicked.
+fn change_stopped() -> CommandError {
+    CommandError::new(
+        ErrorKind::Internal,
+        "The change of remote access stopped before its end.",
     )
 }
 

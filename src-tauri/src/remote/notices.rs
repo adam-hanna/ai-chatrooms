@@ -250,6 +250,9 @@ mod stand_in {
         /// While set, the question of "Reset" waits for
         /// [`ScriptedOs::release`], as an open panel does.
         hold_reset: bool,
+        /// While set, the question of "Turn on" waits for
+        /// [`ScriptedOs::release`].
+        hold_turn_on: bool,
         released: Option<Answer>,
     }
 
@@ -274,6 +277,7 @@ mod stand_in {
                     reset: Answer::Allow,
                     hold: false,
                     hold_reset: false,
+                    hold_turn_on: false,
                     released: None,
                 }),
                 wake: Condvar::new(),
@@ -313,11 +317,20 @@ mod stand_in {
             script.released = None;
         }
 
+        /// The next questions of "Turn on" wait until
+        /// [`ScriptedOs::release`].
+        pub fn hold_turn_on(&self) {
+            let mut script = self.lock();
+            script.hold_turn_on = true;
+            script.released = None;
+        }
+
         /// Answers each held question with `answer`.
         pub fn release(&self, answer: Answer) {
             let mut script = self.lock();
             script.hold = false;
             script.hold_reset = false;
+            script.hold_turn_on = false;
             script.released = Some(answer);
             self.wake.notify_all();
         }
@@ -361,7 +374,15 @@ mod stand_in {
 
         fn ask_turn_on(&self) -> Answer {
             self.record(OsCall::AskTurnOn);
-            self.lock().turn_on
+            let script = self.lock();
+            if !script.hold_turn_on {
+                return script.turn_on;
+            }
+            let (script, _) = self
+                .wake
+                .wait_timeout_while(script, HOLD_LIMIT, |script| script.hold_turn_on)
+                .unwrap_or_else(PoisonError::into_inner);
+            script.released.unwrap_or(Answer::DoNotAllow)
         }
 
         fn ask_reset(&self) -> Answer {
