@@ -45,7 +45,7 @@ pub mod moderation;
 pub mod routing;
 pub mod validate;
 
-pub use actor::{HubOptions, spawn_hub, spawn_hub_with};
+pub use actor::{HubOptions, HubStart, spawn_hub, spawn_hub_with, spawn_hub_with_start};
 
 /// The capacity of the command channel of the hub.
 pub const HUB_CHANNEL_CAPACITY: usize = 256;

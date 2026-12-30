@@ -403,6 +403,13 @@ impl Hub {
     /// whose moderator is removed gets deadlines that are due now, so a crash
     /// between the remove and the escalation loses no time. A failed read is
     /// logged: the messages then wait for the human or the next start.
+    ///
+    /// The updater (`docs/design-updater.md`, section 7.1): at the first
+    /// start after an update (`after_update`), a deadline of a room with an
+    /// active moderator that passed gets "now plus the timeout of the room":
+    /// the hold on new work held the moderator, and the restart stopped it.
+    /// A room with no moderator stays due now. The store writes nothing
+    /// here: an escalation still happens only in the timer step.
     pub(super) async fn arm_deadlines(&mut self) {
         let undecided = match self.store.undecided().await {
             Ok(undecided) => undecided,
@@ -428,9 +435,21 @@ impl Hub {
                     continue;
                 }
             };
+            let now = self.clock.now();
+            let after_update = self.after_update && has_moderator;
             for (at, seq) in self.room_deadlines(&room, has_moderator, &messages).await {
+                let at = if after_update && at <= now {
+                    now.saturating_add(timeout_millis(&room))
+                } else {
+                    at
+                };
                 self.deadlines.insert((at, room_id.clone(), seq));
             }
+        }
+        if self.after_update {
+            tracing::info!(
+                "the first start after an update gives each passed gate time limit a new limit"
+            );
         }
     }
 

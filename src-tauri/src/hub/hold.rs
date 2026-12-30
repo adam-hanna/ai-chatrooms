@@ -127,9 +127,18 @@ impl Hub {
     /// that the hub gave out and whose `running` status the supervisor did
     /// not write yet: such a member shows `running`. In the order of the
     /// rooms, then of the roster.
+    ///
+    /// The update service asks for it about every 2 s in `Waiting`, so it
+    /// skips each closed room (review of PR #545, P3-4): a closed room has no
+    /// actor, Close stops each one, and the install waits for the end of the
+    /// core in any case. Each other room costs two reads (the roster and the
+    /// `in_turn` recipients), plus one read of the rooms.
     pub(super) async fn working_members(&self) -> Result<Vec<WorkingMember>, HubError> {
         let mut working = Vec::new();
         for room in self.store.rooms().await? {
+            if room.state == RoomState::Closed {
+                continue;
+            }
             let members = self.store.members(&room.id).await?;
             let slots = self.store.turn_slots(&room.id).await?;
             for member in members
@@ -248,10 +257,16 @@ mod tests {
     impl Rig {
         async fn new() -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let store = Store::open(&dir.path().join(DATABASE_FILE)).await.unwrap();
+            let clock = Arc::new(ManualClock::new(START));
+            // The store stamps `created_at` with the clock of the hub.
+            let store = Store::open_with_clock(
+                &dir.path().join(DATABASE_FILE),
+                Arc::clone(&clock) as Arc<dyn WallClock>,
+            )
+            .await
+            .unwrap();
             let writer = store.take_hub_writer().unwrap();
             let link = Arc::new(Link::default());
-            let clock = Arc::new(ManualClock::new(START));
             let hub = Hub::new(
                 writer,
                 store.clone(),
@@ -918,6 +933,11 @@ mod tests {
         .await
         .unwrap();
         assert!(rig.hub.parked.is_empty());
+        // A closed room is not in the answer, whatever its rows say.
+        let impl_id = rig.id(&room, "impl").await;
+        rig.status(&impl_id, MemberStatus::new(MemberState::Running))
+            .await;
+        assert!(rig.hold(true).await.is_empty());
         rig.link.take();
         rig.hold(false).await;
         assert!(rig.hub.deadlines.is_empty());
@@ -1007,6 +1027,153 @@ mod tests {
         .await;
         assert!(matches!(answer.await.unwrap().unwrap(), Claim::Batch(_)));
         drop(dir);
+    }
+
+    /// The routing timeout of the room in milliseconds.
+    async fn timeout_of(rig: &Rig, room: &RoomId) -> UnixMillis {
+        UnixMillis::from(
+            rig.store
+                .room(room)
+                .await
+                .unwrap()
+                .unwrap()
+                .settings
+                .routing_timeout_secs,
+        ) * 1000
+    }
+
+    /// Makes `room` a room with no active moderator, as a room of an
+    /// earlier version: the hub reads `is_moderator` from the store.
+    async fn drop_moderator(rig: &Rig, room: &RoomId) {
+        use sqlx::ConnectOptions;
+        let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(rig.dir.path().join(DATABASE_FILE))
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query("UPDATE members SET is_moderator = 0 WHERE room_id = ? AND name = ?")
+            .bind(room.as_str())
+            .bind(MODERATOR)
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+
+    /// A new hub on the same store, as at the next start of the app, with
+    /// `after_update` of [`super::super::HubStart`]. It arms the deadlines
+    /// as `run` does before its first command.
+    async fn restart(rig: Rig, after_update: bool) -> Rig {
+        let Rig {
+            dir,
+            store,
+            hub,
+            link,
+            clock,
+        } = rig;
+        let mut hub = Hub::new(
+            hub.writer,
+            store.clone(),
+            Arc::clone(&link) as Arc<dyn SupervisorLink>,
+            Arc::new(RecordingSink::new()),
+            Arc::clone(&clock) as Arc<dyn WallClock>,
+        );
+        hub.after_update = after_update;
+        hub.arm_deadlines().await;
+        Rig {
+            dir,
+            store,
+            hub,
+            link,
+            clock,
+        }
+    }
+
+    /// Review of PR #545, P2-1: at the first start after an update, a gate
+    /// item of a room with a moderator whose limit passed gets a new limit
+    /// from the start; an item whose limit did not pass keeps it; a room
+    /// with no moderator escalates at once. At a normal start each passed
+    /// limit escalates at once, as before.
+    #[tokio::test]
+    async fn after_an_update_a_passed_gate_limit_starts_again_at_the_start() {
+        for after_update in [true, false] {
+            let mut rig = Rig::new().await;
+            let moderated = rig.room("moderated").await;
+            let earlier = rig.room("earlier").await;
+            let timeout = timeout_of(&rig, &moderated).await;
+            let passed = rig.gated_post(&moderated, "impl", "review").await;
+            let other = rig.gated_post(&earlier, "impl", "review").await;
+            rig.hold(true).await;
+            rig.clock.advance(timeout - 10_000);
+            let late = rig.gated_post(&moderated, "review", "impl").await;
+            rig.clock.advance(20_000);
+            drop_moderator(&rig, &earlier).await;
+
+            // The app installs the update and starts again.
+            let start = rig.clock.now();
+            let mut rig = restart(rig, after_update).await;
+            assert!(!rig.hub.update_hold);
+            let at = |room: &RoomId, seq: Seq| {
+                rig.hub
+                    .deadlines
+                    .iter()
+                    .find(|(_, of, at_seq)| of == room && *at_seq == seq)
+                    .map(|(at, _, _)| *at)
+            };
+            let first = if after_update {
+                start + timeout
+            } else {
+                START + timeout
+            };
+            assert_eq!(at(&moderated, passed), Some(first), "{after_update}");
+            assert_eq!(
+                at(&moderated, late),
+                Some(start + timeout - 20_000),
+                "{after_update}"
+            );
+            assert_eq!(at(&earlier, other), Some(start), "{after_update}");
+
+            rig.hub.on_deadline().await;
+            assert_eq!(rig.routing(&earlier, other).await, RoutingState::NeedsHuman);
+            let expected = if after_update {
+                RoutingState::NeedsRouting
+            } else {
+                RoutingState::NeedsHuman
+            };
+            assert_eq!(
+                rig.routing(&moderated, passed).await,
+                expected,
+                "{after_update}"
+            );
+            assert_eq!(
+                rig.routing(&moderated, late).await,
+                RoutingState::NeedsRouting
+            );
+            if after_update {
+                rig.clock.set(start + timeout);
+                rig.hub.on_deadline().await;
+                assert_eq!(
+                    rig.routing(&moderated, passed).await,
+                    RoutingState::NeedsHuman
+                );
+            }
+        }
+    }
+
+    /// Review of PR #545, P3-3 (mutation M6): during the hold, a gate item of
+    /// a room with no moderator is not set aside: it goes to the human at
+    /// its time limit, as with no hold.
+    #[tokio::test]
+    async fn a_room_with_no_moderator_does_not_set_items_aside_during_the_hold() {
+        let mut rig = Rig::new().await;
+        let room = rig.room("earlier").await;
+        let timeout = timeout_of(&rig, &room).await;
+        let seq = rig.gated_post(&room, "impl", "review").await;
+        drop_moderator(&rig, &room).await;
+        rig.hold(true).await;
+        rig.clock.advance(timeout);
+        rig.hub.on_deadline().await;
+        assert!(rig.hub.parked.is_empty());
+        assert_eq!(rig.routing(&room, seq).await, RoutingState::NeedsHuman);
     }
 
     /// Edit (`EditMember`) is refused by its command, not by the hub

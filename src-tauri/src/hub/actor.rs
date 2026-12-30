@@ -109,8 +109,35 @@ pub fn spawn_hub_with(
     events: Arc<dyn EventSink>,
     options: HubOptions,
 ) -> (HubHandle, JoinHandle<()>) {
+    spawn_hub_with_start(writer, store, link, events, options, HubStart::default())
+}
+
+/// The updater (`docs/design-updater.md`, section 7.1): the facts of this
+/// start of the hub, for [`spawn_hub_with_start`]. The default is a normal
+/// start.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HubStart {
+    /// The first start after an update that the app installed. The update
+    /// service (U5) sets it from its own record of the update. Then each
+    /// gate item of a room with an active moderator whose time limit passed
+    /// gets a new limit that starts at this start, in place of the
+    /// escalation at once ([`Hub::arm_deadlines`]): the hold on new work
+    /// held the moderator, and the restart stopped it.
+    pub after_update: bool,
+}
+
+/// [`spawn_hub_with`] with the facts of this start ([`HubStart`]).
+pub fn spawn_hub_with_start(
+    writer: HubWriter,
+    store: Store,
+    link: Arc<dyn SupervisorLink>,
+    events: Arc<dyn EventSink>,
+    options: HubOptions,
+    start: HubStart,
+) -> (HubHandle, JoinHandle<()>) {
     let (handle, rx) = HubHandle::channel(HUB_CHANNEL_CAPACITY);
-    let hub = hub_with(writer, store, link, events, options);
+    let mut hub = hub_with(writer, store, link, events, options);
+    hub.after_update = start.after_update;
     let task = tokio::spawn(async move {
         drop(hub.run(rx).await);
     });
@@ -236,6 +263,9 @@ pub(super) struct Hub {
     /// The wakes of an "off" could not be sent (a failed read): the next
     /// "off" tries them again.
     pub(super) wake_after_hold: bool,
+    /// The updater: this start is the first start after an update
+    /// ([`HubStart::after_update`]). Only `arm_deadlines` reads it.
+    pub(super) after_update: bool,
 }
 
 impl Hub {
@@ -259,6 +289,7 @@ impl Hub {
             update_hold: false,
             parked: BTreeMap::new(),
             wake_after_hold: false,
+            after_update: false,
         }
     }
 

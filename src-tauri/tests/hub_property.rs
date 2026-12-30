@@ -6344,9 +6344,13 @@ impl Model2 {
 
     /// The updater (`docs/design-updater.md`, section 7.1): the answer of
     /// `SetUpdateHold` for this room, as (member, state): each active agent
-    /// with an `in_turn` delivery or a working stored state. An agent with
-    /// only `in_turn` rows shows `running`.
+    /// with an `in_turn` delivery or a working stored state, in a room that
+    /// is not closed. An agent with only `in_turn` rows shows `running`.
     fn working(&self, names: &[String]) -> Vec<(String, String)> {
+        // A closed room is not in the answer (review of PR #545, P3-4).
+        if self.state == RoomState::Closed {
+            return Vec::new();
+        }
         let slots = self.slots();
         let mut working: Vec<(String, String)> = self
             .active_agents()
@@ -12046,7 +12050,9 @@ fn the_hold_on_new_work_loses_nothing_and_always_ends() {
         Op2::Hold { on: false },
         Op2::Hold { on: false },
         Op2::Room(RoomAction::Resume),
-        Op2::Advance(1),
+        // The new limit passes: the item goes to the human then (review of
+        // PR #545, P3-3).
+        long.clone(),
         // A crash during the hold ends it.
         Op2::Hold { on: true },
         long.clone(),
@@ -12055,13 +12061,18 @@ fn the_hold_on_new_work_loses_nothing_and_always_ends() {
             agent: 1,
             start: true,
         },
-        // A hold over a close and a reopen.
+        // A hold over a close and a reopen: a gate item is set aside, the
+        // Close drops it, "off" gives the closed room no deadline, and the
+        // Reopen arms the item again (review of PR #545, P3-3).
+        agent_to_agent(),
         Op2::Hold { on: true },
-        long,
+        long.clone(),
         Op2::Room(RoomAction::Close),
         Op2::Room(RoomAction::Reopen),
         Op2::Hold { on: false },
+        long.clone(),
         Op2::Room(RoomAction::Reopen),
+        long,
         Op2::Hold { on: true },
     ];
     let case = Case2 {
