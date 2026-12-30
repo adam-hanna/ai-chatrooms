@@ -74,8 +74,10 @@ jobs:
     name: Windows (all checks and builds)
     runs-on: windows-2025
     # A step that hangs ends the job, not after the default of 6 hours. The
-    # Windows runner builds slower than the two others.
-    timeout-minutes: 45
+    # Windows runner builds slower than the two others. On 2026-12-30 the
+    # checks alone took more than 45 minutes on the Windows runner
+    # (`hub_property` 507 s, the lib tests 421 s), so the limit is 90.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
