@@ -1249,6 +1249,52 @@ async fn a_stop_of_the_member_closes_its_request() {
     h.shut_down(&core).await;
 }
 
+/// #593: an answer to a request of a room that the human closed gets the
+/// text of a request that ended (`invalid`), not "the supervisor stopped".
+/// The answer comes directly after Close (the actor still stops) and again
+/// after the actor ended. The agent gets no answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_after_close_room_tells_that_the_request_ended() {
+    let h = Harness::new();
+    h.script("a", vec![turn(vec![ask("p1", "ls")])]);
+    let core = h.start().await;
+    let (room, ids) = h.room(&core, &["a"]).await;
+    let a = &ids["a"];
+    post(&core, &room, "a", "List the files.").await;
+    wait_open(&h.sink, &core, 1).await;
+    let row = row_of(&core, "p1").await;
+    set_room_state_with(&core, room.clone(), RoomAction::Close)
+        .await
+        .unwrap();
+    let ended = SupervisorError::NotAnswerable.to_string();
+    let early = answer_approval_with(&core, row.clone(), ApprovalAnswer::AllowOnce)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (early.kind, early.message.as_str()),
+        (ErrorKind::Invalid, ended.as_str())
+    );
+    wait_state(&h.sink, &core, &room, "a", MemberState::Stopped).await;
+    eventually(&h.sink, "the closed row is emitted", async || {
+        changes(&h.sink, &row) == vec![ApprovalState::Open, ApprovalState::Closed]
+    })
+    .await;
+    for answer in [
+        ApprovalAnswer::AllowOnce,
+        ApprovalAnswer::Deny { reason: None },
+    ] {
+        let late = answer_approval_with(&core, row.clone(), answer)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (late.kind, late.message.as_str()),
+            (ErrorKind::Invalid, ended.as_str())
+        );
+    }
+    assert!(answers(&h.fake, a).is_empty());
+    h.shut_down(&core).await;
+}
+
 /// The startup closes each request that the last run left open, and emits
 /// each row. The delivery of the turn runs again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

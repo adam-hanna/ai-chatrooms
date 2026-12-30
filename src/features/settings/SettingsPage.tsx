@@ -10,6 +10,7 @@ import type { ModelOptions } from "../../bindings/ModelOptions";
 import type { PermissionPreset } from "../../bindings/PermissionPreset";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { CoreError } from "../../core/errors";
+import { RemoteSettingsGroup } from "../remote/entry";
 import { AgentDefaultsGroup } from "./AgentDefaultsGroup";
 import { DataGroup, type DataGroupProps } from "./DataGroup";
 import { NotificationsGroup, type NotificationsGroupProps } from "./NotificationsGroup";
@@ -144,6 +145,8 @@ export function SettingsPage(props: SettingsPageProps): JSX.Element {
         )}
         {group("dataGroup", props.dataGroup != null && <DataGroup {...props.dataGroup} />)}
         {props.updatesGroup != null && <UpdatesGroup {...props.updatesGroup} />}
+        {/* Phone issue 2.2: "Remote access" on the desktop, "This phone" in the phone build. */}
+        <RemoteSettingsGroup />
       </div>
     </section>
   );

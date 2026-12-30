@@ -3,9 +3,12 @@
 // restart, the settings group and the page of `Installing`. The calls go to
 // the update API that the app gets.
 
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { afterEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { App } from "./App";
+import type { RemoteAccessView } from "./bindings/RemoteAccessView";
+import type { RemoteState } from "./bindings/RemoteState";
 import type { UpdateStatus } from "./bindings/UpdateStatus";
 import type { UpdateApi } from "./features/update/api";
 import { FakeCore, INFO, UPDATE_STATUS } from "./state/fakeCore";
@@ -14,9 +17,32 @@ import { failOnConsoleErrors, settle } from "./state/testingDom";
 
 failOnConsoleErrors();
 
+/**
+ * The answer of `get_remote_access`, which the shell reads through the
+ * transport for the dialog "Update" (design-updater 7.6; phone issue 2.2).
+ */
+let remoteState: RemoteState = { kind: "off" };
+
+function remoteView(): RemoteAccessView {
+  return {
+    state: remoteState,
+    startAtLogin: false,
+    stayAwake: "while_agents_work",
+    ownRelay: null,
+    phones: [],
+    pairing: null,
+  };
+}
+
+beforeEach(() => {
+  remoteState = { kind: "off" };
+  mockIPC((command) => (command === "get_remote_access" ? remoteView() : undefined));
+});
+
 afterEach(async () => {
   cleanup();
   await flushPromises();
+  clearMocks();
 });
 
 const OFFERED: UpdateStatus = {
@@ -129,6 +155,27 @@ describe("the updater in the app", () => {
       fireEvent.keyDown(dialog, { key: "Escape" });
       await changed(core, OFFERED);
       field.remove();
+    }
+  });
+
+  test("remote access on: the dialog has Restart now and no Restart when they finish", async () => {
+    const working = [{ room: "billing", member: "impl", state: "running" as const }];
+    for (const [state, whenIdle] of [
+      [{ kind: "off" }, true],
+      [{ kind: "on" }, false],
+    ] as const) {
+      remoteState = state;
+      const { core } = await start();
+      // The end of the download opens the dialog.
+      await changed(core, { ...OFFERED, phase: { kind: "downloading", done: 1, total: 2 } });
+      await changed(core, { ...OFFERED, phase: { kind: "confirm", working } });
+      const dialog = screen.getByRole("dialog");
+      expect(within(dialog).getByRole("button", { name: "Restart now" })).toBeTruthy();
+      expect(
+        within(dialog).queryByRole("button", { name: "Restart when they finish" }) !== null,
+      ).toBe(whenIdle);
+      cleanup();
+      await flushPromises();
     }
   });
 
