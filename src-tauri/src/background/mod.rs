@@ -54,7 +54,7 @@ use async_trait::async_trait;
 use tauri::{App, AppHandle, Listener as _, Manager as _, RunEvent, Runtime, Window};
 use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons, MessageDialogKind};
 
-use self::autostart::{LoginItem, PluginLoginItem};
+use self::autostart::{LoginItem, LoginWorker, PluginLoginItem};
 use self::awake::{Awake, KeepAwakeOs};
 use self::close::{Away, CloseStep, StartSeen, StartStep};
 use self::tray::{TauriTray, TrayOs, TrayView};
@@ -165,8 +165,9 @@ pub struct Facts {
     pub closes: u64,
     pub core: CorePhase,
     pub remote: RemoteSeen,
-    /// The mark "off" of remote access exists (`remote::settings::off_marked`).
-    /// The loop reads it only while the state is `off`.
+    /// The mark "off" of remote access exists. The loop reads it one time
+    /// for each period of the state `off` ([`Background::run`]); a read that
+    /// fails is `false`, so it changes nothing for the login item.
     pub off_marked: bool,
     /// The main window shows and is not minimized. A failed read is `false`.
     pub window_shown: bool,
@@ -393,10 +394,10 @@ pub trait AppParts: Send + Sync {
     fn product(&self) -> String;
     fn remote(&self) -> RemoteSeen;
     fn update_hold(&self) -> bool;
-    /// The mark "off" of remote access exists. `true` when the app cannot
-    /// tell (`remote::settings::off_marked`); `false` before the core is
-    /// ready.
-    fn off_marked(&self) -> bool;
+    /// The mark "off" of remote access exists. `None` when the app cannot
+    /// tell (no data directory yet, or a failed read). It blocks: a read of
+    /// the file system.
+    fn off_marked(&self) -> Option<bool>;
     /// The updater holds back an exit (it installs).
     fn holds_exit(&self) -> bool;
     /// The count of rooms where a member is in a turn.
@@ -434,6 +435,7 @@ struct Applied {
 /// the app. The app keeps it as Tauri state.
 pub struct Background {
     engine: Mutex<Engine>,
+    login: LoginWorker,
     applied: Mutex<Applied>,
     core: Mutex<CorePhase>,
     notify: tokio::sync::Notify,
@@ -447,6 +449,7 @@ impl Background {
     pub fn new(os: Os, hidden: Option<(Instant, Away)>) -> Self {
         Self {
             engine: Mutex::new(Engine::new(hidden)),
+            login: LoginWorker::new(Arc::clone(&os.login)),
             applied: Mutex::new(Applied::default()),
             core: Mutex::new(CorePhase::Starting),
             notify: tokio::sync::Notify::new(),
@@ -514,13 +517,8 @@ impl Background {
         if wanted.login_item.is_some() && wanted.login_item != applied.login_item {
             applied.login_item = wanted.login_item;
             if let Some(on) = wanted.login_item {
-                match autostart::sync(self.os.login.as_ref(), on) {
-                    Ok(true) => tracing::info!(on, "the login item of the app changed"),
-                    Ok(false) => {}
-                    Err(error) => {
-                        tracing::warn!(on, %error, "the login item of the app did not change")
-                    }
-                }
+                // At most `autostart::WRITE_LIMIT`; a later answer is logged.
+                self.login.apply(on);
             }
         }
         if wanted.awake != applied.awake {
@@ -536,19 +534,29 @@ impl Background {
     /// panic of a call of the OS (the tray, the window, the login item), or
     /// the stop of the runtime at the exit. Then [`Background::loop_failed`]
     /// logs it, releases the sleep lock and shows the window.
+    ///
+    /// The mark "off" matters only for an `off` at the start of a run (the
+    /// login item, [`Engine`]). So the loop reads it one time for each
+    /// period of the state `off`, in the blocking task, and not at each
+    /// moment: `off` is the usual state of a user with no remote access.
     pub async fn run(self: Arc<Self>) {
         let mut last_read: Option<Instant> = None;
+        let mut mark: Option<bool> = None;
         loop {
             let now = Instant::now();
             let closes = self.engine().closes();
             let remote = self.os.app.remote();
-            let off_marked = matches!(
+            let is_off = matches!(
                 remote,
                 RemoteSeen::View {
                     state: RemoteState::Off,
                     ..
                 }
-            ) && self.os.app.off_marked();
+            );
+            if !is_off {
+                mark = None;
+            }
+            let known_mark = mark;
             let agents_work = if remote.reads_agents()
                 && last_read.is_none_or(|at| now - at >= AGENTS_POLL)
             {
@@ -568,6 +576,16 @@ impl Background {
             let core = self.core();
             let update_hold = self.os.app.update_hold();
             let stepped = tokio::task::spawn_blocking(move || {
+                let off_marked = match known_mark {
+                    Some(marked) => marked,
+                    None if is_off => this.os.app.off_marked().unwrap_or_else(|| {
+                        tracing::debug!(
+                            "the mark \"off\" cannot be read: no change of the login item"
+                        );
+                        false
+                    }),
+                    None => false,
+                };
                 let facts = Facts {
                     now,
                     closes,
@@ -579,14 +597,19 @@ impl Background {
                     update_hold,
                 };
                 this.step(&facts);
+                off_marked
             })
             .await;
             if self.engine().ending() {
                 return;
             }
-            if let Err(error) = stepped {
-                self.loop_failed(&error.to_string());
-                return;
+            match stepped {
+                Ok(off_marked) if is_off => mark = Some(off_marked),
+                Ok(_) => {}
+                Err(error) => {
+                    self.loop_failed(&error.to_string());
+                    return;
+                }
             }
             tokio::select! {
                 () = self.notify.notified() => {}
@@ -897,9 +920,13 @@ impl<R: Runtime> AppParts for TauriApp<R> {
             .is_some_and(|hold| hold.is_on())
     }
 
-    fn off_marked(&self) -> bool {
-        self.data_dir()
-            .is_some_and(|dir| crate::remote::settings::off_marked(&dir))
+    fn off_marked(&self) -> Option<bool> {
+        // Not `remote::settings::off_marked`, which fails closed for remote
+        // access itself: here a failed read must change nothing.
+        let dir = self.data_dir()?;
+        dir.join(crate::remote::settings::OFF_FILE)
+            .try_exists()
+            .ok()
     }
 
     fn holds_exit(&self) -> bool {

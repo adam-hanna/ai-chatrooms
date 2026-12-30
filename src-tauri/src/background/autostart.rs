@@ -36,6 +36,10 @@
 //! in the `Run` key of the user. It starts no program. The tests give a
 //! fake, so no test writes a login entry of the machine.
 
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
 use tauri::{AppHandle, Runtime};
 use tauri_plugin_autostart::ManagerExt as _;
 
@@ -116,6 +120,88 @@ pub fn sync(item: &dyn LoginItem, wanted: bool) -> Result<bool, String> {
     Ok(was != wanted)
 }
 
+/// The longest wait of the loop for a write of the login item. A later
+/// answer is only logged, and the loop goes on (review of PR #601, P3-2).
+pub const WRITE_LIMIT: Duration = Duration::from_secs(2);
+
+/// A wish for the thread of the login item, with the channel of its answer.
+type Wish = (bool, Sender<Result<bool, String>>);
+
+/// The thread of the login item: each [`sync`] runs on it, in the order of
+/// the wishes, so a slow answer of the OS never holds the loop longer than
+/// [`WRITE_LIMIT`].
+pub struct LoginWorker {
+    tx: Mutex<Option<Sender<Wish>>>,
+    item: Arc<dyn LoginItem>,
+}
+
+impl LoginWorker {
+    /// Starts the thread for `item`. When the thread does not start, each
+    /// wish runs on the caller.
+    pub fn new(item: Arc<dyn LoginItem>) -> Self {
+        let (tx, rx) = channel::<Wish>();
+        let worker = Arc::clone(&item);
+        let started = std::thread::Builder::new()
+            .name("login-item".to_owned())
+            .spawn(move || {
+                while let Ok((wanted, reply)) = rx.recv() {
+                    let result = sync(worker.as_ref(), wanted);
+                    if let Err(std::sync::mpsc::SendError(late)) = reply.send(result) {
+                        log_result(wanted, &late, true);
+                    }
+                }
+            });
+        let tx = match started {
+            Ok(_) => Some(tx),
+            Err(error) => {
+                tracing::warn!(%error, "the thread of the login item did not start");
+                None
+            }
+        };
+        Self {
+            tx: Mutex::new(tx),
+            item,
+        }
+    }
+
+    /// Makes the OS agree with `wanted`, and waits at most [`WRITE_LIMIT`]
+    /// for the answer. Each answer goes to the log.
+    pub fn apply(&self, wanted: bool) {
+        let sender = self
+            .tx
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(sender) = sender else {
+            log_result(wanted, &sync(self.item.as_ref(), wanted), false);
+            return;
+        };
+        let (reply, answer) = channel();
+        if sender.send((wanted, reply)).is_err() {
+            log_result(wanted, &sync(self.item.as_ref(), wanted), false);
+            return;
+        }
+        match answer.recv_timeout(WRITE_LIMIT) {
+            Ok(result) => log_result(wanted, &result, false),
+            Err(RecvTimeoutError::Timeout) => tracing::warn!(
+                on = wanted,
+                "the OS did not answer the write of the login item in time; the app goes on"
+            ),
+            Err(RecvTimeoutError::Disconnected) => {
+                tracing::warn!(on = wanted, "the thread of the login item ended");
+            }
+        }
+    }
+}
+
+fn log_result(on: bool, result: &Result<bool, String>, late: bool) {
+    match result {
+        Ok(true) => tracing::info!(on, late, "the login item of the app changed"),
+        Ok(false) => {}
+        Err(error) => tracing::warn!(on, late, %error, "the login item of the app did not change"),
+    }
+}
+
 /// The plugin's manager.
 pub struct PluginLoginItem<R: Runtime>(pub AppHandle<R>);
 
@@ -144,7 +230,7 @@ impl<R: Runtime> LoginItem for PluginLoginItem<R> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
 
     use aichatrooms_remote::view::Reason;
 
@@ -156,6 +242,16 @@ pub(crate) mod tests {
         pub(crate) enabled: Arc<Mutex<bool>>,
         pub(crate) calls: Arc<Mutex<Vec<&'static str>>>,
         pub(crate) fail: bool,
+        /// A slow OS: each write waits this long.
+        pub(crate) delay: Option<Duration>,
+    }
+
+    impl FakeLoginItem {
+        fn wait(&self) {
+            if let Some(delay) = self.delay {
+                std::thread::sleep(delay);
+            }
+        }
     }
 
     impl LoginItem for FakeLoginItem {
@@ -165,6 +261,7 @@ pub(crate) mod tests {
         }
 
         fn enable(&self) -> Result<(), String> {
+            self.wait();
             self.calls.lock().unwrap().push("enable");
             if self.fail {
                 return Err("refused".to_owned());
@@ -174,6 +271,7 @@ pub(crate) mod tests {
         }
 
         fn disable(&self) -> Result<(), String> {
+            self.wait();
             self.calls.lock().unwrap().push("disable");
             if self.fail {
                 return Err("refused".to_owned());
@@ -239,5 +337,32 @@ pub(crate) mod tests {
             ..FakeLoginItem::default()
         };
         assert_eq!(sync(&refusing, true), Err("refused".to_owned()));
+    }
+
+    /// A slow write of the OS holds the caller at most [`WRITE_LIMIT`]; the
+    /// write still ends on the thread, and the next wish comes after it.
+    #[test]
+    fn a_slow_write_holds_the_caller_at_most_the_limit() {
+        let item = FakeLoginItem {
+            delay: Some(WRITE_LIMIT * 2),
+            ..FakeLoginItem::default()
+        };
+        let worker = LoginWorker::new(Arc::new(item.clone()));
+        let start = Instant::now();
+        worker.apply(true);
+        let waited = start.elapsed();
+        assert!(waited >= WRITE_LIMIT, "{waited:?}");
+        assert!(waited < WRITE_LIMIT * 2, "{waited:?}");
+        assert!(!*item.enabled.lock().unwrap(), "the write still runs");
+        let deadline = Instant::now() + WRITE_LIMIT * 4;
+        while !*item.enabled.lock().unwrap() {
+            assert!(Instant::now() < deadline, "the write never ended");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // A fast answer comes back at once.
+        let fast = FakeLoginItem::default();
+        let worker = LoginWorker::new(Arc::new(fast.clone()));
+        worker.apply(true);
+        assert!(*fast.enabled.lock().unwrap());
     }
 }

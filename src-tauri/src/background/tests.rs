@@ -13,10 +13,14 @@ use super::*;
 // ---------------------------------------------------------------------------
 // Fakes
 
+/// A check that runs inside `hide` and `minimize`.
+type AwayHook = Box<dyn Fn() + Send + Sync>;
+
 #[derive(Default)]
 struct FakeWindow {
     shown: Mutex<bool>,
     calls: Mutex<Vec<&'static str>>,
+    on_away: Mutex<Option<AwayHook>>,
 }
 
 impl FakeWindow {
@@ -38,11 +42,17 @@ impl WindowOs for FakeWindow {
     fn hide(&self) {
         self.calls.lock().unwrap().push("hide");
         *self.shown.lock().unwrap() = false;
+        if let Some(hook) = self.on_away.lock().unwrap().as_ref() {
+            hook();
+        }
     }
 
     fn minimize(&self) {
         self.calls.lock().unwrap().push("minimize");
         *self.shown.lock().unwrap() = false;
+        if let Some(hook) = self.on_away.lock().unwrap().as_ref() {
+            hook();
+        }
     }
 }
 
@@ -95,7 +105,8 @@ impl Panels for FakePanels {
 
 struct FakeApp {
     remote: Mutex<RemoteSeen>,
-    off_marked: Mutex<bool>,
+    off_marked: Mutex<Option<bool>>,
+    mark_reads: AtomicUsize,
     rooms: Mutex<Result<usize, String>>,
     /// The read of the agents never ends.
     rooms_hang: bool,
@@ -110,7 +121,8 @@ impl FakeApp {
     fn new(remote: RemoteSeen) -> Self {
         Self {
             remote: Mutex::new(remote),
-            off_marked: Mutex::new(false),
+            off_marked: Mutex::new(Some(false)),
+            mark_reads: AtomicUsize::new(0),
             rooms: Mutex::new(Ok(0)),
             rooms_hang: false,
             holds_exit: false,
@@ -122,6 +134,10 @@ impl FakeApp {
 
     fn calls(&self) -> Vec<&'static str> {
         self.calls.lock().unwrap().clone()
+    }
+
+    fn mark_reads(&self) -> usize {
+        self.mark_reads.load(Ordering::SeqCst)
     }
 }
 
@@ -139,7 +155,8 @@ impl AppParts for FakeApp {
         false
     }
 
-    fn off_marked(&self) -> bool {
+    fn off_marked(&self) -> Option<bool> {
+        self.mark_reads.fetch_add(1, Ordering::SeqCst);
         *self.off_marked.lock().unwrap()
     }
 
@@ -289,7 +306,7 @@ impl Rig {
             closes: self.background.engine().closes(),
             core,
             remote: self.app.remote(),
-            off_marked: self.app.off_marked(),
+            off_marked: self.app.off_marked().unwrap_or(false),
             window_shown: self.window.shown(),
             agents_work,
             update_hold: false,
@@ -855,7 +872,7 @@ fn a_start_with_the_mark_off_removes_the_login_item() {
         ..RigOptions::default()
     });
     *rig.login.enabled.lock().unwrap() = true;
-    *rig.app.off_marked.lock().unwrap() = true;
+    *rig.app.off_marked.lock().unwrap() = Some(true);
     // The mark: the service starts off, whatever the file claims.
     rig.set_remote(view_with(RemoteState::Off, false, StayAwake::Never));
     rig.step();
@@ -1256,4 +1273,95 @@ fn the_rule_of_the_agents_is_the_rule_of_the_hold() {
             "rooms_with_work no longer has {part}"
         );
     }
+}
+
+/// The close counts itself only after the call of the OS: inside `hide` and
+/// `minimize` the engine still has the count from before the close. With
+/// the count first, a moment of the loop could read the new count and the
+/// window from before the hide, and forget that the window is away
+/// (review of PR #601, verify 2, P2-1).
+#[test]
+fn a_close_counts_itself_after_the_window_went_away() {
+    for os in ["macos", "linux"] {
+        let rig = rig(RigOptions {
+            os,
+            remote: view(RemoteState::On),
+            ..RigOptions::default()
+        });
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let background = Arc::downgrade(&rig.background);
+        let record = Arc::clone(&seen);
+        *rig.window.on_away.lock().unwrap() = Some(Box::new(move || {
+            let background = background.upgrade().unwrap();
+            record.lock().unwrap().push(background.engine().closes());
+        }));
+        let before = rig.background.engine().closes();
+        assert_eq!(rig.background.close_requested(), CloseAction::Hide);
+        assert_eq!(*seen.lock().unwrap(), [before], "{os}");
+        assert_eq!(rig.background.engine().closes(), before + 1, "{os}");
+    }
+}
+
+/// A read of the mark "off" that fails changes nothing for the login item
+/// (verify 2, P3-1). Only a mark that exists removes it at the start.
+#[tokio::test]
+async fn a_failed_read_of_the_mark_keeps_the_login_item() {
+    let rig = rig(RigOptions {
+        remote: view(RemoteState::Off),
+        ..RigOptions::default()
+    });
+    *rig.login.enabled.lock().unwrap() = true;
+    *rig.app.off_marked.lock().unwrap() = None;
+    let task = tokio::spawn(Arc::clone(&rig.background).run());
+    let app = Arc::clone(&rig.app);
+    tokio::task::spawn_blocking(move || wait_until("a read of the mark", || app.mark_reads() >= 1))
+        .await
+        .unwrap();
+    rig.background.wake();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(*rig.login.enabled.lock().unwrap());
+    assert!(rig.login_calls().is_empty());
+    rig.background.end();
+    task.await.unwrap();
+}
+
+/// The loop reads the mark one time for each period of `off`, not at each
+/// moment (verify 2, P3-1).
+#[tokio::test]
+async fn the_loop_reads_the_mark_once_for_each_period_of_off() {
+    let rig = rig(RigOptions {
+        remote: view(RemoteState::Off),
+        ..RigOptions::default()
+    });
+    let task = tokio::spawn(Arc::clone(&rig.background).run());
+    let steps = |rig: &Rig| {
+        for _ in 0..5 {
+            rig.background.wake();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let app = Arc::clone(&rig.app);
+    tokio::task::spawn_blocking(move || wait_until("a read of the mark", || app.mark_reads() >= 1))
+        .await
+        .unwrap();
+    let rig = tokio::task::spawn_blocking(move || {
+        steps(&rig);
+        rig
+    })
+    .await
+    .unwrap();
+    assert_eq!(rig.app.mark_reads(), 1, "one read while off");
+    // On, then off again: a new period, one more read.
+    rig.set_remote(view(RemoteState::On));
+    let rig = tokio::task::spawn_blocking(move || {
+        steps(&rig);
+        rig.set_remote(view(RemoteState::Off));
+        steps(&rig);
+        rig
+    })
+    .await
+    .unwrap();
+    assert_eq!(rig.app.mark_reads(), 2);
+    rig.background.end();
+    task.await.unwrap();
 }
