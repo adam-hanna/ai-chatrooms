@@ -83,21 +83,24 @@ pub async fn get_data_info_with(core: &Core) -> Result<DataInfo, CommandError> {
     // The updater (`docs/design-updater.md`, section 8.3): the database
     // copies, newest first.
     let copies_dir = dir.to_path_buf();
-    let copies = match tokio::task::spawn_blocking(move || copy::list_copies(&copies_dir)).await {
-        Ok(Ok(copies)) => copies,
+    // A failed list keeps the rest of the data info: the path, "Show in
+    // Finder" and Export room stay usable.
+    let (copies, copies_error) = match tokio::task::spawn_blocking(move || {
+        copy::list_copies(&copies_dir)
+    })
+    .await
+    {
+        Ok(Ok(copies)) => (copies, None),
         Ok(Err(error)) => {
             tracing::warn!(command = COMMAND, %error, "cannot list the database copies");
-            return Err(CommandError::new(
-                ErrorKind::Io,
-                "cannot list the database copies",
-            ));
+            (Vec::new(), Some(copy::io_reason(&error)))
         }
         Err(error) => {
             tracing::warn!(command = COMMAND, %error, "the list of the database copies stopped");
-            return Err(CommandError::new(
-                ErrorKind::Internal,
-                "cannot list the database copies",
-            ));
+            (
+                Vec::new(),
+                Some("the list of the database copies stopped".to_owned()),
+            )
         }
     };
     Ok(DataInfo {
@@ -105,6 +108,7 @@ pub async fn get_data_info_with(core: &Core) -> Result<DataInfo, CommandError> {
         log_dir: dir.join(LOG_DIR).to_string_lossy().into_owned(),
         database_bytes: bytes,
         copies,
+        copies_error,
     })
 }
 
@@ -147,7 +151,10 @@ async fn delete_copies_of(
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => {
             tracing::warn!(command, %error, "the database copies could not be deleted");
-            Err(CommandError::new(ErrorKind::Io, failed))
+            Err(CommandError::new(
+                ErrorKind::Io,
+                format!("{failed}: {}", copy::io_reason(&error)),
+            ))
         }
         Err(error) => {
             tracing::warn!(command, %error, "the delete of the database copies stopped");
@@ -612,6 +619,7 @@ mod tests {
                 brief_rev: 0,
                 close_proposal: None,
                 moderator_turns: 0,
+                full_auto: false,
             };
             writer.create_room(&row, &[]).await.unwrap();
         }
@@ -664,7 +672,8 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind, ErrorKind::Io);
         assert!(
-            error.message.contains("the room was not deleted"),
+            error.message.contains("the room was not deleted")
+                && error.message.contains(copy::LINKED_BACKUPS),
             "{}",
             error.message
         );
@@ -677,8 +686,16 @@ mod tests {
         );
         let error = delete_database_copies_with(&core).await.unwrap_err();
         assert_eq!(error.kind, ErrorKind::Io);
-        let error = get_data_info_with(&core).await.unwrap_err();
-        assert_eq!(error.kind, ErrorKind::Io);
+        assert!(
+            error.message.contains(copy::LINKED_BACKUPS),
+            "{}",
+            error.message
+        );
+        // The data info keeps the paths, and names only the copies part.
+        let info = get_data_info_with(&core).await.unwrap();
+        assert!(info.database_bytes > 0);
+        assert!(info.copies.is_empty());
+        assert_eq!(info.copies_error.as_deref(), Some(copy::LINKED_BACKUPS));
 
         // With no copy, "Delete" and Delete room work.
         std::fs::remove_file(data.join(BACKUPS_DIR)).unwrap();

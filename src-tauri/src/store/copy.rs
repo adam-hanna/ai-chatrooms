@@ -33,13 +33,18 @@
 //! 3. A `quick_check` of the copy and a check of its last migration, then a
 //!    sync of the file, the rename to the name without `.partial`, and a
 //!    sync of the folder (where the system permits it).
-//! 4. Each other `.partial` file (of a start that stopped) is deleted.
+//! 4. Each other partial file (of a start that stopped) is deleted.
+//!
+//! `VACUUM INTO` also makes the side file `<partial>-journal` while it
+//! writes. The code treats each SQLite side file of a partial name
+//! (`-journal`, `-wal`, `-shm`) as a partial file: the failure path, the next
+//! copy, the complete start, "Delete" and Delete room delete it.
 //!
 //! A file without `.partial` is thus always a complete, checked copy. A crash
-//! or a kill in the middle leaves only a `.partial` file, which the list
-//! ignores and the next copy or the next complete start deletes. When a step
-//! fails, the store deletes the partial file, runs no migration, and the
-//! start stops with [`CopyError`]. The database did not change.
+//! or a kill in the middle leaves only partial files, which the list ignores
+//! and the next copy or the next complete start deletes. When a step fails,
+//! the store deletes the partial files, runs no migration, and the start
+//! stops with [`CopyError`]. The database did not change.
 //!
 //! # Only one start at a time
 //!
@@ -52,10 +57,12 @@
 //!
 //! # Removal (section 8.3)
 //!
-//! Only after a complete start (`core://ready`, [`super::Store::complete_start`]):
-//! each copy of another target version, the copy of the running version when
-//! it is older than [`KEEP_DAYS`] days, and each `.partial` file. "Delete" in
-//! the settings group "Data" and Delete room call [`delete_copies`].
+//! Only after a complete start (`core://ready`, [`super::Store::complete_start`]),
+//! by the rules of [`remove_after_start`]: each partial file, each copy older
+//! than [`KEEP_DAYS`] days, and, at the first complete start after a change
+//! of the version, each copy but the way back (the oldest copy that holds
+//! the state of the last complete start). "Delete" in the settings group
+//! "Data" and Delete room call [`delete_copies`].
 //!
 //! # Links and names
 //!
@@ -99,6 +106,11 @@ const PARTIAL: &str = ".partial";
 
 /// The length of the time in a name: `YYYYMMDDTHHMMSSZ`.
 const TIME_LEN: usize = 16;
+
+/// The text of a link or a file at the place of `backups/`. The user can
+/// fix it.
+pub(crate) const LINKED_BACKUPS: &str = "the folder \"backups\" in the data folder is a link or a file; \
+     move it away, then start the app again";
 
 /// The longest version text in a name.
 const MAX_VERSION_LEN: usize = 64;
@@ -270,9 +282,19 @@ pub(super) async fn make_copy(
     match made {
         Ok(()) => {}
         Err(error) => {
-            let gone = partial.clone();
-            // The partial file can be missing: the error came before it.
-            if let Err(remove) = blocking(move || remove_if_present(&gone)).await {
+            // The partial file and its side files: each can be missing.
+            let files = partial_files(&partial);
+            let removed = blocking(move || {
+                let mut first = None;
+                for file in files {
+                    if let Err(error) = remove_if_present(&file) {
+                        first.get_or_insert(error);
+                    }
+                }
+                first.map_or(Ok(()), Err)
+            })
+            .await;
+            if let Err(remove) = removed {
                 tracing::warn!(error = %remove, "the partial database copy could not be deleted");
             }
             let error = failure(error);
@@ -453,47 +475,129 @@ pub fn delete_copies(data_dir: &Path) -> std::io::Result<()> {
 /// What a complete start removed (section 8.3).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Removed {
-    /// The copies of other target versions.
+    /// The copies that are not the way back (rule 3 of
+    /// [`remove_after_start`]).
     pub older: usize,
-    /// The copy of the running version, older than [`KEEP_DAYS`] days.
+    /// The copies older than [`KEEP_DAYS`] days (rule 2).
     pub expired: usize,
-    /// The partial copies.
+    /// The partial copies and their SQLite side files (rule 1).
     pub partial: usize,
 }
 
 /// The removal after a complete start of `version` at the time `now`
-/// (section 8.3): each copy of another target version, the copy of
-/// `version` when it is older than [`KEEP_DAYS`] days, and each partial
-/// copy.
+/// (section 8.3). `last_started` is the version of the complete start
+/// before this one: the key [`LAST_STARTED_KEY`] before this start writes
+/// it (`None` for `v0.1.0`, which does not write it). The base of a copy is
+/// the same key in the copy itself: the version of the last complete start
+/// before the copy was made.
+///
+/// 1. Each partial copy and each SQLite side file of a partial copy goes.
+/// 2. Each copy made [`KEEP_DAYS`] days ago or earlier goes.
+/// 3. When `last_started` is not `version` (the first complete start after
+///    a change of the version): the way back is the oldest remaining copy
+///    whose base is `last_started`. It holds the state of the last complete
+///    start. When it exists, each other copy goes. When no copy has that
+///    base, no other copy goes.
+///
+/// A start that never became complete thus never causes the delete of the
+/// way back to the last version that ran.
 ///
 /// # Errors
 ///
 /// Returns the first I/O error, after it tried each file.
-pub(super) fn remove_after_start(
+pub(super) async fn remove_after_start(
     data_dir: &Path,
     version: &str,
+    last_started: Option<&str>,
     now: UnixMillis,
 ) -> std::io::Result<Removed> {
+    let dir = data_dir.to_path_buf();
+    let found = tokio::task::spawn_blocking(move || entries(&dir))
+        .await
+        .map_err(std::io::Error::other)??;
     let mut removed = Removed::default();
-    let mut first = None;
-    for (name, path) in entries(data_dir)? {
-        let counter = match parse_copy_name(&name) {
-            Some((target, _)) if target != version => &mut removed.older,
+    let mut gone: Vec<(PathBuf, Rule)> = Vec::new();
+    let mut kept: Vec<(UnixMillis, PathBuf)> = Vec::new();
+    for (name, path) in found {
+        match parse_copy_name(&name) {
             Some((_, made_at)) if now.saturating_sub(made_at) >= KEEP_MILLIS => {
-                &mut removed.expired
+                gone.push((path, Rule::Expired));
             }
-            Some(_) => continue,
-            None if parse_partial_name(&name).is_some() => &mut removed.partial,
-            None => continue,
-        };
-        match remove_if_present(&path) {
-            Ok(()) => *counter += 1,
-            Err(error) => {
-                first.get_or_insert(error);
+            Some((_, made_at)) => kept.push((made_at, path)),
+            None if parse_partial_name(&name).is_some() => gone.push((path, Rule::Partial)),
+            None => {}
+        }
+    }
+    if last_started != Some(version) {
+        kept.sort();
+        let mut way_back = None;
+        for (index, (_, path)) in kept.iter().enumerate() {
+            match base_of(path).await {
+                Ok(base) if base.as_deref() == last_started => {
+                    way_back = Some(index);
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(error = %StepError::Sql(error), "cannot read the base of a database copy");
+                }
+            }
+        }
+        if let Some(way_back) = way_back {
+            for (index, (_, path)) in kept.into_iter().enumerate() {
+                if index != way_back {
+                    gone.push((path, Rule::Older));
+                }
             }
         }
     }
-    first.map_or(Ok(removed), Err)
+    tokio::task::spawn_blocking(move || {
+        let mut first = None;
+        for (path, rule) in gone {
+            match remove_if_present(&path) {
+                Ok(()) => match rule {
+                    Rule::Older => removed.older += 1,
+                    Rule::Expired => removed.expired += 1,
+                    Rule::Partial => removed.partial += 1,
+                },
+                Err(error) => {
+                    first.get_or_insert(error);
+                }
+            }
+        }
+        first.map_or(Ok(removed), Err)
+    })
+    .await
+    .map_err(std::io::Error::other)?
+}
+
+/// The rule of [`remove_after_start`] that removes a file.
+#[derive(Debug, Clone, Copy)]
+enum Rule {
+    Older,
+    Expired,
+    Partial,
+}
+
+/// The base of the copy `path`: the key [`LAST_STARTED_KEY`] in the copy
+/// itself, `None` when the copy does not have it. The copy is opened
+/// read-only and `immutable`: no lock, no side file.
+async fn base_of(path: &Path) -> Result<Option<String>, sqlx::Error> {
+    let options = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .immutable(true)
+        .disable_statement_logging();
+    let mut connection = SqliteConnection::connect_with(&options).await?;
+    let base = sqlx::query_scalar("SELECT value FROM app_meta WHERE key = ?")
+        .bind(LAST_STARTED_KEY)
+        .fetch_optional(&mut connection)
+        .await;
+    // Windows: the file must be closed before a delete.
+    let closed = connection.close().await;
+    let base = base?;
+    closed?;
+    Ok(base)
 }
 
 /// The name of the copy of `version` made at `at`, or `None` when the
@@ -513,9 +617,30 @@ pub(crate) fn parse_copy_name(name: &str) -> Option<(String, UnixMillis)> {
     Some((version.to_owned(), parse_time(time)?))
 }
 
-/// [`parse_copy_name`] for the name of a partial copy.
+/// The side files that SQLite can make next to a database file. `VACUUM
+/// INTO` makes `<partial>-journal` while it writes, and a crash, a kill or
+/// a full disk can leave it.
+const SIDE_SUFFIXES: [&str; 3] = ["-journal", "-wal", "-shm"];
+
+/// [`parse_copy_name`] for the name of a partial copy or of a SQLite side
+/// file of a partial copy.
 fn parse_partial_name(name: &str) -> Option<(String, UnixMillis)> {
-    parse_copy_name(name.strip_suffix(PARTIAL)?)
+    let base = SIDE_SUFFIXES
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .unwrap_or(name);
+    parse_copy_name(base.strip_suffix(PARTIAL)?)
+}
+
+/// The partial file `partial` and each of its SQLite side files.
+fn partial_files(partial: &Path) -> Vec<PathBuf> {
+    let mut files = vec![partial.to_path_buf()];
+    for suffix in SIDE_SUFFIXES {
+        let mut name = partial.as_os_str().to_owned();
+        name.push(suffix);
+        files.push(PathBuf::from(name));
+    }
+    files
 }
 
 /// A version is safe in a file name when it is not empty, has at most
@@ -611,7 +736,7 @@ fn backups_of(data_dir: &Path) -> std::io::Result<Option<PathBuf>> {
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => Ok(Some(backups)),
         Ok(_) => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "the folder of the database copies is a link or a file",
+            LINKED_BACKUPS,
         )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -734,6 +859,34 @@ impl From<std::io::Error> for StepError {
     }
 }
 
+/// The text of an I/O error with no path. An error that this file makes
+/// (for example [`LINKED_BACKUPS`]) has its own text with no path; an error
+/// of the system gives its kind.
+pub(crate) fn io_reason(error: &std::io::Error) -> String {
+    if error.raw_os_error().is_none()
+        && let Some(inner) = error.get_ref()
+    {
+        return inner.to_string();
+    }
+    error.kind().to_string()
+}
+
+/// The text of a SQLite result code: the code and a fixed text.
+fn sqlite_reason(code: Option<&str>) -> String {
+    let Some(code) = code else {
+        return "a SQLite error".to_owned();
+    };
+    let meaning = match code.parse::<i64>().map(|code| code & 0xff) {
+        Ok(10) => " (disk I/O error)",
+        Ok(11) => " (the file is damaged)",
+        Ok(14) => " (cannot open the file)",
+        Ok(23) => " (no access)",
+        Ok(26) => " (not a database)",
+        _ => "",
+    };
+    format!("SQLite error {code}{meaning}")
+}
+
 /// The primary result code `SQLITE_FULL`. sqlx gives the extended code,
 /// whose low byte is the primary code.
 const SQLITE_FULL: i64 = 13;
@@ -752,11 +905,15 @@ impl StepError {
         }
     }
 
-    /// A text with no path and no room text.
+    /// A text with no path and no room text (section 8.3). The text of an
+    /// error of the system is its kind. The text of an error that this file
+    /// makes is its message. A SQLite error gives its result code and a
+    /// fixed text: the message of SQLite can hold the path of the file.
     fn reason(&self) -> String {
         match self {
-            Self::Io(error) | Self::Sql(sqlx::Error::Io(error)) => error.kind().to_string(),
-            Self::Sql(sqlx::Error::Database(error)) => error.message().to_owned(),
+            Self::Io(error) => io_reason(error),
+            Self::Sql(sqlx::Error::Io(error)) => error.kind().to_string(),
+            Self::Sql(sqlx::Error::Database(error)) => sqlite_reason(error.code().as_deref()),
             Self::Sql(_) => "a database error".to_owned(),
             Self::Other(text) => text.clone(),
         }
@@ -797,6 +954,7 @@ mod tests {
     /// real one.
     const ADDED_1: i64 = 99_990_101_000_001;
     const ADDED_2: i64 = 99_990_101_000_002;
+    const ADDED_3: i64 = 99_990_101_000_003;
 
     /// 29 December 2026, 10:15:30 UTC.
     fn t0() -> UnixMillis {
@@ -1091,6 +1249,223 @@ mod tests {
         assert!(rig.backup_names().is_empty());
     }
 
+    /// The partial file in `backups/`.
+    fn partial_in(backups: &Path) -> PathBuf {
+        std::fs::read_dir(backups)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.to_string_lossy().ends_with(PARTIAL))
+            .unwrap()
+    }
+
+    /// Runs `work` on the runtime of the test from the sync hook.
+    fn in_hook<T>(work: impl std::future::Future<Output = T>) -> T {
+        tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(work))
+    }
+
+    /// A start that must fail at the check of the copy: the error names the
+    /// failure, no file is left in `backups/`, the database keeps its version
+    /// and its rows, and the next start with a good copy works.
+    async fn assert_check_refuses(rig: &Rig, hook: &CopyHook, expected: &str) {
+        let store = rig.open("0.1.0", &v010()).await.unwrap();
+        write_probe(&store, "kept").await;
+        store.complete_start().await.unwrap();
+        store.close().await;
+        let text = rig
+            .open_with_hook("0.2.0", &one_added(), Some(hook))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("the copy failed"), "{text}");
+        assert!(text.contains(expected), "{text}");
+        assert!(!text.contains("before-0.2.0"), "{text}");
+        assert!(rig.backup_names().is_empty(), "{:?}", rig.backup_names());
+        assert_eq!(
+            facts(&rig.database()).await,
+            (V010_LAST, Some("kept".to_owned()))
+        );
+        rig.open("0.2.0", &one_added()).await.unwrap().close().await;
+        assert_eq!(rig.copies().len(), 1);
+    }
+
+    /// P1 of the review of PR #543: the check of the copy finds a damaged
+    /// file. The hook writes 0xA5 over each page after page 1 of the partial
+    /// file, after `VACUUM INTO`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_check_refuses_a_damaged_copy() {
+        let rig = Rig::new();
+        let backups = rig.backups();
+        let damage = move |step: CopyStep| {
+            if step == CopyStep::Written {
+                let file = partial_in(&backups);
+                let mut bytes = std::fs::read(&file).unwrap();
+                assert!(bytes.len() > 8192, "the copy has more than two pages");
+                for byte in &mut bytes[4096..] {
+                    *byte = 0xA5;
+                }
+                std::fs::write(&file, bytes).unwrap();
+            }
+            Ok(())
+        };
+        assert_check_refuses(&rig, &damage, "SQLite error").await;
+    }
+
+    /// P1 of the review of PR #543: the check of the copy refuses a copy
+    /// without the last migration of the database. The hook deletes the last
+    /// migration row in the partial file through its own connection. That
+    /// connection can make `-wal` and `-shm` side files of the partial name.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_check_refuses_a_copy_without_the_last_migration() {
+        let rig = Rig::new();
+        let backups = rig.backups();
+        let cut = move |step: CopyStep| {
+            if step == CopyStep::Written {
+                let file = partial_in(&backups);
+                in_hook(async {
+                    let mut connection = SqliteConnection::connect_with(
+                        &SqliteConnectOptions::new().filename(&file),
+                    )
+                    .await
+                    .unwrap();
+                    sqlx::query(
+                        "DELETE FROM _sqlx_migrations WHERE version = \
+                         (SELECT MAX(version) FROM _sqlx_migrations)",
+                    )
+                    .execute(&mut connection)
+                    .await
+                    .unwrap();
+                    connection.close().await.unwrap();
+                });
+            }
+            Ok(())
+        };
+        assert_check_refuses(&rig, &cut, "does not have the last migration").await;
+    }
+
+    /// P2-2 of the review: the failure path deletes the SQLite side files of
+    /// the partial name too.
+    #[tokio::test]
+    async fn a_failed_copy_deletes_the_side_files_of_the_partial_file() {
+        let rig = Rig::new();
+        rig.start("0.1.0", &v010()).await;
+        let backups = rig.backups();
+        let full = move |step: CopyStep| {
+            if step == CopyStep::Created {
+                let partial = partial_in(&backups);
+                for suffix in ["-journal", "-wal", "-shm"] {
+                    let mut name = partial.as_os_str().to_owned();
+                    name.push(suffix);
+                    std::fs::write(PathBuf::from(name), b"side").unwrap();
+                }
+                return Err(std::io::Error::from(std::io::ErrorKind::StorageFull));
+            }
+            Ok(())
+        };
+        assert!(
+            rig.open_with_hook("0.2.0", &one_added(), Some(&full))
+                .await
+                .is_err()
+        );
+        assert!(rig.backup_names().is_empty(), "{:?}", rig.backup_names());
+    }
+
+    /// P3-6 of the review: a SQLite error that names the path of the file
+    /// gives its code and a fixed text, not the path. A folder at the place
+    /// of the partial file makes `VACUUM INTO` fail to open it.
+    #[tokio::test]
+    async fn the_text_of_a_sqlite_error_holds_no_path() {
+        let rig = Rig::new();
+        rig.start("0.1.0", &v010()).await;
+        let backups = rig.backups();
+        let folder = move |step: CopyStep| {
+            if step == CopyStep::Created {
+                let partial = partial_in(&backups);
+                std::fs::remove_file(&partial).unwrap();
+                std::fs::create_dir(&partial).unwrap();
+            }
+            Ok(())
+        };
+        let text = rig
+            .open_with_hook("0.2.0", &one_added(), Some(&folder))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("the copy failed: SQLite error"), "{text}");
+        assert!(!text.contains("before-0.2.0"), "{text}");
+        assert!(!text.contains(PARTIAL), "{text}");
+        assert_eq!(
+            sqlite_reason(Some("14")),
+            "SQLite error 14 (cannot open the file)"
+        );
+        assert_eq!(
+            sqlite_reason(Some("4874")),
+            "SQLite error 4874 (disk I/O error)"
+        );
+        assert_eq!(sqlite_reason(None), "a SQLite error");
+    }
+
+    /// Section 8.1: a failed migration row is "dirty" for the migrator. No
+    /// copy, and the migrator stops the start (P2-5 of the review).
+    #[tokio::test]
+    async fn a_failed_migration_row_gets_no_copy() {
+        let rig = Rig::new();
+        let store = rig.open("0.1.0", &v010()).await.unwrap();
+        store.complete_start().await.unwrap();
+        sqlx::query(
+            "UPDATE _sqlx_migrations SET success = 0 WHERE version = \
+             (SELECT MIN(version) FROM _sqlx_migrations)",
+        )
+        .execute(&store.writer)
+        .await
+        .unwrap();
+        store.close().await;
+        let error = rig.open("0.2.0", &one_added()).await.unwrap_err();
+        assert!(
+            matches!(error, crate::error::Error::Migration(_)),
+            "{error}"
+        );
+        assert!(!rig.backups().exists());
+    }
+
+    /// Section 8.1, each reason alone: a pending migration with the same
+    /// version, and a missing key with the same version and no migration.
+    #[tokio::test]
+    async fn each_reason_of_section_8_1_alone_makes_a_copy() {
+        let pending = Rig::new();
+        pending.start("0.2.0", &v010()).await;
+        pending.start("0.2.0", &v010()).await;
+        assert!(!pending.backups().exists());
+        pending
+            .open("0.2.0", &one_added())
+            .await
+            .unwrap()
+            .close()
+            .await;
+        assert_eq!(pending.copies().len(), 1);
+
+        let missing = Rig::new();
+        missing.open("0.2.0", &v010()).await.unwrap().close().await;
+        assert!(!missing.backups().exists(), "a new database");
+        missing.open("0.2.0", &v010()).await.unwrap().close().await;
+        assert_eq!(missing.copies().len(), 1, "no key: a copy");
+    }
+
+    /// Section 8.2: a version that is not a safe part of a file name fails
+    /// the copy, and no migration runs.
+    #[tokio::test]
+    async fn a_version_that_is_not_a_file_name_fails_the_copy() {
+        let rig = Rig::new();
+        rig.start("0.1.0", &v010()).await;
+        let text = rig
+            .open("../0.2.0", &one_added())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(text.contains("not a valid file name"), "{text}");
+        assert_eq!(facts(&rig.database()).await.0, V010_LAST);
+        assert!(rig.backup_names().is_empty());
+    }
+
     /// Section 8.1: migration 1 of 2 passes and migration 2 fails. The second
     /// start makes no second copy, and the first copy still opens with the
     /// migrator of the earlier version. The database itself does not.
@@ -1151,13 +1526,10 @@ mod tests {
     async fn the_database_of_v0_1_0_and_one_added_migration() {
         let rig = Rig::new();
         let store = rig.open("0.1.0", &v010()).await.unwrap();
-        let room = crate::store::hub::testing::room("Room");
-        store
-            .take_hub_writer()
-            .unwrap()
-            .create_room(&room, &[])
-            .await
-            .unwrap();
+        // The hub writer of this binary writes the columns of later
+        // migrations, and no code outside `store/hub.rs` writes a hub table:
+        // the probe row stands for the data.
+        write_probe(&store, "the data of 0.1.0").await;
         // `v0.1.0` does not know the key: as each start after `v0.1.0`.
         store.close().await;
 
@@ -1169,13 +1541,11 @@ mod tests {
         let copies = rig.copies();
         assert_eq!(copies.len(), 1);
         assert_eq!(copies[0].target_version, "0.2.0");
+        assert_eq!(
+            facts(&rig.copy_path(&copies[0])).await,
+            (V010_LAST, Some("the data of 0.1.0".to_owned()))
+        );
         let mut connection = read_only(&rig.copy_path(&copies[0])).await;
-        let name: String = sqlx::query_scalar("SELECT name FROM rooms WHERE id = ?")
-            .bind(room.id.as_str().to_owned())
-            .fetch_one(&mut connection)
-            .await
-            .unwrap();
-        assert_eq!(name, "Room");
         let added: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_schema WHERE name = 'upd_one'")
                 .fetch_one(&mut connection)
@@ -1226,9 +1596,12 @@ mod tests {
         rig.open("0.2.0", &v010()).await.unwrap().close().await;
         rig.clock.advance(1_000);
         rig.open("0.3.0", &v010()).await.unwrap().close().await;
-        // A partial copy of a start that stopped in the middle.
+        // A partial copy of a start that stopped in the middle, with the
+        // side files that SQLite can leave.
         let partial = format!("{}{PARTIAL}", copy_file_name("0.3.0", t0()).unwrap());
-        std::fs::write(rig.backups().join(&partial), b"half").unwrap();
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            std::fs::write(rig.backups().join(format!("{partial}{suffix}")), b"half").unwrap();
+        }
         let versions = |copies: Vec<DatabaseCopy>| {
             copies
                 .into_iter()
@@ -1237,17 +1610,90 @@ mod tests {
         };
         assert_eq!(versions(rig.copies()), ["0.3.0", "0.2.0"], "newest first");
 
+        // Both copies hold the state of the last complete start (0.1.0). The
+        // way back is the oldest one: a later copy can hold the migrations
+        // of a start that did not complete.
         let removed = rig.start("0.3.0", &v010()).await;
         assert_eq!(
             removed,
             Removed {
                 older: 1,
                 expired: 0,
-                partial: 1
+                partial: 4
             }
         );
-        assert_eq!(versions(rig.copies()), ["0.3.0"]);
+        assert_eq!(versions(rig.copies()), ["0.2.0"]);
         assert_eq!(rig.backup_names().len(), 1);
+    }
+
+    /// The case of the review of PR #543 (P2-4): 0.1.0 starts completely;
+    /// 0.2.0 makes copy A and fails after migration 1 of 2; the fix release
+    /// 0.2.1 makes copy B and starts completely. A holds the state of 0.1.0,
+    /// the last version that ran. B holds migration 1 of 0.2.0: no version
+    /// that ran can open it. So A stays and B goes. A later complete start
+    /// of 0.2.1 keeps A. The next version makes A old.
+    #[tokio::test]
+    async fn a_start_that_never_completed_does_not_delete_the_way_back() {
+        let rig = Rig::new();
+        rig.start("0.1.0", &v010()).await;
+        let broken = v010_and(&[
+            (ADDED_1, "CREATE TABLE upd_one (x INTEGER);"),
+            (ADDED_2, "CREATE TABLE upd_one (x INTEGER);"),
+        ]);
+        assert!(rig.open("0.2.0", &broken).await.is_err());
+        let a = rig.copies();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].target_version, "0.2.0");
+
+        rig.clock.advance(60_000);
+        let fixed = v010_and(&[
+            (ADDED_1, "CREATE TABLE upd_one (x INTEGER);"),
+            (ADDED_3, "CREATE TABLE upd_three (x INTEGER);"),
+        ]);
+        let store = rig.open("0.2.1", &fixed).await.unwrap();
+        assert_eq!(rig.copies().len(), 2, "copy B for 0.2.1");
+        let removed = store.complete_start().await.unwrap();
+        store.close().await;
+        assert_eq!(removed.older, 1);
+        assert_eq!(rig.copies(), a, "A stays, B goes");
+
+        // A is the way back to 0.1.0.
+        let back = Rig::new();
+        std::fs::copy(rig.copy_path(&a[0]), back.database()).unwrap();
+        back.open("0.1.0", &v010()).await.unwrap().close().await;
+
+        // A second complete start of 0.2.1 keeps A.
+        assert_eq!(rig.start("0.2.1", &fixed).await, Removed::default());
+        assert_eq!(rig.copies(), a);
+
+        // The next version: its copy holds the state of 0.2.1, so A goes.
+        rig.clock.advance(60_000);
+        assert_eq!(rig.start("0.3.0", &fixed).await.older, 1);
+        let left = rig.copies();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].target_version, "0.3.0");
+    }
+
+    /// Rule 3 of `remove_after_start`: when no copy holds the state of the
+    /// last complete start (the user deleted it), no other copy goes.
+    #[tokio::test]
+    async fn with_no_way_back_no_other_copy_goes() {
+        let rig = Rig::new();
+        rig.start("0.1.0", &v010()).await;
+        rig.start("0.2.0", &v010()).await;
+        let a = rig.copies();
+        assert_eq!(a.len(), 1);
+        rig.clock.advance(60_000);
+        let store = rig.open("0.3.0", &v010()).await.unwrap();
+        let c = rig
+            .copies()
+            .into_iter()
+            .find(|copy| copy.target_version == "0.3.0")
+            .unwrap();
+        std::fs::remove_file(rig.copy_path(&c)).unwrap();
+        assert_eq!(store.complete_start().await.unwrap(), Removed::default());
+        store.close().await;
+        assert_eq!(rig.copies(), a);
     }
 
     #[tokio::test]
@@ -1277,6 +1723,7 @@ mod tests {
             b"SQLite format 3\0 and then nothing",
         )
         .unwrap();
+        std::fs::write(rig.backups().join(format!("{partial}-journal")), b"journal").unwrap();
         assert!(rig.copies().is_empty());
 
         rig.open("0.2.0", &v010()).await.unwrap().close().await;
@@ -1341,7 +1788,9 @@ mod tests {
         let partial = format!("{}{PARTIAL}", copy_file_name("0.3.0", t0()).unwrap());
         std::fs::write(backups.join(&copy), b"copy").unwrap();
         std::fs::write(backups.join(&partial), b"half").unwrap();
+        std::fs::write(backups.join(format!("{partial}-journal")), b"half").unwrap();
         std::fs::write(backups.join("notes.txt"), b"mine").unwrap();
+        std::fs::write(backups.join(format!("{partial}-other")), b"mine").unwrap();
         std::fs::write(backups.join("before-bad.db"), b"mine").unwrap();
         std::fs::create_dir(backups.join(copy_file_name("0.4.0", t0()).unwrap())).unwrap();
         let target = outside.path().join("kept.db");
@@ -1356,6 +1805,7 @@ mod tests {
 
         delete_copies(rig.data()).unwrap();
         let mut left = vec![
+            format!("{partial}-other"),
             "before-bad.db".to_owned(),
             copy_file_name("0.4.0", t0()).unwrap(),
             "notes.txt".to_owned(),
@@ -1387,6 +1837,7 @@ mod tests {
         assert!(delete_copies(rig.data()).is_err());
         let text = rig.open("0.2.0", &v010()).await.unwrap_err().to_string();
         assert!(text.contains("the copy failed"), "{text}");
+        assert!(text.contains(LINKED_BACKUPS), "{text}");
         assert!(text.contains("Your data did not change"), "{text}");
         let names: Vec<_> = std::fs::read_dir(outside.path())
             .unwrap()

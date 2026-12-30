@@ -383,30 +383,37 @@ impl Store {
     }
 
     /// The updater (`docs/design-updater.md`, sections 8.1 and 8.3): the
-    /// start of the core is complete (`core://ready`). Writes
-    /// `app.lastStartedVersion` with the version of this binary, then removes
-    /// each database copy of another target version, the copy of this
-    /// version when it is older than 30 days, and each partial copy. Returns
-    /// what it removed.
+    /// start of the core is complete (`core://ready`). Reads the version of
+    /// the complete start before this one, writes `app.lastStartedVersion`
+    /// with the version of this binary, then removes the copies by the rules
+    /// of [`copy::remove_after_start`]: each partial copy, each copy older
+    /// than 30 days, and after a change of the version each copy but the way
+    /// back. Returns what it removed.
     ///
     /// # Errors
     ///
-    /// Returns an error when the key cannot be written or a file cannot be
-    /// deleted. The removal still tries each file after the failed write of
-    /// the key: the start is complete in both cases.
+    /// Returns an error when the key cannot be read or written, or when a
+    /// file cannot be deleted. When the read fails, nothing is removed. The
+    /// removal still tries each file after a failed write of the key: the
+    /// start is complete in both cases.
     pub async fn complete_start(&self) -> Result<copy::Removed> {
+        // The version of the complete start before this one: the way back
+        // of section 8.3 holds its state.
+        let last_started: Option<String> =
+            sqlx::query_scalar("SELECT value FROM app_meta WHERE key = ?")
+                .bind(copy::LAST_STARTED_KEY)
+                .fetch_optional(&self.reader)
+                .await?;
         let written = self
             .set_setting_text(copy::LAST_STARTED_KEY, &self.place.version)
             .await;
-        let (dir, version, now) = (
-            self.place.data_dir.clone(),
-            self.place.version.clone(),
+        let removed = copy::remove_after_start(
+            &self.place.data_dir,
+            &self.place.version,
+            last_started.as_deref(),
             self.clock.now(),
-        );
-        let removed =
-            tokio::task::spawn_blocking(move || copy::remove_after_start(&dir, &version, now))
-                .await
-                .map_err(std::io::Error::other)?;
+        )
+        .await;
         written?;
         Ok(removed?)
     }

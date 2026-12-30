@@ -61,7 +61,7 @@ export function copyText(copy: DatabaseCopy): string {
 
 /** What a copy is for (design-updater 8, 8.3 and 8.4). */
 export const COPIES_HINT =
-  "Before a new version of the app changes the database, the app makes a copy of it. With the copy, you can go back to the earlier version. The README gives the steps. The app deletes older copies after a complete start, and each copy after 30 days. Each copy holds the text of your rooms.";
+  "Before a new version of the app changes the database, the app makes a copy of it. With the copy, you can go back to the earlier version of the app. After the first complete start of a new version, the app keeps only the copy with the state of the last version that started completely. It deletes each copy at the first complete start 30 days or more after the copy was made. Each copy holds the text of your rooms.";
 
 /** The question before the delete. */
 export const DELETE_COPIES_QUESTION =
@@ -223,7 +223,11 @@ export function DataGroup(props: DataGroupProps): JSX.Element {
       <p className="hint" id={`${id}-copies-hint`}>
         {COPIES_HINT}
       </p>
-      {copies.length === 0 ? (
+      {props.info.copiesError != null ? (
+        <p className="field-error" role="alert">
+          The database copies could not be read: {props.info.copiesError}
+        </p>
+      ) : copies.length === 0 ? (
         <p className="hint">No database copy.</p>
       ) : (
         <>

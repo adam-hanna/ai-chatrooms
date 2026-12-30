@@ -36,6 +36,7 @@ function renderGroup(change: Partial<DataGroupProps> = {}) {
       logDir: "/Users/someone/Library/Application Support/app/logs",
       databaseBytes: 5 * 1024 * 1024,
       copies: [],
+      copiesError: null,
     },
     rooms: ROOMS,
     onReveal: vi.fn(() => Promise.resolve()),
@@ -122,6 +123,7 @@ function infoWith(copies: DatabaseCopy[]): DataGroupProps["info"] {
     logDir: "/Users/someone/app/logs",
     databaseBytes: 1024,
     copies,
+    copiesError: null,
   };
 }
 
@@ -132,6 +134,28 @@ describe("Database copies", () => {
     expect(screen.getByText(COPIES_HINT)).toBeTruthy();
     expect(screen.getByText("No database copy.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Delete…" })).toBeNull();
+  });
+
+  test("a list that failed shows its error, and the rest of the group stays", async () => {
+    renderGroup({
+      info: {
+        ...infoWith([]),
+        copiesError: 'the folder "backups" in the data folder is a link or a file',
+      },
+    });
+    await settle();
+    expect(screen.getByRole("alert").textContent).toBe(
+      'The database copies could not be read: the folder "backups" in the data folder is a link or a file',
+    );
+    expect(screen.queryByText("No database copy.")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Delete…" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Show the database in Finder" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Export room…" })).toBeTruthy();
+  });
+
+  test("the hint promises no step that the app does not have", () => {
+    expect(COPIES_HINT).not.toContain("README");
+    expect(COPIES_HINT).toContain("30 days or more after the copy was made");
   });
 
   test("the list shows the version, the date and the size of each copy, in the order of the core", async () => {
