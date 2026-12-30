@@ -20,8 +20,8 @@ use tokio::task::JoinHandle;
 
 use super::tests::{NoSupervisor, connect, json_of, listed_names, text, timed_call};
 use super::{BusServer, tools};
+use crate::bus_mcp::MemberRef;
 use crate::bus_mcp::tools::testing::Fixture;
-use crate::bus_mcp::{BusEndpoints, MemberRef};
 use crate::clock::ManualClock;
 use crate::hub::{HubError, HubHandle, HubOptions, spawn_hub_with};
 use crate::model::{
@@ -94,7 +94,7 @@ impl Gate {
     async fn client(&self, member: &MemberId) -> Client {
         let url = self
             .bus
-            .issue(&MemberRef {
+            .issue_bound(&MemberRef {
                 member: member.clone(),
                 room: self.room.clone(),
             })

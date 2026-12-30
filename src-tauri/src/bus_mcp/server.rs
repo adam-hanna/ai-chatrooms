@@ -1,9 +1,12 @@
 //! `BusServer`: the Streamable HTTP server of `rmcp` in `axum`, on loopback
 //! (`docs/design.md`, section 5.1; PRD 9 and 12).
 //!
-//! The boundary of the bus is loopback and the member token. Each process of
-//! the user can connect to the port. Only a process with a token can call a
-//! tool. The connection rules follow one principle: a connection that has not
+//! The boundary of the bus is loopback, the member token and, where the peer
+//! check runs, the process of the bind (#431;
+//! `docs/design-agent-identity.md`, section 7). Each process of the user can
+//! connect to the port. Only a process with a token can call a tool, and
+//! with the peer check only the process that the driver bound to the token.
+//! The connection rules follow one principle: a connection that has not
 //! proved a valid token costs the server almost nothing, and takes the place
 //! of a connection that did only when each other connection is proven or
 //! busy ([`victim`]).
@@ -36,16 +39,39 @@
 //!
 //! Each request goes through [`handle`] before `rmcp` sees it:
 //!
-//! 1. The path must be `/mcp/<token>` with a valid token. Else `404`.
-//! 2. The request must have exactly one `Host`, `127.0.0.1:<port>` or
+//! 1. The path must be `/mcp/<token>` with a valid token. Else `404` at
+//!    once, with no wait and no lookup.
+//! 2. The peer check (#431), where it runs: [`BusServer::start`] runs it
+//!    only where `platform::PEER_CHECK_ON` is true (macOS in v0.2.0, owner
+//!    decision O9), and [`BusServer::start_with_lookup`] runs it on each
+//!    system. No setting turns it off (owner decision O6). The steps 2 to 5
+//!    of design section 7.1, in [`check_peer`]:
+//!    - a connection that proved the bound identity of the token before
+//!      (the cache of the pair of connection and bound identity) passes at
+//!      once;
+//!    - else the request takes one of the [`MAX_PEER_PENDING`] places of the
+//!      bind slot of its token, then waits for the bind of the driver. The
+//!      two waits together end at [`BIND_WAIT`];
+//!    - the bound process must still live with its start time;
+//!    - the owner of the client end of the connection, from the lookup of
+//!      the OS (in `spawn_blocking`, at most [`LOOKUP_LIMIT`]), must pass
+//!      `PeerProcess::learn` with one read of the process table.
+//!
+//!    Each other result is `404`: a refusal, an error, a time limit or an
+//!    unknown state (fail closed). A refused request takes no member slot.
+//!    The bus logs one warning for each token at its first refusal (the
+//!    member and the class, never the token or an address), marks the slot
+//!    for the classes "in the tree" and "unknown", and gives the supervisor
+//!    a [`BusEvent::PeerRefused`] with `try_send` only.
+//! 3. The request must have exactly one `Host`, `127.0.0.1:<port>` or
 //!    `localhost:<port>`, a request target with no authority, and no
 //!    `Origin` header. Else `403`. A browser sends `Origin` with each
 //!    `POST`, also with a form or a "no-cors" request, and a page that uses
 //!    DNS rebinding sends its own host name.
-//! 3. The method must be `POST`. Else `405`. A browser can send a `GET` or a
+//! 4. The method must be `POST`. Else `405`. A browser can send a `GET` or a
 //!    `HEAD` with no `Origin` (an image, a link), so this check does not
 //!    depend on `rmcp`.
-//! 4. [`mcp_request`] makes a new request for `rmcp`: the path `/mcp` (no
+//! 5. [`mcp_request`] makes a new request for `rmcp`: the path `/mcp` (no
 //!    token), the method, the version, the headers and the body, and the
 //!    [`MemberRef`] of the token as the only extension. `rmcp` and the tools
 //!    thus never see the token. The tool handler refuses a request with
@@ -60,9 +86,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use axum::Router;
@@ -82,17 +108,18 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::Value;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::{AbortHandle, Id, JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tower_service::Service as _;
 
 use super::tokens::{PATH_PREFIX, TokenTable};
 use super::tools::{self, ToolSpec};
-use super::{BusEndpoints, BusError, MemberRef, SERVER_NAME, ToolError, ToolOutcome};
-use crate::drivers::BusUrl;
+use super::{BusEndpoints, BusError, BusEvent, MemberRef, SERVER_NAME, ToolError, ToolOutcome};
+use crate::drivers::{BusPeer, BusUrl, PeerProcess, PeerState};
 use crate::hub::HubHandle;
 use crate::model::MemberId;
+use crate::process::platform::{self, IdentityCheck, ProcessFacts, ProcessIdentity};
 use crate::store::Store;
 
 /// The largest body of a request. A `send` body has at most 32 KB, and JSON
@@ -137,6 +164,135 @@ pub const PRESSURE_LOG_INTERVAL: Duration = Duration::from_secs(10);
 /// The path that `rmcp` sees. It holds no token.
 const MCP_PATH: &str = "/mcp";
 
+/// New (#431): the longest wait of a request with a valid token in the peer
+/// steps: for a place ([`MAX_PEER_PENDING`]) and for the bind of the driver,
+/// together, from the start of the wait (`docs/design-agent-identity.md`,
+/// section 7.1, step 3). A CLI connects 160 to 390 ms after its start.
+pub const BIND_WAIT: Duration = Duration::from_secs(2);
+
+/// New (#431): the longest time of one lookup of the owner of a connection,
+/// with the read of the process table. A lookup over it refuses the request.
+pub const LOOKUP_LIMIT: Duration = Duration::from_secs(1);
+
+/// New (#431): the requests of one token in the peer steps at the same time
+/// (one place set for each bind slot, so a revoked token holds no place of
+/// the new one). Spike S1 case 7 saw at most 2 parallel new connections of
+/// one CLI at its start (`docs/design-agent-identity.md`, section 14).
+pub const MAX_PEER_PENDING: usize = 4;
+
+/// The bound identities that one connection proved and keeps. More than one
+/// only when one connection carries requests of processes that changed, so
+/// a few are enough. The oldest goes first.
+const PROVEN_IDENTITIES: usize = 8;
+
+// The places must hold the parallel new connections of each CLI at its
+// start (S1 case 7: 2), with a margin.
+const _: () = assert!(MAX_PEER_PENDING > 2 && MAX_PEER_PENDING <= 16);
+// The bind wait covers a slow start of a CLI, but stays short: a request
+// with a valid token is busy during the wait.
+const _: () = assert!(BIND_WAIT.as_millis() >= 1000 && BIND_WAIT.as_secs() <= 5);
+const _: () = assert!(LOOKUP_LIMIT.as_millis() >= 100 && LOOKUP_LIMIT.as_secs() <= 2);
+// The peer steps end well before the request limit.
+const _: () =
+    assert!(BIND_WAIT.as_millis() + LOOKUP_LIMIT.as_millis() < REQUEST_LIMIT.as_millis() / 2);
+
+/// New (#431): the owner check of a connection. The product uses the OS
+/// (`platform::loopback_connection_owner`). Tests give a fake.
+pub trait PeerLookup: Send + Sync {
+    /// The one process of `candidates` that holds the client end of the
+    /// connection: the local address `client` and the remote address
+    /// `server`. `Ok(None)` when no candidate holds it. An error means
+    /// "cannot tell", and the bus refuses.
+    ///
+    /// # Errors
+    ///
+    /// Each error of the read, and more than one holder.
+    fn owner(
+        &self,
+        candidates: &[ProcessIdentity],
+        client: SocketAddrV4,
+        server: SocketAddrV4,
+    ) -> std::io::Result<Option<ProcessIdentity>>;
+}
+
+/// The lookup of the OS.
+struct OsLookup;
+
+impl PeerLookup for OsLookup {
+    fn owner(
+        &self,
+        candidates: &[ProcessIdentity],
+        client: SocketAddrV4,
+        server: SocketAddrV4,
+    ) -> std::io::Result<Option<ProcessIdentity>> {
+        platform::loopback_connection_owner(candidates, client, server)
+    }
+}
+
+/// New (#431): the reason of a refusal of a request with a valid token
+/// (`docs/design-agent-identity.md`, section 7.5). In the log and in
+/// [`BusEvent::PeerRefused`] only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerRefusal {
+    /// No bind came in [`BIND_WAIT`].
+    NotBound,
+    /// The bound process ended, or another process has its pid, or the slot
+    /// took another process during the check.
+    Gone,
+    /// The lookup found that the bound process does not hold the connection.
+    OtherProcess,
+    /// The bus cannot tell: no free place in time, an error or a time limit
+    /// of the lookup, more than one holder, or no address of the connection.
+    Unknown,
+}
+
+impl PeerRefusal {
+    /// The name in the log (design section 7.5).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotBound => "not_bound",
+            Self::Gone => "gone",
+            Self::OtherProcess => "other_process",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// New (#431): who the owner of a refused connection is
+/// (`docs/design-agent-identity.md`, section 7.5). For the message only,
+/// never for access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefusedOwner {
+    /// The lookup found the owner: the bound identity, the leader, or a
+    /// descendant of one of them.
+    InTree,
+    /// No lookup result: a wait ended, the lookup failed or passed
+    /// [`LOOKUP_LIMIT`], more than one process holds the socket, or no
+    /// process that the app can read holds it.
+    Unknown,
+    /// The lookup found an owner outside the tree.
+    Other,
+}
+
+impl RefusedOwner {
+    /// The name in the log.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InTree => "in_tree",
+            Self::Unknown => "unknown",
+            Self::Other => "other",
+        }
+    }
+
+    /// `true` for the classes that mark the bind slot
+    /// (`BusPeer::mark_refused`): a process of the CLI of the member, or
+    /// "cannot tell". A copy of the token in another process does not mark
+    /// it.
+    fn marks_the_slot(self) -> bool {
+        matches!(self, Self::InTree | Self::Unknown)
+    }
+}
+
 // A `send` that the hub answers late must get the text of
 // `SEND_TIMEOUT_TEXT`, not `408`: `members` and `read_log` do two reads of
 // `ANSWER_LIMIT` each. The CLIs end a silent call after 60 s.
@@ -167,6 +323,12 @@ struct Limits {
     member_requests: usize,
     stop_grace: Duration,
     pressure_log: Duration,
+    /// #431: [`BIND_WAIT`].
+    bind_wait: Duration,
+    /// #431: [`LOOKUP_LIMIT`].
+    lookup: Duration,
+    /// #431: [`MAX_PEER_PENDING`].
+    peer_pending: usize,
 }
 
 impl Limits {
@@ -178,6 +340,9 @@ impl Limits {
         member_requests: MAX_MEMBER_REQUESTS,
         stop_grace: STOP_GRACE,
         pressure_log: PRESSURE_LOG_INTERVAL,
+        bind_wait: BIND_WAIT,
+        lookup: LOOKUP_LIMIT,
+        peer_pending: MAX_PEER_PENDING,
     };
 }
 
@@ -191,11 +356,87 @@ struct BusCore {
     stopped: watch::Sender<bool>,
     /// The requests in progress of each member.
     member_requests: Mutex<HashMap<MemberId, usize>>,
+    /// #431: the lookup of the peer check. `None`: no peer check (Windows
+    /// and Linux in v0.2.0, owner decision O9).
+    peer_check: Option<Arc<dyn PeerLookup>>,
+    /// #431: the places of the peer steps of each bind slot, by the address
+    /// of the slot. An entry lives only while a [`PeerPlace`] of it lives,
+    /// and each `PeerPlace` holds its slot, so no other slot can have the
+    /// same address in that time.
+    peer_places: Mutex<HashMap<usize, Arc<Semaphore>>>,
+    /// #431: the bind slots that had their one warning (design section 7.5).
+    /// A slot of a revoked token drops out at the next refusal.
+    warned: Mutex<Vec<Weak<BusPeer>>>,
+    /// #431: the channel of [`BusEvent`] to the supervisor manager.
+    events: Mutex<Option<mpsc::Sender<BusEvent>>>,
 }
 
 impl BusCore {
     async fn call(&self, member: &MemberRef, tool: &str, args: Value) -> ToolOutcome {
         tools::call(&self.hub, &self.store, &self.tokens, member, tool, args).await
+    }
+
+    /// #431: takes one of the `limit` places of the peer steps of `slot`,
+    /// and waits for one until `deadline`. `None` when no place came.
+    async fn peer_place(
+        &self,
+        slot: &Arc<BusPeer>,
+        limit: usize,
+        deadline: Instant,
+    ) -> Option<PeerPlace<'_>> {
+        let key = Arc::as_ptr(slot) as usize;
+        let semaphore = Arc::clone(
+            self.peer_places
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .entry(key)
+                .or_insert_with(|| Arc::new(Semaphore::new(limit))),
+        );
+        // The place exists before the wait, so that its drop removes the
+        // entry also after a wait that ended with no permit.
+        let mut place = PeerPlace {
+            core: self,
+            key,
+            semaphore: Arc::clone(&semaphore),
+            permit: None,
+            _slot: Arc::clone(slot),
+        };
+        match tokio::time::timeout_at(deadline, semaphore.acquire_owned()).await {
+            Ok(Ok(permit)) => {
+                place.permit = Some(permit);
+                Some(place)
+            }
+            // The time ended, or the semaphore closed (never: no code closes
+            // it).
+            Ok(Err(_)) | Err(_) => None,
+        }
+    }
+
+    /// #431: `true` for the first refusal of `slot`. Each later call gives
+    /// `false`.
+    fn first_refusal(&self, slot: &Arc<BusPeer>) -> bool {
+        let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
+        warned.retain(|known| known.strong_count() > 0);
+        if warned.iter().any(|known| {
+            known
+                .upgrade()
+                .is_some_and(|known| Arc::ptr_eq(&known, slot))
+        }) {
+            return false;
+        }
+        warned.push(Arc::downgrade(slot));
+        true
+    }
+
+    /// #431: gives `event` to the supervisor with `try_send`: the bus never
+    /// waits for the supervisor. A full or closed channel drops it.
+    fn send_event(&self, event: BusEvent) {
+        let events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(events) = events.as_ref()
+            && events.try_send(event).is_err()
+        {
+            tracing::debug!("the bus dropped an event for the supervisor");
+        }
     }
 
     /// Takes one of the request slots of the member. `None` when it has
@@ -214,6 +455,34 @@ impl BusCore {
             core: self,
             member: member.clone(),
         })
+    }
+}
+
+/// #431: one place of the peer steps of a bind slot. The drop frees it, and
+/// removes the entry of the slot when no other place of it lives.
+struct PeerPlace<'a> {
+    core: &'a BusCore,
+    key: usize,
+    semaphore: Arc<Semaphore>,
+    permit: Option<OwnedSemaphorePermit>,
+    /// Keeps the address of the slot (the key) for this slot.
+    _slot: Arc<BusPeer>,
+}
+
+impl Drop for PeerPlace<'_> {
+    fn drop(&mut self) {
+        // The permit holds the semaphore too: free it first.
+        drop(self.permit.take());
+        let mut places = self
+            .core
+            .peer_places
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        // Each other holder (a place, a wait) took its handle under this
+        // lock, so the count is exact here: the map and this place.
+        if Arc::strong_count(&self.semaphore) <= 2 {
+            places.remove(&self.key);
+        }
     }
 }
 
@@ -268,17 +537,39 @@ impl BusServer {
     /// # Errors
     ///
     /// Returns [`BusError::Bind`] when the port cannot be bound.
+    /// #431: the peer check runs only where `platform::PEER_CHECK_ON` is
+    /// true (macOS in v0.2.0, owner decision O9), with the lookup of the OS.
+    /// On the other systems the bus runs no peer check: a valid token is
+    /// enough there, as in v0.1.0. No setting changes this (owner decision
+    /// O6).
     pub async fn start(hub: HubHandle, store: Store) -> Result<Arc<Self>, BusError> {
-        Self::start_with(hub, store, 0, Limits::DEFAULT).await
+        Self::start_with(hub, store, 0, Limits::DEFAULT, os_peer_check()).await
+    }
+
+    /// New (#431): [`BusServer::start`] with another lookup of the owner of
+    /// a connection, and always with the peer check, on each system. Tests
+    /// only.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BusError::Bind`] when the port cannot be bound.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn start_with_lookup(
+        hub: HubHandle,
+        store: Store,
+        lookup: Arc<dyn PeerLookup>,
+    ) -> Result<Arc<Self>, BusError> {
+        Self::start_with(hub, store, 0, Limits::DEFAULT, Some(lookup)).await
     }
 
     /// [`BusServer::start`] on a given port (0 is a free port) with given
-    /// limits.
+    /// limits and peer check.
     async fn start_with(
         hub: HubHandle,
         store: Store,
         port: u16,
         limits: Limits,
+        peer_check: Option<Arc<dyn PeerLookup>>,
     ) -> Result<Arc<Self>, BusError> {
         // Loopback only (PRD 12, "Local only"). Never `0.0.0.0`.
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
@@ -291,6 +582,10 @@ impl BusServer {
             store,
             stopped,
             member_requests: Mutex::new(HashMap::new()),
+            peer_check,
+            peer_places: Mutex::new(HashMap::new()),
+            warned: Mutex::new(Vec::new()),
+            events: Mutex::new(None),
         });
 
         let config = StreamableHttpServerConfig::default()
@@ -318,7 +613,11 @@ impl BusServer {
         });
 
         let task = tokio::spawn(serve(listener, app, stop_signal, limits));
-        tracing::info!(port, "the bus server listens on loopback");
+        tracing::info!(
+            port,
+            peer_check = core.peer_check.is_some(),
+            "the bus server listens on loopback"
+        );
         Ok(Arc::new(Self {
             core,
             addr,
@@ -387,6 +686,38 @@ impl BusServer {
     pub fn is_running(&self) -> bool {
         self.lock_task().is_some()
     }
+
+    /// New (#431): `true` when this server runs the peer check.
+    pub fn checks_peers(&self) -> bool {
+        self.core.peer_check.is_some()
+    }
+
+    /// New (#431): the channel of the events of the bus to the supervisor
+    /// manager (`state.rs` makes it). The bus uses `try_send` only. A second
+    /// call replaces the channel.
+    pub fn send_events_to(&self, events: mpsc::Sender<BusEvent>) {
+        *self
+            .core
+            .events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(events);
+    }
+
+    /// Tests: issues a token and binds it to the test process
+    /// (`fake::bind_test_process`), as the `FakeDriver` does at a start.
+    #[cfg(test)]
+    pub(crate) fn issue_bound(&self, member: &MemberRef) -> Result<BusUrl, BusError> {
+        let url = BusEndpoints::issue(self, member)?;
+        crate::drivers::fake::bind_test_process(&url)
+            .map_err(|error| BusError::Serve(error.to_string()))?;
+        Ok(url)
+    }
+}
+
+/// #431: the lookup of [`BusServer::start`]: the OS where the peer check is
+/// on, else none.
+fn os_peer_check() -> Option<Arc<dyn PeerLookup>> {
+    platform::PEER_CHECK_ON.then(|| Arc::new(OsLookup) as Arc<dyn PeerLookup>)
 }
 
 impl Drop for BusServer {
@@ -438,16 +769,64 @@ struct Connection {
     idle_since: Mutex<Instant>,
     /// Wakes the connection task when `busy` or `proven` changes.
     changed: Notify,
+    /// #431: the client end of the connection (the remote address of the
+    /// accepted socket), as IPv4. `None` when the system gave no IPv4
+    /// address: then the peer check refuses each request of it.
+    client: Option<SocketAddrV4>,
+    /// #431: the server end (the local address of the accepted socket).
+    server: Option<SocketAddrV4>,
+    /// #431: the bound identities that a request of this connection proved
+    /// (the cache key is the pair of the connection and the bound identity,
+    /// design section 7.1), at most [`PROVEN_IDENTITIES`].
+    proven_for: Mutex<Vec<ProcessIdentity>>,
+}
+
+/// The IPv4 form of an address: an IPv4 address, or an IPv6 address that
+/// maps one.
+fn ipv4_of(addr: SocketAddr) -> Option<SocketAddrV4> {
+    match addr {
+        SocketAddr::V4(addr) => Some(addr),
+        SocketAddr::V6(addr) => addr
+            .ip()
+            .to_ipv4_mapped()
+            .map(|ip| SocketAddrV4::new(ip, addr.port())),
+    }
 }
 
 impl Connection {
-    fn new() -> Self {
+    fn new(client: Option<SocketAddr>, server: Option<SocketAddr>) -> Self {
         Self {
             busy: AtomicUsize::new(0),
             proven: AtomicBool::new(false),
             idle_since: Mutex::new(Instant::now()),
             changed: Notify::new(),
+            client: client.and_then(ipv4_of),
+            server: server.and_then(ipv4_of),
+            proven_for: Mutex::new(Vec::new()),
         }
+    }
+
+    /// #431: `true` when a request of this connection proved `identity`.
+    fn proved(&self, identity: ProcessIdentity) -> bool {
+        self.proven_for
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&identity)
+    }
+
+    /// #431: keeps the proof of `identity` for this connection.
+    fn keep_proof(&self, identity: ProcessIdentity) {
+        let mut proven = self
+            .proven_for
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if proven.contains(&identity) {
+            return;
+        }
+        if proven.len() >= PROVEN_IDENTITIES {
+            proven.remove(0);
+        }
+        proven.push(identity);
     }
 
     fn is_busy(&self) -> bool {
@@ -656,7 +1035,7 @@ async fn serve(
             }
             () = sleep_until(pressure.end_at()) => pressure.end(),
             accepted = listener.accept() => match accepted {
-                Ok((stream, _)) => {
+                Ok((stream, client)) => {
                     if slots.len() >= limits.connections {
                         // A head that the connection task parses between
                         // this check and the abort runs its request while the
@@ -674,7 +1053,8 @@ async fn serve(
                             }
                         }
                     }
-                    let connection = Arc::new(Connection::new());
+                    let server = stream.local_addr().ok();
+                    let connection = Arc::new(Connection::new(Some(client), server));
                     let abort = connections.spawn(serve_connection(
                         stream,
                         app.clone(),
@@ -793,20 +1173,49 @@ fn refuse(status: StatusCode) -> Response {
 ///
 /// The connection counts as busy from the call of this function (`Busy` in
 /// `serve_connection`), also before the token check. That is safe only
-/// because no step before the `404` waits (no `await`): a request with no
-/// valid token is busy for a few microseconds and cannot keep a connection
-/// busy. Keep each check before the token check free of `await`.
+/// because no step before the `404` of an unknown token waits (no `await`):
+/// a request with no valid token is busy for a few microseconds and cannot
+/// keep a connection busy. Keep each check before the token check free of
+/// `await`.
+///
+/// #431: the peer check comes right after the token check, before `Host`,
+/// `Origin`, the method and the member slot (`docs/design-agent-identity.md`,
+/// section 7.1). Only a request with a valid token waits in it: at most
+/// [`BIND_WAIT`] for a place and the bind, then at most [`LOOKUP_LIMIT`] for
+/// the lookup, with at most [`MAX_PEER_PENDING`] requests of one token.
 async fn handle(State(state): State<AppState>, request: Request) -> Response {
-    let member = request
+    let resolved = request
         .uri()
         .path()
         .strip_prefix(PATH_PREFIX)
-        .and_then(|token| state.core.tokens.resolve(token))
-        .map(|(member, _peer)| member);
-    let Some(member) = member else {
+        .and_then(|token| state.core.tokens.resolve(token));
+    let Some((member, slot)) = resolved else {
         tracing::debug!("a bus request with no valid token");
         return refuse(StatusCode::NOT_FOUND);
     };
+    if let Some(lookup) = state.core.peer_check.clone() {
+        let connection = request
+            .extensions()
+            .get::<ConnectionTag>()
+            .map(|ConnectionTag(connection)| Arc::clone(connection));
+        let check = PeerCheck {
+            core: &state.core,
+            limits: &state.limits,
+            lookup,
+            member: &member,
+            slot: &slot,
+            path: request.uri().path(),
+        };
+        let mut stop = state.core.stopped.subscribe();
+        let passed = tokio::select! {
+            biased;
+            () = stopped(&mut stop) => return refuse(StatusCode::SERVICE_UNAVAILABLE),
+            passed = check_peer(check, connection.as_deref()) => passed,
+        };
+        if !passed {
+            return refuse(StatusCode::NOT_FOUND);
+        }
+    }
     if !host_is_allowed(request.uri(), request.headers(), state.port)
         || request.headers().contains_key(http::header::ORIGIN)
     {
@@ -846,6 +1255,243 @@ async fn handle(State(state): State<AppState>, request: Request) -> Response {
                 refuse(StatusCode::REQUEST_TIMEOUT)
             }
         },
+    }
+}
+
+/// #431: what [`check_peer`] needs for one request.
+struct PeerCheck<'a> {
+    core: &'a BusCore,
+    limits: &'a Limits,
+    lookup: Arc<dyn PeerLookup>,
+    member: &'a MemberRef,
+    /// The bind slot of the token, from the token check.
+    slot: &'a Arc<BusPeer>,
+    /// The path of the request, with the token. Only for a second resolve
+    /// of the token after a wait; never in a log.
+    path: &'a str,
+}
+
+impl PeerCheck<'_> {
+    /// `true` while the token is still live with the same bind slot: a
+    /// revoke, or a new token of the member, can come during a wait.
+    fn token_still_live(&self) -> bool {
+        self.path
+            .strip_prefix(PATH_PREFIX)
+            .and_then(|token| self.core.tokens.resolve(token))
+            .is_some_and(|(_, slot)| Arc::ptr_eq(&slot, self.slot))
+    }
+
+    /// A refusal of a request with a valid token (design section 7.5): the
+    /// mark of the slot for the classes "in the tree" and "unknown", one
+    /// warning for each token, and the event for the supervisor. Returns
+    /// `false` for the caller.
+    fn refuse(
+        &self,
+        process: Option<&PeerProcess>,
+        reason: PeerRefusal,
+        owner: RefusedOwner,
+    ) -> bool {
+        let before_seal = process.is_none_or(|process| !process.is_sealed());
+        if owner.marks_the_slot() {
+            self.slot.mark_refused();
+        }
+        if self.core.first_refusal(self.slot) {
+            tracing::warn!(
+                member = %self.member.member,
+                reason = reason.as_str(),
+                owner = owner.as_str(),
+                before_seal,
+                "the bus refused a request with the token of a member: the request did not \
+                 come from the process of its CLI"
+            );
+        } else {
+            tracing::debug!(
+                member = %self.member.member,
+                reason = reason.as_str(),
+                owner = owner.as_str(),
+                "the bus refused a request with the token of a member"
+            );
+        }
+        self.core.send_event(BusEvent::PeerRefused {
+            member: self.member.member.clone(),
+            reason,
+            owner,
+            before_seal,
+        });
+        false
+    }
+}
+
+/// What the lookup task decided.
+enum LookupResult {
+    /// The owner passed `PeerProcess::learn`: it is the bound identity now.
+    Passed(ProcessIdentity),
+    Refused(PeerRefusal, RefusedOwner),
+}
+
+/// #431: the steps 2 to 5 of `docs/design-agent-identity.md`, section 7.1,
+/// for a request with a valid token. `true` when the request passes. Each
+/// error, time limit or unknown state refuses (fail closed). A refusal after
+/// a revoke during a wait is the `404` of an unknown token, with no warning
+/// and no event.
+async fn check_peer(check: PeerCheck<'_>, connection: Option<&Connection>) -> bool {
+    // Each request with a valid token comes through a connection of
+    // `serve`, which gives its addresses. A request with no address cannot
+    // be checked.
+    let Some((connection, client, server)) =
+        connection.and_then(|c| Some((c, c.client?, c.server?)))
+    else {
+        return check.refuse(None, PeerRefusal::Unknown, RefusedOwner::Unknown);
+    };
+    // Step 2: the cache of the pair (connection, bound identity).
+    if let Some(process) = check.slot.bound()
+        && let PeerState::Bound(identity) = process.state()
+        && connection.proved(identity)
+    {
+        return true;
+    }
+    // Step 3: a place, then the bind, both before one deadline.
+    let deadline = Instant::now() + check.limits.bind_wait;
+    let Some(_place) = check
+        .core
+        .peer_place(check.slot, check.limits.peer_pending, deadline)
+        .await
+    else {
+        let process = check.slot.bound();
+        return check.refuse(
+            process.as_deref(),
+            PeerRefusal::Unknown,
+            RefusedOwner::Unknown,
+        );
+    };
+    let Some(process) = check.slot.wait_bound(deadline).await else {
+        if !check.token_still_live() {
+            return false;
+        }
+        return check.refuse(None, PeerRefusal::NotBound, RefusedOwner::Unknown);
+    };
+    if !check.token_still_live() {
+        tracing::debug!(member = %check.member.member, "a bus token ended during the bind wait");
+        return false;
+    }
+    // Step 4: the bound process lives with its start time.
+    let alive = match process.state() {
+        PeerState::Bound(identity) => identity,
+        PeerState::Learning => process.leader(),
+    };
+    if platform::check(&alive) != IdentityCheck::Same {
+        return check.refuse(Some(&process), PeerRefusal::Gone, RefusedOwner::Unknown);
+    }
+    // Step 5: the owner of the client end, on a blocking thread, with a
+    // limit. The time limit does not stop the thread; the read is bounded.
+    let lookup = Arc::clone(&check.lookup);
+    let task_process = Arc::clone(&process);
+    let task = tokio::task::spawn_blocking(move || {
+        decide_owner(lookup.as_ref(), &task_process, client, server)
+    });
+    let result = match tokio::time::timeout(check.limits.lookup, task).await {
+        Ok(Ok(result)) => result,
+        // A panic of the lookup, or the time limit: cannot tell.
+        Ok(Err(_)) | Err(_) => LookupResult::Refused(PeerRefusal::Unknown, RefusedOwner::Unknown),
+    };
+    if !check.token_still_live() {
+        tracing::debug!(member = %check.member.member, "a bus token ended during the lookup");
+        return false;
+    }
+    match result {
+        LookupResult::Passed(owner) => {
+            // A new bind of the slot (the #490 retry) can come between the
+            // read of the slot and the learn: the proof is for the process
+            // that the slot holds now only.
+            if !check
+                .slot
+                .bound()
+                .is_some_and(|now| Arc::ptr_eq(&now, &process))
+            {
+                return check.refuse(Some(&process), PeerRefusal::Gone, RefusedOwner::Unknown);
+            }
+            connection.keep_proof(owner);
+            true
+        }
+        LookupResult::Refused(reason, owner) => check.refuse(Some(&process), reason, owner),
+    }
+}
+
+/// #431: the lookup task of step 5. It reads the process table one time,
+/// and only while the state is `Learning` (in `Bound` the candidates need no
+/// table), gives the candidates of that read to the lookup, and gives the
+/// owner to `learn` with the same read. A request passes only when `learn`
+/// gives `true`. An owner of the wider lookup of [`classify_owner`] never
+/// goes to `learn`.
+fn decide_owner(
+    lookup: &dyn PeerLookup,
+    process: &PeerProcess,
+    client: SocketAddrV4,
+    server: SocketAddrV4,
+) -> LookupResult {
+    let learning = process.state() == PeerState::Learning;
+    let all = if learning {
+        platform::all_processes()
+    } else {
+        Vec::new()
+    };
+    let candidates = process.candidates(&all);
+    match lookup.owner(&candidates, client, server) {
+        Err(_) => LookupResult::Refused(PeerRefusal::Unknown, RefusedOwner::Unknown),
+        Ok(Some(owner)) => {
+            // The read of the table is not atomic: the leader must still be
+            // the same process after it, so that a child of a new process
+            // with the pid of the leader is not taken (as
+            // `platform::children_of` checks the parent after its read).
+            if learning && platform::check(&process.leader()) != IdentityCheck::Same {
+                return LookupResult::Refused(PeerRefusal::Gone, RefusedOwner::Unknown);
+            }
+            if process.learn(owner, &all) {
+                LookupResult::Passed(owner)
+            } else {
+                // Another owner was learned first (the owner is the leader
+                // or one of its direct children).
+                LookupResult::Refused(PeerRefusal::OtherProcess, RefusedOwner::InTree)
+            }
+        }
+        Ok(None) => LookupResult::Refused(
+            PeerRefusal::OtherProcess,
+            classify_owner(lookup, process, client, server),
+        ),
+    }
+}
+
+/// #431: the class of the owner of a refused connection, for the message
+/// only (design section 7.5). It looks up the owner among each process that
+/// the app can read (a new read of the table), then compares it with the
+/// tree of the bound identity and of the leader. No owner (a client that
+/// closed, a process of another user) or an error is
+/// [`RefusedOwner::Unknown`]: the lookup of the candidates alone cannot
+/// prove the class "other".
+fn classify_owner(
+    lookup: &dyn PeerLookup,
+    process: &PeerProcess,
+    client: SocketAddrV4,
+    server: SocketAddrV4,
+) -> RefusedOwner {
+    let all = platform::all_processes();
+    let identities: Vec<ProcessIdentity> = all.iter().map(ProcessFacts::identity).collect();
+    let Ok(Some(owner)) = lookup.owner(&identities, client, server) else {
+        return RefusedOwner::Unknown;
+    };
+    let mut roots = vec![process.leader()];
+    if let PeerState::Bound(identity) = process.state()
+        && identity != process.leader()
+    {
+        roots.push(identity);
+    }
+    let in_tree = roots
+        .iter()
+        .any(|root| *root == owner || platform::descendants_in(&all, root).contains(&owner));
+    if in_tree {
+        RefusedOwner::InTree
+    } else {
+        RefusedOwner::Other
     }
 }
 
@@ -1018,6 +1664,9 @@ mod tests {
 
     type Seen = Arc<StdMutex<Vec<(PostOrigin, MessageDraft)>>>;
 
+    /// #431, issue #563: the peer check of the bus, with a fake lookup.
+    mod peer;
+
     /// A server on a fixture, with a hub that answers each post with the
     /// seq 7 and the names of `to`. The body `closed` gets `RoomClosed`.
     async fn server(fixture: &Fixture) -> (Arc<BusServer>, Seen) {
@@ -1105,7 +1754,7 @@ mod tests {
             let fixture = Fixture::with_prompts(&[("impl", &prompt), ("reviewer", &prompt)]).await;
             let (bus, _seen) = server(&fixture).await;
             let lead = fixture.moderator.clone().unwrap();
-            let url = bus.issue(&fixture.member_ref(&lead)).unwrap();
+            let url = bus.issue_bound(&fixture.member_ref(&lead)).unwrap();
             let client = connect(&url).await;
 
             let listed = client.list_all_tools().await.unwrap();
@@ -1147,7 +1796,7 @@ mod tests {
             .await;
         let (bus, seen) = server(&fixture).await;
         let url = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
         let client = connect(&url).await;
 
@@ -1242,11 +1891,15 @@ mod tests {
         let fixture = Fixture::new().await;
         let (bus, seen) = server(&fixture).await;
         let implementer = connect(
-            &bus.issue(&fixture.member_ref(&fixture.implementer))
+            &bus.issue_bound(&fixture.member_ref(&fixture.implementer))
                 .unwrap(),
         )
         .await;
-        let reviewer = connect(&bus.issue(&fixture.member_ref(&fixture.reviewer)).unwrap()).await;
+        let reviewer = connect(
+            &bus.issue_bound(&fixture.member_ref(&fixture.reviewer))
+                .unwrap(),
+        )
+        .await;
         let (a, b) = tokio::join!(
             call_tool(
                 &implementer,
@@ -1281,9 +1934,11 @@ mod tests {
         let fixture = Fixture::new().await;
         let (bus, seen) = server(&fixture).await;
         let member = fixture.member_ref(&fixture.implementer);
-        let first = bus.issue(&member).unwrap();
-        let second = bus.issue(&member).unwrap();
-        let other = bus.issue(&fixture.member_ref(&fixture.reviewer)).unwrap();
+        let first = bus.issue_bound(&member).unwrap();
+        let second = bus.issue_bound(&member).unwrap();
+        let other = bus
+            .issue_bound(&fixture.member_ref(&fixture.reviewer))
+            .unwrap();
         bus.revoke(&fixture.reviewer.id);
         let base = format!("http://{}", bus.local_addr());
         let unknown = format!("{base}/mcp/{}", "0".repeat(64));
@@ -1348,7 +2003,7 @@ mod tests {
         );
         assert_ne!(bus.port(), 0);
         let url = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
         assert!(
             url.expose()
@@ -1374,7 +2029,7 @@ mod tests {
         let fixture = Fixture::new().await;
         let (bus, seen) = server(&fixture).await;
         let url = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
         let port = bus.port();
         let client = reqwest::Client::new();
@@ -1419,7 +2074,7 @@ mod tests {
         let fixture = Fixture::new().await;
         let (bus, seen) = server(&fixture).await;
         let url = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
             "name": "send", "arguments": {"to": ["reviewer"],
@@ -1491,7 +2146,7 @@ mod tests {
         let bus = BusServer::start(hub, fixture.store.clone()).await.unwrap();
         let addr = bus.local_addr();
         let url = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
         let client = reqwest::Client::new();
         let response = initialize(&client, url.expose()).send().await.unwrap();
@@ -1525,7 +2180,7 @@ mod tests {
         let bus = BusServer::start(hub, fixture.store.clone()).await.unwrap();
         let addr = bus.local_addr();
         let url = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
         let client = connect(&url).await;
         let other = Arc::clone(&bus);
@@ -1553,7 +2208,7 @@ mod tests {
                 kept.push(command);
             }
         });
-        BusServer::start_with(hub, fixture.store.clone(), 0, limits)
+        BusServer::start_with(hub, fixture.store.clone(), 0, limits, os_peer_check())
             .await
             .unwrap()
     }
@@ -1570,6 +2225,7 @@ mod tests {
         member_requests: 4,
         stop_grace: Duration::from_secs(30),
         pressure_log: Duration::from_millis(400),
+        ..Limits::DEFAULT
     };
 
     /// Limits with no time limit that ends during a test.
@@ -1679,7 +2335,7 @@ mod tests {
         let fixture = Fixture::new().await;
         let (bus, seen) = server(&fixture).await;
         let url = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
         let client = reqwest::Client::new();
         for method in ["GET", "HEAD", "DELETE", "PUT", "PATCH", "OPTIONS"] {
@@ -1708,7 +2364,7 @@ mod tests {
         let fixture = Fixture::new().await;
         let (bus, seen) = server(&fixture).await;
         let url = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
         let path = path_of(&url);
         let port = bus.port();
@@ -1762,7 +2418,7 @@ mod tests {
         let fixture = Fixture::new().await;
         let bus = quiet_server(&fixture, TEST_LIMITS).await;
         let url = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
         let members = tool_request(&bus, &url, "members", json!({}));
         let mut stream = raw(&bus, &members).await;
@@ -1811,7 +2467,7 @@ mod tests {
         let fixture = Fixture::new().await;
         let bus = quiet_server(&fixture, TEST_LIMITS).await;
         let url = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
         // With a bad token: the first `404` closes the connection.
         let bad = head(&bus, &format!("/mcp/{}", "0".repeat(64)), 0);
@@ -1837,7 +2493,7 @@ mod tests {
         };
         let bus = quiet_server(&fixture, limits).await;
         let url = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
         let start = tokio::time::Instant::now();
         let mut stream = raw(&bus, &half_body(&bus, &url)).await;
@@ -1858,7 +2514,7 @@ mod tests {
         };
         let bus = quiet_server(&fixture, limits).await;
         let url = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
         // A new client for each round: each request is on a new connection.
         let mut silent = Vec::new();
@@ -1891,9 +2547,11 @@ mod tests {
         };
         let bus = quiet_server(&fixture, limits).await;
         let implementer = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
-        let reviewer = bus.issue(&fixture.member_ref(&fixture.reviewer)).unwrap();
+        let reviewer = bus
+            .issue_bound(&fixture.member_ref(&fixture.reviewer))
+            .unwrap();
         // Two requests in progress: the cap is full of busy connections.
         let mut busy = vec![
             raw(&bus, &half_body(&bus, &implementer)).await,
@@ -1926,9 +2584,11 @@ mod tests {
         };
         let bus = quiet_server(&fixture, limits).await;
         let implementer = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
-        let reviewer = bus.issue(&fixture.member_ref(&fixture.reviewer)).unwrap();
+        let reviewer = bus
+            .issue_bound(&fixture.member_ref(&fixture.reviewer))
+            .unwrap();
         let mut slow = Vec::new();
         for _ in 0..limits.member_requests {
             slow.push(raw(&bus, &half_body(&bus, &implementer)).await);
@@ -1963,7 +2623,7 @@ mod tests {
         };
         let bus = quiet_server(&fixture, limits).await;
         let url = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
         // One raw keep-alive connection: each request goes on it, and the
         // first request proves it. (An HTTP client can open a new
@@ -2097,7 +2757,7 @@ mod tests {
                 }
             }
         });
-        let bus = BusServer::start_with(hub, fixture.store.clone(), 0, limits)
+        let bus = BusServer::start_with(hub, fixture.store.clone(), 0, limits, os_peer_check())
             .await
             .unwrap();
         (bus, posts)
@@ -2120,7 +2780,7 @@ mod tests {
         let fixture = Fixture::new().await;
         let (bus, posts) = slow_server(&fixture, TIMER_LIMITS, TIMER_MARGIN * 2).await;
         let url = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
         let mut stream = raw(&bus, &tool_request(&bus, &url, "members", json!({}))).await;
         let (head, _) = read_response(&mut stream).await;
@@ -2149,7 +2809,7 @@ mod tests {
         // The first request lasts much longer than the first-head limit.
         let (bus, posts) = slow_server(&fixture, TIMER_LIMITS, TIMER_MARGIN * 2).await;
         let url = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
         let mut stream = raw(&bus, &send_request(&bus, &url)).await;
         let (head, _) = read_response(&mut stream).await;
@@ -2187,7 +2847,7 @@ mod tests {
         };
         let bus = quiet_server(&fixture, limits).await;
         let url = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
         let members = tool_request(&bus, &url, "members", json!({}));
         let mut first = connect_raw(bus.local_addr()).await;
@@ -2217,7 +2877,7 @@ mod tests {
         };
         let bus = quiet_server(&fixture, limits).await;
         let url = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
         // Four connections with no token that send one byte each.
         let mut attacker = Vec::new();
@@ -2245,7 +2905,7 @@ mod tests {
         };
         let bus = quiet_server(&fixture, limits).await;
         let url = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
         let members = tool_request(&bus, &url, "members", json!({}));
         let mut proven = connect_raw(bus.local_addr()).await;
@@ -2304,7 +2964,7 @@ mod tests {
         let fixture = Fixture::new().await;
         let bus = quiet_server(&fixture, LONG_LIMITS).await;
         let url = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
         let request = tool_request(&bus, &url, "members", json!({})).replacen(
             "\r\n",
@@ -2347,11 +3007,11 @@ mod tests {
             request: Duration::from_secs(2),
             ..LONG_LIMITS
         };
-        let bus = BusServer::start_with(hub, fixture.store.clone(), 0, limits)
+        let bus = BusServer::start_with(hub, fixture.store.clone(), 0, limits, os_peer_check())
             .await
             .unwrap();
         let url = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
         let mut stream = raw(&bus, &send_request(&bus, &url)).await;
         let answer = read_until_closed(&mut stream, Duration::from_secs(5))
@@ -2384,11 +3044,12 @@ mod tests {
                 }
             }
         });
-        let bus = BusServer::start_with(hub, fixture.store.clone(), 0, LONG_LIMITS)
-            .await
-            .unwrap();
+        let bus =
+            BusServer::start_with(hub, fixture.store.clone(), 0, LONG_LIMITS, os_peer_check())
+                .await
+                .unwrap();
         let url = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
         let stream = raw(&bus, &send_request(&bus, &url)).await;
         assert!(
@@ -2438,11 +3099,12 @@ mod tests {
                 }
             });
             let before = settled_tasks().await;
-            let bus = BusServer::start_with(hub, fixture.store.clone(), 0, LONG_LIMITS)
-                .await
-                .unwrap();
+            let bus =
+                BusServer::start_with(hub, fixture.store.clone(), 0, LONG_LIMITS, os_peer_check())
+                    .await
+                    .unwrap();
             let url = bus
-                .issue(&fixture.member_ref(&fixture.implementer))
+                .issue_bound(&fixture.member_ref(&fixture.implementer))
                 .unwrap();
             let mut streams = open_connections(&bus, &url).await;
             let start = tokio::time::Instant::now();
@@ -2494,12 +3156,13 @@ mod tests {
             }
         });
         let before = settled_tasks().await;
-        let bus = BusServer::start_with(hub, fixture.store.clone(), 0, LONG_LIMITS)
-            .await
-            .unwrap();
+        let bus =
+            BusServer::start_with(hub, fixture.store.clone(), 0, LONG_LIMITS, os_peer_check())
+                .await
+                .unwrap();
         let addr = bus.local_addr();
         let url = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
         let mut streams = open_connections(&bus, &url).await;
         drop(bus);
@@ -2524,7 +3187,7 @@ mod tests {
         let fixture = Fixture::new().await;
         let bus = quiet_server(&fixture, LONG_LIMITS).await;
         let url = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
         let mut streams = open_connections(&bus, &url).await;
         let first = bus.stop();
@@ -2606,7 +3269,7 @@ mod tests {
             .insert(format!("an extension {token}"));
         outer
             .extensions_mut()
-            .insert(ConnectionTag(Arc::new(Connection::new())));
+            .insert(ConnectionTag(Arc::new(Connection::new(None, None))));
         let member = MemberRef {
             member: MemberId::from("m"),
             room: crate::model::RoomId::from("r"),
@@ -2630,9 +3293,15 @@ mod tests {
         let (hub, _rx) = hub();
         let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let port = taken.local_addr().unwrap().port();
-        let error = BusServer::start_with(hub, fixture.store.clone(), port, Limits::DEFAULT)
-            .await
-            .unwrap_err();
+        let error = BusServer::start_with(
+            hub,
+            fixture.store.clone(),
+            port,
+            Limits::DEFAULT,
+            os_peer_check(),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(error, BusError::Bind(_)), "{error:?}");
     }
 
@@ -2641,8 +3310,8 @@ mod tests {
         let fixture = Fixture::new().await;
         let (bus, seen) = server(&fixture).await;
         let member = fixture.member_ref(&fixture.reviewer);
-        let old = bus.issue(&member).unwrap();
-        let new = bus.issue(&member).unwrap();
+        let old = bus.issue_bound(&member).unwrap();
+        let new = bus.issue_bound(&member).unwrap();
         assert_eq!(bus.resolve(&old), None);
         assert_eq!(bus.resolve(&new), Some(member.clone()));
         let result = bus
@@ -2782,8 +3451,8 @@ mod tests {
         }
         let (asked, duplicate) = (undecided[0], undecided[1]);
         let bus = BusServer::start(hub.clone(), store.clone()).await.unwrap();
-        let lead_url = bus.issue(&lead_ref).unwrap();
-        let impl_url = bus.issue(&impl_ref).unwrap();
+        let lead_url = bus.issue_bound(&lead_ref).unwrap();
+        let impl_url = bus.issue_bound(&impl_ref).unwrap();
         let tokens = [token_of(&lead_url), token_of(&impl_url)];
         let (proposal_tx, proposal_rx) = oneshot::channel();
         on_client_thread(move || async move {
@@ -2949,9 +3618,11 @@ mod tests {
         let fixture = Fixture::new().await;
         let (bus, seen) = server(&fixture).await;
         let live = bus
-            .issue(&fixture.member_ref(&fixture.implementer))
+            .issue_bound(&fixture.member_ref(&fixture.implementer))
             .unwrap();
-        let revoked = bus.issue(&fixture.member_ref(&fixture.reviewer)).unwrap();
+        let revoked = bus
+            .issue_bound(&fixture.member_ref(&fixture.reviewer))
+            .unwrap();
         bus.revoke(&fixture.reviewer.id);
         let tokens = [token_of(&live), token_of(&revoked)];
         let port = bus.port();

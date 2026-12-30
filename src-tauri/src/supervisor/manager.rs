@@ -87,6 +87,7 @@ use super::sessions::{self, SessionTask};
 use super::{
     MEMBER_INBOX_CAPACITY, MemberCommand, Reply, SupervisorCommand, SupervisorDeps, SupervisorError,
 };
+use crate::bus_mcp::BusEvent;
 use crate::clock::{SystemClock, WallClock};
 use crate::model::{
     ApprovalAnswer, ApprovalId, InputId, MemberError, MemberErrorKind, MemberId, MemberKind,
@@ -190,7 +191,21 @@ pub fn spawn_supervisor_with(
     deps: SupervisorDeps,
     options: SupervisorOptions,
 ) -> JoinHandle<()> {
-    tokio::spawn(manager_with(deps, options).run(rx))
+    tokio::spawn(manager_with(deps, options).run(rx, None))
+}
+
+/// #431, issue #563: [`spawn_supervisor_with`], and the manager reads the
+/// events of the bus (`BusServer::send_events_to`). It writes one log line
+/// for each `BusEvent::PeerRefused` and changes no member state: the warning
+/// of the member is issue #566 (`docs/design-agent-identity.md`, section
+/// 7.5).
+pub fn spawn_supervisor_with_bus_events(
+    rx: mpsc::UnboundedReceiver<SupervisorCommand>,
+    deps: SupervisorDeps,
+    options: SupervisorOptions,
+    bus_events: mpsc::Receiver<BusEvent>,
+) -> JoinHandle<()> {
+    tokio::spawn(manager_with(deps, options).run(rx, Some(bus_events)))
 }
 
 /// The manager of [`spawn_supervisor_with`], before its task starts. The
@@ -347,8 +362,40 @@ struct Manager {
     member_tasks: HashMap<tokio::task::Id, AbortHandle>,
 }
 
+/// The next event of the bus. With no receiver it never ends.
+async fn next_bus_event(events: &mut Option<mpsc::Receiver<BusEvent>>) -> Option<BusEvent> {
+    match events {
+        Some(events) => events.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// #431, issue #563: one log line for each refusal of the peer check. It
+/// names the member and the class, never a token or a process. It changes
+/// no state of the member (issue #566 adds the warning).
+fn on_bus_event(event: &BusEvent) {
+    match event {
+        BusEvent::PeerRefused {
+            member,
+            reason,
+            owner,
+            before_seal,
+        } => tracing::info!(
+            member = %member,
+            reason = reason.as_str(),
+            owner = owner.as_str(),
+            before_seal,
+            "supervisor: the bus refused a request of the member (peer check)"
+        ),
+    }
+}
+
 impl Manager {
-    async fn run(mut self, mut rx: mpsc::UnboundedReceiver<SupervisorCommand>) {
+    async fn run(
+        mut self,
+        mut rx: mpsc::UnboundedReceiver<SupervisorCommand>,
+        mut bus_events: Option<mpsc::Receiver<BusEvent>>,
+    ) {
         tracing::info!("the supervisor starts");
         // `docs/design-m3.md`, section 7.3: no process of an earlier core
         // lives, so no request of it is open.
@@ -406,6 +453,11 @@ impl Manager {
                 }
                 () = scan => self.scan().await,
                 () = forget => self.on_forget_deadline(),
+                event = next_bus_event(&mut bus_events) => match event {
+                    Some(event) => on_bus_event(&event),
+                    // The bus dropped its sender: no more events.
+                    None => bus_events = None,
+                },
             }
         }
         tracing::info!("the supervisor stopped");
@@ -1783,7 +1835,7 @@ mod tests {
         let actor = tokio::spawn(std::future::pending::<()>());
         manager.actors.insert(member.clone(), (link, actor.id()));
         let (handle, rx) = super::super::supervisor_channel();
-        let run = tokio::spawn(manager.run(rx));
+        let run = tokio::spawn(manager.run(rx, None));
         crate::hub::SupervisorLink::urgent(&handle, member);
         let command = tokio::time::timeout(Duration::from_secs(10), inbox.recv())
             .await
@@ -1791,6 +1843,63 @@ mod tests {
         assert!(matches!(command, Some(MemberCommand::Urgent)));
         run.abort();
         actor.abort();
+    }
+
+    /// #431, issue #563: a `PeerRefused` of the bus for the moderator and
+    /// for an agent changes no member state. The manager writes a log line
+    /// and sends no command to either actor; it stops and restarts nothing.
+    /// A closed event channel does not stop the loop.
+    #[tokio::test]
+    async fn a_peer_refusal_changes_no_member_state() {
+        use crate::bus_mcp::{PeerRefusal, RefusedOwner};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut manager, _clock) = m4_manager(&dir).await;
+        let moderator = MemberId::from("moderator");
+        let agent = MemberId::from("agent");
+        let mut inboxes = Vec::new();
+        let mut actors = Vec::new();
+        for member in [&moderator, &agent] {
+            let (link, inbox, _signals) = MemberLink::new(4);
+            let actor = tokio::spawn(std::future::pending::<()>());
+            manager.actors.insert(member.clone(), (link, actor.id()));
+            inboxes.push(inbox);
+            actors.push(actor);
+        }
+        let (handle, rx) = super::super::supervisor_channel();
+        let (events, events_rx) = mpsc::channel(4);
+        let run = tokio::spawn(manager.run(rx, Some(events_rx)));
+        for (member, reason, owner) in [
+            (&moderator, PeerRefusal::NotBound, RefusedOwner::Unknown),
+            (&agent, PeerRefusal::OtherProcess, RefusedOwner::InTree),
+            (&agent, PeerRefusal::Gone, RefusedOwner::Other),
+        ] {
+            events
+                .send(BusEvent::PeerRefused {
+                    member: member.clone(),
+                    reason,
+                    owner,
+                    before_seal: true,
+                })
+                .await
+                .unwrap();
+        }
+        drop(events);
+        // The loop still runs after the events and the close of the
+        // channel: the next command of each actor is this `Urgent`.
+        for (member, inbox) in [&moderator, &agent].into_iter().zip(&mut inboxes) {
+            crate::hub::SupervisorLink::urgent(&handle, member.clone());
+            let command = tokio::time::timeout(Duration::from_secs(10), inbox.recv())
+                .await
+                .unwrap();
+            assert!(matches!(command, Some(MemberCommand::Urgent)), "{member}");
+            assert!(inbox.try_recv().is_err(), "{member}");
+        }
+        assert!(actors.iter().all(|actor| !actor.is_finished()));
+        assert!(!run.is_finished());
+        run.abort();
+        for actor in actors {
+            actor.abort();
+        }
     }
 
     /// Section 8.3: an actor that ends after its `Shutdown` with a pending
@@ -1824,7 +1933,7 @@ mod tests {
         let limit = manager.ctx.limits.shutdown;
         let stuck = fake_actor(&mut manager, "stuck", Fake::Stuck);
         let (handle, rx) = super::super::supervisor_channel();
-        let run = tokio::spawn(manager.run(rx));
+        let run = tokio::spawn(manager.run(rx, None));
 
         let forget = {
             let handle = handle.clone();

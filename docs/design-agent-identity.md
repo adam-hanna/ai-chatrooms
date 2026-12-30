@@ -438,10 +438,12 @@ impl BusPeer {
     pub fn bind(&self, process: Arc<PeerProcess>) -> DriverResult<()>;
     /// The bound process, if any.
     pub fn bound(&self) -> Option<Arc<PeerProcess>>;
-    /// Waits at most `limit` (tokio time) for a bind. The bus calls it.
-    /// `None` when no bind came in that time. A limit too large for the
-    /// clock waits with no deadline.
-    pub async fn wait_bound(&self, limit: Duration) -> Option<Arc<PeerProcess>>;
+    /// Waits until `deadline` (tokio time) at the latest for a bind. The bus
+    /// calls it with one deadline for the wait for a place and the wait for
+    /// the bind together (section 7.1, step 3; issue #563 changed the
+    /// `limit` of #562 to a deadline, so no wait with no limit exists).
+    /// `None` when no bind came before the deadline.
+    pub async fn wait_bound(&self, deadline: tokio::time::Instant) -> Option<Arc<PeerProcess>>;
     /// New (#431): the bus refused a connection of the class "in the tree"
     /// or "unknown" for this token (section 7.5). The bus calls it.
     pub fn mark_refused(&self);
@@ -499,6 +501,11 @@ impl BusServer {
     /// Unchanged signature: uses the OS lookup when `platform::PEER_CHECK_ON`,
     /// else runs no peer check (Windows and Linux in v0.2.0).
     pub async fn start(hub: HubHandle, store: Store) -> Result<Arc<Self>, BusError>;
+    /// New (#563): true when this server runs the peer check.
+    pub fn checks_peers(&self) -> bool;
+    /// New (#563): the channel of `BusEvent`s. `state.rs` calls it once,
+    /// before the supervisor starts; the bus uses `try_send` only.
+    pub fn send_events_to(&self, events: mpsc::Sender<BusEvent>);
     /// New (#431): with another lookup, and always with the peer check (on
     /// each CI system). Tests only.
     #[cfg(any(test, feature = "test-support"))]
@@ -516,6 +523,24 @@ pub enum PeerRefusal { NotBound, Gone, OtherProcess, Unknown }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RefusedOwner { InTree, Unknown, Other }
 
+// bus_mcp/mod.rs (#563)
+pub enum BusEvent {
+    PeerRefused { member: MemberId, reason: PeerRefusal, owner: RefusedOwner, before_seal: bool },
+}
+/// The capacity of the channel of `BusEvent`s that `state.rs` makes.
+pub const BUS_EVENT_CAPACITY: usize = 64;
+/// The cause and the next step of section 7.5.
+pub const PEER_REFUSED_CAUSE: &str = "The app could not confirm ...";
+/// `message` with the cause when `refused`; else `message` as it is.
+pub fn with_peer_cause(message: String, refused: bool) -> String;
+
+// supervisor/manager.rs (#563)
+/// `spawn_supervisor_with`, and the manager reads the `BusEvent`s.
+pub fn spawn_supervisor_with_bus_events(
+    rx: mpsc::UnboundedReceiver<SupervisorCommand>, deps: SupervisorDeps,
+    options: SupervisorOptions, bus_events: mpsc::Receiver<BusEvent>,
+) -> JoinHandle<()>;
+
 // bus_mcp/tokens.rs
 // `Entry` keeps `Arc<BusPeer>` next to the hash. `resolve` returns the
 // `MemberRef` and the slot. `issue` makes the slot and puts it in the `BusUrl`.
@@ -532,7 +557,7 @@ pub enum RefusedOwner { InTree, Unknown, Other }
 - Both: when a check of the driver reports the bus as lost and `cfg.bus_url.peer().refused()` is true, the error holds the cause and the next step of section 7.5 (for a start check, in the `message` of `StartCheck::BusConnection`).
 - Both, on each system: the binds and R3. On Windows and Linux in v0.2.0 the binds have no effect, because the bus runs no peer check there.
 - Both: `NO_PROXY` and `no_proxy` in `extra_env` (R3; for Claude Code the agent launch builds `extra_env` in `drivers/claude/launch.rs`), with one shared helper in `drivers/mod.rs` (new: `fn loopback_no_proxy(env: &AgentEnv) -> Vec<(String, String)>`; one entry on Windows, two elsewhere).
-- `drivers/fake.rs`: binds `PeerProcess::own_process()` at `start` and `resume`, with the same `cfg` as that function.
+- `drivers/fake.rs`: binds one shared, sealed record of the test process (`fake::test_process_peer`, from `PeerProcess::own_process()`) at `start` and `resume`, with the same `cfg` as that function. One shared record, because a slot refuses a second record of a live process (issue #563).
 
 ### 9.5 Rules that change
 

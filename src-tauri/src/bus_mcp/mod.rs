@@ -9,7 +9,9 @@
 //! This file is the contract. Issue #65 writes `tokens.rs`, `tools.rs` and
 //! `server.rs`. #459 adds `turns.rs` (`read_turns`) and `control.rs` (the
 //! control tools of the moderator; `docs/design-agent-view.md`, section 12).
-//! Provider names stay out of this module.
+//! #563 adds the peer check of `server.rs` (#431;
+//! `docs/design-agent-identity.md`, section 7) and [`BusEvent`]. Provider
+//! names stay out of this module.
 
 use crate::drivers::BusUrl;
 use crate::model::{MemberId, RoomId};
@@ -20,11 +22,59 @@ pub mod tokens;
 pub mod tools;
 mod turns;
 
-pub use server::BusServer;
+pub use server::{BusServer, PeerLookup, PeerRefusal, RefusedOwner};
 
 /// The name of the MCP server. Each CLI shows a bus tool as
 /// `mcp__room__<tool>`.
 pub const SERVER_NAME: &str = "room";
+
+/// New (#431): an event of the bus for the supervisor manager. The bus gives
+/// it with `try_send` on one bounded channel that `state.rs` makes, and
+/// drops it when the channel is full: the bus never waits for the
+/// supervisor (`docs/design-agent-identity.md`, sections 7.5 and 9.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BusEvent {
+    /// The bus refused a request with the valid token of `member`: the
+    /// request did not come from the bound process. It holds no token, no
+    /// address and no pid. No `PeerRefused` changes the state of a member.
+    PeerRefused {
+        member: MemberId,
+        reason: PeerRefusal,
+        owner: RefusedOwner,
+        /// `true` when the bound process was not sealed yet (the start
+        /// check of the driver reports such a refusal), or no process was
+        /// bound.
+        before_seal: bool,
+    },
+}
+
+/// New (#431): the capacity of the channel of [`BusEvent`].
+pub const BUS_EVENT_CAPACITY: usize = 64;
+
+/// New (#431; `docs/design-agent-identity.md`, section 7.5, proposed): the
+/// cause and the next step that a driver adds to the error of a failed bus
+/// check when the bus refused a request of the CLI of the member
+/// (`BusPeer::refused`).
+pub const PEER_REFUSED_CAUSE: &str = "The app could not confirm that the bus connection comes \
+     from the CLI of this agent. This can happen with a CLI that starts through another \
+     program, with security software that sends local connections through its own process, \
+     or with a proxy setting of the system. Install the native build of the CLI, or allow \
+     local connections of the app, and start the agent again.";
+
+/// New (#431): the message of a failed bus check of a driver: `message`, and
+/// [`PEER_REFUSED_CAUSE`] after it when the bus refused a request of the CLI
+/// (`refused`). With no refusal, the message of today.
+pub fn with_peer_cause(message: String, refused: bool) -> String {
+    if !refused {
+        return message;
+    }
+    let message = message.trim_end();
+    if message.is_empty() {
+        return PEER_REFUSED_CAUSE.to_owned();
+    }
+    let stop = if message.ends_with('.') { "" } else { "." };
+    format!("{message}{stop} {PEER_REFUSED_CAUSE}")
+}
 
 /// The member of a token.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

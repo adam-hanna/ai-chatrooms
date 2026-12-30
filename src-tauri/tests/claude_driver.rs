@@ -1445,6 +1445,145 @@ async fn a_cli_that_refuses_the_thinking_option_still_runs_a_turn() {
     }
 }
 
+/// #431, issue #563 (`docs/design-agent-identity.md`, section 7.2): the
+/// start binds the token to the CLI process that `process/` started, and
+/// seals the record when the bus check passes. R3: the CLI gets the
+/// loopback names in `NO_PROXY` and `no_proxy`.
+#[tokio::test]
+async fn the_start_binds_the_cli_process_and_seals_it_after_the_bus_check() {
+    let rig = Rig::new().await;
+    let (mut driver, mut events) = rig.driver("normal").await;
+    let cfg = cfg(&rig.work());
+    assert!(cfg.bus_url.peer().bound().is_none());
+    let id = driver.start(&cfg).await.unwrap();
+    assert!(
+        matches!(next(&mut events).await, DriverEvent::SessionReady { session_id, .. } if session_id == id)
+    );
+    let bound = cfg
+        .bus_url
+        .peer()
+        .bound()
+        .expect("the start binds the token");
+    assert_eq!(bound.leader(), rig.live_child());
+    assert!(
+        bound.is_sealed(),
+        "the bus check passed: the record is sealed"
+    );
+    let proxy: Vec<String> = rig
+        .recorded()
+        .into_iter()
+        .filter(|line| line.starts_with("NO_PROXY "))
+        .collect();
+    assert_eq!(
+        proxy,
+        ["NO_PROXY 127.0.0.1,localhost 127.0.0.1,localhost"],
+        "R3"
+    );
+    driver.shutdown().await.unwrap();
+}
+
+/// #431: a failed bus check does not seal the record. #490: the second
+/// process of a CLI that refuses `--thinking-display` gets the bind (the
+/// first process ended), and the seal.
+#[tokio::test]
+async fn a_failed_bus_check_does_not_seal_and_the_thinking_retry_binds_again() {
+    let rig = Rig::new().await;
+    let (mut driver, _events) = rig.driver("bus_failed").await;
+    let failed = cfg(&rig.work());
+    driver.start(&failed).await.unwrap_err();
+    let bound = failed
+        .bus_url
+        .peer()
+        .bound()
+        .expect("the spawn binds the token");
+    assert!(!bound.is_sealed());
+    driver.shutdown().await.unwrap();
+
+    let rig = Rig::new().await;
+    let (mut driver, mut events) = rig.driver("old_cli").await;
+    let retried = cfg(&rig.work());
+    driver.start(&retried).await.unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::SessionReady { .. }
+    ));
+    let starts = rig
+        .recorded()
+        .into_iter()
+        .filter(|line| line.starts_with("ARGS "))
+        .count();
+    assert_eq!(starts, 2, "the retry ran");
+    let bound = retried.bus_url.peer().bound().unwrap();
+    assert_eq!(bound.leader(), rig.live_child(), "the second process");
+    assert!(bound.is_sealed());
+    driver.shutdown().await.unwrap();
+    assert_eq!(rig.fake_failures(), Vec::<String>::new());
+}
+
+/// #431 (`docs/design-agent-identity.md`, section 7.5): a failed bus check
+/// names the cause and the next step only when the bus refused a request of
+/// this CLI (the mark of the bind slot).
+#[tokio::test]
+async fn a_failed_bus_check_names_the_cause_only_with_the_mark() {
+    let limits = Limits {
+        bus_connect: Duration::from_millis(600),
+        bus_poll: Duration::from_millis(50),
+        ..Limits::default()
+    };
+    for marked in [false, true] {
+        let rig = Rig::new().await;
+        let (mut driver, _events) = rig
+            .driver_with(
+                new_factory_with_limits(
+                    ai_chatrooms::catalog::builtin_entry(
+                        ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+                    )
+                    .unwrap(),
+                    limits.clone(),
+                ),
+                "bus_pending_forever",
+                EVENT_CHANNEL_CAPACITY,
+            )
+            .await;
+        let cfg = cfg(&rig.work());
+        // The bus refuses a request of the CLI after the bind, as the bus
+        // does while the CLI connects.
+        let marker = marked.then(|| {
+            let url = cfg.bus_url.clone();
+            tokio::spawn(async move {
+                while url.peer().bound().is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                url.peer().mark_refused();
+            })
+        });
+        let error = driver.start(&cfg).await.unwrap_err();
+        if let Some(marker) = marker {
+            marker.await.unwrap();
+        }
+        let DriverError::StartCheck {
+            check: StartCheck::BusConnection,
+            message,
+        } = &error
+        else {
+            panic!("{error:?}");
+        };
+        assert_eq!(
+            message.ends_with(ai_chatrooms::bus_mcp::PEER_REFUSED_CAUSE),
+            marked,
+            "{message}"
+        );
+        assert_eq!(
+            message
+                .matches(ai_chatrooms::bus_mcp::PEER_REFUSED_CAUSE)
+                .count(),
+            usize::from(marked)
+        );
+        assert!(!format!("{error} {error:?}").contains(TOKEN));
+        driver.shutdown().await.unwrap();
+    }
+}
+
 /// #490: each other failure of a start gives no second start.
 #[tokio::test]
 async fn another_failed_start_gives_no_second_start() {

@@ -801,6 +801,87 @@ async fn each_start_and_resume_disables_each_server_and_sends_the_full_settings(
 /// The scenario variables of the fake, and the test of the error.
 type FailCase = (Vec<(&'static str, &'static str)>, fn(&DriverError) -> bool);
 
+/// #431, issue #563 (`docs/design-agent-identity.md`, sections 7.2 and
+/// 7.7): each thread binds its token to the one shared process before
+/// `thread/start`, and the first start check that passes seals the record
+/// of the process. R3: the process gets the loopback names in `NO_PROXY` and
+/// `no_proxy`.
+#[tokio::test]
+async fn each_thread_binds_its_token_to_the_shared_process_and_the_check_seals_it() {
+    let harness = Harness::new(&[]).await;
+    let (mut a, mut a_events) = harness.driver().await;
+    let a_cfg = harness.config();
+    a.start(&a_cfg).await.unwrap();
+    assert!(matches!(
+        a_events.try_recv().unwrap(),
+        DriverEvent::SessionReady { .. }
+    ));
+    let (mut b, mut b_events) = harness.driver().await;
+    let b_cfg = harness.config();
+    b.start(&b_cfg).await.unwrap();
+    assert!(matches!(
+        b_events.try_recv().unwrap(),
+        DriverEvent::SessionReady { .. }
+    ));
+    let server = identity_of(harness.manager_pids()[0]);
+    let a_bound = a_cfg.bus_url.peer().bound().expect("a bind");
+    let b_bound = b_cfg.bus_url.peer().bound().expect("a bind");
+    assert!(
+        Arc::ptr_eq(&a_bound, &b_bound),
+        "one record for the process"
+    );
+    assert_eq!(a_bound.leader(), server);
+    assert!(a_bound.is_sealed());
+    // R3: the shared process has the loopback names.
+    if platform::UNIX_PROCESSES {
+        let environment =
+            std::fs::read_to_string(harness.dir.path().join("no_proxy")).unwrap_or_default();
+        assert_eq!(
+            environment.trim(),
+            "127.0.0.1,localhost 127.0.0.1,localhost",
+            "R3"
+        );
+    }
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+/// #431 (`docs/design-agent-identity.md`, section 7.5): a failed bus check
+/// does not seal, and it names the cause and the next step only when the
+/// bus refused a request of the process for this token (the mark).
+#[tokio::test]
+async fn a_failed_bus_check_names_the_cause_only_with_the_mark() {
+    let harness = Harness::new(&[("FAKE_CODEX_MCP", "nobus")]).await;
+    let (mut driver, _events) = harness.driver().await;
+    let cfg = harness.config();
+    let cause = ai_chatrooms::bus_mcp::PEER_REFUSED_CAUSE;
+    let message_of = |error: DriverError| match error {
+        DriverError::StartCheck {
+            check: StartCheck::BusConnection,
+            message,
+        } => message,
+        other => panic!("{other:?}"),
+    };
+    let first = message_of(driver.start(&cfg).await.unwrap_err());
+    assert!(!first.contains(cause), "{first}");
+    let bound = cfg
+        .bus_url
+        .peer()
+        .bound()
+        .expect("the bind before thread/start");
+    assert!(!bound.is_sealed(), "a failed check does not seal");
+    // The bus refused a request of the process for this token. The next
+    // start binds the same record, which keeps the mark.
+    cfg.bus_url.peer().mark_refused();
+    let second = message_of(driver.start(&cfg).await.unwrap_err());
+    assert!(second.ends_with(cause), "{second}");
+    assert_eq!(second.matches(cause).count(), 1);
+    assert!(!second.contains(TOKEN));
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
 #[tokio::test]
 async fn start_fails_closed_for_each_failed_check() {
     let cases: Vec<FailCase> = vec![

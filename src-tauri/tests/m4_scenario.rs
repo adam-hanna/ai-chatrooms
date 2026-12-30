@@ -1606,6 +1606,8 @@ async fn m4_scenario() {
             room: main.clone(),
         })
         .unwrap();
+    // #431: the token works only from the bound process (the test process).
+    ai_chatrooms::drivers::fake::bind_test_process(&late_url).unwrap();
     call_over_http(late_url.expose(), "members", json!({}))
         .await
         .expect("the late token works before the delete");
