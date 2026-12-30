@@ -72,7 +72,7 @@ use ai_chatrooms::drivers::{
 };
 use ai_chatrooms::model::{Effort, LaunchEnv, PermissionPreset, RepoTrust};
 use ai_chatrooms::process::ProcessManager;
-use ai_chatrooms::process::platform::ProcessIdentity;
+use ai_chatrooms::process::platform::{self, ProcessIdentity};
 use ai_chatrooms::store::{DATABASE_FILE, Store};
 use identity_spike::bus::{ConnRecord, RecordingBus, max_open};
 use identity_spike::cli::{FolderStamps, Proc, Seen, StopGuard, Throwaway, proxy_env};
@@ -867,9 +867,6 @@ const SUBAGENT_TOOLS: &[&str] = &["Agent", "Task"];
 /// The name of the bus tool `members` in Claude Code.
 const CLAUDE_MEMBERS: &str = "mcp__room__members";
 
-/// The reason of each denied permission request of S1-T.
-const DENY_REASON: &str = "This test allows no tool other than the bus tools.";
-
 /// The launch settings of an agent of S1-T, with the bus URL of the spike:
 /// the preset Ask (review of PR #576, P1-1). The test denies each permission
 /// request, but for the subagent tool in t1. The bus tools need no request
@@ -897,6 +894,31 @@ fn plain_dir() -> tempfile::TempDir {
         .unwrap()
 }
 
+/// Why `dir` is not a safe working folder for an agent of S1-T, or `None`
+/// (review round 2 of PR #576, P3-B): it must not be below the home folder,
+/// and neither it nor a folder above it may be a git repository.
+fn work_dir_problem(dir: &Path, home: Option<&Path>) -> Option<String> {
+    let dir = platform::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if let Some(home) = home {
+        let home = platform::canonicalize(home).unwrap_or_else(|_| home.to_path_buf());
+        if dir.starts_with(&home) {
+            return Some(
+                "the temporary folder of the test is below the home folder; set TMPDIR to a \
+                 folder outside it"
+                    .to_owned(),
+            );
+        }
+    }
+    if dir.ancestors().any(|folder| folder.join(".git").exists()) {
+        return Some(
+            "the temporary folder of the test is inside a git repository; set TMPDIR to a \
+             folder outside it"
+                .to_owned(),
+        );
+    }
+    None
+}
+
 /// The leader of the live child whose owner matches.
 fn leader_where(manager: &ProcessManager, owner: impl Fn(&str) -> bool) -> Option<ProcessIdentity> {
     manager
@@ -919,7 +941,9 @@ struct Meter {
 
 impl Meter {
     /// Answers one permission request: allow when its tool is in `allow`,
-    /// else deny, and record it.
+    /// else deny and stop the turn (`DenyAndStop`: the case is "not decided"
+    /// from then on, so the rest of the turn gives no result; review round 2
+    /// of PR #576, P3-A), and record it.
     async fn answer(
         &mut self,
         driver: &mut Box<dyn AgentDriver>,
@@ -932,9 +956,7 @@ impl Meter {
             Decision::Allow
         } else {
             self.denied.push(format!("{step}: {}", request.tool));
-            Decision::Deny {
-                reason: Some(DENY_REASON.to_owned()),
-            }
+            Decision::DenyAndStop
         };
         driver
             .answer_permission(request.id.clone(), decision)
@@ -967,21 +989,22 @@ impl Meter {
         Ok(())
     }
 
-    /// One planned turn. It counts the turn before the prompt, allows the
-    /// permission requests of the tools in `allow` only, and stops at a
-    /// second `TurnStarted` and at a subagent call in the background.
+    /// One planned turn. It counts the turn before the prompt (and calls
+    /// `counted`, for the turn meter of the rig), allows the permission
+    /// requests of the tools in `allow` only, and stops at a second
+    /// `TurnStarted` and at a subagent call in the background.
     async fn turn(
         &mut self,
-        rig: &live_common::Rig,
         driver: &mut Box<dyn AgentDriver>,
         events: &mut mpsc::Receiver<DriverEvent>,
         step: &str,
         text: &str,
         allow: &[&str],
+        counted: &(dyn Fn() + Sync),
     ) -> Result<Vec<DriverEvent>, String> {
         self.quiet(driver, events, step).await?;
         self.budget.turn(step)?;
-        rig.count_turn();
+        counted();
         driver
             .prompt(live_common::input(step, text))
             .await
@@ -1024,12 +1047,7 @@ impl Meter {
                 break;
             }
         }
-        rig.note_processes();
-        println!(
-            "LIVE {}: turn {step}: {:?}",
-            rig.provider,
-            live_common::briefs(&out)
-        );
+        println!("LIVE turn {step}: {:?}", live_common::briefs(&out));
         Ok(out)
     }
 
@@ -1037,7 +1055,6 @@ impl Meter {
     /// a second `TurnStarted` stops the test. No event is dropped unread.
     async fn compaction(
         &mut self,
-        rig: &live_common::Rig,
         driver: &mut Box<dyn AgentDriver>,
         events: &mut mpsc::Receiver<DriverEvent>,
         step: &str,
@@ -1066,7 +1083,6 @@ impl Meter {
                 _ => {}
             }
         }
-        rig.note_processes();
         Ok(result)
     }
 
@@ -1146,13 +1162,24 @@ async fn s1t_turns() {
     };
     let mut meter = Meter::default();
 
+    // The working folders, checked before any process starts (P3-B).
+    let claude_work = plain_dir();
+    let codex_work = plain_dir();
+    let home = live_common::user_home();
+    for work in [&claude_work, &codex_work] {
+        if let Some(problem) = work_dir_problem(work.path(), home.as_deref()) {
+            report.case("S1-T working folder", Status::NotDecided, &problem);
+            println!("LIVE s1t_turns: no process started: {problem}");
+            return;
+        }
+    }
+
     // Claude Code: a subagent, a compaction, a call after it. A wrapper
     // records the raw output of the CLI in the temporary folder of the rig,
     // so that t1 sees which agent made each call.
     let rig = live_common::Rig::new(claude_factory(), &["agent"], &[]).await;
     let member = rig.member("agent");
-    let work = plain_dir();
-    let cfg = turn_config(work.path(), "claude", bus.url("claude"));
+    let cfg = turn_config(claude_work.path(), "claude", bus.url("claude"));
     let (script, record) = live_common::recorder(rig.data.path(), &rig.executable);
     bus.begin_case("tc0-start");
     let (mut driver, mut events, _id) =
@@ -1165,18 +1192,19 @@ async fn s1t_turns() {
     bus.set_leader(claude_leader);
     let out = match meter
         .turn(
-            &rig,
             &mut driver,
             &mut events,
             "tc1",
             PROMPT_SUBAGENT,
             SUBAGENT_TOOLS,
+            &|| rig.count_turn(),
         )
         .await
     {
         Ok(out) => out,
         Err(cause) => stop_now(&rig, &mut report, &cause).await,
     };
+    rig.note_processes();
     let calls = subagent_calls(&out);
     let (by_subagent, by_main) = members_calls(&live_common::recorded_lines(&record), &calls);
     let tc1_members = tools_of(&bus, "tc1")
@@ -1186,13 +1214,11 @@ async fn s1t_turns() {
 
     bus.begin_case("tc2-compact");
     bus.set_leader(leader_where(&rig.manager, |owner| owner == member.0).unwrap_or(claude_leader));
-    let compacted = match meter
-        .compaction(&rig, &mut driver, &mut events, "tc2")
-        .await
-    {
+    let compacted = match meter.compaction(&mut driver, &mut events, "tc2").await {
         Ok(result) => result,
         Err(cause) => stop_now(&rig, &mut report, &cause).await,
     };
+    rig.note_processes();
 
     bus.begin_case("tc3-after-compact");
     let after_leader =
@@ -1200,17 +1226,18 @@ async fn s1t_turns() {
     bus.set_leader(after_leader);
     if let Err(cause) = meter
         .turn(
-            &rig,
             &mut driver,
             &mut events,
             "tc3",
             PROMPT_MEMBERS_CLAUDE,
             &[],
+            &|| rig.count_turn(),
         )
         .await
     {
         stop_now(&rig, &mut report, &cause).await;
     }
+    rig.note_processes();
     let tc3_members = tools_of(&bus, "tc3")
         .iter()
         .filter(|tool| *tool == "members")
@@ -1259,8 +1286,7 @@ async fn s1t_turns() {
     // Codex: a call in a turn.
     let rig = live_common::Rig::new(codex_factory(), &["agent"], &[]).await;
     let member = rig.member("agent");
-    let work = plain_dir();
-    let cfg = turn_config(work.path(), "codex", bus.url("codex"));
+    let cfg = turn_config(codex_work.path(), "codex", bus.url("codex"));
     bus.begin_case("tx0-start");
     let (mut driver, mut events, _id) = live_common::started(&rig, &member, &cfg, None).await;
     let codex_leader = leader_where(&rig.manager, |owner| owner.starts_with("provider:"))
@@ -1270,17 +1296,18 @@ async fn s1t_turns() {
     bus.set_leader(codex_leader);
     if let Err(cause) = meter
         .turn(
-            &rig,
             &mut driver,
             &mut events,
             "tx1",
             PROMPT_MEMBERS_CODEX,
             &[],
+            &|| rig.count_turn(),
         )
         .await
     {
         stop_now(&rig, &mut report, &cause).await;
     }
+    rig.note_processes();
     let tx1_members = tools_of(&bus, "tx1")
         .iter()
         .filter(|tool| *tool == "members")
@@ -1697,6 +1724,55 @@ mod pure {
     }
 
     #[test]
+    fn a_row_of_the_client_end_wins_over_the_exit_code_of_lsof() {
+        use super::identity_spike::owner::lsof_result;
+        let row = "p100\nf5\nn127.0.0.1:50000->127.0.0.1:8080\n";
+        let (client, server) = (v4(50000), v4(8080));
+        // Run 1 of S1: exit code 1 (a listed pid ended) with the good row.
+        assert_eq!(
+            lsof_result(Some(1), row, client, server).unwrap(),
+            vec![100]
+        );
+        assert_eq!(
+            lsof_result(Some(0), row, client, server).unwrap(),
+            vec![100]
+        );
+        assert_eq!(
+            lsof_result(Some(2), row, client, server).unwrap(),
+            vec![100]
+        );
+        // No row: 0 and 1 are "no holder", each other end is an error.
+        assert!(lsof_result(Some(1), "", client, server).unwrap().is_empty());
+        assert!(
+            lsof_result(Some(0), "p7\n", client, server)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(lsof_result(Some(2), "", client, server).is_err());
+        assert!(lsof_result(None, "", client, server).is_err());
+    }
+
+    #[test]
+    fn the_working_folder_of_s1t_is_outside_the_home_folder_and_any_repository() {
+        let root = tempfile::tempdir().unwrap();
+        let plain = root.path().join("plain");
+        std::fs::create_dir(&plain).unwrap();
+        assert_eq!(super::work_dir_problem(&plain, None), None);
+        assert_eq!(
+            super::work_dir_problem(&plain, Some(std::path::Path::new("/nonexistent-home"))),
+            None
+        );
+        let below_home = super::work_dir_problem(&plain, Some(root.path())).unwrap();
+        assert!(below_home.contains("home folder"), "{below_home}");
+        let repo = root.path().join("repo");
+        let inner = repo.join("a").join("b");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::create_dir(repo.join(".git")).unwrap();
+        let in_repo = super::work_dir_problem(&inner, None).unwrap();
+        assert!(in_repo.contains("git repository"), "{in_repo}");
+    }
+
+    #[test]
     fn the_outcome_keeps_the_worst_result() {
         use Outcome::{Fail, NotDecided, Pass};
         assert_eq!(Pass.and(Pass), Pass);
@@ -1773,6 +1849,337 @@ mod pure {
         assert_eq!(
             room_state(&json!({"mcpServers":[]})),
             ("missing".to_owned(), 0)
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The stop rules of `Meter`, with the scripted fake driver (review round 2
+// of PR #576, P3-C). No process starts.
+// ---------------------------------------------------------------------------
+
+mod meter_rules {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::Meter;
+    use ai_chatrooms::drivers::fake::{
+        FakeCall, FakeControl, FakeProvider, FakeScript, FakeStep, FakeTurn,
+    };
+    use ai_chatrooms::drivers::{
+        AgentDriver, BusUrl, Decision, DriverContext, DriverEvent, DriverFactory, LaunchConfig,
+    };
+    use ai_chatrooms::model::{
+        LaunchEnv, MemberId, PermissionId, PermissionPreset, RepoTrust, Route, TurnId,
+    };
+    use ai_chatrooms::process::{ProcessManager, ProcessSpawner};
+    use ai_chatrooms::store::{DATABASE_FILE, Store};
+    use serde_json::json;
+    use tokio::sync::mpsc;
+
+    struct Bench {
+        _data: tempfile::TempDir,
+        control: FakeControl,
+        member: MemberId,
+        driver: Box<dyn AgentDriver>,
+        events: mpsc::Receiver<DriverEvent>,
+    }
+
+    /// A started fake driver with `script`.
+    async fn bench(script: FakeScript) -> Bench {
+        let data = tempfile::tempdir().unwrap();
+        let store = Store::open(&data.path().join(DATABASE_FILE)).await.unwrap();
+        let manager = ProcessManager::without_watchdog(store.process_log());
+        let (provider, control) = FakeProvider::new("fake");
+        let member = MemberId::from("agent");
+        control.script(&member, script);
+        let (sender, mut events) = mpsc::channel(ai_chatrooms::drivers::EVENT_CHANNEL_CAPACITY);
+        let scratch = data.path().join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let mut driver = provider
+            .create(DriverContext {
+                member: member.clone(),
+                executable: "/usr/bin/true".into(),
+                env: Arc::new(ai_chatrooms::cli_env::AgentEnv::default()),
+                spawner: manager as Arc<dyn ProcessSpawner>,
+                scratch_dir: scratch,
+                events: sender,
+                route: Route::Subscription,
+            })
+            .await
+            .unwrap();
+        let cfg = LaunchConfig {
+            launch_env: LaunchEnv::Native,
+            cwd: data.path().to_path_buf(),
+            model: None,
+            effort: None,
+            instructions: "fake".to_owned(),
+            bus_url: BusUrl::new(format!("http://127.0.0.1:1/mcp/{}", "0".repeat(64))),
+            permission_preset: PermissionPreset::Ask,
+            repo_trust: RepoTrust::NotTrusted,
+        };
+        driver.start(&cfg).await.unwrap();
+        assert!(matches!(
+            events.recv().await,
+            Some(DriverEvent::SessionReady { .. })
+        ));
+        Bench {
+            _data: data,
+            control,
+            member,
+            driver,
+            events,
+        }
+    }
+
+    fn request(id: &str, tool: &str) -> FakeStep {
+        FakeStep::PermissionRequest {
+            id: PermissionId::from(id),
+            tool: tool.to_owned(),
+            input: json!({}),
+            key: tool.to_owned(),
+            note: None,
+            shell: None,
+        }
+    }
+
+    fn turn_started(id: &str) -> FakeStep {
+        FakeStep::Event(DriverEvent::TurnStarted {
+            turn_id: TurnId::from(id),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_planned_turn_counts_and_passes() {
+        let mut b = bench(FakeScript::default()).await;
+        let mut meter = Meter::default();
+        let counted = AtomicUsize::new(0);
+        let out = meter
+            .turn(&mut b.driver, &mut b.events, "t1", "hi", &[], &|| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            out.last(),
+            Some(DriverEvent::TurnCompleted { .. })
+        ));
+        assert_eq!(counted.load(Ordering::SeqCst), 1);
+        assert_eq!(meter.budget.spent(), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_second_turn_started_in_a_planned_turn_stops() {
+        let script = FakeScript {
+            first_turn: FakeTurn::new(vec![turn_started("extra")]),
+            ..FakeScript::default()
+        };
+        let mut b = bench(script).await;
+        let mut meter = Meter::default();
+        let error = meter
+            .turn(&mut b.driver, &mut b.events, "t1", "hi", &[], &|| {})
+            .await
+            .unwrap_err();
+        assert!(error.contains("second turn started"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_turn_that_the_cli_starts_between_steps_stops_before_the_next_prompt() {
+        let mut b = bench(FakeScript::default()).await;
+        let mut meter = Meter::default();
+        meter
+            .turn(&mut b.driver, &mut b.events, "t1", "hi", &[], &|| {})
+            .await
+            .unwrap();
+        assert!(b.control.cli_turn(&b.member, FakeTurn::default()).await);
+        let counted = AtomicUsize::new(0);
+        let error = meter
+            .turn(&mut b.driver, &mut b.events, "t2", "hi", &[], &|| {
+                counted.fetch_add(1, Ordering::SeqCst);
+            })
+            .await
+            .unwrap_err();
+        assert!(error.contains("no planned prompt"), "{error}");
+        // Stopped before the budget, the meter of the rig and the prompt.
+        assert_eq!(counted.load(Ordering::SeqCst), 0);
+        assert_eq!(meter.budget.spent(), (1, 0));
+        let prompts = b
+            .control
+            .calls(&b.member)
+            .into_iter()
+            .filter(|call| matches!(call, FakeCall::Prompt(_)))
+            .count();
+        assert_eq!(prompts, 1);
+    }
+
+    #[tokio::test]
+    async fn a_subagent_in_the_background_stops() {
+        let call = DriverEvent::ToolCall {
+            id: "toolu_1".to_owned(),
+            name: "Agent".to_owned(),
+            input: json!({"run_in_background": true, "prompt": "x"}),
+        };
+        let script = FakeScript {
+            first_turn: FakeTurn::new(vec![FakeStep::Event(call)]),
+            ..FakeScript::default()
+        };
+        let mut b = bench(script).await;
+        let mut meter = Meter::default();
+        let error = meter
+            .turn(
+                &mut b.driver,
+                &mut b.events,
+                "t1",
+                "hi",
+                super::SUBAGENT_TOOLS,
+                &|| {},
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("run_in_background"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn a_request_of_another_tool_gets_deny_and_stop_and_is_recorded() {
+        let script = FakeScript {
+            first_turn: FakeTurn::new(vec![request("p1", "Bash"), FakeStep::Text("after".into())]),
+            ..FakeScript::default()
+        };
+        let mut b = bench(script).await;
+        let mut meter = Meter::default();
+        let out = meter
+            .turn(
+                &mut b.driver,
+                &mut b.events,
+                "t1",
+                "hi",
+                super::SUBAGENT_TOOLS,
+                &|| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(meter.denied_in("t1"), vec!["t1: Bash"]);
+        assert!(
+            b.control
+                .calls(&b.member)
+                .contains(&FakeCall::AnswerPermission(
+                    PermissionId::from("p1"),
+                    Decision::DenyAndStop
+                ))
+        );
+        // The turn ends at the deny: the text after it never comes.
+        assert!(
+            !out.iter()
+                .any(|event| matches!(event, DriverEvent::TextDelta { .. }))
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_subagent_tool_is_allowed_and_only_where_the_step_allows_it() {
+        let script = FakeScript {
+            first_turn: FakeTurn::new(vec![request("p1", "Agent")]),
+            turns: vec![FakeTurn::new(vec![request("p2", "Agent")])],
+            ..FakeScript::default()
+        };
+        let mut b = bench(script).await;
+        let mut meter = Meter::default();
+        meter
+            .turn(
+                &mut b.driver,
+                &mut b.events,
+                "t1",
+                "hi",
+                super::SUBAGENT_TOOLS,
+                &|| {},
+            )
+            .await
+            .unwrap();
+        meter
+            .turn(&mut b.driver, &mut b.events, "t2", "hi", &[], &|| {})
+            .await
+            .unwrap();
+        assert_eq!(meter.allowed, vec!["t1: Agent".to_owned()]);
+        assert_eq!(meter.denied_in("t2"), vec!["t2: Agent"]);
+        let calls = b.control.calls(&b.member);
+        assert!(calls.contains(&FakeCall::AnswerPermission(
+            PermissionId::from("p1"),
+            Decision::Allow
+        )));
+        assert!(calls.contains(&FakeCall::AnswerPermission(
+            PermissionId::from("p2"),
+            Decision::DenyAndStop
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_fourth_turn_is_refused_before_its_prompt() {
+        let mut b = bench(FakeScript::default()).await;
+        let mut meter = Meter::default();
+        for step in ["t1", "t2", "t3"] {
+            meter
+                .turn(&mut b.driver, &mut b.events, step, "hi", &[], &|| {})
+                .await
+                .unwrap();
+        }
+        let error = meter
+            .turn(&mut b.driver, &mut b.events, "t4", "hi", &[], &|| {})
+            .await
+            .unwrap_err();
+        assert!(error.contains("stops at 3 real turns"), "{error}");
+        let prompts = b
+            .control
+            .calls(&b.member)
+            .into_iter()
+            .filter(|call| matches!(call, FakeCall::Prompt(_)))
+            .count();
+        assert_eq!(prompts, 3);
+    }
+
+    #[tokio::test]
+    async fn the_compaction_takes_one_turn_start_and_stops_at_a_second() {
+        let one = FakeScript {
+            calls: vec![turn_started("c1"), FakeStep::CompactResult(Ok(()))],
+            ..FakeScript::default()
+        };
+        let mut b = bench(one).await;
+        let mut meter = Meter::default();
+        assert_eq!(
+            meter.compaction(&mut b.driver, &mut b.events, "c").await,
+            Ok(Ok(()))
+        );
+        // A second compaction is over the cap: refused before the call.
+        assert!(
+            meter
+                .compaction(&mut b.driver, &mut b.events, "c2")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            b.control
+                .calls(&b.member)
+                .iter()
+                .filter(|call| matches!(call, FakeCall::Compact(_)))
+                .count(),
+            1
+        );
+
+        let two = FakeScript {
+            calls: vec![
+                turn_started("c1"),
+                turn_started("c2"),
+                FakeStep::CompactResult(Ok(())),
+            ],
+            ..FakeScript::default()
+        };
+        let mut b = bench(two).await;
+        let mut meter = Meter::default();
+        let error = meter
+            .compaction(&mut b.driver, &mut b.events, "c")
+            .await
+            .unwrap_err();
+        assert!(
+            error.contains("second turn started in the compaction"),
+            "{error}"
         );
     }
 }
@@ -1882,6 +2289,47 @@ mod fake_processes {
         // The started process exits; the process that it started connects
         // later. Its parent is gone, so it is not in the tree any more.
         assert_eq!(relation_of_connect(1, true), Relation::Other);
+    }
+
+    #[test]
+    fn an_ended_pid_in_the_list_gives_exit_code_1_and_the_owner_is_still_found() {
+        // Run 1 of S1 (30 December 2026): a descendant of Codex ended
+        // between the list of candidates and the search.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fake = Fake::start(&format!("connect:{port}:0:0"));
+        let (stream, peer) = accept(&listener);
+        let (client, server) = (v4(peer), v4(stream.local_addr().unwrap()));
+        let mut ended = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let ended_pid = ended.id();
+        ended.wait().unwrap();
+        let pids = [fake.identity.pid, ended_pid];
+        // The cause: `lsof` itself exits with 1 and prints the good row.
+        let raw = std::process::Command::new(owner::LSOF)
+            .args(["-nP", "-w", "-F", "pn", "-a", "-p"])
+            .arg(format!("{},{}", pids[0], pids[1]))
+            .arg(format!("-iTCP@127.0.0.1:{}", client.port()))
+            .env_clear()
+            .output()
+            .unwrap();
+        assert_eq!(raw.status.code(), Some(1));
+        assert_eq!(
+            owner::parse_lsof(&String::from_utf8_lossy(&raw.stdout), client, server),
+            vec![fake.identity.pid]
+        );
+        // The fix: the spike reads the row first.
+        assert_eq!(
+            owner::lsof_holders(client, server, Some(&pids)).unwrap(),
+            vec![fake.identity.pid]
+        );
+        let record = owner::look_up(client, server, &pids);
+        drop(stream);
+        assert_eq!(record.error, None);
+        assert_eq!(record.holders.len(), 1, "{record:?}");
+        assert_eq!(
+            relation(&record.holders[0], &fake.identity),
+            Relation::Leader
+        );
     }
 
     #[test]
