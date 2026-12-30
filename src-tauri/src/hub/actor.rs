@@ -3038,6 +3038,70 @@ mod tests {
         assert_eq!(room_counts(&h.sink.take()), [0]);
     }
 
+    /// Issue #500 (`docs/design-m3.md`, section 19.4; verify round of PR
+    /// #516, P2-A): a status that changes only the preset of the process
+    /// emits the room, with its new `full_auto_ending`. The room list
+    /// follows that payload. A status with the same process preset emits
+    /// no room.
+    #[tokio::test]
+    async fn a_change_of_the_process_preset_alone_emits_the_room() {
+        let h = Harness::new().await;
+        let room = h.room(&["impl"]).await;
+        let impl_id = h.id(&room, "impl").await;
+        // The own preset of the agent: Ask (the harness gives Full auto).
+        let row = h.store.member(&impl_id).await.unwrap().unwrap();
+        let mut settings = row.agent_settings();
+        settings.permission_preset = crate::model::PermissionPreset::Ask;
+        h.hub.edit_member(impl_id.clone(), settings).await.unwrap();
+        let idle_on = |preset| MemberStatus {
+            process_preset: Some(preset),
+            ..MemberStatus::new(MemberState::Idle)
+        };
+        h.hub
+            .set_member_status(impl_id.clone(), MemberStatus::new(MemberState::Idle))
+            .await
+            .unwrap();
+        h.sink.take();
+        let endings = |events: &[UiEvent]| -> Vec<bool> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    UiEvent::RoomChanged(summary) => Some(summary.full_auto_ending),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // The process still runs on Full auto: the room says so.
+        h.hub
+            .set_member_status(
+                impl_id.clone(),
+                idle_on(crate::model::PermissionPreset::FullAuto),
+            )
+            .await
+            .unwrap();
+        assert_eq!(endings(&h.sink.take()), [true]);
+        // The same status again: no room.
+        h.hub
+            .set_member_status(
+                impl_id.clone(),
+                idle_on(crate::model::PermissionPreset::FullAuto),
+            )
+            .await
+            .unwrap();
+        assert_eq!(endings(&h.sink.take()), Vec::<bool>::new());
+        // The apply: only the process preset changes, and the room ends
+        // the badge.
+        h.hub
+            .set_member_status(
+                impl_id.clone(),
+                idle_on(crate::model::PermissionPreset::Ask),
+            )
+            .await
+            .unwrap();
+        assert_eq!(endings(&h.sink.take()), [false]);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn shutdown_handles_the_queue_then_each_call_gives_stopped() {
         let mut h = Harness::new().await;

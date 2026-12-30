@@ -628,8 +628,13 @@ mod tests {
 
     /// A member on the open session `s0` whose claim `in-1` is open.
     fn claiming() -> Machine {
+        claiming_with(settings())
+    }
+
+    /// As [`claiming`], with `settings`.
+    fn claiming_with(settings: AgentSettings) -> Machine {
         let mut setup = MachineSetup::with_session(Some(SessionId::from("s0")));
-        setup.settings = settings();
+        setup.settings = settings;
         setup.capabilities.permission_requests = true;
         let mut m = Machine::with_setup(setup, counter());
         step(&mut m, Input::Begin);
@@ -693,6 +698,164 @@ mod tests {
         let mut new = settings();
         change(&mut new);
         new
+    }
+
+    // ---- The preset of the process (issue #500, section 19.4) ----
+
+    /// The process preset of each `SetStatus` of `effects`, in order.
+    fn process_presets(effects: &[Effect]) -> Vec<Option<PermissionPreset>> {
+        effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::SetStatus(status) => Some(status.process_preset),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn usage() -> Input {
+        Input::Driver(DriverEvent::Usage {
+            context_tokens: 10,
+            context_window: Some(100),
+            input: 1,
+            output: 1,
+        })
+    }
+
+    /// Verify round of PR #516, P2-A (N2): an Edit away from Full auto
+    /// during a turn. Each status until the apply reports the preset of
+    /// the process (Full auto), not the new preset of the row.
+    #[test]
+    fn a_status_during_a_turn_after_an_edit_reports_the_preset_of_the_process() {
+        let mut m = claiming_with(edited(|s| s.permission_preset = PermissionPreset::FullAuto));
+        step(&mut m, Input::Claimed(input(1), None));
+        step(&mut m, Input::Wake);
+        step(&mut m, Input::Claimed(input(2), Some(batch())));
+        step(&mut m, Input::Prompted(input(2), Ok(TurnId::from("t2"))));
+        step(
+            &mut m,
+            Input::Driver(DriverEvent::TurnStarted {
+                turn_id: TurnId::from("t2"),
+            }),
+        );
+        assert_eq!(m.state(), MemberState::Running);
+        assert_eq!(
+            process_presets(&step(&mut m, usage())),
+            [Some(PermissionPreset::FullAuto)]
+        );
+        // Off: the row has Edit in worktree, the process still Full auto.
+        step(
+            &mut m,
+            Input::Edited(edited(|s| {
+                s.permission_preset = PermissionPreset::EditWorktree
+            })),
+        );
+        assert_eq!(
+            process_presets(&step(&mut m, usage())),
+            [Some(PermissionPreset::FullAuto)]
+        );
+        // The turn ends; the apply is due. Still Full auto until it is done.
+        let effects = step(
+            &mut m,
+            Input::Driver(DriverEvent::TurnCompleted {
+                turn_id: TurnId::from("t2"),
+                stop: StopReason::Completed,
+                inputs: vec![input(2)],
+            }),
+        );
+        assert!(
+            process_presets(&effects)
+                .iter()
+                .all(|preset| *preset == Some(PermissionPreset::FullAuto)),
+            "{effects:?}"
+        );
+        assert_eq!(
+            process_presets(&step(&mut m, usage())),
+            [Some(PermissionPreset::FullAuto)]
+        );
+    }
+
+    /// Verify round of PR #516, P2-A (N1): a live change that the driver
+    /// confirms sends one status with the new preset of the process, with
+    /// no other input (an idle agent gets no next status for ever).
+    #[test]
+    fn a_confirmed_live_change_sends_a_status_with_the_new_process_preset() {
+        let mut m = claiming_with(edited(|s| s.permission_preset = PermissionPreset::FullAuto));
+        step(&mut m, Input::Claimed(input(1), None));
+        assert_eq!(m.state(), MemberState::Idle);
+        let new = edited(|s| s.permission_preset = PermissionPreset::EditWorktree);
+        assert_eq!(
+            main(step(&mut m, Input::Edited(new))),
+            vec![Effect::Apply {
+                model: None,
+                effort: None,
+                preset: Some(PermissionPreset::EditWorktree),
+            }]
+        );
+        // The call is pending: the process still has Full auto.
+        assert_eq!(
+            process_presets(&step(&mut m, usage())),
+            [Some(PermissionPreset::FullAuto)]
+        );
+        let effects = step(&mut m, Input::Applied(Ok(())));
+        assert_eq!(
+            process_presets(&effects),
+            [Some(PermissionPreset::EditWorktree)]
+        );
+        // A change of the model alone sends no status of the preset.
+        let effects = step(
+            &mut m,
+            Input::Edited(edited(|s| {
+                s.permission_preset = PermissionPreset::EditWorktree;
+                s.model = Some("model-b".to_owned());
+            })),
+        );
+        assert!(process_presets(&effects).is_empty(), "{effects:?}");
+        assert!(process_presets(&step(&mut m, Input::Applied(Ok(())))).is_empty());
+    }
+
+    /// Verify round of PR #516, P2-A: a change that needs a new process
+    /// reports the old preset until the reload, and the new preset from the
+    /// launch of the new process on.
+    #[test]
+    fn a_restart_type_change_reports_the_new_preset_from_the_launch() {
+        let mut m = claiming_with(edited(|s| s.permission_preset = PermissionPreset::FullAuto));
+        step(&mut m, Input::Claimed(input(1), None));
+        step(
+            &mut m,
+            Input::Edited(edited(|s| s.permission_preset = PermissionPreset::Ask)),
+        );
+        assert_eq!(
+            process_presets(&step(&mut m, usage())),
+            [Some(PermissionPreset::FullAuto)]
+        );
+        let effects = step(
+            &mut m,
+            Input::Applied(Err(DriverError::RestartNeeded("set_permission_preset"))),
+        );
+        assert_eq!(
+            main(effects.clone()),
+            vec![Effect::DropDriver, Effect::Resume(SessionId::from("s0"))]
+        );
+        // The status of the stop can still name the old process; the
+        // launch of the new process ends with its preset.
+        assert_eq!(
+            process_presets(&effects).last(),
+            Some(&Some(PermissionPreset::Ask)),
+            "{effects:?}"
+        );
+        step(&mut m, Input::Resumed(Ok(())));
+        let effects = step(&mut m, ready());
+        assert!(
+            process_presets(&effects)
+                .iter()
+                .all(|preset| *preset == Some(PermissionPreset::Ask)),
+            "{effects:?}"
+        );
+        assert_eq!(
+            process_presets(&step(&mut m, usage())),
+            [Some(PermissionPreset::Ask)]
+        );
     }
 
     // ---- Edit (section 10.1) ----

@@ -345,6 +345,28 @@ async fn process_preset_of(core: &Core, room: &RoomId, name: &str) -> Option<Per
         .process_preset
 }
 
+/// The member has a context report (a status after a `Usage`).
+async fn context_of(core: &Core, room: &RoomId, name: &str) -> bool {
+    get_room_with(core, room.clone())
+        .await
+        .unwrap()
+        .members
+        .into_iter()
+        .find(|member| member.name == name)
+        .unwrap_or_else(|| panic!("no member {name}"))
+        .context
+        .is_some()
+}
+
+/// `full_auto_ending` of the last `room://changed` of the room, as the room
+/// list of the UI has it.
+fn last_room_changed_ending(sink: &Sink, room: &RoomId) -> Option<bool> {
+    sink.events().iter().rev().find_map(|event| match event {
+        UiEvent::RoomChanged(summary) if summary.id == *room => Some(summary.full_auto_ending),
+        _ => None,
+    })
+}
+
 /// `RoomSummary.full_auto_ending` of the room in the list of rooms.
 async fn full_auto_ending(core: &Core, room: &RoomId) -> bool {
     list_rooms_with(core)
@@ -540,6 +562,60 @@ async fn on_gives_each_agent_full_auto_and_off_gives_back_its_own_preset() {
             (false, vec![codex.clone(), claude.clone()]),
         ]
     );
+    h.shut_down(&core).await;
+}
+
+/// Verify round of PR #516, P2-A: off while the live-change agent is idle,
+/// with no next message. The agent row, the room flag and the last
+/// `room://changed` all end "Full auto until this turn ends" after the
+/// apply. Nothing else must come for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn off_while_idle_ends_the_badge_with_no_next_message() {
+    let h = Harness::new();
+    let core = h.start().await;
+    let (room, ids) = h
+        .room(
+            &core,
+            vec![agent("codex", PermissionPreset::EditWorktree)],
+            true,
+        )
+        .await;
+    let codex = &ids["codex"];
+    assert_eq!(
+        process_preset_of(&core, &room, "codex").await,
+        Some(PermissionPreset::FullAuto)
+    );
+    let prompts = || {
+        h.fake
+            .calls(codex)
+            .iter()
+            .filter(|call| matches!(call, FakeCall::Prompt(_)))
+            .count()
+    };
+    let before = prompts();
+    set_room_full_auto_with(&core, room.clone(), false, true)
+        .await
+        .unwrap();
+    h.wait_applied(codex, PermissionPreset::EditWorktree).await;
+    eventually(
+        &h.sink,
+        "the row has the preset of the process",
+        async || {
+            process_preset_of(&core, &room, "codex").await == Some(PermissionPreset::EditWorktree)
+        },
+    )
+    .await;
+    eventually(
+        &h.sink,
+        "the last room://changed ends the badge",
+        async || last_room_changed_ending(&h.sink, &room) == Some(false),
+    )
+    .await;
+    assert!(!full_auto_ending(&core, &room).await);
+    // No prompt came after the switch: the apply alone ended the badge.
+    assert_eq!(prompts(), before);
+    let events = switch_events(&core, &room).await;
+    assert_eq!(events.last(), Some(&(false, vec![codex.clone()])));
     h.shut_down(&core).await;
 }
 
@@ -752,8 +828,17 @@ async fn a_room_made_with_the_switch_on_starts_each_agent_on_full_auto() {
 /// Full auto, and the list of rooms says "Full auto until the turns end".
 async fn a_running_turn_case(live: bool, turn_off: bool) {
     let name = if live { "codex" } else { "claude" };
+    // Verify round of PR #516, P2-A: the turn sends a status (a `Usage`)
+    // after the switch changed and before it ends.
     let hold = vec![FakeTurn::new(vec![
         FakeStep::Wait("hold".to_owned()),
+        FakeStep::Usage {
+            context_tokens: 10,
+            context_window: Some(100),
+            input: 1,
+            output: 1,
+        },
+        FakeStep::Wait("hold2".to_owned()),
         FakeStep::Text("done".to_owned()),
     ])];
     let h = Harness::with(vec![(name, live, hold)]);
@@ -786,7 +871,17 @@ async fn a_running_turn_case(live: bool, turn_off: bool) {
     assert_eq!(process_preset_of(&core, &room, name).await, Some(old));
     assert_eq!(full_auto_ending(&core, &room).await, turn_off);
 
+    // A status in the turn, after the change: it still names the process.
     h.fake.release("hold");
+    eventually(&h.sink, "the status of the usage is stored", async || {
+        context_of(&core, &room, name).await
+    })
+    .await;
+    assert_eq!(state_of(&core, &room, name).await, MemberState::Running);
+    assert_eq!(process_preset_of(&core, &room, name).await, Some(old));
+    assert_eq!(full_auto_ending(&core, &room).await, turn_off);
+
+    h.fake.release("hold2");
     wait_done(&h.sink, &core, &room, task, member).await;
     h.wait_in_force(member, live, 2, new).await;
     wait_state(&h.sink, &core, &room, name, MemberState::Idle).await;
