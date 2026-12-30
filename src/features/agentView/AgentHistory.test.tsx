@@ -222,12 +222,13 @@ describe("the full text", () => {
 
   // #540: the limit of this one test is 20 s, not 5 s. Its work is small: a
   // DOM of 25 elements, 13 ms in the file on macOS, of which 8.6 ms are its
-  // first click (the first click of this file: cold code of React and
-  // jsdom; the second click takes 0.9 ms). On the Windows runner of CI it
+  // first click (the second click takes 0.9 ms). Most of the first click was
+  // the first `toLocaleString` of the worker (`sizeText`): `testSetup.ts`
+  // now starts it before the tests. On the Windows runner of CI the test
   // took 472 to 720 ms in five runs that passed, 3.1 s in one, and 6.4 s in
   // the run that failed, while each other test of this file stayed below
-  // 300 ms. The cause on Windows is not known (it cannot run here). A slow
-  // runner must not fail a correct test.
+  // 300 ms. That start is the probable cause on Windows, not a proven one,
+  // so the limit stays until a CI run on Windows shows the new time.
   test("a very long block starts open, and Collapse and Expand hide and show it", {
     timeout: 20_000,
   }, async () => {
@@ -410,6 +411,18 @@ describe("the live follow", () => {
       }),
     );
     expect(live()?.textContent).toBe("impl is writingone two three");
+  });
+
+  test("#515: a lost start of a thinking summary shows the words with no text yet", async () => {
+    const { core } = await open([running([call(0)])]);
+    await settle(() =>
+      core.emit({
+        name: "member://activity",
+        payload: activity(MEMBER_ID, "thinking", { turnId: "t1", text: null, lost: 1 }),
+      }),
+    );
+    const live = box().querySelector(".agent-thinking-live");
+    expect(live?.textContent).toContain(TEXTS.liveGap);
   });
 
   test("a text activity with 50 turns loaded parses no row again", async () => {

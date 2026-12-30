@@ -563,10 +563,11 @@ describe("#515: lost activities", () => {
     expect(gaps(state)).toEqual([{ text: "b c", gap: false, sealed: false }]);
   });
 
-  test("a lost start of a part of the other kind seals the open tail", () => {
+  test("a lost start of a part of the other kind seals the open tail, which can miss its end", () => {
     const state = run([text("t2", "a"), lost("thinking", 1)], running());
+    // The lost activities can hold the end of "a": both tails have the words.
     expect(state.liveTails.map((tail) => [tail.kind, tail.gap, tail.sealedAt !== null])).toEqual([
-      ["text", false, true],
+      ["text", true, true],
       ["thinking", true, false],
     ]);
   });
@@ -603,5 +604,15 @@ describe("#515: lost activities", () => {
   test("a loss in an ended turn or in a stored part changes nothing", () => {
     const ended = loaded([turn("t2", { events: [textRow(0, "a")] })]);
     expect(run([lost("text")], ended).liveTails).toEqual([]);
+    // A read gave the row of the open part: its late activities are dropped.
+    let stored = run([text("t2", "a")], running());
+    stored = reduceHistory(stored, {
+      type: "turn",
+      turn: turn("t2", { endedAt: null, state: "running", events: [textRow(0, "a")] }),
+      seq: stored.activitySeq,
+    });
+    expect(stored.storedPart).toEqual({ turnId: "t2", kind: "text" });
+    expect(stored.liveTails).toEqual([]);
+    expect(run([lost("text")], stored).liveTails).toEqual([]);
   });
 });

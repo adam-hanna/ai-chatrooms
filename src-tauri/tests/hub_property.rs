@@ -671,7 +671,7 @@ fn launch(
     store: &Store,
     rec: &Arc<Recorder>,
     room_state: Option<(RoomId, RoomState)>,
-    clock: Option<Arc<ManualClock>>,
+    clock: Arc<ManualClock>,
 ) -> impl Future<Output = (HubHandle, JoinHandle<()>, RecoveryReport)> {
     let store = store.clone();
     let rec = Arc::clone(rec);
@@ -684,10 +684,7 @@ fn launch(
         *lock(&rec.store) = Some(store.clone());
         let link: Arc<dyn SupervisorLink> = Arc::clone(&rec) as Arc<dyn SupervisorLink>;
         let events: Arc<dyn EventSink> = Arc::clone(&rec) as Arc<dyn EventSink>;
-        let clock: Arc<dyn WallClock> = match clock {
-            Some(clock) => clock,
-            None => Arc::new(SystemClock),
-        };
+        let clock: Arc<dyn WallClock> = clock;
         let (hub, task) = spawn_hub_with(writer, store, link, events, HubOptions { clock });
         (hub, task, report)
     }
@@ -700,20 +697,17 @@ struct Harness {
     hub: HubHandle,
     task: Option<JoinHandle<()>>,
     rec: Arc<Recorder>,
-    /// The wall clock of the hub and of the store: `None` for the system
-    /// clock.
-    clock: Option<Arc<ManualClock>>,
+    /// The wall clock of the hub and of the store. Only the test moves it
+    /// (#546): no test of this file runs the hub on the system clock.
+    clock: Arc<ManualClock>,
 }
 
 /// Opens the store with the clock of the hub: one time source for the rows
 /// and the guardrails (issue #262).
-async fn open_store(path: &Path, clock: Option<&Arc<ManualClock>>) -> Store {
-    match clock {
-        Some(clock) => Store::open_with_clock(path, Arc::clone(clock) as Arc<dyn WallClock>)
-            .await
-            .unwrap(),
-        None => Store::open(path).await.unwrap(),
-    }
+async fn open_store(path: &Path, clock: &Arc<ManualClock>) -> Store {
+    Store::open_with_clock(path, Arc::clone(clock) as Arc<dyn WallClock>)
+        .await
+        .unwrap()
 }
 
 /// A connection of the test to the database file, for the reads of the
@@ -733,17 +727,16 @@ impl Harness {
     /// the gate (300 s), and the hub then set an item to `needs_human`, which
     /// the M1 model does not know. Now only the test moves the time.
     async fn open() -> Self {
-        let clock = Arc::new(ManualClock::new(SystemClock.now()));
-        Self::open_with(Some(clock)).await
+        Self::open_with(Arc::new(ManualClock::new(SystemClock.now()))).await
     }
 
-    async fn open_with(clock: Option<Arc<ManualClock>>) -> Self {
+    async fn open_with(clock: Arc<ManualClock>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(DATABASE_FILE);
         std::fs::write(&path, template().await).unwrap();
-        let store = open_store(&path, clock.as_ref()).await;
+        let store = open_store(&path, &clock).await;
         let rec = Arc::new(Recorder::default());
-        let (hub, task, report) = launch(&store, &rec, None, clock.clone()).await;
+        let (hub, task, report) = launch(&store, &rec, None, Arc::clone(&clock)).await;
         assert_eq!(report, RecoveryReport::default());
         Self {
             dir,
@@ -892,12 +885,9 @@ impl Harness {
             settings,
             moderator: None,
         };
-        let store = open_store(&self.path, self.clock.as_ref()).await;
+        let store = open_store(&self.path, &self.clock).await;
         let mut writer = store.take_hub_writer().unwrap();
-        let now = self
-            .clock
-            .as_ref()
-            .map_or_else(|| SystemClock.now(), |clock| clock.now());
+        let now = self.clock.now();
         let room = common::earlier::earlier_room(&mut writer, spec, now)
             .await
             .id;
@@ -951,8 +941,9 @@ impl Harness {
     async fn restart(&mut self, room_state: Option<(RoomId, RoomState)>) -> RecoveryReport {
         *lock(&self.rec.store) = None;
         drop(self.store.take());
-        let store = open_store(&self.path, self.clock.as_ref()).await;
-        let (hub, task, report) = launch(&store, &self.rec, room_state, self.clock.clone()).await;
+        let store = open_store(&self.path, &self.clock).await;
+        let (hub, task, report) =
+            launch(&store, &self.rec, room_state, Arc::clone(&self.clock)).await;
         self.store = Some(store);
         self.hub = hub;
         self.task = Some(task);
@@ -6523,7 +6514,7 @@ impl Runner2 {
     async fn start(case: &Case2) -> Self {
         let start = SystemClock.now();
         let clock = Arc::new(ManualClock::new(start));
-        let h = Harness::open_with(Some(Arc::clone(&clock))).await;
+        let h = Harness::open_with(Arc::clone(&clock)).await;
         h.rec.any_wake.store(true, Ordering::Relaxed);
         let mut names: Vec<String> = (0..case.agents).map(|index| format!("a{index}")).collect();
         let settings = settings_of(case.settings);
@@ -10505,7 +10496,7 @@ impl Runner2 {
         self.step = "start: the earlier messages".to_owned();
         let moderator = self.model.gate.moderator;
         let senders = self.model.human_at - usize::from(moderator.is_some());
-        let store = open_store(&self.h.path, Some(&self.clock)).await;
+        let store = open_store(&self.h.path, &self.clock).await;
         let mut writer = store.take_hub_writer().unwrap();
         for row in earlier {
             let body = self.body("e");

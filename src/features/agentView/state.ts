@@ -42,8 +42,9 @@
 // - #515: an activity with `lost` stands for activities that the core dropped
 //   (a full lane). It has the kind and the turn of the last one, and no text.
 //   The tail where the text is missing gets `gap`, so that the view says it in
-//   words: the open tail of its kind, else a new empty tail of its kind; for
-//   another kind, the last tail of the turn. The controller asks for the open
+//   words: the open tail of its kind, else a new empty tail of its kind (and
+//   the open tail of the other kind that this seals); for another kind, the
+//   last tail of the turn. The controller asks for the open
 //   part again, and the `whole` activity takes the place of the tail and of
 //   its gap. A tail that a read clears takes its gap with it.
 //
@@ -599,8 +600,14 @@ function markGap(state: HistoryState, event: ActivityEvent): HistoryState {
     if (open === undefined || open.sealedAt !== null || open.kind !== kind) {
       if (state.storedPart?.turnId === turnId && state.storedPart.kind === kind) return state;
       // The start of a part was lost: the part shows with its words.
-      const activitySeq = open?.sealedAt === null ? state.activitySeq + 1 : state.activitySeq;
+      const closes = open?.sealedAt === null;
+      const activitySeq = closes ? state.activitySeq + 1 : state.activitySeq;
       const sealed = [...sealTails(tails, turnId, activitySeq)];
+      // The lost activities can hold the end of the part that this seals.
+      const last = sealed.at(-1);
+      if (closes && sealed.length === tails.length && last !== undefined) {
+        sealed[sealed.length - 1] = { ...last, gap: true };
+      }
       const fresh: LiveTail = { turnId, kind, text: "", sealedAt: null, skipped: 0, gap: true };
       return { ...state, activitySeq, storedPart: null, liveTails: [...sealed, fresh] };
     }
