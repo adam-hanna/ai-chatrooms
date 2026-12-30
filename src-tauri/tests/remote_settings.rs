@@ -1357,60 +1357,159 @@ async fn turn_off_during_the_write_of_a_new_phone_keeps_the_file_whole() {
 // ---------------------------------------------------------------------------
 // "Turn on" and the later write of "Turn off" (P3-1, P3-2 and P3-4)
 
-/// A "Turn on" that comes after a "Turn off" but before the later write of
-/// that "Turn off": the later write does nothing, also when the endpoint of
-/// the "Turn on" fails. The next start tries again.
+/// The order "Turn on", "Turn off", "Turn on", "Turn off", with held
+/// writes, so that the second "Turn on" still waits for the lock at the
+/// second "Turn off". A "Turn off" wins over each "Turn on" that was called
+/// before it: both "Turn on" answer `conflict`, the second asks no
+/// question, and the end is off, with the mark, now and at the next start.
+/// The same for each answer that the question would get.
 #[tokio::test]
-async fn the_later_write_of_turn_off_keeps_a_later_turn_on() {
-    for bad_relay in [false, true] {
+async fn turn_on_turn_off_turn_on_turn_off_ends_off() {
+    for answer in [Answer::Allow, Answer::DoNotAllow] {
         let rig = Rig::new();
         rig.turned_on().await;
         let service = rig.start().await;
         service.change(RemoteAccessChange::TurnOff).await.unwrap();
-        if bad_relay {
-            let mut settings = rig.settings();
-            settings.own_relay = Some("not a url".to_owned());
-            rig.write_signed(&settings);
-        }
-        rig.held.hold_reads();
+        rig.held.hold_writes();
         let first = {
             let service = Arc::clone(&service);
             tokio::spawn(async move { service.change(RemoteAccessChange::TurnOn).await })
         };
         rig.held.until_waiting().await;
+        // The answer that a question of the second "Turn on" would get.
+        rig.os.answer_turn_on(answer);
+        tokio::time::timeout(AT_ONCE, service.change(RemoteAccessChange::TurnOff))
+            .await
+            .expect("the first Turn off waited")
+            .unwrap();
         let second = {
             let service = Arc::clone(&service);
             tokio::spawn(async move { service.change(RemoteAccessChange::TurnOn).await })
         };
-        // The second "Turn on" waits for the lock before the "Turn off".
+        // The second "Turn on" waits for the lock.
         tokio::time::sleep(Duration::from_millis(200)).await;
         tokio::time::timeout(AT_ONCE, service.change(RemoteAccessChange::TurnOff))
             .await
-            .expect("Turn off waited")
+            .expect("the second Turn off waited")
             .unwrap();
         release_and_settle(&rig, &service).await;
-        assert_eq!(
-            first.await.unwrap().unwrap_err().kind,
-            ai_chatrooms::error::ErrorKind::Conflict
-        );
-        second.await.unwrap().unwrap();
+        for (name, on) in [("first", first), ("second", second)] {
+            let error = on.await.unwrap().unwrap_err();
+            assert_eq!(
+                error.kind,
+                ai_chatrooms::error::ErrorKind::Conflict,
+                "{name} {answer:?}"
+            );
+        }
+        let questions = rig
+            .os
+            .calls()
+            .iter()
+            .filter(|call| **call == OsCall::AskTurnOn)
+            .count();
+        // One question for the start of the rig, one for the first "Turn on".
+        assert_eq!(questions, 2, "{answer:?}");
         assert!(service.idle(WAIT).await);
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert!(rig.settings().on, "bad relay {bad_relay}");
-        assert!(!file::off_marked(rig.dir.path()));
-        let expected = if bad_relay {
-            RemoteState::Failed {
-                reason: Reason::NoRelay,
-            }
-        } else {
-            RemoteState::On
-        };
-        assert_eq!(service.state(), expected);
-        service.stop().await;
-        let service = rig.start().await;
-        assert_eq!(service.state(), expected, "the next start");
-        service.stop().await;
+        wait_until(|| !rig.settings().on).await;
+        off_now_and_at_the_next_start(&rig, &service).await;
     }
+}
+
+/// "Turn off" while a "Turn on" binds an endpoint that then fails: the
+/// state stays `off`, not `failed`.
+#[tokio::test]
+async fn a_bind_that_fails_after_turn_off_leaves_the_state_off() {
+    let rig = Rig::new();
+    rig.turned_on().await;
+    let fail = Arc::new(AtomicBool::new(false));
+    let failing = Arc::clone(&fail);
+    let net = NetConfig::custom(Arc::new(move |_| {
+        if failing.load(Ordering::SeqCst) {
+            // A documentation address that no interface has: the bind fails
+            // before any packet goes out.
+            if let Ok(builder) = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+                .clear_address_lookup()
+                .relay_mode(iroh::RelayMode::Disabled)
+                .clear_ip_transports()
+                .bind_addr((std::net::Ipv4Addr::new(192, 0, 2, 1), 0))
+            {
+                return builder;
+            }
+        }
+        loopback_builder()
+    }));
+    let settings = settings_with(rig.dir.path(), rig.held.clone()).await;
+    let service = RemoteService::start_with(
+        Parts {
+            events: Arc::new(RecordingSink::new()),
+            net,
+            limits: Limits::default(),
+            app_version: APP.to_owned(),
+            computer_name: "Desk".to_owned(),
+            os: Some(rig.os.clone()),
+        },
+        settings,
+    );
+    assert_eq!(service.settled(WAIT).await, RemoteState::On);
+    service.change(RemoteAccessChange::TurnOff).await.unwrap();
+    fail.swap(true, Ordering::SeqCst);
+    let hold = service.hold_bind().unwrap();
+    let on = {
+        let service = Arc::clone(&service);
+        tokio::spawn(async move { service.change(RemoteAccessChange::TurnOn).await })
+    };
+    wait_until(|| service.binds_waiting() > 0).await;
+    tokio::time::timeout(AT_ONCE, service.change(RemoteAccessChange::TurnOff))
+        .await
+        .expect("Turn off waited for the bind")
+        .unwrap();
+    drop(hold);
+    let error = tokio::time::timeout(WAIT, on)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind, ai_chatrooms::error::ErrorKind::Conflict);
+    assert!(service.idle(WAIT).await);
+    assert_eq!(service.state(), RemoteState::Off);
+    assert!(!service.has_endpoint());
+    assert!(file::off_marked(rig.dir.path()));
+    service.stop().await;
+}
+
+/// A caller that drops its call of `change` during the write (a time limit
+/// drops the future): the change still runs to its end. The file, the
+/// store and the page agree, and the next write gets a new counter.
+#[tokio::test]
+async fn a_change_whose_caller_stops_waiting_still_ends() {
+    let rig = Rig::new();
+    rig.turned_on().await;
+    let service = rig.start().await;
+    let before = rig.settings().counter;
+    rig.held.hold_writes();
+    let dropped = tokio::time::timeout(
+        Duration::from_millis(300),
+        service.change(RemoteAccessChange::StayAwake {
+            value: StayAwake::Never,
+        }),
+    )
+    .await;
+    assert!(dropped.is_err(), "the change did not wait");
+    release_and_settle(&rig, &service).await;
+    let cut = rig.settings();
+    assert_eq!(cut.counter, before + 1);
+    assert_eq!(cut.stay_awake, StayAwake::Never);
+    assert_eq!(rig.counter_in_store(), cut.counter);
+    assert_eq!(service.view().stay_awake, StayAwake::Never);
+    service
+        .change(RemoteAccessChange::StayAwake {
+            value: StayAwake::WhileRemoteAccessIsOn,
+        })
+        .await
+        .unwrap();
+    assert_eq!(rig.settings().counter, before + 2);
+    assert_eq!(rig.counter_in_store(), before + 2);
+    service.stop().await;
 }
 
 /// After a "Turn off" with a file that was not checked, "Turn on" does not

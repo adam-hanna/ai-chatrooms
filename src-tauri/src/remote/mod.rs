@@ -86,6 +86,11 @@ pub const SETTINGS_LIMIT: Duration = Duration::from_secs(2);
 /// 7.2). When the list is full, a new ID is refused: fail closed.
 pub const REQUEST_IDS_MAX: usize = 4096;
 
+/// The most time that a bind waits for the hold of a test
+/// ([`RemoteService::hold_bind`]), as the other holds of the tests.
+#[cfg(any(test, feature = "test-support"))]
+pub const BIND_HOLD_LIMIT: Duration = Duration::from_secs(20);
+
 /// The name of the computer when the OS gives none.
 pub const NAMELESS_COMPUTER: &str = "Computer";
 
@@ -544,12 +549,15 @@ impl RemoteService {
         &self,
         change: RemoteAccessChange,
     ) -> Result<RemoteAccessView, CommandError> {
+        // The count of "Turn off" at the call, before any wait for the lock:
+        // a "Turn off" after this call wins over this "Turn on" (section 9.4).
+        let offs_at_call = self.inner.lock().offs;
         // A task of its own: a caller that drops this future does not cut
         // the change in the middle of a write (section 9.4).
         self.inner
             .whole(move |inner| async move {
                 match change {
-                    RemoteAccessChange::TurnOn => inner.turn_on().await?,
+                    RemoteAccessChange::TurnOn => inner.turn_on(offs_at_call).await?,
                     RemoteAccessChange::TurnOff => inner.turn_off(OffBy::User).await?,
                     RemoteAccessChange::StartAtLogin { on } => {
                         inner.set_start_at_login(on).await?;
@@ -1164,19 +1172,28 @@ impl Service {
         Ok(())
     }
 
-    /// "Turn on" (section 9.1). It holds `op`, but a "Turn off" does not
-    /// wait for it: each step after a wait (the question, the key store,
-    /// the write) checks [`State::offs`], and a "Turn off" in the meantime
-    /// wins. Then the answer is `conflict`, and remote access stays off.
-    async fn turn_on(self: &Arc<Self>) -> Result<(), CommandError> {
+    /// "Turn on" (section 9.1). `offs` is the count of "Turn off" at the
+    /// call. It holds `op`, but a "Turn off" does not wait for it: each step
+    /// after a wait (the lock, the question, the key store, the write, the
+    /// bind) checks [`State::offs`], and a "Turn off" after the call wins.
+    /// Then the answer is `conflict`, and remote access stays off.
+    async fn turn_on(self: &Arc<Self>, offs: u64) -> Result<(), CommandError> {
         let _op = self.op.lock().await;
-        let offs = {
+        self.turn_on_locked(offs).await
+    }
+
+    /// [`Service::turn_on`] for a caller that holds `op`.
+    async fn turn_on_locked(self: &Arc<Self>, offs: u64) -> Result<(), CommandError> {
+        {
             let st = self.lock();
+            if st.offs != offs {
+                // A "Turn off" came while this call waited for the lock.
+                return Err(turned_off_meanwhile());
+            }
             if matches!(st.remote, RemoteState::On | RemoteState::Starting) {
                 return Ok(());
             }
-            st.offs
-        };
+        }
         self.dir_and_store()?;
         if self.ask(|os| os.ask_turn_on()).await != Answer::Allow {
             tracing::info!("the user did not allow remote access");
@@ -1310,17 +1327,13 @@ impl Service {
             (st.device.clone(), st.settings.own_relay.clone())
         };
         let Some(device) = device else {
-            self.set_remote(RemoteState::Failed {
-                reason: Reason::KeyUnreadable,
-            });
+            self.fail_unless_off(Reason::KeyUnreadable);
             return false;
         };
         let own_relay = match own_relay.as_deref().map(str::parse::<RelayUrl>) {
             Some(Ok(url)) => Some(url),
             Some(Err(_)) => {
-                self.set_remote(RemoteState::Failed {
-                    reason: Reason::NoRelay,
-                });
+                self.fail_unless_off(Reason::NoRelay);
                 return false;
             }
             None => None,
@@ -1329,16 +1342,15 @@ impl Service {
         #[cfg(any(test, feature = "test-support"))]
         {
             let _ = self.binds_waiting.fetch_add(1, Ordering::SeqCst);
-            drop(self.bind_hold.lock().await);
+            // Bounded as the other holds of the tests.
+            let _ = tokio::time::timeout(BIND_HOLD_LIMIT, self.bind_hold.lock()).await;
             let _ = self.binds_waiting.fetch_sub(1, Ordering::SeqCst);
         }
         let endpoint = match endpoint::bind(&self.net, own_relay.as_ref(), key).await {
             Ok(endpoint) => endpoint,
             Err(error) => {
                 tracing::warn!(%error, "the endpoint of remote access did not start");
-                self.set_remote(RemoteState::Failed {
-                    reason: Reason::EndpointFailed,
-                });
+                self.fail_unless_off(Reason::EndpointFailed);
                 return false;
             }
         };
@@ -1376,6 +1388,21 @@ impl Service {
         tracing::info!("remote access is on");
         self.emit();
         true
+    }
+
+    /// Sets `failed { reason }` for an endpoint that did not start, only
+    /// while the state is still `starting` or `on`: after a "Turn off", a
+    /// "Reset" or a stop during the bind, the state stays `off`.
+    fn fail_unless_off(&self, reason: Reason) {
+        {
+            let mut st = self.lock();
+            let wanted = matches!(st.remote, RemoteState::Starting | RemoteState::On);
+            if self.stopped.load(Ordering::SeqCst) || !wanted {
+                return;
+            }
+            st.remote = RemoteState::Failed { reason };
+        }
+        self.emit();
     }
 
     /// Takes the endpoint and each phone connection, and closes them with
@@ -1918,6 +1945,11 @@ impl Service {
         if self.write(next).await.is_err() {
             return Err(Reason::EndpointFailed);
         }
+        // Here, and not in the pairing session: a "Turn off" can end that
+        // session while this write runs, and the entry still needs a record.
+        tracing::info!(
+            "a new phone went into the list of paired phones; it stays not confirmed until its first connection"
+        );
         self.schedule_sweep(key, self.limits.unconfirmed_life);
         self.emit();
         Ok(())
@@ -2197,7 +2229,15 @@ impl Service {
         self.touch_seen(&bytes);
         // The handshake proved the device key: the entry is confirmed before
         // the Welcome (section 8.3).
-        self.confirm(&bytes).await;
+        if !self.confirm(&bytes).await {
+            // The entry did not get its mark "confirmed": no Welcome, and the
+            // phone tries again later.
+            tracing::warn!("the first connection of a phone was not recorded; it gets no Welcome");
+            close(&connection, CloseCode::Stopping, b"");
+            self.end_session(&bytes, id);
+            drop(slot);
+            return;
+        }
         self.emit();
         let welcome = FromComputer::Welcome {
             protocol: in_use,
@@ -2240,7 +2280,9 @@ impl Service {
 
     /// Marks the phone confirmed at its first connection (section 8.3), with
     /// the notification and the log line of section 9.7.
-    async fn confirm(self: &Arc<Self>, key: &[u8; 32]) {
+    /// `false` when the task of the write gave no result (a panic): the
+    /// phone then gets no `Welcome`.
+    async fn confirm(self: &Arc<Self>, key: &[u8; 32]) -> bool {
         let hex = aichatrooms_remote::hex::encode(key);
         let unconfirmed = |st: &State| {
             st.settings
@@ -2251,14 +2293,14 @@ impl Service {
         // A confirmed phone does not wait for `op` (a panel of another
         // change can hold it) before its Welcome.
         if !unconfirmed(&self.lock()) {
-            return;
+            return true;
         }
         // A task of its own: "Turn off" can close this session while the
         // confirm writes ([`Service::whole`]).
         let key = *key;
-        let _ = self
-            .whole(move |inner| async move { inner.confirm_now(&key).await })
-            .await;
+        self.whole(move |inner| async move { inner.confirm_now(&key).await })
+            .await
+            .is_some()
     }
 
     /// The write of [`Service::confirm`], in its own task.
@@ -2494,6 +2536,58 @@ mod tests {
         }
     }
 
+    /// A "Turn on" that is called after a "Turn off" but gets the lock
+    /// before the later write of that "Turn off" (two callers at the same
+    /// time): the later write does nothing, also when the endpoint of the
+    /// "Turn on" fails. The file stays on, and the next start tries again.
+    #[tokio::test]
+    async fn the_later_write_of_turn_off_keeps_a_turn_on_that_came_after_it() {
+        for bad_relay in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = Arc::new(MemoryStore::new());
+            let mut parts = parts(Arc::new(RecordingSink::new()));
+            parts.os = Some(Arc::new(notices::ScriptedOs::new()));
+            let service =
+                RemoteService::start_with(parts, settings_with(dir.path(), store.clone()).await);
+            service.change(RemoteAccessChange::TurnOn).await.unwrap();
+            assert_eq!(service.state(), RemoteState::On);
+            let inner = Arc::clone(&service.inner);
+            // Another change holds the lock: the write of the "Turn off"
+            // waits for it in a task.
+            let held = inner.op.lock().await;
+            service.change(RemoteAccessChange::TurnOff).await.unwrap();
+            assert!(settings::off_marked(dir.path()));
+            // The "Turn on" of the other caller, called after the "Turn
+            // off", gets the lock first.
+            let offs = inner.lock().offs;
+            if bad_relay {
+                // A relay that does not parse, in the file that the "Turn
+                // on" checks.
+                let mut next = inner.lock().settings.clone();
+                next.own_relay = Some("not a url".to_owned());
+                inner.write(next).await.unwrap();
+            }
+            inner.turn_on_locked(offs).await.unwrap();
+            let expected = if bad_relay {
+                RemoteState::Failed {
+                    reason: Reason::NoRelay,
+                }
+            } else {
+                RemoteState::On
+            };
+            assert_eq!(service.state(), expected);
+            drop(held);
+            assert!(service.idle(Duration::from_secs(10)).await);
+            let Raw::File(raw) = settings::read_raw(dir.path()) else {
+                panic!("a file");
+            };
+            assert!(raw.claimed.unwrap().on, "bad relay {bad_relay}");
+            assert!(!settings::off_marked(dir.path()));
+            assert_eq!(service.state(), expected);
+            service.stop().await;
+        }
+    }
+
     #[tokio::test]
     async fn a_stop_takes_the_service_and_closes_the_place_for_each_clone() {
         let access = RemoteAccess::default();
@@ -2545,6 +2639,7 @@ mod tests {
         assert_eq!(STOP_LIMIT, Duration::from_millis(500));
         assert_eq!(SETTINGS_LIMIT, Duration::from_secs(2));
         assert_eq!(REQUEST_IDS_MAX, 4096);
+        assert_eq!(BIND_HOLD_LIMIT, Duration::from_secs(20));
     }
 
     #[test]
