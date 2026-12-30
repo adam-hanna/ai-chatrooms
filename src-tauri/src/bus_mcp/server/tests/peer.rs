@@ -55,6 +55,8 @@ struct FakeLookup {
     /// the reads of each process (the parent is never in the tree of a
     /// member of a test).
     wide: AtomicUsize,
+    /// The candidates of each call.
+    seen: StdMutex<Vec<Vec<ProcessIdentity>>>,
     held: StdMutex<bool>,
     wake: Condvar,
 }
@@ -67,6 +69,7 @@ impl FakeLookup {
             delay: StdMutex::new(Duration::ZERO),
             calls: AtomicUsize::new(0),
             wide: AtomicUsize::new(0),
+            seen: StdMutex::new(Vec::new()),
             held: StdMutex::new(false),
             wake: Condvar::new(),
         })
@@ -82,6 +85,18 @@ impl FakeLookup {
 
     fn wide(&self) -> usize {
         self.wide.load(Ordering::SeqCst)
+    }
+
+    /// The calls that got `identity` as a candidate, but not the parent of
+    /// the test process: with `identity` in the tree of the member and no
+    /// candidate of the first lookup, the lookups of the tree.
+    fn calls_with(&self, identity: ProcessIdentity) -> usize {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|candidates| candidates.contains(&identity) && !candidates.contains(&parent()))
+            .count()
     }
 
     /// Holds each call until the returned guard is dropped: also when an
@@ -118,6 +133,7 @@ impl PeerLookup for FakeLookup {
         if candidates.contains(&parent()) {
             self.wide.fetch_add(1, Ordering::SeqCst);
         }
+        self.seen.lock().unwrap().push(candidates.to_vec());
         let mut held = self.held.lock().unwrap();
         while *held {
             held = self.wake.wait(held).unwrap();
@@ -1081,6 +1097,14 @@ async fn many_refusals_give_one_report_and_one_wide_lookup_for_each_phase() {
     // At most one more lookup for each request than the lookup of the
     // candidates: the read of each process or the lookup of the tree.
     assert!(rig.lookup.calls() <= 2 * requests, "{}", rig.lookup.calls());
+    // The lookup of the tree runs for each later refusal with no candidate
+    // of the class "other" (19 in each phase), and for the first one of a
+    // process of the tree; after the report "in the tree" of the phase it
+    // does not run again (review round 3 of PR #597, P3-3): not for the 19
+    // later requests of that process, and not for the 20 with no owner.
+    if let Some(tree) = &tree {
+        assert_eq!(rig.lookup.calls_with(tree.children[0]), 2 * COUNT);
+    }
     assert_eq!(rig.drain(), expected);
     let text = logs.text();
     assert_eq!(
@@ -1216,6 +1240,92 @@ async fn an_other_report_does_not_hide_the_cause_of_a_failed_start() {
         message.ends_with(crate::bus_mcp::PEER_REFUSED_CAUSE),
         "{message}"
     );
+}
+
+/// Review round 3 of PR #597, P3-1: when the record is bound to a learned
+/// child, a later refusal of the leader (no candidate then) still gets the
+/// class "in the tree", its report and the mark, also after a report of the
+/// class "other".
+#[tokio::test]
+async fn the_leader_of_a_learned_child_stays_in_the_tree() {
+    if !has_unix_tools() {
+        return;
+    }
+    let tree = Tree::launcher(1);
+    let process = PeerProcess::new(tree.leader);
+    let mut rig = Rig::new(PEER_LIMITS, Owner::Is(tree.children[0])).await;
+    let url = rig.bound(&process);
+    assert_eq!(call(&rig.bus, &url).await, 200);
+    assert_eq!(process.state(), PeerState::Bound(tree.children[0]));
+    // The test process is the parent of the leader: outside the tree.
+    rig.lookup.set(Owner::Is(me()));
+    assert_eq!(call(&rig.bus, &url).await, 404);
+    assert!(!url.peer().refused());
+    rig.lookup.set(Owner::Is(tree.leader));
+    assert_eq!(call(&rig.bus, &url).await, 404);
+    assert_eq!(
+        rig.drain(),
+        [
+            refused(
+                &rig.fixture,
+                PeerRefusal::OtherProcess,
+                RefusedOwner::Other,
+                true
+            ),
+            refused(
+                &rig.fixture,
+                PeerRefusal::OtherProcess,
+                RefusedOwner::InTree,
+                true
+            ),
+        ]
+    );
+    assert!(url.peer().refused());
+}
+
+/// Review round 3 of PR #597, P3-2 (design 7.5): a lookup error in the tree
+/// of the member gives the class "unknown", its report and the mark.
+#[tokio::test]
+async fn a_lookup_error_in_the_tree_gives_the_class_unknown() {
+    if !has_unix_tools() {
+        return;
+    }
+    // A tree below the test process: the `sh` and its `cat`.
+    let _tree = Tree::launcher(1);
+    let process = PeerProcess::own_process();
+    process.seal();
+    let mut rig = Rig::new(PEER_LIMITS, Owner::Is(parent())).await;
+    let url = rig.bound(&process);
+    assert_eq!(call(&rig.bus, &url).await, 404);
+    assert!(!url.peer().refused());
+    // No owner among the candidates, then an error of the lookup of the
+    // tree.
+    rig.lookup
+        .queue
+        .lock()
+        .unwrap()
+        .extend([Owner::Nobody, Owner::Fails]);
+    let before = rig.lookup.calls();
+    assert_eq!(call(&rig.bus, &url).await, 404);
+    assert_eq!(rig.lookup.calls(), before + 2);
+    assert_eq!(
+        rig.drain(),
+        [
+            refused(
+                &rig.fixture,
+                PeerRefusal::OtherProcess,
+                RefusedOwner::Other,
+                false
+            ),
+            refused(
+                &rig.fixture,
+                PeerRefusal::OtherProcess,
+                RefusedOwner::Unknown,
+                false
+            ),
+        ]
+    );
+    assert!(url.peer().refused());
 }
 
 /// Review of PR #597, P3-1: a lookup that passed its limit changes nothing

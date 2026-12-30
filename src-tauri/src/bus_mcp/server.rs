@@ -453,6 +453,22 @@ impl BusCore {
         true
     }
 
+    /// #431: `true` when `key` was claimed for `slot` with `process` in the
+    /// phase `after_seal`. A read only: it claims nothing.
+    fn has_report(
+        &self,
+        slot: &Arc<BusPeer>,
+        process: Option<&Arc<PeerProcess>>,
+        after_seal: bool,
+        key: ReportKey,
+    ) -> bool {
+        self.reported
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|known| known.is(slot, process, after_seal, key))
+    }
+
     /// #431: gives `event` to the supervisor with `try_send`: the bus never
     /// waits for the supervisor. A full or closed channel drops it.
     fn send_event(&self, event: BusEvent) {
@@ -1566,12 +1582,29 @@ async fn check_peer(check: PeerCheck<'_>, connection: Option<&Connection>) -> bo
         // commands) still gets the class "in the tree", its report and the
         // mark after a first refusal of another class.
         Ok(None) => {
-            let wide = check.core.claim_report(
-                check.slot,
-                Some(&process),
-                after_seal(Some(&process)),
-                ReportKey::WideRead,
-            );
+            let phase = after_seal(Some(&process));
+            let wide =
+                check
+                    .core
+                    .claim_report(check.slot, Some(&process), phase, ReportKey::WideRead);
+            // After the report "in the tree" of the phase, the lookup of the
+            // tree can change nothing: the slot has the mark, and the report
+            // was sent (review round 3 of PR #597, P3-3).
+            if !wide
+                && check.core.has_report(
+                    check.slot,
+                    Some(&process),
+                    phase,
+                    ReportKey::Class(RefusedOwner::InTree),
+                )
+            {
+                return check.finish_refusal(
+                    Some(&process),
+                    PeerRefusal::OtherProcess,
+                    None,
+                    false,
+                );
+            }
             let lookup = Arc::clone(&check.lookup);
             let task_process = Arc::clone(&process);
             let candidates = read.candidates;
@@ -1638,15 +1671,18 @@ fn read_owner(
 const MAX_TREE_PROCESSES: usize = 256;
 
 /// #431 (review round 2 of PR #597, P1-1): `Some(InTree)` when a process of
-/// the tree of the member holds the client end: a descendant of the leader
-/// or of the bound identity, not in `candidates` (the lookup of the
-/// candidates found nothing). `Some(Unknown)` for an error of the lookup
+/// the tree of the member holds the client end: the leader, the bound
+/// identity or a descendant of one of them, not in `candidates` (the lookup
+/// of the candidates found nothing). `Some(Unknown)` for an error of the lookup
 /// (cannot tell, as in design section 7.5). `None` when no process of the
 /// tree holds it, or the tree has no process besides the roots and the
 /// candidates (then it does no lookup). It reads the children of each
 /// process of the tree (`platform::children_of`), at most
 /// [`MAX_TREE_PROCESSES`], and not each process of the system. On macOS
-/// that is one call of the system for each process of the tree.
+/// that is one call of the system for each process of the tree. On Linux
+/// and Windows `platform::children_of` reads the whole process table at
+/// each call: R1 there (issue 9) must walk one read with
+/// `platform::descendants_in`.
 fn tree_owner(
     lookup: &dyn PeerLookup,
     process: &PeerProcess,
@@ -1660,18 +1696,19 @@ fn tree_owner(
     {
         roots.push(identity);
     }
-    let mut tree: Vec<ProcessIdentity> = Vec::new();
+    // The roots are in the set: the leader is in the tree also when the
+    // record is bound to a learned child, and then it is no candidate
+    // (review round 3 of PR #597, P3-1).
+    let mut tree = roots;
     let mut index = 0;
-    let mut parents = roots.clone();
-    while let Some(parent) = parents.get(index).copied() {
+    while let Some(parent) = tree.get(index).copied() {
         index += 1;
         for child in platform::children_of(&parent) {
             if tree.len() >= MAX_TREE_PROCESSES {
                 break;
             }
-            if !roots.contains(&child) && !tree.contains(&child) {
+            if !tree.contains(&child) {
                 tree.push(child);
-                parents.push(child);
             }
         }
     }
