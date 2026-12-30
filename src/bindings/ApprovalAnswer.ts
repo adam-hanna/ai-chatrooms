@@ -3,4 +3,4 @@
 /**
  * The answer of the human to a request (PRD 11.7).
  */
-export type ApprovalAnswer = { "kind": "allow_once" } | { "kind": "always_allow" } | { "kind": "deny", reason: string | null, };
+export type ApprovalAnswer = { "kind": "allow_once" } | { "kind": "always_allow", choice: string, } | { "kind": "deny", reason: string | null, };

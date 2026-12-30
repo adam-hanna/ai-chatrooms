@@ -22,11 +22,14 @@ Version 0.1.0 is published (29 December 2026). The steps of a release:
 3. Start the workflow "Release" by hand on `develop` (`gh workflow run release.yml --ref develop`). It makes the draft release.
 4. Look by eye at the draft build, and install the Windows preview by hand on a Windows 11 machine (`docs/windows.md`, "Not verified on Windows").
 5. Merge `develop` into `main`.
-6. Publish the draft (the owner decides each publish). The publish makes the tag `v<version>`. The tag starts no workflow (issue #497).
+6. Check that the workflow "Pages" deployed the documentation site from `main` (the push of step 5) with no error. The release notes link to the site.
+7. Publish the draft (the owner decides each publish). The publish makes the tag `v<version>`. The tag starts no workflow (issue #497).
 
 The Linux preview of 0.1.0 needed no step of the owner: it ships with no start on a real Linux desktop (owner decision of 28 December 2026; `docs/design-m4.md`, section 11.5, "Not verified on Linux").
 
 The core runs several rooms of Claude Code and Codex agents: the store, the hub, the supervisor, both drivers, the bus tools of PRD 9 for agents and the moderator (not `permission_prompt`: `docs/design-m3.md`, decision 2), routing and guardrails, worktrees, process cleanup, adopted sessions, the permission presets and the approvals tray, compaction, restart with handoff, Edit and Stop turn. The React UI has the New room wizard, templates, the members panel, the view "Agents" with the full output of each agent (`docs/design-agent-view.md`, sections 3 and 4; owner decision of 28 December 2026, #489), the approvals tray and the settings group "Defaults for new agents".
+
+"Always allow" for the start of a command (#499, `v0.2.0`) has its own design: `docs/design-always-allow.md`. Read it before you change `src-tauri/src/shell_line.rs`, the shell facts of a driver (`ShellRequest`) or the match of the rules in `supervisor/machine/approval.rs`. The splitter has no list of commands (owner decision of 29 December 2026): a form that it does not read with certainty asks.
 
 - `src-tauri/` is the Rust core: a Tauri 2 app with its logic in the library crate `ai_chatrooms`. `main.rs` only calls `ai_chatrooms::run`. The modules follow the layout below.
 - `store/` opens SQLite in WAL mode in the data directory (see "Data directory" below) and runs the migrations in `src-tauri/migrations/` at start. It has one write connection and a read-only pool.
@@ -242,6 +245,7 @@ src-tauri/src/
   data_dir.rs   the data directory rule
   logging.rs    tracing setup
   command_list.rs  the one list of Tauri commands
+  shell_line.rs  the split of a shell line for "Always allow" (#499); no provider name
 src/            React UI
 ```
 
