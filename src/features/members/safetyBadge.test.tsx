@@ -13,6 +13,7 @@ import { AgentForm } from "../agentForm/AgentForm";
 import { RoomView } from "../room/RoomView";
 import { fakeRoomCalls } from "../room/testDoubles";
 import {
+  FULL_AUTO_ENDING_NAME,
   FULL_AUTO_NAME,
   FULL_AUTO_WARNING,
   UNKNOWN_PRESET_NAME,
@@ -61,7 +62,11 @@ const NEW_AGENT: NewAgent = {
   compactThreshold: null,
 };
 
-const NAMES = { full_auto: FULL_AUTO_NAME, unknown: UNKNOWN_PRESET_NAME } as const;
+const NAMES = {
+  full_auto: FULL_AUTO_NAME,
+  full_auto_ending: FULL_AUTO_ENDING_NAME,
+  unknown: UNKNOWN_PRESET_NAME,
+} as const;
 
 function renderRoom(members: MemberView[]): void {
   render(

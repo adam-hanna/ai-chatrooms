@@ -24,7 +24,7 @@ pub(super) const CORE_STOPPING: &str = "the core is stopping";
 /// goes to the debug level. Each other error is a warning.
 fn log_failure(command: &'static str, error: &CommandError, detail: &dyn Display) {
     match error.kind {
-        ErrorKind::Invalid | ErrorKind::NotFound => {
+        ErrorKind::Invalid | ErrorKind::NotFound | ErrorKind::Conflict => {
             tracing::debug!(command, kind = ?error.kind, %detail, "the command failed");
         }
         ErrorKind::Startup

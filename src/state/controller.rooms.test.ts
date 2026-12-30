@@ -592,6 +592,7 @@ async function run(seed: number, mode: Mode): Promise<string[]> {
         name = "createRoom";
         void h.controller
           .createRoom({
+            fullAuto: false,
             name: "R",
             brief: "",
             repoPath: "/x",
@@ -779,6 +780,7 @@ async function runSwitches(
     },
     setRoomState: unused,
     updateRoom: unused,
+    setRoomFullAuto: unused,
     addMember: unused,
     removeMember: unused,
     setModerator: unused,

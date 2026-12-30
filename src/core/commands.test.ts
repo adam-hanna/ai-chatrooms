@@ -75,6 +75,7 @@ import {
   setProviderSettings,
   setRepoTrust,
   setRoomDefaults,
+  setRoomFullAuto,
   setRoomState,
   setUpdateSettings,
   skipUpdate,
@@ -128,6 +129,7 @@ const AGENT: NewAgent = {
 };
 
 const SPEC: NewRoom = {
+  fullAuto: false,
   name: "billing",
   brief: "",
   repoPath: "/repo",
@@ -183,6 +185,7 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
   const decision = { action: "refuse", reason: "done" } as const;
   await updateRoom("r1", patch);
   await setRoomState("r1", "pause");
+  await setRoomFullAuto("r1", true, false);
   await addMember("r1", member);
   await removeMember("m1");
   await markRoomRead("r1", 3);
@@ -302,6 +305,7 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
     { cmd: "retry_member", args: { memberId: "m1" } },
     { cmd: "update_room", args: { roomId: "r1", patch } },
     { cmd: "set_room_state", args: { roomId: "r1", action: "pause" } },
+    { cmd: "set_room_full_auto", args: { roomId: "r1", on: true, expected: false } },
     { cmd: "add_member", args: { roomId: "r1", member } },
     { cmd: "remove_member", args: { memberId: "m1" } },
     { cmd: "mark_room_read", args: { roomId: "r1", seq: 3 } },

@@ -79,6 +79,11 @@ pub enum ErrorKind {
     NotFound,
     /// An actor of the core stopped or is not available.
     Unavailable,
+    /// The stored value differs from the value that the form loaded, for
+    /// example because another screen changed it. The core wrote nothing.
+    /// The UI reads the new values and the user saves again (issue #500;
+    /// `docs/design-phone.md`, section 11.2).
+    Conflict,
 }
 
 /// The error that a Tauri command returns. Tauri serializes it, and the `invoke`
@@ -189,6 +194,7 @@ impl From<HubError> for CommandError {
             | HubError::ControlLimit { .. }
             | HubError::RoomControlLimit => Self::new(ErrorKind::Invalid, message),
             HubError::NotImplemented(_) => Self::new(ErrorKind::Internal, message),
+            HubError::Changed => Self::new(ErrorKind::Conflict, message),
         }
     }
 }
@@ -254,6 +260,8 @@ mod tests {
                 ErrorKind::Invalid,
             ),
             (HubError::RoomControlLimit, ErrorKind::Invalid),
+            // Issue #500 (`docs/design-phone.md`, section 11.2).
+            (HubError::Changed, ErrorKind::Conflict),
             (
                 HubError::NotImplemented("moderator_control"),
                 ErrorKind::Internal,
@@ -333,5 +341,9 @@ mod tests {
             "unavailable"
         );
         assert_eq!(serde_json::to_value(ErrorKind::Invalid).unwrap(), "invalid");
+        assert_eq!(
+            serde_json::to_value(ErrorKind::Conflict).unwrap(),
+            "conflict"
+        );
     }
 }

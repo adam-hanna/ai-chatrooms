@@ -779,6 +779,7 @@ impl Harness {
         settings: RoomSettings,
     ) -> (RoomId, MemberId, Vec<MemberId>) {
         let spec = NewRoom {
+            full_auto: false,
             name: name.to_owned(),
             brief: String::new(),
             repo_path: self.dir.path().to_str().unwrap().to_owned(),
@@ -874,6 +875,7 @@ impl Harness {
             spec_agents.push(agent(MODERATOR_NAME, true));
         }
         let spec = NewRoom {
+            full_auto: false,
             name: name.to_owned(),
             brief: String::new(),
             repo_path: self.dir.path().to_str().unwrap().to_owned(),

@@ -140,6 +140,14 @@ pub enum RoomEventKind {
         action: ControlKind,
         keep: bool,
     },
+    // Issue #500 (`docs/design-m3.md`, section 19.1).
+    /// The human turned the room switch "Full auto for every agent" on or
+    /// off. `members` holds the active agents that the switch changes: each
+    /// one that is not the moderator, at the time of the change.
+    FullAutoSwitched {
+        on: bool,
+        members: Vec<MemberId>,
+    },
 }
 
 impl RoomEventKind {
@@ -172,6 +180,7 @@ impl RoomEventKind {
             Self::GateNotice => "gate_notice",
             Self::EarlierModeratorReplaced { .. } => "earlier_moderator_replaced",
             Self::ModeratorControl { .. } => "moderator_control",
+            Self::FullAutoSwitched { .. } => "full_auto_switched",
         }
     }
 }
@@ -278,10 +287,14 @@ mod tests {
                 branch: None,
             },
             RoomEventKind::ModeratorControl {
-                member: m,
+                member: m.clone(),
                 by: MemberId::from("lead"),
                 action: ControlKind::Compact,
                 keep: true,
+            },
+            RoomEventKind::FullAutoSwitched {
+                on: true,
+                members: vec![m],
             },
         ]
     }

@@ -121,6 +121,7 @@ export const COMMANDS = {
   setProviderSettings: "set_provider_settings",
   setRepoTrust: "set_repo_trust",
   setRoomDefaults: "set_room_defaults",
+  setRoomFullAuto: "set_room_full_auto",
   setRoomState: "set_room_state",
   setUpdateSettings: "set_update_settings",
   skipUpdate: "skip_update",
@@ -200,6 +201,19 @@ export async function retryMember(memberId: MemberId): Promise<void> {
 /** Changes the brief or the guardrail settings of a room. */
 export function updateRoom(roomId: RoomId, patch: RoomPatch): Promise<RoomSummary> {
   return call<RoomSummary>(COMMANDS.updateRoom, { roomId, patch });
+}
+
+/**
+ * Turns the room switch "Full auto for every agent" on or off (#500). `expected`
+ * is the value that the form loaded: the core refuses with the kind `conflict`
+ * when the stored value differs, and writes nothing.
+ */
+export function setRoomFullAuto(
+  roomId: RoomId,
+  on: boolean,
+  expected: boolean,
+): Promise<RoomSummary> {
+  return call<RoomSummary>(COMMANDS.setRoomFullAuto, { roomId, on, expected });
 }
 
 /** Pauses, resumes, closes or reopens a room. */

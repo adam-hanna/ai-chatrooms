@@ -280,6 +280,7 @@ async fn create_room(core: &Core, repo: &Path) -> (RoomId, HashMap<String, Membe
         compact_threshold: None,
     };
     let spec = NewRoom {
+        full_auto: false,
         name: ROOM.to_owned(),
         brief: "Build the invoice export.".to_owned(),
         repo_path: repo.to_string_lossy().into_owned(),
