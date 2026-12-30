@@ -182,14 +182,19 @@ async fn always_allow(
                 .find(|choice| choice.get("id").and_then(Value::as_str) == Some(choice_id))
         })
         .ok_or_else(no_text)?;
+    // Only a prefix rule: the phone can show its words exactly. The exact
+    // rule matches the key that the driver makes from the whole input of the
+    // request (`docs/design-m3.md`, section 7.2; its folder rule of #361),
+    // and its choice has no words (`RuleChoice.starts` is empty). The phone
+    // has no rule engine and cannot show what that rule covers, so it is done
+    // at the computer (design 16.2).
+    if choice.get("kind").and_then(Value::as_str) != Some("prefix") {
+        return Err(no_text());
+    }
     let words = choice_words(choice).ok_or_else(no_text)?;
     let agent = name(str_at(approval, "/memberName").unwrap_or("?"));
     let room = name(str_at(approval, "/roomName").unwrap_or("?"));
-    let what = match choice.get("kind").and_then(Value::as_str) {
-        Some("exact") => format!("exactly {words}"),
-        Some("prefix") => format!("each command that starts with {words}"),
-        _ => return Err(no_text()),
-    };
+    let what = format!("each command that starts with {words}");
     let mut text = format!("Always allow {what} for \"{agent}\" in \"{room}\".");
     if approval.get("unsandboxed").and_then(Value::as_bool) == Some(true) {
         text.push_str(" An allowed command runs with no sandbox.");
@@ -440,7 +445,8 @@ mod tests {
                     "unsandboxed": true,
                     "choices": [
                         { "id": "c1", "kind": "prefix", "starts": [["git", "commit"]], "proposal": true },
-                        { "id": "c2", "kind": "exact", "starts": [["git", "push", "origin"]], "proposal": false },
+                        { "id": "c2", "kind": "exact", "starts": [], "proposal": false },
+                        { "id": "c3", "kind": "exact", "starts": [["git", "push", "origin"]], "proposal": false },
                     ],
                 }]),
             ),
@@ -463,14 +469,21 @@ mod tests {
             text("answer_approval", args).await.unwrap(),
             "Always allow each command that starts with \"git commit\" for \"impl\" in \"Billing\". An allowed command runs with no sandbox."
         );
-        let args =
-            json!({ "approvalId": "a1", "answer": { "kind": "always_allow", "choice": "c2" } });
-        assert!(
-            text("answer_approval", args)
-                .await
-                .unwrap()
-                .starts_with("Always allow exactly \"git push origin\"")
-        );
+    }
+
+    /// The note of review round 3: the exact choice (as the core makes it,
+    /// with no words, and also with words) gets no prompt: the phone cannot
+    /// show what the exact rule covers.
+    #[tokio::test]
+    async fn the_exact_choice_is_done_at_the_computer() {
+        for choice in ["c2", "c3"] {
+            let args = json!({ "approvalId": "a1", "answer": { "kind": "always_allow", "choice": choice } });
+            assert_eq!(
+                text("answer_approval", args).await.unwrap_err().message,
+                NO_TEXT,
+                "{choice}"
+            );
+        }
     }
 
     #[tokio::test]

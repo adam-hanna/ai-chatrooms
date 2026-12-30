@@ -6,12 +6,14 @@
 //! proof of the user unlocks it ([`Lock::unlock_with`]): no command and no
 //! argument of the webview can.
 //!
-//! The lock applies when the phone has a lock or may have one
-//! ([`DeviceLock::Set`] or [`DeviceLock::Unknown`]). A phone with no lock at
-//! all has nothing to ask with, so the app does not lock there, and the
-//! answer "no screen lock" of the prompt unlocks (as `vibe-code`); each risky
-//! action is refused on such a phone (design 16.1). That answer counts only
-//! for its prompt: the next lock decides by the status of the phone again. No
+//! At the start the lock applies when the phone has a lock or may have one
+//! ([`DeviceLock::Set`] or [`DeviceLock::Unknown`]): a phone with no lock at
+//! all has nothing to ask with. After the start no status decides, because a
+//! status can be stale (the iOS plugin reads it once, when it loads): each
+//! return after [`LOCK_AFTER`] locks when the setting is on, and the prompt of
+//! the unlock asks the OS fresh. Its answer "no screen lock" unlocks at that
+//! moment (as `vibe-code`); each risky action is refused on such a phone
+//! (design 16.1). No
 //! answer of the OS can leave the app with no way out: "Start again on this
 //! phone" works also while the app is locked. It reloads the webview, removes
 //! the notifications and drops each pending answer before it unlocks, so
@@ -123,9 +125,9 @@ impl Lock {
     }
 
     /// The app came to the front at `now_ms`. It locks when it was away for
-    /// [`LOCK_AFTER`] or more and the lock applies. `true` when this call
-    /// locked it.
-    pub fn resumed(&self, now_ms: i64, lock_on: bool, device: DeviceLock) -> bool {
+    /// [`LOCK_AFTER`] or more and the lock setting is on. No status of the
+    /// phone decides here: it can be stale. `true` when this call locked it.
+    pub fn resumed(&self, now_ms: i64, lock_on: bool) -> bool {
         self.front.store(true, Ordering::SeqCst);
         let away = self
             .away_since
@@ -134,7 +136,19 @@ impl Lock {
             .take();
         let limit = i64::try_from(LOCK_AFTER.as_millis()).unwrap_or(i64::MAX);
         let long = away.is_some_and(|since| now_ms.saturating_sub(since) >= limit);
-        long && starts_locked(lock_on, device) && self.lock_now()
+        long && lock_on && self.lock_now()
+    }
+
+    /// The prompt of the app itself took the app out of the front, and the
+    /// user gave the proof in it: the app is in front, and the time of the
+    /// prompt is no time away. `true` when a time away was open.
+    pub fn prompt_returned(&self) -> bool {
+        self.front.store(true, Ordering::SeqCst);
+        self.away_since
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .is_some()
     }
 }
 
@@ -177,33 +191,24 @@ mod tests {
         let minute = 60_000;
         lock.suspended(0);
         assert!(!lock.is_front());
-        assert!(
-            !lock.resumed(5 * minute - 1, true, DeviceLock::Set),
-            "back in time"
-        );
+        assert!(!lock.resumed(5 * minute - 1, true), "back in time");
         assert!(lock.is_front());
         assert!(!lock.is_locked());
         lock.suspended(10 * minute);
-        assert!(lock.resumed(15 * minute, true, DeviceLock::Set));
+        assert!(lock.resumed(15 * minute, true));
         assert!(lock.is_locked());
 
         let off = Lock::new(false);
         off.suspended(0);
-        assert!(
-            !off.resumed(60 * minute, false, DeviceLock::Set),
-            "the lock is off"
-        );
+        assert!(!off.resumed(60 * minute, false), "the lock is off");
         let none = Lock::new(false);
         none.suspended(0);
         assert!(
-            !none.resumed(60 * minute, true, DeviceLock::None),
-            "nothing to unlock with"
+            none.resumed(60 * minute, true),
+            "no status decides after the start: it can be stale"
         );
         let twice = Lock::new(false);
-        assert!(
-            !twice.resumed(60 * minute, true, DeviceLock::Set),
-            "no suspend before"
-        );
+        assert!(!twice.resumed(60 * minute, true), "no suspend before");
     }
 
     #[test]
@@ -212,13 +217,17 @@ mod tests {
         let lock = Lock::new(false);
         lock.suspended(0);
         lock.suspended(29 * minute);
-        assert!(lock.resumed(30 * minute, true, DeviceLock::Set));
+        assert!(lock.resumed(30 * minute, true));
     }
 
     #[test]
-    fn a_status_that_is_not_known_locks() {
+    fn the_prompt_of_the_app_is_no_time_away() {
         let lock = Lock::new(false);
         lock.suspended(0);
-        assert!(lock.resumed(5 * 60_000, true, DeviceLock::Unknown));
+        assert!(lock.prompt_returned());
+        assert!(lock.is_front());
+        lock.suspended(29 * 60_000);
+        assert!(!lock.resumed(30 * 60_000, true), "one minute away");
+        assert!(!lock.prompt_returned(), "nothing open");
     }
 }

@@ -228,7 +228,7 @@ const RUN_CHECKS: &[(&str, &str)] = &[
     (
         "E1",
         "no process left; the settings files of the CLIs unchanged; no bus token in the log or the \
-         arguments; --strict-mcp-config and no --bare",
+         arguments; --strict-mcp-config and no --bare; no refusal of the bus peer check in the log",
     ),
     ("E2", "only the bus MCP server in each launch (live only)"),
 ];
@@ -2104,6 +2104,11 @@ pub(super) async fn run_control(
     );
     let summary = save_recordings(&label, &record_dir, &versions);
     let token_lines = finish_log(&label, &log);
+    // #565 (L2): each refusal of the bus peer check in the core log.
+    let refusal_faults = live_common::refusals::log_faults(&log);
+    for fault in &refusal_faults {
+        result("bus peer check", fault);
+    }
     let changed = state.changed();
     let settings_changed = SettingsFiles::snapshot() != settings;
     let mut faults = Vec::new();
@@ -2121,6 +2126,7 @@ pub(super) async fn run_control(
     if !summary.argv_faults.is_empty() {
         faults.push(format!("launch arguments: {:?}", summary.argv_faults));
     }
+    faults.extend(refusal_faults);
     let e1 = verdict_of(
         faults,
         format!(

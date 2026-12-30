@@ -952,6 +952,8 @@ async fn the_phones_get_one_merged_notice_with_its_count_also_while_the_window_i
             kind: NoticeKind::Approval,
             count: 3,
             text: "\"billing\": 3 approvals wait".into(),
+            room_name: "billing".into(),
+            member_name: None,
         }]
     );
     // The window has the focus: the desktop shows nothing, as today.

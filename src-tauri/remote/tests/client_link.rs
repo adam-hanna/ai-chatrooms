@@ -1283,3 +1283,53 @@ async fn arguments_over_four_mib_never_leave_the_phone() {
     assert_eq!(guard("the call", call).await.unwrap(), Ok(json!(null)));
     rig.link.stop().await;
 }
+
+/// Round 2 review of PR #600 (R2-P2-1): the life of an open change counts
+/// from its first send, not from the last loss of a connection. Connections
+/// that come back and break again do not make it longer, so the phone never
+/// sends it again after the computer could forget it (section 6.4).
+#[tokio::test]
+async fn connections_that_come_and_go_do_not_make_the_life_of_a_change_longer() {
+    let mut rig = rig(None, vec![Plan::Accept]);
+    let mut session = rig.connect("boot-1").await;
+    let start = rig.clock.now_ms();
+    let change = rig.spawn_call(change_request());
+    let (first, _stream) = session.next_call().await;
+    // Three breaks, each one with a new connection before 5 minutes with
+    // no connection: at 2, 4 and 5 minutes from the first send.
+    for at in [120_000_i64, 240_000, 299_000] {
+        session.computer.lose();
+        rig.state("retrying", |state| {
+            matches!(state, LinkState::Retrying { .. })
+        })
+        .await;
+        rig.net.plan([Plan::Accept]);
+        let now = rig.clock.now_ms();
+        rig.clock.advance(Duration::from_millis(
+            u64::try_from(at - (now - start)).unwrap(),
+        ));
+        rig.link.poke();
+        session = rig.connect("boot-1").await;
+        let (again, _stream) = session.next_call().await;
+        assert_eq!(again, first, "the same change at {at} ms");
+        assert!(!change.is_finished());
+    }
+    // A break at 5 min 0.5 s, and a new connection at once: the life ended,
+    // so the change ends with no known outcome and does not go again.
+    rig.clock.advance(Duration::from_millis(1_500));
+    session.computer.lose();
+    rig.state("retrying", |state| {
+        matches!(state, LinkState::Retrying { .. })
+    })
+    .await;
+    rig.net.plan([Plan::Accept]);
+    rig.link.poke();
+    let result = guard("the change", change).await.unwrap();
+    assert_eq!(result, Err(CallError::OutcomeUnknown));
+    let mut computer = rig.accepted.next().await;
+    let (_control, _events) = computer.welcome("boot-1").await;
+    rig.welcome_event().await;
+    turns(100).await;
+    assert!(computer.try_accept_bi().is_none());
+    rig.link.stop().await;
+}

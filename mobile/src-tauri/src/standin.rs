@@ -205,6 +205,10 @@ struct Hub {
     current: Mutex<Option<Arc<Conn>>>,
     online: AtomicBool,
     dials: Mutex<usize>,
+    /// When set, the computer waits for it before its answer to a pairing.
+    pair_hold: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    /// When set, the computer waits for it before its answer to an unpair.
+    unpair_hold: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl Hub {
@@ -296,6 +300,10 @@ async fn serve_remote(
             let unpair = frame == FromPhone::Unpair;
             Hub::lock(&control_hub.control).push(frame);
             if unpair {
+                let hold = Hub::lock(&control_hub.unpair_hold).clone();
+                if let Some(hold) = hold {
+                    hold.notified().await;
+                }
                 let _ = wire::write_frame(
                     &mut control_write,
                     &FromComputer::Unpaired,
@@ -365,6 +373,10 @@ async fn serve_pairing(
     {
         return;
     }
+    let hold = Hub::lock(&hub.pair_hold).clone();
+    if let Some(hold) = hold {
+        hold.notified().await;
+    }
     Hub::lock(&hub.paired).push(device);
     let paired = PairFromComputer::Paired {
         computer_name: hub.computer_name.clone(),
@@ -408,6 +420,8 @@ impl StandIn {
                 current: Mutex::new(None),
                 online: AtomicBool::new(true),
                 dials: Mutex::new(0),
+                pair_hold: Mutex::new(None),
+                unpair_hold: Mutex::new(None),
             }),
         }
     }
@@ -425,6 +439,22 @@ impl StandIn {
     /// The computer answers each call with `answer`.
     pub fn answer_with(&self, answer: Answer) {
         *Hub::lock(&self.hub.answer) = answer;
+    }
+
+    /// The computer holds its answer to each pairing until the returned
+    /// signal (`notify_one`).
+    pub fn hold_pairing(&self) -> Arc<tokio::sync::Notify> {
+        let hold = Arc::new(tokio::sync::Notify::new());
+        *Hub::lock(&self.hub.pair_hold) = Some(hold.clone());
+        hold
+    }
+
+    /// The computer holds its answer to each unpair until the returned
+    /// signal (`notify_one`).
+    pub fn hold_unpair(&self) -> Arc<tokio::sync::Notify> {
+        let hold = Arc::new(tokio::sync::Notify::new());
+        *Hub::lock(&self.hub.unpair_hold) = Some(hold.clone());
+        hold
     }
 
     /// The computer takes the phone with this device key without a pairing.

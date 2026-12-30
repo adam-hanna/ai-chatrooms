@@ -29,10 +29,7 @@ use crate::state::{Core, CoreState, UpdateHold};
 /// # Errors
 ///
 /// Returns the [`CommandError`] of the refusal.
-pub(super) fn refuse_during_update(
-    hold: &UpdateHold,
-    command: &'static str,
-) -> Result<(), CommandError> {
+pub fn refuse_during_update(hold: &UpdateHold, command: &'static str) -> Result<(), CommandError> {
     if hold.is_on() {
         return Err(hub_error(command, HubError::AppUpdating));
     }

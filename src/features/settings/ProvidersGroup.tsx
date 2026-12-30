@@ -11,8 +11,10 @@
 import { type JSX, useEffect, useId, useRef, useState } from "react";
 import type { ProviderSettings } from "../../bindings/ProviderSettings";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
+import { COMMANDS } from "../../core/commands";
 import { errorText, shortenHomePaths } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
+import { platform } from "../../core/platform";
 import type { ProviderChangeKind, ProviderChangeState } from "../../state/reducer";
 import {
   credentialText,
@@ -330,33 +332,38 @@ function ProviderSection(props: {
           {shortenHomePaths(status.catalogNote)}
         </p>
       )}
-      <div className="settings-actions">
-        <button
-          type="button"
-          aria-disabled={props.blocked}
-          aria-describedby={`${id}-cli-hint`}
-          onClick={() => {
-            if (!props.blocked) props.onChooseCli();
-          }}
-        >
-          {busy === "choose" ? "Choosing…" : "Choose CLI…"}
-        </button>
-        {canClear && (
-          <button
-            type="button"
-            aria-disabled={props.blocked}
-            onClick={() => {
-              if (!props.blocked) props.onClearCli();
-            }}
-          >
-            {busy === "clear" ? "Removing…" : "Use automatic"}
-          </button>
-        )}
-      </div>
-      <p className="hint" id={`${id}-cli-hint`}>
-        Choose CLI… opens a file panel. The app checks that the file is a program, then uses it for
-        this provider. Use automatic removes your choice.
-      </p>
+      {/* The phone (phone issue 3.3): the file panel is at the computer. */}
+      {platform.canRun(COMMANDS.chooseCliPath) && (
+        <>
+          <div className="settings-actions">
+            <button
+              type="button"
+              aria-disabled={props.blocked}
+              aria-describedby={`${id}-cli-hint`}
+              onClick={() => {
+                if (!props.blocked) props.onChooseCli();
+              }}
+            >
+              {busy === "choose" ? "Choosing…" : "Choose CLI…"}
+            </button>
+            {canClear && (
+              <button
+                type="button"
+                aria-disabled={props.blocked}
+                onClick={() => {
+                  if (!props.blocked) props.onClearCli();
+                }}
+              >
+                {busy === "clear" ? "Removing…" : "Use automatic"}
+              </button>
+            )}
+          </div>
+          <p className="hint" id={`${id}-cli-hint`}>
+            Choose CLI… opens a file panel. The app checks that the file is a program, then uses it
+            for this provider. Use automatic removes your choice.
+          </p>
+        </>
+      )}
 
       <div className="settings-field">
         <label className="settings-check">

@@ -17,10 +17,17 @@
 //!   again after its last wait, under `gate` ([`Phone::release`]): an answer
 //!   that comes after the lock (or after "Start again on this phone") is
 //!   dropped, and the unlock sends a `core://resync` that reads it again.
-//! - The answer "no screen lock" of a prompt counts only for that prompt. The
-//!   next lock and the next risky action decide again by the status of the
-//!   phone, and a status that is not "no lock" locks and asks (it fails
-//!   closed).
+//! - After the start, the status of the phone ("has a screen lock?") decides
+//!   nothing: it can be stale (the iOS plugin reads it once). Each return
+//!   after the time away locks when the lock setting is on, and each risky
+//!   action shows the prompt, which asks the OS fresh each time. Only the
+//!   fresh answer "no screen lock" of a prompt unlocks with no proof, at that
+//!   moment. The status is a hint for the text of the UI (it fails closed).
+//! - "Start again on this phone" changes the epoch. Each task that waits
+//!   (a pairing, a connection, a change, a removal) checks the epoch under
+//!   `gate` or the state lock before it writes the list or the settings, opens
+//!   a connection or gives a result, and drops its work when Start again
+//!   ran.
 //! - A command that a phone cannot call (`surface::phone_may_call`) and a
 //!   risky call with no proof (`surface::needs_proof`) never leave the phone.
 //!   The phone Rust writes the text of the prompt ([`crate::proof`]) and makes
@@ -117,6 +124,26 @@ pub const LOCKED_AFTER_CHANGE: &str =
 /// The kind of the error [`LOCKED_AFTER_CHANGE`]. The UI treats the change
 /// as sent and offers no "try again": a retry would make a second change.
 pub const SENT_WHILE_LOCKED: &str = "sent_while_locked";
+
+/// The kind of the error of a command whose work "Start again on this phone"
+/// dropped.
+pub const STARTED_AGAIN: &str = "started_again";
+
+/// The sentence of [`STARTED_AGAIN`].
+pub const STARTED_AGAIN_TEXT: &str = "Start again on this phone ran while this waited, so the phone dropped it. A change may have been done at the computer.";
+
+/// How long "Start again" waits for a pairing in flight to end.
+pub const PAIR_END_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The kind of the answer of a pairing that "Back" stopped.
+pub const PAIRING_STOPPED: &str = "pairing_stopped";
+
+/// The sentence of [`PAIRING_STOPPED`].
+pub const PAIRING_STOPPED_TEXT: &str = "You stopped the pairing, so this phone did not save the computer. If the computer lists this phone, remove it there.";
+
+/// The folder in the data folder where a pairing in flight writes its
+/// computer, before the phone moves it into the list ([`Phone::pair_finish`]).
+pub const PAIRING_DIR: &str = "pairing";
 
 /// The time limit of the removal of the notifications in "Start again".
 pub const REMOVE_NOTICES_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -233,11 +260,22 @@ struct Active {
     tasks: Vec<JoinHandle<()>>,
 }
 
+/// A pairing that waits for the answer of the computer.
+struct Finishing {
+    abort: tokio::task::AbortHandle,
+    /// Set by "Back" or "Start again": the phone never moves its computer
+    /// into the list, also when the task ends after the stop.
+    stopped: Arc<AtomicBool>,
+    /// Gives `true`, or closes, when the task ended.
+    ended: tokio::sync::watch::Receiver<bool>,
+}
+
 #[derive(Default)]
 struct Inner {
     key: Option<KeyState>,
     active: Option<Active>,
     pairing: Option<Challenged>,
+    finishing: Option<Finishing>,
 }
 
 /// The room that the UI shows, as `phone_interest` says it.
@@ -270,9 +308,12 @@ pub struct Phone {
     /// How many times the app went to the background: a "back in front"
     /// that is older than the last "going away" changes nothing.
     away_count: AtomicU64,
+    /// The number of the last pairing, for its own folder in
+    /// [`PAIRING_DIR`].
+    pairings: AtomicU64,
     /// Changes at "Start again on this phone": a command that started before
     /// it gives no result ([`Phone::release`]).
-    epoch: AtomicU64,
+    epoch: Arc<AtomicU64>,
     /// The question about notifications was asked in this run.
     asked_notices: AtomicBool,
 }
@@ -299,6 +340,10 @@ fn identity_text(error: &IdentityError) -> String {
 /// removes the key first, so nothing else was removed then.
 fn forget_text(error: &IdentityError) -> String {
     match error {
+        IdentityError::Store {
+            entry: identity::Entry::FileKey,
+            ..
+        } => "The key of this phone was removed, but the key of its files was not, and nothing else was removed. Start again on this phone once more.".to_owned(),
         IdentityError::Store { error, .. } if error.fault == StoreFault::Locked => {
             "The key store of this phone is locked, so nothing was removed. Unlock the phone, then try again.".to_owned()
         }
@@ -344,10 +389,15 @@ impl Phone {
             open_room: Mutex::new(OpenRoom::default()),
             link_state: Mutex::new(None),
             away_count: AtomicU64::new(0),
-            epoch: AtomicU64::new(0),
+            pairings: AtomicU64::new(0),
+            epoch: Arc::new(AtomicU64::new(0)),
             asked_notices: AtomicBool::new(false),
         });
         tracing::info!(locked, device_lock = ?device_lock, "phone: start");
+        // A pairing that the end of the app stopped leaves its folder.
+        if let Err(error) = remove_dir(&phone.data_dir.join(PAIRING_DIR)) {
+            tracing::warn!(kind = %error.kind, "phone: the folder of an old pairing stays");
+        }
         // Design 12: no screenshot of the app in the app switcher while the
         // app lock is on.
         phone.ui.hide_snapshots(loaded.settings.lock);
@@ -414,7 +464,8 @@ impl Phone {
         self.lock.check().map_err(|_| PhoneError::locked())
     }
 
-    /// [`Phone::check`], and the epoch for [`Phone::release`].
+    /// [`Phone::check`], and the epoch for [`Phone::release`] and
+    /// [`Phone::same_epoch`].
     fn ticket(&self) -> Result<u64, PhoneError> {
         self.check()?;
         Ok(self.epoch.load(Ordering::SeqCst))
@@ -448,10 +499,19 @@ impl Phone {
         locked: PhoneError,
     ) -> Result<T, PhoneError> {
         let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
-        if self.lock.is_locked() || self.epoch.load(Ordering::SeqCst) != since {
+        if self.lock.is_locked() {
             return Err(locked);
         }
+        if self.epoch.load(Ordering::SeqCst) != since {
+            return Err(started_again());
+        }
         result
+    }
+
+    /// `true` while no "Start again" came after `since`. Call it under
+    /// `gate` or the state lock, together with the write that it guards.
+    fn same_epoch(&self, since: u64) -> bool {
+        self.epoch.load(Ordering::SeqCst) == since
     }
 
     fn device_lock(&self) -> DeviceLock {
@@ -461,33 +521,55 @@ impl Phone {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Reads the status of the phone now and keeps it. Only the status
-    /// decides: no answer of an earlier prompt changes it.
-    async fn read_device_lock(&self) -> DeviceLock {
+    /// Shows the prompt. The answer counts only for this prompt: no later
+    /// decision uses it. It is also the hint of the view ("no screen lock"
+    /// or "a lock is set"), which is fresher than the status.
+    ///
+    /// On iOS (and Android) the prompt of the OS takes the app out of the
+    /// front, so a "going away" comes during the prompt. When the user gave
+    /// the proof, the user is in the app: when exactly one "going away" came
+    /// during the prompt and no return took it, the phone ends it here, so
+    /// that the time of the prompt never counts as time away (no return
+    /// event may come after a system sheet). After any other answer the
+    /// time stays (it fails closed: the app can lock early).
+    async fn ask(&self, text: String) -> Proof {
+        let mark = self.away_count.load(Ordering::SeqCst);
         let device = self.device.clone();
-        let now = tokio::time::timeout(
-            START_STEP_LIMIT,
-            tokio::task::spawn_blocking(move || device.lock_state()),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or(DeviceLock::Unknown);
-        *self
-            .device_lock
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = now;
-        now
+        let proof = tokio::task::spawn_blocking(move || device.confirm(&text))
+            .await
+            .unwrap_or_else(|_| Proof::Failed("the prompt task stopped".to_owned()));
+        let hint = match proof {
+            Proof::Given => Some(DeviceLock::Set),
+            Proof::NoDeviceLock => Some(DeviceLock::None),
+            Proof::Refused | Proof::Failed(_) => None,
+        };
+        if let Some(hint) = hint {
+            *self
+                .device_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = hint;
+        }
+        if proof == Proof::Given && self.prompt_returned(mark + 1) {
+            self.say_interest().await;
+        }
+        proof
     }
 
-    /// Shows the prompt. The answer counts only for this prompt: the phone
-    /// keeps nothing of it (also not "no screen lock"), so the next lock and
-    /// the next risky action ask the phone again.
-    async fn ask(&self, text: String) -> Proof {
-        let device = self.device.clone();
-        tokio::task::spawn_blocking(move || device.confirm(&text))
-            .await
-            .unwrap_or_else(|_| Proof::Failed("the prompt task stopped".to_owned()))
+    /// The prompt with the proof ended, and the "going away" `mark` was the
+    /// prompt itself: the app is in front again. `true` when this ended a
+    /// time away.
+    fn prompt_returned(&self, mark: u64) -> bool {
+        let lock_on = self.settings.load().settings.lock;
+        {
+            let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.away_count.load(Ordering::SeqCst) != mark || !self.lock.prompt_returned() {
+                return false;
+            }
+            self.ui
+                .emit(ui::PHONE_COVER, &serde_json::json!({ "cover": false }));
+        }
+        self.ui.hide_snapshots(lock_on);
+        true
     }
 
     /// Asks the OS one time in each run for the permission to show
@@ -588,18 +670,15 @@ impl Phone {
     /// after a newer "cover on", and the time away stays for the next one.
     pub async fn resumed_from(&self, mark: u64) {
         let lock_on = self.settings.load().settings.lock;
-        // Only the status decides. A phone that had no lock is asked again:
-        // it can have one now.
-        let mut device = self.device_lock();
-        if device == DeviceLock::None {
-            device = self.read_device_lock().await;
-        }
+        // No status decides: it can be stale. With the lock on, the time away
+        // locks, and the prompt of the unlock asks the OS fresh (a phone with
+        // no screen lock answers "no screen lock" at once: one tap).
         let locked = {
             let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
             if self.away_count.load(Ordering::SeqCst) != mark {
                 return;
             }
-            let locked = self.lock.resumed(self.clock.now_ms(), lock_on, device);
+            let locked = self.lock.resumed(self.clock.now_ms(), lock_on);
             if locked {
                 self.ui.emit(ui::PHONE_LOCKED, &Value::Null);
             }
@@ -626,20 +705,19 @@ impl Phone {
     ///
     /// Locked, no proof, or the settings were not written.
     pub async fn set_lock(&self, on: bool) -> Result<PhoneSettings, PhoneError> {
-        self.check()?;
+        let since = self.ticket()?;
         if !on {
-            if self.read_device_lock().await == DeviceLock::None {
-                return Err(PhoneError::invalid(NO_DEVICE_LOCK));
-            }
-            match self.ask(LOCK_OFF_PROMPT.to_owned()).await {
-                Proof::Given => {}
-                Proof::NoDeviceLock => return Err(PhoneError::invalid(NO_DEVICE_LOCK)),
-                Proof::Refused => return Err(PhoneError::invalid(NOT_CONFIRMED)),
-                Proof::Failed(_) => return Err(PhoneError::unavailable(PROMPT_FAILED)),
-            }
+            // Always the prompt: only its fresh answer decides.
+            self.prove(LOCK_OFF_PROMPT.to_owned()).await?;
             self.check()?;
         }
-        let settings = self.settings.set_lock(on).map_err(PhoneError::io)?;
+        let settings = {
+            let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            if !self.same_epoch(since) {
+                return Err(started_again());
+            }
+            self.settings.set_lock(on).map_err(PhoneError::io)?
+        };
         self.ui.hide_snapshots(settings.lock);
         Ok(settings)
     }
@@ -785,6 +863,13 @@ impl Phone {
     ///
     /// Locked (only from a command), not in the list, or no key.
     pub async fn open(self: &Arc<Self>, key: &str) -> Result<(), PhoneError> {
+        let since = self.epoch.load(Ordering::SeqCst);
+        self.open_at(key, since).await
+    }
+
+    /// [`Phone::open`] for a command that started at the epoch `since`: it
+    /// opens nothing when "Start again" ran after it.
+    async fn open_at(self: &Arc<Self>, key: &str, since: u64) -> Result<(), PhoneError> {
         let file = self
             .list
             .read()
@@ -808,6 +893,9 @@ impl Phone {
                 loop {
                     let now = state.borrow_and_update().clone();
                     let Some(phone) = phone.upgrade() else { return };
+                    if !phone.same_epoch(since) {
+                        return;
+                    }
                     *phone
                         .link_state
                         .lock()
@@ -827,18 +915,34 @@ impl Phone {
             Arc::downgrade(self),
             link.clone(),
             key.to_owned(),
+            since,
             events,
         ));
-        {
+        let installed = {
+            // "Start again" changes the epoch before it stops the link under
+            // this lock: so either it sees this link and stops it, or this
+            // sees the new epoch and installs nothing.
             let mut inner = self.inner.lock().await;
-            inner.active = Some(Active {
-                key: key.to_owned(),
-                link: link.clone(),
-                tasks: vec![watcher, pump],
-            });
-        }
-        if let Err(error) = self.list.set_current(Some(key)) {
-            tracing::warn!(%error, "phone: the open computer was not saved");
+            if self.same_epoch(since) {
+                inner.active = Some(Active {
+                    key: key.to_owned(),
+                    link: link.clone(),
+                    tasks: vec![watcher, pump],
+                });
+                if let Err(error) = self.list.set_current(Some(key)) {
+                    tracing::warn!(%error, "phone: the open computer was not saved");
+                }
+                None
+            } else {
+                Some(vec![watcher, pump])
+            }
+        };
+        if let Some(tasks) = installed {
+            for task in &tasks {
+                task.abort();
+            }
+            link.stop().await;
+            return Err(started_again());
         }
         self.say_interest().await;
         Ok(())
@@ -850,8 +954,8 @@ impl Phone {
     ///
     /// As [`Phone::open`], and locked.
     pub async fn open_from_ui(self: &Arc<Self>, key: &str) -> Result<(), PhoneError> {
-        self.check()?;
-        self.open(key).await
+        let since = self.ticket()?;
+        self.open_at(key, since).await
     }
 
     /// Tries the connection now.
@@ -981,10 +1085,9 @@ impl Phone {
     }
 
     /// Asks for the proof with `text`.
+    /// Always the prompt of the OS: no status decides (it can be stale), and
+    /// only the fresh answer "no screen lock" refuses with no proof.
     async fn prove(&self, text: String) -> Result<(), PhoneError> {
-        if self.read_device_lock().await == DeviceLock::None {
-            return Err(PhoneError::invalid(NO_DEVICE_LOCK));
-        }
         match self.ask(text).await {
             Proof::Given => Ok(()),
             Proof::NoDeviceLock => Err(PhoneError::invalid(NO_DEVICE_LOCK)),
@@ -1093,12 +1196,76 @@ impl Phone {
             .pairing
             .take()
             .ok_or_else(|| PhoneError::invalid("No pairing is open."))?;
-        let entry = challenged
-            .finish(&self.list, &*self.clock)
-            .await
-            .map_err(pair_error)?;
+        // The client writes the computer into a list of its own folder, not
+        // into the list of the phone: the phone moves it under `gate` only
+        // when no "Start again" ran (V3-P2-1).
+        let number = self.pairings.fetch_add(1, Ordering::SeqCst);
+        let staging_dir = self.data_dir.join(PAIRING_DIR).join(number.to_string());
+        remove_dir(&staging_dir)?;
+        std::fs::create_dir_all(&staging_dir).map_err(|error| {
+            PhoneError::io(format!("The pairing folder was not made: {}", error.kind()))
+        })?;
+        let staging = PairedList::in_dir(&staging_dir);
+        let clock = self.clock.clone();
+        let (ended_tx, ended) = tokio::sync::watch::channel(false);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let task = tokio::spawn(async move {
+            let result = challenged.finish(&staging, &*clock).await;
+            let _ = ended_tx.send(true);
+            result
+        });
+        {
+            let mut inner = self.inner.lock().await;
+            if !self.same_epoch(since) {
+                task.abort();
+                return Err(started_again());
+            }
+            inner.finishing = Some(Finishing {
+                abort: task.abort_handle(),
+                stopped: stopped.clone(),
+                ended,
+            });
+        }
+        let id = task.id();
+        let joined = task.await;
+        {
+            // Only its own: a new pairing after "Start again" keeps its own.
+            let mut inner = self.inner.lock().await;
+            if inner
+                .finishing
+                .as_ref()
+                .is_some_and(|finishing| finishing.abort.id() == id)
+            {
+                inner.finishing = None;
+            }
+        }
+        let moved = {
+            let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            if !self.same_epoch(since) {
+                Err(started_again())
+            } else if stopped.load(Ordering::SeqCst) {
+                Err(PhoneError::new(PAIRING_STOPPED, PAIRING_STOPPED_TEXT))
+            } else {
+                match joined {
+                    Ok(Ok(entry)) => self
+                        .list
+                        .add(entry.clone())
+                        .map(|()| entry)
+                        .map_err(|error| PhoneError::io(error.to_string())),
+                    Ok(Err(error)) => Err(pair_error(error)),
+                    Err(_) => Err(PhoneError::new(PAIRING_STOPPED, PAIRING_STOPPED_TEXT)),
+                }
+            }
+        };
+        if let Err(error) = remove_dir(&staging_dir) {
+            tracing::warn!(kind = %error.kind, "phone: the pairing folder stays");
+        }
+        // The folder of all pairings goes when it is empty (an error: a
+        // pairing still uses it, or it is gone).
+        let _ = std::fs::remove_dir(self.data_dir.join(PAIRING_DIR));
+        let entry = moved?;
         self.emit_content(ui::PHONE_COMPUTERS, &Value::Null);
-        self.open(&entry.key).await?;
+        self.open_at(&entry.key, since).await?;
         self.ask_notices();
         self.release(
             since,
@@ -1107,11 +1274,37 @@ impl Phone {
         )
     }
 
-    /// Ends an open pairing ("Back").
+    /// Ends an open pairing ("Back"), also one that waits for the answer of
+    /// the computer: its computer never goes into the list.
     pub async fn pair_cancel(&self) {
         let pairing = self.inner.lock().await.pairing.take();
         if let Some(pairing) = pairing {
             pairing.cancel().await;
+        }
+        self.stop_finishing().await;
+    }
+
+    /// Stops a pairing that waits for the answer of the computer, and waits
+    /// up to [`PAIR_END_LIMIT`] for its end. Its result is dropped in any
+    /// case (`pair_finish` checks the stop and the epoch under `gate` before
+    /// it writes the list).
+    async fn stop_finishing(&self) {
+        let finishing = self.inner.lock().await.finishing.take();
+        let Some(mut finishing) = finishing else {
+            return;
+        };
+        finishing.stopped.store(true, Ordering::SeqCst);
+        finishing.abort.abort();
+        let ended = tokio::time::timeout(PAIR_END_LIMIT, async {
+            while !*finishing.ended.borrow_and_update() {
+                if finishing.ended.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await;
+        if ended.is_err() {
+            tracing::warn!("phone: a pairing did not end in time; its result is dropped");
         }
     }
 
@@ -1122,7 +1315,7 @@ impl Phone {
     ///
     /// Locked, or the list was not written.
     pub async fn remove_computer(&self, key: &str) -> Result<Removed, PhoneError> {
-        self.check()?;
+        let since = self.ticket()?;
         let open = self
             .inner
             .lock()
@@ -1139,9 +1332,15 @@ impl Phone {
             }
             None => false,
         };
-        self.list
-            .remove(key)
-            .map_err(|error| PhoneError::io(error.to_string()))?;
+        {
+            let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            if !self.same_epoch(since) {
+                return Err(started_again());
+            }
+            self.list
+                .remove(key)
+                .map_err(|error| PhoneError::io(error.to_string()))?;
+        }
         self.emit_content(ui::PHONE_COMPUTERS, &Value::Null);
         Ok(Removed {
             told_the_computer: told,
@@ -1196,6 +1395,7 @@ impl Phone {
             let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
             self.epoch.fetch_add(1, Ordering::SeqCst);
         }
+        // Also a pairing that waits for the computer (bounded wait).
         self.pair_cancel().await;
         self.stop_link().await;
         let keys = self.keys.clone();
@@ -1203,10 +1403,16 @@ impl Phone {
             .await
             .map_err(blocking_error)?
             .map_err(|error| PhoneError::io(forget_text(&error)))?;
+        // The key is gone. When a file does not go now, the app stays locked,
+        // and a second "Start again" completes the step (a missing key or
+        // file is no error).
         let list = self.data_dir.join(paired::FILE);
-        remove_file(&list)?;
-        remove_file(&list.with_extension("json.new"))?;
-        self.settings.remove().map_err(PhoneError::io)?;
+        remove_file(&list).map_err(after_the_key)?;
+        remove_file(&list.with_extension("json.new")).map_err(after_the_key)?;
+        remove_dir(&self.data_dir.join(PAIRING_DIR)).map_err(after_the_key)?;
+        self.settings
+            .remove()
+            .map_err(|why| after_the_key(PhoneError::io(why)))?;
         tracing::info!("phone: started again: a new key, an empty list, the default settings");
         self.load_key().await;
         self.ui.reload();
@@ -1239,9 +1445,16 @@ impl Phone {
     // -----------------------------------------------------------------------
     // The events of the computer
 
-    fn on_welcome(&self, key: &str, relay: Option<String>, restarted: bool) {
-        if let Err(error) = self.list.seen(key, self.clock.now_ms(), relay) {
-            tracing::warn!(%error, "phone: the time of the Welcome was not saved");
+    fn on_welcome(&self, key: &str, relay: Option<String>, restarted: bool, since: u64) {
+        let now = self.clock.now_ms();
+        {
+            let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            if !self.same_epoch(since) {
+                return;
+            }
+            if let Err(error) = self.list.seen(key, now, relay) {
+                tracing::warn!(%error, "phone: the time of the Welcome was not saved");
+            }
         }
         if restarted {
             self.emit_content(ui::PHONE_RESTARTED, &Value::Null);
@@ -1262,13 +1475,19 @@ impl Phone {
         self.emit_content(name, payload);
     }
 
-    fn on_notice(&self, notice: &Notice) {
+    fn on_notice(&self, notice: &Notice, since: u64) {
         let settings = self.settings.load().settings;
         let decision = notices::decide(notice, &settings, self.open_room_in_front().as_deref());
         if let Some(body) = decision.notification {
-            // The plugin can block: never in the event pump.
+            // The plugin can block: never in the event pump. A notice of a
+            // computer of before "Start again" does not show.
             let notifier = self.notifier.clone();
-            tokio::task::spawn_blocking(move || notifier.show(notices::TITLE, &body));
+            let epoch = self.epoch.clone();
+            tokio::task::spawn_blocking(move || {
+                if epoch.load(Ordering::SeqCst) == since {
+                    notifier.show(notices::TITLE, &body);
+                }
+            });
         }
         self.emit_content(
             ui::PHONE_NOTICE,
@@ -1276,11 +1495,41 @@ impl Phone {
         );
     }
 
-    async fn on_unpaired(&self, key: &str) {
-        if let Err(error) = self.list.remove(key) {
-            tracing::warn!(%error, "phone: the removed computer stays in the list");
+    async fn on_unpaired(&self, key: &str, since: u64) {
+        {
+            let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            if !self.same_epoch(since) {
+                return;
+            }
+            if let Err(error) = self.list.remove(key) {
+                tracing::warn!(%error, "phone: the removed computer stays in the list");
+            }
         }
         self.emit_content(ui::PHONE_COMPUTERS, &Value::Null);
+    }
+}
+
+/// The error of a command whose work "Start again" dropped.
+fn started_again() -> PhoneError {
+    PhoneError::new(STARTED_AGAIN, STARTED_AGAIN_TEXT)
+}
+
+/// An error of "Start again" after the key went.
+fn after_the_key(error: PhoneError) -> PhoneError {
+    PhoneError::io(format!(
+        "The key of this phone was removed, but not all of its data: {} The app stays locked. Start again on this phone once more.",
+        error.message
+    ))
+}
+
+fn remove_dir(path: &Path) -> Result<(), PhoneError> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(PhoneError::io(format!(
+            "The pairing folder was not removed: {}.",
+            error.kind()
+        ))),
     }
 }
 
@@ -1289,7 +1538,7 @@ fn remove_file(path: &Path) -> Result<(), PhoneError> {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(PhoneError::io(format!(
-            "The list of computers was not removed: {}",
+            "The list of computers was not removed: {}.",
             error.kind()
         ))),
     }
@@ -1345,13 +1594,18 @@ async fn pump(
     phone: std::sync::Weak<Phone>,
     link: Arc<Link>,
     key: String,
+    since: u64,
     mut events: tokio::sync::mpsc::Receiver<LinkEvent>,
 ) {
     while let Some(event) = events.recv().await {
         let Some(phone) = phone.upgrade() else { return };
+        // A link of before "Start again" gives nothing more.
+        if !phone.same_epoch(since) {
+            return;
+        }
         match event {
             LinkEvent::Welcome { restarted, .. } => {
-                phone.on_welcome(&key, link.relay(), restarted);
+                phone.on_welcome(&key, link.relay(), restarted, since);
             }
             LinkEvent::Push(Push::Event { seq, name, payload }) => {
                 phone.on_event(&name, &payload);
@@ -1367,16 +1621,19 @@ async fn pump(
                 member_name,
                 count,
             }) => {
-                phone.on_notice(&Notice {
-                    kind,
-                    room_name,
-                    member_name,
-                    count,
-                });
+                phone.on_notice(
+                    &Notice {
+                        kind,
+                        room_name,
+                        member_name,
+                        count,
+                    },
+                    since,
+                );
                 link.ack(seq).await;
             }
             LinkEvent::Unpaired => {
-                phone.on_unpaired(&key).await;
+                phone.on_unpaired(&key, since).await;
             }
         }
     }
