@@ -12,6 +12,10 @@
 //! test until the author decides on the version (section 7.5). The test also
 //! decodes each old frame sample of the file with the new type
 //! ([`decode_frame`]): a new field with no serde default is breaking.
+//! The `nullable.*` lines hold the fields that a reader accepts as `null`,
+//! found from the type, so a required field that becomes optional shows. A
+//! test decodes each sample with one more field in each JSON object, so a
+//! reader that refuses an unknown field fails.
 //!
 //! The list of the variants of each enum comes from serde itself
 //! ([`variant_names`]), not from a list that a person writes. A new variant
@@ -52,6 +56,10 @@ use crate::wire::{
 /// variant has: serde then refuses it and lists each variant that it knows.
 /// An empty list means that the probe or the text of serde changed: the
 /// tests fail on it.
+///
+/// serde also lists each alias (`#[serde(alias = "...")]`) as a name. The
+/// wire allows no alias on a variant (`docs/design-phone.md`, section 7.5):
+/// an alias would have no sample, so `each_variant_has_a_sample` fails.
 pub fn variant_names<T: DeserializeOwned>(probe: impl Fn(&str) -> Value) -> Vec<String> {
     let Err(error) = serde_json::from_value::<T>(probe("\u{1}")) else {
         return Vec::new();
@@ -152,11 +160,18 @@ pub fn decode_frame(kind: &str, json: &str) -> Result<(), String> {
 // Each sample is `(case, frame)`. Its key is `frame.<Kind>.<variant>`, and
 // `.<case>` after it when the case is not empty. The case `max` has the
 // largest value of each number type, so a narrower type does not compile.
-// Each optional value has one sample with a value and one with none.
+// Each optional value has one sample with a value and one with none. Each
+// open string field (a command, an event name, the kind of a failure or of a
+// notice) has one sample with a value that no list has (`unknown*`).
 
 const SAMPLE_KEY: [u8; KEY_BYTES] = [0x11; KEY_BYTES];
 const SAMPLE_PHONE: [u8; KEY_BYTES] = [0x22; KEY_BYTES];
 const SAMPLE_REQUEST: &str = "0123456789abcdef0123456789abcdef";
+
+/// A value of an open string field that no list has: the case
+/// `unknownKind`. A field that later gets a closed type does not decode this
+/// old sample, so the snapshot test marks the change.
+const UNKNOWN_KIND: &str = "zz_unknown_kind";
 
 fn counting<const N: usize>() -> [u8; N] {
     let mut bytes = [0u8; N];
@@ -244,6 +259,13 @@ fn reply_samples() -> Vec<(&'static str, Reply)> {
                 message: "m".into(),
             },
         ),
+        (
+            "unknownKind",
+            Reply::Failed {
+                kind: UNKNOWN_KIND.into(),
+                message: "m".into(),
+            },
+        ),
     ]
 }
 
@@ -260,12 +282,26 @@ fn push_samples() -> Vec<(&'static str, Push)> {
         member_name,
         count,
     };
+    let unknown_event = Push::Event {
+        seq: 1,
+        name: "zz://unknown".into(),
+        payload: json!({ "id": "r" }),
+    };
+    let unknown_notice = Push::Notice {
+        seq: 2,
+        kind: UNKNOWN_KIND.into(),
+        room_name: "Room".into(),
+        member_name: Some("Agent".into()),
+        count: 1,
+    };
     vec![
         ("", event(1)),
         ("max", event(u64::MAX)),
+        ("unknownName", unknown_event),
         ("", notice(2, Some("Agent".into()), 1)),
         ("max", notice(u64::MAX, Some("Agent".into()), u32::MAX)),
         ("noMember", notice(2, None, 1)),
+        ("unknownKind", unknown_notice),
     ]
 }
 
@@ -350,6 +386,15 @@ fn call_samples() -> Vec<(&'static str, Call)> {
                 confirmation: None,
             },
         ),
+        (
+            "unknownCommand",
+            Call {
+                command: "zz_unknown_command".into(),
+                args: json!({}),
+                request_id: None,
+                confirmation: None,
+            },
+        ),
     ]
 }
 
@@ -372,15 +417,19 @@ fn computer_version_samples() -> Vec<(&'static str, ComputerVersion)> {
 
 /// The arguments for each `Confirm::When` function (section 16.1). Each
 /// function reads only its own fields, so one set of arguments holds the
-/// fields of each function. `empty` must ask for a proof; `safe` and
-/// `safeOther` must not. A function that later asks for one of them breaks
-/// an old phone, which sends no proof. `tests/remote_surface.rs` checks each
-/// function against the JSON of the real Rust types.
-fn when_cases() -> [(&'static str, Value); 3] {
-    let safe = |preset: &str, answer: &str| {
+/// fields of each function. `empty` and each `risky*` case must ask for a
+/// proof; `safe` and `safeOther` must not. A function that later asks for a
+/// proof in a `safe` case breaks an old phone, which sends no proof. A
+/// function that later asks in fewer `risky` cases is compatible for the
+/// wire, but the reviewer sees it in the difference of the snapshot.
+/// `tests/remote_surface.rs` checks each function against the JSON of the
+/// real Rust types.
+fn when_cases() -> [(&'static str, Value); 6] {
+    let safe = |preset: &str, answer: &str, expected: bool| {
         json!({
             "answer": { "kind": answer },
             "defaults": { "permissionPreset": preset },
+            "expected": expected,
             "member": { "agent": { "permissionPreset": preset } },
             "on": false,
             "settings": { "apiKeyFallback": { "p": false }, "permissionPreset": preset },
@@ -388,10 +437,52 @@ fn when_cases() -> [(&'static str, Value); 3] {
             "trusted": false,
         })
     };
+    // Each risky case turns on each risky part. `spec` covers each path of
+    // `create_room`: the room switch, and an agent on Full auto with the
+    // switch off and with no switch.
+    let risky = |choice: &str, expected: bool, keys: Value, spec: Value| {
+        json!({
+            "answer": { "kind": "always_allow", "choice": choice },
+            "defaults": { "permissionPreset": "full_auto" },
+            "expected": expected,
+            "member": { "agent": { "permissionPreset": "full_auto" } },
+            "on": true,
+            "settings": { "apiKeyFallback": keys, "permissionPreset": "full_auto" },
+            "spec": spec,
+            "trusted": true,
+        })
+    };
     [
         ("empty", json!({})),
-        ("safe", safe("ask", "allow_once")),
-        ("safeOther", safe("edit_worktree", "deny")),
+        ("safe", safe("ask", "allow_once", false)),
+        ("safeOther", safe("edit_worktree", "deny", true)),
+        (
+            "risky",
+            risky(
+                "exact",
+                false,
+                json!({ "p": true }),
+                json!({ "agents": [{ "permissionPreset": "ask" }], "fullAuto": true }),
+            ),
+        ),
+        (
+            "riskyOther",
+            risky(
+                "first-word",
+                true,
+                json!({ "p": false, "q": true }),
+                json!({ "agents": [{ "permissionPreset": "full_auto" }], "fullAuto": false }),
+            ),
+        ),
+        (
+            "riskyThird",
+            risky(
+                "first-words",
+                true,
+                json!({ "p": "yes" }),
+                json!({ "agents": [{ "permissionPreset": "ask" }, { "permissionPreset": "full_auto" }] }),
+            ),
+        ),
     ]
 }
 
@@ -502,18 +593,105 @@ fn frame_key(kind: &str, tag: Option<&str>, case: &str, value: &Value) -> String
     key
 }
 
+/// The tag field of a frame kind, or `None` for a struct.
+fn frame_tag(kind: &str) -> Option<&'static str> {
+    FRAMES
+        .iter()
+        .find(|(name, _)| *name == kind)
+        .and_then(|(_, tag)| *tag)
+}
+
 fn add_frames<T: Serialize>(
     out: &mut BTreeMap<String, String>,
     kind: &str,
     samples: &[(&'static str, T)],
 ) {
-    let tag = FRAMES
-        .iter()
-        .find(|(name, _)| *name == kind)
-        .and_then(|(_, tag)| *tag);
+    let tag = frame_tag(kind);
     for (case, sample) in samples {
         let value = serde_json::to_value(sample).unwrap_or(Value::Null);
         out.insert(frame_key(kind, tag, case, &value), json_text(sample));
+    }
+}
+
+/// `true` when a reader of this build decodes the frame.
+fn decodes(kind: &str, value: &Value) -> bool {
+    decode_frame(kind, &value.to_string()).is_ok()
+}
+
+/// A copy of `root` with `value` at the JSON path `path`.
+fn with_value_at(root: &Value, path: &[String], value: Value) -> Value {
+    let mut copy = root.clone();
+    let pointer: String = path.iter().map(|part| format!("/{part}")).collect();
+    if let Some(slot) = copy.pointer_mut(&pointer) {
+        *slot = value;
+    }
+    copy
+}
+
+/// The fields of a frame sample that a reader of this build accepts as
+/// `null`, as JSON paths (`room`, `confirmation.requestId`), at each depth.
+/// A field that also accepts a value of another JSON kind (a
+/// `serde_json::Value`, such as `payload`) counts, and the walk does not go
+/// inside it. The tag field does not count.
+fn nullable_fields(
+    kind: &str,
+    root: &Value,
+    tag: Option<&str>,
+    path: &mut Vec<String>,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    let Some(node) = root.pointer(
+        &path
+            .iter()
+            .map(|part| format!("/{part}"))
+            .collect::<String>(),
+    ) else {
+        return;
+    };
+    let Some(object) = node.as_object() else {
+        return;
+    };
+    for (name, value) in object {
+        if path.is_empty() && Some(name.as_str()) == tag {
+            continue;
+        }
+        path.push(name.clone());
+        if decodes(kind, &with_value_at(root, path, Value::Null)) {
+            out.insert(path.join("."));
+        }
+        let opaque = decodes(kind, &with_value_at(root, path, json!([[]])));
+        if !opaque && value.is_object() {
+            nullable_fields(kind, root, tag, path, out);
+        }
+        path.pop();
+    }
+}
+
+/// The `nullable.<Kind>[.<variant>]` lines: for each frame variant, the
+/// fields that a reader accepts as `null`, over each of its samples. A field
+/// that an old reader requires and that joins this set breaks the old
+/// reader: a new writer can send `null` or leave it out.
+fn add_nullable(out: &mut BTreeMap<String, String>) {
+    let mut nullable: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+    for (key, json) in out.iter() {
+        let parts: Vec<&str> = key.split('.').collect();
+        let (Some(&"frame"), Some(kind)) = (parts.first(), parts.get(1)) else {
+            continue;
+        };
+        let tag = frame_tag(kind);
+        let end = if tag.is_some() { 3 } else { 2 }.min(parts.len());
+        let base = parts[1..end].join(".");
+        let value: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+        let fields = nullable.entry(base).or_default();
+        nullable_fields(kind, &value, tag, &mut Vec::new(), fields);
+    }
+    for (base, fields) in nullable {
+        let text = if fields.is_empty() {
+            "-".to_owned()
+        } else {
+            fields.into_iter().collect::<Vec<_>>().join(",")
+        };
+        out.insert(format!("nullable.{base}"), text);
     }
 }
 
@@ -541,20 +719,22 @@ pub fn protocol_sample() -> BTreeMap<String, String> {
     add_frames(&mut out, "PairRefusal", &pair_refusal_samples());
     add_frames(&mut out, "Call", &call_samples());
     add_frames(&mut out, "ComputerVersion", &computer_version_samples());
+    add_nullable(&mut out);
     for (kind, mut names) in wire_variants() {
         names.sort();
         out.insert(format!("variants.{kind}"), names.join(","));
     }
 
-    // The close codes.
+    // The close codes, by their number: only the number is on the wire
+    // (section 7.3). The name is for the reader of the file.
     for code in CloseCode::ALL {
         let name = serde_json::to_value(code)
             .ok()
             .and_then(|name| name.as_str().map(str::to_owned))
             .unwrap_or_else(|| format!("{code:?}"));
         out.insert(
-            format!("close.{name}"),
-            format!("{} tries_again={}", code.code(), code.tries_again()),
+            format!("close.code.{}", code.code()),
+            format!("{name} tries_again={}", code.tries_again()),
         );
     }
     out.insert("close.stoppingForUpdate".into(), text(STOPPING_FOR_UPDATE));
@@ -758,6 +938,33 @@ mod tests {
             frames += 1;
         }
         assert!(frames > 25, "{frames}");
+        // A reader ignores a field that it does not know (section 7.2): each
+        // sample decodes also with one more field in each JSON object.
+        fn with_unknown_fields(value: &mut Value) {
+            match value {
+                Value::Object(object) => {
+                    for inner in object.values_mut() {
+                        with_unknown_fields(inner);
+                    }
+                    object.insert("zzUnknownField".to_owned(), json!(1));
+                }
+                Value::Array(items) => items.iter_mut().for_each(with_unknown_fields),
+                _ => {}
+            }
+        }
+        for (key, json) in &sample {
+            let Some(rest) = key.strip_prefix("frame.") else {
+                continue;
+            };
+            let kind = rest.split('.').next().unwrap();
+            let mut value: Value = serde_json::from_str(json).unwrap();
+            with_unknown_fields(&mut value);
+            assert_eq!(
+                decode_frame(kind, &value.to_string()),
+                Ok(()),
+                "{key}: a reader must ignore a field that it does not know"
+            );
+        }
         // A sample with no field that the type needs does not decode.
         assert!(decode_frame("FromPhone", r#"{"type":"hello","protocol":1}"#).is_err());
         assert!(decode_frame("Nothing", "{}").is_err());
@@ -795,6 +1002,11 @@ mod tests {
             sample["variants.UpdateSide"], "computer,phone",
             "the list is sorted"
         );
+        assert_eq!(sample["nullable.FromPhone.interest"], "room");
+        assert_eq!(sample["nullable.FromComputer.welcome"], "-");
+        assert_eq!(sample["nullable.Call"], "args,confirmation,requestId");
+        assert_eq!(sample["nullable.Push.event"], "payload");
+        assert_eq!(sample["close.code.6"], "badFrame tries_again=false");
     }
 
     #[test]
@@ -806,14 +1018,15 @@ mod tests {
                 continue;
             };
             when += 1;
-            let expected = if rest.ends_with(".empty") {
+            let case = rest.rsplit('.').next().unwrap();
+            let expected = if case == "empty" || case.starts_with("risky") {
                 "proof"
             } else {
                 "none"
             };
             assert_eq!(value, expected, "{key}");
         }
-        assert!(when >= 27, "{when}");
+        assert!(when >= 54, "{when}");
         assert_eq!(sample["version.protocolInUse.belowOldest"], r#""phone""#);
         assert_eq!(
             sample["version.protocolInUse.newest"],

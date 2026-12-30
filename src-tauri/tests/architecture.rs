@@ -1107,13 +1107,12 @@ fn module_uses(source: &str, names: &[&str]) -> Vec<String> {
     let segment = Regex::new(&format!(r"\b(?:{names})\s*::|::\s*(?:{names})\b")).unwrap();
     let use_item = Regex::new(r"\b(?:use|extern\s+crate)\b[^;]*;").unwrap();
     let word = Regex::new(&format!(r"\b(?:{names})\b")).unwrap();
-    let root_glob = Regex::new(r"\buse\s+(?:::)?\s*crate\s*::\s*(?:\*|\{[^;]*\*)").unwrap();
     let code = lex(source).code;
     let mut hits: Vec<(usize, String)> = segment
         .find_iter(&code)
-        .chain(root_glob.find_iter(&code))
         .map(|hit| (hit.start(), hit.as_str().to_owned()))
         .collect();
+    hits.extend(root_globs(&code));
     for item in use_item.find_iter(&code) {
         for hit in word.find_iter(item.as_str()) {
             hits.push((item.start() + hit.start(), item.as_str().to_owned()));
@@ -1129,23 +1128,105 @@ fn module_uses(source: &str, names: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// Rule 7: the modules that `src/remote/` does not reach, also through
-/// `Core::store` or `Core::supervisors`.
+/// Rule 7: the modules that `src/remote/` does not reach.
 const STORE_HUB_SUPERVISOR: &[&str] = &["store", "hub", "supervisor", "supervisors"];
 
-/// Rule 7: each call of an accessor of `Core` that gives the store, the hub
-/// or the supervisor, and each field of such a name: `core.store()`,
-/// `core.hub.send(x)`, `self.core.supervisors()`. The form `Core::store(&c)`
-/// is a path segment, which [`module_uses`] finds. A field or a method of
-/// another type with such a name also counts: no such name in `src/remote/`.
-fn core_accessor_uses(source: &str) -> Vec<String> {
-    static ACCESSOR: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\.\s*(?:store|hub|supervisors?)\b").unwrap());
+/// Rule 7: the accessors of `Core` that `src/remote/` may call. Each other
+/// accessor (`store`, `hub`, `supervisors`, `processes`, `bus`, `providers`,
+/// `git`, `notices`, and each new one) is refused. `events` gives the event
+/// sink (design section 6.2), and `data_dir` only a path (`remote.json`,
+/// section 9.2).
+const REMOTE_MAY_CALL: &[&str] = &["events", "data_dir"];
+
+/// Rule 7: the accessors of `Core` in `src/state.rs`: each `pub fn` of
+/// `impl Core` that takes only `&self` and gives a reference
+/// (`-> &T` or `-> Option<&T>`).
+fn core_accessors() -> Vec<String> {
+    let source = fs::read_to_string(src_dir().join("state.rs")).unwrap();
+    let code = lex(&source).code;
+    let start = code
+        .find("\nimpl Core {")
+        .expect("state.rs has `impl Core {`");
+    let end = code[start + 1..]
+        .find("\n}")
+        .map_or(code.len(), |end| start + 1 + end);
+    let accessor =
+        Regex::new(r"\bpub\s+fn\s+(\w+)\s*\(\s*&\s*self\s*\)\s*->\s*(?:Option\s*<\s*)?&").unwrap();
+    accessor
+        .captures_iter(&code[start..end])
+        .map(|captures| captures[1].to_owned())
+        .collect()
+}
+
+/// Rule 7: each call of a refused accessor of `Core`, and each field of such
+/// a name: `core.store()`, `core.hub.send(x)`, `self.core.r#bus()`, and the
+/// path form `Core::processes(core)`. A field or a method of another type
+/// with such a name also counts: no such name in `src/remote/`. A macro that
+/// builds the call from its parts (`$c.$m()`) is not found.
+fn core_accessor_uses(source: &str, refused: &[String]) -> Vec<String> {
+    if refused.is_empty() {
+        return Vec::new();
+    }
+    let names = refused.join("|");
+    let accessor = Regex::new(&format!(r"(?:\.|\bCore\s*::)\s*(?:r#)?(?:{names})\b")).unwrap();
     let code = lex(source).code;
-    ACCESSOR
+    accessor
         .find_iter(&code)
         .map(|hit| format!("line {}: {}", line_at(&code, hit.start()), hit.as_str()))
         .collect()
+}
+
+/// Rule 7: the refused accessors of `Core`.
+fn refused_accessors() -> Vec<String> {
+    core_accessors()
+        .into_iter()
+        .filter(|name| !REMOTE_MAY_CALL.contains(&name.as_str()))
+        .collect()
+}
+
+/// Each glob import of the root of the crate: `use crate::*;`, or a `*` at
+/// the top level of the group of `use crate::{...};`. A glob in a deeper
+/// group (`use crate::{model::*, x};`) is a glob of that module. `super` is
+/// not resolved: what it names depends on the file and on each inline
+/// `mod`, so `use super::super::*;` is not found.
+fn root_globs(code: &str) -> Vec<(usize, String)> {
+    static ROOT_USE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\buse\s+(?:::\s*)?crate\s*::\s*([^;]*);").unwrap());
+    let mut out = Vec::new();
+    for captures in ROOT_USE.captures_iter(code) {
+        let (Some(item), Some(rest)) = (captures.get(0), captures.get(1)) else {
+            continue;
+        };
+        let rest = rest.as_str().trim();
+        let glob = if rest == "*" {
+            true
+        } else if let Some(group) = rest.strip_prefix('{').and_then(|g| g.strip_suffix('}')) {
+            // The items at depth 0 of the group.
+            let mut depth = 0usize;
+            let mut items = vec![String::new()];
+            for c in group.chars() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => depth = depth.saturating_sub(1),
+                    ',' if depth == 0 => {
+                        items.push(String::new());
+                        continue;
+                    }
+                    _ => {}
+                }
+                if let Some(last) = items.last_mut() {
+                    last.push(c);
+                }
+            }
+            items.iter().any(|item| item.trim() == "*")
+        } else {
+            false
+        };
+        if glob {
+            out.push((item.start(), item.as_str().to_owned()));
+        }
+    }
+    out
 }
 
 /// Rule 6: each use of remote access in one file.
@@ -1252,20 +1333,21 @@ fn remote_access_does_not_write_the_store_or_call_the_hub() {
         // Issue 0.2 of the phone design makes the module.
         return;
     }
+    let refused = refused_accessors();
     let mut errors = Vec::new();
     for (file, source) in rust_files(&dir) {
         for hit in module_uses(&source, STORE_HUB_SUPERVISOR)
             .into_iter()
-            .chain(core_accessor_uses(&source))
+            .chain(core_accessor_uses(&source, &refused))
         {
             errors.push(format!("{file}: {hit}"));
         }
     }
     assert!(
         errors.is_empty(),
-        "src/remote/ calls the store, the hub or the supervisor; call commands::<name>_with \
-         (docs/design-phone.md, section 4.2). No module, field or method of src/remote/ has \
-         one of these names either:\n{}",
+        "src/remote/ calls the store, the hub, the supervisor or an accessor of Core that is \
+         not in REMOTE_MAY_CALL; call commands::<name>_with (docs/design-phone.md, section \
+         4.2). No module, field or method of src/remote/ has one of these names either:\n{}",
         errors.join("\n")
     );
 }
@@ -1341,14 +1423,35 @@ fn the_remote_checks_find_each_form() {
         "let background_color = 1;",
         "use super::*;",
         "use crate::model::*;",
+        "use crate::{model::*, commands};",
+        "use crate::{model::{A, *}};",
         "extern crate std;",
     ] {
         assert!(remote_access_uses(quiet).is_empty(), "found: {quiet}");
     }
     // Rule 7, in both directions.
+    // The accessors come from `impl Core` in `src/state.rs`.
+    let refused = refused_accessors();
+    for name in [
+        "store",
+        "hub",
+        "supervisors",
+        "processes",
+        "bus",
+        "providers",
+        "git",
+        "notices",
+    ] {
+        assert!(refused.iter().any(|refused| refused == name), "{name}");
+    }
+    assert!(
+        !refused
+            .iter()
+            .any(|name| name == "events" || name == "data_dir")
+    );
     let rule_7 = |source: &str| -> Vec<String> {
         let mut hits = module_uses(source, STORE_HUB_SUPERVISOR);
-        hits.extend(core_accessor_uses(source));
+        hits.extend(core_accessor_uses(source, &refused));
         hits
     };
     for found in [
@@ -1366,6 +1469,12 @@ fn the_remote_checks_find_each_form() {
         "fn f(&self) { self.core.supervisors.stop(x); }",
         "fn f(core: &Core) { let s = Core::store(core); }",
         "fn f(core: &Core) { let s = Core::supervisors(core); }",
+        "fn f(core: &Core) { core.processes(); }",
+        "fn f(core: &Core) { core.bus(); }",
+        "fn f(core: &Core) { core.providers(); }",
+        "fn f(core: &Core) { core.git(); }",
+        "fn f(core: &Core) { core.r#store(); }",
+        "fn f(core: &Core) { Core::r#processes(core); }",
     ] {
         assert!(!rule_7(found).is_empty(), "not found: {found}");
     }
@@ -1373,6 +1482,8 @@ fn the_remote_checks_find_each_form() {
         "use crate::commands::post_message_with;",
         "fn f(core: &Core) { commands::post_message_with(core, args); }",
         "fn f(core: &Core) { core.events().emit(x); }",
+        "fn f(core: &Core) { core.data_dir(); }",
+        "fn f(x: &Thing) { x.gitignore(); x.business(); }",
         "use aichatrooms_remote::identity::KeyStore;",
         "// crate::store and core.hub()",
         "fn f(x: &Ledger) { x.stored(); x.hub_id; }",

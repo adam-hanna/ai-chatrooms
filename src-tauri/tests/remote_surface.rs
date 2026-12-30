@@ -559,7 +559,75 @@ struct Difference {
     breaks: Option<&'static str>,
 }
 
-fn difference(key: &str, old: Option<&String>, new: Option<&String>) -> Difference {
+/// `true` when the JSON of `sample` has the field at the path `a.b`.
+fn has_path(sample: &str, path: &str) -> bool {
+    let Ok(value) = serde_json::from_str::<Value>(sample) else {
+        return false;
+    };
+    let pointer: String = path.split('.').map(|part| format!("/{part}")).collect();
+    value.pointer(&pointer).is_some()
+}
+
+/// The fields of a `nullable.*` line.
+fn field_set(line: Option<&String>) -> BTreeSet<&str> {
+    line.map(String::as_str)
+        .unwrap_or("-")
+        .split(',')
+        .filter(|field| *field != "-")
+        .collect()
+}
+
+/// A `wire.nullable.<Kind>[.<variant>]` line. A field that joins the set and
+/// that an old sample of the variant has breaks an old reader, which requires
+/// it. A new field may join it. A field that leaves the set breaks an old
+/// writer, which can send `null`.
+fn nullable_breaks(
+    key: &str,
+    old: Option<&String>,
+    new: Option<&String>,
+    old_file: &BTreeMap<String, String>,
+) -> Option<&'static str> {
+    let (Some(_), Some(_)) = (old, new) else {
+        return old.map(|_| "an old writer still sends this frame");
+    };
+    let (old_set, new_set) = (field_set(old), field_set(new));
+    if !old_set.is_subset(&new_set) {
+        return Some("an old writer can send null for this field");
+    }
+    let base = key.trim_start_matches("wire.nullable.");
+    let frame = format!("wire.frame.{base}");
+    let old_samples: Vec<&String> = old_file
+        .iter()
+        .filter(|(sample, _)| sample.as_str() == frame || sample.starts_with(&format!("{frame}.")))
+        .map(|(_, json)| json)
+        .collect();
+    let joined_old_field = new_set
+        .difference(&old_set)
+        .any(|field| old_samples.iter().any(|json| has_path(json, field)));
+    joined_old_field.then_some("an old reader requires this field, and a new writer can send null")
+}
+
+/// A `wire.close.code.<number>` line: only the number is on the wire. A new
+/// number is compatible: a phone treats a code that it does not know as a
+/// normal close (section 7.3). A removed number breaks, because the rule is
+/// "never renumber, never use a number again". A new name of the same code
+/// is compatible; a change of `tries_again` is not.
+fn close_code_breaks(old: Option<&String>, new: Option<&String>) -> Option<&'static str> {
+    let behaviour = |line: &String| line.split_once(' ').map(|(_, rest)| rest.to_owned());
+    match (old, new) {
+        (None, Some(_)) => None,
+        (Some(old), Some(new)) if behaviour(old) == behaviour(new) => None,
+        (Some(_), Some(_)) => Some("an old phone acts on this close code in another way"),
+        _ => Some("a close code is never removed or used again"),
+    }
+}
+
+fn difference(
+    key: &str,
+    old: Option<&String>,
+    new: Option<&String>,
+    old_file: &BTreeMap<String, String>,
+) -> Difference {
     let line = match (old, new) {
         (Some(_), None) => format!("{key}: removed"),
         (None, Some(new)) => format!("{key}: added ({new})"),
@@ -578,6 +646,17 @@ fn difference(key: &str, old: Option<&String>, new: Option<&String>) -> Differen
             (Some(_), None) => Some("an old phone calls or gets it"),
             _ => Some("an old phone keeps the old rule (no request ID, or no proof)"),
         }
+    } else if key == "wire.variants.CloseCode" {
+        // The wire carries the number: the `wire.close.code.*` lines decide.
+        None
+    } else if key.starts_with("wire.close.code.") {
+        close_code_breaks(old, new)
+    } else if key.starts_with("wire.close.") && key != "wire.close.stoppingForUpdate" {
+        // A line of a close code by its name (issue 0.1): the name is not on
+        // the wire.
+        None
+    } else if key.starts_with("wire.nullable.") {
+        nullable_breaks(key, old, new, old_file)
     } else if key.starts_with("wire.variants.") {
         match (old, new) {
             (None, Some(_)) => None,
@@ -632,7 +711,7 @@ fn differences(old: &BTreeMap<String, String>, new: &BTreeMap<String, String>) -
     let keys: BTreeSet<&String> = old.keys().chain(new.keys()).collect();
     keys.into_iter()
         .filter(|key| old.get(*key) != new.get(*key))
-        .map(|key| difference(key, old.get(key), new.get(key)))
+        .map(|key| difference(key, old.get(key), new.get(key), old))
         .collect()
 }
 
@@ -817,6 +896,80 @@ fn the_snapshot_rules_find_each_breaking_change() {
         [true]
     );
     assert_eq!(breaks(&[], &[("wire.variants.New", "a")]), [false]);
+    // A required field that becomes optional breaks; a new optional field
+    // does not; a field that leaves the set breaks.
+    let interest = r#"{"front":true,"room":"r","type":"interest"}"#;
+    assert_eq!(
+        breaks(
+            &[
+                ("wire.frame.FromPhone.interest", interest),
+                ("wire.nullable.FromPhone.interest", "-"),
+            ],
+            &[
+                ("wire.frame.FromPhone.interest", interest),
+                ("wire.nullable.FromPhone.interest", "room"),
+            ]
+        ),
+        [true]
+    );
+    assert_eq!(
+        breaks(
+            &[
+                ("wire.frame.FromPhone.interest", interest),
+                ("wire.nullable.FromPhone.interest", "room"),
+            ],
+            &[
+                ("wire.frame.FromPhone.interest", interest),
+                ("wire.nullable.FromPhone.interest", "room,tab"),
+            ]
+        ),
+        [false]
+    );
+    assert_eq!(
+        breaks(
+            &[("wire.nullable.FromPhone.interest", "room")],
+            &[("wire.nullable.FromPhone.interest", "-")]
+        ),
+        [true]
+    );
+    assert_eq!(
+        breaks(&[], &[("wire.nullable.FromPhone.new", "-")]),
+        [false]
+    );
+    // A close code: only the number is on the wire.
+    assert_eq!(
+        breaks(&[], &[("wire.close.code.7", "busy tries_again=false")]),
+        [false]
+    );
+    assert_eq!(
+        breaks(
+            &[("wire.close.code.6", "badFrame tries_again=false")],
+            &[("wire.close.code.6", "wrongFrame tries_again=false")]
+        ),
+        [false]
+    );
+    assert_eq!(
+        breaks(
+            &[("wire.close.code.6", "badFrame tries_again=false")],
+            &[("wire.close.code.6", "badFrame tries_again=true")]
+        ),
+        [true]
+    );
+    assert_eq!(
+        breaks(&[("wire.close.code.6", "badFrame tries_again=false")], &[]),
+        [true]
+    );
+    assert_eq!(
+        breaks(
+            &[("wire.variants.CloseCode", "a,b")],
+            &[("wire.variants.CloseCode", "a,b,c")]
+        ),
+        [false]
+    );
+    assert_eq!(
+        breaks(&[("wire.close.badFrame", "6 tries_again=false")], &[]),
+        [false]
+    );
     // A rule of a proof that asks in more cases breaks; in fewer, it does not.
     assert_eq!(
         breaks(
