@@ -236,3 +236,26 @@
 .settings-changed p {
   margin: 0;
 }
+
+/* The dialog "Third-party notices" (#605): a wider box, and the text scrolls. */
+.room-actions-dialog.settings-notices-dialog {
+  width: min(48rem, 100%);
+}
+
+.settings-notices {
+  max-height: 60vh;
+  margin: 0;
+  overflow: auto;
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius);
+  background: var(--color-surface-muted);
+}
+
+.settings-notices pre {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: ui-monospace, monospace;
+  font-size: 0.8rem;
+}

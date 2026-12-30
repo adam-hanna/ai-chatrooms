@@ -64,9 +64,17 @@ The path and the size of the database, the log folder, and **Show in file manage
 
 ## Updates {#updates}
 
-- The version of the app.
+- The version of the app, and **Third-party notices**: see [Third-party notices](#third-party-notices).
 - **Check for updates**, on by default. When it is off, the app sends no update request. The text under the switch says what a check sends: see [The update check](./data-and-privacy#update-check).
 - **Check now**, with the time and the result of the last check.
 - The new version, also a version that you skipped, with **Show update**. It opens the dialog of the update.
 
 A build with no public key of the updater shows "Updates are not set up in this build." and sends no request. [Updates](../install#updates) tells what the app does at an update.
+
+### Third-party notices {#third-party-notices}
+
+The app contains code of other projects: the Rust crates of the program and the npm packages of the user interface. **Third-party notices** shows the name, the version and the licence of each one, and their licence texts. Each package of the app also holds this text as a file, `THIRD-PARTY-NOTICES.txt`:
+
+- **macOS:** `AI Chatrooms.app/Contents/Resources/THIRD-PARTY-NOTICES.txt`.
+- **Windows:** in the install folder, next to the app.
+- **Linux:** `/usr/lib/AI Chatrooms/THIRD-PARTY-NOTICES.txt` for the Debian package, and the same path inside the AppImage.

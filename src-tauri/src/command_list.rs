@@ -88,6 +88,7 @@ command_list! {
     start_fresh,
     start_update,
     stop_turn,
+    third_party_notices,
     update_room,
     worktree_status,
 }

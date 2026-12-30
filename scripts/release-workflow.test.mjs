@@ -6,7 +6,7 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: the tests read the GitHub expressions (`${{ }}`) of the workflow as text.
 
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -487,6 +487,107 @@ describe("the build jobs have what the checks of ci.yml need", () => {
     expect(ci).toContain('AICHATROOMS_NO_LOGIN_SHELL: "1"');
     const check = readFileSync(join(root, "scripts", "check.mjs"), "utf8");
     expect(check).toContain('AICHATROOMS_NO_LOGIN_SHELL: "1"');
+  });
+});
+
+// The notices of the third-party code (#605): each build of a package writes
+// the notices file for its target and gives the overlay to Tauri, and each
+// smoke test of the workflow fails when the package has no notices file.
+describe("the notices file in each package", () => {
+  const scripts = JSON.parse(readFileSync(join(root, "package.json"), "utf8")).scripts;
+  const overlay = "--config src-tauri/tauri.notices.conf.json";
+  const notices = "node scripts/third-party-notices.mjs";
+
+  test("the macOS, Windows and bundle builds write the file for their target first", () => {
+    const builds = {
+      "release:mac": "aarch64-apple-darwin",
+      "release:windows": "x86_64-pc-windows-msvc",
+    };
+    for (const [name, target] of Object.entries(builds)) {
+      expect(scripts[name], name).toMatch(
+        new RegExp(
+          `^${notices} --target ${target} && .*tauri build .*--target ${target} ${overlay} -- --locked$`,
+        ),
+      );
+    }
+    expect(scripts.bundle).toMatch(
+      new RegExp(`^${notices} && tauri build .* ${overlay} -- --locked$`),
+    );
+  });
+
+  test("the Linux build writes the file for x64 before tauri build, with the overlay", () => {
+    const linux = readFileSync(join(root, "scripts", "release-linux.mjs"), "utf8");
+    const write = linux.indexOf(
+      'run("node", [join("scripts", "third-party-notices.mjs"), "--target", TARGET]);',
+    );
+    const build = linux.indexOf('"build",\n      "--bundles",\n      "deb,appimage",');
+    expect(write).toBeGreaterThan(-1);
+    expect(build).toBeGreaterThan(write);
+    expect(linux).toContain('"--config",\n      join("src-tauri", "tauri.notices.conf.json"),');
+    expect(linux).toContain('const TARGET = "x86_64-unknown-linux-gnu";');
+  });
+
+  test.skipIf(process.platform !== "darwin")(
+    "the macOS smoke test stops with exit code 1 when the notices file is missing or bad",
+    () => {
+      const app = mkdtempSync(join(tmpdir(), "aichatrooms-smoke-notices-"));
+      try {
+        const smoke = () =>
+          spawnSync(process.execPath, [join(root, "scripts", "release-smoke.mjs"), app], {
+            encoding: "utf8",
+          });
+        const missing = smoke();
+        expect(missing.status).toBe(1);
+        expect(missing.stderr).toMatch(
+          /^release-smoke: FAIL: the package has no THIRD-PARTY-NOTICES\.txt at [^\n]*\n$/,
+        );
+        // The test stops there: it starts no app.
+        expect(missing.stdout).toBe("");
+        mkdirSync(join(app, "Contents", "Resources"), { recursive: true });
+        writeFileSync(join(app, "Contents", "Resources", "THIRD-PARTY-NOTICES.txt"), "Other\n");
+        const bad = smoke();
+        expect(bad.status).toBe(1);
+        expect(bad.stderr).toMatch(/^release-smoke: FAIL: [^\n]* does not start with [^\n]*\n$/);
+        expect(bad.stdout).toBe("");
+      } finally {
+        rmSync(app, { recursive: true, force: true });
+      }
+    },
+  );
+
+  test("each smoke test of the workflow checks the file of its package", () => {
+    const smoke = (name) => readFileSync(join(root, "scripts", name), "utf8");
+    expect(smoke("release-smoke.mjs")).toContain(
+      'checkNoticesFile(join(app, "Contents", "Resources", NOTICES_FILE))',
+    );
+    expect(smoke("release-smoke-windows.mjs")).toContain(
+      "checkNoticesFile(join(installDir, NOTICES_FILE))",
+    );
+    const linux = smoke("release-smoke-linux.mjs");
+    expect(linux).toContain('checkNoticesFile(join("/usr/lib", config.productName, NOTICES_FILE))');
+    expect(linux).toContain('join(run.image, "usr", "lib", config.productName, NOTICES_FILE)');
+    // The workflow runs each of them on the files that the user downloads.
+    expect(stepsOf(job("macos")).some((s) => s.includes("node scripts/release-smoke.mjs"))).toBe(
+      true,
+    );
+    expect(
+      stepsOf(job("windows")).some((s) => s.includes("node scripts/release-smoke-windows.mjs")),
+    ).toBe(true);
+    const linuxSteps = stepsOf(job("linux"));
+    expect(linuxSteps.some((s) => s.includes("node scripts/release-smoke-linux.mjs"))).toBe(true);
+    expect(
+      linuxSteps.some((s) => s.includes("node scripts/release-smoke-linux-containers.mjs")),
+    ).toBe(true);
+    for (const [name, command] of [
+      ["macos", "run: pnpm release:mac"],
+      ["windows", "run: pnpm release:windows"],
+      ["linux", "run: pnpm release:linux"],
+    ]) {
+      expect(
+        stepsOf(job(name)).some((s) => s.includes(command)),
+        name,
+      ).toBe(true);
+    }
   });
 });
 
