@@ -107,6 +107,8 @@ struct FakeApp {
     remote: Mutex<RemoteSeen>,
     off_marked: Mutex<Option<bool>>,
     mark_reads: AtomicUsize,
+    /// Each moment of the loop reads the remote state one time first.
+    remote_reads: AtomicUsize,
     rooms: Mutex<Result<usize, String>>,
     /// The read of the agents never ends.
     rooms_hang: bool,
@@ -123,6 +125,7 @@ impl FakeApp {
             remote: Mutex::new(remote),
             off_marked: Mutex::new(Some(false)),
             mark_reads: AtomicUsize::new(0),
+            remote_reads: AtomicUsize::new(0),
             rooms: Mutex::new(Ok(0)),
             rooms_hang: false,
             holds_exit: false,
@@ -139,6 +142,10 @@ impl FakeApp {
     fn mark_reads(&self) -> usize {
         self.mark_reads.load(Ordering::SeqCst)
     }
+
+    fn remote_reads(&self) -> usize {
+        self.remote_reads.load(Ordering::SeqCst)
+    }
 }
 
 #[async_trait]
@@ -148,6 +155,7 @@ impl AppParts for FakeApp {
     }
 
     fn remote(&self) -> RemoteSeen {
+        self.remote_reads.fetch_add(1, Ordering::SeqCst);
         self.remote.lock().unwrap().clone()
     }
 
@@ -393,7 +401,12 @@ fn row_on_close_hides_the_window_and_tells_the_first_time() {
         });
         rigs.push(rig);
     }
-    std::thread::sleep(Duration::from_millis(100));
+    // The first close wrote the mark, then told: wait for its panel. The
+    // later closes found the mark before their panel.
+    wait_until("the panel of the first close", || {
+        rigs[0].panels.told.lock().unwrap().len() == 1
+    });
+    std::thread::sleep(Duration::from_millis(50));
     // One panel over the three closes of the same data directory.
     let told: usize = rigs
         .iter()
@@ -1302,23 +1315,38 @@ fn a_close_counts_itself_after_the_window_went_away() {
     }
 }
 
+/// Wakes the loop until it ran `count` more moments: each moment reads the
+/// remote state one time first, so the second read after a change proves
+/// that one whole moment saw the change. No fixed time: a slow runner only
+/// takes longer.
+async fn moments(rig: &Arc<Rig>, count: usize) {
+    let rig = Arc::clone(rig);
+    tokio::task::spawn_blocking(move || {
+        let target = rig.app.remote_reads() + count;
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while rig.app.remote_reads() < target {
+            assert!(Instant::now() < deadline, "the loop did not run");
+            rig.background.wake();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    })
+    .await
+    .unwrap();
+}
+
 /// A read of the mark "off" that fails changes nothing for the login item
 /// (verify 2, P3-1). Only a mark that exists removes it at the start.
 #[tokio::test]
 async fn a_failed_read_of_the_mark_keeps_the_login_item() {
-    let rig = rig(RigOptions {
+    let rig = Arc::new(rig(RigOptions {
         remote: view(RemoteState::Off),
         ..RigOptions::default()
-    });
+    }));
     *rig.login.enabled.lock().unwrap() = true;
     *rig.app.off_marked.lock().unwrap() = None;
     let task = tokio::spawn(Arc::clone(&rig.background).run());
-    let app = Arc::clone(&rig.app);
-    tokio::task::spawn_blocking(move || wait_until("a read of the mark", || app.mark_reads() >= 1))
-        .await
-        .unwrap();
-    rig.background.wake();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    moments(&rig, 3).await;
+    assert!(rig.app.mark_reads() >= 1);
     assert!(*rig.login.enabled.lock().unwrap());
     assert!(rig.login_calls().is_empty());
     rig.background.end();
@@ -1326,42 +1354,77 @@ async fn a_failed_read_of_the_mark_keeps_the_login_item() {
 }
 
 /// The loop reads the mark one time for each period of `off`, not at each
-/// moment (verify 2, P3-1).
+/// moment (verify 2, P3-1). It waits for counts of moments, not for a time
+/// (verify 3, P3-B).
 #[tokio::test]
 async fn the_loop_reads_the_mark_once_for_each_period_of_off() {
-    let rig = rig(RigOptions {
+    let rig = Arc::new(rig(RigOptions {
         remote: view(RemoteState::Off),
         ..RigOptions::default()
-    });
+    }));
     let task = tokio::spawn(Arc::clone(&rig.background).run());
-    let steps = |rig: &Rig| {
-        for _ in 0..5 {
-            rig.background.wake();
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    };
-    let app = Arc::clone(&rig.app);
-    tokio::task::spawn_blocking(move || wait_until("a read of the mark", || app.mark_reads() >= 1))
-        .await
-        .unwrap();
-    let rig = tokio::task::spawn_blocking(move || {
-        steps(&rig);
-        rig
-    })
-    .await
-    .unwrap();
+    moments(&rig, 5).await;
     assert_eq!(rig.app.mark_reads(), 1, "one read while off");
     // On, then off again: a new period, one more read.
     rig.set_remote(view(RemoteState::On));
-    let rig = tokio::task::spawn_blocking(move || {
-        steps(&rig);
-        rig.set_remote(view(RemoteState::Off));
-        steps(&rig);
-        rig
-    })
-    .await
-    .unwrap();
+    moments(&rig, 2).await;
+    rig.set_remote(view(RemoteState::Off));
+    moments(&rig, 5).await;
     assert_eq!(rig.app.mark_reads(), 2);
     rig.background.end();
     task.await.unwrap();
+}
+
+/// The probe of verify 3 (P3-A): `failed`, then a "Turn off", whose state
+/// `off` comes before its mark. The loop reads "no mark" at the first
+/// moment of `off`, but the `failed` of this run already makes the `off` a
+/// choice of the user: the login item goes, with no wait for the mark.
+#[tokio::test]
+async fn a_turn_off_after_a_failed_start_removes_the_login_item() {
+    let rig = Arc::new(rig(RigOptions {
+        remote: view_with(
+            RemoteState::Failed {
+                reason: Reason::KeyStoreLocked,
+            },
+            true,
+            StayAwake::Never,
+        ),
+        ..RigOptions::default()
+    }));
+    *rig.login.enabled.lock().unwrap() = true;
+    let task = tokio::spawn(Arc::clone(&rig.background).run());
+    moments(&rig, 2).await;
+    assert!(rig.login_calls().is_empty(), "failed: no change");
+    // "Turn off": the state first, the mark a moment later.
+    rig.set_remote(view_with(RemoteState::Off, false, StayAwake::Never));
+    moments(&rig, 2).await;
+    assert_eq!(rig.app.mark_reads(), 1);
+    assert!(!*rig.login.enabled.lock().unwrap());
+    *rig.app.off_marked.lock().unwrap() = Some(true);
+    moments(&rig, 3).await;
+    assert_eq!(rig.login_calls(), ["is_enabled", "disable"], "one removal");
+    rig.background.end();
+    task.await.unwrap();
+}
+
+/// The tray's "Turn off" waits for its answer at most
+/// `TURN_OFF_ANSWER_LIMIT` (design 9.4: its answer can wait for the lock).
+/// Then the tray takes a new click, and the first change runs on.
+#[tokio::test(start_paused = true)]
+async fn the_turn_off_of_the_tray_waits_for_its_answer_at_most_the_limit() {
+    let rig = rig(RigOptions {
+        remote: view(RemoteState::On),
+        ..RigOptions::default()
+    });
+    let held = rig.app.turn_off_gate.acquire_many(1000).await.unwrap();
+    rig.background.turn_off();
+    tokio::time::sleep(TURN_OFF_ANSWER_LIMIT / 2).await;
+    assert!(rig.background.turning_off.load(Ordering::SeqCst));
+    tokio::time::sleep(TURN_OFF_ANSWER_LIMIT).await;
+    assert!(!rig.background.turning_off.load(Ordering::SeqCst));
+    // A new click runs a second change while the first one still waits.
+    rig.background.turn_off();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert_eq!(rig.app.calls(), ["turn_off", "turn_off"]);
+    drop(held);
 }

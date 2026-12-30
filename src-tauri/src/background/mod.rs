@@ -76,6 +76,13 @@ pub const AGENTS_POLL: Duration = Duration::from_secs(15);
 /// The most time of the read of the agents that work.
 pub const AGENTS_READ_LIMIT: Duration = Duration::from_secs(2);
 
+/// The longest wait of the tray's "Turn off" for its answer
+/// (`docs/design-phone.md`, section 9.4: the effects of "Turn off" come at
+/// once, and its answer can wait for the lock of the changes). After it the
+/// tray takes a new click; the change runs on in its own task and is not
+/// cancelled.
+pub const TURN_OFF_ANSWER_LIMIT: Duration = Duration::from_secs(10);
+
 /// What a close of the main window does (`docs/design-phone.md`, section
 /// 13.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,9 +210,13 @@ pub struct Engine {
     /// The last wish with no act of the window: the answer to a moment with
     /// old facts.
     last: Wanted,
-    /// Remote access was `on` or `starting` in this run. Only then is a
-    /// later `off` a choice of the user for the login item: an `off` at the
-    /// start can be a slow read of the settings (review of PR #601, P2-1).
+    /// Remote access was `on`, `starting` or `failed` in this run. Only then
+    /// is a later `off` a choice of the user for the login item: an `off` at
+    /// the start can be a slow read of the settings (review of PR #601,
+    /// P2-1). The service is `failed` only after a start that the file asked
+    /// for, and it leaves `failed` for `off` only by a "Turn off" or a
+    /// "Reset"; "Turn off" sets `off` before it writes the mark, so the
+    /// mark alone would come too late (verify 3, P3-A).
     seen_on: bool,
     /// The time of a start with `--hidden` that is not decided yet.
     start: Option<Instant>,
@@ -240,7 +251,15 @@ impl Engine {
             // woke the loop, so the next moment reads again.
             return self.last.clone();
         }
-        if facts.remote.on() {
+        if facts.remote.on()
+            || matches!(
+                facts.remote,
+                RemoteSeen::View {
+                    state: RemoteState::Failed { .. },
+                    ..
+                }
+            )
+        {
             self.seen_on = true;
         }
         if facts.window_shown {
@@ -686,11 +705,21 @@ impl Background {
             return;
         }
         let this = Arc::clone(self);
-        drop(tauri::async_runtime::spawn(async move {
-            this.os.app.turn_off().await;
+        spawn(async move {
+            // The change runs in a task of its own: a late answer does not
+            // cancel it (a drop of its future could stop the write of the
+            // signed file).
+            let app = Arc::clone(&this.os.app);
+            let change = tokio::spawn(async move { app.turn_off().await });
+            if tokio::time::timeout(TURN_OFF_ANSWER_LIMIT, change)
+                .await
+                .is_err()
+            {
+                tracing::warn!("the turn off of the tray did not answer in time; it goes on");
+            }
             this.turning_off.store(false, Ordering::SeqCst);
             this.wake();
-        }));
+        });
     }
 
     /// "Quit" of the tray (section 13.1). While agents work it asks first.
@@ -742,6 +771,19 @@ impl Background {
         self.engine().end();
         self.os.awake.end();
         self.wake();
+    }
+}
+
+/// Starts `task` on the runtime of the caller, or on the runtime of Tauri
+/// when the caller has none (a click in the menu of the tray runs on the
+/// main thread).
+fn spawn<F>(task: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(runtime) => drop(runtime.spawn(task)),
+        Err(_) => drop(tauri::async_runtime::spawn(task)),
     }
 }
 
