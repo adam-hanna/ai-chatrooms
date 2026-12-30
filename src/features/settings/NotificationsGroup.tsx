@@ -34,7 +34,7 @@ export const NOTIFICATION_TOGGLES: readonly { key: Toggle; label: string; hint: 
   {
     key: "guardrail",
     label: "A guardrail holds a message",
-    hint: "The depth cap, the turn limit or the turn budget held work.",
+    hint: "The depth cap, the turn limit or the turn budget held work, or a message waits for your decision.",
   },
   {
     key: "quiet",
@@ -48,13 +48,22 @@ export const NOTIFICATION_TOGGLES: readonly { key: Toggle; label: string; hint: 
   },
 ];
 
-/** What the group tells about the notices (design-m4 10.1 and 10.2). */
+/**
+ * What the group tells about the notices (design-m4 10.1 and 10.2). #541:
+ * the text of a notice is `notify::rules::text` of the core: the room name
+ * and the kind, and for some kinds the name of one agent, a count, or the
+ * names of the guardrails.
+ */
 export const NOTIFICATIONS_HINT =
-  "The app shows a notice only when its window is not in front. A notice comes about 10 seconds after the event, and the events of a room in that time give one notice. A notice holds only the room name, the agent name and the kind: no message, path or tool input.";
+  "The app shows a notice only when its window is not in front. A notice comes about 10 seconds after the event, and the events of a room in that time give one notice. A notice holds the room name and the kind of the event. For some kinds it also holds the name of one agent, a count of requests, agents or messages, or the names of the guardrails that held work. A notice holds no message, path or tool input.";
 
-/** The answer of a sent test notice. The core cannot see a denial of macOS. */
+/**
+ * The answer of a sent test notice. The core cannot see each denial of the
+ * system (a denial of macOS is silent). #541: the text names no system,
+ * because the UI does not know the system.
+ */
 export const TEST_SENT =
-  "The app sent a test notification. If nothing shows, turn on notifications for the app in the macOS notification settings.";
+  "The app sent a test notification. If nothing shows, turn on notifications for the app in the notification settings of your system.";
 
 export function NotificationsGroup(props: NotificationsGroupProps): JSX.Element {
   const id = useId();
