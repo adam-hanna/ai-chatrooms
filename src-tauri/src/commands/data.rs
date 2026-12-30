@@ -27,7 +27,7 @@ use crate::model::{
     DataInfo, ExportFormat, ExportReceipt, MemberId, RoomId, RoomState, UnixMillis,
 };
 use crate::state::{Core, CoreState, SCRATCH_DIR};
-use crate::store::DATABASE_FILE;
+use crate::store::{DATABASE_FILE, copy};
 
 /// The longest time that Delete room waits for the child processes of the
 /// members after `forget_room` (the drop of a driver stops its process in a
@@ -80,13 +80,31 @@ pub async fn get_data_info_with(core: &Core) -> Result<DataInfo, CommandError> {
             }
         }
     }
+    // The updater (`docs/design-updater.md`, section 8.3): the database
+    // copies, newest first.
+    let copies_dir = dir.to_path_buf();
+    let copies = match tokio::task::spawn_blocking(move || copy::list_copies(&copies_dir)).await {
+        Ok(Ok(copies)) => copies,
+        Ok(Err(error)) => {
+            tracing::warn!(command = COMMAND, %error, "cannot list the database copies");
+            return Err(CommandError::new(
+                ErrorKind::Io,
+                "cannot list the database copies",
+            ));
+        }
+        Err(error) => {
+            tracing::warn!(command = COMMAND, %error, "the list of the database copies stopped");
+            return Err(CommandError::new(
+                ErrorKind::Internal,
+                "cannot list the database copies",
+            ));
+        }
+    };
     Ok(DataInfo {
         database_path: database.to_string_lossy().into_owned(),
         log_dir: dir.join(LOG_DIR).to_string_lossy().into_owned(),
         database_bytes: bytes,
-        // The updater: issue U2 lists the copies (`store::copy::list_copies`,
-        // `docs/design-updater.md`, section 8.3).
-        copies: Vec::new(),
+        copies,
     })
 }
 
@@ -95,8 +113,7 @@ pub async fn get_data_info_with(core: &Core) -> Result<DataInfo, CommandError> {
 ///
 /// # Errors
 ///
-/// Returns a [`CommandError`]. Until issue U2: "not implemented"
-/// (`internal`).
+/// Returns a [`CommandError`].
 #[tauri::command]
 pub async fn delete_database_copies(core: State<'_, CoreState>) -> Result<(), CommandError> {
     delete_database_copies_with(&*ready(&core, "delete_database_copies").await?).await
@@ -107,15 +124,36 @@ pub async fn delete_database_copies(core: State<'_, CoreState>) -> Result<(), Co
 /// # Errors
 ///
 /// Returns a [`CommandError`]: `unavailable` for a core with no data
-/// directory. Until issue U2: "not implemented" (`internal`) from
-/// `store::copy::delete_copies`.
+/// directory, `io` when a copy could not be deleted (the others are
+/// deleted).
 pub async fn delete_database_copies_with(core: &Core) -> Result<(), CommandError> {
     const COMMAND: &str = "delete_database_copies";
     tracing::debug!(command = COMMAND, "command");
     let dir = core
         .data_dir()
         .ok_or_else(|| CommandError::unavailable(NO_DATA_DIR))?;
-    crate::store::copy::delete_copies(dir).map_err(|error| store_error(COMMAND, error))
+    delete_copies_of(COMMAND, dir, "a database copy could not be deleted").await
+}
+
+/// Deletes each database copy in `dir`, off the async runtime. An error
+/// gives `io` with the text `failed`; the log gets the reason.
+async fn delete_copies_of(
+    command: &'static str,
+    dir: &Path,
+    failed: &'static str,
+) -> Result<(), CommandError> {
+    let dir = dir.to_path_buf();
+    match tokio::task::spawn_blocking(move || copy::delete_copies(&dir)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => {
+            tracing::warn!(command, %error, "the database copies could not be deleted");
+            Err(CommandError::new(ErrorKind::Io, failed))
+        }
+        Err(error) => {
+            tracing::warn!(command, %error, "the delete of the database copies stopped");
+            Err(CommandError::new(ErrorKind::Internal, failed))
+        }
+    }
 }
 
 /// Shows an item in the file manager ("Show in Finder"). The app uses the
@@ -370,8 +408,9 @@ fn now() -> UnixMillis {
         })
 }
 
-/// Deletes a closed room (section 8.3): `SupervisorHandle::forget_room`,
-/// then `HubCommand::DeleteRoom`, then the scratch folders of its members.
+/// Deletes a closed room (section 8.3): the database copies of the
+/// updater, `SupervisorHandle::forget_room`, then `HubCommand::DeleteRoom`,
+/// then the scratch folders of its members.
 ///
 /// # Errors
 ///
@@ -385,6 +424,13 @@ pub async fn delete_room(core: State<'_, CoreState>, room_id: RoomId) -> Result<
 ///
 /// 1. The room must be `closed`, else `InvalidRoomState` before any step:
 ///    `forget_room` stops actors, so a running room is never forgotten.
+///
+///    The updater (`docs/design-updater.md`, section 8.3): then each
+///    database copy is deleted, before any other step. A copy holds the text
+///    of the room, and the app promises that the text of a deleted room does
+///    not stay. After a crash between this step and the hub, the room stays
+///    and the copies are gone: the promise holds. When a copy cannot be
+///    deleted, the delete stops here, and nothing of the room changed.
 /// 2. `forget_room` with each member of the room, also the removed ones. An
 ///    error stops the delete before the hub: no row goes while an actor of
 ///    the room can still run.
@@ -417,6 +463,14 @@ pub async fn delete_room_with(core: &Core, room_id: RoomId) -> Result<(), Comman
             COMMAND,
             HubError::InvalidRoomState { state: room.state },
         ));
+    }
+    if let Some(dir) = core.data_dir() {
+        delete_copies_of(
+            COMMAND,
+            dir,
+            "the database copies could not be deleted, so the room was not deleted",
+        )
+        .await?;
     }
     let members: Vec<MemberId> = core
         .store()
@@ -516,5 +570,127 @@ async fn remove_scratch(root: PathBuf, members: Vec<MemberId>) {
     .await;
     if let Err(error) = result {
         tracing::warn!(%error, "the removal of the scratch folders stopped");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::cli_env::ProviderOptions;
+    use crate::events::RecordingSink;
+    use crate::model::Room;
+    use crate::state::CoreConfig;
+    use crate::store::Store;
+    use crate::store::copy::BACKUPS_DIR;
+
+    /// The schema of the app and the closed rooms `rooms`, each with no
+    /// member, then a start of the core. The start makes a database copy: the
+    /// database has no key `app.lastStartedVersion` (`docs/design-updater.md`,
+    /// section 8.1).
+    async fn core_with_closed_rooms(data: &Path, rooms: &[&str]) -> Core {
+        let store = Store::open(&data.join(DATABASE_FILE)).await.unwrap();
+        let mut writer = store.take_hub_writer().unwrap();
+        for room in rooms {
+            let row = Room {
+                id: RoomId::from(*room),
+                name: format!("name of {room}"),
+                brief: String::new(),
+                repo_path: Some("/repo".to_owned()),
+                state: RoomState::Closed,
+                next_seq: 1,
+                created_at: 1_000,
+                base_branch: None,
+                settings: Default::default(),
+                pause_reason: None,
+                quiet: false,
+                read_seq: 0,
+                turns_used: 0,
+                roster_rev: 0,
+                brief_rev: 0,
+                close_proposal: None,
+                moderator_turns: 0,
+            };
+            writer.create_room(&row, &[]).await.unwrap();
+        }
+        drop(writer);
+        store.close().await;
+        let config = CoreConfig::new(
+            "test",
+            "9.8.7",
+            data,
+            Vec::new(),
+            Arc::new(RecordingSink::default()),
+            ProviderOptions::for_fake_providers(BTreeMap::new(), &[]),
+        );
+        Core::start_with(config).await.unwrap()
+    }
+
+    /// The updater (`docs/design-updater.md`, section 8.3): the data info
+    /// lists the copies, "Delete" deletes them, and Delete room deletes them
+    /// before the room. When a copy cannot be deleted, the room stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn delete_room_deletes_the_database_copies_before_the_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let core = core_with_closed_rooms(&data, &["r-1", "r-2"]).await;
+
+        let info = get_data_info_with(&core).await.unwrap();
+        assert_eq!(info.copies.len(), 1, "{:?}", info.copies);
+        assert_eq!(
+            info.copies[0].target_version,
+            crate::store::APP_VERSION,
+            "the copy belongs to the version of the binary"
+        );
+
+        delete_room_with(&core, RoomId::from("r-1")).await.unwrap();
+        assert!(get_data_info_with(&core).await.unwrap().copies.is_empty());
+        assert!(
+            core.store()
+                .room(&RoomId::from("r-1"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // A copy that cannot be deleted (here: `backups/` is a file, which the
+        // core never reads as the folder) stops the delete before any step.
+        std::fs::remove_dir_all(data.join(BACKUPS_DIR)).unwrap();
+        std::fs::write(data.join(BACKUPS_DIR), b"not a folder").unwrap();
+        let error = delete_room_with(&core, RoomId::from("r-2"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Io);
+        assert!(
+            error.message.contains("the room was not deleted"),
+            "{}",
+            error.message
+        );
+        assert!(
+            core.store()
+                .room(&RoomId::from("r-2"))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let error = delete_database_copies_with(&core).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Io);
+        let error = get_data_info_with(&core).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Io);
+
+        // With no copy, "Delete" and Delete room work.
+        std::fs::remove_file(data.join(BACKUPS_DIR)).unwrap();
+        delete_database_copies_with(&core).await.unwrap();
+        delete_room_with(&core, RoomId::from("r-2")).await.unwrap();
+        assert!(
+            core.store()
+                .room(&RoomId::from("r-2"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        core.shutdown().await;
     }
 }

@@ -7,6 +7,7 @@ use crate::catalog::CatalogError;
 use crate::hub::HubError;
 use crate::process::ProcessError;
 use crate::store::StoreError;
+use crate::store::copy::CopyError;
 use crate::supervisor::SupervisorError;
 
 /// An error in the core.
@@ -53,6 +54,16 @@ pub enum Error {
     /// 5.2). The core does not start.
     #[error("provider catalog: {0}")]
     Catalog(#[from] CatalogError),
+}
+
+impl From<CopyError> for Error {
+    /// The updater: the database copy before an update failed
+    /// (`docs/design-updater.md`, section 8.3). The core does not start, no
+    /// migration ran, and the database did not change. The UI shows the text
+    /// of [`CopyError`] as the reason of [`Error::Startup`].
+    fn from(error: CopyError) -> Self {
+        Self::Startup(error.to_string())
+    }
 }
 
 /// The result type of the core.

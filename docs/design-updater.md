@@ -220,11 +220,21 @@ pub async fn end_watchdog(&self, limit: Duration) -> Result<(), ProcessError>;
 // process/platform/unix.rs and windows.rs (U3); a stub gives `ErrorKind::Unsupported`
 pub fn can_write(path: &Path) -> std::io::Result<bool>;      // Ok(false): the system refuses
 pub fn start_app_image(path: &Path) -> std::io::Result<()>;  // Windows: always Unsupported
-// store/copy.rs (U2); U2 owns this file and `commands/data.rs`, so it can change them
+// store/copy.rs (U2, built)
 pub const BACKUPS_DIR: &str = "backups";
-pub fn list_copies(data_dir: &Path) -> StoreResult<Vec<DatabaseCopy>>;
-pub fn delete_copies(data_dir: &Path) -> StoreResult<()>;
+pub const LAST_STARTED_KEY: &str = "app.lastStartedVersion";
+pub const KEEP_DAYS: i64 = 30;
+pub fn list_copies(data_dir: &Path) -> std::io::Result<Vec<DatabaseCopy>>;   // newest first
+pub fn delete_copies(data_dir: &Path) -> std::io::Result<()>;
+pub enum CopyError { NoSpace { needed_mb: u64, folder: String },
+    Failed { reason: String, needed_mb: u64, folder: String } }   // From<CopyError> for Error gives Error::Startup(text)
+pub struct Removed { pub older: usize, pub expired: usize, pub partial: usize }
+// store/mod.rs (U2, built)
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+impl Store { pub async fn complete_start(&self) -> Result<copy::Removed>; }   // `launch` in state.rs calls it at core://ready
 ```
+
+U2 changed the result of `list_copies` and `delete_copies` from `StoreResult` to `std::io::Result`: a file error is not a store error, and a new `StoreError` variant would change the exhaustive match in `commands/support.rs`. A failed copy is `Error::Startup` with the text of `CopyError`, so that `commands/support.rs` needs no change either.
 
 `UpdateService` is Tauri state of its own, next to `CoreState`: it must work after the core stopped. It starts after `core://ready`. When the start of the core failed, it does not start. (An app that cannot open its database can then not offer an update. The README names the release page for this case.)
 
@@ -575,36 +585,49 @@ A migration goes one way: an older version refuses the database (`VersionMissing
 
 **The new version makes the copy at its start, before its first migration.** This also covers an update by hand (DMG, `.deb`).
 
-The core writes the key `app.lastStartedVersion` to `app_meta` when a start is complete (`core://ready`). `Store::open` reads it before the migrator. A copy is needed when the database exists and one of these is true:
+The core writes the key `app.lastStartedVersion` to `app_meta` when a start is complete (`core://ready`): `launch` in `state.rs` calls `Store::complete_start` before `CoreState::set_ready` and the event. The value is plain text, the version of the binary (`store::APP_VERSION`, from `CARGO_PKG_VERSION`; Tauri takes the version of the app from the same field). `Store::open` reads it before the migrator. A copy is needed when the database exists and one of these is true:
 
 - the binary has a migration that the database does not have;
 - `app.lastStartedVersion` is not the version of the binary, or it is missing (each start after `v0.1.0`).
 
-A new database gets no copy.
+A new database gets no copy. A database with no applied migration counts as new.
+
+**A database that the migrator refuses gets no copy.** The rules of the migrator (sqlx 0.9): an applied migration that the binary does not have (a newer version of the app), an applied migration with another checksum, or a failed migration row. Then the store makes no copy, deletes nothing in `backups/` and writes nothing: the migrator stops the start with its error, as before.
+
+**Only one start at a time.** `Core::start_with` takes the single-instance lock of the data directory (`instance.rs`) before `Store::open`. A second copy of the app stops at the lock, or brings the window of the first copy to the front. So only one process reads the need and makes the copy. `Store::open` itself takes no lock: a test that opens one database two times at once can make two copies with two names. Nothing is lost then.
 
 **A copy belongs to its target version**, the version of the binary that made it. When a copy for the same target exists, the start makes no second copy and keeps that one. Example: a release with two migrations. Start 1 makes the copy, migration 1 passes, and migration 2 fails. Start 2 finds the copy for this target, keeps it, and runs the migrations again. The copy still holds the state before migration 1.
 
 ### 8.2 How
 
-1. Make the folder `<data directory>/backups/` (mode 0700) and an empty file `before-<target version>-<UTC time>.db.partial` (mode 0600), both with the private functions of `platform`.
-2. `VACUUM INTO` this file, on the write connection. It includes the WAL file and leaves out the free pages. SQLite permits an empty target file.
-3. `PRAGMA quick_check` on the copy, sync the file, and rename it to its name without `.partial`.
-4. Delete each `.partial` file of an earlier start.
+1. Make the folder `<data directory>/backups/` (mode 0700) and an empty file `before-<target version>-<UTC time>.db.partial` (mode 0600), both with the private functions of `platform` (on Windows: the private access control list from the creation). A link or a file at the place of `backups/` fails the copy; the file is made with "create new" and refuses a link.
+2. `VACUUM INTO` this file, on the write connection. It includes the WAL file and leaves out the free pages. SQLite permits an empty target file. It does not change the database.
+3. `PRAGMA quick_check` on the copy, and a check that the copy has the last applied migration of the database, on a read-only `immutable` connection (no lock, and no `-wal` or `-shm` file of the copy). Then sync the file, rename it to its name without `.partial`, and sync the folder (Windows cannot open a folder as a file: there NTFS keeps the rename in its journal).
+4. Delete each `.partial` file of an earlier start. A complete start deletes them too (section 8.3).
+
+The name: `before-<version>-<YYYYMMDDTHHMMSSZ>.db`, with the time of the store clock in whole seconds, for example `before-0.2.0-rc.1-20261229T101530Z.db`. A version must have only ASCII letters, digits, `.`, `+` and `-` (at most 64 characters), else the copy fails. The list reads the version and the time back from the name.
+
+A file without `.partial` is thus always a complete and checked copy. A crash, a kill or a full disk in the middle leaves at most a `.partial` file. The list ignores it, and the next copy or the next complete start deletes it. The database is never changed by a copy. When a step fails, the store deletes the partial file, closes the write connection and runs no migration.
+
+The code never follows a link at `backups/` or at a file in it, and it lists and deletes only regular files with the name form of a copy or of a partial copy. No command takes a name or a path from the UI. No log line holds a row of the copy.
 
 A test on this Mac: a WAL file of 303 MB with 100 MB of deleted rows gave a copy of 201 MB in 0.2 s, with mode 0600.
 
 ### 8.3 Size, failure and removal
 
 - **Size:** at most the size of the database for each copy. Usually one copy exists. Two exist only after a start of a version that did not complete.
-- **Failure** (for example a full disk): the app deletes the partial file, runs no migration and shows a startup error: "The app needs a copy of your database before it updates it, and there is not enough space. It needs about N MB in <folder>. Your data did not change." The user makes space and starts the app again. The earlier version can still open the database.
+- **Free space:** the copy needs at most the size of the database file and its WAL file in the folder of the data directory (`VACUUM INTO` writes no temporary file). The app does not measure the free space before the copy: no portable function gives it. It uses the error of the system (`StorageFull`, or `SQLITE_FULL` from SQLite).
+- **Failure** (for example a full disk): the app deletes the partial file, runs no migration and shows a startup error: "The app needs a copy of your database before it updates it, and there is not enough space. It needs about N MB in <folder>. Your data did not change." N is the size of the database file and its WAL file, rounded up to MB. The folder shows the home folder as `~`. Each other failure (for example a folder that the app cannot write, or a link at `backups/`) gives: "The app needs a copy of your database before it updates it, and the copy failed: <kind>. It needs about N MB in <folder>. Your data did not change." The kind holds no path and no room text. The user makes space and starts the app again. The earlier version can still open the database.
 - **Removal of older copies:** only after a complete start of the new version (`core://ready`). Then the core deletes each copy of another target version.
 - **Removal after 30 days:** the copy of the running version, at the first complete start after 30 days.
-- **Delete:** "Delete" in the settings group "Data" (`delete_database_copies`).
-- **Delete room** deletes each copy first, then asks the hub to delete the room. The copy holds the text of the room, and the app promises that the text of a deleted room does not stay (`docs/design-m4.md`, section 8.3). The order keeps that promise after a crash between the two steps. The confirmation says it.
+- **Delete:** "Delete" in the settings group "Data" (`delete_database_copies`). It asks first, with the focus on Cancel. The group lists each copy: "Before version 0.2.0, made Dec 29, 2026 (4.0 MB)".
+- **Delete room** deletes each copy first, then asks the hub to delete the room. The copy holds the text of the room, and the app promises that the text of a deleted room does not stay (`docs/design-m4.md`, section 8.3). The order keeps that promise after a crash between the two steps. The confirmation says it. When a copy cannot be deleted, the delete stops before any other step with `io`: "the database copies could not be deleted, so the room was not deleted".
 
 ### 8.4 Going back
 
-Only by hand, with the steps in the README: quit the app; install the earlier version; in the data directory, delete `ai-chatrooms.db-wal` and `ai-chatrooms.db-shm` when they exist, and put the copy in the place of `ai-chatrooms.db`. The messages after the update are lost.
+Only by hand, with the steps in the README: quit the app; install the earlier version; in the data directory, delete `ai-chatrooms.db-wal` and `ai-chatrooms.db-shm` when they exist, and move the copy to the place of `ai-chatrooms.db`. The messages after the update are lost.
+
+Move the copy, do not copy it. A copy that stays in `backups/` belongs to its target version (section 8.1): a later start of that version then makes no new copy, and the messages that the earlier version wrote would be in no copy.
 
 ## 9. The UI
 

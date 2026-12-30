@@ -27,6 +27,10 @@
 //!   and the M4 keys of `docs/design-m4.md`, section 4.3.
 //! - `trust.rs`: the trust records of the repositories, `trusted_repos`
 //!   (issue #370, `docs/design-m4.md`, section 20).
+//! - `copy.rs`: the database copy before an update, in `backups/` of the
+//!   data directory (`docs/design-updater.md`, section 8). [`Store::open`]
+//!   makes it before the migrator runs, and [`Store::complete_start`]
+//!   removes the older copies after a complete start.
 //!
 //! No M1 method returns [`StoreError::NotImplemented`], and a test in
 //! `read.rs` proves it. The M2 methods of wave 0 (#213) that are stubs return
@@ -88,7 +92,7 @@
 //!
 //! The tests in this module check the names and versions of the migration files.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -166,6 +170,11 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// The maximum number of read-only connections.
 const MAX_READERS: u32 = 4;
 
+/// The version of this binary: the target version of a database copy, and
+/// the value of `app.lastStartedVersion` after a complete start
+/// (`docs/design-updater.md`, section 8.1).
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// A handle to the database. Clones share the connection pools, the flag of
 /// the hub writer and the clock.
 #[derive(Debug, Clone)]
@@ -174,6 +183,38 @@ pub struct Store {
     reader: SqlitePool,
     hub_writer_taken: Arc<AtomicBool>,
     clock: StoreClock,
+    place: Arc<Place>,
+}
+
+/// The data directory of the database and the version of the binary that
+/// opened it (`docs/design-updater.md`, section 8).
+#[derive(Debug)]
+struct Place {
+    data_dir: PathBuf,
+    version: String,
+}
+
+/// What [`Store::open_with`] uses besides the path and the clock. The app
+/// uses [`OpenPlan::app`]. Tests give another version, another migrator, or
+/// a hook that fails a step of the copy.
+pub(crate) struct OpenPlan<'a> {
+    /// The version of the binary.
+    pub version: &'a str,
+    /// The migrations of the binary.
+    pub migrator: &'a Migrator,
+    /// Runs after each step of the database copy. `None` in the app.
+    pub copy_hook: Option<&'a copy::CopyHook>,
+}
+
+impl OpenPlan<'static> {
+    /// The plan of the app: [`APP_VERSION`] and [`MIGRATOR`].
+    pub(crate) fn app() -> Self {
+        Self {
+            version: APP_VERSION,
+            migrator: &MIGRATOR,
+            copy_hook: None,
+        }
+    }
 }
 
 /// The wall clock that stamps the time columns of the hub writer and of the
@@ -200,13 +241,17 @@ impl Store {
     /// Opens the database at `path` and runs the migrations that are not applied.
     ///
     /// The function creates the file and its parent directories if they do not
-    /// exist.
+    /// exist. Before the migrator runs, it makes the database copy of
+    /// `docs/design-updater.md`, section 8.1, when the database needs one
+    /// (`copy.rs`): in `backups/` next to the file.
     ///
     /// # Errors
     ///
     /// Returns an error when the directory or the file cannot be created, when
     /// SQLite cannot open the file, or when a migration fails. A database with a
-    /// migration that this binary does not have is an error.
+    /// migration that this binary does not have is an error. A failed copy is
+    /// [`crate::error::Error::Startup`] with the text of [`copy::CopyError`]:
+    /// then no migration ran, and the database did not change.
     pub async fn open(path: &Path) -> Result<Self> {
         Self::open_with_clock(path, Arc::new(SystemClock)).await
     }
@@ -219,6 +264,20 @@ impl Store {
     ///
     /// As [`Self::open`].
     pub async fn open_with_clock(path: &Path, clock: Arc<dyn WallClock>) -> Result<Self> {
+        Self::open_with(path, clock, OpenPlan::app()).await
+    }
+
+    /// [`Self::open_with_clock`] with the version and the migrator of
+    /// `plan`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    pub(crate) async fn open_with(
+        path: &Path,
+        clock: Arc<dyn WallClock>,
+        plan: OpenPlan<'_>,
+    ) -> Result<Self> {
         if let Some(dir) = path.parent() {
             tokio::fs::create_dir_all(dir).await?;
         }
@@ -265,7 +324,46 @@ impl Store {
             )
             .await?;
 
-        MIGRATOR.run(&writer).await?;
+        // The updater (`docs/design-updater.md`, sections 8.1 and 8.2): the
+        // copy before the migrator changes the database. The single-instance
+        // lock of the data directory (`instance.rs`) is taken before this
+        // open, so no second copy of the app reads or copies at the same
+        // time.
+        match copy::need(&writer, plan.version, plan.migrator).await {
+            Ok(copy::Need::Copy { last_migration }) => {
+                let made = copy::make_copy(
+                    &writer,
+                    path,
+                    plan.version,
+                    last_migration,
+                    clock.now(),
+                    plan.copy_hook,
+                )
+                .await;
+                if let Err(error) = made {
+                    writer.close().await;
+                    return Err(error.into());
+                }
+            }
+            Ok(copy::Need::Refused) => {
+                tracing::warn!(
+                    "the database is from another version of the app; no database copy, and the migrator decides"
+                );
+            }
+            Ok(copy::Need::New | copy::Need::Nothing) => {}
+            Err(error) => {
+                writer.close().await;
+                return Err(error.into());
+            }
+        }
+
+        // A failed migration closes the write connection before the error
+        // returns: SQLite then merges the WAL file, and on Windows no handle
+        // of the files stays open.
+        if let Err(error) = plan.migrator.run(&writer).await {
+            writer.close().await;
+            return Err(error.into());
+        }
 
         let reader = SqlitePoolOptions::new()
             .max_connections(MAX_READERS)
@@ -277,7 +375,40 @@ impl Store {
             reader,
             hub_writer_taken: Arc::new(AtomicBool::new(false)),
             clock: StoreClock(clock),
+            place: Arc::new(Place {
+                data_dir: copy::data_dir_of(path),
+                version: plan.version.to_owned(),
+            }),
         })
+    }
+
+    /// The updater (`docs/design-updater.md`, sections 8.1 and 8.3): the
+    /// start of the core is complete (`core://ready`). Writes
+    /// `app.lastStartedVersion` with the version of this binary, then removes
+    /// each database copy of another target version, the copy of this
+    /// version when it is older than 30 days, and each partial copy. Returns
+    /// what it removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the key cannot be written or a file cannot be
+    /// deleted. The removal still tries each file after the failed write of
+    /// the key: the start is complete in both cases.
+    pub async fn complete_start(&self) -> Result<copy::Removed> {
+        let written = self
+            .set_setting_text(copy::LAST_STARTED_KEY, &self.place.version)
+            .await;
+        let (dir, version, now) = (
+            self.place.data_dir.clone(),
+            self.place.version.clone(),
+            self.clock.now(),
+        );
+        let removed =
+            tokio::task::spawn_blocking(move || copy::remove_after_start(&dir, &version, now))
+                .await
+                .map_err(std::io::Error::other)?;
+        written?;
+        Ok(removed?)
     }
 
     /// Returns the one [`HubWriter`] of this store. Only the hub task holds it.

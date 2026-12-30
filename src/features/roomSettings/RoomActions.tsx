@@ -56,6 +56,13 @@ export const DELETE_LIMITS: readonly string[] = [
   "the session files of the CLIs, which the app never writes.",
 ];
 
+/**
+ * The updater (design-updater 8.3): Delete room deletes each database copy
+ * first, because a copy holds the text of the room. The confirmation says it.
+ */
+export const DELETE_COPIES_TEXT =
+  "The app also deletes each database copy (Settings, Data) before the room, because a copy holds the text of the room. Then you cannot go back to an earlier version of the app with a copy.";
+
 /** The status while the delete runs. It can take about 15 seconds. */
 export const DELETING_TEXT = "Deleting the room. This can take some seconds.";
 
@@ -309,6 +316,7 @@ function DeleteDialog(props: {
         Delete the room "<bdi className="room-settings-untrusted">{props.room.name}</bdi>"? The app
         removes its messages, transcripts and approvals.
       </p>
+      <p>{DELETE_COPIES_TEXT}</p>
       {paths.length === 0 ? (
         <p>No agent of this room has a worktree.</p>
       ) : (
