@@ -230,10 +230,20 @@ export type CoreApi = {
   deleteDatabaseCopies(): Promise<void>;
 };
 
+/** The options of `CoreActions.createRoom`. */
+export type CreateRoomOptions = {
+  /** Asked at the answer: `true` shows the new room, `false` keeps the view. */
+  show?: () => boolean;
+};
+
 /** The actions of the user. Each one rejects with a `CoreError`. */
 export type CoreActions = {
-  /** Makes the room and shows it. */
-  createRoom(spec: NewRoom): Promise<RoomSnapshot>;
+  /**
+   * Makes the room and shows it. With `options.show`, the room shows only
+   * when `show()` gives `true` at the answer (the phone: the wizard that sent
+   * the create is still open). Else the room only goes in the list.
+   */
+  createRoom(spec: NewRoom, options?: CreateRoomOptions): Promise<RoomSnapshot>;
   /** Posts a message as the human to the room that the UI shows. */
   postMessage(draft: MessageDraft): Promise<PostReceipt>;
   retryMember(memberId: string): Promise<void>;
@@ -601,6 +611,30 @@ export function createCoreController(
 
   function roomIsNewer(roomId: string, time: number): boolean {
     return (roomTimes.get(roomId) ?? -1) > time;
+  }
+
+  /**
+   * Puts a room in the list, and does not show it: a create that ended after
+   * its wizard went (`CoreActions.createRoom` with `show`). With no active
+   * room, the `room://changed` of the room would make it active and show it
+   * in place of each view, also Settings (see `reduceRoomChanged`). So with
+   * no active room, the room always goes in with the list: the list makes it
+   * the active room and keeps the view (review of PR #608, P2-C). Its own
+   * `room://changed` events, which the gate holds until this call ends, then
+   * only change its summary.
+   */
+  function listQuietly(summary: RoomSummary, time: number): void {
+    if (roomIsNewer(summary.id, time) && state.rooms[summary.id] !== undefined) {
+      return;
+    }
+    if (!roomIsNewer(summary.id, time)) {
+      roomTimes.set(summary.id, time);
+    }
+    if (state.activeRoomId === null) {
+      dispatch({ type: "rooms", rooms: [...Object.values(state.rooms), summary] });
+    } else {
+      dispatch({ type: "event", event: { name: "room://changed", payload: summary } });
+    }
   }
 
   function dispatch(action: Action): void {
@@ -1677,13 +1711,19 @@ export function createCoreController(
     getRepoTrust: (path) => call(() => api.getRepoTrust(path)),
     setRepoTrust: (path, trusted) => call(() => api.setRepoTrust(path, trusted)),
 
-    createRoom: async (spec) => {
+    createRoom: async (spec, options) => {
       creating += 1;
       try {
         return await call(() =>
           gated(["rooms", "room"], async () => {
             const marks = roomMarks();
             const snapshot = await api.createRoom(spec);
+            if (options?.show !== undefined && !options.show()) {
+              // The page that sent the create went (phone issue 3.3): the
+              // room goes in the list, and the view and the active room stay.
+              listQuietly(snapshot.room, marks.rooms);
+              return snapshot;
+            }
             // The events of the new room that arrived during the call are held.
             // The gate gives them to the reducer after this snapshot.
             if (applySnapshot(snapshot, [], [], marks)) {

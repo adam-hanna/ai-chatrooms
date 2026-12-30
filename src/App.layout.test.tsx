@@ -476,6 +476,15 @@ describe("the pages of the phone: a hidden page never adds to the height of the 
     expect(room?.body.get("overflow-y")).toBe("auto");
   });
 
+  test("on its side the slot of a page of forms is the scroller (phone issue 3.3)", () => {
+    const side = sideRules();
+    expect(side.map((rule) => rule.selector)).toContain(
+      '[data-form="phone"] .phone-slot.phone-slot-page',
+    );
+    const page = side.find((rule) => rule.selector.endsWith(".phone-slot.phone-slot-page"));
+    expect(page?.body.get("overflow-y")).toBe("auto");
+  });
+
   test("the rule of a hidden slot outweighs each other rule of a slot", () => {
     const hidden = slotRules.filter((rule) =>
       lastClasses(rule.selector)?.includes("phone-slot-under"),
