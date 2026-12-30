@@ -1,6 +1,14 @@
 {
   "files": [
     {
+      "name": "Module preload polyfill of Vite",
+      "license": "MIT",
+      "source": "vite.config.ts",
+      "origin": "https://github.com/vitejs/vite (packages/vite/src/node/plugins/modulePreloadPolyfill.ts)",
+      "notice": "scripts/notices/vendored/vite.txt",
+      "use": "The build of the user interface with Vite adds this code to the JavaScript of the app (the option build.modulePreload.polyfill, on by default)."
+    },
+    {
       "name": "QR Code generator library of Project Nayuki",
       "license": "MIT",
       "source": "src/features/remote/qr.ts",

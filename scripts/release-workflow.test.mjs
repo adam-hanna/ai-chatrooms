@@ -6,7 +6,7 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: the tests read the GitHub expressions (`${{ }}`) of the workflow as text.
 
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -526,6 +526,34 @@ describe("the notices file in each package", () => {
     expect(linux).toContain('"--config",\n      join("src-tauri", "tauri.notices.conf.json"),');
     expect(linux).toContain('const TARGET = "x86_64-unknown-linux-gnu";');
   });
+
+  test.skipIf(process.platform !== "darwin")(
+    "the macOS smoke test stops with exit code 1 when the notices file is missing or bad",
+    () => {
+      const app = mkdtempSync(join(tmpdir(), "aichatrooms-smoke-notices-"));
+      try {
+        const smoke = () =>
+          spawnSync(process.execPath, [join(root, "scripts", "release-smoke.mjs"), app], {
+            encoding: "utf8",
+          });
+        const missing = smoke();
+        expect(missing.status).toBe(1);
+        expect(missing.stderr).toMatch(
+          /^release-smoke: FAIL: the package has no THIRD-PARTY-NOTICES\.txt at [^\n]*\n$/,
+        );
+        // The test stops there: it starts no app.
+        expect(missing.stdout).toBe("");
+        mkdirSync(join(app, "Contents", "Resources"), { recursive: true });
+        writeFileSync(join(app, "Contents", "Resources", "THIRD-PARTY-NOTICES.txt"), "Other\n");
+        const bad = smoke();
+        expect(bad.status).toBe(1);
+        expect(bad.stderr).toMatch(/^release-smoke: FAIL: [^\n]* does not start with [^\n]*\n$/);
+        expect(bad.stdout).toBe("");
+      } finally {
+        rmSync(app, { recursive: true, force: true });
+      }
+    },
+  );
 
   test("each smoke test of the workflow checks the file of its package", () => {
     const smoke = (name) => readFileSync(join(root, "scripts", name), "utf8");

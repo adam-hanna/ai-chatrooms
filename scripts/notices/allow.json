@@ -1,7 +1,7 @@
 {
   "about": [
     "The licence expressions of the third-party packages that may ship in the app (scripts/third-party-notices.mjs, #605).",
-    "An expression is the text of the package data, with the old Cargo form A/B written as A OR B. The list holds each expression of the tree of 30 December 2026 and no other.",
+    "An expression is the text of the package data, with the old Cargo form A/B written as A OR B. The list holds each expression of the tree of 30 December 2026 and no other. Unicode-DFS-2016 is the licence of a text in a subfolder (regex-syntax, src/unicode_tables/LICENSE-UNICODE): a licence of a subfolder text that the package data does not name must be in the list by itself.",
     "Add an expression only with a review. Do not add a copyleft licence (GPL, AGPL, LGPL, MPL) without the word of the owner.",
     "waitForOwner: each expression that waits for a decision of the owner. The script accepts it, and prints each package with it on each run."
   ],
@@ -30,6 +30,7 @@
     "MIT OR Apache-2.0 OR Zlib",
     "MIT OR Zlib OR Apache-2.0",
     "Unicode-3.0",
+    "Unicode-DFS-2016",
     "Unlicense OR MIT",
     "Zlib",
     "Zlib OR Apache-2.0 OR MIT"
