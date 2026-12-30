@@ -21,9 +21,14 @@ import { type CoreError, toCoreError } from "../../core/errors";
 import { POLICIES, POLICY_TEXT, PRESET_LABELS, PRESETS } from "../agentForm/context";
 import { THRESHOLD_MAX, THRESHOLD_MIN, thresholdError } from "../members/agentSettings";
 import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningBadge";
+import { LateLine } from "../roomSettings/LateLine";
+import { pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
 import { ChangedLine } from "./ChangedLine";
 import { normalRoles, RoleDefaultsEditor, sameRoles } from "./RoleDefaultsEditor";
 import "./settings.css";
+
+/** The phone: why Back waits while the group saves. */
+export const AGENT_DEFAULTS_REASON = pageWriteReason("Saving the defaults for new agents.");
 
 /** The note under "Permission preset" (design-m5 15.6). */
 export const MODERATOR_PRESET_NOTE =
@@ -74,6 +79,10 @@ export function AgentDefaultsGroup(props: AgentDefaultsGroupProps): JSX.Element 
   /** The values that the form loaded: the save compares its preset. */
   const [base, setBase] = useState<Draft>(current);
   const [busy, setBusy] = useState(false);
+  const write = usePageWrite(busy, AGENT_DEFAULTS_REASON, {
+    key: "settings:agent-defaults",
+    what: "The defaults for new agents were not saved",
+  });
   const [failure, setFailure] = useState<CoreError | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   const [checked, setChecked] = useState(false);
@@ -119,10 +128,12 @@ export function AgentDefaultsGroup(props: AgentDefaultsGroupProps): JSX.Element 
         { ...rest, roles: normalRoles(rest.roles), compactThreshold: threshold },
         base.permissionPreset,
       );
+      write.succeeded();
       setStatus("The defaults are saved. They apply to each new agent.");
       setChecked(false);
     } catch (reason: unknown) {
       setFailure(toCoreError(reason));
+      write.failed(reason);
     } finally {
       setBusy(false);
     }
@@ -276,6 +287,7 @@ export function AgentDefaultsGroup(props: AgentDefaultsGroupProps): JSX.Element 
           </div>
         </fieldset>
       </form>
+      <LateLine late={write.late} />
       <div aria-live="polite">{status !== null && <p className="hint">{status}</p>}</div>
       {failure !== null && (
         <p className="field-error" role="alert">

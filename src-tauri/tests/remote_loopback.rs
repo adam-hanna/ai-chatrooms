@@ -1,0 +1,1197 @@
+//! The bridge end to end on 127.0.0.1 (phone issue 2.1;
+//! `docs/design-phone.md`, sections 6.1, 7.1, 7.4, 8.4, 9.5, 9.7, 16.1 and
+//! 21.1): the real core with a `FakeProvider`, the real remote service with
+//! its bridge, and a phone that is the real client of the shared crate or
+//! raw frames. No relay, no lookup, no key store of the OS. Each wait has a
+//! bound.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "A test fails with a panic."
+)]
+
+mod remote_rig;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use ai_chatrooms::drivers::fake::{FakeScript, FakeStep, FakeTurn};
+use ai_chatrooms::model::{MemberState, PermissionId, PermissionPreset};
+use ai_chatrooms::remote::bridge::{self, Hook, Step};
+use ai_chatrooms::remote::phones::{NEW_PHONE_NOTICE, NOT_SAVED_NOTICE};
+use ai_chatrooms::remote::{RemoteAccess, stop_service};
+use aichatrooms_remote::client::{CallError, CallRequest, LinkEvent};
+use aichatrooms_remote::surface::{self, COMMANDS, Effect};
+use aichatrooms_remote::view::RemoteAccessChange;
+use aichatrooms_remote::wire::{
+    self, CALL_ARGS_MAX, CALL_FRAME_MAX, Call, CloseCode, Confirmation, FrameError, FromPhone,
+    Push, REPLY_FRAME_MAX, Reply,
+};
+use iroh::endpoint::ConnectionError;
+use remote_rig::{Options, Rig, call_of, done, failed, guard, next_push, until};
+use serde_json::{Value, json};
+use tokio::sync::Semaphore;
+
+/// A hook that holds each body of `command` until the test adds a permit.
+fn gate(command: &'static str) -> (Hook, Arc<Semaphore>, Arc<AtomicUsize>) {
+    let permits = Arc::new(Semaphore::new(0));
+    let waiting = Arc::new(AtomicUsize::new(0));
+    let hook: Hook = {
+        let permits = Arc::clone(&permits);
+        let waiting = Arc::clone(&waiting);
+        Arc::new(move |step, name| {
+            let permits = Arc::clone(&permits);
+            let waiting = Arc::clone(&waiting);
+            let hit = step == Step::BeforeBody && name == command;
+            Box::pin(async move {
+                if hit {
+                    waiting.fetch_add(1, Ordering::SeqCst);
+                    permits.acquire().await.unwrap().forget();
+                }
+            })
+        })
+    };
+    (hook, permits, waiting)
+}
+
+/// The close code and the reason bytes of a closed connection.
+async fn close_of(connection: &iroh::endpoint::Connection) -> (u64, Vec<u8>) {
+    match guard("the close", connection.closed()).await {
+        ConnectionError::ApplicationClosed(close) => {
+            (close.error_code.into_inner(), close.reason.to_vec())
+        }
+        other => panic!("not closed by the computer: {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paired_phone_reads_posts_answers_an_approval_and_gets_the_events() {
+    let rig = Rig::start(Options::default()).await;
+    let prompt = "agent-prompt-of-a.";
+    rig.fake.script_for_text(
+        prompt,
+        FakeScript {
+            turns: vec![FakeTurn::new(vec![
+                FakeStep::PermissionRequest {
+                    id: PermissionId::from("p1"),
+                    tool: "Bash".to_owned(),
+                    input: json!({ "command": "ls" }),
+                    key: "k".to_owned(),
+                    note: None,
+                    shell: None,
+                },
+                FakeStep::Text("done".into()),
+            ])],
+            ..FakeScript::default()
+        },
+    );
+    let (room, members) = rig
+        .room("billing", &[("a", PermissionPreset::Ask, prompt)])
+        .await;
+    rig.wait_state(&room, &members[0], MemberState::Idle).await;
+
+    let phone = rig.add_phone("Pixel").await;
+    let mut client = rig.link(&phone).await;
+    client.welcome().await;
+    client
+        .link
+        .interest(Some(room.as_str().to_owned()), true)
+        .await;
+
+    // A read.
+    let rooms = guard(
+        "list_rooms",
+        client
+            .link
+            .call(CallRequest::new("list_rooms", json!({})).unwrap()),
+    )
+    .await
+    .unwrap();
+    assert!(rooms.to_string().contains("billing"), "{rooms}");
+
+    // A change: the same body as the window, with its events.
+    let draft =
+        json!({ "to": ["a"], "body": "Run ls.", "kind": null, "replyTo": null, "urgent": false });
+    let request = CallRequest::new(
+        "post_message",
+        json!({ "roomId": room.as_str(), "draft": draft }),
+    )
+    .unwrap();
+    assert!(request.is_change());
+    guard("post_message", client.link.call(request))
+        .await
+        .unwrap();
+    // The event of the new message reaches the phone.
+    guard("the event of the message", async {
+        loop {
+            if let Push::Event { name, .. } = client.push().await
+                && name == ai_chatrooms::events::MESSAGE_APPENDED
+            {
+                return;
+            }
+        }
+    })
+    .await;
+
+    rig.wait_state(&room, &members[0], MemberState::NeedsApproval)
+        .await;
+    let approvals = guard(
+        "list_approvals",
+        client
+            .link
+            .call(CallRequest::new("list_approvals", json!({})).unwrap()),
+    )
+    .await
+    .unwrap();
+    let id = approvals[0]["id"].as_str().unwrap().to_owned();
+    let request = CallRequest::new(
+        "answer_approval",
+        json!({ "approvalId": id, "answer": { "kind": "allow_once" } }),
+    )
+    .unwrap();
+    assert!(!request.needs_proof(), "allow once needs no proof");
+    guard("answer_approval", client.link.call(request))
+        .await
+        .unwrap();
+    rig.wait_state(&room, &members[0], MemberState::Idle).await;
+
+    client.stop().await;
+    rig.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn each_refusal_of_a_call_is_one_reply_and_the_stream_then_ends() {
+    let rig = Rig::start(Options::default()).await;
+    let (room, _) = rig
+        .room("refusals", &[("a", PermissionPreset::Ask, "p")])
+        .await;
+    let phone = rig.add_phone("Pixel").await;
+    let raw = rig.raw(&phone).await;
+
+    // Each case: the call and the expected kind and message.
+    let missing = call_of("get_room", json!({}));
+    let (kind, message) = failed(raw.call(&missing).await);
+    assert_eq!(kind, "invalid");
+    assert!(message.contains("missing field `roomId`"), "{message}");
+
+    // A call with no optional key runs.
+    let value = done(
+        raw.call(&call_of(
+            "read_messages",
+            json!({ "roomId": room.as_str() }),
+        ))
+        .await,
+    );
+    assert!(value.is_array() || value.is_object(), "{value}");
+
+    // An unknown key is refused, not ignored.
+    let (kind, _) = failed(
+        raw.call(&call_of(
+            "get_room",
+            json!({ "roomId": room.as_str(), "extra": 1 }),
+        ))
+        .await,
+    );
+    assert_eq!(kind, "invalid");
+
+    // A desktop-only command and an unknown command.
+    let desktop = COMMANDS.iter().find(|rule| !rule.phone()).unwrap();
+    let (kind, message) = failed(raw.call(&call_of(desktop.name, json!({}))).await);
+    assert_eq!(
+        (kind.as_str(), message.as_str()),
+        ("invalid", wire::DESKTOP_ONLY)
+    );
+    let (_, message) = failed(raw.call(&call_of("no_such_command", json!({}))).await);
+    assert_eq!(message, wire::NEEDS_NEWER_COMPUTER);
+
+    // A change with no request ID, and with a bad one.
+    let mut change = call_of(
+        "mark_room_read",
+        json!({ "roomId": room.as_str(), "seq": 1 }),
+    );
+    change.request_id = None;
+    let (_, message) = failed(raw.call(&change).await);
+    assert_eq!(message, bridge::NEEDS_REQUEST_ID);
+    change.request_id = Some("not a request id".to_owned());
+    let (_, message) = failed(raw.call(&change).await);
+    assert_eq!(message, bridge::BAD_REQUEST_ID);
+
+    // A risky call: no confirmation, a confirmation of other arguments, of
+    // another command and of another ID, then the right one.
+    let args = json!({ "roomId": room.as_str() });
+    assert!(surface::needs_proof("delete_room", &args));
+    let mut risky = call_of("delete_room", args.clone());
+    let id = risky.request_id.clone().unwrap();
+    let (_, message) = failed(raw.call(&risky).await);
+    assert_eq!(message, bridge::NEEDS_PROOF);
+    risky.confirmation = Some(Confirmation::for_call(
+        &id,
+        "delete_room",
+        &json!({ "roomId": "other" }),
+    ));
+    let (_, message) = failed(raw.call(&risky).await);
+    assert_eq!(
+        message,
+        bridge::NEEDS_PROOF,
+        "a wrong hash of the arguments"
+    );
+    risky.confirmation = Some(Confirmation::for_call(&id, "delete_worktree", &args));
+    let (_, message) = failed(raw.call(&risky).await);
+    assert_eq!(message, bridge::NEEDS_PROOF);
+    risky.confirmation = Some(Confirmation::for_call(
+        &wire::new_request_id().unwrap(),
+        "delete_room",
+        &args,
+    ));
+    let (_, message) = failed(raw.call(&risky).await);
+    assert_eq!(message, bridge::NEEDS_PROOF);
+    // A room is closed before its delete.
+    done(
+        raw.call(&call_of(
+            "set_room_state",
+            json!({ "roomId": room.as_str(), "action": "close" }),
+        ))
+        .await,
+    );
+    risky.confirmation = Some(Confirmation::for_call(&id, "delete_room", &args));
+    done(raw.call(&risky).await);
+    // The same confirmed call again: the ledger answers, the room is gone.
+    done(raw.call(&risky).await);
+
+    // Exactly one Reply: after it the stream ends.
+    let (mut send, mut recv) = raw.connection().open_bi().await.unwrap();
+    wire::write_frame(&mut send, &call_of("list_rooms", json!({})), CALL_FRAME_MAX)
+        .await
+        .unwrap();
+    send.finish().unwrap();
+    let _: Reply = wire::read_frame(&mut recv, REPLY_FRAME_MAX).await.unwrap();
+    let after = wire::read_frame::<Reply, _>(&mut recv, REPLY_FRAME_MAX).await;
+    assert!(matches!(after, Err(FrameError::Ended)), "{after:?}");
+
+    // A stream with no call gets a Reply too.
+    let (mut send, mut recv) = raw.connection().open_bi().await.unwrap();
+    send.finish().unwrap();
+    let reply = wire::read_frame::<Reply, _>(&mut recv, REPLY_FRAME_MAX).await;
+    assert_eq!(failed(reply).1, bridge::NO_CALL);
+
+    raw.close().await;
+    rig.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn arguments_at_their_limit_get_a_reply_and_one_byte_over_closes_with_bad_frame() {
+    let rig = Rig::start(Options::default()).await;
+    let phone = rig.add_phone("Pixel").await;
+    let raw = rig.raw(&phone).await;
+    // `{"x":"..."}` with exactly CALL_ARGS_MAX bytes.
+    let at = json!({ "x": "a".repeat(CALL_ARGS_MAX - 8) });
+    assert_eq!(serde_json::to_vec(&at).unwrap().len(), CALL_ARGS_MAX);
+    let (kind, _) = failed(raw.call(&call_of("list_rooms", at)).await);
+    assert_eq!(kind, "invalid", "an unknown key, but a Reply");
+    let over = json!({ "x": "a".repeat(CALL_ARGS_MAX - 7) });
+    let (mut send, mut recv) = raw.connection().open_bi().await.unwrap();
+    let _ = wire::write_frame(&mut send, &call_of("list_rooms", over), CALL_FRAME_MAX).await;
+    let _ = send.finish();
+    let reply = wire::read_frame::<Reply, _>(&mut recv, REPLY_FRAME_MAX).await;
+    assert!(reply.is_err(), "no Reply: {reply:?}");
+    assert_eq!(
+        raw.link.closed_code(remote_rig::WAIT).await,
+        Some(u64::from(CloseCode::BadFrame.code()))
+    );
+    raw.close().await;
+
+    // A frame over the frame limit, and a frame that is not JSON.
+    for bytes in [
+        {
+            let mut frame = u32::try_from(CALL_FRAME_MAX + 1)
+                .unwrap()
+                .to_be_bytes()
+                .to_vec();
+            frame.extend(std::iter::repeat_n(b' ', 16));
+            frame
+        },
+        {
+            let mut frame = 5u32.to_be_bytes().to_vec();
+            frame.extend(b"{{{{{");
+            frame
+        },
+    ] {
+        let raw = rig.raw(&phone).await;
+        let (mut send, _recv) = raw.connection().open_bi().await.unwrap();
+        send.write_all(&bytes).await.unwrap();
+        let _ = send.finish();
+        assert_eq!(
+            raw.link.closed_code(remote_rig::WAIT).await,
+            Some(u64::from(CloseCode::BadFrame.code()))
+        );
+        raw.close().await;
+    }
+    rig.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_computer_permits_33_bidirectional_streams_and_no_more() {
+    let (hook, permits, waiting) = gate("list_rooms");
+    let rig = Rig::start(Options {
+        hook: Some(hook),
+        ..Options::default()
+    })
+    .await;
+    let phone = rig.add_phone("Pixel").await;
+    let raw = rig.raw(&phone).await;
+    // The control stream is one; 32 calls make 33.
+    let open = wire::MAX_BIDI_STREAMS - 1;
+    let mut streams = Vec::new();
+    for _ in 0..open {
+        let (mut send, recv) = guard("an open", raw.connection().open_bi()).await.unwrap();
+        wire::write_frame(&mut send, &call_of("list_rooms", json!({})), CALL_FRAME_MAX)
+            .await
+            .unwrap();
+        send.finish().unwrap();
+        streams.push(recv);
+    }
+    until("each call waits in its body", || {
+        waiting.load(Ordering::SeqCst) == usize::try_from(open).unwrap()
+    })
+    .await;
+    // The 34th stream gets no credit while 33 are open. A stream that the
+    // limit permits opens with no network step at all.
+    let mut extra = Box::pin(async {
+        let (mut send, recv) = raw.connection().open_bi().await.unwrap();
+        // A stream opens only when the phone writes to it.
+        wire::write_frame(&mut send, &call_of("list_rooms", json!({})), CALL_FRAME_MAX)
+            .await
+            .unwrap();
+        send.finish().unwrap();
+        recv
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut extra)
+            .await
+            .is_err(),
+        "a 34th stream opened"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        waiting.load(Ordering::SeqCst),
+        usize::try_from(open).unwrap(),
+        "no body of a 34th stream ran"
+    );
+    permits.add_permits(usize::try_from(open).unwrap() + 1);
+    for mut recv in streams {
+        done(wire::read_frame::<Reply, _>(&mut recv, REPLY_FRAME_MAX).await);
+    }
+    let mut recv = guard("the 34th stream", extra).await;
+    done(wire::read_frame::<Reply, _>(&mut recv, REPLY_FRAME_MAX).await);
+    raw.close().await;
+    rig.stop().await;
+}
+
+/// The quit (design 7.4): the connection closes with `Stopping` while a body
+/// runs, and the call stream never ends with a finish or a reset first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quit_closes_the_connection_before_the_call_tasks_end() {
+    let (hook, _permits, waiting) = gate("list_rooms");
+    let rig = Rig::start(Options {
+        hook: Some(hook),
+        ..Options::default()
+    })
+    .await;
+    let phone = rig.add_phone("Pixel").await;
+    let raw = rig.raw(&phone).await;
+    let (mut send, mut recv) = raw.connection().open_bi().await.unwrap();
+    wire::write_frame(&mut send, &call_of("list_rooms", json!({})), CALL_FRAME_MAX)
+        .await
+        .unwrap();
+    send.finish().unwrap();
+    until("the body waits", || waiting.load(Ordering::SeqCst) == 1).await;
+    assert!(rig.service.bridge_tasks() > 0);
+    assert!(guard("the stop", stop_service(&rig.service)).await);
+    assert_eq!(
+        rig.service.bridge_tasks(),
+        0,
+        "a task is left after the stop"
+    );
+    let read = wire::read_frame::<Reply, _>(&mut recv, REPLY_FRAME_MAX).await;
+    // The connection closed first: the read fails with the close of the
+    // connection, not with the end or the reset of the stream.
+    match &read {
+        Err(FrameError::Io(error)) => assert!(
+            !error.to_string().contains("reset"),
+            "a reset of the call stream: {error}"
+        ),
+        other => panic!("not a close of the connection: {other:?}"),
+    }
+    let (code, reason) = close_of(raw.connection()).await;
+    assert_eq!(code, u64::from(CloseCode::Stopping.code()));
+    assert!(reason.is_empty());
+    // A second stop is safe.
+    assert!(guard("the second stop", stop_service(&rig.service)).await);
+    raw.close().await;
+    rig.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turn_off_closes_the_connection_with_remote_off_before_the_call_ends() {
+    let (hook, permits, waiting) = gate("list_rooms");
+    let rig = Rig::start(Options {
+        hook: Some(hook),
+        ..Options::default()
+    })
+    .await;
+    let phone = rig.add_phone("Pixel").await;
+    let raw = rig.raw(&phone).await;
+    let (mut send, mut recv) = raw.connection().open_bi().await.unwrap();
+    wire::write_frame(&mut send, &call_of("list_rooms", json!({})), CALL_FRAME_MAX)
+        .await
+        .unwrap();
+    send.finish().unwrap();
+    until("the body waits", || waiting.load(Ordering::SeqCst) == 1).await;
+    guard("turn off", rig.service.change(RemoteAccessChange::TurnOff))
+        .await
+        .unwrap();
+    let (code, _) = close_of(raw.connection()).await;
+    assert_eq!(code, u64::from(CloseCode::RemoteOff.code()));
+    // The call ends with its connection, while its body still waits
+    // (round 1 review of PR #600, mutation R22).
+    until("each task of the call ends", || {
+        rig.service.bridge_tasks() == 0
+    })
+    .await;
+    assert_eq!(waiting.load(Ordering::SeqCst), 1);
+    permits.add_permits(1);
+    let read = wire::read_frame::<Reply, _>(&mut recv, REPLY_FRAME_MAX).await;
+    assert!(matches!(read, Err(FrameError::Io(_))), "{read:?}");
+    raw.close().await;
+    rig.stop().await;
+}
+
+/// The stop before a restart for an update (design 9.5): `Stopping` with the
+/// reason "update", safe to call twice, and in the limit of the updater.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_stop_for_an_update_closes_each_phone_with_the_reason_update() {
+    use ai_chatrooms::update::RemoteAccess as UpdateRemote;
+    let rig = Rig::start(Options::default()).await;
+    let access = RemoteAccess::default();
+    assert!(!UpdateRemote::is_on(&access));
+    access.attach(Arc::clone(&rig.service)).ok().unwrap();
+    assert!(UpdateRemote::is_on(&access));
+    let phone = rig.add_phone("Pixel").await;
+    let raw = rig.raw(&phone).await;
+    let start = tokio::time::Instant::now();
+    UpdateRemote::stop_for_update(&access).await;
+    assert!(start.elapsed() < ai_chatrooms::update::REMOTE_STOP_LIMIT);
+    let (code, reason) = close_of(raw.connection()).await;
+    assert_eq!(code, u64::from(CloseCode::Stopping.code()));
+    assert_eq!(reason, wire::STOPPING_FOR_UPDATE);
+    assert_eq!(rig.service.bridge_tasks(), 0);
+    assert!(!UpdateRemote::is_on(&access));
+    // Twice, then the stop of the core: each one finds nothing to do.
+    UpdateRemote::stop_for_update(&access).await;
+    let _ = access.stop().await;
+    // No mark "off": the settings still say on.
+    let settings = ai_chatrooms::remote::settings_with(&rig.data, rig.key_store.clone()).await;
+    assert!(settings.on, "the stop for an update wrote no mark off");
+    assert!(!format!("{settings:?}").contains("off_marked: true"));
+    raw.close().await;
+    rig.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revoke_closes_the_phone_at_once_and_its_lanes_and_ledger_go() {
+    let rig = Rig::start(Options::default()).await;
+    let (room, _) = rig
+        .room("revoke", &[("a", PermissionPreset::Ask, "p")])
+        .await;
+    let phone = rig.add_phone("Pixel").await;
+    let raw = rig.raw(&phone).await;
+    done(
+        raw.call(&call_of(
+            "mark_room_read",
+            json!({ "roomId": room.as_str(), "seq": 0 }),
+        ))
+        .await,
+    );
+    assert!(rig.service.ledger_bytes(&phone.public).is_some());
+    assert_eq!(rig.service.open_lanes(), 1);
+    let hex = aichatrooms_remote::hex::encode(&phone.public);
+    guard("the revoke", rig.service.revoke_phone(&hex))
+        .await
+        .unwrap();
+    assert_eq!(
+        raw.link.closed_code(remote_rig::WAIT).await,
+        Some(u64::from(CloseCode::NotPaired.code()))
+    );
+    assert_eq!(rig.service.ledger_bytes(&phone.public), None);
+    until("the lanes go", || rig.service.open_lanes() == 0).await;
+    raw.close().await;
+    rig.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_connection_replaces_the_first_and_a_new_phone_is_told_to_the_others() {
+    let rig = Rig::start(Options::default()).await;
+    let first = rig.add_phone("Pixel").await;
+    let raw = rig.raw(&first).await;
+    // A new phone connects for the first time: the first phone hears of it.
+    // The event stream shows only with its first frame.
+    let second = rig.add_phone("Tablet").await;
+    let other = rig.raw(&second).await;
+    let mut events = raw.events().await;
+    let notice = guard("the notice of a new phone", async {
+        loop {
+            if let Push::Notice {
+                kind, member_name, ..
+            } = next_push(&mut events).await
+            {
+                return (kind, member_name);
+            }
+        }
+    })
+    .await;
+    assert_eq!(
+        notice,
+        (NEW_PHONE_NOTICE.to_owned(), Some("Tablet".to_owned()))
+    );
+    // The same phone again: the older connection closes with `Replaced`.
+    let again = rig.raw(&first).await;
+    assert_eq!(
+        raw.link.closed_code(remote_rig::WAIT).await,
+        Some(u64::from(CloseCode::Replaced.code()))
+    );
+    until("one lane for each phone", || rig.service.open_lanes() == 2).await;
+    done(again.call(&call_of("list_rooms", json!({}))).await);
+    again.close().await;
+    other.close().await;
+    raw.close().await;
+    rig.stop().await;
+}
+
+/// The real client sees a refusal of the bridge as the error of the call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_client_gets_each_refusal_unchanged() {
+    let rig = Rig::start(Options::default()).await;
+    let phone = rig.add_phone("Pixel").await;
+    let mut client = rig.link(&phone).await;
+    client.welcome().await;
+    let result = guard(
+        "get_room",
+        client
+            .link
+            .call(CallRequest::new("get_room", json!({})).unwrap()),
+    )
+    .await;
+    match result {
+        Err(CallError::Failed { kind, message }) => {
+            assert_eq!(kind, "invalid");
+            assert!(message.contains("roomId"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // Each read of the surface with `{}` gets one answer: a value or an
+    // error, never a lost call.
+    for rule in COMMANDS
+        .iter()
+        .filter(|rule| rule.phone() && rule.effect == Effect::Read)
+        .filter(|rule| !aichatrooms_remote::client::OWN_LIMIT_READS.contains(&rule.name))
+    {
+        let request = CallRequest::new(rule.name, Value::Object(serde_json::Map::new())).unwrap();
+        let result = guard(rule.name, client.link.call(request)).await;
+        assert!(
+            matches!(result, Ok(_) | Err(CallError::Failed { .. })),
+            "{}: {result:?}",
+            rule.name
+        );
+    }
+    let _ = LinkEvent::Unpaired;
+    client.stop().await;
+    rig.stop().await;
+}
+
+/// The quit (design 7.4) while a change of a phone runs: the change runs in
+/// a task of its own that no connection stops, and the stop ends it
+/// (round 1 review of PR #600, mutation R18).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_quit_ends_a_change_that_runs() {
+    let (hook, _permits, waiting) = gate("mark_room_read");
+    let rig = Rig::start(Options {
+        hook: Some(hook),
+        ..Options::default()
+    })
+    .await;
+    let (room, _) = rig.room("quit", &[("a", PermissionPreset::Ask, "p")]).await;
+    let phone = rig.add_phone("Pixel").await;
+    let raw = rig.raw(&phone).await;
+    let (mut send, _recv) = raw.connection().open_bi().await.unwrap();
+    let change = call_of(
+        "mark_room_read",
+        json!({ "roomId": room.as_str(), "seq": 0 }),
+    );
+    wire::write_frame(&mut send, &change, CALL_FRAME_MAX)
+        .await
+        .unwrap();
+    send.finish().unwrap();
+    until("the body waits", || waiting.load(Ordering::SeqCst) == 1).await;
+    // The phone goes away: the change still runs.
+    raw.close().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(rig.service.bridge_tasks() > 0, "the change runs on");
+    assert!(guard("the stop", stop_service(&rig.service)).await);
+    assert_eq!(
+        rig.service.bridge_tasks(),
+        0,
+        "the change is left after the stop"
+    );
+    rig.stop().await;
+}
+
+/// Round 1 review of PR #600, P2-3 (mutation R8): with the update hold on,
+/// each command of the updater list gets the hold error of the window, also
+/// from a phone, before its arguments are read. The list of the bridge is
+/// the list of `src/commands/`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_update_hold_refuses_each_held_command_of_a_phone() {
+    use ai_chatrooms::commands::refuse_during_update;
+    let held: Vec<&'static str> = bridge::arms()
+        .into_iter()
+        .filter_map(|(name, _, held)| held.then_some(name))
+        .collect();
+    // Each `refuse_during_update(&hold, "<name>")` of `src/commands/`.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/commands");
+    let mut in_commands = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        for part in text.split("refuse_during_update(&hold, \"").skip(1) {
+            in_commands.push(part.split('"').next().unwrap().to_owned());
+        }
+    }
+    in_commands.sort();
+    let mut sorted: Vec<String> = held.iter().map(|name| (*name).to_owned()).collect();
+    sorted.sort();
+    let phone_held: Vec<String> = in_commands
+        .iter()
+        .filter(|name| surface::phone_may_call(name))
+        .cloned()
+        .collect();
+    assert_eq!(sorted, phone_held, "the [held] marks of the bridge");
+    assert_eq!(held.len(), 6);
+
+    let rig = Rig::start(Options::default()).await;
+    let phone = rig.add_phone("Pixel").await;
+    let raw = rig.raw(&phone).await;
+    let call = |name: &str| {
+        let args = json!({});
+        let mut call = call_of(name, args.clone());
+        if surface::needs_proof(name, &args) {
+            let id = call.request_id.clone().unwrap();
+            call.confirmation = Some(Confirmation::for_call(&id, name, &args));
+        }
+        call
+    };
+    rig.hold.set(true);
+    for name in &held {
+        let want = refuse_during_update(&rig.hold, name).unwrap_err();
+        let (_, message) = failed(raw.call(&call(name)).await);
+        assert_eq!(message, want.message, "{name}");
+    }
+    // With no hold the same call gets another answer.
+    rig.hold.set(false);
+    for name in &held {
+        let want = refuse_during_update(&rig.hold, name);
+        assert!(want.is_ok());
+        let reply = raw.call(&call(name)).await;
+        let message = match &reply {
+            Ok(Reply::Failed { message, .. }) => message.clone(),
+            other => format!("{other:?}"),
+        };
+        rig.hold.set(true);
+        let held_text = refuse_during_update(&rig.hold, name).unwrap_err().message;
+        rig.hold.set(false);
+        assert_ne!(message, held_text, "{name}");
+    }
+    raw.close().await;
+    rig.stop().await;
+}
+
+/// Round 1 review of PR #600 (mutation R11): a confirmed request ID of a
+/// call goes into the list of the boot, so a control frame cannot use it
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_request_id_of_a_call_cannot_confirm_a_control_frame() {
+    let rig = Rig::start(Options::default()).await;
+    let (room, _) = rig
+        .room("risky", &[("a", PermissionPreset::Ask, "p")])
+        .await;
+    let a = rig.add_phone("Alpha").await;
+    let b = rig.add_phone("Beta").await;
+    let c = rig.add_phone("Gamma").await;
+    let mut raw = rig.raw(&a).await;
+    done(
+        raw.call(&call_of(
+            "set_room_state",
+            json!({ "roomId": room.as_str(), "action": "close" }),
+        ))
+        .await,
+    );
+    let args = json!({ "roomId": room.as_str() });
+    let mut risky = call_of("delete_room", args.clone());
+    let id = risky.request_id.clone().unwrap();
+    risky.confirmation = Some(Confirmation::for_call(&id, "delete_room", &args));
+    done(raw.call(&risky).await);
+    // The same ID for a removal of B: refused, B stays.
+    let short_b = aichatrooms_remote::hex::encode(&b.public)[..8].to_owned();
+    raw.control(&FromPhone::RemovePhone {
+        phone: short_b.clone(),
+        confirmation: Confirmation::for_remove_phone(&id, &short_b),
+    })
+    .await;
+    // A new ID for a removal of C: control frames run in order, so when C
+    // is gone the frame for B was read.
+    let short_c = aichatrooms_remote::hex::encode(&c.public)[..8].to_owned();
+    let fresh = wire::new_request_id().unwrap();
+    raw.control(&FromPhone::RemovePhone {
+        phone: short_c.clone(),
+        confirmation: Confirmation::for_remove_phone(&fresh, &short_c),
+    })
+    .await;
+    until("C is removed", || {
+        !rig.service.view().phones.iter().any(|p| p.name == "Gamma")
+    })
+    .await;
+    assert!(
+        rig.service.view().phones.iter().any(|p| p.name == "Beta"),
+        "the used ID removed B"
+    );
+    raw.close().await;
+    rig.stop().await;
+}
+
+/// The kinds of the notices of `events` in the next `wait`.
+async fn notices_in(events: &mut iroh::endpoint::RecvStream, wait: Duration) -> Vec<String> {
+    let mut kinds = Vec::new();
+    let end = tokio::time::Instant::now() + wait;
+    while let Ok(Ok(push)) = tokio::time::timeout_at(
+        end,
+        wire::read_frame::<Push, _>(events, wire::PUSH_FRAME_MAX),
+    )
+    .await
+    {
+        if let Push::Notice { kind, .. } = push {
+            kinds.push(kind);
+        }
+    }
+    kinds
+}
+
+/// A phone with its event stream open (the stream shows with its first
+/// frame).
+async fn with_events(rig: &Rig, raw: &remote_rig::Raw) -> iroh::endpoint::RecvStream {
+    use ai_chatrooms::events::{DataChanged, DataPart, UiEvent};
+    rig.core.events().emit(UiEvent::DataChanged(DataChanged {
+        part: DataPart::Templates,
+    }));
+    let mut events = raw.events().await;
+    let _ = next_push(&mut events).await;
+    events
+}
+
+/// Round 1 review of PR #600, P2-2 (probe P-N1): phone A removes phone B and
+/// unpairs itself while `remote.json` cannot be written. Nothing changed:
+/// A gets `not_removed` and never `not_saved` or `Unpaired`, and both phones
+/// stay paired and connected.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_that_writes_nothing_says_so_and_each_phone_stays_paired() {
+    use ai_chatrooms::remote::phones::NOT_REMOVED_NOTICE;
+    use aichatrooms_remote::wire::FromComputer;
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.add_phone("Alpha").await;
+    let b = rig.add_phone("Beta").await;
+    let mut raw_a = rig.raw(&a).await;
+    let raw_b = rig.raw(&b).await;
+    let mut events = with_events(&rig, &raw_a).await;
+    std::fs::set_permissions(&rig.data, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let short = aichatrooms_remote::hex::encode(&b.public)[..8].to_owned();
+    let id = wire::new_request_id().unwrap();
+    raw_a
+        .control(&FromPhone::RemovePhone {
+            phone: short.clone(),
+            confirmation: Confirmation::for_remove_phone(&id, &short),
+        })
+        .await;
+    let first = notices_in(&mut events, Duration::from_secs(2)).await;
+    // An unpair of A itself: no `Unpaired`, and the connection stays.
+    raw_a.control(&FromPhone::Unpair).await;
+    let second = notices_in(&mut events, Duration::from_secs(2)).await;
+    let unpaired = tokio::time::timeout(
+        Duration::from_millis(300),
+        wire::read_frame::<FromComputer, _>(&mut raw_a.link.recv, wire::CONTROL_FRAME_MAX),
+    )
+    .await;
+    std::fs::set_permissions(&rig.data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(first, [NOT_REMOVED_NOTICE]);
+    assert_eq!(second, [NOT_REMOVED_NOTICE]);
+    assert!(
+        !first
+            .iter()
+            .chain(&second)
+            .any(|kind| kind == NOT_SAVED_NOTICE)
+    );
+    assert!(
+        unpaired.is_err(),
+        "no frame after a failed unpair: {unpaired:?}"
+    );
+    let phones = rig.service.view().phones;
+    assert!(phones.iter().any(|p| p.name == "Alpha"));
+    assert!(phones.iter().any(|p| p.name == "Beta"));
+    done(raw_b.call(&call_of("list_rooms", json!({}))).await);
+    done(raw_a.call(&call_of("list_rooms", json!({}))).await);
+    assert!(raw_a.connection().close_reason().is_none());
+    assert!(raw_b.connection().close_reason().is_none());
+    raw_a.close().await;
+    raw_b.close().await;
+    rig.stop().await;
+}
+
+/// The true `not_saved` case: the file is written, but the key store does
+/// not take the counter. B is out of the list and closed; A gets
+/// `not_saved`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_in_effect_but_not_saved_tells_not_saved() {
+    use aichatrooms_remote::identity::{StoreError, StoreFault};
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.add_phone("Alpha").await;
+    let b = rig.add_phone("Beta").await;
+    let mut raw_a = rig.raw(&a).await;
+    let raw_b = rig.raw(&b).await;
+    let mut events = with_events(&rig, &raw_a).await;
+    rig.key_store
+        .fail_writes(Some(StoreError::new(StoreFault::Refused, "a test")));
+    let short = aichatrooms_remote::hex::encode(&b.public)[..8].to_owned();
+    let id = wire::new_request_id().unwrap();
+    raw_a
+        .control(&FromPhone::RemovePhone {
+            phone: short.clone(),
+            confirmation: Confirmation::for_remove_phone(&id, &short),
+        })
+        .await;
+    let kinds = notices_in(&mut events, Duration::from_secs(2)).await;
+    rig.key_store.fail_writes(None);
+    assert_eq!(kinds, [NOT_SAVED_NOTICE]);
+    assert_eq!(
+        raw_b.link.closed_code(remote_rig::WAIT).await,
+        Some(u64::from(CloseCode::NotPaired.code()))
+    );
+    assert!(!rig.service.view().phones.iter().any(|p| p.name == "Beta"));
+    raw_a.close().await;
+    raw_b.close().await;
+    rig.stop().await;
+}
+
+/// The call frame of a test fits the frame limit.
+#[test]
+fn a_call_frame_of_the_tests_fits_its_limit() {
+    let call = Call {
+        command: "list_rooms".into(),
+        args: json!({ "x": "a".repeat(CALL_ARGS_MAX - 8) }),
+        request_id: None,
+        confirmation: None,
+    };
+    assert!(serde_json::to_vec(&call).unwrap().len() <= CALL_FRAME_MAX);
+}
+
+/// A frame of `call` of exactly `bytes` bytes with its length: spaces in
+/// the JSON make it large.
+fn padded(call: &Call, bytes: usize) -> Vec<u8> {
+    let json = serde_json::to_vec(call).unwrap();
+    let pad = bytes - wire::LENGTH_BYTES - json.len();
+    let mut body = Vec::with_capacity(json.len() + pad);
+    body.push(b'{');
+    body.extend(std::iter::repeat_n(b' ', pad));
+    body.extend_from_slice(&json[1..]);
+    let mut frame = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+    frame.extend(body);
+    frame
+}
+
+/// Round 1 and 2 reviews of PR #600 (P3 memory, R2-P3-3, R2-P3-4, R2-P3-5):
+/// the calls of one phone hold at most `CALL_BYTES_BUDGET` bytes of call
+/// frames, over each connection and each change that still runs. A change
+/// keeps its bytes until its body ends, also after its connection ended. A
+/// call that does not fit waits for the bytes; it is not refused at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_calls_of_one_phone_hold_at_most_their_byte_budget() {
+    let (hook, permits, waiting) = gate("post_message");
+    let rig = Rig::start(Options {
+        hook: Some(hook),
+        ..Options::default()
+    })
+    .await;
+    let (room, _) = rig
+        .room("budget", &[("a", PermissionPreset::Ask, "p")])
+        .await;
+    let phone = rig.add_phone("Pixel").await;
+    let half = bridge::CALL_BYTES_BUDGET / 2;
+    let first = rig.raw(&phone).await;
+    // Two changes of half the budget each: their bodies wait.
+    for n in 0..2 {
+        let change = call_of(
+            "post_message",
+            json!({
+                "roomId": room.as_str(),
+                "draft": { "to": ["a"], "body": format!("large {n}"), "kind": null,
+                           "replyTo": null, "urgent": false },
+            }),
+        );
+        let (mut send, _recv) = first.connection().open_bi().await.unwrap();
+        send.write_all(&padded(&change, half)).await.unwrap();
+        send.finish().unwrap();
+    }
+    until("both bodies wait", || waiting.load(Ordering::SeqCst) == 2).await;
+    assert_eq!(rig.service.free_call_bytes(&phone.public), Some(0));
+    // The connection ends; the changes run on and keep their bytes, also
+    // for the next connection of the same phone.
+    first.close().await;
+    let second = rig.raw(&phone).await;
+    assert_eq!(rig.service.free_call_bytes(&phone.public), Some(0));
+    let (mut send, mut recv) = second.connection().open_bi().await.unwrap();
+    // The write waits too (flow control), so it runs in a task.
+    let write = tokio::spawn(async move {
+        send.write_all(&padded(&call_of("list_rooms", Value::Null), half))
+            .await
+            .unwrap();
+        send.finish().unwrap();
+        send
+    });
+    // The read waits for the bytes: no answer yet.
+    let early = tokio::time::timeout(
+        Duration::from_millis(500),
+        wire::read_frame::<Reply, _>(&mut recv, REPLY_FRAME_MAX),
+    )
+    .await;
+    assert!(
+        early.is_err(),
+        "an answer before the bytes came free: {early:?}"
+    );
+    // The bodies end: their bytes come back, and the read runs.
+    permits.add_permits(2);
+    done(
+        guard(
+            "the read",
+            wire::read_frame::<Reply, _>(&mut recv, REPLY_FRAME_MAX),
+        )
+        .await,
+    );
+    drop(guard("the write", write).await.unwrap());
+    until("each byte comes back", || {
+        rig.service.free_call_bytes(&phone.public) == Some(bridge::CALL_BYTES_BUDGET)
+    })
+    .await;
+    second.close().await;
+    rig.stop().await;
+}
+
+/// Holds the lock of the changes with a "Reset" whose panel waits, so that
+/// a removal from a phone passes its limit of 5 s. Release it with
+/// `rig.os.release(Answer::DoNotAllow)`.
+async fn hold_the_lock(rig: &Rig) -> tokio::task::JoinHandle<()> {
+    rig.os.hold_reset();
+    let service = Arc::clone(&rig.service);
+    let reset = tokio::spawn(async move {
+        let _ = service.change(RemoteAccessChange::Reset).await;
+    });
+    guard("the lock is held", async {
+        while rig.service.idle(Duration::from_millis(5)).await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    reset
+}
+
+/// The short key of a phone, as a phone sends it.
+fn short(phone: &remote_rig::Phone) -> String {
+    aichatrooms_remote::hex::encode(&phone.public)[..8].to_owned()
+}
+
+/// Round 2 review of PR #600 (R2-P3-1): a removal of another phone that
+/// passes the limit of 5 s gives `removal_pending` at the limit and the
+/// result later; a short key of no phone gives `not_removed`, not only a
+/// log line.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removal_past_its_limit_says_so_and_its_result_comes_later() {
+    use ai_chatrooms::remote::notices::Answer;
+    use ai_chatrooms::remote::phones::{
+        NOT_REMOVED_NOTICE, REMOVAL_PENDING_NOTICE, REMOVED_NOTICE,
+    };
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.add_phone("Alpha").await;
+    let b = rig.add_phone("Beta").await;
+    let mut raw_a = rig.raw(&a).await;
+    let raw_b = rig.raw(&b).await;
+    let mut events = with_events(&rig, &raw_a).await;
+    // A short key of no phone: `not_removed`.
+    let id = wire::new_request_id().unwrap();
+    raw_a
+        .control(&FromPhone::RemovePhone {
+            phone: "00000000".to_owned(),
+            confirmation: Confirmation::for_remove_phone(&id, "00000000"),
+        })
+        .await;
+    assert_eq!(
+        notices_in(&mut events, Duration::from_secs(2)).await,
+        [NOT_REMOVED_NOTICE]
+    );
+    // The lock is held: the removal of B passes its limit.
+    let reset = hold_the_lock(&rig).await;
+    let id = wire::new_request_id().unwrap();
+    raw_a
+        .control(&FromPhone::RemovePhone {
+            phone: short(&b),
+            confirmation: Confirmation::for_remove_phone(&id, &short(&b)),
+        })
+        .await;
+    let at_limit = notices_in(&mut events, Duration::from_secs(7)).await;
+    assert_eq!(at_limit, [REMOVAL_PENDING_NOTICE]);
+    assert!(rig.service.view().phones.iter().any(|p| p.name == "Beta"));
+    // The panel ends: the removal runs, B goes, and A hears it.
+    rig.os.release(Answer::DoNotAllow);
+    guard("the reset", reset).await.unwrap();
+    let later = guard("the result", async {
+        loop {
+            if let Push::Notice {
+                kind, member_name, ..
+            } = next_push(&mut events).await
+            {
+                return (kind, member_name);
+            }
+        }
+    })
+    .await;
+    assert_eq!(later, (REMOVED_NOTICE.to_owned(), Some("Beta".to_owned())));
+    assert_eq!(
+        raw_b.link.closed_code(remote_rig::WAIT).await,
+        Some(u64::from(CloseCode::NotPaired.code()))
+    );
+    raw_a.close().await;
+    raw_b.close().await;
+    rig.stop().await;
+}
+
+/// Round 2 review of PR #600 (R2-P3-1): an unpair that passes its limit does
+/// not close with `NotPaired` (the phone reads it as "unpaired") while the
+/// removal can still fail. The phone gets `removal_pending`, stays
+/// connected, and the removal that ends well later closes it with
+/// `NotPaired`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unpair_past_its_limit_stays_open_until_the_removal_ends() {
+    use ai_chatrooms::remote::notices::Answer;
+    use ai_chatrooms::remote::phones::REMOVAL_PENDING_NOTICE;
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.add_phone("Alpha").await;
+    let mut raw_a = rig.raw(&a).await;
+    let mut events = with_events(&rig, &raw_a).await;
+    let reset = hold_the_lock(&rig).await;
+    raw_a.control(&FromPhone::Unpair).await;
+    let at_limit = notices_in(&mut events, Duration::from_secs(7)).await;
+    assert_eq!(at_limit, [REMOVAL_PENDING_NOTICE]);
+    assert!(raw_a.connection().close_reason().is_none());
+    done(raw_a.call(&call_of("list_rooms", json!({}))).await);
+    rig.os.release(Answer::DoNotAllow);
+    guard("the reset", reset).await.unwrap();
+    assert_eq!(
+        raw_a.link.closed_code(remote_rig::WAIT).await,
+        Some(u64::from(CloseCode::NotPaired.code()))
+    );
+    assert!(!rig.service.view().phones.iter().any(|p| p.name == "Alpha"));
+    raw_a.close().await;
+    rig.stop().await;
+}
+
+/// Round 2 review of PR #600 (R2-P3-2): a second connection of the same
+/// phone that comes during an unpair that then fails replaces the first, so
+/// no connection stays outside the list of connections; a later revoke at
+/// the computer closes each connection of that phone.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_connection_during_a_failed_unpair_replaces_the_first() {
+    use ai_chatrooms::remote::notices::Answer;
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::start(Options::default()).await;
+    let a = rig.add_phone("Alpha").await;
+    let mut first = rig.raw(&a).await;
+    let reset = hold_the_lock(&rig).await;
+    first.control(&FromPhone::Unpair).await;
+    // Wait until the unpair took the live entry of the first connection.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let second = rig.raw(&a).await;
+    // The removal fails: the data folder is read-only.
+    std::fs::set_permissions(&rig.data, std::fs::Permissions::from_mode(0o500)).unwrap();
+    rig.os.release(Answer::DoNotAllow);
+    guard("the reset", reset).await.unwrap();
+    let code = first.link.closed_code(remote_rig::WAIT).await;
+    std::fs::set_permissions(&rig.data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(code, Some(u64::from(CloseCode::Replaced.code())));
+    assert!(rig.service.view().phones.iter().any(|p| p.name == "Alpha"));
+    done(second.call(&call_of("list_rooms", json!({}))).await);
+    let hex = aichatrooms_remote::hex::encode(&a.public);
+    guard("the revoke", rig.service.revoke_phone(&hex))
+        .await
+        .unwrap();
+    assert_eq!(
+        second.link.closed_code(remote_rig::WAIT).await,
+        Some(u64::from(CloseCode::NotPaired.code()))
+    );
+    first.close().await;
+    second.close().await;
+    rig.stop().await;
+}
+
+/// Round 2 review of PR #600 (R2-P3-5): the order of a stop. The bridge
+/// tasks end before the wait for the close of the endpoint, so they end
+/// also when that close uses the whole stop limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_bridge_tasks_end_before_the_wait_for_the_endpoint() {
+    let (hook, _permits, waiting) = gate("mark_room_read");
+    let rig = Rig::start(Options {
+        hook: Some(hook),
+        ..Options::default()
+    })
+    .await;
+    let (room, _) = rig
+        .room("order", &[("a", PermissionPreset::Ask, "p")])
+        .await;
+    let phone = rig.add_phone("Pixel").await;
+    let raw = rig.raw(&phone).await;
+    let (mut send, _recv) = raw.connection().open_bi().await.unwrap();
+    let change = call_of(
+        "mark_room_read",
+        json!({ "roomId": room.as_str(), "seq": 0 }),
+    );
+    wire::write_frame(&mut send, &change, CALL_FRAME_MAX)
+        .await
+        .unwrap();
+    send.finish().unwrap();
+    until("the body waits", || waiting.load(Ordering::SeqCst) == 1).await;
+    assert!(rig.service.bridge_tasks() > 0);
+    let held = rig.service.hold_close().unwrap();
+    let service = Arc::clone(&rig.service);
+    let stop = tokio::spawn(async move { service.stop().await });
+    until("the close of the endpoint waits", || {
+        rig.service.closes_waiting() == 1
+    })
+    .await;
+    assert_eq!(
+        rig.service.bridge_tasks(),
+        0,
+        "a bridge task waits for the close of the endpoint"
+    );
+    drop(held);
+    guard("the stop", stop).await.unwrap();
+    raw.close().await;
+    rig.stop().await;
+}

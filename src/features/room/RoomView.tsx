@@ -53,6 +53,7 @@ import {
 } from "../roomSettings/FullAutoSwitch";
 import { RoomActions } from "../roomSettings/RoomActions";
 import { RoomSettings } from "../roomSettings/RoomSettings";
+import { SubPage, useSubPageHost } from "../roomSettings/subPage";
 import { activeModerator, waitingCount, waitingCountText } from "../timeline/describe";
 import { Timeline } from "../timeline/Timeline";
 import {
@@ -309,7 +310,13 @@ const NO_NAMES: readonly string[] = [];
 export function RoomView(props: RoomViewProps): JSX.Element {
   const { summary, room, onSend, calls } = props;
   const heading = useRef<HTMLHeadingElement>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [localSettingsOpen, setSettingsOpen] = useState(false);
+  // The phone form with the shell (phone issue 3.3; review of PR #608,
+  // decision 3): the room settings are a sub page, not a part of the menu.
+  const subPages = useSubPageHost();
+  const settingsPage = platform.form === "phone" && subPages !== null;
+  const settingsKey = `room-settings:${summary.id}`;
+  const settingsOpen = settingsPage ? subPages.openKey === settingsKey : localSettingsOpen;
   // The phone form: the menu of the room actions is open.
   const [menuOpen, setMenuOpen] = useState(false);
   // M5 (docs/design-m5.md, sections 15.3 and 15.7): the Add moderator dialog
@@ -321,11 +328,13 @@ export function RoomView(props: RoomViewProps): JSX.Element {
   const onAddModeratorClose = useCallback(() => setAddModeratorOpen(false), []);
   // A closed room has no settings (`update_room` needs `running` or
   // `paused`). Close them, so that Reopen does not bring them back.
+  const closeSubPage = subPages?.close;
   useEffect(() => {
     if (summary.state === "closed") {
       setSettingsOpen(false);
+      closeSubPage?.(settingsKey);
     }
-  }, [summary.state]);
+  }, [summary.state, closeSubPage, settingsKey]);
   const repo = useRepo(summary.repoPath, calls.inspectRepo);
   // Issue #370: the folders whose trust applies to the agents of the room:
   // the repository of the room, and the folder of each adopted session that
@@ -486,13 +495,13 @@ export function RoomView(props: RoomViewProps): JSX.Element {
   // A closed room has no settings: `update_room` needs `running` or `paused`.
   const showSettings = settingsOpen && summary.state !== "closed";
 
-  const settingsSlot = showSettings && (
+  const closeSettings = () => {
+    if (settingsPage) subPages.close(settingsKey);
+    else setSettingsOpen(false);
+  };
+  const settingsContent = showSettings && (
     <section className="room-settings-slot" aria-label="Room settings">
-      <RoomSettings
-        room={summary}
-        onSave={calls.updateRoom}
-        onClose={() => setSettingsOpen(false)}
-      />
+      <RoomSettings room={summary} onSave={calls.updateRoom} onClose={closeSettings} />
       {/* #500: its own command, apart from the save of the form. */}
       <section className="room-full-auto" aria-label={FULL_AUTO_SWITCH_LABEL}>
         <FullAutoSwitch
@@ -501,6 +510,11 @@ export function RoomView(props: RoomViewProps): JSX.Element {
           timing={FULL_AUTO_TIMING}
           offTiming={FULL_AUTO_OFF_TIMING}
           onChange={calls.setRoomFullAuto}
+          writeItem={{
+            key: `full-auto:${summary.id}`,
+            what: `Full auto of the room ${summary.name} was not changed`,
+            roomId: summary.id,
+          }}
         />
       </section>
       {folders.map((folder) => (
@@ -521,7 +535,11 @@ export function RoomView(props: RoomViewProps): JSX.Element {
       room={summary}
       settingsOpen={showSettings}
       onAction={calls.setRoomState}
-      onToggleSettings={() => setSettingsOpen((open) => !open)}
+      onToggleSettings={() => {
+        if (!settingsPage) setSettingsOpen((open) => !open);
+        else if (settingsOpen) subPages.close(settingsKey);
+        else subPages.open(settingsKey, "Room settings");
+      }}
     />
   );
   const roomActions = (
@@ -667,7 +685,11 @@ export function RoomView(props: RoomViewProps): JSX.Element {
               Moderator turns: {summary.moderatorTurns}. {moderatorTurnsTitle(summary.turnsUsed)}
             </p>
             {brief}
-            {settingsSlot}
+            {settingsPage ? (
+              <SubPage pageKey={settingsKey}>{settingsContent}</SubPage>
+            ) : (
+              settingsContent
+            )}
           </>
         }
         notices={notices}
@@ -727,7 +749,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
             shows nothing until issue 4.3 builds it. */}
         {roomActions}
         {brief}
-        {settingsSlot}
+        {settingsContent}
       </header>
       <section className="room-timeline" aria-label={middle === "chat" ? "Timeline" : "Agents"}>
         {notices}
