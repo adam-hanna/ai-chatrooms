@@ -759,7 +759,7 @@ mod tests {
     /// plain `http` address before it connects; the debug client connects.
     #[tokio::test]
     async fn the_release_client_refuses_plain_http_before_a_connection() {
-        use tokio::io::AsyncWriteExt;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}/latest.json", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -768,9 +768,21 @@ mod tests {
                 tokio::time::timeout(Duration::from_millis(1500), listener.accept()).await
             {
                 accepted += 1;
+                // Read the whole request head first: on Windows a close with
+                // unread data resets the connection, and the client can lose
+                // the answer (review round 2, P1-B).
+                let mut head = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                while !head.windows(4).any(|part| part == b"\r\n\r\n") {
+                    match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => head.extend_from_slice(&buffer[..read]),
+                    }
+                }
                 let _ = stream
                     .write_all(b"HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n")
                     .await;
+                let _ = stream.shutdown().await;
             }
             accepted
         });

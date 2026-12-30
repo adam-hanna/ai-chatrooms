@@ -2123,22 +2123,25 @@ pub fn can_write(path: &Path) -> std::io::Result<bool> {
 
 /// The rights that let an account rename or remove an entry, remove an
 /// entry from a folder, or change the access or the owner.
-const RENAME_RIGHTS: u32 = 0x0001_0000 // DELETE
-    | 0x0000_0040 // FILE_DELETE_CHILD
-    | 0x0004_0000 // WRITE_DAC
-    | 0x0008_0000 // WRITE_OWNER
-    | 0x1000_0000; // GENERIC_ALL
+const RENAME_RIGHTS: u32 = windows_sys::Win32::Storage::FileSystem::DELETE
+    | windows_sys::Win32::Storage::FileSystem::FILE_DELETE_CHILD
+    | WRITE_DAC
+    | windows_sys::Win32::Storage::FileSystem::WRITE_OWNER
+    | windows_sys::Win32::Foundation::GENERIC_ALL;
 
 /// [`RENAME_RIGHTS`], and the rights that let an account write the entry or
 /// add an entry to the folder.
 const CHANGE_RIGHTS: u32 = RENAME_RIGHTS
-    | 0x0000_0002 // FILE_WRITE_DATA, FILE_ADD_FILE
-    | 0x0000_0004 // FILE_APPEND_DATA, FILE_ADD_SUBDIRECTORY
-    | 0x4000_0000; // GENERIC_WRITE
+    | FILE_WRITE_DATA // also FILE_ADD_FILE
+    | windows_sys::Win32::Storage::FileSystem::FILE_APPEND_DATA // also FILE_ADD_SUBDIRECTORY
+    | GENERIC_WRITE;
 
 /// The security identifier of `NT SERVICE\TrustedInstaller`, the owner of
-/// the folders of the system.
-const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1851813833-2720677252";
+/// the folders of the system (`C:\` on Windows 10 and 11). A service
+/// identifier is `S-1-5-80-` and the SHA-1 of the upper-case service name
+/// in UTF-16LE, as five little-endian numbers. A test compares it with the
+/// identifier that Windows gives for the name.
+const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 
 /// A security identifier that the system made from text.
 struct SidFromText(PSID);
@@ -2238,10 +2241,14 @@ fn untrusted_access(
     rights: u32,
     inherited_too: bool,
 ) -> Option<String> {
-    use windows_sys::Win32::Security::{WinCreatorOwnerRightsSid, WinCreatorOwnerSid};
-    /// `INHERIT_ONLY_ACE`: the entry applies only to new files and folders.
-    const INHERIT_ONLY: u8 = 0x08;
-    /// The types of an allowed entry, and of each deny entry.
+    use windows_sys::Win32::Security::{
+        INHERIT_ONLY_ACE, WinCreatorOwnerRightsSid, WinCreatorOwnerSid,
+    };
+    /// The types of an allowed entry (`ACCESS_ALLOWED_ACE_TYPE`) and of each
+    /// deny entry (`ACCESS_DENIED_ACE_TYPE`, `.._OBJECT_ACE_TYPE`,
+    /// `.._CALLBACK_ACE_TYPE`, `.._CALLBACK_OBJECT_ACE_TYPE`), as in
+    /// `windows-sys` 0.61.2, `Win32::System::SystemServices` (a feature that
+    /// the app does not turn on).
     const ALLOWED: u8 = 0;
     const DENIED: [u8; 4] = [1, 6, 10, 12];
     let mut owner: PSID = std::ptr::null_mut();
@@ -2298,7 +2305,7 @@ fn untrusted_access(
                 reason = Some(format!("it has an access entry of type {}", header.AceType));
                 break;
             }
-            if header.AceFlags & INHERIT_ONLY != 0 && !inherited_too {
+            if u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 && !inherited_too {
                 continue;
             }
             // SAFETY: an allowed entry is an `ACCESS_ALLOWED_ACE`, and its
@@ -3056,5 +3063,62 @@ mod tests {
             assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{bad}");
         }
         assert!(others_can_change(&folder.join("missing")).is_err());
+    }
+
+    /// Review round 2 of PR #542, P1-A: the constant of `TrustedInstaller`
+    /// is the identifier that Windows gives for the name.
+    #[test]
+    #[allow(unsafe_code)]
+    fn the_trusted_installer_identifier_is_the_one_of_windows() {
+        use windows_sys::Win32::Security::{LookupAccountNameW, SID_NAME_USE};
+        let name = wide(std::ffi::OsStr::new(r"NT SERVICE\TrustedInstaller"));
+        let mut sid = vec![0u64; 16];
+        let mut sid_size = u32::try_from(std::mem::size_of_val(sid.as_slice())).unwrap();
+        let mut domain = vec![0u16; 256];
+        let mut domain_size = u32::try_from(domain.len()).unwrap();
+        let mut kind: SID_NAME_USE = 0;
+        // SAFETY: each buffer is valid for its stated size.
+        let found = unsafe {
+            LookupAccountNameW(
+                std::ptr::null(),
+                name.as_ptr(),
+                sid.as_mut_ptr().cast::<c_void>(),
+                &raw mut sid_size,
+                domain.as_mut_ptr(),
+                &raw mut domain_size,
+                &raw mut kind,
+            )
+        };
+        assert_ne!(found, 0, "{}", std::io::Error::last_os_error());
+        let constant = SidFromText::new(TRUSTED_INSTALLER).unwrap();
+        // SAFETY: both identifiers are valid here.
+        let equal = unsafe { EqualSid(sid.as_mut_ptr().cast::<c_void>(), constant.0) };
+        assert_ne!(
+            equal, 0,
+            "TRUSTED_INSTALLER is not the identifier of the name"
+        );
+    }
+
+    /// The masks of the rule are the rights of `windows-sys` (no number
+    /// from memory).
+    #[test]
+    fn the_masks_of_the_rule_hold_each_right() {
+        use windows_sys::Win32::Storage::FileSystem::{
+            DELETE, FILE_ALL_ACCESS, FILE_APPEND_DATA, FILE_DELETE_CHILD, FILE_GENERIC_EXECUTE,
+            FILE_GENERIC_READ, WRITE_OWNER,
+        };
+        for right in [DELETE, FILE_DELETE_CHILD, WRITE_DAC, WRITE_OWNER] {
+            assert_ne!(RENAME_RIGHTS & right, 0, "{right:#x}");
+        }
+        for right in [FILE_WRITE_DATA, FILE_APPEND_DATA, GENERIC_WRITE] {
+            assert_ne!(CHANGE_RIGHTS & right, 0, "{right:#x}");
+            assert_eq!(RENAME_RIGHTS & right, 0, "{right:#x}");
+        }
+        // Full access is a change; read and execute are not.
+        assert_ne!(CHANGE_RIGHTS & FILE_ALL_ACCESS, 0);
+        assert_eq!(
+            CHANGE_RIGHTS & (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE),
+            0
+        );
     }
 }

@@ -1514,32 +1514,17 @@ pub fn can_write(path: &std::path::Path) -> std::io::Result<bool> {
 /// an account other than the user of the core (and root) can change the
 /// entry `path` or put another entry at its name, or `None`. `path` is the
 /// entry that the update replaces or that the restart starts: the program
-/// in a macOS bundle, or the AppImage. The rules, for the entry and each
-/// folder above it:
+/// in a macOS bundle, or the AppImage. The call reads the facts of the entry
+/// and of each folder above it (`lstat`, `statfs`, the access lists) and
+/// gives them to [`part_reason`], which holds the rules.
 ///
-/// - No link: a link is a reason (the plugin and the restart use the name).
-/// - The entry belongs to the user. Each folder belongs to the user or to
-///   root.
-/// - No write for each account (`o+w`). A folder two or more levels above
-///   the entry may have it with the sticky bit: then other accounts cannot
-///   rename or remove the folder below, which belongs to the user or root.
-///   The folder of the entry never: the AppImage install frees the name for
-///   a moment, and a sticky folder lets each account make a new entry.
-/// - No write for the group (`g+w`), with the same sticky exception, unless
-///   the group has only the user (a private group of the user: its name is
-///   the name of the user, it is the primary group of the user, and it lists
-///   no other member) or, on macOS, the group `admin` (80) of a folder of
-///   root, such as `/Applications`: its members can act as root.
-/// - On Linux, a folder or file with an access control list and `g+w` is a
-///   reason: the group bits are then the mask of the list.
-///
-/// The call changes nothing. Other accounts with the private group as their
-/// primary group, and macOS access control lists, are not checked.
+/// The call changes nothing. Not checked: another account with the private
+/// group of the user as its primary group, and macOS access control lists.
 ///
 /// # Errors
 ///
 /// `InvalidInput` for a path that is not absolute or that has `..`. The
-/// error of `lstat` for a part of the path.
+/// error of `lstat` or `statfs` for a part of the path.
 #[allow(unsafe_code)]
 pub fn others_can_change(path: &std::path::Path) -> std::io::Result<Option<String>> {
     use std::os::unix::fs::MetadataExt;
@@ -1552,32 +1537,176 @@ pub fn others_can_change(path: &std::path::Path) -> std::io::Result<Option<Strin
     }
     // SAFETY: `geteuid` has no precondition and cannot fail.
     let me = unsafe { libc::geteuid() };
-    let private_group = user_private_group(me);
+    let account = Account {
+        me,
+        private_group: user_private_group(me),
+        mac: cfg!(target_os = "macos"),
+    };
     for (depth, part) in path.ancestors().enumerate() {
         let meta = std::fs::symlink_metadata(part)?;
-        let shown = part.display();
-        if meta.file_type().is_symlink() {
-            return Ok(Some(format!("{shown} is a link")));
-        }
-        let owner = meta.uid();
-        if !(owner == me || (depth > 0 && owner == 0)) {
-            return Ok(Some(format!("{shown} belongs to the account {owner}")));
-        }
-        let mode = meta.mode();
-        let sticky = depth >= 2 && meta.is_dir() && mode & 0o1000 != 0;
-        if mode & 0o002 != 0 && !sticky {
-            return Ok(Some(format!("each account can write {shown}")));
-        }
-        if mode & 0o020 != 0 && !sticky {
-            let gid = meta.gid();
-            let trusted = (cfg!(target_os = "macos") && gid == 80 && owner == 0)
-                || private_group == Some(gid);
-            if !trusted || has_access_list(part) {
-                return Ok(Some(format!("the group {gid} can write {shown}")));
-            }
+        let link = meta.file_type().is_symlink();
+        let facts = PartFacts {
+            depth,
+            link,
+            dir: meta.is_dir(),
+            owner: meta.uid(),
+            group: meta.gid(),
+            mode: meta.mode(),
+            // A link is refused before these facts count.
+            volume_keeps_owners: link || volume_keeps_owners(part)?,
+            access_list: !link && has_list(part, ListKind::Access),
+            default_list: !link && depth == 1 && has_list(part, ListKind::Default),
+        };
+        if let Some(reason) = part_reason(&facts, &account) {
+            return Ok(Some(format!("{}: {reason}", part.display())));
         }
     }
     Ok(None)
+}
+
+/// The facts of one part of a path for [`part_reason`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PartFacts {
+    /// 0 for the entry, 1 for its folder, and so on.
+    depth: usize,
+    link: bool,
+    dir: bool,
+    owner: u32,
+    group: u32,
+    /// The mode bits of `lstat`.
+    mode: u32,
+    /// The volume keeps true owners ([`volume_keeps_owners`]).
+    volume_keeps_owners: bool,
+    /// A POSIX access control list (Linux).
+    access_list: bool,
+    /// A default access control list on the folder of the entry (Linux).
+    default_list: bool,
+}
+
+/// The account of the core for [`part_reason`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Account {
+    me: u32,
+    /// The private group of the user ([`user_private_group`]).
+    private_group: Option<u32>,
+    /// The rules of macOS: the group `admin` of a folder of root.
+    mac: bool,
+}
+
+/// The group `admin` of macOS. A test checks it against the group database.
+const MACOS_ADMIN_GROUP: u32 = 80;
+
+/// The rules of `others_can_change` for one part of the path, from its facts
+/// alone (no system call), so that a test gives each branch:
+///
+/// - No link: a link is a reason (the plugin and the restart use the name).
+/// - The volume keeps true owners. A macOS volume with "Ignore ownership" or
+///   a volume that is not local, and on Linux each file system that is not
+///   in the list of [`linux_type_keeps_owners`], show owners that prove
+///   nothing.
+/// - The entry belongs to the user. Each folder belongs to the user or to
+///   root.
+/// - No write for each account (`o+w`). A folder two or more levels above
+///   the entry may have it with the sticky bit: then other accounts cannot
+///   rename or remove the folder below, which belongs to the user or root.
+///   The folder of the entry never: the AppImage install frees the name for
+///   a moment, and a sticky folder lets each account make a new entry.
+/// - No write for the group (`g+w`), with the same sticky exception, unless
+///   the group has only the user (a private group of the user) or, on macOS,
+///   the group `admin` of a folder of root, such as `/Applications`: its
+///   members can act as root. With a Linux access control list, `g+w` is
+///   always a reason: the group bits are then the mask of the list.
+/// - The folder of the entry has no default access control list: the plugin
+///   writes the new AppImage as a new file there, and the new file would
+///   take that list.
+fn part_reason(part: &PartFacts, account: &Account) -> Option<String> {
+    if part.link {
+        return Some("a link".to_owned());
+    }
+    if !part.volume_keeps_owners {
+        return Some("a volume that does not keep the owners of its files".to_owned());
+    }
+    if !(part.owner == account.me || (part.depth > 0 && part.owner == 0)) {
+        return Some(format!("it belongs to the account {}", part.owner));
+    }
+    let sticky = part.depth >= 2 && part.dir && part.mode & 0o1000 != 0;
+    if part.mode & 0o002 != 0 && !sticky {
+        return Some("each account can write it".to_owned());
+    }
+    if part.mode & 0o020 != 0 && !sticky {
+        let admin = account.mac && part.group == MACOS_ADMIN_GROUP && part.owner == 0;
+        let private = account.private_group == Some(part.group);
+        if !(admin || private) || part.access_list {
+            return Some(format!("the group {} can write it", part.group));
+        }
+    }
+    if part.default_list {
+        return Some("it has a default access control list".to_owned());
+    }
+    None
+}
+
+/// `true` when the volume of `path` keeps true owners (the rule of
+/// [`part_reason`]).
+#[allow(unsafe_code)]
+fn volume_keeps_owners(path: &std::path::Path) -> std::io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "the path has a NUL byte")
+    })?;
+    // SAFETY: a `statfs` of zeros is a valid value of plain numbers.
+    let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `name` ends with a NUL, and `stats` is a valid place for the
+    // answer.
+    if unsafe { libc::statfs(name.as_ptr(), &raw mut stats) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(mac_flags_keep_owners(stats.f_flags))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Ok(linux_type_keeps_owners(i128::from(stats.f_type)))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = stats;
+        Ok(false)
+    }
+}
+
+/// macOS: a local volume without "Ignore ownership on this volume". An
+/// external disk often has that setting, and then each account sees itself
+/// as the owner of each file. A network volume shows modes that do not tell
+/// who can change the files on the server.
+#[cfg(target_os = "macos")]
+fn mac_flags_keep_owners(flags: u32) -> bool {
+    let local = libc::MNT_LOCAL.cast_unsigned();
+    let ignore = libc::MNT_IGNORE_OWNERSHIP.cast_unsigned();
+    flags & local != 0 && flags & ignore == 0
+}
+
+/// Linux: only the local file systems that keep owners and modes. Each
+/// other type is refused, also FAT, exFAT, NTFS through FUSE, NFS, SMB and
+/// ZFS (the `libc` crate has no constant for it): a refusal that is not
+/// needed is better than a gap.
+#[cfg(target_os = "linux")]
+fn linux_type_keeps_owners(kind: i128) -> bool {
+    [
+        libc::EXT4_SUPER_MAGIC, // also ext2 and ext3
+        libc::BTRFS_SUPER_MAGIC,
+        libc::XFS_SUPER_MAGIC,
+        libc::F2FS_SUPER_MAGIC,
+        libc::BCACHEFS_SUPER_MAGIC,
+        libc::REISERFS_SUPER_MAGIC,
+        libc::NILFS_SUPER_MAGIC,
+        libc::TMPFS_MAGIC,
+        libc::OVERLAYFS_SUPER_MAGIC,
+        libc::ECRYPTFS_SUPER_MAGIC,
+    ]
+    .into_iter()
+    .any(|known| i128::from(known) == kind)
 }
 
 /// The private group of the account `me`: its primary group, when the group
@@ -1649,26 +1778,33 @@ fn user_private_group(me: libc::uid_t) -> Option<libc::gid_t> {
     Some(gid)
 }
 
-/// `true` when `path` has a POSIX access control list (Linux). Each other
-/// system: `false`.
+/// The two POSIX access control lists of Linux.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListKind {
+    /// The list of the file or folder itself.
+    Access,
+    /// The list that a new file in the folder takes.
+    Default,
+}
+
+/// `true` when `path` has the access control list `kind` (Linux), also when
+/// the system cannot tell. Each other system: `false`.
 #[allow(unsafe_code)]
-fn has_access_list(path: &std::path::Path) -> bool {
+fn has_list(path: &std::path::Path, kind: ListKind) -> bool {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::ffi::OsStrExt;
         let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
             return true;
         };
+        let attribute = match kind {
+            ListKind::Access => c"system.posix_acl_access",
+            ListKind::Default => c"system.posix_acl_default",
+        };
         // SAFETY: both strings end with a NUL and live until the call
         // returns. A null buffer with size 0 asks only for the size.
-        let size = unsafe {
-            libc::lgetxattr(
-                name.as_ptr(),
-                c"system.posix_acl_access".as_ptr(),
-                std::ptr::null_mut(),
-                0,
-            )
-        };
+        let size =
+            unsafe { libc::lgetxattr(name.as_ptr(), attribute.as_ptr(), std::ptr::null_mut(), 0) };
         if size >= 0 {
             return true;
         }
@@ -1678,7 +1814,7 @@ fn has_access_list(path: &std::path::Path) -> bool {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = path;
+        let _ = (path, kind);
         false
     }
 }
@@ -2590,20 +2726,20 @@ mod tests {
         // SAFETY: `geteuid` has no precondition.
         let me = unsafe { libc::geteuid() };
         let gid = std::fs::metadata(&folder).unwrap().gid();
-        let private = user_private_group(me) == Some(gid) && !has_access_list(&folder);
+        let private = user_private_group(me) == Some(gid) && !has_list(&folder, ListKind::Access);
         assert_eq!(reason(&file).is_none(), private, "{:?}", reason(&file));
         set_mode(&folder, 0o755).unwrap();
 
         // A link: the entry itself, or a folder above it.
         let link = folder.join("Link.AppImage");
         std::os::unix::fs::symlink(&file, &link).unwrap();
-        assert!(reason(&link).unwrap().contains("is a link"));
+        assert!(reason(&link).unwrap().contains("a link"));
         let folder_link = real.join("folder-link");
         std::os::unix::fs::symlink(&folder, &folder_link).unwrap();
         assert!(
             reason(&folder_link.join("AI-Chatrooms.AppImage"))
                 .unwrap()
-                .contains("is a link")
+                .contains("a link")
         );
 
         // An entry of another account (root).
@@ -2620,5 +2756,304 @@ mod tests {
         }
         let missing = others_can_change(&folder.join("missing")).unwrap_err();
         assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    /// The facts of a private folder of the user at `depth`, for the tests
+    /// of `part_reason`.
+    fn private_part(depth: usize, me: u32) -> PartFacts {
+        PartFacts {
+            depth,
+            link: false,
+            dir: depth > 0,
+            owner: me,
+            group: 1000,
+            mode: if depth > 0 { 0o40755 } else { 0o100755 },
+            volume_keeps_owners: true,
+            access_list: false,
+            default_list: false,
+        }
+    }
+
+    /// Review round 2 of PR #542, P3: each branch of `part_reason`, with the
+    /// facts as input, so that a removed branch fails on each system.
+    #[test]
+    fn part_reason_follows_each_rule() {
+        let me = 1000;
+        let linux = Account {
+            me,
+            private_group: Some(1000),
+            mac: false,
+        };
+        let mac = Account {
+            me: 501,
+            private_group: None,
+            mac: true,
+        };
+        let pass = |part: PartFacts, account: &Account| {
+            assert_eq!(part_reason(&part, account), None, "{part:?} {account:?}");
+        };
+        let fail = |part: PartFacts, account: &Account, text: &str| {
+            let reason = part_reason(&part, account);
+            assert!(
+                reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains(text)),
+                "{part:?} {account:?}: {reason:?}"
+            );
+        };
+
+        // An Ubuntu home folder: `/home/user` 0750 and an AppImage folder of
+        // 0775 with the private group of the user, an AppImage of 0775.
+        pass(private_part(0, me), &linux);
+        pass(
+            PartFacts {
+                mode: 0o100775,
+                ..private_part(0, me)
+            },
+            &linux,
+        );
+        pass(
+            PartFacts {
+                mode: 0o40775,
+                ..private_part(1, me)
+            },
+            &linux,
+        );
+        pass(
+            PartFacts {
+                mode: 0o40750,
+                ..private_part(2, me)
+            },
+            &linux,
+        );
+        pass(
+            PartFacts {
+                owner: 0,
+                group: 0,
+                ..private_part(3, me)
+            },
+            &linux,
+        );
+        // The same group without the private group is a reason.
+        let no_private = Account {
+            private_group: None,
+            ..linux
+        };
+        fail(
+            PartFacts {
+                mode: 0o40775,
+                ..private_part(1, me)
+            },
+            &no_private,
+            "the group 1000",
+        );
+        fail(
+            PartFacts {
+                mode: 0o40775,
+                group: 27,
+                ..private_part(1, me)
+            },
+            &linux,
+            "the group 27",
+        );
+        // A Linux access list: `g+w` is the mask, so it is a reason.
+        fail(
+            PartFacts {
+                mode: 0o40775,
+                access_list: true,
+                ..private_part(1, me)
+            },
+            &linux,
+            "the group 1000",
+        );
+        // A list with no `g+w` is no reason.
+        pass(
+            PartFacts {
+                access_list: true,
+                ..private_part(1, me)
+            },
+            &linux,
+        );
+        // A default list on the folder of the entry.
+        fail(
+            PartFacts {
+                default_list: true,
+                ..private_part(1, me)
+            },
+            &linux,
+            "default access control list",
+        );
+
+        // macOS: `/Applications` is `root:admin 0775`, the bundle belongs
+        // to the user.
+        let applications = PartFacts {
+            owner: 0,
+            group: MACOS_ADMIN_GROUP,
+            mode: 0o40775,
+            ..private_part(4, 501)
+        };
+        pass(applications, &mac);
+        // The group `admin` only counts on macOS and on a folder of root.
+        fail(applications, &Account { mac: false, ..mac }, "the group 80");
+        fail(
+            PartFacts {
+                owner: 501,
+                ..applications
+            },
+            &mac,
+            "the group 80",
+        );
+
+        // The owner: the entry belongs to the user; a folder to the user
+        // or root.
+        fail(
+            PartFacts {
+                owner: 0,
+                ..private_part(0, me)
+            },
+            &linux,
+            "account 0",
+        );
+        fail(
+            PartFacts {
+                owner: 1001,
+                ..private_part(2, me)
+            },
+            &linux,
+            "account 1001",
+        );
+
+        // Each account can write: never on the entry or its folder, also
+        // with the sticky bit; two levels up only with the sticky bit.
+        fail(
+            PartFacts {
+                mode: 0o100757,
+                ..private_part(0, me)
+            },
+            &linux,
+            "each account",
+        );
+        fail(
+            PartFacts {
+                mode: 0o41777,
+                ..private_part(1, me)
+            },
+            &linux,
+            "each account",
+        );
+        pass(
+            PartFacts {
+                owner: 0,
+                mode: 0o41777,
+                ..private_part(2, me)
+            },
+            &linux,
+        );
+        fail(
+            PartFacts {
+                owner: 0,
+                mode: 0o40777,
+                ..private_part(2, me)
+            },
+            &linux,
+            "each account",
+        );
+        // The sticky exception also covers the group two levels up.
+        pass(
+            PartFacts {
+                owner: 0,
+                group: 27,
+                mode: 0o41775,
+                ..private_part(2, me)
+            },
+            &linux,
+        );
+
+        // A link, and a volume that does not keep owners.
+        fail(
+            PartFacts {
+                link: true,
+                ..private_part(1, me)
+            },
+            &linux,
+            "a link",
+        );
+        fail(
+            PartFacts {
+                volume_keeps_owners: false,
+                ..private_part(0, me)
+            },
+            &linux,
+            "does not keep the owners",
+        );
+    }
+
+    /// Review round 2 of PR #542, P2: the volume rule of macOS, with the
+    /// flags of `statfs` as input (a test cannot mount a volume).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_volume_flags_keep_owners_only_on_a_local_volume_with_owners() {
+        let local = libc::MNT_LOCAL.cast_unsigned();
+        let ignore = libc::MNT_IGNORE_OWNERSHIP.cast_unsigned();
+        assert!(mac_flags_keep_owners(local));
+        assert!(!mac_flags_keep_owners(local | ignore));
+        assert!(!mac_flags_keep_owners(0));
+        assert!(!mac_flags_keep_owners(ignore));
+        // The real temporary folder is on a local volume with owners.
+        let (_dir, real) = real_temp_dir();
+        assert!(volume_keeps_owners(&real).unwrap());
+    }
+
+    /// Review round 2 of PR #542, P2: the volume rule of Linux, with the
+    /// type of `statfs` as input.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_volume_types_keep_owners_only_for_known_local_types() {
+        for known in [
+            libc::EXT4_SUPER_MAGIC,
+            libc::BTRFS_SUPER_MAGIC,
+            libc::TMPFS_MAGIC,
+        ] {
+            assert!(linux_type_keeps_owners(i128::from(known)));
+        }
+        for other in [
+            libc::MSDOS_SUPER_MAGIC,
+            libc::NFS_SUPER_MAGIC,
+            libc::FUSE_SUPER_MAGIC,
+            libc::SMB_SUPER_MAGIC,
+            libc::ISOFS_SUPER_MAGIC,
+        ] {
+            assert!(!linux_type_keeps_owners(i128::from(other)));
+        }
+        let (_dir, real) = real_temp_dir();
+        assert!(
+            volume_keeps_owners(&real).unwrap(),
+            "the type of {}",
+            real.display()
+        );
+    }
+
+    /// The group `admin` of the group database is `MACOS_ADMIN_GROUP`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[allow(unsafe_code)]
+    fn the_macos_admin_group_is_80() {
+        let mut buffer = vec![0 as libc::c_char; 64 * 1024];
+        // SAFETY: a `group` of zeros is a valid value.
+        let mut group: libc::group = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::group = std::ptr::null_mut();
+        // SAFETY: each pointer is valid for the call.
+        let code = unsafe {
+            libc::getgrnam_r(
+                c"admin".as_ptr(),
+                &raw mut group,
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &raw mut found,
+            )
+        };
+        assert_eq!(code, 0);
+        assert!(!found.is_null());
+        assert_eq!(group.gr_gid, MACOS_ADMIN_GROUP);
     }
 }
