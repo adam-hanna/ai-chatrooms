@@ -80,6 +80,10 @@ pub enum Plan {
     Fail(Ending),
     /// The dial never ends: the time limit of the phone ends it.
     Hang,
+    /// The dial waits until the test notifies, then the computer accepts.
+    Held(Arc<tokio::sync::Notify>),
+    /// The computer accepts, and the connection proves this other key.
+    AcceptAs([u8; 32]),
 }
 
 /// A stream of the phone that breaks when the connection ends, as a stream
@@ -287,6 +291,16 @@ impl ComputerConn {
     /// Reads the `Hello` and answers with a `Welcome` of `boot_id`. Gives the
     /// control stream and the event stream.
     pub async fn welcome(&mut self, boot_id: &str) -> (DuplexStream, DuplexStream) {
+        self.welcome_as(boot_id, COMPUTER_APP).await
+    }
+
+    /// [`ComputerConn::welcome`] from a computer with the app version
+    /// `app_version`.
+    pub async fn welcome_as(
+        &mut self,
+        boot_id: &str,
+        app_version: &str,
+    ) -> (DuplexStream, DuplexStream) {
         let mut control = self.accept_bi().await;
         let hello: FromPhone = read(&mut control, CONTROL_FRAME_MAX).await;
         assert_eq!(
@@ -300,7 +314,7 @@ impl ComputerConn {
             &mut control,
             &FromComputer::Welcome {
                 protocol: PROTOCOL,
-                app_version: COMPUTER_APP.to_owned(),
+                app_version: app_version.to_owned(),
                 computer_name: "Desk".to_owned(),
                 boot_id: boot_id.to_owned(),
             },
@@ -346,8 +360,38 @@ struct Hub {
 }
 
 impl Hub {
-    fn dial(
+    /// The computer accepts a connection that proves `computer`.
+    fn accept(
         &self,
+        computer: [u8; 32],
+        route: Route,
+        phone_key: [u8; 32],
+        alpn: &'static [u8],
+    ) -> Arc<dyn Connection> {
+        let (bi_tx, bi_rx) = mpsc::unbounded_channel();
+        let (uni_tx, uni_rx) = mpsc::unbounded_channel();
+        let (ending, _) = watch::channel(None);
+        let conn = Arc::new(FakeConn {
+            computer,
+            phone_key,
+            alpn,
+            route,
+            bi: bi_tx,
+            uni: tokio::sync::Mutex::new(uni_rx),
+            ending,
+            closed_by_phone: Mutex::new(None),
+        });
+        self.conns.lock().unwrap().push(Arc::downgrade(&conn));
+        let _ = self.accepted.send(ComputerConn {
+            conn: conn.clone(),
+            bi: bi_rx,
+            uni: uni_tx,
+        });
+        conn
+    }
+
+    fn dial(
+        self: &Arc<Self>,
         computer: [u8; 32],
         route: Route,
         phone_key: [u8; 32],
@@ -359,26 +403,19 @@ impl Hub {
             Plan::Hang => Box::pin(std::future::pending()),
             Plan::Fail(ending) => Box::pin(async move { Err(ending) }),
             Plan::Accept => {
-                let (bi_tx, bi_rx) = mpsc::unbounded_channel();
-                let (uni_tx, uni_rx) = mpsc::unbounded_channel();
-                let (ending, _) = watch::channel(None);
-                let conn = Arc::new(FakeConn {
-                    computer,
-                    phone_key,
-                    alpn,
-                    route,
-                    bi: bi_tx,
-                    uni: tokio::sync::Mutex::new(uni_rx),
-                    ending,
-                    closed_by_phone: Mutex::new(None),
-                });
-                self.conns.lock().unwrap().push(Arc::downgrade(&conn));
-                let _ = self.accepted.send(ComputerConn {
-                    conn: conn.clone(),
-                    bi: bi_rx,
-                    uni: uni_tx,
-                });
-                Box::pin(async move { Ok(conn as Arc<dyn Connection>) })
+                let conn = self.accept(computer, route, phone_key, alpn);
+                Box::pin(async move { Ok(conn) })
+            }
+            Plan::AcceptAs(other) => {
+                let conn = self.accept(other, route, phone_key, alpn);
+                Box::pin(async move { Ok(conn) })
+            }
+            Plan::Held(go) => {
+                let hub = self.clone();
+                Box::pin(async move {
+                    go.notified().await;
+                    Ok(hub.accept(computer, route, phone_key, alpn))
+                })
             }
         }
     }

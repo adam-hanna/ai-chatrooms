@@ -22,7 +22,7 @@
 
 use std::fmt;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -37,8 +37,13 @@ pub const FILE: &str = "paired-computers.json";
 /// The version of the file.
 const VERSION: u32 = 1;
 
-/// One paired computer.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// The largest file that the phone reads. A larger file cannot be read (and
+/// so is never written over): a list of real computers is a few KiB.
+pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
+
+/// One paired computer. Its `Debug` shows only the short key of the
+/// computer (section 10: no full key in a log above debug).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComputerEntry {
     /// The public key of the computer (its endpoint ID), 64 lowercase hex
@@ -55,6 +60,24 @@ pub struct ComputerEntry {
     pub paired_at: i64,
     /// Milliseconds since the Unix epoch, of the last Welcome.
     pub last_seen: Option<i64>,
+}
+
+/// The first characters of a key in hex, for a `Debug`.
+fn short_hex(key: &str) -> &str {
+    key.get(..8).unwrap_or(key)
+}
+
+impl fmt::Debug for ComputerEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ComputerEntry")
+            .field("key", &short_hex(&self.key))
+            .field("relay", &self.relay)
+            .field("computer_name", &self.computer_name)
+            .field("name", &self.name)
+            .field("paired_at", &self.paired_at)
+            .field("last_seen", &self.last_seen)
+            .finish()
+    }
 }
 
 impl ComputerEntry {
@@ -81,13 +104,22 @@ impl ComputerEntry {
 }
 
 /// The whole list.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairedFile {
     pub computers: Vec<ComputerEntry>,
     /// The key of the computer that the phone opened last. Only a paired
     /// computer can be current.
     pub current: Option<String>,
+}
+
+impl fmt::Debug for PairedFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PairedFile")
+            .field("computers", &self.computers)
+            .field("current", &self.current.as_deref().map(short_hex))
+            .finish()
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -143,13 +175,22 @@ impl PairedList {
     }
 
     fn load(&self) -> Result<PairedFile, ListError> {
-        let text = match fs::read_to_string(&self.path) {
-            Ok(text) => text,
+        let file = match fs::File::open(&self.path) {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(PairedFile::default());
             }
             Err(error) => return Err(ListError::Unreadable(error.kind().to_string())),
         };
+        let mut text = String::new();
+        file.take(MAX_FILE_BYTES + 1)
+            .read_to_string(&mut text)
+            .map_err(|error| ListError::Unreadable(error.kind().to_string()))?;
+        if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_FILE_BYTES {
+            return Err(ListError::Unreadable(format!(
+                "it is larger than {MAX_FILE_BYTES} bytes"
+            )));
+        }
         let disk: OnDisk = serde_json::from_str(&text).map_err(|error| {
             ListError::Unreadable(format!(
                 "not a list of this app (line {}, column {})",
@@ -357,6 +398,31 @@ mod tests {
             ));
             assert!(list.remove("x").is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn a_file_over_the_size_limit_cannot_be_read_and_is_not_written_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        let text = " ".repeat(usize::try_from(MAX_FILE_BYTES).unwrap() + 1);
+        fs::write(&path, &text).unwrap();
+        let list = PairedList::at(path.clone());
+        assert!(matches!(list.read(), Err(ListError::Unreadable(_))));
+        assert!(list.add(entry(1, "Desk")).is_err());
+        assert_eq!(fs::metadata(&path).unwrap().len(), MAX_FILE_BYTES + 1);
+    }
+
+    #[test]
+    fn the_debug_of_an_entry_and_of_the_list_shows_only_the_short_key() {
+        let one = entry(0xab, "Desk");
+        let file = PairedFile {
+            computers: vec![one.clone()],
+            current: Some(one.key.clone()),
+        };
+        for text in [format!("{one:?}"), format!("{file:?}")] {
+            assert!(text.contains("abababab"), "{text}");
+            assert!(!text.contains(&one.key[..9]), "{text}");
         }
     }
 

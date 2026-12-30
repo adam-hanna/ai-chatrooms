@@ -431,13 +431,10 @@ async fn a_device_key_equal_to_the_pairing_key_never_leaves_the_phone() {
     let dir = tempfile::tempdir().unwrap();
     let list = PairedList::in_dir(dir.path());
     let clock = ManualClock::new(0);
-    let result = begin_pairing(
-        &net,
-        &*clock,
-        &list,
-        &qr_text(vector_secret()),
-        "Phone",
-        PHONE_APP,
+    let text = qr_text(vector_secret());
+    let result = guard(
+        "the refusal of the device key",
+        begin_pairing(&net, &*clock, &list, &text, "Phone", PHONE_APP),
     )
     .await;
     assert_eq!(result.unwrap_err(), PairError::Reason(Reason::BadDeviceKey));
@@ -464,4 +461,51 @@ async fn a_list_that_cannot_be_read_stops_the_pairing_before_the_code_is_used() 
     .await;
     assert!(matches!(result, Err(PairError::List(_))));
     assert!(rig.net.pairings().is_empty());
+}
+
+#[tokio::test]
+async fn a_pairing_connection_that_proves_another_key_is_closed_before_the_hello() {
+    let mut rig = rig();
+    rig.net.plan([Plan::AcceptAs([9; 32])]);
+    let text = qr_text(vector_secret());
+    let result = guard(
+        "the pairing",
+        begin_pairing(&rig.net, &*rig.clock, &rig.list, &text, "Phone", PHONE_APP),
+    )
+    .await;
+    assert_eq!(result.unwrap_err(), PairError::Reason(Reason::BadFrame));
+    let mut computer = rig.accepted.next().await;
+    assert_eq!(
+        computer.conn.phone_code(),
+        Some(wire::CloseCode::BadFrame.code())
+    );
+    // The secret never went to it.
+    assert!(computer.try_accept_bi().is_none());
+    assert!(rig.net.pairings()[0].shut.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn the_first_answer_of_a_pairing_has_the_limit_of_a_welcome() {
+    let mut rig = rig();
+    rig.net.plan([Plan::Accept]);
+    let text = qr_text(vector_secret());
+    let phone = begin_pairing(&rig.net, &*rig.clock, &rig.list, &text, "Phone", PHONE_APP);
+    let clock = rig.clock.clone();
+    let accepted = &mut rig.accepted;
+    let computer = async move {
+        let (computer, stream, _hello) = computer_hello(accepted).await;
+        // The limit of the whole pairing and the limit of the first answer.
+        assert!(clock.until_sleepers(2).await);
+        assert!(clock.waits().contains(&wire::HELLO_TO_WELCOME));
+        clock.advance(wire::HELLO_TO_WELCOME - std::time::Duration::from_millis(1));
+        tokio::task::yield_now().await;
+        assert_eq!(clock.sleepers(), 2, "the phone gave up early");
+        clock.advance(std::time::Duration::from_millis(1));
+        (computer, stream)
+    };
+    let (result, (computer, _stream)) =
+        guard("the pairing", async { tokio::join!(phone, computer) }).await;
+    assert_eq!(result.unwrap_err(), PairError::Reason(Reason::Unreachable));
+    assert!(computer.conn.ending().is_some());
+    assert!(rig.net.pairings()[0].shut.load(Ordering::SeqCst));
 }

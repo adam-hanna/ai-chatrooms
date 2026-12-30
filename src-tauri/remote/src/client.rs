@@ -343,14 +343,16 @@ fn version_side(reason: &[u8], app_version: &str) -> UpdateSide {
 /// The reason and the next step for how a connection ended. `online` is the
 /// word of the OS; `app_version` is the version of this phone app.
 ///
-/// A close code that this build does not know is a normal close: the phone
-/// tries again by its usual rule (section 7.3).
+/// A close code that this build does not know, and code 0, is a normal
+/// close: the general text of a closed connection
+/// (`Reason::Stopping { update: false }`, "The app on the computer closed."),
+/// and the phone tries again by its usual rule (section 7.3).
 pub fn reason_for(ending: &Ending, online: bool, app_version: &str) -> (Reason, Next) {
     let Ending::Closed { code, reason } = ending else {
         return (unanswered(online), Next::TryAgain);
     };
     let Some(close) = CloseCode::from_code(*code) else {
-        return (unanswered(online), Next::TryAgain);
+        return (Reason::Stopping { update: false }, Next::TryAgain);
     };
     let said = match close {
         CloseCode::NotPaired => Reason::NotPaired,
@@ -694,6 +696,10 @@ struct Shared {
     inner: Mutex<Inner>,
     tasks: Mutex<Tasks>,
     poke: tokio::sync::Notify,
+    /// The count of pokes. A wait takes only a poke that came after the end
+    /// of the session or of the try: a poke while connected is not kept for
+    /// later (else a stop after a close code would dial again at once).
+    pokes: AtomicU64,
     calls: Semaphore,
     open_slots: Arc<Semaphore>,
     next_session: AtomicU64,
@@ -765,10 +771,15 @@ impl Shared {
         }
     }
 
-    /// Waits until `wake_at`, or a poke. Ends the open changes at the end of
-    /// their life on the way.
-    async fn wait(&self, wake_at: Option<i64>) {
+    /// Waits until `wake_at`, or a poke after the count `seen`. Ends the open
+    /// changes at the end of their life on the way.
+    async fn wait(&self, wake_at: Option<i64>, seen: u64) {
         loop {
+            // A permit of the `Notify` from the connected time wakes the
+            // select below once; the count then sends it back to wait.
+            if self.pokes.load(Ordering::SeqCst) > seen {
+                return;
+            }
             let now = self.clock.now_ms();
             let deadline = Self::open_deadline(&self.inner());
             if deadline.is_some_and(|deadline| deadline <= now) {
@@ -787,7 +798,7 @@ impl Shared {
             let wake = wake_at.map(|at| self.clock.sleep(until(now, at)));
             let expire = deadline.map(|at| self.clock.sleep(until(now, at)));
             tokio::select! {
-                () = self.poke.notified() => return,
+                () = self.poke.notified() => {}
                 () = maybe(wake) => return,
                 () = maybe(expire) => {}
             }
@@ -1015,7 +1026,19 @@ async fn run_change(shared: Arc<Shared>, session: Arc<Session>, id: String) {
     };
     match outcome {
         Ok(reply) => shared.resolve(&id, reply_result(reply)),
-        Err(CallFault::Lost) => shared.release(&id, session.id),
+        // The stream ended with no reply. When the connection ends too, this
+        // is a break: the change stays open for the next connection. When
+        // the connection lives on, no second send on it can help, so the
+        // outcome is not known (section 6.4).
+        Err(CallFault::Lost) => {
+            let ended = within(&*shared.clock, CLOSE_CODE_WAIT, session.conn.closed()).await;
+            if ended.is_some() {
+                shared.release(&id, session.id);
+            } else {
+                tracing::info!("remote link: a call stream ended with no reply");
+                shared.resolve(&id, Err(CallError::OutcomeUnknown));
+            }
+        }
         Err(CallFault::BadFrame) => {
             session.fault();
             shared.resolve(&id, Err(CallError::OutcomeUnknown));
@@ -1076,6 +1099,8 @@ async fn run(shared: Arc<Shared>) {
             }
             Err(ended) => ended,
         };
+        // Only a poke from now on ends the wait.
+        let seen = shared.pokes.load(Ordering::SeqCst);
         let wake_at = match next {
             Next::TryAgain => {
                 let wait = retry_wait(failures);
@@ -1092,7 +1117,7 @@ async fn run(shared: Arc<Shared>) {
                 None
             }
         };
-        shared.wait(wake_at).await;
+        shared.wait(wake_at, seen).await;
     }
 }
 
@@ -1137,6 +1162,7 @@ impl Link {
             }),
             tasks: Mutex::new(Tasks::default()),
             poke: tokio::sync::Notify::new(),
+            pokes: AtomicU64::new(0),
             calls: Semaphore::new(calls),
             open_slots: Arc::new(Semaphore::new(MAX_OPEN_CHANGES)),
             next_session: AtomicU64::new(1),
@@ -1163,6 +1189,7 @@ impl Link {
     /// Try now: the user asked, or the app came to the front. A wait ends at
     /// once, and a stopped link tries again (section 7.3).
     pub fn poke(&self) {
+        self.shared.pokes.fetch_add(1, Ordering::SeqCst);
         self.shared.poke.notify_one();
     }
 
@@ -1623,7 +1650,17 @@ async fn challenge(
     {
         return Err(lost(&conn));
     }
-    match wire::read_frame::<PairFromComputer, _>(&mut recv, PAIR_FRAME_MAX).await {
+    // The computer answers the `Hello` at once (section 8.1, step 4).
+    let Some(first) = within(
+        clock,
+        wire::HELLO_TO_WELCOME,
+        wire::read_frame::<PairFromComputer, _>(&mut recv, PAIR_FRAME_MAX),
+    )
+    .await
+    else {
+        return Err(lost(&conn));
+    };
+    match first {
         Ok(PairFromComputer::Challenge { nonce }) => match pairing::read_nonce(&nonce) {
             Ok(nonce) => Ok((conn, send, recv, nonce)),
             Err(_) => {
@@ -1639,10 +1676,17 @@ async fn challenge(
             conn.close(0, b"");
             Err(Reason::Declined)
         }
-        Ok(PairFromComputer::Paired { .. }) | Err(_) => {
+        Ok(PairFromComputer::Paired { .. }) => {
             conn.close(CloseCode::BadFrame.code(), b"");
             Err(Reason::BadFrame)
         }
+        Err(error) if error.close_code().is_some() => {
+            conn.close(CloseCode::BadFrame.code(), b"");
+            Err(Reason::BadFrame)
+        }
+        // The connection ended with no answer (for example the device that
+        // lost the race at the relay, section 8.1).
+        Err(_) => Err(lost(&conn)),
     }
 }
 
@@ -1729,7 +1773,8 @@ impl Challenged {
 
 /// How the endpoints of the phone are made. The default is the phone app:
 /// the relays of the `iroh` project and the lookup service, to read only.
-/// A test of another issue on 127.0.0.1 turns the relays and the lookup off.
+/// Start from [`EndpointPlan::default`] and change a field. A test on
+/// 127.0.0.1 uses `EndpointPlan::loopback` (feature `test-support`).
 #[derive(Clone, Debug)]
 pub struct EndpointPlan {
     pub relay_mode: iroh::RelayMode,
@@ -1738,6 +1783,8 @@ pub struct EndpointPlan {
     pub lookup: bool,
     /// Bind to this address only, for example `127.0.0.1:0` in a test.
     pub bind_addr: Option<SocketAddr>,
+    /// The direct address of the computer, only for a test on 127.0.0.1.
+    direct: Option<SocketAddr>,
 }
 
 impl Default for EndpointPlan {
@@ -1746,6 +1793,21 @@ impl Default for EndpointPlan {
             relay_mode: iroh::endpoint::default_relay_mode(),
             lookup: true,
             bind_addr: None,
+            direct: None,
+        }
+    }
+}
+
+impl EndpointPlan {
+    /// A plan for a test on 127.0.0.1: no relay, no lookup service, a bind
+    /// on 127.0.0.1, and the computer at `computer` (also on 127.0.0.1).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn loopback(computer: SocketAddr) -> Self {
+        Self {
+            relay_mode: iroh::RelayMode::Disabled,
+            lookup: false,
+            bind_addr: Some(SocketAddr::from(([127, 0, 0, 1], 0))),
+            direct: Some(computer),
         }
     }
 }
@@ -1760,9 +1822,13 @@ fn endpoint_builder(
     let idle = wire::IDLE_END
         .try_into()
         .map_err(|_| EndpointError("the idle time is not valid".to_owned()))?;
+    // The computer opens one stream to the phone, the events (section 7.1),
+    // and no bidirectional stream. `iroh` opens no stream of its own.
     let transport = QuicTransportConfig::builder()
         .keep_alive_interval(wire::KEEP_ALIVE)
         .max_idle_timeout(Some(idle))
+        .max_concurrent_bidi_streams(iroh::endpoint::VarInt::from_u32(0))
+        .max_concurrent_uni_streams(iroh::endpoint::VarInt::from_u32(1))
         .build();
     // `Minimal` sets only the TLS provider: no relay, no lookup and no
     // publisher. The phone adds the relays and the resolvers, never a
@@ -1810,6 +1876,7 @@ async fn iroh_connect(
     computer: [u8; KEY_BYTES],
     route: Route,
     alpn: &[u8],
+    direct: Option<SocketAddr>,
 ) -> Result<Arc<dyn Connection>, Ending> {
     let id = iroh::PublicKey::from_bytes(&computer).map_err(|_| Ending::Lost)?;
     let addr = match route {
@@ -1817,7 +1884,10 @@ async fn iroh_connect(
             let url: iroh::RelayUrl = url.parse().map_err(|_| Ending::Lost)?;
             iroh::EndpointAddr::new(id).with_relay_url(url)
         }
-        Route::Lookup => iroh::EndpointAddr::new(id),
+        Route::Lookup => match direct {
+            Some(direct) => iroh::EndpointAddr::new(id).with_ip_addr(direct),
+            None => iroh::EndpointAddr::new(id),
+        },
     };
     let conn = endpoint
         .connect(addr, alpn)
@@ -1940,6 +2010,7 @@ impl Network for IrohNetwork {
             computer,
             route,
             wire::REMOTE_ALPN,
+            self.plan.direct,
         ))
     }
 
@@ -1953,7 +2024,8 @@ impl Network for IrohNetwork {
                 .bind()
                 .await
                 .map_err(|error| EndpointError(error.to_string()))?;
-            Ok(Box::new(IrohPairingEndpoint(endpoint)) as Box<dyn PairingEndpoint>)
+            Ok(Box::new(IrohPairingEndpoint(endpoint, self.plan.direct))
+                as Box<dyn PairingEndpoint>)
         })
     }
 
@@ -1962,7 +2034,7 @@ impl Network for IrohNetwork {
     }
 }
 
-struct IrohPairingEndpoint(iroh::Endpoint);
+struct IrohPairingEndpoint(iroh::Endpoint, Option<SocketAddr>);
 
 impl PairingEndpoint for IrohPairingEndpoint {
     fn connect(
@@ -1970,7 +2042,13 @@ impl PairingEndpoint for IrohPairingEndpoint {
         computer: [u8; KEY_BYTES],
         route: Route,
     ) -> BoxFuture<'_, Result<Arc<dyn Connection>, Ending>> {
-        Box::pin(iroh_connect(&self.0, computer, route, wire::PAIR_ALPN))
+        Box::pin(iroh_connect(
+            &self.0,
+            computer,
+            route,
+            wire::PAIR_ALPN,
+            self.1,
+        ))
     }
 
     fn shut(self: Box<Self>) -> BoxFuture<'static, ()> {

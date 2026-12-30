@@ -16,13 +16,14 @@ use std::time::Duration;
 
 use aichatrooms_remote::client::testing::ManualClock;
 use aichatrooms_remote::client::{
-    CallError, CallRequest, Clock, Ending, Link, LinkConfig, LinkEvent, OUTCOME_UNKNOWN, Route,
+    CLOSE_CODE_WAIT, CallError, CallRequest, Clock, Ending, Link, LinkConfig, LinkEvent,
+    OUTCOME_UNKNOWN, Route,
 };
 use aichatrooms_remote::surface::{self, Effect};
 use aichatrooms_remote::view::{LinkState, Reason, UpdateSide};
 use aichatrooms_remote::wire::{
-    self, CALL_FRAME_MAX, Call, CloseCode, ComputerVersion, PUSH_FRAME_MAX, Push, REPLY_FRAME_MAX,
-    Reply,
+    self, CALL_FRAME_MAX, Call, CloseCode, ComputerVersion, Confirmation, PUSH_FRAME_MAX, Push,
+    REPLY_FRAME_MAX, Reply,
 };
 use common::{
     Accepted, COMPUTER, ComputerConn, PHONE_APP, Plan, RELAY, StandIn, guard, read, turns, write,
@@ -216,9 +217,20 @@ async fn each_close_code_gives_its_reason_and_its_next_step() {
             true,
         ),
         (Some((6, vec![])), true, Reason::BadFrame, false),
-        // A code that this build does not know is a normal close.
-        (Some((99, vec![])), true, Reason::Unreachable, true),
-        (Some((0, vec![])), true, Reason::Unreachable, true),
+        // A code that this build does not know, and code 0, is a normal
+        // close: the general text of a closed connection (section 7.3).
+        (
+            Some((99, vec![])),
+            true,
+            Reason::Stopping { update: false },
+            true,
+        ),
+        (
+            Some((0, vec![])),
+            true,
+            Reason::Stopping { update: false },
+            true,
+        ),
         // No code: the connection broke.
         (None, true, Reason::Unreachable, true),
         (None, false, Reason::Offline, true),
@@ -578,12 +590,15 @@ async fn after_five_minutes_with_no_connection_an_open_change_is_not_sent_again(
     let lost_at = rig.clock.now_ms();
     session.computer.lose();
     // Each dial hangs until its time limit.
-    while !change.is_finished() {
-        rig.sleepers(1).await;
-        let next = rig.clock.waits()[0];
-        rig.clock.advance(next);
-        turns(20).await;
-    }
+    guard("the end of the change", async {
+        while !change.is_finished() {
+            rig.sleepers(1).await;
+            let next = rig.clock.waits()[0];
+            rig.clock.advance(next);
+            turns(20).await;
+        }
+    })
+    .await;
     let ended_at = rig.clock.now_ms();
     assert_eq!(
         guard("the change", change).await.unwrap(),
@@ -702,4 +717,332 @@ async fn no_task_and_no_connection_is_left_after_a_stop() {
         assert_eq!(rig.clock.sleepers(), 0);
         assert_eq!(rig.net.live_connections(), 0);
     }
+}
+
+/// The stopping close codes of section 7.3.
+const STOPPING: [CloseCode; 5] = [
+    CloseCode::NotPaired,
+    CloseCode::Version,
+    CloseCode::RemoteOff,
+    CloseCode::Replaced,
+    CloseCode::BadFrame,
+];
+
+#[tokio::test]
+async fn a_poke_while_connected_does_not_undo_a_stop_or_the_first_wait() {
+    // The app came to the front, or the network changed, while the link was
+    // connected. Then the computer closes with a code that stops.
+    for close in STOPPING {
+        for network in [false, true] {
+            let mut rig = rig(None, vec![Plan::Accept]);
+            let session = rig.connect("boot-1").await;
+            if network {
+                rig.link.network_changed().await;
+            } else {
+                rig.link.poke();
+            }
+            turns(20).await;
+            session.computer.close(u64::from(close.code()), b"");
+            rig.state("stopped", |state| {
+                matches!(state, LinkState::Stopped { .. })
+            })
+            .await;
+            turns(200).await;
+            rig.clock.advance(Duration::from_secs(3600));
+            turns(200).await;
+            assert_eq!(rig.net.routes().len(), 1, "{close:?}: a dial by itself");
+            assert!(
+                matches!(*rig.link.state().borrow(), LinkState::Stopped { .. }),
+                "{close:?}"
+            );
+            // A poke after the stop still tries at once.
+            rig.link.poke();
+            guard("a dial after a poke", async {
+                while rig.net.routes().len() < 2 {
+                    turns(1).await;
+                }
+            })
+            .await;
+            rig.link.stop().await;
+        }
+    }
+
+    // A break after a poke while connected: the first wait is 1 s.
+    let mut rig = rig(None, vec![Plan::Accept]);
+    let session = rig.connect("boot-1").await;
+    rig.link.poke();
+    rig.link.network_changed().await;
+    turns(20).await;
+    session.computer.lose();
+    let state = rig
+        .state("retrying", |state| {
+            matches!(state, LinkState::Retrying { .. })
+        })
+        .await;
+    let LinkState::Retrying { next_try_at, .. } = state else {
+        unreachable!()
+    };
+    assert_eq!(next_try_at, rig.clock.now_ms() + 1_000);
+    turns(200).await;
+    assert_eq!(rig.net.routes().len(), 1, "a dial with no wait");
+    rig.clock
+        .advance(wire::RETRY_FIRST - Duration::from_millis(1));
+    turns(200).await;
+    assert_eq!(rig.net.routes().len(), 1, "a dial before the first wait");
+    rig.clock.advance(Duration::from_millis(1));
+    guard("the dial after the first wait", async {
+        while rig.net.routes().len() < 2 {
+            turns(1).await;
+        }
+    })
+    .await;
+    rig.link.stop().await;
+}
+
+#[tokio::test]
+async fn a_dial_before_the_five_minutes_and_a_welcome_after_them_end_the_change() {
+    let mut rig = rig(None, vec![Plan::Accept]);
+    let mut session = rig.connect("boot-1").await;
+    let change = rig.spawn_call(change_request());
+    let _ = session.next_call().await;
+    let lost_at = rig.clock.now_ms();
+    session.computer.lose();
+    rig.state("retrying", |state| {
+        matches!(state, LinkState::Retrying { .. })
+    })
+    .await;
+    // The wait of 1 s and the end of the 5 minutes.
+    rig.sleepers(2).await;
+    let go = Arc::new(tokio::sync::Notify::new());
+    // The relay that the phone learned fails at once, and the lookup holds.
+    rig.net
+        .plan([Plan::Fail(Ending::Lost), Plan::Held(go.clone())]);
+    // The next try starts at 4 min 50 s.
+    rig.clock.advance(Duration::from_secs(290));
+    guard("the dial at 4 min 50 s", async {
+        while rig.net.routes().len() < 3 {
+            turns(1).await;
+        }
+    })
+    .await;
+    assert_eq!(rig.clock.now_ms() - lost_at, 290_000);
+    rig.sleepers(1).await;
+    assert_eq!(rig.clock.waits(), [wire::DIAL_WITH_LOOKUP]);
+    // The dial ends at 5 min 5 s, and the Welcome with the same `bootId`
+    // comes at 5 min 10 s.
+    rig.clock.advance(Duration::from_secs(15));
+    turns(50).await;
+    assert!(!change.is_finished());
+    go.notify_one();
+    let mut computer = rig.accepted.next().await;
+    rig.clock.advance(Duration::from_secs(5));
+    assert_eq!(rig.clock.now_ms() - lost_at, 310_000);
+    let (_control, _events) = computer.welcome("boot-1").await;
+    rig.welcome_event().await;
+    assert_eq!(
+        guard("the change", change).await.unwrap(),
+        Err(CallError::OutcomeUnknown)
+    );
+    // No call on the new connection.
+    turns(100).await;
+    assert!(computer.try_accept_bi().is_none());
+    rig.link.stop().await;
+}
+
+#[tokio::test]
+async fn a_connection_that_proves_another_key_is_closed_with_bad_frame() {
+    let mut rig = rig(None, vec![Plan::AcceptAs([9; 32])]);
+    let mut computer = rig.accepted.next().await;
+    let state = rig
+        .state("stopped", |state| {
+            matches!(state, LinkState::Stopped { .. })
+        })
+        .await;
+    assert_eq!(
+        state,
+        LinkState::Stopped {
+            reason: Reason::BadFrame
+        }
+    );
+    assert_eq!(computer.conn.phone_code(), Some(CloseCode::BadFrame.code()));
+    // The phone sent nothing to it, not even the `Hello`.
+    assert!(computer.try_accept_bi().is_none());
+    rig.link.stop().await;
+}
+
+#[tokio::test]
+async fn a_change_that_starts_while_a_session_begins_goes_one_time() {
+    let mut rig = rig(None, vec![Plan::Accept]);
+    let mut session = rig.connect("boot-1").await;
+    // The app does not take its events: the queue of 64 fills.
+    for seq in 1..=64 {
+        write(
+            &mut session.events,
+            &Push::Event {
+                seq,
+                name: "room://changed".into(),
+                payload: json!({}),
+            },
+            PUSH_FRAME_MAX,
+        )
+        .await;
+    }
+    guard("a full queue", async {
+        while rig.events.len() < 64 {
+            turns(1).await;
+        }
+    })
+    .await;
+    session.computer.lose();
+    rig.state("retrying", |state| {
+        matches!(state, LinkState::Retrying { .. })
+    })
+    .await;
+    rig.net.plan([Plan::Accept]);
+    rig.sleepers(1).await;
+    rig.clock.advance(wire::RETRY_FIRST);
+    // The new session is set, and its start waits to give the `Welcome`
+    // event to the full queue.
+    let mut computer = rig.accepted.next().await;
+    let (_control, _events) = computer.welcome("boot-1").await;
+    rig.state("connected", |state| {
+        matches!(state, LinkState::Connected { .. })
+    })
+    .await;
+    // A change starts in this time: it goes on the new session.
+    let change = rig.spawn_call(change_request());
+    let mut stream = computer.accept_bi().await;
+    let call: Call = read(&mut stream, CALL_FRAME_MAX).await;
+    // The app takes its events: the start goes on.
+    for _ in 0..65 {
+        guard("an event", rig.events.recv()).await.unwrap();
+    }
+    turns(200).await;
+    assert!(
+        computer.try_accept_bi().is_none(),
+        "the change went a second time"
+    );
+    write(
+        &mut stream,
+        &Reply::Done { value: json!(1) },
+        REPLY_FRAME_MAX,
+    )
+    .await;
+    assert_eq!(guard("the change", change).await.unwrap(), Ok(json!(1)));
+    assert!(call.request_id.is_some());
+    rig.link.stop().await;
+}
+
+#[tokio::test]
+async fn a_call_that_needs_the_proof_leaves_the_phone_only_with_its_confirmation() {
+    let args = json!({});
+    let name = surface::COMMANDS
+        .iter()
+        .find(|rule| rule.phone() && surface::needs_proof(rule.name, &args))
+        .map(|rule| rule.name)
+        .expect("a phone command that needs the proof");
+    let mut rig = rig(None, vec![Plan::Accept]);
+    let mut session = rig.connect("boot-1").await;
+    let request = CallRequest::new(name, args.clone()).unwrap();
+    assert!(request.needs_proof());
+    assert_eq!(
+        guard("the refusal", rig.link.call(request)).await,
+        Err(CallError::NeedsProof)
+    );
+    turns(50).await;
+    assert!(session.computer.try_accept_bi().is_none());
+
+    let request = CallRequest::new(name, args.clone())
+        .unwrap()
+        .confirmed_by_user();
+    let id = request.request_id().unwrap().to_owned();
+    let call = rig.spawn_call(request);
+    let (sent, mut stream) = session.next_call().await;
+    assert_eq!(sent.request_id.as_deref(), Some(id.as_str()));
+    assert_eq!(
+        sent.confirmation,
+        Some(Confirmation::for_call(&id, name, &args))
+    );
+    write(
+        &mut stream,
+        &Reply::Done { value: json!(null) },
+        REPLY_FRAME_MAX,
+    )
+    .await;
+    assert_eq!(guard("the call", call).await.unwrap(), Ok(json!(null)));
+    rig.link.stop().await;
+}
+
+#[tokio::test]
+async fn a_welcome_of_another_minor_app_version_stops_with_version() {
+    for computer_app in ["0.3.0", "0.1.9"] {
+        let side = wire::app_version_side(PHONE_APP, computer_app)
+            .unwrap()
+            .unwrap();
+        let mut rig = rig(None, vec![Plan::Accept]);
+        let mut computer = rig.accepted.next().await;
+        let (_control, _events) = computer.welcome_as("boot-1", computer_app).await;
+        let state = rig
+            .state("stopped", |state| {
+                matches!(state, LinkState::Stopped { .. })
+            })
+            .await;
+        assert_eq!(
+            state,
+            LinkState::Stopped {
+                reason: Reason::Version { side }
+            },
+            "{computer_app}"
+        );
+        assert_eq!(computer.conn.phone_code(), Some(CloseCode::Version.code()));
+        assert!(rig.events.try_recv().is_err(), "no Welcome event");
+        rig.link.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn a_close_code_on_the_relay_dial_is_final() {
+    let rig = rig(
+        Some(RELAY),
+        vec![Plan::Fail(Ending::Closed {
+            code: u64::from(CloseCode::NotPaired.code()),
+            reason: Vec::new(),
+        })],
+    );
+    let state = rig
+        .state("stopped", |state| {
+            matches!(state, LinkState::Stopped { .. })
+        })
+        .await;
+    assert_eq!(
+        state,
+        LinkState::Stopped {
+            reason: Reason::NotPaired
+        }
+    );
+    turns(100).await;
+    assert_eq!(rig.net.routes(), [Route::Relay(RELAY.to_owned())]);
+    rig.link.stop().await;
+}
+
+#[tokio::test]
+async fn a_call_stream_that_ends_with_no_reply_while_the_connection_lives_ends_the_change() {
+    let mut rig = rig(None, vec![Plan::Accept]);
+    let mut session = rig.connect("boot-1").await;
+    let change = rig.spawn_call(change_request());
+    let (_call, stream) = session.next_call().await;
+    // The computer ends the stream with no reply; the connection lives on.
+    drop(stream);
+    rig.sleepers(1).await;
+    assert_eq!(rig.clock.waits(), [CLOSE_CODE_WAIT]);
+    assert!(!change.is_finished());
+    rig.clock.advance(CLOSE_CODE_WAIT);
+    assert_eq!(
+        guard("the change", change).await.unwrap(),
+        Err(CallError::OutcomeUnknown)
+    );
+    turns(100).await;
+    assert!(session.computer.try_accept_bi().is_none());
+    assert!(session.computer.conn.ending().is_none());
+    rig.link.stop().await;
 }
