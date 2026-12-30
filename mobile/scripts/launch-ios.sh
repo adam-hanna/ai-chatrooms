@@ -25,6 +25,18 @@ bundle=dev.aichatrooms.phone
 mkdir -p "$out"
 log="$out/app-log.txt"
 
+# When the start fails: the system log of the simulator for the app, the
+# crash reports of the app and a screenshot, into the out folder.
+diagnose() {
+  xcrun simctl io "$device" screenshot "$out/ios.png" || true
+  xcrun simctl spawn "$device" log show --last 5m --style compact \
+    --predicate 'process == "AI Chatrooms" OR eventMessage CONTAINS "dev.aichatrooms.phone"' \
+    > "$out/simulator-log.txt" 2>&1 || true
+  find "$HOME/Library/Logs/DiagnosticReports" -name 'AI Chatrooms*' \
+    -exec cp {} "$out/" \; 2> /dev/null || true
+  tail -n 40 "$out/simulator-log.txt" 2> /dev/null || true
+}
+
 # The newest iPhone of the newest iOS runtime of the runner.
 device=$(xcrun simctl list devices available -j | python3 -c '
 import json, sys
@@ -44,14 +56,30 @@ fi
 xcrun simctl boot "$device" || true
 xcrun simctl bootstatus "$device" -b
 xcrun simctl install "$device" "$app"
-xcrun simctl launch --terminate-running-process --stdout="$log" --stderr="$log" "$device" "$bundle"
+# A launch right after the first boot can be refused while SpringBoard
+# starts ("denied by service delegate (SBMainWorkspace)"): try again.
+launched=no
+for attempt in 1 2 3; do
+  sleep 10
+  if xcrun simctl launch --terminate-running-process --stdout="$log" --stderr="$log" \
+    "$device" "$bundle"; then
+    launched=yes
+    break
+  fi
+  echo "launch-ios: the launch failed (attempt $attempt of 3)" >&2
+done
+if [ "$launched" != yes ]; then
+  diagnose
+  echo "launch-ios: the simulator did not start the app" >&2
+  exit 1
+fi
 
 waited=0
 until grep -q "phone: the device key is ready" "$log" 2> /dev/null &&
   grep -q "remote link.*connected" "$log" 2> /dev/null; do
   if [ "$waited" -ge 180 ]; then
     echo "launch-ios: no key and no connection to the mock computer in 180 s" >&2
-    xcrun simctl io "$device" screenshot "$out/ios.png" || true
+    diagnose
     exit 1
   fi
   sleep 3
@@ -63,6 +91,7 @@ sleep 15
 xcrun simctl io "$device" screenshot "$out/ios.png"
 if ! xcrun simctl spawn "$device" launchctl list | grep -q "$bundle"; then
   echo "launch-ios: the app stopped after its start" >&2
+  diagnose
   exit 1
 fi
 if grep -q "phone: the app did not start\|phone: the app stopped with an error" "$log"; then
