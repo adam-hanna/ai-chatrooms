@@ -43,14 +43,41 @@ export function exchangedModules(mode: string): Readonly<Record<string, string>>
   return {};
 }
 
-/** A path from the root of the repository in the folder `src/phone/`, with either separator. */
-const PHONE_FOLDER = /^src[\\/]phone[\\/]/;
+/** The output folder of the phone build, from the root of the repository (`pnpm build:phone`). */
+export const PHONE_OUT_DIR = "mobile/dist";
 
 /**
- * The modules of `src/phone/` in the output of a build. `moduleIds` are paths
- * from the root of the repository. The desktop build fails when one is there
- * (`vite.config.ts`).
+ * A path from the root of the repository in the folder `src/phone/`, with
+ * either separator and any case of letters (a file system of macOS or Windows
+ * finds `src/Phone/` too).
  */
-export function phoneModulesIn(moduleIds: readonly string[]): string[] {
-  return moduleIds.filter((id) => PHONE_FOLDER.test(id));
+const PHONE_FOLDER = /^src[\\/]phone[\\/]/i;
+
+/** The same for the fake core and its data, `src/phone/dev/`. */
+const PHONE_DEV_FOLDER = /^src[\\/]phone[\\/]dev[\\/]/i;
+
+/** A path with `/` and lowercase letters, to compare two spellings of one path. */
+function pathKey(path: string): string {
+  return path.replace(/\\/g, "/").toLowerCase();
+}
+
+/**
+ * The modules that the output of a build of `mode` must not hold. `moduleIds`
+ * are paths from the root of the repository. Each build fails when one is
+ * there (`vite.config.ts`):
+ *
+ * - The desktop: each module of `src/phone/`.
+ * - The phone builds: each desktop module of their list, because the build
+ *   did not exchange it. The phone build (not the browser) also refuses each
+ *   module of `src/phone/dev/`, the fake core and its invented data.
+ */
+export function forbiddenModulesIn(moduleIds: readonly string[], mode: string): string[] {
+  const table = exchangedModules(mode);
+  const desktop = new Set(Object.keys(table).map(pathKey));
+  if (desktop.size === 0) {
+    return moduleIds.filter((id) => PHONE_FOLDER.test(id));
+  }
+  return moduleIds.filter(
+    (id) => desktop.has(pathKey(id)) || (mode === PHONE_MODE && PHONE_DEV_FOLDER.test(id)),
+  );
 }

@@ -72,9 +72,40 @@ function blockEnd(css: string, open: number): number {
   return css.length;
 }
 
+/**
+ * `css` with each comment replaced by a space. A `/*` in a quoted string is
+ * text, not the start of a comment, so the scan reads the quotes too.
+ */
+function withoutComments(css: string): string {
+  let out = "";
+  let quote: string | null = null;
+  for (let index = 0; index < css.length; index += 1) {
+    const char = css[index] ?? "";
+    if (quote !== null) {
+      out += char;
+      if (char === "\\") {
+        out += css[index + 1] ?? "";
+        index += 1;
+      } else if (char === quote) {
+        quote = null;
+      }
+    } else if (char === '"' || char === "'") {
+      quote = char;
+      out += char;
+    } else if (char === "/" && css[index + 1] === "*") {
+      const end = css.indexOf("*/", index + 2);
+      index = end === -1 ? css.length : end + 1;
+      out += " ";
+    } else {
+      out += char;
+    }
+  }
+  return out;
+}
+
 /** Each selector or at-rule of `css` that is not in the phone form. */
 function rulesOutsideThePhone(css: string): string[] {
-  const text = css.replace(/\/\*[\s\S]*?\*\//g, " ");
+  const text = withoutComments(css);
   const found: string[] = [];
   let index = 0;
   while (index < text.length) {
@@ -131,6 +162,9 @@ describe("the phone CSS", () => {
       "@font-face { font-family: X; }",
       "@keyframes spin { from { opacity: 0; } }",
       '@import "x.css";',
+      '[data-form="phone"] .k::before { content: "/*"; }',
+      ".sidebar { display: none; }",
+      "/* end */",
     ].join("\n");
     expect(rulesOutsideThePhone(css)).toEqual([
       ".e",
@@ -140,6 +174,7 @@ describe("the phone CSS", () => {
       "@font-face",
       "@keyframes spin",
       '@import "x.css"',
+      ".sidebar",
     ]);
   });
 

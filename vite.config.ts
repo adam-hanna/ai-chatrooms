@@ -4,9 +4,10 @@ import { normalizePath, type Plugin, type Rolldown } from "vite";
 import { defineConfig } from "vitest/config";
 import {
   exchangedModules,
+  forbiddenModulesIn,
   PHONE_BROWSER_MODE,
   PHONE_MODE,
-  phoneModulesIn,
+  PHONE_OUT_DIR,
 } from "./src/phone/modules.ts";
 
 // `pnpm dev:app` (scripts/tauri-dev.mjs) sets this variable to a free port, so
@@ -57,10 +58,21 @@ function noDomEntitiesPlugin(): Plugin {
   return { ...noDomEntities, enforce: "pre" };
 }
 
+/**
+ * The key of a module path for the table: `/` as the separator and lowercase
+ * letters, so that a second spelling of one path (the case of a drive letter
+ * on Windows, a folder on a file system that ignores case) still matches.
+ */
+function moduleKey(path: string): string {
+  return normalizePath(path).toLowerCase();
+}
+
 // One UI, two builds (docs/design-phone.md, section 4.3). The phone build
 // takes the phone file of `src/phone/modules.ts` in place of each listed
-// desktop file. Only the importer that is the phone file itself still gets
-// the desktop file, so that a phone file can import from it.
+// desktop file. The phone file itself still gets the desktop file, so that an
+// import of the desktop file in it is not an import of itself. A phone file
+// imports only types from its desktop file: the output check refuses the
+// desktop module in a phone build.
 function exchangePlugin(table: Readonly<Record<string, string>>): Plugin {
   let byPath = new Map<string, string>();
   return {
@@ -69,7 +81,7 @@ function exchangePlugin(table: Readonly<Record<string, string>>): Plugin {
     configResolved(config) {
       byPath = new Map(
         Object.entries(table).map(([from, to]) => [
-          normalizePath(resolve(config.root, from)),
+          moduleKey(resolve(config.root, from)),
           normalizePath(resolve(config.root, to)),
         ]),
       );
@@ -82,8 +94,8 @@ function exchangePlugin(table: Readonly<Record<string, string>>): Plugin {
       if (resolved === null) {
         return null;
       }
-      const phone = byPath.get(normalizePath(resolved.id));
-      if (phone === undefined || normalizePath(importer) === phone) {
+      const phone = byPath.get(moduleKey(resolved.id));
+      if (phone === undefined || moduleKey(importer) === moduleKey(phone)) {
         return resolved;
       }
       return phone;
@@ -91,14 +103,16 @@ function exchangePlugin(table: Readonly<Record<string, string>>): Plugin {
   };
 }
 
-// The desktop build holds no code of `src/phone/` (phone issue 0.3). This
-// check reads the module IDs of each chunk of the output, also of the worker,
-// and fails the build when one is in `src/phone/`. `pnpm build` and
-// `pnpm bundle` run it, and so does CI.
-function desktopOnlyPlugin(): Plugin {
+// The check of the output of each build (phone issue 0.3). It reads the module
+// IDs of each chunk, also of the worker, and fails the build on each module
+// of `forbiddenModulesIn`: in the desktop build each module of `src/phone/`,
+// in a phone build each desktop module that it did not exchange, and in the
+// phone build also the fake core of `src/phone/dev/`. `pnpm build`,
+// `pnpm bundle` and `pnpm build:phone` run it, and so does CI.
+function outputCheckPlugin(mode: string): Plugin {
   let root = process.cwd();
   return {
-    name: "desktop-holds-no-phone-code",
+    name: "output-check",
     configResolved(config) {
       root = config.root;
     },
@@ -108,10 +122,10 @@ function desktopOnlyPlugin(): Plugin {
           continue;
         }
         const paths = output.moduleIds.map((id) => normalizePath(relative(root, id)));
-        const found = phoneModulesIn(paths);
+        const found = forbiddenModulesIn(paths, mode);
         if (found.length > 0) {
           this.error(
-            `the desktop chunk ${output.fileName} holds code of src/phone/: ${found.join(", ")}`,
+            `the chunk ${output.fileName} of the mode "${mode}" holds modules that this build must not hold: ${found.join(", ")}`,
           );
         }
       }
@@ -121,11 +135,16 @@ function desktopOnlyPlugin(): Plugin {
 
 export default defineConfig(({ mode }) => {
   const phone = mode === PHONE_MODE || mode === PHONE_BROWSER_MODE;
-  // The desktop build checks its output. The phone builds take the phone files.
-  const formPlugins = (): Plugin[] =>
-    phone ? [exchangePlugin(exchangedModules(mode))] : [desktopOnlyPlugin()];
+  // The phone builds take the phone files. Each build checks its output.
+  const formPlugins = (): Plugin[] => [
+    ...(phone ? [exchangePlugin(exchangedModules(mode))] : []),
+    outputCheckPlugin(mode),
+  ];
   return {
     plugins: [react(), noDomEntitiesPlugin(), ...formPlugins()],
+    // The phone build writes into its own folder, never into `dist/`, the
+    // folder of the desktop app (`frontendDist` in src-tauri/tauri.conf.json).
+    ...(mode === PHONE_MODE ? { build: { outDir: PHONE_OUT_DIR } } : {}),
     worker: {
       plugins: () => [noDomEntitiesPlugin(), ...formPlugins()],
     },

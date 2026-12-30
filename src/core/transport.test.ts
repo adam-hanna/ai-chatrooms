@@ -1,8 +1,11 @@
 // The UI seam (docs/design-phone.md, section 4.3). `src/core/transport.ts` is
 // the only file of the desktop build that imports `@tauri-apps/api`, and
 // `src/phone/core/transport.ts` the only file of the phone build. This test
-// fails on the text `@tauri-apps/` in a literal (an import, an export or a
-// dynamic import) of each other file of `src/` that is not a test.
+// fails on a literal with `@tauri-apps/` (an import, an export, a dynamic
+// import, a `require`) in each other file of `src/` that is not a test, and on
+// the name `__TAURI` (the globals of Tauri, such as `__TAURI_INTERNALS__`) in
+// its code or its literals. It reads each script file: `.ts`, `.tsx`, `.mts`,
+// `.cts`, `.js`, `.jsx`, `.mjs` and `.cjs`.
 
 import { emit } from "@tauri-apps/api/event";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
@@ -13,19 +16,36 @@ import { transport } from "./transport";
 /** The two files that may import Tauri. */
 const ALLOWED = new Set(["src/core/transport.ts", "src/phone/core/transport.ts"]);
 
-const TAURI = /@tauri-apps\//;
+const TAURI = /@tauri-apps\/|__TAURI/;
 
-const FILES = import.meta.glob<string>(["/src/**/*.{ts,tsx}"], {
+/** The name of a global of Tauri in the code. */
+const TAURI_GLOBAL = /__TAURI/g;
+
+const FILES = import.meta.glob<string>(["/src/**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}"], {
   query: "?raw",
   import: "default",
   eager: true,
 });
 
-/** Each literal text that names a Tauri package in `source`, as `line: text`. */
+/**
+ * Each literal text that names a Tauri package or global in `source`, and
+ * each name of a Tauri global in its code, as `line: text`.
+ */
 function tauriImports(source: string, jsx: boolean): string[] {
-  return scanSource(source, jsx)
-    .literals.filter((literal) => TAURI.test(literal.text))
-    .map((literal) => `${literal.line}: ${literal.text}`);
+  const scanned = scanSource(source, jsx);
+  const found = scanned.literals
+    .filter((literal) => TAURI.test(literal.text))
+    .map((literal) => ({ line: literal.line, text: literal.text }));
+  for (const match of scanned.code.matchAll(TAURI_GLOBAL)) {
+    const line = scanned.code.slice(0, match.index).split("\n").length;
+    found.push({ line, text: "__TAURI" });
+  }
+  return found.sort((a, b) => a.line - b.line).map((item) => `${item.line}: ${item.text}`);
+}
+
+/** A file with JSX: `.tsx` and `.jsx`. */
+function hasJsx(path: string): boolean {
+  return /\.[jt]sx$/.test(path);
 }
 
 afterEach(() => {
@@ -40,11 +60,19 @@ describe("the transport", () => {
       "export { listen } from '@tauri-apps/api/event';",
       'const mod = await import("@tauri-apps/api/window");',
       'const text = "tauri";',
+      'const opener = require("@tauri-apps/plugin-opener");',
+      "(window as unknown as { __TAURI_INTERNALS__: X }).__TAURI_INTERNALS__.invoke(c);",
+      'const key = "__TAURI_INTERNALS__";',
+      "// __TAURI_INTERNALS__ in a comment",
     ].join("\n");
     expect(tauriImports(source, false)).toEqual([
       "1: @tauri-apps/api/core",
       "3: @tauri-apps/api/event",
       "4: @tauri-apps/api/window",
+      "6: @tauri-apps/plugin-opener",
+      "7: __TAURI",
+      "7: __TAURI",
+      "8: __TAURI_INTERNALS__",
     ]);
   });
 
@@ -59,11 +87,11 @@ describe("the transport", () => {
     }
     const found: string[] = [];
     for (const [path, text] of sources) {
-      expect(scanSource(text, path.endsWith(".tsx")).complete, path).toBe(true);
+      expect(scanSource(text, hasJsx(path)).complete, path).toBe(true);
       if (ALLOWED.has(path)) {
         continue;
       }
-      for (const item of tauriImports(text, path.endsWith(".tsx"))) {
+      for (const item of tauriImports(text, hasJsx(path))) {
         found.push(`${path}:${item}`);
       }
     }
