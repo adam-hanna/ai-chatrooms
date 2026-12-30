@@ -21,18 +21,6 @@ export const LOST_PHONE_TEXT =
   "If you lose your phone, remove it at the computer as soon as you can. From the phone app you cannot let a phone in, only remove one.";
 
 /**
- * Section 19.3, on Windows and Linux, next to the switch and in the question
- * "Turn on remote access?". The design names the CLI whose allowed commands
- * run with no sandbox. No file of `src/features/` may hold a provider name
- * (`src/core/providerNames.test.ts`), so this text has the words of the
- * question of the core (`OTHER_SYSTEM_WARNING` in
- * `src-tauri/src/remote/notices.rs`), and the page and the question say the
- * same.
- */
-export const OTHER_SYSTEM_TEXT =
-  "On this system, a program that runs as your user can turn on remote access and let in a device of its choice. An agent is such a program when it runs a command with no sandbox: on Full auto, after 'Allow once' or an 'Always allow' rule, and each allowed command of an agent whose CLI runs allowed commands with no sandbox. The app tells you at each start which phones are paired.";
-
-/**
  * Section 18: the relays and their terms. With an own relay, the public
  * relays are not used, so their terms do not apply. The page can know an own
  * relay only after the check of the settings file; before it, the first
@@ -48,13 +36,18 @@ export function previewText(ownRelay: string | null): string {
   return `${preview} With no own relay, it uses the free public relays of the company behind iroh. The company says that they are for “development and hobby use only”, with a speed limit and no promise of service, and: “We recommend against using public relays for sensitive or confidential data.” ${ends}`;
 }
 
-/** The texts next to the switch, in their order. The system text is only for Windows and Linux. */
-export function switchTexts(system: UpdateSystem | null): string[] {
+/**
+ * The texts next to the switch, in their order. `systemWarning` is the
+ * warning of section 19.3 for Windows and Linux as the core gives it in the
+ * view (`systemWarning`, `null` on macOS). The core builds it from the
+ * catalog, so this page has no provider name (`src/core/providerNames.test.ts`),
+ * and it is the same text as in the question "Turn on remote access?"
+ * (issue #598).
+ */
+export function switchTexts(systemWarning: string | null): string[] {
   const texts = [PAIRED_PHONE_TEXT, RELAY_TEXT, ADDRESS_TEXT];
-  // As the question of the core (`turn_on_question`): each system that is
-  // not macOS gets the warning, also when the system is not known.
-  if (system !== "macos") {
-    texts.push(OTHER_SYSTEM_TEXT);
+  if (systemWarning !== null) {
+    texts.push(systemWarning);
   }
   texts.push(LOST_PHONE_TEXT);
   return texts;
@@ -99,6 +92,17 @@ export const OWN_RELAY_TEXT =
   "One https URL of a relay that you run. Leave it empty to use the public relays. The QR code gives it to the phone, and a paired phone finds a new relay through the lookup.";
 
 /**
+ * Section 19.3, owner decision of 30 December 2026 (issue #598): the one
+ * sentence next to "Own relay" about the lookup service. With an own relay,
+ * the endpoint of the computer keeps the preset of iroh with its lookup
+ * service (`src-tauri/src/remote/endpoint.rs`, `NetConfig::public`): the
+ * computer publishes the URL of its relay there every 5 minutes while remote
+ * access is on, and a phone looks it up when its stored relay does not work.
+ */
+export const LOOKUP_TEXT =
+  "With an own relay, the app still uses the public lookup service of the company behind iroh, so that a phone can find this computer: that service gets the URL of your relay, and it sees the IP address of this computer and when remote access is on.";
+
+/**
  * Next to "Turn off" in the state `failed` and after a failed read (design
  * 9.2): "Turn off" writes the mark "off", which needs no key store, so the
  * next start does not turn remote access on.
@@ -106,17 +110,14 @@ export const OWN_RELAY_TEXT =
 export const TURN_OFF_TEXT = "Remote access stays off until you turn it on again.";
 
 /**
- * Where "Keep the computer awake" and "Own relay" are not shown: before the
- * check of the settings file, the core gives default values and not the
- * stored ones (design 9.1).
+ * Where "Keep the computer awake" and "Own relay" are not shown: the view
+ * says `checked: false`, so a settings file exists that the core did not
+ * check in this run, and the view holds default values and not the stored
+ * ones (design 9.1, issue #599). With no file, `checked` is true and both
+ * controls show.
  */
-//
-// With no settings file, the core keeps such a change in memory and writes it
-// at the first "Turn on" (`edit_locked`), so the limit is in the page: the
-// view has no field that says that its values are the stored ones (issue
-// #599).
 export const SETTINGS_LATER_TEXT =
-  "“Keep the computer awake” and “Own relay” show when remote access is on. Only then has the app read their stored values. This page can change them only then, so the very first start of remote access uses the public relays.";
+  "“Keep the computer awake” and “Own relay” show when remote access turns on. Only then does the app read their stored values.";
 
 /**
  * A "Turn off" answered while the page's "Turn on" still waits: the question
@@ -141,6 +142,15 @@ export const NOT_CONFIRMED_TEXT =
   "Not confirmed: the phone did not connect since it was paired. The entry ends after 10 minutes with no connection.";
 
 /** The state of the switch, in a few words. */
+/**
+ * `stateText` as a sentence: with a period, but not after "…" (issue #598:
+ * "Starting…." had two periods).
+ */
+export function stateSentence(state: RemoteState): string {
+  const text = stateText(state);
+  return /[.…]$/.test(text) ? text : `${text}.`;
+}
+
 export function stateText(state: RemoteState): string {
   switch (state.kind) {
     case "off":

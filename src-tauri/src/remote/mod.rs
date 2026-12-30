@@ -323,6 +323,10 @@ impl RemoteAccess {
                 } else {
                     RemoteState::Off
                 },
+                checked: false,
+                // With no service the catalog is not known: the general
+                // words of section 19.3.
+                system_warning: notices::system_warning(std::env::consts::OS, &[]),
                 start_at_login: false,
                 stay_awake: StayAwake::default(),
                 own_relay: None,
@@ -410,6 +414,11 @@ pub struct Parts {
     pub app_version: String,
     pub computer_name: String,
     pub os: Option<Arc<dyn RemoteOs>>,
+    /// The warning of section 19.3 for this system, or `None` on macOS
+    /// (issue #598): the view and the question "Turn on remote access?"
+    /// give this one text. [`RemoteService::start`] builds it from the
+    /// texts `remoteNote` of the catalog ([`notices::system_warning`]).
+    pub system_warning: Option<String>,
 }
 
 /// Remote access: the endpoint, the pairing and the phones
@@ -431,7 +440,14 @@ impl RemoteService {
     /// the network or for the key store: that work runs in a task of its
     /// own, in the state `Starting` (section 9.4). It holds the core only
     /// weakly, for the bridge (issue 2.1), with the update hold of the app.
-    pub fn start(core: &Arc<Core>, settings: RemoteSettings, hold: UpdateHold) -> Arc<Self> {
+    /// `notes` are the texts `remoteNote` of the catalog, which `state.rs`
+    /// reads: this module never reads the catalog ([`Parts::system_warning`]).
+    pub fn start(
+        core: &Arc<Core>,
+        settings: RemoteSettings,
+        hold: UpdateHold,
+        notes: Vec<String>,
+    ) -> Arc<Self> {
         let mut settings = settings;
         if settings.data_dir.is_none() {
             // The read of the settings did not end in time: remote access is
@@ -448,6 +464,7 @@ impl RemoteService {
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
             computer_name: computer_name(),
             os: None,
+            system_warning: notices::system_warning(std::env::consts::OS, &notes),
         };
         Self::start_parts(parts, settings, Some(BridgeParts::new(core, hold)))
     }
@@ -490,6 +507,7 @@ impl RemoteService {
             limits: parts.limits,
             app_version: parts.app_version,
             computer_name: parts.computer_name,
+            system_warning: parts.system_warning,
             boot_id: boot_id(),
             os: Mutex::new(parts.os),
             state: Mutex::new(State {
@@ -1007,6 +1025,9 @@ pub struct Service {
     limits: Limits,
     app_version: String,
     computer_name: String,
+    /// The warning of section 19.3 for this system, or `None` on macOS. The
+    /// view and the question "Turn on remote access?" give this one text.
+    system_warning: Option<String>,
     boot_id: String,
     os: Mutex<Option<Arc<dyn RemoteOs>>>,
     state: Mutex<State>,
@@ -1104,6 +1125,8 @@ impl Service {
         };
         RemoteAccessView {
             state: st.remote.clone(),
+            checked,
+            system_warning: self.system_warning.clone(),
             start_at_login: checked && st.settings.start_at_login,
             stay_awake: if checked {
                 st.settings.stay_awake
@@ -1320,7 +1343,8 @@ impl Service {
             }
         }
         self.dir_and_store()?;
-        if self.ask(|os| os.ask_turn_on()).await != Answer::Allow {
+        let warning = self.system_warning.clone();
+        if self.ask(move |os| os.ask_turn_on(warning.as_deref())).await != Answer::Allow {
             tracing::info!("the user did not allow remote access");
             return Ok(());
         }
@@ -2052,6 +2076,21 @@ impl Service {
             .count()
     }
 
+    /// `true` when another phone of the list has the short key of `device`
+    /// (issue #599). The page and a phone name a phone by its short key
+    /// (`PairedPhone::key`, `RemovePhone`), so two paired phones never share
+    /// one: the pairing refuses such a phone with `BadDeviceKey`. The same
+    /// phone (the same full key) pairs again as before (section 8.3).
+    pub(crate) fn short_key_taken(&self, device: &[u8; 32]) -> bool {
+        let key = aichatrooms_remote::hex::encode(device);
+        let short = short_of(&key);
+        self.lock()
+            .settings
+            .phones
+            .iter()
+            .any(|entry| entry.key != key && short_of(&entry.key) == short)
+    }
+
     /// Writes a new phone after "Allow" (section 8.1, step 6). A phone of
     /// the list replaces its old entry (section 8.3). It stays "not
     /// confirmed" until its first connection. It runs as a task of its own
@@ -2073,6 +2112,9 @@ impl Service {
         let _op = self.op.lock().await;
         if self.lock().known != Known::Checked {
             return Err(Reason::SettingsChanged);
+        }
+        if self.short_key_taken(device) {
+            return Err(Reason::BadDeviceKey);
         }
         let key = aichatrooms_remote::hex::encode(device);
         let mut next = self.lock().settings.clone();
@@ -2573,10 +2615,16 @@ impl Service {
                             // well closes it with `NotPaired`; another result
                             // comes as a notice (section 6.3).
                             self.removal_pending(&bytes);
-                            if !self.restore_live(&bytes, live, connection) {
+                            // The watch starts also when another connection
+                            // of the phone replaced this one (issue #599):
+                            // then the result goes to that connection as a
+                            // notice, so that `not_removed` is never lost.
+                            let restored = self.restore_live(&bytes, live, connection);
+                            let asked = restored.then(|| connection.clone());
+                            self.watch_removal(bytes, task, asked);
+                            if !restored {
                                 return;
                             }
-                            self.watch_removal(bytes, task, Some(connection.clone()));
                         }
                     }
                 }
@@ -2932,6 +2980,7 @@ mod tests {
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
             computer_name: "Desk".to_owned(),
             os: None,
+            system_warning: None,
         }
     }
 

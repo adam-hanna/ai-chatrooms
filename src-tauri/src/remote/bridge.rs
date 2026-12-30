@@ -128,6 +128,60 @@ pub const CALL_BYTES_BUDGET: usize = 2 * CALL_FRAME_MAX;
 /// inside the 60 s of the read of a call.
 pub const CALL_BUDGET_WAIT: Duration = Duration::from_secs(30);
 
+/// The largest `Call` frame, with its length, that is a small call: a Stop,
+/// a Deny and each other call of a few fields. Issue #599 (review of PR
+/// #600, P3 2): such a call does not wait behind a large call of the same
+/// phone. It takes its bytes from [`CALL_BYTES_BUDGET`] when they are free
+/// at once, else from [`CALL_RESERVE_BYTES`].
+pub const SMALL_CALL_MAX: usize = 16 * 1024;
+
+/// The bytes that only small calls ([`SMALL_CALL_MAX`]) of one phone use
+/// when [`CALL_BYTES_BUDGET`] is taken or a large call waits for it. So the
+/// calls of one phone hold at most `CALL_BYTES_BUDGET + CALL_RESERVE_BYTES`
+/// bytes of call frames. A small call that does not fit in the reserve
+/// either waits, as a large call does, at most [`CALL_BUDGET_WAIT`].
+pub const CALL_RESERVE_BYTES: usize = 4 * SMALL_CALL_MAX;
+
+/// The byte budget of the calls of one phone, shared by each connection of
+/// the phone: the main budget and the reserve of the small calls.
+#[derive(Clone)]
+struct CallBytes {
+    main: Arc<Semaphore>,
+    reserve: Arc<Semaphore>,
+}
+
+impl CallBytes {
+    fn new() -> Self {
+        Self {
+            main: Arc::new(Semaphore::new(CALL_BYTES_BUDGET)),
+            reserve: Arc::new(Semaphore::new(CALL_RESERVE_BYTES)),
+        }
+    }
+
+    /// The bytes of a frame of `cost` bytes, in at most
+    /// [`CALL_BUDGET_WAIT`]. The main budget serves its calls in order, so
+    /// a small call takes the reserve when the main budget has no bytes for
+    /// it at once. `None` at the limit.
+    async fn take(&self, cost: u32) -> Option<OwnedSemaphorePermit> {
+        let small = usize::try_from(cost).is_ok_and(|cost| cost <= SMALL_CALL_MAX);
+        if small {
+            if let Ok(permit) = Arc::clone(&self.main).try_acquire_many_owned(cost) {
+                return Some(permit);
+            }
+            let reserve = Arc::clone(&self.reserve).acquire_many_owned(cost);
+            return tokio::time::timeout(CALL_BUDGET_WAIT, reserve)
+                .await
+                .ok()
+                .and_then(Result::ok);
+        }
+        let main = Arc::clone(&self.main).acquire_many_owned(cost);
+        tokio::time::timeout(CALL_BUDGET_WAIT, main)
+            .await
+            .ok()
+            .and_then(Result::ok)
+    }
+}
+
 /// The texts of the refusals of the bridge.
 pub const NEEDS_PROOF: &str = "This action needs your confirmation on the phone first.";
 pub const NEEDS_REQUEST_ID: &str = "A change from the phone needs a request ID.";
@@ -616,8 +670,9 @@ pub struct Link {
     outbox: Arc<Outbox>,
     target: Option<TargetId>,
     /// The bytes of `Call` frames that this phone may hold
-    /// ([`CALL_BYTES_BUDGET`]), shared by each connection of the phone.
-    budget: Arc<Semaphore>,
+    /// ([`CALL_BYTES_BUDGET`] and [`CALL_RESERVE_BYTES`]), shared by each
+    /// connection of the phone.
+    budget: CallBytes,
     bridge: Weak<Bridge>,
 }
 
@@ -657,7 +712,7 @@ pub struct Bridge {
     phones: Phones,
     ledgers: Mutex<HashMap<[u8; 32], Ledger>>,
     /// The byte budget of the calls of each phone ([`CALL_BYTES_BUDGET`]).
-    budgets: Mutex<HashMap<[u8; 32], Arc<Semaphore>>>,
+    budgets: Mutex<HashMap<[u8; 32], CallBytes>>,
     tasks: Mutex<Tasks>,
     live: Arc<AtomicUsize>,
     stopped: AtomicBool,
@@ -716,7 +771,7 @@ impl Bridge {
         self.ledgers.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn budgets(&self) -> MutexGuard<'_, HashMap<[u8; 32], Arc<Semaphore>>> {
+    fn budgets(&self) -> MutexGuard<'_, HashMap<[u8; 32], CallBytes>> {
         self.budgets.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -732,11 +787,11 @@ impl Bridge {
             id,
             outbox,
             target,
-            budget: Arc::clone(
-                self.budgets()
-                    .entry(key)
-                    .or_insert_with(|| Arc::new(Semaphore::new(CALL_BYTES_BUDGET))),
-            ),
+            budget: self
+                .budgets()
+                .entry(key)
+                .or_insert_with(CallBytes::new)
+                .clone(),
             bridge: Arc::downgrade(self),
         })
     }
@@ -779,7 +834,7 @@ impl Bridge {
     pub fn free_call_bytes(&self, key: &[u8; 32]) -> Option<usize> {
         self.budgets()
             .get(key)
-            .map(|budget| budget.available_permits())
+            .map(|budget| budget.main.available_permits())
     }
 
     /// Gives a notice to each connected phone but `except`.
@@ -1136,7 +1191,7 @@ enum Read {
 /// bytes of the frame from `budget` after the length and before the body.
 async fn read_call<R: AsyncRead + Unpin>(
     reader: &mut R,
-    budget: &Arc<Semaphore>,
+    budget: &CallBytes,
 ) -> Result<Read, FrameError> {
     let io = |error: std::io::Error| FrameError::Io(error.kind());
     let mut header = [0u8; LENGTH_BYTES];
@@ -1164,12 +1219,7 @@ async fn read_call<R: AsyncRead + Unpin>(
         });
     }
     let cost = u32::try_from(len + LENGTH_BYTES).unwrap_or(u32::MAX);
-    let permit = tokio::time::timeout(
-        CALL_BUDGET_WAIT,
-        Arc::clone(budget).acquire_many_owned(cost),
-    )
-    .await;
-    let Ok(Ok(permit)) = permit else {
+    let Some(permit) = budget.take(cost).await else {
         return Ok(Read::OverBudget);
     };
     // The frame with its length, for `wire::decode`. It grows only as the

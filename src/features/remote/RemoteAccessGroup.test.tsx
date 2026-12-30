@@ -20,8 +20,9 @@ import {
   ADDRESS_TEXT,
   ASKING_TEXT,
   failedText,
+  LOOKUP_TEXT,
   LOST_PHONE_TEXT,
-  OTHER_SYSTEM_TEXT,
+  OWN_RELAY_TEXT,
   PAIRED_PHONE_TEXT,
   PASSWORD_TEXT,
   previewText,
@@ -43,8 +44,11 @@ const PAIRING_TEXT = `aichatrooms-pair:1?id=${"0".repeat(64)}&s=${"f".repeat(64)
 
 const NOW = 1_800_000_000_000;
 
+/** Off, with a settings file that the core did not check in this run. */
 const OFF: RemoteAccessView = {
   state: { kind: "off" },
+  checked: false,
+  systemWarning: null,
   startAtLogin: false,
   stayAwake: "while_agents_work",
   ownRelay: null,
@@ -52,7 +56,10 @@ const OFF: RemoteAccessView = {
   pairing: null,
 };
 
-const ON: RemoteAccessView = { ...OFF, state: { kind: "on" } };
+const ON: RemoteAccessView = { ...OFF, state: { kind: "on" }, checked: true };
+
+/** An invented warning of the core for Windows and Linux (issue #598). */
+const SYSTEM_WARNING = "On this system, a test program can turn on remote access.";
 
 const PHONE: PairedPhone = {
   key: "a1b2c3d4",
@@ -153,8 +160,8 @@ describe("each state of the switch", () => {
     ]) {
       expect(within(group()).getByText(text)).toBeTruthy();
     }
-    // macOS: no text for Windows and Linux; the question of the local network.
-    expect(within(group()).queryByText(OTHER_SYSTEM_TEXT)).toBeNull();
+    // macOS: no warning in the view; the question of the local network.
+    expect(within(group()).queryByText(/^On this system/)).toBeNull();
     expect(within(group()).getByText(/^macOS can ask if the app may find devices/)).toBeTruthy();
     // Off at the start: no phone and no "Start at login" (design 9.1, 13.2).
     expect(
@@ -162,7 +169,8 @@ describe("each state of the switch", () => {
     ).toBeTruthy();
     expect(within(group()).queryByRole("checkbox", { name: "Start at login" })).toBeNull();
     expect(within(group()).queryByRole("button", { name: "Pair a phone" })).toBeNull();
-    // Off: the view holds default values, not the stored ones (design 9.1).
+    // A file that is not checked: the view holds default values, not the
+    // stored ones (design 9.1, issue #599).
     expect(within(group()).getByText(SETTINGS_LATER_TEXT)).toBeTruthy();
     expect(within(group()).queryByLabelText("Keep the computer awake")).toBeNull();
     expect(within(group()).queryByLabelText("Own relay")).toBeNull();
@@ -363,6 +371,7 @@ describe("each state of the switch", () => {
   test("failed { no_relay }: the own relay shows, so that the user can change it", async () => {
     const view: RemoteAccessView = {
       ...OFF,
+      checked: true,
       ownRelay: "https://relay.example.test",
       state: { kind: "failed", reason: { kind: "no_relay" } },
     };
@@ -382,15 +391,55 @@ describe("each state of the switch", () => {
   });
 });
 
-describe("the system of the texts of 19.3", () => {
-  test.each(["windows", "linux"] as const)("%s: the text for this system shows", async (system) => {
-    const { group } = await show(fakeCore(OFF, system));
-    expect(within(group()).getByText(OTHER_SYSTEM_TEXT)).toBeTruthy();
+describe("the warning of 19.3 for Windows and Linux", () => {
+  test.each(["windows", "linux", "macos"] as const)(
+    "%s: the page shows the warning of the view, word for word, before the lost phone text",
+    async (system) => {
+      const { group } = await show(fakeCore({ ...OFF, systemWarning: SYSTEM_WARNING }, system));
+      const items = within(group())
+        .getAllByRole("listitem")
+        .map((item) => item.textContent);
+      const at = items.indexOf(SYSTEM_WARNING);
+      expect(at).toBeGreaterThan(-1);
+      expect(items[at + 1]).toBe(LOST_PHONE_TEXT);
+      expect(within(group()).getByText(SYSTEM_WARNING).className).toBe("remote-system-text");
+    },
+  );
+
+  test("a view with no warning shows none, also when the system is not known", async () => {
+    const { group } = await show(fakeCore(OFF, new CoreError("internal", "no status")));
+    expect(within(group()).queryByText(/^On this system/)).toBeNull();
+    expect(within(group()).getByText(LOST_PHONE_TEXT)).toBeTruthy();
+  });
+});
+
+describe("checked: the settings file and the two controls (issue #599)", () => {
+  test("no settings file: off shows both controls, and a change of the own relay is sent", async () => {
+    const core = fakeCore({ ...OFF, checked: true });
+    const { group } = await show(core);
+    expect(within(group()).queryByText(SETTINGS_LATER_TEXT)).toBeNull();
+    expect(within(group()).getByLabelText("Keep the computer awake")).toBeTruthy();
+    const input = within(group()).getByLabelText<HTMLInputElement>("Own relay");
+    fireEvent.change(input, { target: { value: "https://relay.example.test" } });
+    await settle(() => fireEvent.click(within(group()).getByRole("button", { name: "Save" })));
+    expect(core.api.setRemoteAccess).toHaveBeenCalledWith({
+      kind: "own_relay",
+      url: "https://relay.example.test",
+    });
   });
 
-  test("a system that the core cannot give: the text shows, as in the question of the core", async () => {
-    const { group } = await show(fakeCore(OFF, new CoreError("internal", "no status")));
-    expect(within(group()).getByText(OTHER_SYSTEM_TEXT)).toBeTruthy();
+  test("on with a file that is not checked: no control and the sentence why", async () => {
+    const { group } = await show(fakeCore({ ...ON, checked: false }));
+    expect(within(group()).getByText(SETTINGS_LATER_TEXT)).toBeTruthy();
+    expect(within(group()).queryByLabelText("Keep the computer awake")).toBeNull();
+    expect(within(group()).queryByLabelText("Own relay")).toBeNull();
+  });
+
+  test("the sentence about the lookup service shows next to Own relay", async () => {
+    const { group } = await show(fakeCore(ON));
+    const hint = within(group()).getByText(OWN_RELAY_TEXT, { exact: false });
+    expect(hint.textContent).toBe(`${OWN_RELAY_TEXT} ${LOOKUP_TEXT}`);
+    expect(LOOKUP_TEXT).toContain("still uses the public lookup service");
   });
 });
 
@@ -521,6 +570,48 @@ describe("the answers of the core", () => {
     );
     expect(within(group()).queryByText(QUESTION_OPEN_TEXT, { exact: false })).toBeNull();
     expect(within(group()).getByText("Off")).toBeTruthy();
+  });
+
+  test("Starting… with the question still open has one end mark, not two (issue #598)", async () => {
+    const reason: Reason = { kind: "key_store_refused" };
+    const core = fakeCore({ ...OFF, state: { kind: "failed", reason } });
+    const turnOn = deferred<unknown>();
+    core.api.setRemoteAccess.mockImplementation((change) => {
+      if (change.kind === "turn_on") return turnOn.promise;
+      // The core still says `starting` when the answer of Turn off comes.
+      core.set({ ...OFF, state: { kind: "starting" } });
+      return Promise.resolve();
+    });
+    const { group } = await show(core);
+    await settle(() => fireEvent.click(within(group()).getByRole("button", { name: "Try again" })));
+    await settle(() => fireEvent.click(within(group()).getByRole("button", { name: "Turn off" })));
+    expect(within(group()).getByText(QUESTION_OPEN_TEXT, { exact: false }).textContent).toBe(
+      `Starting… ${QUESTION_OPEN_TEXT}`,
+    );
+    await settle(() => turnOn.resolve(undefined));
+  });
+
+  test("a Reset clears the warning of an old Turn off (issue #598)", async () => {
+    const core = fakeCore(ON);
+    const text =
+      "Remote access is off now, but the app could not save it. It can turn on again at the next start.";
+    core.api.setRemoteAccess.mockImplementation((change) => {
+      if (change.kind === "turn_off") {
+        core.set(OFF);
+        return Promise.reject(new CoreError("io", text));
+      }
+      return Promise.resolve();
+    });
+    const { group, toggle } = await show(core);
+    await settle(() => fireEvent.click(toggle()));
+    expect(within(group()).getByText(text)).toBeTruthy();
+    await settle(() =>
+      fireEvent.click(within(group()).getByRole("button", { name: "Reset remote access…" })),
+    );
+    expect(core.api.setRemoteAccess).toHaveBeenLastCalledWith({ kind: "reset" });
+    expect(toggle().checked).toBe(false);
+    expect(within(group()).queryByText(text)).toBeNull();
+    expect(within(group()).queryByRole("button", { name: "Turn off again" })).toBeNull();
   });
 
   test("an io answer with no change in effect is an error", async () => {

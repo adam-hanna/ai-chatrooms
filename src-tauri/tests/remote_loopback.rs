@@ -995,6 +995,108 @@ async fn the_calls_of_one_phone_hold_at_most_their_byte_budget() {
     rig.stop().await;
 }
 
+/// Issue #599 (review of PR #600, P3 2): a small call (a Stop, a Deny) does
+/// not wait behind a large call of the same phone. With the budget taken
+/// and a large call that waits for it, a small read still gets its answer
+/// at once, from the reserve of the small calls. The reserve is bounded: a
+/// call one byte over the size of a small call waits for the main budget.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_small_call_does_not_wait_behind_a_large_call_of_the_same_phone() {
+    let (hook, permits, waiting) = gate("post_message");
+    let rig = Rig::start(Options {
+        hook: Some(hook),
+        ..Options::default()
+    })
+    .await;
+    let (room, _) = rig
+        .room("reserve", &[("a", PermissionPreset::Ask, "p")])
+        .await;
+    let phone = rig.add_phone("Pixel").await;
+    let half = bridge::CALL_BYTES_BUDGET / 2;
+    let raw = rig.raw(&phone).await;
+    // Two changes of half the budget each take the whole budget.
+    for n in 0..2 {
+        let change = call_of(
+            "post_message",
+            json!({
+                "roomId": room.as_str(),
+                "draft": { "to": ["a"], "body": format!("large {n}"), "kind": null,
+                           "replyTo": null, "urgent": false },
+            }),
+        );
+        let (mut send, _recv) = raw.connection().open_bi().await.unwrap();
+        send.write_all(&padded(&change, half)).await.unwrap();
+        send.finish().unwrap();
+    }
+    until("both bodies wait", || waiting.load(Ordering::SeqCst) == 2).await;
+    assert_eq!(rig.service.free_call_bytes(&phone.public), Some(0));
+    // A large read waits for the budget.
+    let (mut large_send, mut large_recv) = raw.connection().open_bi().await.unwrap();
+    let large = tokio::spawn(async move {
+        large_send
+            .write_all(&padded(&call_of("list_rooms", Value::Null), half))
+            .await
+            .unwrap();
+        large_send.finish().unwrap();
+        large_send
+    });
+    // A call one byte over the size of a small call waits too.
+    let (mut over_send, mut over_recv) = raw.connection().open_bi().await.unwrap();
+    over_send
+        .write_all(&padded(
+            &call_of("list_rooms", Value::Null),
+            bridge::SMALL_CALL_MAX + 1,
+        ))
+        .await
+        .unwrap();
+    over_send.finish().unwrap();
+    // A small read of the largest small size gets its answer at once.
+    let (mut send, mut recv) = raw.connection().open_bi().await.unwrap();
+    send.write_all(&padded(
+        &call_of("list_rooms", Value::Null),
+        bridge::SMALL_CALL_MAX,
+    ))
+    .await
+    .unwrap();
+    send.finish().unwrap();
+    done(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            wire::read_frame::<Reply, _>(&mut recv, REPLY_FRAME_MAX),
+        )
+        .await
+        .expect("a small call waited behind a large call"),
+    );
+    assert_eq!(rig.service.free_call_bytes(&phone.public), Some(0));
+    for (name, recv) in [("large", &mut large_recv), ("over", &mut over_recv)] {
+        let early = tokio::time::timeout(
+            Duration::from_millis(500),
+            wire::read_frame::<Reply, _>(recv, REPLY_FRAME_MAX),
+        )
+        .await;
+        assert!(early.is_err(), "the {name} call did not wait: {early:?}");
+    }
+    // The bodies end: the waiting calls get their bytes and their answers.
+    permits.add_permits(2);
+    done(
+        guard(
+            "the large read",
+            wire::read_frame::<Reply, _>(&mut large_recv, REPLY_FRAME_MAX),
+        )
+        .await,
+    );
+    done(
+        guard(
+            "the read over the small size",
+            wire::read_frame::<Reply, _>(&mut over_recv, REPLY_FRAME_MAX),
+        )
+        .await,
+    );
+    drop(guard("the large write", large).await.unwrap());
+    raw.close().await;
+    rig.stop().await;
+}
+
 /// Holds the lock of the changes with a "Reset" whose panel waits, so that
 /// a removal from a phone passes its limit of 5 s. Release it with
 /// `rig.os.release(Answer::DoNotAllow)`.
@@ -1120,6 +1222,7 @@ async fn an_unpair_past_its_limit_stays_open_until_the_removal_ends() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_connection_during_a_failed_unpair_replaces_the_first() {
     use ai_chatrooms::remote::notices::Answer;
+    use ai_chatrooms::remote::phones::{NOT_REMOVED_NOTICE, REMOVAL_PENDING_NOTICE};
     use std::os::unix::fs::PermissionsExt;
     let rig = Rig::start(Options::default()).await;
     let a = rig.add_phone("Alpha").await;
@@ -1129,12 +1232,21 @@ async fn a_second_connection_during_a_failed_unpair_replaces_the_first() {
     // Wait until the unpair took the live entry of the first connection.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let second = rig.raw(&a).await;
+    let mut events = with_events(&rig, &second).await;
+    // The unpair passes its limit while the second connection is live.
+    let at_limit = notices_in(&mut events, Duration::from_secs(7)).await;
+    assert_eq!(at_limit, [REMOVAL_PENDING_NOTICE]);
     // The removal fails: the data folder is read-only.
     std::fs::set_permissions(&rig.data, std::fs::Permissions::from_mode(0o500)).unwrap();
     rig.os.release(Answer::DoNotAllow);
     guard("the reset", reset).await.unwrap();
+    // Issue #599 (review of PR #600, P3 3): the result of the removal still
+    // reaches the phone, on its second connection. The folder stays
+    // read-only until then, so the removal really fails.
+    let result = notices_in(&mut events, Duration::from_secs(3)).await;
     let code = first.link.closed_code(remote_rig::WAIT).await;
     std::fs::set_permissions(&rig.data, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(result, [NOT_REMOVED_NOTICE]);
     assert_eq!(code, Some(u64::from(CloseCode::Replaced.code())));
     assert!(rig.service.view().phones.iter().any(|p| p.name == "Alpha"));
     done(second.call(&call_of("list_rooms", json!({}))).await);

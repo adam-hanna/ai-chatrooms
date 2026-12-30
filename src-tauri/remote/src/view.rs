@@ -34,6 +34,16 @@ pub enum UpdateSide {
 #[serde(rename_all = "camelCase")]
 pub struct RemoteAccessView {
     pub state: RemoteState,
+    /// `true` when `stayAwake`, `ownRelay`, `startAtLogin` and `phones` are
+    /// the stored values: the core checked the settings file in this run, or
+    /// no file exists (then the core keeps a change in memory and writes it
+    /// at the first "Turn on"). `false` before the check of a file: the core
+    /// gives default values, and the page shows none of them (issue #599).
+    pub checked: bool,
+    /// The warning of section 19.3 for this system, the same text as in the
+    /// question "Turn on remote access?": `None` on macOS. The core builds it
+    /// from the catalog, so the page has no provider name (issue #598).
+    pub system_warning: Option<String>,
     /// Shown only while remote access is on (section 13.2). The value is what
     /// the OS says, not what the app wrote.
     pub start_at_login: bool,
@@ -379,6 +389,8 @@ mod tests {
                     side: UpdateSide::Computer,
                 },
             },
+            checked: true,
+            system_warning: Some("On this system".into()),
             start_at_login: false,
             stay_awake: StayAwake::default(),
             own_relay: None,
@@ -403,6 +415,8 @@ mod tests {
             serde_json::to_value(&view).unwrap(),
             json!({
                 "state": { "kind": "failed", "reason": { "kind": "version", "side": "computer" } },
+                "checked": true,
+                "systemWarning": "On this system",
                 "startAtLogin": false,
                 "stayAwake": "while_agents_work",
                 "ownRelay": null,
