@@ -704,6 +704,8 @@ async fn after_abort_the_old_bus_url_gets_no_connection() {
             room: RoomId::from("held"),
         })
         .unwrap();
+    // #431: the token works only from the bound process (the test process).
+    ai_chatrooms::drivers::fake::bind_test_process(&url).unwrap();
     let path = &url.expose()[url.expose().find("/mcp/").unwrap()..];
     let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#;
     let request = format!(
