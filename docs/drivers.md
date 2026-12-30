@@ -6190,18 +6190,22 @@ Each group writes `results.md` and `connections.md` to `src-tauri/target/tmp/liv
 
 <!-- RESULTS OF #560: write the results of the runs of the owner here. For each case on macOS: the CLI versions, the answer, and if R1 as designed can ship for each CLI. The number for MAX_PEER_PENDING (case 7). Windows and Linux: not verified. -->
 
-The verdict below is for macOS, claude 2.1.358 and codex-cli 0.177.4, both native programs (no npm launcher). It comes from run 2 of S1 and run 1 of S1-T, both on 30 December 2026 on the head `9add1f3`. Run 1 of S1 had a fault of the spike, and is kept below for the history.
+The verdict below is for macOS. It comes from run 2 of S1 and run 1 of S1-T (head `9add1f3`) and run 3 of S1 (head `6bffe51`), all on 30 December 2026. Run 1 of S1 had a fault of the spike, and is kept below for the history.
 
-| CLI and version (macOS) | S1 (no turn) | S1-T (turns) | R1 as designed can ship |
+| CLI, install and version (macOS) | S1 (no turn) | S1-T (turns) | R1 as designed can ship |
 | --- | --- | --- | --- |
-| Claude Code 2.1.358 | yes: c1 PASS | yes: t1 PASS, t3 PASS | yes |
-| Codex 0.177.4 | yes: c2 PASS, c5 with R3 PASS | yes: t2 PASS | yes |
+| Claude Code 2.1.358, native program | yes: c1 PASS | yes: t1 PASS, t3 PASS | yes |
+| Codex 0.177.4, native program | yes: c2 PASS, c5 with R3 PASS | yes: t2 PASS | yes |
+| Claude Code 2.1.358, npm package (a native program behind the link of `node_modules/.bin`) | yes: c6 PASS | not run | yes, for the cases of S1 |
+| Codex 0.180.0, npm package (the Node launcher `bin/codex.js`) | yes: c6 PASS | not run | yes, for the cases of S1 |
 
-Each connection of each CLI process had one owner, and that owner was the leader (the process that the test started). No connection had a child, a grandchild or another process as its owner. The largest number of parallel connections at a start (case 7) was 1 for Claude Code and 2 for Codex (one for each thread).
+Each connection of each CLI process had one owner, and that owner was the leader: the process with the pid and the start time of the process that the test started. No connection had a child, a grandchild or another process as its owner. The largest number of parallel connections at a start (case 7) was 1 for Claude Code and 2 for Codex (one for each thread). For the Codex launcher, "leader" does not say which program ran at that pid: see "The npm launcher of Codex and O3" below.
 
-**Not tested.** Run S1 and S1-T again for each later version of a CLI: the verdict holds only for the two versions above.
+**Not tested.** Run S1 and S1-T again for each later version of a CLI: the verdict holds only for the versions above.
 
-- Case 6, an npm install of each CLI: both CLIs on the machine are native programs. A version manager shim is also not tested. On Windows, issue #567 owns this case. On macOS, no issue owns it now.
+- The learn step of a direct child (design section 7.2, O3) with a real CLI. In run 3 the Codex launcher made no child that connected (see below). The case of a child happens with a Node that has no `process.execve`, and on Windows. Issues #562 and #563 test it with a fake launcher.
+- A version manager shim in front of Node or of a CLI.
+- The turn cases (S1-T) with an npm install.
 - Windows and Linux: no run (design section 12; R1 is on macOS only in v0.2.0, O9).
 - The real bus: the recording bus closes no idle connection, and it refuses nothing. L1 and L2 of issue #565 run the real bus with the check on.
 - The helper `codex-code-mode-host` of Codex: the test does not record if it ran in t2. No connection came from a process other than the leader.
@@ -6218,6 +6222,26 @@ Each connection of each CLI process had one owner, and that owner was the leader
 - **c6 (npm install): SKIPPED.** Both CLIs on the machine are native programs.
 - **c7 (parallel connections at the start): INFO.** Claude Code 1, Codex 2.
 - **Verdict of the run:** Claude Code "yes", Codex "yes".
+
+#### Run 3 of S1, 30 December 2026: case 6, the npm packages
+
+- **The run.** `s1_no_turn` on the head `6bffe51`, macOS. The owner installed the npm packages of both vendors into a scratch folder (no global install) and gave the two files of `node_modules/.bin` in `AICHATROOMS_LIVE_NPM_CLAUDE` and `AICHATROOMS_LIVE_NPM_CODEX`. 0 turns. The test saw 16 processes, and none was left. The settings files and the stamps of the CLI folders of the user did not change. Exit code 0.
+- **Cases 1 to 5 and 7** with the native programs: the same results as run 2 (c1 PASS, c2 PASS, c5 with R3 PASS for both CLIs, c7 Claude Code 1 and Codex 2). Verdict "yes" for both CLIs.
+- **c6 Claude Code npm package: PASS.** Version 2.1.358. Bus state `connected`. 1 connection, owner "leader", 1 owner process. The file `node_modules/.bin/claude` is a link to `bin/claude.exe` of the package. On macOS that file is a native Mach-O program, not a Node script. So this package version starts no launcher process on macOS: the test started the native program.
+- **c6 Codex npm package: PASS.** Version codex-cli 0.180.0 (newer than the native 0.177.4 of the other cases). Both tool calls succeeded. 2 connections (one for each thread), owner "leader" for each, 1 owner process. The file `node_modules/.bin/codex` is a link to `bin/codex.js` of the package, a Node script (`#!/usr/bin/env node`).
+
+#### The npm launcher of Codex and O3
+
+- **What the spike calls "leader".** The spike takes the identity (pid and start time) of the process that `ProcessManager` started, right after the start (`identity_spike/cli.rs`, `Proc::spawn`). "Leader" means that the process that holds the client end has that pid and that start time (`identity_spike/owner.rs`, `relation`). The result does not record the program that runs at that pid. An `exec` keeps the pid and the start time. So the classes of the spike cannot tell the Node launcher from a program that replaced it by `exec` at the same pid.
+- **What the record shows.** The holder of each Codex connection had the pid of the started process. It was not a child of it. So the launcher did not start a separate process that opened the bus connections.
+- **What the launcher source says** [vendor: `bin/codex.js` of the package 0.180.0, read on 30 December 2026]. On a system other than Windows, with a Node that has `process.execve`, the launcher replaces its own process with the native program (`execve`, the same pid). Else it starts the native program as a child and forwards the signals. The kernel also runs `/usr/bin/env` and then Node at the same pid, for the `#!` line. The Node launcher has no MCP client. So the holder at the leader pid was, most likely, the native program after the `execve`. The run did not record the Node version or the program image, so this is an inference from the source and the record, not a recorded fact.
+- **What it means for R1.** In this run R1 binds the leader, and no learn step is needed. A bind taken at the start stays valid after the `execve`, because the pid and the start time stay the same. Thus the identity of a bind must stay the pid and the start time only, never the path or the image of the program. The learn step of a direct child (O3: "accept the one program that an npm launcher starts directly, before the first turn") did not run in this test. It runs on Windows (always a child, design section 12) and on Unix with a Node that has no `process.execve`.
+- **Tests for #562 and #563** (fake processes, no real CLI). A fake launcher that:
+  1. replaces itself by `exec` with a program that connects: the bind of the leader passes, with no learn;
+  2. starts one child that connects before the seal: the child is learned and bound; later requests of the child pass; a request from the launcher itself after the learn gets `404`;
+  3. starts one child that connects only after the seal: `404`;
+  4. starts the connecting program as a grandchild (a shim): `404`, and the start check fails with the error of section 7.5;
+  5. starts two children that both connect before the seal: only the first one is learned, and the second one gets `404`.
 
 #### Run 1 of S1-T, 30 December 2026
 
