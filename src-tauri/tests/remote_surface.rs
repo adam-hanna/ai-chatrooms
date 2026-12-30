@@ -70,6 +70,8 @@ const NEVER_ON_A_PHONE: &[&str] = &[
     "get_remote_access",
     "revoke_phone",
     "set_remote_access",
+    // The notices file of the desktop package (#605)
+    "third_party_notices",
 ];
 
 /// Test 4: a phone command whose body `commands::<name>_with` comes with a

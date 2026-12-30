@@ -1,5 +1,6 @@
 // The settings group "Updates" (docs/design-updater.md, sections 5.2 and
-// 9.1): the version of the app, the switch "Check for updates", "Check now"
+// 9.1): the version of the app with the button "Third-party notices"
+// (#605), the switch "Check for updates", "Check now"
 // with the time and the result of the last check, and the offer, also a
 // skipped one. A build with no public key shows "Updates are not set up in
 // this build". The core keeps each value; the group shows `UpdateStatus`
@@ -16,6 +17,7 @@ import {
   lastCheckText,
   NOT_SET_UP_TEXT,
 } from "../update/updateText";
+import { ThirdPartyNotices } from "./ThirdPartyNotices";
 import "./settings.css";
 import "../update/update.css";
 
@@ -63,6 +65,7 @@ export function UpdatesGroup(props: UpdatesGroupProps): JSX.Element {
           <dd>{status.currentVersion}</dd>
         </div>
       </dl>
+      <ThirdPartyNotices />
       {!status.configured ? (
         <p className="hint">{NOT_SET_UP_TEXT}.</p>
       ) : (
