@@ -20,8 +20,9 @@ use std::sync::Arc;
 
 use ai_chatrooms::cli_env::ProviderOptions;
 use ai_chatrooms::commands::{
-    add_member_with, create_room_with, describe_session_with, edit_member_with, get_room_with,
-    list_sessions_with, post_message_with, remove_member_with, retry_member_with, start_fresh_with,
+    add_member_with, create_room_with, describe_session_with, edit_member_with,
+    get_member_settings_with, get_room_with, list_sessions_with, post_message_with,
+    remove_member_with, retry_member_with, start_fresh_with,
 };
 use ai_chatrooms::drivers::fake::{
     FAKE_MODEL, FakeCall, FakeControl, FakeFailure, FakeProvider, FakeResume, FakeScript, FakeStep,
@@ -73,6 +74,16 @@ fn prompt_of(name: &str) -> String {
 }
 
 /// The member ID of the driver of a session task (`supervisor/sessions.rs`).
+/// The preset that the Edit form loads (`get_member_settings`): the
+/// expected preset of `edit_member` (phone issue 1.3;
+/// `docs/design-phone.md`, section 11.2).
+async fn loaded_preset(core: &Core, member: &MemberId) -> PermissionPreset {
+    get_member_settings_with(core, member.clone())
+        .await
+        .unwrap()
+        .permission_preset
+}
+
 fn sessions_member() -> MemberId {
     MemberId::from(format!("sessions:{PROVIDER}"))
 }
@@ -754,7 +765,8 @@ async fn edit_applies_the_model_the_effort_and_the_preset_before_the_next_prompt
         permission_preset: PermissionPreset::FullAuto,
         ..settings_of("worker")
     };
-    edit_member_with(&core, member.clone(), settings)
+    let expected = loaded_preset(&core, &member).await;
+    edit_member_with(&core, member.clone(), settings, expected)
         .await
         .unwrap();
     let seq = post(&core, &room, "worker", "the task after the edit").await;
@@ -807,7 +819,8 @@ async fn restart_needed_resumes_the_same_session_with_the_new_settings() {
     // The model goes back to the default of the CLI.
     let model = ids["model"].clone();
     let (vendor, ..) = open_session(&core, &model).await.unwrap();
-    edit_member_with(&core, model.clone(), settings_of("model"))
+    let expected = loaded_preset(&core, &model).await;
+    edit_member_with(&core, model.clone(), settings_of("model"), expected)
         .await
         .unwrap();
     // The fake writes the launch after it records the call: wait for the
@@ -835,7 +848,8 @@ async fn restart_needed_resumes_the_same_session_with_the_new_settings() {
         permission_preset: PermissionPreset::FullAuto,
         ..settings_of("preset")
     };
-    edit_member_with(&core, preset.clone(), settings)
+    let expected = loaded_preset(&core, &preset).await;
+    edit_member_with(&core, preset.clone(), settings, expected)
         .await
         .unwrap();
     // The fake writes the launch after it records the call: wait for the
@@ -976,8 +990,9 @@ async fn no_prompt_after_the_edit_returned_has_the_old_preset() {
             ..settings_of("worker")
         };
         let body = format!("the task of round {round}");
+        let expected = loaded_preset(&core, &member).await;
         let edit = async {
-            edit_member_with(&core, member.clone(), settings)
+            edit_member_with(&core, member.clone(), settings, expected)
                 .await
                 .unwrap();
             // The count of calls when the command returned.

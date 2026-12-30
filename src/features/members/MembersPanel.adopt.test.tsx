@@ -203,11 +203,16 @@ describe("the Edit dialog", () => {
       target: { value: "manual" },
     });
     await settle(() => fireEvent.click(form.getByRole("button", { name: "Save" })));
-    expect(onEdit).toHaveBeenCalledWith("impl", {
-      ...SETTINGS,
-      permissionPreset: "ask",
-      contextPolicy: "manual",
-    });
+    // Phone issue 1.3: the third value is the preset that the dialog read.
+    expect(onEdit).toHaveBeenCalledWith(
+      "impl",
+      {
+        ...SETTINGS,
+        permissionPreset: "ask",
+        contextPolicy: "manual",
+      },
+      SETTINGS.permissionPreset,
+    );
   });
 
   test("Escape in the Remove question closes only the question", async () => {

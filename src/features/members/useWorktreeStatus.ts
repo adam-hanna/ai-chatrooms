@@ -6,6 +6,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { MemberView } from "../../bindings/MemberView";
 import type { WorktreeStatus } from "../../bindings/WorktreeStatus";
 import { type CoreError, toCoreError } from "../../core/errors";
+import { useDataRevision } from "../../state/dataSignals";
 
 /** The shortest time between two reads of the status of one member. */
 export const WORKTREE_READ_INTERVAL_MS = 10_000;
@@ -83,6 +84,18 @@ export function useWorktreeStatus(
     }
     states.current = now;
   }, [members, request]);
+
+  // Phone issue 1.3 (docs/design-phone.md, section 11.1): `data://changed`
+  // with `worktrees`, or a resync, reads each worktree again while the panel
+  // shows.
+  const changes = useDataRevision("worktrees");
+  const firstChanges = useRef(changes);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only a new count reads again.
+  useEffect(() => {
+    if (changes === firstChanges.current) return;
+    firstChanges.current = changes;
+    for (const memberId of states.current.keys()) request(memberId);
+  }, [changes]);
 
   return { reads, refresh: request };
 }

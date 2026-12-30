@@ -10,6 +10,7 @@ import type { MessageDraft } from "../../bindings/MessageDraft";
 import type { ModelOptions } from "../../bindings/ModelOptions";
 import type { NewMember } from "../../bindings/NewMember";
 import type { NewModerator } from "../../bindings/NewModerator";
+import type { PermissionPreset } from "../../bindings/PermissionPreset";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
 import type { RepoTrustInfo } from "../../bindings/RepoTrustInfo";
@@ -21,6 +22,7 @@ import type { SessionOption } from "../../bindings/SessionOption";
 import type { WorktreeStatus } from "../../bindings/WorktreeStatus";
 import { errorText } from "../../core/coreText";
 import type { CoreError } from "../../core/errors";
+import { useDataRevision } from "../../state/dataSignals";
 import { isRemoved } from "../../state/members";
 import { eventsMissing, type RoomCache } from "../../state/reducer";
 import type { RulesApi, SessionsApi } from "../agentForm/AgentForm";
@@ -113,7 +115,12 @@ export type MembersM3Props = {
   onRestart: (memberId: string) => Promise<void>;
   onStopTurn: (memberId: string) => Promise<void>;
   onStartFresh: (memberId: string) => Promise<void>;
-  onEdit: (memberId: string, settings: AgentSettings) => Promise<void>;
+  /** `expectedPreset`: the preset that the Edit form loaded (phone issue 1.3). */
+  onEdit: (
+    memberId: string,
+    settings: AgentSettings,
+    expectedPreset: PermissionPreset,
+  ) => Promise<void>;
   /** The Edit dialog: the current settings of an agent, with its prompt (`get_member_settings`). */
   readSettings: (memberId: string) => Promise<AgentSettings>;
   /** Shows the view "Agents" with this agent. */
@@ -161,7 +168,11 @@ export type RoomCalls = {
   restartMember: (memberId: string) => Promise<void>;
   stopTurn: (memberId: string) => Promise<void>;
   startFresh: (memberId: string) => Promise<void>;
-  editMember: (memberId: string, settings: AgentSettings) => Promise<void>;
+  editMember: (
+    memberId: string,
+    settings: AgentSettings,
+    expectedPreset: PermissionPreset,
+  ) => Promise<void>;
   memberSettings: (memberId: string) => Promise<AgentSettings>;
   listSessions: (provider: string) => Promise<SessionOption[]>;
   describeSession: (provider: string, sessionId: string) => Promise<SessionOption>;
@@ -756,16 +767,27 @@ function useTrust(
   const [failed, setFailed] = useState<Record<string, true>>({});
   const [version, setVersion] = useState(0);
   const [changed, setChanged] = useState(false);
+  // The last known trust of each folder, for the answer of a read.
+  const known = useRef(infos);
+  known.current = infos;
   const read = useRef(getRepoTrust);
   read.current = getRepoTrust;
   const key = folders.map((folder) => folder.path).join("\u0000");
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `key` names the folders; `read` is the latest call.
+  // Phone issue 1.3 (docs/design-phone.md, section 11.2): another screen can
+  // change the trust (`data://changed` with `repo_trust`), and a resync can
+  // follow a lost event. A new count reads each folder again. A read that
+  // gives another trust than the known one is a change of another screen:
+  // the header says that it applies at the next start of each agent.
+  const changes = useDataRevision("repo_trust");
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `key` names the folders, `changes` counts the changes of the trust; `read` is the latest call.
   useEffect(() => {
     let current = true;
     for (const folder of folders) {
       read.current(folder.path).then(
         (info) => {
           if (!current) return;
+          const before = known.current[folder.path];
+          if (before !== undefined && before.trusted !== info.trusted) setChanged(true);
           setInfos((known) => ({ ...known, [folder.path]: info }));
           setFailed((known) => without(known, folder.path));
         },
@@ -777,7 +799,7 @@ function useTrust(
     return () => {
       current = false;
     };
-  }, [key]);
+  }, [key, changes]);
   const update = useCallback((info: RepoTrustInfo, change: boolean) => {
     setInfos((known) => {
       const next = { ...known, [info.path]: info };
