@@ -6785,6 +6785,8 @@ mod m4_tests {
                     input_json: "{}".into(),
                     match_key: "Bash:ls".into(),
                     note: None,
+                    shell_line: None,
+                    unsandboxed: false,
                 })
                 .await
                 .unwrap();
@@ -6944,6 +6946,8 @@ mod m4_tests {
                 input_json: serde_json::json!({ "command": marker }).to_string(),
                 match_key: "Bash:cat".into(),
                 note: None,
+                shell_line: None,
+                unsandboxed: false,
             })
             .await
             .unwrap();
@@ -7427,5 +7431,68 @@ mod m5_migration_tests {
             }
             store.close().await;
         }
+    }
+
+    /// #499: a rule row of `v0.1.0` (no `rule_starts`) stays an exact rule
+    /// after the migration of the prefix rules. The test lives here because
+    /// it writes the hub tables of an earlier version.
+    #[tokio::test]
+    async fn a_rule_of_the_earlier_shape_stays_exact_after_the_migration() {
+        use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+
+        use crate::model::{ApprovalRule, MemberId};
+        use crate::store::{DATABASE_FILE, MIGRATOR, Store};
+
+        let version = MIGRATOR
+            .iter()
+            .find(|migration| migration.description == "always allow prefix")
+            .map(|migration| migration.version)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DATABASE_FILE);
+        {
+            let options = SqliteConnectOptions::new()
+                .filename(&path)
+                .journal_mode(SqliteJournalMode::Wal)
+                .foreign_keys(true)
+                .create_if_missing(true);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .unwrap();
+            let before = sqlx::migrate::Migrator::with_migrations(
+                MIGRATOR
+                    .iter()
+                    .filter(|migration| migration.version < version)
+                    .cloned()
+                    .collect(),
+            );
+            before.run(&pool).await.unwrap();
+            for statement in [
+                "INSERT INTO rooms (id, name, state, settings_json, next_seq, created_at) \
+                 VALUES ('r', 'room', 'running', '{}', 1, 1)",
+                "INSERT INTO members (id, room_id, name, kind, role, provider, permission_preset, \
+                 state, status_json, joined_seq) VALUES ('a', 'r', 'impl', 'agent', 'r', 'p', \
+                 'ask', 'idle', '{}', 0)",
+                "INSERT INTO approvals (id, member_id, room_id, turn_id, permission_id, tool, \
+                 input_json, match_key, note, state, remember, created_at, answered_at) VALUES \
+                 ('rule', 'a', 'r', 't', 'p', 'Bash', '{\"command\":\"git commit -m x\"}', \
+                 'the key', NULL, 'allowed', 1, 1, 2)",
+            ] {
+                sqlx::query(statement).execute(&pool).await.unwrap();
+            }
+            pool.close().await;
+        }
+        let store = Store::open(&path).await.unwrap();
+        let rules = store.approval_rules(&MemberId::from("a")).await.unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].rule_starts, None);
+        assert_eq!(rules[0].shell_line, None);
+        assert!(!rules[0].unsandboxed);
+        let rule = ApprovalRule::from_approval(&rules[0]);
+        assert_eq!(rule.starts, None);
+        assert_eq!(rule.match_key, "the key");
+        store.close().await;
     }
 }

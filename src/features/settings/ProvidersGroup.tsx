@@ -58,7 +58,7 @@ export type ProvidersGroupProps = {
   onDismissResult(provider: string): void;
 };
 
-/** The label of the toggle (design-m4 9). README.md uses the first words. */
+/** The label of the toggle (design-m4 9). The documentation site (site/reference/settings.md) uses it. */
 export const API_KEY_LABEL = "Use my API key when there is no subscription login";
 
 /** The warning of the toggle (issue 5.1, design-m4 9). */

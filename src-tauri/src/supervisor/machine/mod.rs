@@ -148,7 +148,7 @@ use crate::hub::TurnBatch;
 use crate::model::{
     AgentSettings, ApprovalAnswer, ApprovalId, ApprovalRule, ApprovalState, ContextRequest,
     ContextTrigger, Effort, FirstTurnKind, Hold, HoldReason, InputId, MemberError, MemberErrorKind,
-    MemberState, MemberStatus, NewApproval, PermissionId, PermissionLog, PermissionPreset,
+    MemberState, MemberStatus, NewApproval, NewRule, PermissionId, PermissionLog, PermissionPreset,
     RoomEventKind, Route, Seq, SessionId, SessionOrigin, StopBy, TurnId, UnixMillis,
 };
 use crate::store::{InputOutcome, StartFacts, StoreError};
@@ -867,8 +867,9 @@ pub enum Effect {
     AnswerPermission {
         id: PermissionId,
         decision: Decision,
-        /// The row, its new state and `remember`.
-        record: Option<(ApprovalId, ApprovalState, bool)>,
+        /// The row, its new state and the rule of an "Always allow" answer
+        /// (#499: exact or prefix).
+        record: Option<(ApprovalId, ApprovalState, Option<NewRule>)>,
     },
     /// `open` -> `closed`: one request, or each open request of the member.
     CloseApprovals(Option<PermissionId>),
@@ -1330,7 +1331,7 @@ impl fmt::Debug for Effect {
                     "record",
                     &record
                         .as_ref()
-                        .map(|(approval, state, remember)| (approval, state, remember)),
+                        .map(|(approval, state, rule)| (approval, state, rule)),
                 )
                 .finish(),
             Effect::CloseApprovals(id) => f
@@ -6103,6 +6104,7 @@ mod tests {
                 input: serde_json::json!({ "command": secret }),
                 key: String::new(),
                 note: None,
+                shell: None,
             })),
         ];
         let mut texts = vec![
@@ -6686,6 +6688,7 @@ mod tests {
                     input: json,
                     key: String::new(),
                     note: None,
+                    shell: None,
                 })),
                 DriverEvent::PermissionClosed {
                     id: PermissionId::from(token),
@@ -9377,6 +9380,7 @@ mod tests {
                                 input: serde_json::json!({ "path": "a.txt" }),
                                 key: "Write a.txt".to_owned(),
                                 note: None,
+                                shell: None,
                             },
                         ))));
                         cli_turn = Some((input, turn_id));
@@ -10071,6 +10075,7 @@ mod tests {
                         id: ApprovalId::from("rule-0"),
                         tool: "Bash".to_owned(),
                         match_key: "k0".to_owned(),
+                        starts: None,
                     }]
                 } else {
                     Vec::new()
@@ -10279,6 +10284,7 @@ mod tests {
                             input: serde_json::json!({}),
                             key,
                             note: None,
+                            shell: None,
                         },
                     )));
             }
@@ -10573,7 +10579,9 @@ mod tests {
                         let approval = self.approvals[pick % self.approvals.len()].clone();
                         let answer = match choice / 4 % 3 {
                             0 => ApprovalAnswer::AllowOnce,
-                            1 => ApprovalAnswer::AlwaysAllow,
+                            1 => ApprovalAnswer::AlwaysAllow {
+                                choice: "exact".to_owned(),
+                            },
                             _ => ApprovalAnswer::Deny { reason: None },
                         };
                         self.give(Input::Answer { approval, answer });
@@ -11638,11 +11646,12 @@ mod tests {
                         if let Some((row, state, remember)) = record {
                             self.rows.remove(row);
                             // #286: an "Always allow" answer writes the rule.
-                            if *state == ApprovalState::Allowed && *remember {
+                            if *state == ApprovalState::Allowed && remember.is_some() {
                                 self.store_rules.push(ApprovalRule {
                                     id: row.clone(),
                                     tool: "Bash".to_owned(),
                                     match_key: key,
+                                    starts: None,
                                 });
                             }
                         } else if *decision == Decision::Allow {

@@ -36,7 +36,7 @@ use serde_json::{Map, Value, json};
 use crate::bus_mcp::SERVER_NAME;
 use crate::bus_mcp::tools::{LARGE_RESULT_TOOLS, MAX_RESULT_BYTES};
 use crate::drivers::{
-    DriverError, DriverResult, LaunchConfig, ModelInfo, SessionSummary, TurnInput,
+    DriverError, DriverResult, LaunchConfig, ModelInfo, SessionSummary, ShellRequest, TurnInput,
 };
 use crate::model::{Effort, LaunchEnv, PermissionPreset, ProjectFile, RepoTrust, Route, SessionId};
 
@@ -438,12 +438,22 @@ enum Keep {
     /// The whole value, up to [`MAX_WHOLE_VALUE_BYTES`] for all of these
     /// values in the line, then cut.
     Whole,
+    /// An object as `Object`, that also tells when it had a member that the
+    /// list does not name: then it gets the member [`UNKNOWN_MEMBER`] with
+    /// `true` (#499: the driver fails closed on a member that it does not
+    /// know). It keeps no text of the unknown member.
+    Flagged(Text, &'static [(&'static str, Keep)]),
     /// An object becomes a number: bit `i` is set when the object has the
     /// member `names[i]` with a value that is not `null`. It keeps no text and
     /// no object (#368: the transport keys of 20 000 servers fit the budget).
     /// Another value has the rule of `Map`.
     Present(&'static [&'static str]),
 }
+
+/// The member that a `Flagged` object gets when it had a member that its
+/// list does not name. A JSON key cannot hold a NUL in a valid request of
+/// Codex, and a key with this name is itself unknown.
+pub const UNKNOWN_MEMBER: &str = "\u{0}unknownMember";
 
 /// A text, kept whole.
 const TEXT: Keep = Keep::Scalar(Text::Full);
@@ -527,7 +537,7 @@ const WEB_SEARCH_ACTION: Keep = Keep::Object(
 /// that `ThreadParser::on_notification`, `thread_id_of`, `mcp_startup` and
 /// `server.rs` read. One schema serves each method, because `method` can come
 /// after `params` in the line.
-const PARAMS: Keep = Keep::Object(
+const PARAMS: Keep = Keep::Flagged(
     Text::Empty,
     &[
         ("threadId", ID),
@@ -583,6 +593,21 @@ const PARAMS: Keep = Keep::Object(
         ("grantRoot", TEXT),
         ("additionalPermissions", Keep::Whole),
         ("networkApprovalContext", Keep::Whole),
+        // #499: the `command` of each action of a command request
+        // (`approval_request`, `action_command`). No other member of an
+        // action is kept.
+        (
+            "commandActions",
+            Keep::List(&Keep::Object(Text::Empty, &[("command", TEXT)])),
+        ),
+        // #499: the other members of the recorded command requests
+        // (`COMMAND_REQUEST_MEMBERS`). Only the type stays: the driver needs
+        // to know that they are there, not their values.
+        ("kind", NUMBER),
+        ("environmentId", NUMBER),
+        ("startedAtMs", NUMBER),
+        ("proposedExecpolicyAmendment", NUMBER),
+        ("availableDecisions", NUMBER),
         // `account/rateLimits/updated` (#217): only the members that
         // `parser::rate_limit_reset` reads. Never `planType`.
         (
@@ -1170,7 +1195,7 @@ fn skip_map<'de, A: de::MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
 impl Pruned<'_> {
     fn text<E: de::Error>(self, text: &str) -> Result<Value, E> {
         let rule = match self.keep {
-            Keep::Scalar(rule) | Keep::Object(rule, _) => rule,
+            Keep::Scalar(rule) | Keep::Object(rule, _) | Keep::Flagged(rule, _) => rule,
             Keep::Whole => {
                 let room = self.prune.whole.get();
                 if self.prune.spend_whole(text.len()) {
@@ -1329,7 +1354,11 @@ impl<'de> de::Visitor<'de> for Pruned<'_> {
         let item = match self.keep {
             Keep::List(item) => *item,
             Keep::Whole => return self.whole_seq(seq),
-            Keep::Scalar(_) | Keep::Object(..) | Keep::Map(_) | Keep::Present(_) => {
+            Keep::Scalar(_)
+            | Keep::Object(..)
+            | Keep::Flagged(..)
+            | Keep::Map(_)
+            | Keep::Present(_) => {
                 skip_seq(seq)?;
                 return Ok(Value::Array(Vec::new()));
             }
@@ -1360,9 +1389,10 @@ impl<'de> de::Visitor<'de> for Pruned<'_> {
 
     fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
         match self.keep {
-            Keep::Object(_, fields) => {
+            Keep::Object(_, fields) | Keep::Flagged(_, fields) => {
                 self.prune.charge(OBJECT_COST)?;
                 let mut out = Map::new();
+                let mut unknown = false;
                 while let Some(index) = map.next_key_seed(KeyIndex(fields))? {
                     match index.and_then(|index| fields.get(index)) {
                         Some((name, keep)) => {
@@ -1376,8 +1406,14 @@ impl<'de> de::Visitor<'de> for Pruned<'_> {
                         }
                         None => {
                             map.next_value::<de::IgnoredAny>()?;
+                            unknown = true;
                         }
                     }
+                }
+                if unknown && matches!(self.keep, Keep::Flagged(..)) {
+                    self.prune.charge(ENTRY_COST + VALUE_COST)?;
+                    self.prune.charge_text(UNKNOWN_MEMBER.len());
+                    out.insert(UNKNOWN_MEMBER.to_owned(), Value::Bool(true));
                 }
                 Ok(Value::Object(out))
             }
@@ -2414,6 +2450,15 @@ pub struct ApprovalRequest {
     /// No recording has them. They decide the action, so they go in the
     /// input and in the match key.
     pub extra: Map<String, Value>,
+    /// #499: the request has a member that [`COMMAND_REQUEST_MEMBERS`] does
+    /// not name (a later version of Codex). The driver then gives no shell
+    /// line: only the exact rule. Always `false` for a file change.
+    pub unknown_member: bool,
+    /// #499: the `command` of `commandActions` when the list has exactly one
+    /// action with a `command` text, else `None`. The recordings of 0.158.0
+    /// and 0.177.4 hold the script of the shell wrapper there (an `unknown`
+    /// action) or the command of a known action (`listFiles`).
+    pub action_command: Option<String>,
 }
 
 /// Reads the `params` of an approval request of the kind `kind`.
@@ -2430,6 +2475,19 @@ pub fn approval_request(
         .filter(|item| !item.is_empty())
         .ok_or(ProtocolError::shape(WHAT, "no `itemId`"))?;
     let mut extra = Map::new();
+    let action_command = match params.get("commandActions").and_then(Value::as_array) {
+        Some(actions) if actions.len() == 1 => actions[0]
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        _ => None,
+    };
+    let unknown_member = kind == ApprovalKind::Command
+        && params.as_object().is_none_or(|members| {
+            members
+                .keys()
+                .any(|name| !COMMAND_REQUEST_MEMBERS.contains(&name.as_str()))
+        });
     let (command, cwd) = match kind {
         ApprovalKind::Command => {
             for key in ["additionalPermissions", "networkApprovalContext"] {
@@ -2453,7 +2511,90 @@ pub fn approval_request(
         reason: text("reason"),
         grant_root: text("grantRoot").filter(|root| !root.is_empty()),
         extra,
+        unknown_member,
+        action_command,
     })
+}
+
+/// #499: the members of a command request that the driver knows: the
+/// members of the recorded requests of codex-cli 0.158.0 and 0.177.4, and
+/// the two members that ask for more than the command (`extra`). A request
+/// with another member gives no shell line (`docs/design-always-allow.md`,
+/// section 7.2).
+pub const COMMAND_REQUEST_MEMBERS: &[&str] = &[
+    "additionalPermissions",
+    "availableDecisions",
+    "command",
+    "commandActions",
+    "cwd",
+    "environmentId",
+    "itemId",
+    "kind",
+    "networkApprovalContext",
+    "proposedExecpolicyAmendment",
+    "reason",
+    "startedAtMs",
+    "threadId",
+    "turnId",
+];
+
+/// #499: the shell programs whose wrapper `<shell> -lc <script>` the driver
+/// reads (`docs/design-always-allow.md`, section 7.2): absolute paths in
+/// the system folders, which an agent cannot write. A bare name (found on
+/// the `PATH` of the command) and each other path give no shell line. The
+/// splitter accepts only a grammar that zsh, bash and dash read in the same
+/// way, so `/bin/sh` can be dash. This is the form of the protocol, not a
+/// judgement of a command.
+pub const WRAPPER_SHELLS: &[&str] = &[
+    "/bin/bash",
+    "/bin/sh",
+    "/bin/zsh",
+    "/usr/bin/bash",
+    "/usr/bin/sh",
+    "/usr/bin/zsh",
+];
+
+/// #499: the script of a command request, when the driver can read it with
+/// certainty, else `None` (then only the exact rule is offered).
+///
+/// `command` is the argument list of Codex joined with shell quotes (the
+/// recordings: `/bin/zsh -lc 'touch c7-c.txt'`). The script counts only
+/// when each of these is true:
+///
+/// - The request asks for nothing more than the command (no `extra`), and it
+///   has no member that the driver does not know (`unknown_member`).
+/// - `command` splits into exactly one command of three literal words, with
+///   no redirection: a shell path of [`WRAPPER_SHELLS`], `-lc` or `-c`, and
+///   the script.
+/// - The one action of `commandActions` has the same text as the script, so
+///   that two fields of Codex agree on it.
+///
+/// A PowerShell or `cmd` wrapper of Windows, another shell, a shell of
+/// another folder, a command with no wrapper and a form that a later
+/// version of Codex changes thus all
+/// give `None`.
+pub fn shell_script(request: &ApprovalRequest) -> Option<String> {
+    if request.kind != ApprovalKind::Command || !request.extra.is_empty() || request.unknown_member
+    {
+        return None;
+    }
+    let commands = crate::shell_line::split(request.command.as_deref()?).ok()?;
+    let [only] = commands.as_slice() else {
+        return None;
+    };
+    let [shell, flag, script] = only.words.as_slice() else {
+        return None;
+    };
+    if only.redirects != 0 || !(shell.literal && flag.literal && script.literal) {
+        return None;
+    }
+    if shell.quoted
+        || !WRAPPER_SHELLS.contains(&shell.text.as_str())
+        || !matches!(flag.text.as_str(), "-lc" | "-c")
+    {
+        return None;
+    }
+    (request.action_command.as_deref() == Some(script.text.as_str())).then(|| script.text.clone())
 }
 
 /// The note of a command request for the tray (design-m3 5.3): an accepted
@@ -2472,6 +2613,9 @@ pub struct ApprovalInput {
     pub input: Value,
     pub key: String,
     pub note: Option<String>,
+    /// #499: for a command, the script ([`shell_script`]) and the fact that
+    /// an accepted command runs with no sandbox. `None` for a file change.
+    pub shell: Option<ShellRequest>,
 }
 
 /// The input, the match key and the note of a request. A command: the input
@@ -2513,11 +2657,16 @@ pub fn approval_input(request: &ApprovalRequest, changes: Option<&Value>) -> Opt
     if key.values().any(holds_cut_mark) {
         return None;
     }
+    let shell = (request.kind == ApprovalKind::Command).then(|| ShellRequest {
+        line: shell_script(request),
+        unsandboxed: true,
+    });
     Some(ApprovalInput {
         tool,
         input: Value::Object(input),
         key: canonical_json(&Value::Object(key)),
         note,
+        shell,
     })
 }
 
@@ -4203,6 +4352,14 @@ mod tests {
         assert!(input.key.starts_with(r#"{"command":"#), "{}", input.key);
         assert!(!input.key.contains("reason") && !input.key.contains("Allow creating"));
         assert_eq!(input.note.as_deref(), Some(COMMAND_NOTE));
+        // #499: the script of the shell wrapper, and no sandbox after Allow.
+        assert_eq!(
+            input.shell,
+            Some(ShellRequest {
+                line: Some("touch c1-escalated.txt".into()),
+                unsandboxed: true
+            })
+        );
         // `decline` is not in `availableDecisions`, and a deny still sends it.
         assert!(!params.to_string().contains("decline"));
         assert_eq!(
@@ -4215,6 +4372,169 @@ mod tests {
         assert_eq!(approval_input(&other, None).unwrap().key, input.key);
         other.reason = None;
         assert_eq!(approval_input(&other, None).unwrap().key, input.key);
+    }
+
+    /// #499: each recorded command request of 0.158.0 and 0.177.4 gives the
+    /// script of its shell wrapper, and the script matches the one action of
+    /// `commandActions`.
+    #[test]
+    fn each_recorded_command_request_gives_the_script_of_its_wrapper() {
+        use crate::drivers::codex::parser::test_support::{fixtures_root, version_dir_in};
+        let mut seen = Vec::new();
+        for (version, run) in [
+            ("0.158.0", "app-server-m3-ask"),
+            ("0.158.0", "app-server-m3-cancel"),
+            ("0.177.4", "app-server-m3-live"),
+        ] {
+            let dir = version_dir_in(&fixtures_root(), version).unwrap().join(run);
+            for line in stdout_lines(&dir) {
+                let Ok(Incoming::ServerRequest { method, params, .. }) = parse_line(&line) else {
+                    continue;
+                };
+                if method != COMMAND_APPROVAL {
+                    continue;
+                }
+                let request = approval_request(ApprovalKind::Command, &params).unwrap();
+                let shell = approval_input(&request, None).unwrap().shell.unwrap();
+                assert!(shell.unsandboxed);
+                let line = shell.line.unwrap_or_else(|| panic!("{run}: {params}"));
+                assert_eq!(
+                    Some(line.as_str()),
+                    params["commandActions"][0]["command"].as_str()
+                );
+                seen.push(line);
+            }
+        }
+        assert!(seen.contains(&"touch c7-c.txt".to_owned()), "{seen:?}");
+        assert!(
+            seen.contains(&"git add build.txt && git commit -m 'live m3 build'".to_owned()),
+            "{seen:?}"
+        );
+    }
+
+    /// #499: a command request that the driver cannot read with certainty
+    /// gives no script: only the exact rule.
+    #[test]
+    fn a_command_request_of_another_form_gives_no_script() {
+        let request = |command: &str, action: Option<&str>| {
+            let mut params =
+                json!({ "turnId": "t", "itemId": "i", "command": command, "cwd": "/w" });
+            if let Some(action) = action {
+                params["commandActions"] = json!([{ "type": "unknown", "command": action }]);
+            }
+            approval_request(ApprovalKind::Command, &params).unwrap()
+        };
+        let ok = request("/bin/zsh -lc 'git commit -m x'", Some("git commit -m x"));
+        assert_eq!(shell_script(&ok).as_deref(), Some("git commit -m x"));
+        assert_eq!(
+            shell_script(&request("/usr/bin/bash -c 'ls -la'", Some("ls -la"))).as_deref(),
+            Some("ls -la")
+        );
+        assert_eq!(
+            shell_script(&request("/bin/sh -c 'ls'", Some("ls"))).as_deref(),
+            Some("ls")
+        );
+        assert_eq!(
+            shell_script(&request("/bin/bash -lc \"a && b 'c'\"", Some("a && b 'c'"))).as_deref(),
+            Some("a && b 'c'")
+        );
+        for (command, action) in [
+            // The two fields do not agree, or the action is missing.
+            ("/bin/zsh -lc 'git commit -m x'", Some("git commit -m y")),
+            ("/bin/zsh -lc 'git commit -m x'", None),
+            // Not the wrapper: another shell, another flag, more words, a
+            // redirection, no wrapper, a wrapper of Windows.
+            ("/bin/fish -c 'ls'", Some("ls")),
+            ("/bin/zsh -x 'ls'", Some("ls")),
+            ("/bin/zsh -lc 'ls' extra", Some("ls")),
+            ("/bin/zsh -lc 'ls' 2>/dev/null", Some("ls")),
+            ("/bin/zsh -lc 'ls'; rm x", Some("ls")),
+            ("ls", Some("ls")),
+            ("zsh/x -lc 'ls'", Some("ls")),
+            ("./zsh -lc 'ls'", Some("ls")),
+            // A bare name (found on the `PATH`) and a shell of another
+            // folder, which an agent can write (P0-4 of the review of PR
+            // #514).
+            ("bash -c 'ls -la'", Some("ls -la")),
+            ("zsh -lc 'ls'", Some("ls")),
+            ("/tmp/work/t/zsh -lc 'git status'", Some("git status")),
+            ("/opt/homebrew/bin/bash -lc 'ls'", Some("ls")),
+            ("/usr/local/bin/zsh -lc 'ls'", Some("ls")),
+            ("/bin/zsh/../../tmp/zsh -lc 'ls'", Some("ls")),
+            ("'/bin/zsh' -lc 'ls'", Some("ls")),
+            ("/bin/zsh -lc \"$(rm x)\"", Some("$(rm x)")),
+            ("/bin/zsh -lc $X", Some("$X")),
+            (
+                "\"C:\\Program Files\\PowerShell\\7\\pwsh.exe\" -Command 'ls'",
+                Some("ls"),
+            ),
+            ("powershell.exe -Command ls", Some("ls")),
+            ("C:\\Windows\\System32\\cmd.exe /c dir", Some("dir")),
+            ("bash.exe -lc 'ls'", Some("ls")),
+        ] {
+            assert_eq!(shell_script(&request(command, action)), None, "{command}");
+        }
+        // A request that asks for more than the command.
+        let mut more = ok.clone();
+        more.extra.insert("additionalPermissions".into(), json!({}));
+        assert_eq!(shell_script(&more), None);
+        // A member that the driver does not know (P1-2 of the review of PR
+        // #514): in a full value, and in the pruned parse of a line.
+        let unknown = json!({ "turnId": "t", "itemId": "i", "cwd": "/w",
+            "command": "/bin/zsh -lc 'git status'",
+            "commandActions": [{ "type": "unknown", "command": "git status" }],
+            "sandboxOverride": "none" });
+        let full = approval_request(ApprovalKind::Command, &unknown).unwrap();
+        assert!(full.unknown_member);
+        assert_eq!(shell_script(&full), None);
+        let line = json!({ "id": 3, "method": COMMAND_APPROVAL, "params": unknown }).to_string();
+        let Ok(Incoming::ServerRequest { params, .. }) = parse_line(&line) else {
+            panic!("a request: {line}");
+        };
+        let pruned = approval_request(ApprovalKind::Command, &params).unwrap();
+        assert!(pruned.unknown_member);
+        assert_eq!(shell_script(&pruned), None);
+        // Each member of the recorded requests is known.
+        let mut known = unknown.clone();
+        known.as_object_mut().unwrap().remove("sandboxOverride");
+        for name in [
+            "kind",
+            "environmentId",
+            "startedAtMs",
+            "proposedExecpolicyAmendment",
+            "availableDecisions",
+            "threadId",
+            "reason",
+        ] {
+            known[name] = json!(null);
+        }
+        let line = json!({ "id": 4, "method": COMMAND_APPROVAL, "params": known }).to_string();
+        let Ok(Incoming::ServerRequest { params, .. }) = parse_line(&line) else {
+            panic!("a request: {line}");
+        };
+        let pruned = approval_request(ApprovalKind::Command, &params).unwrap();
+        assert!(!pruned.unknown_member);
+        assert_eq!(shell_script(&pruned).as_deref(), Some("git status"));
+        // Two actions: not one text that agrees.
+        let mut params = json!({ "turnId": "t", "itemId": "i", "command": "/bin/zsh -lc 'ls && pwd'",
+            "cwd": "/w", "commandActions": [{ "command": "ls" }, { "command": "pwd" }] });
+        assert_eq!(
+            shell_script(&approval_request(ApprovalKind::Command, &params).unwrap()),
+            None
+        );
+        params["commandActions"] = json!([{ "command": "ls && pwd" }]);
+        assert_eq!(
+            shell_script(&approval_request(ApprovalKind::Command, &params).unwrap()).as_deref(),
+            Some("ls && pwd")
+        );
+        // A file change has no shell facts.
+        let file = approval_request(
+            ApprovalKind::FileChange,
+            &json!({ "turnId": "t", "itemId": "i" }),
+        )
+        .unwrap();
+        assert_eq!(shell_script(&file), None);
+        assert_eq!(approval_input(&file, Some(&json!([]))).unwrap().shell, None);
     }
 
     /// #12, C1 of #271: the file change request has no input. The input is
@@ -6483,7 +6803,12 @@ mod tests {
         let Ok(Incoming::Notification { params, .. }) = parse_line(line) else {
             panic!("not a notification")
         };
-        assert_eq!(params, json!({ "turn": "", "item": [], "threadId": {} }));
+        // #499: the member `other` is not kept; the params only tell that
+        // they had a member that the schema does not name.
+        assert_eq!(
+            params,
+            json!({ "turn": "", "item": [], "threadId": {}, UNKNOWN_MEMBER: true })
+        );
         // A tool input is kept whole.
         let arguments = json!({ "a": [1, { "b": null }], "c": "d" });
         let line = json!({ "method": "item/started", "params": { "item": {
@@ -7066,6 +7391,13 @@ mod tests {
                 "reason": "why", "availableDecisions": ["accept", "cancel"],
                 "additionalPermissions": { "network": true },
                 "networkApprovalContext": { "host": "example.com" } } }),
+            // #499: a command request with its actions.
+            json!({ "id": 14, "method": COMMAND_APPROVAL, "params": { "threadId": "t",
+                "turnId": "v1", "itemId": "c2", "command": "/bin/zsh -lc 'touch a'",
+                "cwd": "/w", "commandActions": [{ "type": "unknown", "command": "touch a" }],
+                "kind": "command", "environmentId": "local", "startedAtMs": 1,
+                "proposedExecpolicyAmendment": ["touch", "a"],
+                "availableDecisions": ["accept", "cancel"] } }),
             json!({ "id": 10, "method": FILE_CHANGE_APPROVAL, "params": { "threadId": "t",
                 "turnId": "v1", "itemId": "f1", "reason": null, "grantRoot": "/w/sub" } }),
             json!({ "method": SERVER_REQUEST_RESOLVED,
@@ -7117,7 +7449,7 @@ mod tests {
     /// The path of each member that the schema names.
     fn schema_paths(keep: Keep, at: &str, out: &mut Vec<String>) {
         match keep {
-            Keep::Object(_, fields) => {
+            Keep::Object(_, fields) | Keep::Flagged(_, fields) => {
                 for (name, keep) in fields {
                     let path = if at.is_empty() {
                         (*name).to_owned()

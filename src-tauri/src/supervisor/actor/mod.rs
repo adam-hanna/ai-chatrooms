@@ -4345,11 +4345,18 @@ pub(crate) mod tests {
                 input_json: "{}".to_owned(),
                 match_key: "ls".to_owned(),
                 note: None,
+                shell_line: None,
+                unsandboxed: false,
             })
             .await
             .unwrap();
         supervisor
-            .answer_approval(&row.id, crate::model::ApprovalState::Allowed, true, None)
+            .answer_approval(
+                &row.id,
+                crate::model::ApprovalState::Allowed,
+                Some(&crate::model::NewRule::Exact),
+                None,
+            )
             .await
             .unwrap();
         let mut moderator = actor.member.clone();

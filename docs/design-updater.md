@@ -560,7 +560,7 @@ The core deletes the file when the start is complete, and keeps the result in me
 
 ### 7.5 When the new version does not start
 
-The app does not go back by itself. The README gives the steps: quit the app, install the earlier release, and put the database copy back (section 8.4). The next release can repair the fault only for a user who installs it by hand.
+The app does not go back by itself. The documentation site (`site/`) gives the steps: quit the app, install the earlier release, and put the database copy back (section 8.4). The next release can repair the fault only for a user who installs it by hand.
 
 A newer version can write stored values that an earlier version does not know, also with no migration: an enum text, a JSON key. `HoldReason::AppUpdate` in `members.status_json` is one. So the copy comes at each change of the version, not only before a migration (section 8.1).
 
@@ -611,7 +611,7 @@ A test on this Mac: a WAL file of 303 MB with 100 MB of deleted rows gave a copy
 
 ### 8.4 Going back
 
-Only by hand, with the steps in the README: quit the app; install the earlier version; in the data directory, delete `ai-chatrooms.db-wal` and `ai-chatrooms.db-shm` when they exist, and put the copy in the place of `ai-chatrooms.db`. The messages after the update are lost.
+Only by hand, with the steps on the documentation site (`site/`): quit the app; install the earlier version; in the data directory, delete `ai-chatrooms.db-wal` and `ai-chatrooms.db-shm` when they exist, and put the copy in the place of `ai-chatrooms.db`. The messages after the update are lost.
 
 ## 9. The UI
 
@@ -901,7 +901,7 @@ The owner decided each decision on 29 December 2026 (the comments of issue #485)
 | D4 | Must the owner approve each use of the keys (one click for each release)? | **Decided by the owner on 29 December 2026: yes**, with the comparison of the workflow files (section 10.2) | It stops a run that the owner did not expect. It does not stop a tool that uses the owner's GitHub login |
 | D5 | Two public pre-releases (`v0.2.0-rc.1`, `-rc.2`) for the proof? | **Decided by the owner on 29 December 2026: yes.** Delete them after it | It tests the true files, the true key and GitHub. The other way, a local server, does not test GitHub |
 | D6 | The database copy: at each change of the version, one copy for each target version, older copies only after a complete start, 30 days, deleted with Delete room, and no start when the copy fails? | **Decided by the owner on 29 December 2026: yes.** The owner accepted the rule of the target version (the fix of the review) | It is the only way back after an update. The cost: disk space of at most one more database for 30 days, two after a failed start |
-| D7 | The check is on by default, with no question at the first start? | **Decided by the owner on 29 December 2026: yes.** The README and the settings say what it sends | It is one request with no identifier. The other way is a question at the first start |
+| D7 | The check is on by default, with no question at the first start? | **Decided by the owner on 29 December 2026: yes.** The documentation site (`site/`) and the settings say what it sends | It is one request with no identifier. The other way is a question at the first start |
 | D8 | Where do the backups of the keys and their passwords go? | **Decided by the owner on 29 December 2026: each key file in two places that are not the computer; each password only in your password manager**, never in the same place as a key file | A lost key ends the updates of each installed app. Only you can choose the places |
 | D9 | May the process that starts the app again outlive the core (section 6.4)? | **Decided by the owner on 29 December 2026: yes**, only for the restart process of the updater, with the rules of section 6.4 and the text of U9 in `AGENTS.md` | No restart is possible without it |
 | D10 | One self-made certificate signs each macOS release (section 6.5)? | **Decided by the owner on 29 December 2026: yes, from `v0.2.0`**, if U10 is ready in time. S5 shows if it also keeps the folder permissions | The second spike shows that it keeps the keychain access after an update; the phone design needs that. The cost: a second secret with the same rules, and one more job. Gatekeeper still blocks the first start |
@@ -1021,9 +1021,9 @@ These are drafts. They are not on GitHub. Common rules for each issue:
 
 ### U9 The documents
 
-- **Goal.** The README ("Updates", with the ways back of 7.5 and 8.4, and what a check sends), the PRD marks "not built yet", `docs/windows.md`, `docs/design-m4.md`, section 11.4, and `AGENTS.md`: the layout, the test variables, the release steps, the rule "only `update/source.rs` sends a request", and this sentence after the rule "Child processes die with the core": "Exception (owner decision D9 of `docs/design-updater.md`, section 6.4): the process that starts the app again after an update (macOS `open`, the Windows installer, the app after a failed Windows install, the new AppImage) outlives the core. It starts only after `Core::shutdown` and the end of the watchdog, it has no record, and the startup sweep does not stop it."
+- **Goal.** The documentation site (`site/`; the README keeps no text for users, PR #539): the update steps of `site/install.md` (with the ways back of 7.5 and 8.4) and what a check sends (`site/reference/settings.md` and `site/reference/data-and-privacy.md`), the PRD marks "not built yet", `docs/windows.md`, `docs/design-m4.md`, section 11.4, and `AGENTS.md`: the layout, the test variables, the release steps, the rule "only `update/source.rs` sends a request", and this sentence after the rule "Child processes die with the core": "Exception (owner decision D9 of `docs/design-updater.md`, section 6.4): the process that starts the app again after an update (macOS `open`, the Windows installer, the app after a failed Windows install, the new AppImage) outlives the core. It starts only after `Core::shutdown` and the end of the watchdog, it has no record, and the startup sweep does not stop it."
 - **Owns.** These files, and the removal of `spikes/updater/` after S5 and U10 (section 2 keeps the results).
-- **Acceptance.** No document says that the app has no updater. The README says that `v0.1.0` must be replaced by hand one time.
+- **Acceptance.** No document and no page of the site says that the app has no updater (for example "No automatic update" in `site/reference/limits-and-troubleshooting.md`). The site says that `v0.1.0` must be replaced by hand one time.
 - **Wave 5, size S. Live: no.**
 
 ### U10 The fixed macOS certificate (only with D10)

@@ -177,6 +177,7 @@ fn ask(id: &str) -> FakeStep {
         input: json!({ "command": command }),
         key: json!({ "command": command, "tool": "Bash" }).to_string(),
         note: None,
+        shell: None,
     }
 }
 

@@ -339,6 +339,13 @@ pub struct Approval {
     pub answered_at: Option<UnixMillis>,
     /// The user removed the rule.
     pub revoked_at: Option<UnixMillis>,
+    /// #499: the shell line that a prefix rule can match, from the driver.
+    pub shell_line: Option<String>,
+    /// #499: after Allow, the command runs with no sandbox.
+    pub unsandboxed: bool,
+    /// #499: the starts of a prefix rule. `None`: an exact rule (each rule of
+    /// `v0.1.0`), or a row that is not a rule.
+    pub rule_starts: Option<Vec<Vec<String>>>,
 }
 
 impl std::fmt::Debug for Approval {

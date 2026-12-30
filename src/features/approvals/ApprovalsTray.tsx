@@ -1,4 +1,5 @@
-// The approvals tray (PRD 11.7; docs/design-m3.md, sections 7 and 13.4).
+// The approvals tray (PRD 11.7; docs/design-m3.md, sections 7 and 13.4;
+// docs/design-always-allow.md, section 11).
 
 import {
   type JSX,
@@ -15,6 +16,7 @@ import type { ApprovalView } from "../../bindings/ApprovalView";
 import type { MemberView } from "../../bindings/MemberView";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RoomSummary } from "../../bindings/RoomSummary";
+import type { RuleChoice } from "../../bindings/RuleChoice";
 import { errorKey, errorText, shortenHome } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { boxText, type InputView, inputView, lastLine, lineCount, visibleText } from "./inputView";
@@ -93,6 +95,84 @@ export function alwaysAllowCommandHint(command: boolean, input: string): string 
 }
 
 /**
+ * #499: the hint of a rule for the start of a command. The core made the
+ * choice from its own data; the tray only names its words.
+ */
+export function prefixRuleHint(agent: string): string {
+  return `A rule for the start of a command lets ${agent} run each command that starts with its words with no request, with any words after them and in any folder. A line with several commands runs with no request only when each of its commands has a rule. A line that the app cannot read with certainty always asks. A rule for a command allows everything that this command can do, also when the command runs other programs or reads its arguments as code.`;
+}
+
+/**
+ * #499: the hint of a command request for which the core offers only the
+ * exact rule.
+ */
+export const NO_PREFIX_RULE_HINT =
+  "The app offers no rule for the start of this command: it cannot read the command with certainty, or the request asks for more than the command.";
+
+/**
+ * #499: the warning of a rule for the start of a command whose commands run
+ * with no sandbox (the core sets `unsandboxed`).
+ */
+export const UNSANDBOXED_RULE_WARNING =
+  "Each command that a rule for the start of a command allows runs with no sandbox. It can change files outside the working directory.";
+
+/** #499: the words of each start of a choice, as the core gave them. */
+function startTexts(choice: RuleChoice): string[] {
+  return choice.starts.map((start) => visibleText(start.join(" ")));
+}
+
+/**
+ * #499: the accessible name of the button of a choice: its text, and for
+ * the proposal of the core among several choices also the word "proposed"
+ * (the border alone does not tell a screen reader).
+ */
+export function choiceName(choice: RuleChoice, count: number): string {
+  return choice.proposal && count > 1 ? `${choiceLabel(choice)} (proposed)` : choiceLabel(choice);
+}
+
+/**
+ * #499: the text of the button of a choice: the exact words of the rule,
+ * before the click.
+ */
+export function choiceLabel(choice: RuleChoice): string {
+  if (choice.kind === "exact") {
+    return "Always allow this exact input";
+  }
+  return `Always allow each ${joinWords(startTexts(choice))} command`;
+}
+
+/** `a`, `a and b`, `a, b and c`. */
+function joinWords(words: string[]): string {
+  if (words.length <= 1) {
+    return words.join("");
+  }
+  return `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
+}
+
+/** The text of the button of a choice, with each start as code. */
+function ChoiceText(props: { choice: RuleChoice }): JSX.Element {
+  const { choice } = props;
+  if (choice.kind === "exact") {
+    return <>{choiceLabel(choice)}</>;
+  }
+  const words = startTexts(choice);
+  return (
+    <>
+      Always allow each{" "}
+      {words.map((text, index) => (
+        // The starts of one choice do not change, so the place is a stable key.
+        // biome-ignore lint/suspicious/noArrayIndexKey: two starts never repeat, but the place is enough.
+        <span key={index}>
+          {index > 0 && (index === words.length - 1 ? " and " : ", ")}
+          <code className="approval-plain">{text}</code>
+        </span>
+      ))}{" "}
+      command
+    </>
+  );
+}
+
+/**
  * The local state of one request in the tray. `reason`: the reason field is
  * open. `sending`: an answer waits for the core. `sent`: the core took the
  * answer, and the row goes when `approval://changed` comes. `failed`: the
@@ -154,7 +234,9 @@ function whoOf(props: ApprovalsTrayProps, approval: ApprovalView): string {
  *
  * Each request shows its room, its agent, its tool, its exact input, the
  * working directory and the note of the driver as a warning. The actions
- * are Allow once, Always allow for this agent, and Deny with a reason. The
+ * are Allow once, one button for each choice of Always allow that the core
+ * offers (in its order, the proposal first, each with the exact words of its
+ * rule; #499), and Deny with a reason. The
  * keys on a request: `A` allows once, `D` opens the reason field, `Enter`
  * in that field denies, the arrow keys move to the next or the previous
  * request. Always allow has no key: it is a wide action. A held key
@@ -482,6 +564,14 @@ function ApprovalItem(props: ItemProps): JSX.Element {
   const view = inputView(approval.input);
   const note = noteOf(approval, view.kind === "command", props.provider);
   const commandHint = alwaysAllowCommandHint(view.kind === "command", approval.input);
+  const prefix = approval.choices.some((choice) => choice.kind === "prefix");
+  const hints = [
+    approval.choices.some((choice) => choice.kind === "exact")
+      ? `The exact rule lets ${agent} use ${tool} again with no request when the input is the same as this one. The rule does not compare the description that the agent writes, the time limit of a Bash command, or the reason that the agent gives for a command. Each other change asks again.`
+      : "",
+    prefix ? prefixRuleHint(agent) : "",
+    !prefix && view.kind === "command" ? NO_PREFIX_RULE_HINT : "",
+  ].filter((text) => text.length > 0);
 
   // The reason field opens: it takes the focus.
   useEffect(() => {
@@ -604,22 +694,36 @@ function ApprovalItem(props: ItemProps): JSX.Element {
           >
             Allow once
           </button>
-          <button
-            type="button"
-            disabled={busy || !agentKnown}
-            aria-describedby={`${id}-always`}
-            onClick={() => props.onAnswer({ kind: "always_allow" })}
-          >
-            Always allow for this agent
-          </button>
           <button type="button" disabled={busy} onClick={props.onOpenReason}>
             Deny…
           </button>
         </div>
       )}
+      {row.phase !== "reason" && approval.choices.length > 0 && (
+        <fieldset className="approval-rules" aria-describedby={`${id}-always`}>
+          <legend>Always allow for {agent}</legend>
+          {approval.choices.map((choice) => (
+            <button
+              key={choice.id}
+              type="button"
+              className={choice.proposal ? "approval-proposal" : undefined}
+              disabled={busy || !agentKnown}
+              aria-label={choiceName(choice, approval.choices.length)}
+              onClick={() => props.onAnswer({ kind: "always_allow", choice: choice.id })}
+            >
+              <ChoiceText choice={choice} />
+            </button>
+          ))}
+        </fieldset>
+      )}
+      {agentKnown && prefix && approval.unsandboxed && (
+        <p className="approval-note">
+          <strong>Warning:</strong> {UNSANDBOXED_RULE_WARNING}
+        </p>
+      )}
       <p className="hint" id={`${id}-always`}>
         {agentKnown
-          ? `Always allow lets ${agent} use ${tool} again with no request when the input is the same as this one. The rule does not compare the description that the agent writes, the time limit of a Bash command, or the reason that the agent gives for a command. Each other change asks again.${commandHint}`
+          ? `${hints.join(" ")}${commandHint}`
           : "Always allow is off: the app does not know the name of this agent."}
       </p>
       {row.phase === "sending" && (
