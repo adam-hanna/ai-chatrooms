@@ -2,6 +2,7 @@
 
 import { type JSX, useMemo } from "react";
 import type { RoomSummary } from "../../bindings/RoomSummary";
+import { platform } from "../../core/platform";
 import {
   FULL_AUTO_ENDING_TEXT,
   FULL_AUTO_ENDING_WARNING,
@@ -9,6 +10,7 @@ import {
 } from "../members/PresetWarningBadge";
 import { roomStateLabel, unreadCount } from "../room/roomText";
 import "./sidebar.css";
+import "./sidebar.phone.css";
 
 export type SidebarProps = {
   rooms: RoomSummary[];
@@ -39,6 +41,11 @@ export function byCreation(a: RoomSummary, b: RoomSummary): number {
  * the count of agents that wait for an approval (`needsApproval`,
  * docs/design-m3.md 13.4). The buttons New room and Templates open the
  * wizard.
+ *
+ * The phone form (docs/design-phone.md, section 14; phone issue 3.2): the
+ * list is the first page. A phone has no hover, so the count of agents that
+ * wait for an approval shows its words, not only a number in a title. A tap
+ * on a row opens the room, where the tap form of "Full auto" is.
  */
 export function Sidebar(props: SidebarProps): JSX.Element {
   const rooms = useMemo(() => [...props.rooms].sort(byCreation), [props.rooms]);
@@ -139,7 +146,13 @@ function RoomRow(props: {
             No moderator
           </span>
         )}
-        {room.needsApproval > 0 && (
+        {room.needsApproval > 0 && platform.form === "phone" && (
+          <span className="badge badge-warning sidebar-needs-approval" data-testid="needs-approval">
+            <span className="sidebar-sr-only">, </span>
+            {needApprovalText(room.needsApproval)}
+          </span>
+        )}
+        {room.needsApproval > 0 && platform.form !== "phone" && (
           <span
             className="badge badge-warning sidebar-needs-approval"
             data-testid="needs-approval"
@@ -155,4 +168,9 @@ function RoomRow(props: {
       </span>
     </button>
   );
+}
+
+/** The count of agents that wait for an approval, in words. */
+export function needApprovalText(count: number): string {
+  return count === 1 ? "1 agent needs approval" : `${count} agents need approval`;
 }
