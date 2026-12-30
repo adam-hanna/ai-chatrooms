@@ -628,6 +628,22 @@ function powershell(command, values = {}) {
   return result.stdout.trim();
 }
 
+// Windows ignores the case of a path.
+function samePath(one, other) {
+  if (one === undefined || other === undefined) {
+    return false;
+  }
+  return process.platform === "win32" ? one.toLowerCase() === other.toLowerCase() : one === other;
+}
+
+function windowsElevated() {
+  return (
+    powershell(
+      "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
+    ) === "True"
+  );
+}
+
 const WINDOWS_PROCESS =
   "ForEach-Object { '{0}|{1}|{2}|{3}|{4}' -f $_.ProcessId, $_.ParentProcessId, $_.CreationDate.ToFileTimeUtc(), $_.ExecutablePath, $_.CommandLine }";
 
@@ -846,23 +862,6 @@ const windows = {
     }
     ctx.program = join(dir, programs[0]);
     say(`installed 0.0.1 at ${ctx.program}`);
-    // A runner of GitHub runs each step with an elevated administrator
-    // token (UAC is off). An elevated installer starts the new app with
-    // the token of the desktop shell and the environment of the user
-    // profile (nsis_tauri_utils::RunAsUser), so the new app would lose the
-    // test variables. A user with UAC on starts the app with no elevation,
-    // and then the installer starts the new app with ShellExecuteW and the
-    // environment of the old app. So on an elevated runner the test starts
-    // 0.0.1 with the token of a normal user (`runas /trustlevel:0x20000`).
-    ctx.elevated =
-      powershell(
-        "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)",
-      ) === "True";
-    say(
-      ctx.elevated
-        ? "this process is elevated: the test starts the app with the token of a normal user"
-        : "this process is not elevated",
-    );
   },
   version(ctx) {
     return powershell("(Get-Item -LiteralPath $env:SMOKE_FILE).VersionInfo.ProductVersion", {
@@ -875,29 +874,9 @@ const windows = {
     const base = Object.fromEntries(
       Object.entries(process.env).filter(([name]) => !/^(AICHATROOMS_|TAURI_)/i.test(name)),
     );
-    if (!ctx.elevated) {
-      const child = spawn(ctx.program, [], { env: { ...base, ...env }, stdio: "ignore" });
-      child.on("error", () => {});
-      return child;
-    }
-    // runas passes its own environment to the app. It ends at once, so the
-    // script finds the app from the log of its own data directory.
-    const result = spawnSync(
-      join(process.env.SystemRoot ?? "C:\\Windows", "System32", "runas.exe"),
-      ["/trustlevel:0x20000", `"\\"${ctx.program}\\""`],
-      {
-        env: { ...base, ...env },
-        encoding: "utf8",
-        timeout: 30_000,
-        windowsVerbatimArguments: true,
-      },
-    );
-    if (result.error || result.status !== 0) {
-      fail(
-        `runas failed (${result.error?.message ?? `status ${result.status}`}): ${`${result.stdout}${result.stderr}`.trim()}`,
-      );
-    }
-    return undefined;
+    const child = spawn(ctx.program, [], { env: { ...base, ...env }, stdio: "ignore" });
+    child.on("error", () => {});
+    return child;
   },
   runsHere(ctx, record) {
     return record.path.toLowerCase() === ctx.program.toLowerCase();
@@ -1077,8 +1056,8 @@ async function waitForStart(ctx, { offset, version, notPid, child }) {
     diagnoseNoStart(ctx, Date.now() - READY_LIMIT_MS);
     fail(`no complete start of ${version} in ${READY_LIMIT_MS / 1000} s`);
   }
-  const dataLine = linesOf(lines, "data directory").find(
-    (line) => field(line, "data_dir") === ctx.dataDir,
+  const dataLine = linesOf(lines, "data directory").find((line) =>
+    samePath(field(line, "data_dir"), ctx.dataDir),
   );
   if (!dataLine) {
     fail(`the start of ${version} has no line "data directory" with the temporary data directory`);
@@ -1293,8 +1272,8 @@ async function caseUpdate(ctx) {
     check(ctx, "update: the image of 0.0.1 is no longer mounted", unmounted === true, oldImage);
   }
   const freshLines = logLines(ctx, old.offset);
-  const dataLine = linesOf(freshLines, "data directory").filter(
-    (line) => field(line, "data_dir") === ctx.dataDir,
+  const dataLine = linesOf(freshLines, "data directory").filter((line) =>
+    samePath(field(line, "data_dir"), ctx.dataDir),
   );
   check(
     ctx,
@@ -1437,6 +1416,27 @@ async function runTest(options) {
     passed: [],
     system: { macos, windows, linux }[name],
   };
+  if (name === "windows" && windowsElevated()) {
+    // A Windows runner of GitHub runs each step with an elevated
+    // administrator token, with UAC off. The elevated installer then starts
+    // the new app with the token of the desktop shell and the environment
+    // of the user profile (nsis_tauri_utils::RunAsUser), so the new app
+    // gets no variable of the test. A debug build with no
+    // AICHATROOMS_DATA_DIR uses `.dev-data/` of its source tree
+    // (src-tauri/src/data_dir.rs). So here the test data directory is that
+    // folder: 0.0.1 gets it from the variable, 0.0.2 from the rule of a
+    // debug build. A user with UAC on is not elevated: the installer then
+    // starts the new app with ShellExecuteW and the environment of the old
+    // app. This test does not cover that path.
+    ctx.dataDir = join(root, ".dev-data");
+    if (existsSync(ctx.dataDir)) {
+      fail(`${ctx.dataDir} exists: the test does not use a data directory that is there`);
+    }
+    ctx.ownDataDir = ctx.dataDir;
+    say(
+      `this process is elevated: the data directory is ${ctx.dataDir}, the debug data directory of the source tree`,
+    );
+  }
   ctx.logPath = join(ctx.dataDir, LOG_FILE);
   for (const folder of [ctx.dataDir, ctx.home]) {
     mkdirSync(folder);
@@ -1470,6 +1470,9 @@ async function runTest(options) {
       say(`the temporary folder stays at ${work}`);
     } else {
       rmSync(work, { recursive: true, force: true, maxRetries: 5 });
+      if (ctx.ownDataDir) {
+        rmSync(ctx.ownDataDir, { recursive: true, force: true, maxRetries: 5 });
+      }
     }
   };
   const overall = setTimeout(() => {
