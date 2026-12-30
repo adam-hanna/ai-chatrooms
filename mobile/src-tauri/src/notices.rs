@@ -43,6 +43,9 @@ pub const LIMIT: &str = "You get notifications only while the app runs. iPhone s
 #[serde(rename_all = "camelCase")]
 pub struct Notice {
     pub kind: String,
+    /// The ID of the room, or `None` for a notice of the computer (issue
+    /// #599).
+    pub room_id: Option<String>,
     pub room_name: String,
     pub member_name: Option<String>,
     pub count: u32,
@@ -111,14 +114,32 @@ pub struct Decision {
     pub notification: Option<String>,
 }
 
-/// The rules of section 17. `open_room` is the name of the room that the UI
-/// shows, when the app is in front and not locked.
-pub fn decide(notice: &Notice, settings: &PhoneSettings, open_room: Option<&str>) -> Decision {
+/// The room that the UI shows, when the app is in front and not locked.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OpenRoom<'a> {
+    pub id: Option<&'a str>,
+    pub name: Option<&'a str>,
+}
+
+impl OpenRoom<'_> {
+    /// `true` when `notice` is of this room. Issue #599: by the room ID,
+    /// because two rooms can have one name. Only a frame with no room ID
+    /// (an earlier computer) falls back to the name.
+    fn shows(&self, notice: &Notice) -> bool {
+        match notice.room_id.as_deref() {
+            Some(room) => self.id == Some(room),
+            None => self.name == Some(notice.room_name.as_str()),
+        }
+    }
+}
+
+/// The rules of section 17.
+pub fn decide(notice: &Notice, settings: &PhoneSettings, open_room: OpenRoom<'_>) -> Decision {
     let fixed = matches!(notice.kind.as_str(), NEW_PHONE | NOT_SAVED);
     if !fixed && !settings.notices.allows(&notice.kind) {
         return Decision { notification: None };
     }
-    if !fixed && open_room.is_some_and(|room| room == notice.room_name) {
+    if !fixed && open_room.shows(notice) {
         return Decision { notification: None };
     }
     Decision {
@@ -303,6 +324,7 @@ mod tests {
     fn notice(kind: &str, count: u32) -> Notice {
         Notice {
             kind: kind.to_owned(),
+            room_id: Some("room-1".to_owned()),
             room_name: "Secret room".to_owned(),
             member_name: Some("Secret agent".to_owned()),
             count,
@@ -325,7 +347,7 @@ mod tests {
         let settings = PhoneSettings::default();
         for kind in KINDS {
             for count in [1, 3] {
-                let decision = decide(&notice(kind, count), &settings, None);
+                let decision = decide(&notice(kind, count), &settings, OpenRoom::default());
                 let text = decision.notification.expect("a notification");
                 assert!(!text.contains("Secret"), "{kind}: {text}");
                 assert!(!text.is_empty());
@@ -339,14 +361,14 @@ mod tests {
             show_names: true,
             ..PhoneSettings::default()
         };
-        let text = decide(&notice("approval", 1), &settings, None).notification;
+        let text = decide(&notice("approval", 1), &settings, OpenRoom::default()).notification;
         assert_eq!(
             text.as_deref(),
             Some("\"Secret room\": \"Secret agent\" needs approval")
         );
-        let text = decide(&notice("approval", 2), &settings, None).notification;
+        let text = decide(&notice("approval", 2), &settings, OpenRoom::default()).notification;
         assert_eq!(text.as_deref(), Some("\"Secret room\": 2 approvals wait"));
-        let text = decide(&notice(NEW_PHONE, 1), &settings, None).notification;
+        let text = decide(&notice(NEW_PHONE, 1), &settings, OpenRoom::default()).notification;
         assert!(
             text.unwrap()
                 .contains("\"Secret agent\" connected to \"Secret room\"")
@@ -362,7 +384,9 @@ mod tests {
         let mut odd = notice("quiet", 1);
         odd.room_name = "a\u{202e}b\nc".to_owned();
         assert_eq!(
-            decide(&odd, &settings, None).notification.as_deref(),
+            decide(&odd, &settings, OpenRoom::default())
+                .notification
+                .as_deref(),
             Some("\"abc\" is quiet")
         );
     }
@@ -387,41 +411,78 @@ mod tests {
             "api_key_route",
         ] {
             assert_eq!(
-                decide(&notice(kind, 1), &settings, None).notification,
+                decide(&notice(kind, 1), &settings, OpenRoom::default()).notification,
                 None,
                 "{kind}"
             );
         }
         assert!(
-            decide(&notice(NEW_PHONE, 1), &settings, None)
+            decide(&notice(NEW_PHONE, 1), &settings, OpenRoom::default())
                 .notification
                 .is_some()
         );
         assert!(
-            decide(&notice(NOT_SAVED, 1), &settings, None)
+            decide(&notice(NOT_SAVED, 1), &settings, OpenRoom::default())
                 .notification
                 .is_some()
         );
+    }
+
+    fn open<'a>(id: &'a str, name: &'a str) -> OpenRoom<'a> {
+        OpenRoom {
+            id: Some(id),
+            name: Some(name),
+        }
     }
 
     #[test]
     fn no_notice_for_the_room_that_is_open_in_front() {
         let settings = PhoneSettings::default();
         assert_eq!(
-            decide(&notice("approval", 1), &settings, Some("Secret room")).notification,
+            decide(
+                &notice("approval", 1),
+                &settings,
+                open("room-1", "Secret room")
+            )
+            .notification,
             None
         );
         assert!(
-            decide(&notice("approval", 1), &settings, Some("Other room"))
-                .notification
-                .is_some()
+            decide(
+                &notice("approval", 1),
+                &settings,
+                open("room-2", "Other room")
+            )
+            .notification
+            .is_some()
+        );
+        // Issue #599: another room with the same name is another room.
+        assert!(
+            decide(
+                &notice("approval", 1),
+                &settings,
+                open("room-2", "Secret room")
+            )
+            .notification
+            .is_some()
+        );
+        // A frame with no room ID (an earlier computer): the name decides.
+        let mut old = notice("approval", 1);
+        old.room_id = None;
+        assert_eq!(
+            decide(&old, &settings, open("room-2", "Secret room")).notification,
+            None
         );
         // The name of the computer can be the name of a room: a new phone
         // always shows.
         assert!(
-            decide(&notice(NEW_PHONE, 1), &settings, Some("Secret room"))
-                .notification
-                .is_some()
+            decide(
+                &notice(NEW_PHONE, 1),
+                &settings,
+                open("room-1", "Secret room")
+            )
+            .notification
+            .is_some()
         );
     }
 }

@@ -22,7 +22,8 @@
         },
         "settingsNote": "Allow rules in your Claude settings also apply. A repository that you trust loads its hooks, CLAUDE.md, skills and output styles, and the allow rules of an untracked .claude/settings.local.json; the allow rules of its .claude/settings.json do not apply unless you also trusted the folder in Claude Code itself.",
         "adoptNote": null,
-        "approvalNote": null
+        "approvalNote": null,
+        "remoteNote": null
       }
     },
     "codex": {
@@ -40,7 +41,8 @@
         },
         "settingsNote": null,
         "adoptNote": "The project settings of the folder of a Codex session (.codex/config.toml, hooks, rules) and its AGENTS.md load only when you trust that folder in this app. Then a rule of that folder can let a matching command run with no approval request and outside the sandbox.",
-        "approvalNote": null
+        "approvalNote": null,
+        "remoteNote": "each allowed command of a Codex agent"
       }
     }
   }
