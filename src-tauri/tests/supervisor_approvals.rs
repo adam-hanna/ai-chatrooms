@@ -141,6 +141,7 @@ impl Harness {
             })
             .collect();
         let spec = NewRoom {
+            full_auto: false,
             name: "approvals".to_owned(),
             brief: "The brief.".to_owned(),
             repo_path: self.repo.to_string_lossy().into_owned(),
@@ -461,6 +462,7 @@ async fn a_request_in_a_first_turn_goes_back_to_starting() {
     let snapshot = create_room_with(
         &core,
         NewRoom {
+            full_auto: false,
             name: "first".to_owned(),
             brief: "The brief.".to_owned(),
             repo_path: h.repo.to_string_lossy().into_owned(),

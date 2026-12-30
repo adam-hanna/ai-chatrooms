@@ -1268,3 +1268,155 @@ File ownership check (each wave): wave 0: 0.1 owns the code and the design files
 Open M3 issues: #263 closes with 1.2. #52 closes with 4.2 (decision 3).
 
 **Usage estimate** (the M2 basis: S ≈ 1.2 %, M ≈ 2.3 %, L ≈ 4 % of the weekly usage, with reviews): 5 L, 10 M, 2 S ≈ 45 %, plus the two live runs (about 4 to 6 %) ≈ **49 to 53 %** over two weeks. This design pass took about 4 %.
+
+## 19. The room switch "Full auto for every agent" (#500, v0.2.0)
+
+Owner decisions of 29 December 2026 (issue #500):
+
+- One switch puts each agent of a room on Full auto, also an agent that the user adds later.
+- The user confirms one time. The text names the agents and gives the Full auto warning of today.
+- Off gives each agent its earlier preset. An agent that the user added while the switch was on gets the default preset of the settings.
+- The moderator does not change: Ask, each request denied, decided by `is_moderator` (PRD 6.4).
+- A template holds the switch.
+- No agent can turn the switch on: no bus tool, also none of the moderator.
+
+This section adds to sections 7.1 and 10.1. It changes no earlier rule. PRD 6.4, 11.1, 11.2, 11.6 and 12 have the matching text.
+
+### 19.1 Data model
+
+Migration `20261229191228_room_full_auto.sql`:
+
+```sql
+ALTER TABLE rooms ADD COLUMN full_auto INTEGER NOT NULL DEFAULT 0 CHECK (full_auto IN (0, 1));
+```
+
+```rust
+// model/rows.rs
+pub struct Room { /* … */ pub full_auto: bool }
+
+impl Member {
+    /// The preset that the agent runs on: Ask for the moderator, Full auto
+    /// for an agent of a room with the switch on, else `launch_preset()`.
+    pub fn effective_preset(&self, room_full_auto: bool) -> PermissionPreset;
+}
+
+// model/rows.rs (section 19.4)
+pub struct MemberStatus { /* … */ #[serde(default)] pub process_preset: Option<PermissionPreset> }
+
+// model/view.rs
+pub struct RoomSummary {
+    /* … */
+    #[serde(default)] pub full_auto: bool,
+    #[serde(default)] pub full_auto_ending: bool, // section 19.4
+}
+pub struct MemberView { /* … */ #[serde(default)] pub process_preset: Option<PermissionPreset> }
+pub struct NewRoom { /* … */ #[serde(default)] pub full_auto: bool }
+
+// model/events.rs
+RoomEventKind::FullAutoSwitched { on: bool, members: Vec<MemberId> } // "full_auto_switched"
+
+// error.rs
+ErrorKind::Conflict // "conflict"; HubError::Changed maps to it
+```
+
+- The switch is one column of the room. The row of an agent keeps its own `permission_preset`: the switch never writes it. So off needs no saved copy of the earlier presets. Each agent runs on its own preset again.
+- An agent that the user adds while the switch is on stores the preset of its form. The form starts with the default preset of the settings (section 12), and the user can change it. At off the agent runs on that preset.
+- The moderator row keeps Ask. `effective_preset` gives Ask for `is_moderator`, before it reads the switch.
+- A room of M1 or M2 has the switch off (the default of the column). The migration changes no member row. The Full auto notice of decision 8 stays as it is.
+- `NewRoom.full_auto` and `RoomSummary.full_auto` have `serde(default)`: a template of an earlier version reads as off.
+- `members` of `FullAutoSwitched` are the active agents that the switch changed (not the moderator, not a removed agent). The list can be empty.
+
+### 19.2 Each reader of the preset
+
+| Reader | Value | Note |
+| --- | --- | --- |
+| `Member::launch_preset`, `agent_settings` | Own preset | The Edit form (`get_member_settings`), the hub checks of an edit, `room_spec` of a template. Unchanged |
+| Supervisor `launch_row` (start), `read_launch_row` (`MemberCommand::Edited`, `edited_before_batch`) | Effective preset | The actor keeps a row with `permission_preset = effective_preset(room.full_auto)`. So the machine settings, the `LaunchConfig` of each start and each resume, the change of the preset at idle and the "Always allow" rules all see the effective preset |
+| Drivers (`LaunchConfig.permission_preset`) | Effective preset | No change. Each driver maps Full auto on each start and each resume (PRD 6.2), with the trust of the repository (section 19.10) |
+| Approvals (`approval::rules`, `deny_requests`) | Effective preset; `is_moderator` | On Full auto the CLI asks for nothing. The moderator is denied by `is_moderator` |
+| Roster, protocol card, turn input | None | They hold no preset |
+| Export (JSON) | Both | `room.fullAuto`; `members[].permissionPreset` is the own preset, `members[].effectivePreset` the preset that the agent runs on (`null` for the human and for a removed member, which does not run) |
+| Export (Markdown) | Both | The room line "Full auto for every agent: on/off". The preset cell `full_auto (room switch; own preset ask)` for an active agent that is not the moderator; the own preset for the moderator and for a removed member. A meaning text for `full_auto_switched` |
+| `MemberView.permission_preset` | Own preset | Unchanged. The UI computes the effective preset with the same rule (`effectivePreset` in `presetWarning.ts`) |
+| `MemberView.process_preset`, `RoomSummary.full_auto_ending` | Preset of the live process | The supervisor reports it (section 19.4) |
+| UI: the warning badges (`memberWarning`, `roomWarnings`) | Effective preset, and the preset of the live process | Member card, the note of the members panel, the room header, the sender badge of the timeline |
+| UI: agent form | Own preset | The select shows the own preset. A note says that the room switch overrides it (section 19.9) |
+| UI: settings, "Defaults for new agents" | Default | Unchanged |
+
+### 19.3 The command
+
+```rust
+#[tauri::command]
+pub async fn set_room_full_auto(room_id: RoomId, on: bool, expected: bool)
+    -> Result<RoomSummary, CommandError>;
+
+HubCommand::SetRoomFullAuto { room, on, expected, reply: Reply<RoomSummary> }
+```
+
+- A command of its own, apart from `update_room`. So its arguments show by themselves that the switch goes on (`docs/design-phone.md`, section 16.3), and no other change of the room settings asks a confirmation.
+- `expected` is the value of the switch that the form loaded. The hub compares it with the stored value in the same task, before the write. When they differ, the hub writes nothing and returns `HubError::Changed`: the kind `conflict` with "This changed in the meantime. Look at the new values and try again." (the same text as `docs/design-phone.md`, section 11.2; it names no device, because the conflict also comes on one desktop, for example after a click on a switch that showed an old value). The compare of `expectedPreset` for `edit_member` and `set_agent_defaults` is not in this issue: phone issue 1.3 owns it.
+- A running or paused room only. A closed room refuses it, as `update_room`.
+- The same value as the stored one: no write, no event, the summary.
+- Else, in the hub task: the write and the room event `FullAutoSwitched` in one transaction (the switch never changes with no row in the timeline and the export), then `room://changed`, and then the signal `member_edited` for each active agent that is not the moderator. This is the path of `edit_member` (section 10.1). The hub writes and signals; it never waits for the supervisor.
+- The bus has no tool for it. The only callers of `HubHandle::set_room_full_auto` are the command and the hub task (a test checks it).
+
+### 19.4 A running turn
+
+The switch applies as an Edit of the preset does (section 10.1): at the next step to idle (`due_apply_step`).
+
+- A turn that runs ends on the preset it started with. Its delivery ends as usual.
+- Codex changes the preset live (`set_permission_preset`).
+- Claude Code returns `RestartNeeded` for a change to or from Full auto. The supervisor then stops the process and resumes the same session, so the context stays.
+- An agent that is idle applies it at once. An agent that is stopped starts on the effective preset.
+
+The UI must not show an agent as safe while its process still runs with the checks off (review of PR #516). So the supervisor, the source of truth for the process, reports the preset of the live process:
+
+- `MemberStatus.process_preset` (and `MemberView.processPreset`): the preset of the last launch, or of the last live change that the driver applied. `None` while the member is stopped or in error. The supervisor sends a status when it changes, and the hub sends `room://changed` for it.
+- `RoomSummary.fullAutoEnding`: an active agent has the process preset Full auto, and its effective preset is another one. The hub computes it from the stored rows. It never waits for the supervisor.
+- The UI rule (`memberWarning`): an agent with no warning from its effective preset, but with the process preset Full auto, gets the warning `full_auto_ending`, with the badge "Full auto until this turn ends". The member card, the note of the members panel, the room header and the sender badge of the timeline show it. The room list shows "Full auto until this turn ends" while `fullAutoEnding` is true and the switch is off.
+- The same rule covers an Edit of one agent from Full auto to another preset during a turn.
+- The room settings show under the switch, while it is on: "Off: an agent that runs a turn now keeps Full auto until that turn ends."
+
+### 19.5 A waiting request
+
+The switch answers no request. A request that waits in the approvals tray when the switch goes on stays there for the answer of the user. The new preset applies after that turn ends. This is the rule of an Edit of one agent today. **For the owner:** an alternative is that the switch allows each waiting request of the room. This design does not do that, because the user did not see these requests at the confirmation.
+
+### 19.6 A restart of the app
+
+The switch is in the room row. At the start of an actor `load` reads the room, so each agent starts on the effective preset again.
+
+### 19.7 `create_room` and the wizard
+
+- `NewRoom.full_auto` goes to the room row in the transaction of the create. Each agent starts on the effective preset. Each agent keeps the preset of its form as its own preset.
+- The wizard has the switch in the agents step. The rows of the agents and the warning box show Full auto at once.
+- Start asks the one confirmation when the switch is on: the names of the agents, "The moderator stays on Ask." and the Full auto warning. Cancel creates nothing and keeps the form.
+
+### 19.8 Templates
+
+- A template stores `NewRoom`, so it holds the switch. `room_spec` (the command `room_template`) copies `room.full_auto`.
+- The save of a template asks no confirmation. The confirmation comes at Start of the room that uses the template (section 19.7).
+
+### 19.9 The UI
+
+- **The room settings** have the switch under the form, with its own command. On asks one confirmation in a modal dialog (`Modal`): the names of the agents, the Full auto warning, and what happens to a running turn and to a waiting request. Cancel has the focus. Off needs no confirmation. A `conflict` shows its text under the switch, and the switch shows the stored value.
+- **The words "Full auto"**, not only a colour: next to the room name in the list of rooms, in the room header (the badge of the switch takes the place of the agents' badge), and the warning badge on the card of each agent and in the timeline. The moderator has no badge.
+- **After off**, while the process of an agent still has Full auto: "Full auto until this turn ends" at the same places (section 19.4). Under the switch, while it is on, a text says that off waits for a running turn.
+- **The members panel** says: "This room is on Full auto. Each agent runs on Full auto, also an agent that you add. The moderator stays on Ask."
+- **The new-agent form** says: "This room is on Full auto. The new agent also runs on Full auto." The agent dialog of the wizard says it too, while the switch of the wizard is on. The preset select names the note in its `aria-describedby`.
+- **The Edit form** shows the own preset of the agent and says that the room switch overrides it. A change of the own preset then needs no restart note.
+- The timeline shows `full_auto_switched` with the warning style.
+- No inline style (strict CSP). The colours come from the theme variables, so light and dark work.
+
+### 19.10 What does not change
+
+- The trust of a repository (`docs/design-m4.md`, section 20): an agent on Full auto from the switch gets the same trust as on Full auto from its form.
+- The MCP isolation and the helper-agent rule (PRD 12) apply on each preset.
+- The moderator: no worktree, Ask, each request denied by `is_moderator`.
+- The agents of M1 and M2 rooms keep their Full auto rows (decision 8).
+
+### 19.11 Tests
+
+- `tests/room_full_auto.rs` (FakeProvider, with a Claude-like agent that returns `RestartNeeded` and a Codex-like agent that changes live): on and off, a stale `expected` gives `conflict` and writes nothing, a restart of the app, a new agent while on and after off, a room made with the switch on, a running turn (on and off, with the process preset and `full_auto_ending`), a waiting request, the template round trip, no bus tool. A helper gives the preset in force at a prompt (the last live change, else the last launch, before that prompt). The new-agent, running-turn and waiting-request tests run on both kinds of agent.
+- Unit tests: `Member::effective_preset`, the `NewRoom` JSON of an earlier version, `ErrorKind::Conflict`, both export formats.
+- The drivers: the existing tests of each preset on start and resume, with the trust, cover the effective preset (`claude_driver.rs`, `codex_driver.rs`).
+- Frontend: the switch and its dialog, the wizard confirmation and the template, the labels in the room list, the room header, the member card and the agent form, the timeline text.

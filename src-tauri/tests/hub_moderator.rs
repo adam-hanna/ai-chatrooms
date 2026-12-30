@@ -210,6 +210,7 @@ fn draft(to: &[&str], body: &str) -> MessageDraft {
 
 fn spec(dir: &Path, agents: Vec<NewAgent>, moderator: Option<NewModerator>) -> NewRoom {
     NewRoom {
+        full_auto: false,
         name: "room".into(),
         brief: String::new(),
         repo_path: dir.to_string_lossy().into_owned(),

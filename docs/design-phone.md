@@ -225,10 +225,11 @@ The tests that force a decision (`src-tauri/tests/remote_surface.rs`):
 | `set_provider_settings` | `providers://changed`, Data (`providers`) | When it turns a key on |
 | `set_repo_trust` | Data (`repo_trust`) | When it sets "trusted" |
 | `set_room_defaults` | Data (`room_defaults`) | No |
+| `set_room_full_auto` | `room://changed` | When it turns the switch on. It carries the value that the form loaded (`expected`, section 11.2; #500, `docs/design-m3.md`, section 19.3) |
 | `set_room_state` | `room://changed` | No |
 | `start_fresh` | `member://changed` | No (the dialog of today) |
 | `stop_turn` | `member://changed` | No |
-| `update_room` | `room://changed` | No. When #500 puts its switch here: when it turns the switch on |
+| `update_room` | `room://changed` | No. The switch of #500 has its own command, `set_room_full_auto` |
 
 The issue that writes the table checks the column "Tells" against the code of each command, and corrects this table in its PR where it is wrong.
 
@@ -261,7 +262,7 @@ The issue that writes the table checks the column "Tells" against the code of ea
 | `list_folders` | Allowed, a read (section 15) |
 | The commands of the in-app update (#485) | Only at the computer: a check, an install and a restart. After an update, the OS can ask a question at the computer (section 9.5), and nobody is there to answer. The design of #485 names the commands; the test of section 5.1 forces the entries in the PR that merges second (updater issue U1 or issue 0.2 here) |
 | The wide rule of #499 | No new command is expected: the choice is a part of the answer in `answer_approval` (section 16.2) |
-| The switch of #500 | Allowed. The phone asks again when it turns the switch on, not when it turns it off (section 16.3). The issue #500 chooses the command |
+| The switch of #500 | Allowed. The phone asks again when it turns the switch on, not when it turns it off (section 16.3). The command is `set_room_full_auto` (#500, `docs/design-m3.md`, section 19.3) |
 
 No command answers a pairing question (section 8.2).
 
@@ -590,7 +591,7 @@ The command sends it after its write. It holds no value: a screen that shows the
 ### 11.2 The rules
 
 - The last write wins, as today with one window, with one exception: the permission preset.
-- **The preset is compared before the write** (decided by the owner on 29 December 2026: the fix of the review of PR #502 is accepted). `edit_member` and `set_agent_defaults` write the whole `AgentSettings` and `AgentDefaults`, the preset too. So a form that was open while another screen changed the preset could write the old preset back, also Full auto. Thus each of these two commands gets an argument with the preset that the form loaded (`expectedPreset`, for `set_agent_defaults` also for each role). The core compares it with the stored preset in the same write. When they differ, the core writes nothing and gives the new error kind `conflict` with "This changed on another device. Look at the new values and save again." The switch of #500 has the same rule (section 16.3). This also holds for two forms on the desktop alone: for example the switch of #500 turns off while the edit form of an agent is open. Issue 1.3 owns this rule, in the core and in the UI.
+- **The preset is compared before the write** (decided by the owner on 29 December 2026: the fix of the review of PR #502 is accepted). `edit_member` and `set_agent_defaults` write the whole `AgentSettings` and `AgentDefaults`, the preset too. So a form that was open while another screen changed the preset could write the old preset back, also Full auto. Thus each of these two commands gets an argument with the preset that the form loaded (`expectedPreset`, for `set_agent_defaults` also for each role). The core compares it with the stored preset in the same write. When they differ, the core writes nothing and gives the new error kind `conflict` with "This changed in the meantime. Look at the new values and try again." (the review of PR #516 changed the text of "This changed on another device. Look at the new values and save again.", because the conflict also comes on one desktop with no phone) The switch of #500 has the same rule (section 16.3). This also holds for two forms on the desktop alone: for example the switch of #500 turns off while the edit form of an agent is open. Issue 1.3 owns this rule, in the core and in the UI.
 - A page that shows a value reads it again at its event and at `core://resync`.
 - A form that the user changed keeps the text of the user. It shows "This changed on another device." with "Use the new values". A save writes only what the form writes today.
 - An approval, a decision and a question of a closed room are decided one time by the core. The second screen gets the error of today and shows the result.

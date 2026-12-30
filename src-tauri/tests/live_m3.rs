@@ -3478,6 +3478,7 @@ async fn m3_1_sessions_approvals_context_edit_and_stop() {
 
     // The room, with asker.
     let spec = NewRoom {
+        full_auto: false,
         name: "m3".to_owned(),
         brief: BRIEF.to_owned(),
         repo_path: repo.to_string_lossy().into_owned(),

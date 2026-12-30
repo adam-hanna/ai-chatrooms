@@ -120,6 +120,7 @@ impl Harness {
 
     async fn room(&self, core: &Core) -> (RoomId, MemberId) {
         let spec = NewRoom {
+            full_auto: false,
             name: "steer".to_owned(),
             brief: "The brief.".to_owned(),
             repo_path: self.repo.to_string_lossy().into_owned(),

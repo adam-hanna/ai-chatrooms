@@ -27,6 +27,8 @@
     "needsApproval": 0,
     "waiting": 0,
     "moderatorTurns": 0,
+    "fullAuto": false,
+    "fullAutoEnding": false,
     "turnsUsed": 0
   },
   "members": [
@@ -41,6 +43,7 @@
       "model": null,
       "effort": null,
       "permissionPreset": null,
+      "processPreset": null,
       "state": "idle",
       "error": null,
       "route": null,
@@ -70,6 +73,7 @@
       "model": null,
       "effort": "high",
       "permissionPreset": "full_auto",
+      "processPreset": null,
       "state": "idle",
       "error": null,
       "route": "subscription",
@@ -99,6 +103,7 @@
       "model": null,
       "effort": "high",
       "permissionPreset": "full_auto",
+      "processPreset": null,
       "state": "error",
       "error": {
         "kind": "login_needed",

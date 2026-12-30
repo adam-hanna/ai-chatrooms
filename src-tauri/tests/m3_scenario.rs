@@ -655,6 +655,7 @@ async fn create_room_with_settings(
     // M5: the marked agent moves to `moderator`. A room with no marked agent
     // gets a moderator of `P_MOD`.
     let mut spec = NewRoom {
+        full_auto: false,
         name: name.to_owned(),
         brief: format!("The brief of {name}."),
         repo_path: repo.to_string_lossy().into_owned(),

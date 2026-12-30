@@ -661,6 +661,10 @@ impl Machine {
             // M3: the meter and the queued request of `context.rs`.
             context: self.context.report(),
             queued: self.context.queued(),
+            // Issue #500 (`docs/design-m3.md`, section 19.4): the preset of
+            // the process, for the UI in the window before an apply.
+            process_preset: (!matches!(self.state, MemberState::Stopped | MemberState::Error))
+                .then(|| self.session.process_preset()),
         }
     }
 
@@ -1832,8 +1836,11 @@ impl Machine {
     /// session (`docs/design-m3.md`, section 9.3).
     fn launch(&mut self, restarting: bool, out: &mut Vec<Effect>) {
         self.drop_driver(out);
-        // The new process reads the member row (#280).
-        self.on_launch();
+        // The new process reads the member row (#280). Issue #500: the UI
+        // shows the preset of the new process.
+        if self.on_launch() {
+            self.set_status(out);
+        }
         self.restarting = restarting;
         self.exit_seen = None;
         self.app_stop = false;
@@ -3925,8 +3932,19 @@ mod tests {
         }
     }
 
+    /// Issue #500: the preset of the process in the status of a test
+    /// machine (the default settings), with no process in `stopped` and
+    /// `error`.
+    pub(super) fn test_process_preset(
+        state: MemberState,
+    ) -> Option<crate::model::PermissionPreset> {
+        (!matches!(state, MemberState::Stopped | MemberState::Error))
+            .then(|| AgentSettings::default().permission_preset)
+    }
+
     fn status(state: MemberState) -> MemberStatus {
         MemberStatus {
+            process_preset: test_process_preset(state),
             state,
             error: None,
             route: Some(ROUTE),
@@ -5051,7 +5069,10 @@ mod tests {
         assert_eq!(
             run(&mut m, Input::Retry),
             vec![
-                Effect::SetStatus(MemberStatus::new(MemberState::Starting)),
+                Effect::SetStatus(MemberStatus {
+                    process_preset: test_process_preset(MemberState::Starting),
+                    ..MemberStatus::new(MemberState::Starting)
+                }),
                 Effect::Start
             ]
         );
@@ -5443,6 +5464,7 @@ mod tests {
                     outcome: retry(false)
                 },
                 Effect::SetStatus(MemberStatus {
+                    process_preset: None,
                     state: MemberState::Error,
                     error: Some(MemberError {
                         kind: MemberErrorKind::LoginNeeded,
@@ -5687,7 +5709,10 @@ mod tests {
             assert_eq!(
                 run(&mut m, Input::Retry),
                 vec![
-                    Effect::SetStatus(MemberStatus::new(MemberState::Starting)),
+                    Effect::SetStatus(MemberStatus {
+                        process_preset: test_process_preset(MemberState::Starting),
+                        ..MemberStatus::new(MemberState::Starting)
+                    }),
                     Effect::Start
                 ]
             );
@@ -6727,6 +6752,7 @@ mod tests {
                     outcome: InputOutcome::Done,
                 },
                 Effect::SetStatus(MemberStatus {
+                    process_preset: None,
                     state: MemberState::Error,
                     error: Some(MemberError {
                         kind: MemberErrorKind::LoginNeeded,
@@ -8589,7 +8615,10 @@ mod tests {
             ),
             vec![
                 Effect::DropDriver,
-                Effect::SetStatus(MemberStatus::new(MemberState::Starting)),
+                Effect::SetStatus(MemberStatus {
+                    process_preset: test_process_preset(MemberState::Starting),
+                    ..MemberStatus::new(MemberState::Starting)
+                }),
                 Effect::Start
             ]
         );
@@ -8778,6 +8807,7 @@ mod tests {
             );
             let snapshot = hub
                 .create_room(NewRoom {
+                    full_auto: false,
                     name: "limit".to_owned(),
                     brief: "the brief".to_owned(),
                     repo_path: dir.path().to_str().unwrap().to_owned(),

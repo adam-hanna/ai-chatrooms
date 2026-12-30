@@ -304,6 +304,7 @@ async fn the_moderator_stops_compacts_and_restarts_an_agent_up_to_the_limit() {
     let h = Harness::new();
     let core = h.start().await;
     let spec = NewRoom {
+        full_auto: false,
         name: "control".to_owned(),
         brief: "The brief.".to_owned(),
         repo_path: h.repo.to_string_lossy().into_owned(),

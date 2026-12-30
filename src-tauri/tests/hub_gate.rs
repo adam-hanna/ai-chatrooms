@@ -212,6 +212,7 @@ impl Harness {
         let link = Arc::new(Link::default());
         let sink = Arc::new(RecordingSink::new());
         let spec = NewRoom {
+            full_auto: false,
             name: "gate".into(),
             brief: String::new(),
             repo_path: dir.path().to_string_lossy().into_owned(),

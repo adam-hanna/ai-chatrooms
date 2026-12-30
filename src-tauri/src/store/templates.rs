@@ -161,6 +161,7 @@ mod tests {
 
     fn spec(brief: &str, agents: usize) -> NewRoom {
         NewRoom {
+            full_auto: false,
             name: "billing".to_owned(),
             brief: brief.to_owned(),
             repo_path: "/work/repo".to_owned(),

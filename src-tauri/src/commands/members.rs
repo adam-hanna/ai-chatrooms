@@ -250,6 +250,7 @@ mod tests {
             launch_env: LaunchEnv::Native,
             cwd: Some("/repo".into()),
             status: MemberStatus {
+                process_preset: None,
                 state: MemberState::Idle,
                 error: None,
                 route: None,

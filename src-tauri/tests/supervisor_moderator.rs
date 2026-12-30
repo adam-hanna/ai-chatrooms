@@ -182,6 +182,7 @@ impl Harness {
     /// member `lead` is the moderator.
     async fn room(&self, core: &Core, names: &[&str]) -> (RoomId, HashMap<String, MemberId>) {
         let spec = NewRoom {
+            full_auto: false,
             name: "moderated".to_owned(),
             brief: "The brief.".to_owned(),
             repo_path: self.repo.to_string_lossy().into_owned(),
@@ -687,6 +688,7 @@ async fn set_moderator_refuses_an_unknown_provider_and_an_empty_model() {
 
     // The same model rule at a create.
     let mut spec = NewRoom {
+        full_auto: false,
         name: "second".to_owned(),
         brief: String::new(),
         repo_path: h.repo.to_string_lossy().into_owned(),

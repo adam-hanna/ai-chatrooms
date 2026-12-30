@@ -194,6 +194,7 @@ impl Harness {
 
     async fn room(&self, name: &str) -> Room {
         let spec = NewRoom {
+            full_auto: false,
             name: name.into(),
             brief: "the brief".into(),
             repo_path: self.dir.path().to_str().unwrap().to_owned(),
@@ -802,6 +803,7 @@ async fn a_real_core_sends_one_approval_notice_and_its_shutdown_ends_in_time() {
     spec_agent.prompt = prompt.to_owned();
     spec_agent.permission_preset = PermissionPreset::Ask;
     let spec = NewRoom {
+        full_auto: false,
         name: "approvals".to_owned(),
         brief: "The brief.".to_owned(),
         repo_path: repo.to_string_lossy().into_owned(),

@@ -136,6 +136,15 @@ const CASES: [RoomEventKind, string][] = [
     { type: "full_auto_notice", members: [IMPL.id, REV.id] },
     "These agents run on Full auto because an earlier version had no other preset: impl and reviewer. Use Edit to change it.",
   ],
+  // #500: the room switch "Full auto for every agent".
+  [
+    { type: "full_auto_switched", on: true, members: [IMPL.id] },
+    "You turned on Full auto for every agent: impl. Each runs on Full auto from its next turn, also an agent that you add. The moderator stays on Ask.",
+  ],
+  [
+    { type: "full_auto_switched", on: false, members: [IMPL.id] },
+    "You turned off Full auto for every agent: impl. Each runs on its own preset again from its next turn.",
+  ],
 ];
 
 describe("the texts of the M3 room events", () => {
@@ -162,6 +171,14 @@ describe("the texts of the M3 room events", () => {
   test("the Full auto notice has the warning style", () => {
     render(element([roomEvent(1, { type: "full_auto_notice", members: [IMPL.id] })]));
     expect(document.querySelector(".timeline-event-full_auto_notice")).not.toBeNull();
+  });
+
+  test("#500: a switch of a room with no agent says so with no names", () => {
+    render(element([roomEvent(1, { type: "full_auto_switched", on: true, members: [] })]));
+    expect(lines()).toEqual([
+      "You turned on Full auto for every agent. Each agent that you add runs on Full auto. The moderator stays on Ask.",
+    ]);
+    expect(document.querySelector(".timeline-event-full_auto_switched")).not.toBeNull();
   });
 });
 

@@ -58,6 +58,50 @@ pub async fn update_room_with(
         .map_err(|error| hub_error(COMMAND, error))
 }
 
+/// Issue #500 (`docs/design-m3.md`, section 19.3): turns the room switch
+/// "Full auto for every agent" on or off. This command changes only the
+/// switch, so its arguments show by themselves when the switch goes on
+/// (`docs/design-phone.md`, section 16.3). No bus tool calls it.
+///
+/// # Errors
+///
+/// Returns a [`CommandError`]. The kind is `conflict` when the stored switch
+/// is not `expected`, the value that the form loaded.
+#[tauri::command]
+pub async fn set_room_full_auto(
+    core: State<'_, CoreState>,
+    room_id: RoomId,
+    on: bool,
+    expected: bool,
+) -> Result<RoomSummary, CommandError> {
+    set_room_full_auto_with(
+        &*ready(&core, "set_room_full_auto").await?,
+        room_id,
+        on,
+        expected,
+    )
+    .await
+}
+
+/// The body of [`set_room_full_auto`].
+///
+/// # Errors
+///
+/// Returns a [`CommandError`].
+pub async fn set_room_full_auto_with(
+    core: &Core,
+    room_id: RoomId,
+    on: bool,
+    expected: bool,
+) -> Result<RoomSummary, CommandError> {
+    const COMMAND: &str = "set_room_full_auto";
+    tracing::debug!(command = COMMAND, room = %room_id, on, expected, "command");
+    core.hub()
+        .set_room_full_auto(room_id, on, expected)
+        .await
+        .map_err(|error| hub_error(COMMAND, error))
+}
+
 /// Pauses, resumes, closes or reopens a room.
 ///
 /// # Errors

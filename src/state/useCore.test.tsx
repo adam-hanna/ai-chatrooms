@@ -453,6 +453,7 @@ describe("actions", () => {
       baseBranch: null,
       settings: DEFAULT_ROOM_SETTINGS,
       moderator: null,
+      fullAuto: false,
     };
     let created: Promise<unknown> = Promise.resolve();
     await settle(() => {
@@ -481,6 +482,7 @@ describe("actions", () => {
     let created: Promise<unknown> = Promise.resolve();
     await settle(() => {
       created = hook.result.current.actions.createRoom({
+        fullAuto: false,
         name: "Room",
         brief: "",
         repoPath: "/x",

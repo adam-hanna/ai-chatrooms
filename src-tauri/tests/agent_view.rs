@@ -102,6 +102,7 @@ fn message(error: &Value) -> &str {
 
 fn room_row() -> Room {
     Room {
+        full_auto: false,
         id: RoomId::from(ROOM),
         name: "billing".into(),
         brief: "Fix the bill.".into(),

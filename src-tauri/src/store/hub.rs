@@ -314,8 +314,8 @@ impl HubWriter {
         sqlx::query(
             "INSERT INTO rooms (id, name, brief, repo_path, state, settings_json, next_seq, \
                created_at, base_branch, pause_reason, quiet, read_seq, turns_used, roster_rev, \
-               brief_rev, close_proposal_seq, moderator_turns) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               brief_rev, close_proposal_seq, moderator_turns, full_auto) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(room.id.as_str())
         .bind(&room.name)
@@ -334,6 +334,7 @@ impl HubWriter {
         .bind(i64::from(room.brief_rev))
         .bind(room.close_proposal)
         .bind(i64::from(room.moderator_turns))
+        .bind(room.full_auto)
         .execute(&mut *tx)
         .await
         .map_err(|error| {
@@ -665,6 +666,38 @@ impl HubWriter {
         .await?
         .ok_or_else(|| StoreError::NotFound(format!("room {room}")))?;
         rows::room_from_row(&row)
+    }
+
+    /// Issue #500 (`docs/design-m3.md`, section 19.3): writes the room
+    /// switch "Full auto for every agent". The hub compares the stored value
+    /// before it calls this. Returns the room.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the room does not exist.
+    pub async fn set_room_full_auto(
+        &mut self,
+        room: &RoomId,
+        on: bool,
+        event: &RoomEventKind,
+        at: UnixMillis,
+    ) -> StoreResult<(Room, RoomEvent)> {
+        // One transaction: the switch never changes with no row in the
+        // timeline and the export (review of PR #516).
+        let mut tx = rows::begin_write(&self.writer).await?;
+        let row = sqlx::query(concat!(
+            "UPDATE rooms SET full_auto = ? WHERE id = ? RETURNING ",
+            room_columns!()
+        ))
+        .bind(on)
+        .bind(room.as_str())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("room {room}")))?;
+        let updated = rows::room_from_row(&row)?;
+        let written = insert_room_event(&mut tx, room, event, at).await?;
+        tx.commit().await?;
+        Ok((updated, written))
     }
 
     /// Writes the quiet flag of a room.
@@ -2796,6 +2829,7 @@ pub(super) mod testing {
 
     pub(in crate::store) fn room(name: &str) -> Room {
         Room {
+            full_auto: false,
             id: RoomId::new_v7(),
             name: name.to_owned(),
             brief: format!("the brief of {name}"),
@@ -3000,6 +3034,7 @@ mod tests {
         moderator.is_moderator = true;
         moderator.effort = Some(Effort::Max);
         moderator.status = MemberStatus {
+            process_preset: None,
             state: MemberState::Error,
             error: Some(MemberError {
                 kind: MemberErrorKind::ProviderNotFound,
@@ -3612,6 +3647,7 @@ mod tests {
         send(&mut writer, &room, &h, &[&waiting]).await;
 
         let busy = MemberStatus {
+            process_preset: None,
             state: MemberState::Error,
             error: Some(MemberError {
                 kind: MemberErrorKind::ProcessExited,
@@ -3704,6 +3740,7 @@ mod tests {
         let (_dir, store, mut writer, _room, a) = one_agent_with(0).await;
         let statuses = [
             MemberStatus {
+                process_preset: None,
                 state: MemberState::Error,
                 error: Some(MemberError {
                     kind: MemberErrorKind::LoginNeeded,
@@ -3715,6 +3752,7 @@ mod tests {
                 queued: None,
             },
             MemberStatus {
+                process_preset: None,
                 state: MemberState::Idle,
                 error: None,
                 route: Some(Route::ApiKey),
