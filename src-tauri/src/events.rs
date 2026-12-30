@@ -320,6 +320,12 @@ impl EventSink for FanoutSink {
 /// - Activity events wait in a lane of [`CAPACITY`]`.activity` events. When
 ///   the lane is full, the oldest activity event is dropped. Activity never
 ///   pushes out a state event.
+/// - #515: a dropped activity event leaves a mark of its member: the event
+///   with no text, with the count of the dropped events of that member in
+///   `lost`, at the place of the last one of them. Each member has at most
+///   one mark that waits, so the marks need no limit, and they are never
+///   dropped. The UI thus knows that its live text of that member has a gap
+///   (`docs/design-agent-view.md`, section 4.2).
 ///
 /// The log gets one warning when a stall starts and one line with the count
 /// when it ends. It holds the event name, never the payload.
@@ -436,6 +442,9 @@ struct Lanes {
     next_order: u64,
     state: VecDeque<(u64, UiEvent)>,
     activity: VecDeque<(u64, UiEvent)>,
+    /// #515: the marks of the dropped activity events, at most one for each
+    /// member, oldest first (see [`Lanes::mark_lost`]).
+    marks: VecDeque<(u64, ActivityEvent)>,
     /// The resync that is due: its place in the order (the place of the last
     /// lost state event), and the count of lost state events.
     resync: Option<(u64, u64)>,
@@ -456,6 +465,7 @@ impl Lanes {
             next_order: 0,
             state: VecDeque::new(),
             activity: VecDeque::new(),
+            marks: VecDeque::new(),
             resync: None,
             owed: 0,
             activity_dropped: 0,
@@ -478,19 +488,41 @@ impl Lanes {
             self.state.push_back((order, event));
             return None;
         }
-        let mut notice = None;
-        if self.activity.len() >= self.capacity.activity {
-            // The oldest live text goes. The newest stays.
-            self.activity.pop_front();
-            self.activity_dropped += 1;
-            if self.activity_dropped == 1 {
-                notice = Some(Notice::ActivityStallStarted);
+        let mut dropped = None;
+        if self.capacity.activity == 0 {
+            dropped = Some((order, event));
+        } else {
+            if self.activity.len() >= self.capacity.activity {
+                // The oldest live text goes. The newest stays.
+                dropped = self.activity.pop_front();
             }
-        }
-        if self.capacity.activity > 0 {
             self.activity.push_back((order, event));
         }
-        notice
+        let (at, dropped) = dropped?;
+        if let UiEvent::Activity(activity) = dropped {
+            self.mark_lost(at, activity);
+        }
+        self.activity_dropped += 1;
+        (self.activity_dropped == 1).then_some(Notice::ActivityStallStarted)
+    }
+
+    /// #515: the activity event at `order` is dropped. The mark of its member
+    /// takes its place: the event with no text and with the count of each
+    /// dropped event of that member since its last mark went out. Drops come
+    /// in the order of push, so `order` is newer than each mark, and the
+    /// list stays in order.
+    fn mark_lost(&mut self, order: u64, mut event: ActivityEvent) {
+        let earlier = self
+            .marks
+            .iter()
+            .position(|(_, mark)| mark.member_id == event.member_id)
+            .and_then(|index| self.marks.remove(index))
+            .map_or(0, |(_, mark)| mark.lost.unwrap_or(0));
+        event.text = None;
+        event.whole = false;
+        event.skipped = None;
+        event.lost = Some(earlier.saturating_add(1));
+        self.marks.push_back((order, event));
     }
 
     /// The new state event at `order` does not fit in its lane. The resync
@@ -525,7 +557,10 @@ impl Lanes {
             Outgoing::Resync(resync) => self.owed += u64::from(resync.lost),
             Outgoing::Event(_) => {}
         }
-        let waits = !self.state.is_empty() || !self.activity.is_empty() || self.resync.is_some();
+        let waits = !self.state.is_empty()
+            || !self.activity.is_empty()
+            || !self.marks.is_empty()
+            || self.resync.is_some();
         if self.owed > 0 && waits {
             let order = self.next_order;
             self.next_order += 1;
@@ -549,8 +584,12 @@ impl Lanes {
     fn take(&mut self) -> Option<Taken> {
         let state = self.state.front().map(|(order, _)| *order);
         let activity = self.activity.front().map(|(order, _)| *order);
+        let mark = self.marks.front().map(|(order, _)| *order);
         let resync = self.resync.map(|(order, _)| order);
-        let first = [state, activity, resync].into_iter().flatten().min()?;
+        let first = [state, activity, mark, resync]
+            .into_iter()
+            .flatten()
+            .min()?;
         if resync == Some(first) {
             let (_, lost) = self.resync.take()?;
             let lost = u32::try_from(lost).unwrap_or(u32::MAX);
@@ -566,9 +605,13 @@ impl Lanes {
                 notice: None,
             });
         }
-        let (_, event) = self.activity.pop_front()?;
+        let event = if mark == Some(first) {
+            UiEvent::Activity(self.marks.pop_front()?.1)
+        } else {
+            self.activity.pop_front()?.1
+        };
         let mut notice = None;
-        if self.activity.is_empty() && self.activity_dropped > 0 {
+        if self.activity.is_empty() && self.marks.is_empty() && self.activity_dropped > 0 {
             notice = Some(Notice::ActivityStallEnded {
                 dropped: self.activity_dropped,
             });
@@ -868,6 +911,7 @@ mod tests {
             stop: None,
             whole: false,
             skipped: None,
+            lost: None,
         })
     }
 
@@ -876,9 +920,10 @@ mod tests {
     fn label(outgoing: &Outgoing) -> String {
         match outgoing {
             Outgoing::Event(UiEvent::RoomChanged(room)) => format!("s{}", room.last_seq),
-            Outgoing::Event(UiEvent::Activity(activity)) => {
-                format!("a{}", activity.text.as_deref().unwrap_or_default())
-            }
+            Outgoing::Event(UiEvent::Activity(activity)) => match activity.lost {
+                Some(lost) => format!("{}:lost{lost}", activity.member_id.as_str()),
+                None => format!("a{}", activity.text.as_deref().unwrap_or_default()),
+            },
             Outgoing::Event(other) => panic!("unexpected event {}", other.name()),
             Outgoing::Resync(resync) => format!("resync{}", resync.lost),
         }
@@ -948,7 +993,8 @@ mod tests {
             taken.push(label(&item.outgoing));
             ended.extend(item.notice);
         }
-        assert_eq!(taken, ["s1", "a49", "a50", "s2"]);
+        // #515: the 48 dropped events leave one mark, at the place of a48.
+        assert_eq!(taken, ["s1", "m:lost48", "a49", "a50", "s2"]);
         assert_eq!(ended, [Notice::ActivityStallEnded { dropped: 48 }]);
 
         // The count starts again at the next stall.
@@ -959,6 +1005,102 @@ mod tests {
             .filter_map(|item| item.notice)
             .collect();
         assert_eq!(ended, [Notice::ActivityStallEnded { dropped: 1 }]);
+    }
+
+    /// An activity event of `member` with a kind and a text.
+    fn activity_of(member: &str, kind: ActivityKind, text: &str) -> UiEvent {
+        UiEvent::Activity(ActivityEvent {
+            room_id: RoomId::from("r"),
+            member_id: MemberId::from(member),
+            turn_id: Some(crate::model::TurnId::from("t")),
+            kind,
+            text: Some(text.to_owned()),
+            tool: None,
+            ok: None,
+            stop: None,
+            whole: true,
+            skipped: Some(3),
+            lost: None,
+        })
+    }
+
+    /// #515: a full activity lane leaves one mark for each member, at the
+    /// place of its last dropped event, with the count of its dropped events.
+    /// The mark has the kind and the turn of that event, and no text. The
+    /// marks are never dropped, also when the core pushes on.
+    #[test]
+    fn a_dropped_activity_leaves_a_mark_of_its_member_with_the_count() {
+        let mut lanes = Lanes::new(SMALL);
+        lanes.push(activity_of("x", ActivityKind::Text, "x1"));
+        lanes.push(activity_of("y", ActivityKind::Text, "y1"));
+        // x1 goes, then y1, then x2.
+        lanes.push(activity_of("x", ActivityKind::Text, "x2"));
+        lanes.push(activity_of("x", ActivityKind::ToolCall, "x3"));
+        lanes.push(activity_of("z", ActivityKind::Text, "z1"));
+        lanes.push(activity_of("z", ActivityKind::Text, "z2"));
+        // x2 and x3 are dropped too. The lane holds z1 and z2.
+        let taken: Vec<Outgoing> = std::iter::from_fn(|| lanes.take())
+            .map(|item| item.outgoing)
+            .collect();
+        let labels: Vec<String> = taken.iter().map(label).collect();
+        assert_eq!(labels, ["y:lost1", "x:lost3", "az1", "az2"]);
+        let Outgoing::Event(UiEvent::Activity(mark)) = &taken[1] else {
+            panic!("not an activity");
+        };
+        assert_eq!(
+            mark.kind,
+            ActivityKind::ToolCall,
+            "the kind of the last dropped event"
+        );
+        assert_eq!(mark.turn_id, Some(crate::model::TurnId::from("t")));
+        assert_eq!(
+            (mark.text.as_deref(), mark.whole, mark.skipped),
+            (None, false, None)
+        );
+
+        // A mark that went out starts a new count.
+        lanes.push(activity_of("x", ActivityKind::Text, "x4"));
+        lanes.push(activity_of("x", ActivityKind::Text, "x5"));
+        lanes.push(activity_of("x", ActivityKind::Text, "x6"));
+        assert_eq!(drain(&mut lanes), ["x:lost1", "ax5", "ax6"]);
+    }
+
+    /// #515: a long stall of many members, with a slow UI: each activity
+    /// event arrives, or a mark of its member counts it, and the marks keep
+    /// the order of push among the state events. Each member has at most one
+    /// mark that waits.
+    #[test]
+    fn each_activity_event_arrives_or_a_mark_counts_it() {
+        let mut lanes = Lanes::new(SMALL);
+        let mut labels = Vec::new();
+        for n in 0..1000 {
+            let member = format!("m{}", n % 5);
+            lanes.push(activity_of(&member, ActivityKind::Text, &n.to_string()));
+            if n % 100 == 50 {
+                lanes.push(state(n));
+            }
+            assert!(lanes.marks.len() <= 5);
+            // The UI takes one item for each 7 pushes.
+            if n % 7 == 0 {
+                labels.extend(lanes.take().map(|item| label(&item.outgoing)));
+            }
+        }
+        labels.extend(drain(&mut lanes));
+        let arrived = labels.iter().filter(|label| label.starts_with('a')).count();
+        let lost: usize = labels
+            .iter()
+            .filter_map(|label| label.split(":lost").nth(1))
+            .map(|count| count.parse::<usize>().unwrap())
+            .sum();
+        assert!(lost > 500, "{labels:?}");
+        assert_eq!(arrived + lost, 1000);
+        // Each state event arrives, in the order of push.
+        let states: Vec<&String> = labels
+            .iter()
+            .filter(|label| label.starts_with('s'))
+            .collect();
+        assert_eq!(states.len(), 10);
+        assert_eq!(labels.last().map(String::as_str), Some("a999"));
     }
 
     #[test]
@@ -1204,7 +1346,8 @@ mod tests {
         queue.push(state(0));
         inside_rx.recv_timeout(LIMIT).unwrap();
         // The thread waits in the send of s0. No push waits: s1 to s3 fill
-        // the lane, s4 and s5 are lost, a1 is dropped for a3.
+        // the lane, s4 and s5 are lost, a1 is dropped for a3 and leaves a
+        // mark in its place (#515).
         for event in [state(1), activity(1), state(2), activity(2), state(3)] {
             queue.push(event);
         }
@@ -1212,10 +1355,13 @@ mod tests {
             queue.push(event);
         }
         gate_tx.send(()).unwrap();
-        let sent: Vec<String> = (0..7)
+        let sent: Vec<String> = (0..8)
             .map(|_| sent_rx.recv_timeout(LIMIT).unwrap())
             .collect();
-        assert_eq!(sent, ["s0", "s1", "s2", "a2", "s3", "a3", "resync2"]);
+        assert_eq!(
+            sent,
+            ["s0", "s1", "m:lost1", "s2", "a2", "s3", "a3", "resync2"]
+        );
         queue.push(state(6));
         assert_eq!(sent_rx.recv_timeout(LIMIT).unwrap(), "s6");
     }

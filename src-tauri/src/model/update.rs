@@ -100,6 +100,9 @@ pub enum OpenPageReason {
     ReadOnlyPlace,
     /// The user, or macOS, does not let the app change its files.
     NoWriteAccess,
+    /// Another account on the computer can change the file of the app or a
+    /// folder above it (`platform::others_can_change`).
+    SharedPlace,
     /// The file of `$APPIMAGE` is not there.
     AppImageMissing,
     /// A build that the app cannot identify.
