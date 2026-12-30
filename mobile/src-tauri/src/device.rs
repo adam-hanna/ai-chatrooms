@@ -18,10 +18,16 @@
 //! lock", its explicit `passcodeNotSet`. Each other answer of the status that
 //! is not "yes" (also an error) is [`DeviceLock::Unknown`], and the app lock
 //! applies to it as to a lock: a phone with a PIN and no fingerprint has a
-//! lock. On Android the status never says `passcodeNotSet` (it asks only for
-//! a fingerprint, and says "not enrolled"); the prompt says it, and the phone
-//! then takes "no lock" from the prompt ([`Proof::NoDeviceLock`]), as
-//! `vibe-code` does.
+//! lock. On Android the status of the plugin never says `passcodeNotSet` (it
+//! asks only for a fingerprint, and says "not enrolled"), so `MobileDevice`
+//! first asks Android itself (`KeyguardManager.isDeviceSecure()`, through
+//! [`crate::screen`]). That answer is true for a PIN-only phone too.
+//!
+//! The answer [`Proof::NoDeviceLock`] of a prompt counts only for that prompt
+//! (it unlocks, as in `vibe-code`). The phone never keeps it: the next lock
+//! and the next risky action decide again by the status, and ask again when
+//! the status is not "no lock". So a phone that gets a PIN later is never
+//! left with the app lock off (it fails closed).
 
 use serde::Serialize;
 
@@ -122,6 +128,14 @@ impl Device for MobileDevice {
 
     fn lock_state(&self) -> DeviceLock {
         use tauri_plugin_biometric::BiometricExt;
+        // Android: the answer of Android itself, when it comes. Else the
+        // status of the plugin (which never says "no lock" on Android).
+        #[cfg(target_os = "android")]
+        match crate::screen::device_secure(&self.0) {
+            Some(true) => return DeviceLock::Set,
+            Some(false) => return DeviceLock::None,
+            None => {}
+        }
         match self.0.biometric().status() {
             Ok(status) => device_lock_of(status.is_available, status.error_code.as_deref()),
             Err(error) => {
@@ -132,7 +146,9 @@ impl Device for MobileDevice {
     }
 }
 
-/// A device for tests: a fixed lock state and a list of answers.
+/// A device for tests: a fixed lock state and a list of answers. Only in a
+/// debug build, so no release build holds it.
+#[cfg(debug_assertions)]
 #[derive(Debug)]
 pub struct ScriptedDevice {
     lock: std::sync::Mutex<DeviceLock>,
@@ -140,6 +156,7 @@ pub struct ScriptedDevice {
     prompts: std::sync::Mutex<Vec<String>>,
 }
 
+#[cfg(debug_assertions)]
 impl ScriptedDevice {
     /// A phone with `lock` that answers each prompt with the next of
     /// `answers`, then with [`Proof::Refused`].
@@ -176,6 +193,7 @@ impl ScriptedDevice {
     }
 }
 
+#[cfg(debug_assertions)]
 impl Device for ScriptedDevice {
     fn confirm(&self, text: &str) -> Proof {
         self.prompts

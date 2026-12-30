@@ -302,18 +302,22 @@ mod os_store {
         store
     }
 
-    /// Removes a store that does not open. Android only: its file stays
-    /// when its Keystore key is lost, and the crate can still delete it.
-    fn remove_broken() -> Result<(), StoreError> {
+    /// Removes a store that does not open (`why` is its error). Android: its
+    /// file stays when its Keystore key is lost, and the crate can still
+    /// delete it. iOS: the crate has no such delete, so the old key can stay;
+    /// the error says so, and "Start again" stops before it removes anything
+    /// else (it never says "a new key" when the old one stays).
+    fn remove_broken(why: &KeyError) -> Result<(), StoreError> {
         #[cfg(target_os = "android")]
         {
+            let _ = why;
             android_native_keyring_store::Store::delete(&HashMap::new())
                 .map(|_| ())
                 .map_err(|error| store_error(&error))
         }
         #[cfg(target_os = "ios")]
         {
-            Ok(())
+            Err(store_error(why))
         }
     }
 
@@ -366,7 +370,7 @@ mod os_store {
             let store = match self.store() {
                 Ok(store) => store,
                 // "Start again": a store that does not open goes as a whole.
-                Err(_) => return remove_broken(),
+                Err(error) => return remove_broken(&error),
             };
             match Self::entry(&store, entry)?.delete_credential() {
                 Ok(()) | Err(KeyError::NoEntry) => Ok(()),

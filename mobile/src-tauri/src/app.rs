@@ -56,6 +56,17 @@ impl Ui for TauriUi {
         )))]
         let _ = on;
     }
+
+    fn reload(&self) {
+        match self.0.get_webview_window("main") {
+            Some(window) => {
+                if window.reload().is_err() {
+                    tracing::warn!("phone: the webview did not load again");
+                }
+            }
+            None => tracing::warn!("phone: no main window to load again"),
+        }
+    }
 }
 
 /// The endpoint on `iroh`, with the relays of the `iroh` project and the
@@ -367,14 +378,18 @@ pub fn run() {
                 }
                 #[cfg(mobile)]
                 tauri::WindowEvent::Resumed => {
-                    tauri::async_runtime::spawn(async move { phone.resumed().await });
+                    // The mark now, on this thread: a later `Suspended` makes
+                    // the task change nothing.
+                    let mark = phone.coming_back();
+                    tauri::async_runtime::spawn(async move { phone.resumed_from(mark).await });
                 }
                 // On iOS, `Suspended` is "will resign active" and also comes
                 // for a system sheet (the Face ID prompt of the app itself),
                 // after which no `Resumed` comes. The focus that comes back
                 // ends that state. Not verified on a phone (issue 4.2).
                 tauri::WindowEvent::Focused(true) => {
-                    tauri::async_runtime::spawn(async move { phone.resumed().await });
+                    let mark = phone.coming_back();
+                    tauri::async_runtime::spawn(async move { phone.resumed_from(mark).await });
                 }
                 _ => drop(phone),
             }
