@@ -591,6 +591,23 @@ fn has_certain_case(letter: char) -> bool {
     simple_lower(letter) == letter || in_blocks(letter, OLD_CASE_BLOCKS)
 }
 
+/// macOS: `Some(has_visible_windows)` for a click on the icon in the Dock
+/// (`RunEvent::Reopen`, which Tauri has only on macOS), else `None`
+/// (`docs/design-phone.md`, section 13.1; phone issue 2.3). The other
+/// systems have no such event.
+pub fn dock_reopen(event: &tauri::RunEvent) -> Option<bool> {
+    #[cfg(target_os = "macos")]
+    if let tauri::RunEvent::Reopen {
+        has_visible_windows,
+        ..
+    } = event
+    {
+        return Some(*has_visible_windows);
+    }
+    let _ = event;
+    None
+}
+
 /// [`program_command`] with the `PATH` of this process, for a test that
 /// starts an executable file itself. A file that the system cannot start
 /// gives the file itself: the start then fails with the error of the system.

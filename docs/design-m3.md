@@ -554,7 +554,7 @@ pub trait SupervisorLink {     // M1, M2 methods, then (each returns at once):
 }
 ```
 
-`SupervisorError` gets `NotRunning` (Stop turn with no turn, `invalid`), `NotAnswerable` (an approval that is not open, `invalid`) and `Unsupported(&'static str)` (the capability is off, `invalid`). Issue #577 adds `NotRecorded { rule }` (`database`): the store did not write the answer of the human, so the agent got no answer and, with "Always allow" (`rule`), no rule exists. Its text ends with "The request is still open: answer it again." `AnswerApproval` finds the member from the store row, then sends `Answer` to its actor. `ListSessions` and `DescribeSession` run as the model list does (design-m2 6.6): one task in the `JoinSet` of the manager, with a driver of the member ID `sessions:<provider id>`, `Limits::start`, no cache. The task removes each session whose vendor ID is in `Store::vendor_sessions` and cuts `firstPrompt` to 200 characters.
+`SupervisorError` gets `NotRunning` (Stop turn with no turn, `invalid`), `NotAnswerable` (an approval that is not open, `invalid`) and `Unsupported(&'static str)` (the capability is off, `invalid`). Issue #577 adds `NotRecorded { rule }` (`database`): the store did not write the answer of the human, so the agent got no answer and, with "Always allow" (`rule`), no rule exists. Its text ends with "The request is still open: answer it again." `AnswerApproval` finds the member from the store row, then sends `Answer` to its actor. An `Answer` that reaches no actor, or that the actor did not take before it ended (a Close of the room, a Remove), gets `NotAnswerable`, "this request ended before the answer", and not `Stopped` or `UnknownMember`: the stop closed the request, and the agent gets no answer (#593). `ListSessions` and `DescribeSession` run as the model list does (design-m2 6.6): one task in the `JoinSet` of the manager, with a driver of the member ID `sessions:<provider id>`, `Limits::start`, no cache. The task removes each session whose vendor ID is in `Store::vendor_sessions` and cuts `firstPrompt` to 200 characters.
 
 ### 6.2 Member states (PRD 8.1)
 
@@ -1396,6 +1396,7 @@ The switch is in the room row. At the start of an actor `load` reads the room, s
 - `NewRoom.full_auto` goes to the room row in the transaction of the create. Each agent starts on the effective preset. Each agent keeps the preset of its form as its own preset.
 - The wizard has the switch in the agents step. The rows of the agents and the warning box show Full auto at once.
 - Start asks the one confirmation when the switch is on: the names of the agents, "The moderator stays on Ask." and the Full auto warning. Cancel creates nothing and keeps the form.
+- Enter in a field of the wizard does not start the room while the Full auto warning above Start shows (an agent on Full auto, or the switch on), because the warning can be out of view: Enter moves the view and the focus to the warning, and only Start starts the room (#593, decision of the coordinator of 30 December 2026). With no warning, Enter starts the room as a click on Start does.
 
 ### 19.8 Templates
 

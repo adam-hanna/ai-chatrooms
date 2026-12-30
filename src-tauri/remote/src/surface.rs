@@ -259,6 +259,9 @@ const REMOTE: &str = "a phone cannot let in another phone, turn remote access on
 /// section 4.2, and design-phone 5.4).
 const UPDATER: &str = "the updater acts only at the computer: after a restart the OS can ask a question there, and nobody is there to answer";
 
+/// The reason of `third_party_notices` (#605).
+const NOTICES: &str = "the notices file belongs to the package of the desktop app; a phone app needs a notices file of its own";
+
 const fn read(name: &'static str) -> CommandRule {
     CommandRule {
         name,
@@ -512,6 +515,7 @@ pub const COMMANDS: &[CommandRule] = &[
         &[APPROVAL_CHANGED, MEMBER_CHANGED],
         Confirm::Never,
     ),
+    desktop(read("third_party_notices"), NOTICES),
     change("update_room", &[ROOM_CHANGED, ROOM_EVENT], Confirm::Never),
     read("worktree_status"),
 ];

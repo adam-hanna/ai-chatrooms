@@ -1,0 +1,18 @@
+{
+  "about": [
+    "The subfolders of a package that the notices leave out (scripts/third-party-notices.mjs, #605).",
+    "The script takes each licence file of each subfolder of each package that ships. Leave a subfolder out only when its code is not in the app, for example tests, examples, benches or docs that the build does not compile, or a copy of the source of a library that the build does not use.",
+    "Each rule names the kind (crate or npm), the name, the version and the folder (a path in the package), and gives its reason. A rule with unlessFeature does not apply when the build turns on that feature of the crate. A new version of the package needs a new review of its rule.",
+    "Add or change a rule only with a review."
+  ],
+  "folders": [
+    {
+      "kind": "crate",
+      "name": "libdbus-sys",
+      "version": "0.2.7",
+      "folder": "vendor",
+      "unlessFeature": "vendored",
+      "reason": "A copy of the C source of dbus. The build script compiles it only with the feature vendored, which the app does not turn on: on Linux the program links the libdbus of the system. That library is not in this list (the AppImage has its own issue)."
+    }
+  ]
+}

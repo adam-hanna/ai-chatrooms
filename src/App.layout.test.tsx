@@ -408,3 +408,86 @@ describe("the composer in the app (issue #441)", () => {
     expect(screen.getByText("To: impl.")).not.toBeNull();
   });
 });
+
+/** The rules inside each `@media (max-height: 520px)` block: a phone on its side. */
+function sideRules(): Rule[] {
+  return Object.entries(CSS).flatMap(([file, text]) => {
+    const plain = text.replace(/\/\*[\s\S]*?\*\//g, "");
+    const found: Rule[] = [];
+    let at = plain.indexOf("@media (max-height: 520px)");
+    while (at !== -1) {
+      const open = plain.indexOf("{", at);
+      let depth = 1;
+      let end = open + 1;
+      while (depth > 0 && end < plain.length) {
+        if (plain[end] === "{") depth += 1;
+        if (plain[end] === "}") depth -= 1;
+        end += 1;
+      }
+      const inner = plain.slice(open + 1, end - 1);
+      for (const rule of RULES.filter((item) => item.file === file)) {
+        if (inner.includes(`${rule.selector}`) && !found.includes(rule)) found.push(rule);
+      }
+      at = plain.indexOf("@media (max-height: 520px)", end);
+    }
+    return found;
+  });
+}
+
+/** The weight of a selector: its classes, attributes and pseudo-classes. */
+function weight(selector: string): number {
+  return (selector.match(/[.[]|:(?!:)/g) ?? []).length;
+}
+
+function sets(rule: Rule, values: string[]): boolean {
+  return ["overflow", "overflow-x", "overflow-y"].some((property) =>
+    values.some((value) => (rule.body.get(property) ?? "").split(/\s+/).includes(value)),
+  );
+}
+
+// The pages of the phone (review of PR #594, P2-A): a page under another page
+// stays mounted (App.tsx, `PageSlot`). On a phone on its side the page of a
+// room scrolls as a whole. When the shell scrolled, the list under the room
+// made the page scroll into a blank area, and lost its own scroll place.
+describe("the pages of the phone: a hidden page never adds to the height of the screen", () => {
+  const slotRules = RULES.filter((rule) => lastClasses(rule.selector)?.includes("phone-slot"));
+
+  test("the shell never scrolls: each page scrolls in its own slot", () => {
+    const shell = RULES.filter((rule) => lastClasses(rule.selector)?.includes("phone-app"));
+    expect(shell.length).toBeGreaterThan(0);
+    for (const rule of shell) {
+      expect(sets(rule, ["auto", "scroll", "visible"]), rule.selector).toBe(false);
+    }
+  });
+
+  test("a page slot always clips or scrolls its content", () => {
+    expect(slotRules.length).toBeGreaterThan(0);
+    for (const rule of slotRules) {
+      expect(sets(rule, ["visible"]), rule.selector).toBe(false);
+    }
+  });
+
+  test("on its side the slot of a room is the scroller", () => {
+    const side = sideRules();
+    expect(side.map((rule) => rule.selector)).toContain(
+      '[data-form="phone"] .phone-slot.phone-slot-room',
+    );
+    const room = side.find((rule) => rule.selector.endsWith(".phone-slot.phone-slot-room"));
+    expect(room?.body.get("overflow-y")).toBe("auto");
+  });
+
+  test("the rule of a hidden slot outweighs each other rule of a slot", () => {
+    const hidden = slotRules.filter((rule) =>
+      lastClasses(rule.selector)?.includes("phone-slot-under"),
+    );
+    expect(hidden).toHaveLength(1);
+    const under = hidden[0];
+    if (under === undefined) throw new Error("no rule of a hidden slot");
+    expect(under.body.get("overflow")).toBe("hidden");
+    expect(under.body.get("position")).toBe("absolute");
+    for (const rule of slotRules) {
+      if (rule === under || !sets(rule, ["auto", "scroll", "hidden", "visible"])) continue;
+      expect(weight(rule.selector), rule.selector).toBeLessThan(weight(under.selector));
+    }
+  });
+});

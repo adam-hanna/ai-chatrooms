@@ -220,6 +220,80 @@ static CFG_TEST_ATTRIBUTE: LazyLock<Regex> =
 static TEST_SEAM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(?:for_fake_providers|check_cli)\b").unwrap());
 
+/// #431, issue #563 (`docs/design-agent-identity.md`, section 7.2): a bind
+/// of a bus token to a process, a seal and a new process record. Only the
+/// drivers of the CLIs and the fake driver do these, in code of the app.
+static PEER_BIND: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\.peer\(\)\s*\.bind\(|\bBusPeer::bind\(|\.seal\(\)|\bPeerProcess::new\(").unwrap()
+});
+
+/// #431, issue #563: the learn step and the mark of a refused bind slot.
+/// Only the bus does these, in code of the app.
+static PEER_LEARN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\.learn\(|\.mark_refused\(").unwrap());
+
+/// The files that may bind, seal and make a process record. `drivers/mod.rs`
+/// defines them.
+const PEER_BINDERS: &[&str] = &[
+    "drivers/claude/",
+    "drivers/codex/",
+    "drivers/fake.rs",
+    "drivers/mod.rs",
+];
+
+/// The files that may learn and mark. `drivers/mod.rs` defines them.
+const PEER_LEARNERS: &[&str] = &["bus_mcp/server.rs", "drivers/mod.rs"];
+
+/// Rule 5 (#431): each bind, seal, record, learn or mark outside the files
+/// that may do it, and each record that takes another identity than the one
+/// that `process/` recorded at the spawn (`ChildControl::identity`). Test
+/// code is free. `file` is the path relative to `src/`.
+fn peer_bind_uses(file: &str, source: &str) -> Vec<String> {
+    let code = lex(source).code;
+    if is_test_file(file, &code) {
+        return Vec::new();
+    }
+    let tests = test_regions(&code);
+    let in_code = |at: usize| !tests.iter().any(|region| region.contains(&at));
+    let allowed = |list: &[&str]| list.iter().any(|prefix| file.starts_with(prefix));
+    let mut found = Vec::new();
+    for hit in PEER_BIND
+        .find_iter(&code)
+        .filter(|hit| in_code(hit.start()))
+    {
+        let line = line_at(&code, hit.start());
+        if !allowed(PEER_BINDERS) {
+            found.push(format!("line {line}: {}", hit.as_str()));
+            continue;
+        }
+        // The record of a process takes only the identity of its spawn.
+        if hit.as_str().starts_with("PeerProcess::new") && file != "drivers/mod.rs" {
+            let open = hit.end() - 1;
+            let close = close_of(&code, open).unwrap_or(code.len());
+            let argument: String = code[open + 1..close.saturating_sub(1).max(open + 1)]
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if !argument.ends_with("control.identity()") {
+                found.push(format!("line {line}: PeerProcess::new({argument})"));
+            }
+        }
+    }
+    if !allowed(PEER_LEARNERS) {
+        for hit in PEER_LEARN
+            .find_iter(&code)
+            .filter(|hit| in_code(hit.start()))
+        {
+            found.push(format!(
+                "line {}: {}",
+                line_at(&code, hit.start()),
+                hit.as_str()
+            ));
+        }
+    }
+    found
+}
+
 /// The line number (from 1) of a byte offset of `text`.
 fn line_at(text: &str, offset: usize) -> usize {
     text[..offset].matches('\n').count() + 1
@@ -1012,6 +1086,84 @@ fn the_test_seams_of_cli_env_occur_only_in_test_code() {
         errors.is_empty(),
         "a test seam of cli_env outside test code (docs/design.md, section 6):\n{}",
         errors.join("\n")
+    );
+}
+
+#[test]
+fn only_the_drivers_bind_and_only_the_bus_learns() {
+    let files = rust_files(&src_dir());
+    let test_modules = test_module_files(&files).unwrap_or_else(|error| panic!("{error}"));
+    let mut errors = Vec::new();
+    for (file, source) in &files {
+        if test_modules.contains(file) {
+            continue;
+        }
+        for hit in peer_bind_uses(file, source) {
+            errors.push(format!("{file}: {hit}"));
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "a bind, a seal or a learn of the peer check in the wrong place \
+         (docs/design-agent-identity.md, section 7.2):\n{}",
+        errors.join("\n")
+    );
+}
+
+#[test]
+fn the_peer_bind_check_finds_each_form() {
+    let bind = "fn f(url: &BusUrl, p: Arc<PeerProcess>) { url.peer().bind(p); }";
+    let seal = "fn f(p: &PeerProcess) { p.seal(); }";
+    let new = "fn f(c: &ChildControl) { PeerProcess::new(c.identity()); }";
+    let learn = "fn f(p: &PeerProcess) { p.learn(o, &all); }";
+    let mark = "fn f(s: &BusPeer) { s.mark_refused(); }";
+    for code in [bind, seal, new, learn, mark] {
+        assert!(!peer_bind_uses("hub/mod.rs", code).is_empty(), "{code}");
+    }
+    // The drivers bind, seal and make records of the spawn identity.
+    for file in [
+        "drivers/claude/driver.rs",
+        "drivers/codex/server.rs",
+        "drivers/fake.rs",
+    ] {
+        for code in [bind, seal] {
+            assert!(peer_bind_uses(file, code).is_empty(), "{file}: {code}");
+        }
+        let spawn = "fn f(child: Child) { PeerProcess::new(child.control.identity()); }";
+        assert!(peer_bind_uses(file, spawn).is_empty(), "{file}");
+        let other = "fn f(id: ProcessIdentity) { PeerProcess::new(id); }";
+        assert_eq!(peer_bind_uses(file, other).len(), 1, "{file}");
+        // A driver does not learn or mark.
+        for code in [learn, mark] {
+            assert_eq!(peer_bind_uses(file, code).len(), 1, "{file}: {code}");
+        }
+    }
+    // The bus learns and marks, and does not bind.
+    for code in [learn, mark] {
+        assert!(
+            peer_bind_uses("bus_mcp/server.rs", code).is_empty(),
+            "{code}"
+        );
+    }
+    assert_eq!(peer_bind_uses("bus_mcp/server.rs", bind).len(), 1);
+    // Test code is free; a comment or a string is no use.
+    assert!(
+        peer_bind_uses(
+            "hub/mod.rs",
+            &format!("#[cfg(test)]\nmod tests {{ {bind} }}")
+        )
+        .is_empty()
+    );
+    assert!(peer_bind_uses("hub/mod.rs", "// url.peer().bind(p); p.seal();").is_empty());
+    assert!(peer_bind_uses("hub/mod.rs", "const T: &str = \"p.learn(o)\";").is_empty());
+    // `any(test, feature = ..)` holds in a build of the app: not test code.
+    assert_eq!(
+        peer_bind_uses(
+            "hub/mod.rs",
+            &format!("#[cfg(any(test, feature = \"test-support\"))]\n{seal}")
+        )
+        .len(),
+        1
     );
 }
 

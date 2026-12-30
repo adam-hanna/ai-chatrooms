@@ -95,6 +95,7 @@ Run each task through its pnpm script, from any directory: `pnpm --dir <worktree
 | Build the Rust core | `pnpm --dir <worktree> build:rust` |
 | Make a migration file | `pnpm --dir <worktree> migration:new <name>` |
 | Write the snapshot of the phone protocol | `pnpm --dir <worktree> remote:snapshot [-- --compatible]` |
+| Write and check the third-party notices (#605; `bundle` and the release builds run it). Each run checks the crates of the three release targets, so the first run on a machine that built only for its own target needs the network one time | `pnpm --dir <worktree> notices [-- --target <Rust target>]` |
 
 `check` (`scripts/check.mjs`) runs in this order:
 

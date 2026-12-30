@@ -37,8 +37,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use ai_chatrooms::bus_mcp::ToolOutcome;
 use ai_chatrooms::bus_mcp::tools::already_decided;
+use ai_chatrooms::bus_mcp::{PeerLookup, ToolOutcome};
 use ai_chatrooms::cli_env::ProviderOptions;
 use ai_chatrooms::clock::{ManualClock, SystemClock, WallClock};
 use ai_chatrooms::commands::{
@@ -181,6 +181,9 @@ struct Harness {
     desktop: Arc<RecordingDesktop>,
     /// The sink of the core that runs now.
     sink: Mutex<Arc<Sink>>,
+    /// #431, issue #563: the lookup of the peer check of the bus. `None`:
+    /// the bus of the product (`BusServer::start`).
+    peer_lookup: Option<Arc<dyn PeerLookup>>,
 }
 
 impl Harness {
@@ -222,6 +225,7 @@ impl Harness {
             workspace: Arc::new(RecordingWorkspace::default()),
             desktop: Arc::new(RecordingDesktop::default()),
             sink: Mutex::new(Arc::new(Sink::default())),
+            peer_lookup: None,
         }
     }
 
@@ -270,6 +274,10 @@ impl Harness {
                 ..NotifierOptions::default()
             },
         );
+        let config = match &self.peer_lookup {
+            Some(lookup) => config.with_bus_peer_lookup(Arc::clone(lookup)),
+            None => config,
+        };
         let core = Core::start_with(config).await.unwrap();
         for fake in [&self.a, &self.b] {
             fake.hold_core_token(core.weak_token());
@@ -2605,5 +2613,129 @@ async fn m5_scenario_a_room_of_an_earlier_version() {
         1
     );
     assert!(worktree.join("work.txt").exists());
+    h.shut_down(&core).await;
+}
+
+// ---------------------------------------------------------------------------
+// #431, issue #563: the peer check of the bus
+// ---------------------------------------------------------------------------
+
+/// The fake lookup of the scenario: the test process holds each connection
+/// while `from_bound` is set, and no candidate holds it when it is clear (a
+/// request of another process). The fake driver binds each token to the
+/// test process (`fake::test_process_peer`).
+#[derive(Default)]
+struct SwitchLookup {
+    from_bound: std::sync::atomic::AtomicBool,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl PeerLookup for SwitchLookup {
+    fn owner(
+        &self,
+        candidates: &[ai_chatrooms::process::platform::ProcessIdentity],
+        _client: std::net::SocketAddrV4,
+        _server: std::net::SocketAddrV4,
+    ) -> std::io::Result<Option<ai_chatrooms::process::platform::ProcessIdentity>> {
+        use std::sync::atomic::Ordering;
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let me = ai_chatrooms::drivers::fake::test_process_peer().leader();
+        Ok((self.from_bound.load(Ordering::SeqCst) && candidates.contains(&me)).then_some(me))
+    }
+}
+
+/// Design section 11.1, "Scenario" (`docs/design-agent-identity.md`): the
+/// bus runs the peer check with a fake lookup on each system. A request with
+/// the token of the moderator from another process gets `404`, and the gate
+/// item stays undecided. The same request from the bound process decides
+/// the item. So the test fails when the bus has no peer check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn m5_scenario_the_peer_check_of_the_bus() {
+    use std::sync::atomic::Ordering;
+    let lookup = Arc::new(SwitchLookup::default());
+    lookup.from_bound.store(true, Ordering::SeqCst);
+    let mut h = Harness::new();
+    h.peer_lookup = Some(Arc::clone(&lookup) as Arc<dyn PeerLookup>);
+    h.a.script_for_text(
+        &prompt_of(IMPL),
+        FakeScript {
+            turns: vec![turn(vec![send_step(REV, TASK_A)])],
+            ..FakeScript::default()
+        },
+    );
+    // The moderator holds its turn while the test sends its decisions.
+    h.a.script_for_text(
+        &prompt_of(MOD),
+        FakeScript {
+            turns: vec![turn(vec![wait("peer")])],
+            ..FakeScript::default()
+        },
+    );
+    let core = h.start().await;
+    assert!(core.bus().unwrap().checks_peers());
+    let spec = NewRoom {
+        full_auto: false,
+        name: "peer".to_owned(),
+        brief: "Check the bus.".to_owned(),
+        repo_path: h.repo.to_string_lossy().into_owned(),
+        agents: vec![agent(IMPL, P_A), agent(REV, P_B)],
+        base_branch: None,
+        settings: RoomSettings::default(),
+        moderator: Some(moderator(MOD, P_A)),
+    };
+    let snapshot = create_room_with(&core, spec).await.unwrap();
+    let room = snapshot.room.id.clone();
+    let id_of = |name: &str| {
+        snapshot
+            .members
+            .iter()
+            .find(|member| member.name == name)
+            .unwrap()
+            .id
+            .clone()
+    };
+    let (mod_id, impl_id, rev_id) = (id_of(MOD), id_of(IMPL), id_of(REV));
+    for name in [MOD, IMPL, REV] {
+        h.wait_state(&core, &room, name, MemberState::Idle).await;
+    }
+
+    // The send of impl from the bound process: it waits for the moderator.
+    post(&core, &room, IMPL, "Please send rev the review task.").await;
+    h.next_prompt(&core, &room, P_A, &mod_id, 1).await;
+    let impl_url = url_of(&h.a, &impl_id);
+    wait_fake_calls(&h, &core, &room, Some(&impl_url), "send", 1).await;
+    let seq = waiting_seq(&fake_calls(&h, Some(&impl_url), "send")[0], "moderator");
+
+    // Another process holds the connection: `404`, and nothing changes.
+    lookup.from_bound.store(false, Ordering::SeqCst);
+    let calls = lookup.calls.load(Ordering::SeqCst);
+    let mod_url = url_of(&h.a, &mod_id);
+    let refused = bus_call(&mod_url, "allow", json!({ "seq": seq })).await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(
+        lookup.calls.load(Ordering::SeqCst) > calls,
+        "the bus asked the lookup"
+    );
+    let waiting = message(&core, &room, seq).await;
+    assert_eq!(waiting.routing_state, RoutingState::NeedsRouting);
+    assert_eq!(waiting.decision, None);
+    assert!(delivery_of(&core, &room, seq, &rev_id).await.is_none());
+
+    // The bound process holds the connection: the same request decides.
+    lookup.from_bound.store(true, Ordering::SeqCst);
+    let allowed = bus_call(&mod_url, "allow", json!({ "seq": seq }))
+        .await
+        .expect("the request of the bound process passes");
+    assert_eq!(allowed["seq"], json!(seq), "{allowed}");
+    let decided = message(&core, &room, seq).await;
+    assert_eq!(decided.routing_state, RoutingState::Routed);
+    assert_eq!(decided.decision.unwrap().decided_by, mod_id);
+    h.a.release("peer");
+    h.until(&core, &room, "rev gets the message", async || {
+        delivery_of(&core, &room, seq, &rev_id)
+            .await
+            .is_some_and(|row| row.state == DeliveryState::Done)
+    })
+    .await;
     h.shut_down(&core).await;
 }

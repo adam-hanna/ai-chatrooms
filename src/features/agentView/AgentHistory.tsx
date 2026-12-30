@@ -51,11 +51,17 @@ import type { RoomEventView } from "../../bindings/RoomEventView";
 import type { TranscriptTurn } from "../../bindings/TranscriptTurn";
 import { errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
+import { platform } from "../../core/platform";
 import { visibleText } from "../approvals/inputView";
 import { Markdown } from "../markdown/Markdown";
 import { clockTime, ERROR_TEXT_LIMIT, firstChars } from "../members/memberText";
 import type { Part } from "../timeline/describe";
-import { type AgentViewApi, createHistoryController } from "./controller";
+import {
+  type AgentViewApi,
+  createHistoryController,
+  DESKTOP_PAGING,
+  PHONE_PAGING,
+} from "./controller";
 import { headKey, isLargeWindow, rowKey, stepBefore, unitsOf, windowStart } from "./historyWindow";
 import { BlockToggle, RowItem, TextBlock, ThinkingText, WholeResults } from "./RowItem";
 import { type HistoryState, type LiveTail, markLook, markParts, placeMarks } from "./state";
@@ -182,7 +188,12 @@ export function AgentHistory(props: {
   api: AgentViewApi;
 }): JSX.Element {
   const { member, active } = props;
-  const [controller] = useState(() => createHistoryController(member.id, props.api));
+  // The phone form: pages of 5 turns, and no whole result by itself
+  // (docs/design-phone.md, section 6.5).
+  const phone = platform.form === "phone";
+  const [controller] = useState(() =>
+    createHistoryController(member.id, props.api, phone ? PHONE_PAGING : DESKTOP_PAGING),
+  );
   useEffect(() => controller.start(), [controller]);
   // A resync that the core could not send waits for the next event, and a
   // quiet agent sends none. So read again when the window comes to the front.
@@ -293,7 +304,7 @@ export function AgentHistory(props: {
   /** Reads the whole results near the visible area. */
   const readNear = () => {
     const element = box.current;
-    if (!active || element === null || element.clientHeight === 0) return;
+    if (phone || !active || element === null || element.clientHeight === 0) return;
     wholeRows.want(nearRests(element));
   };
   const fill = () => {

@@ -13,7 +13,7 @@
 //! has its own bind slot ([`BusPeer`]). The entry keeps an `Arc` of it, and
 //! the [`BusUrl`] of the token carries the same slot to the driver. A revoke
 //! drops the slot with the token, and a new token gets a new, empty slot.
-//! The bus does not check the slot yet (issue #563).
+//! The peer check of the bus (`server.rs`, issue #563) reads the slot.
 
 use std::collections::HashMap;
 use std::fmt;

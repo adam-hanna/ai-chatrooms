@@ -65,6 +65,12 @@
 // reads the events after the newest one that it read, in pages, so that no
 // event is lost; "Load older turns" reads the older pages again. The reads go
 // through the `EventGate`, as the read of the header.
+//
+// The phone form (docs/design-phone.md, section 6.5; phone issue 3.2): a page
+// has 5 turns, with a preview of 2 KiB for each tool result
+// (`PHONE_PAGING`). When the answer of a page is too large for the phone, the
+// bridge refuses it with `invalid`; the view then asks for fewer turns, down
+// to 1. The text and the thinking summary of an agent stay whole.
 
 import type { AgentHeader } from "../../bindings/AgentHeader";
 import type { MemberState } from "../../bindings/MemberState";
@@ -72,7 +78,8 @@ import type { MemberView } from "../../bindings/MemberView";
 import type { RoomEventView } from "../../bindings/RoomEventView";
 import type { TranscriptEvent } from "../../bindings/TranscriptEvent";
 import type { TranscriptTurn } from "../../bindings/TranscriptTurn";
-import { toCoreError } from "../../core/errors";
+import { errorText } from "../../core/coreText";
+import { CoreError, toCoreError } from "../../core/errors";
 import type { CoreEvent } from "../../core/events";
 import { EventGate } from "../../state/gate";
 import {
@@ -95,12 +102,19 @@ export type AgentViewApi = {
    */
   onCoreEvent(handler: (event: CoreEvent) => void): Promise<() => void>;
   getAgent(memberId: string): Promise<AgentHeader>;
+  /** `resultPreviewBytes`: the preview of a tool result; none gives the default of the core (16 KiB). */
   readTranscript(
     memberId: string,
     beforeTurnId: string | null,
     limit: number | null,
+    resultPreviewBytes?: number,
   ): Promise<TranscriptTurn[]>;
-  readTurn(memberId: string, turnId: string, afterIdx: number | null): Promise<TranscriptTurn>;
+  readTurn(
+    memberId: string,
+    turnId: string,
+    afterIdx: number | null,
+    resultPreviewBytes?: number,
+  ): Promise<TranscriptTurn>;
   /** #490: one whole row, for a row with `cutBytes` (`wholeRows.ts`). */
   readTurnRow(memberId: string, turnId: string, idx: number): Promise<TranscriptEvent>;
   /** #459, issue 5 (d): the room events of the room of the member (`read_room_events`). */
@@ -113,6 +127,39 @@ export type AgentViewApi = {
   /** #493: the core sends the part that the agent writes now, from its start, as an activity with `whole`. */
   sendOpenPart(memberId: string): Promise<void>;
 };
+
+/**
+ * The size of the pages of the history. `page`: the turns of the first page
+ * and of "Load older turns"; `follow`: the turns of a read of the newest
+ * page; `previewBytes`: the preview of a tool result (`undefined`: the
+ * default of the core); `shrink`: a page that the bridge refuses as too large
+ * is asked again with fewer turns.
+ */
+export type HistoryPaging = {
+  page: number;
+  follow: number;
+  previewBytes: number | undefined;
+  shrink: boolean;
+};
+
+/** The desktop: 50 turns, each tool result up to 16 KiB (docs/design-agent-view.md, section 4.2). */
+export const DESKTOP_PAGING: HistoryPaging = {
+  page: PAGE_LIMIT,
+  follow: FOLLOW_PAGE,
+  previewBytes: undefined,
+  shrink: false,
+};
+
+/** The phone: 5 turns, each tool result up to 2 KiB (docs/design-phone.md, section 6.5). */
+export const PHONE_PAGING: HistoryPaging = {
+  page: 5,
+  follow: 5,
+  previewBytes: 2048,
+  shrink: true,
+};
+
+/** The sentence after the error of the core when one turn is too large for the phone. */
+export const TOO_LARGE_AT_ONE = "Open this agent on the computer.";
 
 /** The most room events of one `read_room_events` call (`READ_ROOM_EVENTS_LIMIT` of the core). */
 export const EVENT_PAGE = 200;
@@ -148,12 +195,50 @@ function inTurn(member: MemberView | undefined): boolean {
   return member !== undefined && TURN_STATES.has(member.state);
 }
 
-export function createHistoryController(memberId: string, api: AgentViewApi): HistoryController {
+export function createHistoryController(
+  memberId: string,
+  api: AgentViewApi,
+  paging: HistoryPaging = DESKTOP_PAGING,
+): HistoryController {
   let state = initialHistoryState(memberId);
+  /**
+   * Reads a page of at most `limit` turns. With `paging.shrink`, an answer
+   * that is too large for the phone (`invalid`) asks again with half the
+   * turns, down to 1. Gives the page and the limit that it used.
+   */
+  async function readPage(
+    before: string | null,
+    limit: number,
+  ): Promise<{ page: TranscriptTurn[]; limit: number }> {
+    let ask = limit;
+    for (;;) {
+      try {
+        const page =
+          paging.previewBytes === undefined
+            ? await api.readTranscript(memberId, before, ask)
+            : await api.readTranscript(memberId, before, ask, paging.previewBytes);
+        return { page, limit: ask };
+      } catch (reason: unknown) {
+        const error = toCoreError(reason);
+        if (!paging.shrink || error.kind !== "invalid") throw reason;
+        // One turn is still too large for the phone: only the computer can show it.
+        if (ask <= 1) throw new CoreError(error.kind, `${errorText(error)} ${TOO_LARGE_AT_ONE}`);
+        ask = Math.max(1, Math.floor(ask / 2));
+      }
+    }
+  }
   const listeners = new Set<() => void>();
   const gate = new EventGate<CoreEvent>();
   /** The first page is in the state. */
   let loaded = false;
+  /**
+   * The read of the first page failed, and nobody asked again since. The loop
+   * then stops: it does not read the first page again by itself, on each
+   * form (review of PR #594). Before, a read that always failed started a new
+   * read at each answer, with no end. A refresh, "Read again" or an event
+   * asks again.
+   */
+  let firstFailed = false;
   /** `room://deleted` of the room: no more reads. */
   let deleted = false;
   /** The listeners of the current `start` exist, and it did not stop. */
@@ -218,9 +303,12 @@ export function createHistoryController(memberId: string, api: AgentViewApi): Hi
         if (wantHeader) {
           wantHeader = false;
           await readHeader();
-        } else if (wantNewest || !loaded) {
+        } else if (wantNewest || (!loaded && !firstFailed)) {
           wantNewest = false;
           await readNewest();
+        } else if (!loaded) {
+          // The first page failed: the other reads wait for the next ask.
+          break;
         } else if (wantMarks || (wantOlderMarks && wantTurns.size === 0)) {
           // A read after the newest event also runs the older loop (review
           // of PR #475, P2-2): a resync and "Load older turns" together read
@@ -307,10 +395,11 @@ export function createHistoryController(memberId: string, api: AgentViewApi): Hi
   }
 
   async function readNewest(): Promise<void> {
+    firstFailed = false;
     try {
       if (!loaded) {
         const seq = state.activitySeq;
-        const page = await api.readTranscript(memberId, null, PAGE_LIMIT);
+        const { page, limit } = await readPage(null, paging.page);
         if (isEnded()) return;
         loaded = true;
         // A turn read that waits now has its rows in the page.
@@ -318,26 +407,25 @@ export function createHistoryController(memberId: string, api: AgentViewApi): Hi
         dispatch({
           type: "page",
           turns: page,
-          fromStart: page.length < PAGE_LIMIT,
+          fromStart: page.length < limit,
           replace: true,
           seq,
         });
       } else {
         let seq = state.activitySeq;
-        let page = await api.readTranscript(memberId, null, FOLLOW_PAGE);
+        let { page, limit } = await readPage(null, paging.follow);
         if (isEnded()) return;
-        let limit = FOLLOW_PAGE;
-        if (!joins(state.turns, page, limit)) {
+        // On the phone the follow page is the whole page: a second read gives the same turns.
+        if (!joins(state.turns, page, limit) && paging.follow !== paging.page) {
           seq = state.activitySeq;
-          page = await api.readTranscript(memberId, null, PAGE_LIMIT);
+          ({ page, limit } = await readPage(null, paging.page));
           if (isEnded()) return;
-          limit = PAGE_LIMIT;
         }
         const replace = !joins(state.turns, page, limit);
         dispatch({
           type: "page",
           turns: page,
-          fromStart: replace ? page.length < PAGE_LIMIT : state.fromStart,
+          fromStart: replace ? page.length < limit : state.fromStart,
           replace,
           seq,
         });
@@ -349,6 +437,7 @@ export function createHistoryController(memberId: string, api: AgentViewApi): Hi
       }
       if (wantOpenPart && !isEnded()) askOpenPart();
     } catch (reason: unknown) {
+      if (!loaded) firstFailed = true;
       fail(reason);
     }
   }
@@ -369,7 +458,10 @@ export function createHistoryController(memberId: string, api: AgentViewApi): Hi
     }
     try {
       const seq = state.activitySeq;
-      const rows = await api.readTurn(memberId, turnId, lastIdx(turn));
+      const rows =
+        paging.previewBytes === undefined
+          ? await api.readTurn(memberId, turnId, lastIdx(turn))
+          : await api.readTurn(memberId, turnId, lastIdx(turn), paging.previewBytes);
       if (isEnded()) return;
       dispatch({ type: "turn", turn: rows, seq });
       // `member://changed`: the turn ended, and the member can be in the
@@ -512,12 +604,12 @@ export function createHistoryController(memberId: string, api: AgentViewApi): Hi
       const first = state.turns[0];
       if (first === undefined || state.fromStart || deleted) return;
       try {
-        const page = await api.readTranscript(memberId, first.id, PAGE_LIMIT);
+        const { page, limit } = await readPage(first.id, paging.page);
         dispatch({
           type: "older",
           turns: page,
           before: first.id,
-          fromStart: page.length < PAGE_LIMIT,
+          fromStart: page.length < limit,
         });
         // The marks of the older turns.
         wantOlderMarks = true;

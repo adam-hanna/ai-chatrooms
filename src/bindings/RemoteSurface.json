@@ -78,6 +78,7 @@
     {"name":"start_fresh","phone":true,"change":true,"confirm":"never"},
     {"name":"start_update","phone":false,"change":true,"confirm":"never"},
     {"name":"stop_turn","phone":true,"change":true,"confirm":"never"},
+    {"name":"third_party_notices","phone":false,"change":false,"confirm":"never"},
     {"name":"update_room","phone":true,"change":true,"confirm":"never"},
     {"name":"worktree_status","phone":true,"change":false,"confirm":"never"}
   ]

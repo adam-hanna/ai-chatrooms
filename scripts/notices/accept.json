@@ -1,0 +1,9 @@
+{
+  "about": [
+    "The texts in the subfolders of a package whose licence the script does not find by itself (scripts/third-party-notices.mjs, #605).",
+    "The script fails on a text in a subfolder when it does not know its licence, or when the text is longer than the known texts of its licences. A person then reads the text and adds an entry here.",
+    "Each entry names the kind (crate or npm), the name, the version and the path of the text in the package, the licence that the review found in the text (an SPDX expression), and the reason. The script checks that licence against the allow list. A new version of the package needs a new review of its entry.",
+    "Add or change an entry only with a review."
+  ],
+  "texts": []
+}

@@ -30,6 +30,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { platform } from "../../core/platform";
 import { visibleText } from "../approvals/inputView";
 import { Markdown } from "../markdown/Markdown";
 import {
@@ -202,14 +203,44 @@ function FieldItem(props: { field: Field }): JSX.Element {
   );
 }
 
-/** The words about the part of a result that the view reads by itself. */
+/**
+ * The size of a whole result for the button "Show all" of the phone, for
+ * example "180 KB" (docs/design-phone.md, section 6.5). 1 KB is 1024 bytes.
+ */
+export function wholeSizeText(bytes: number): string {
+  if (bytes < 1024) return `${bytes} bytes`;
+  return `${Math.round(bytes / 1024).toLocaleString("en-US")} KB`;
+}
+
+/** The bytes of a text in UTF-8. */
+function utf8Bytes(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+/**
+ * The words about the part of a result that the view reads by itself. The
+ * phone form reads it only at a tap: "Show all (180 KB)" with the size of the
+ * whole result (docs/design-phone.md, section 6.5).
+ */
 function RestNote(props: {
   rest: Rest;
   whole: WholeResult | undefined;
   onRetry: () => void;
+  /** The phone form: the bytes of the whole result, and the read at a tap. */
+  phone: { wholeBytes: number; onShow: () => void } | null;
 }): JSX.Element {
-  const { whole } = props;
+  const { whole, phone } = props;
   const size = `${props.rest.bytes.toLocaleString("en-US")} bytes`;
+  if (phone !== null && whole === undefined) {
+    return (
+      <p className="agent-rest muted">
+        This result has {size} more.{" "}
+        <button type="button" className="agent-show-all" onClick={phone.onShow}>
+          Show all ({wholeSizeText(phone.wholeBytes)})
+        </button>
+      </p>
+    );
+  }
   if (whole?.state !== "failed") {
     return <p className="agent-rest muted">Loading the rest of this result: {size}.</p>;
   }
@@ -276,6 +307,14 @@ function ResultBlock(props: { result: ToolResult; turnId: string }): JSX.Element
           rest={rest}
           whole={whole}
           onRetry={() => rows?.retry({ turnId, idx: rest.idx })}
+          phone={
+            platform.form === "phone"
+              ? {
+                  wholeBytes: utf8Bytes(props.result.output.text) + rest.bytes,
+                  onShow: () => rows?.request({ turnId, idx: rest.idx }),
+                }
+              : null
+          }
         />
       )}
     </div>
