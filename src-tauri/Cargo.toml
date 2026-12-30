@@ -6,6 +6,14 @@ edition = "2024"
 license = "MIT"
 publish = false
 
+# The workspace (docs/design-phone.md, section 4.1). Its root is this folder,
+# so the build folder stays `src-tauri/target` and each path of the release
+# workflow stays. Cargo builds and tests only this package by default; the
+# pnpm scripts give `--workspace` (or `--all` to cargo fmt). The phone app
+# (`mobile/src-tauri`) is not a member: it has its own targets and lock file.
+[workspace]
+members = ["remote"]
+
 [lib]
 # Integration tests use the library. `main.rs` only calls `ai_chatrooms::run`.
 name = "ai_chatrooms"
@@ -145,6 +153,8 @@ ai-chatrooms = { path = ".", features = ["no-login-shell", "test-support"] }
 # docs/design-updater.md, section 12.2). Each test makes a new key pair in
 # memory; no key is in the repository.
 minisign = { version = "0.11.0", default-features = false }
+# The key store in memory of the shared crate, for the tests of remote access.
+aichatrooms-remote = { path = "remote", features = ["test-support"] }
 proptest = "1.12.0"
 # The source rules of tests/architecture.rs.
 regex = "1.13.2"

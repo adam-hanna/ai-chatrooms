@@ -22,6 +22,7 @@ name = "ai-chatrooms"
 version = "0.1.0"
 dependencies = [
  "ai-chatrooms",
+ "aichatrooms-remote",
  "async-trait",
  "axum",
  "futures",
@@ -55,6 +56,20 @@ dependencies = [
  "ts-rs",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "aichatrooms-remote"
+version = "0.1.0"
+dependencies = [
+ "aichatrooms-remote",
+ "getrandom 0.4.3",
+ "hkdf",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "ts-rs",
 ]
 
 [[package]]

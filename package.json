@@ -8,14 +8,16 @@
   },
   "scripts": {
     "dev": "vite",
+    "dev:phone": "vite --mode phone-browser",
     "build": "pnpm typecheck && vite build && node scripts/check-parse-worker.mjs",
+    "build:phone": "pnpm typecheck && vite build --mode phone && node scripts/check-parse-worker.mjs mobile/dist",
     "typecheck": "tsc -b",
     "lint": "biome check .",
     "format": "biome check --write .",
     "test": "vitest run",
-    "fmt:rust": "cargo fmt --manifest-path src-tauri/Cargo.toml",
-    "fmt:rust:check": "cargo fmt --manifest-path src-tauri/Cargo.toml --check",
-    "lint:rust": "cargo clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
+    "fmt:rust": "cargo fmt --manifest-path src-tauri/Cargo.toml --all",
+    "fmt:rust:check": "cargo fmt --manifest-path src-tauri/Cargo.toml --all --check",
+    "lint:rust": "cargo clippy --locked --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings",
     "test:rust": "node scripts/test-rust.mjs",
     "tauri": "tauri",
     "dev:app": "node scripts/tauri-dev.mjs",
@@ -25,6 +27,7 @@
     "check": "node scripts/check.mjs",
     "check:ci": "node scripts/check.mjs --ci",
     "bundle": "tauri build --debug --bundles app -- --locked",
+    "remote:snapshot": "node scripts/remote-snapshot.mjs",
     "release:mac": "CI=true tauri build --bundles app,dmg --target aarch64-apple-darwin -- --locked",
     "release:smoke": "node scripts/release-smoke.mjs",
     "release:windows": "tauri build --bundles nsis --target x86_64-pc-windows-msvc -- --locked",
@@ -32,7 +35,7 @@
     "release:linux": "node scripts/release-linux.mjs",
     "release:smoke:linux": "node scripts/release-smoke-linux.mjs",
     "release:smoke:linux:containers": "node scripts/release-smoke-linux-containers.mjs",
-    "build:rust": "cargo build --locked --manifest-path src-tauri/Cargo.toml"
+    "build:rust": "cargo build --locked --manifest-path src-tauri/Cargo.toml --workspace"
   },
   "dependencies": {
     "@tauri-apps/api": "2.13.0",

@@ -1,6 +1,9 @@
 // Checks of the TypeScript bindings that need no Rust build. They read the Rust
-// sources as text. CI also writes the bindings again and compares them
-// (`pnpm check:ci`).
+// sources of both crates of the workspace as text: the core (`src-tauri/src/`)
+// and the shared crate of remote access (`src-tauri/remote/src/`,
+// docs/design-phone.md, section 4.1). Both write into src/bindings/, so a
+// type name is unique over both. CI also writes the bindings again and
+// compares them (`pnpm check:ci`).
 //
 // The tests find a type with a binding in this form:
 //
@@ -14,11 +17,14 @@
 
 import { expect, test } from "vitest";
 
-const rawRustSources = import.meta.glob<string>("../../src-tauri/src/**/*.rs", {
-  query: "?raw",
-  import: "default",
-  eager: true,
-});
+const rawRustSources = import.meta.glob<string>(
+  ["../../src-tauri/src/**/*.rs", "../../src-tauri/remote/src/**/*.rs"],
+  {
+    query: "?raw",
+    import: "default",
+    eager: true,
+  },
+);
 // Remove each line comment, so that an example in a doc comment is not read as code.
 const rustSources = Object.fromEntries(
   Object.entries(rawRustSources).map(([file, source]) => [
@@ -82,6 +88,11 @@ test("the Rust sources have types with TypeScript bindings", () => {
   expect(tsItems().length).toBeGreaterThan(0);
 });
 
+test("both crates of the workspace have types with TypeScript bindings", () => {
+  const files = new Set(tsItems().map((item) => item.file.split("/src/")[0]));
+  expect([...files].sort()).toEqual(["../../src-tauri", "../../src-tauri/remote"]);
+});
+
 test("the derive count finds each form of a ts_rs::TS derive", () => {
   const derives = [
     "#[cfg_attr(test, derive(ts_rs::TS), ts(export))]",
@@ -123,7 +134,7 @@ test("each TypeScript type has ts(export) and no export_to", () => {
   }
 });
 
-test("each exported type name is unique in the crate", () => {
+test("each exported type name is unique over both crates", () => {
   // Two types with one name write one file, and the last writer wins.
   const names = tsItems().map((item) => item.name);
   const duplicates = names.filter((name, index) => names.indexOf(name) !== index);

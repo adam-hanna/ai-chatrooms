@@ -5,7 +5,10 @@
 //!
 //! 1. The caller is the active moderator (`NotModerator`), and its session
 //!    was not replaced (`SessionReplaced`). The bus made the same checks
-//!    first; the state can change between the two reads.
+//!    first; the state can change between the two reads. Then, for
+//!    `compact` and `restart`: the hold on new work of the updater is off
+//!    (`AppUpdating`, `docs/design-updater.md`, section 7.1). `stop_turn`
+//!    stops work, so the hold permits it.
 //! 2. The room is not `closed` (`InvalidRoomState`). A paused room is no
 //!    reason to refuse: a request waits for `idle`, and a stop asks only.
 //! 3. The name is an active agent of the room (`compact_target`,
@@ -70,6 +73,9 @@ impl Hub {
         if self.session_replaced(&caller.id).await? {
             tracing::debug!(member = %caller.id, "the hub refused a control tool of a session that was replaced");
             return Err(HubError::SessionReplaced);
+        }
+        if matches!(kind, ControlKind::Compact | ControlKind::Restart) {
+            self.refuse_during_hold("moderator_control")?;
         }
         // Step 2.
         if room.state == RoomState::Closed {
