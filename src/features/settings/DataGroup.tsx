@@ -1,7 +1,10 @@
 // The settings group "Data" (PRD 11.8, 12; docs/design-m4.md, sections 8, 9
 // and 14.3; decision 5): the database path and size, the log folder, "Show
-// in Finder" for each, and Export room with the warning of section 8.2. The
-// core opens the save panel: the group sends no path.
+// in file manager" for each, and Export room with the warning of section 8.2.
+// The core opens the save panel: the group sends no path. #541: the label of
+// the reveal is the same on each system (Finder, Explorer, the file manager
+// of Linux), because the core opens the file manager of each system
+// (`reveal_item_in_dir`) and the UI does not know the system.
 
 import { type JSX, useId, useState } from "react";
 import type { DataInfo } from "../../bindings/DataInfo";
@@ -44,7 +47,7 @@ export function sizeText(bytes: number): string {
   return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
 }
 
-/** The text of a failed "Show in Finder". `not_found` is a plain fact, not an error. */
+/** The text of a failed "Show in file manager". `not_found` is a plain fact, not an error. */
 function revealErrorText(which: Which, error: CoreError): string {
   if (error.kind === "not_found") {
     return which === "logs"
@@ -104,11 +107,11 @@ export function DataGroup(props: DataGroupProps): JSX.Element {
     return (
       <button
         type="button"
-        aria-label={`Show the ${what} in Finder`}
+        aria-label={`Show the ${what} in the file manager`}
         aria-disabled={revealing !== null}
         onClick={() => void reveal(which)}
       >
-        {revealing === which ? "Opening…" : "Show in Finder"}
+        {revealing === which ? "Opening…" : "Show in file manager"}
       </button>
     );
   }
