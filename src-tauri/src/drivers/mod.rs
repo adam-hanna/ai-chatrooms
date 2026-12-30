@@ -78,7 +78,9 @@ use crate::model::{
     ProjectFile, ProviderId, Route, SessionId, TurnId, UnixMillis,
 };
 pub use crate::model::{CompactionCause, CredentialState, RepoTrust, StopReason};
-use crate::process::{IdentityCheck, ProcessError, ProcessIdentity, ProcessSpawner, platform};
+use crate::process::{
+    IdentityCheck, ProcessError, ProcessFacts, ProcessIdentity, ProcessSpawner, platform,
+};
 
 pub mod claude;
 pub mod codex;
@@ -669,9 +671,11 @@ pub struct BusUrl {
 }
 
 impl BusUrl {
-    /// Wraps a URL, with a new slot. Only the bus makes one with a shared
-    /// slot ([`BusUrl::with_peer`], from `TokenTable::issue`). Tests make one
-    /// with a slot that nobody reads.
+    /// Wraps a URL, with a new slot that the bus never sees. Tests only: in
+    /// the product, `TokenTable::issue` is the only maker of a `BusUrl`
+    /// ([`BusUrl::with_peer`]), so each slot that a driver binds is the slot
+    /// of a token.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn new(url: String) -> Self {
         Self::with_peer(url, Arc::new(BusPeer::default()))
     }
@@ -732,6 +736,51 @@ struct LearnState {
     sealed: bool,
 }
 
+impl LearnState {
+    /// The process that passes now.
+    fn peer_state(&self, leader: ProcessIdentity) -> PeerState {
+        match (self.learned, self.sealed) {
+            (Some(learned), _) => PeerState::Bound(learned),
+            (None, true) => PeerState::Bound(leader),
+            (None, false) => PeerState::Learning,
+        }
+    }
+
+    /// The processes that can pass now, from the snapshot `all`.
+    fn candidates(&self, leader: ProcessIdentity, all: &[ProcessFacts]) -> Vec<ProcessIdentity> {
+        match self.peer_state(leader) {
+            PeerState::Bound(identity) => vec![identity],
+            PeerState::Learning => {
+                if !all.iter().any(|facts| facts.identity() == leader) {
+                    return Vec::new();
+                }
+                let children = all
+                    .iter()
+                    .filter(|facts| platform::is_child_of(facts, &leader))
+                    .map(ProcessFacts::identity);
+                std::iter::once(leader).chain(children).collect()
+            }
+        }
+    }
+
+    /// The whole learn step: the read of the state, the check of `owner` and
+    /// the write. The caller holds the one guard of the state for this call.
+    fn learn(
+        &mut self,
+        leader: ProcessIdentity,
+        owner: ProcessIdentity,
+        all: &[ProcessFacts],
+    ) -> bool {
+        if !self.candidates(leader, all).contains(&owner) {
+            return false;
+        }
+        if self.learned.is_none() && !self.sealed {
+            self.learned = Some(owner);
+        }
+        true
+    }
+}
+
 /// New (#431): the record of one started CLI process
 /// (`docs/design-agent-identity.md`, section 7.2). It identifies a process by
 /// its pid and its start time only, never by the path or the image of its
@@ -783,12 +832,7 @@ impl PeerProcess {
 
     /// The process that passes now.
     pub fn state(&self) -> PeerState {
-        let state = self.lock();
-        match (state.learned, state.sealed) {
-            (Some(learned), _) => PeerState::Bound(learned),
-            (None, true) => PeerState::Bound(self.leader),
-            (None, false) => PeerState::Learning,
-        }
+        self.lock().peer_state(self.leader)
     }
 
     /// `true` after [`PeerProcess::seal`].
@@ -796,24 +840,26 @@ impl PeerProcess {
         self.lock().sealed
     }
 
-    /// The learn step for the owner of one connection. Give only an owner
-    /// that is the leader or a direct child of the leader
-    /// (`platform::is_child_of`); the bus checks that before the call. In one
-    /// step under the lock: while nothing is learned and the state is not
+    /// The processes that can pass now, from one read of the process table
+    /// (`platform::all_processes`): the bound identity (section 7.1, "The
+    /// bound process"), or, while the state is [`PeerState::Learning`], the
+    /// leader and each direct child of the leader (`platform::is_child_of`).
+    /// While learning, empty when `all` does not hold the leader with its
+    /// start time. The bus gives this list to the lookup of the owner.
+    pub fn candidates(&self, all: &[ProcessFacts]) -> Vec<ProcessIdentity> {
+        self.lock().candidates(self.leader, all)
+    }
+
+    /// The learn step for the owner of one connection, in one step under the
+    /// lock (`docs/design-agent-identity.md`, section 7.2). An `owner` that
+    /// [`PeerProcess::candidates`] of `all` does not hold gives `false` and
+    /// sets nothing. Else, while nothing is learned and the state is not
     /// sealed, `owner` becomes the learned identity. Returns `true` when
     /// `owner` is the bound process after that step. Thus of two owners that
     /// learn at the same time, exactly one gets `true`. After the seal this
     /// sets nothing.
-    pub fn learn(&self, owner: ProcessIdentity) -> bool {
-        let mut state = self.lock();
-        match (state.learned, state.sealed) {
-            (Some(learned), _) => learned == owner,
-            (None, true) => owner == self.leader,
-            (None, false) => {
-                state.learned = Some(owner);
-                true
-            }
-        }
+    pub fn learn(&self, owner: ProcessIdentity, all: &[ProcessFacts]) -> bool {
+        self.lock().learn(self.leader, owner, all)
     }
 
     /// Ends the learn step. The driver calls it when the start check passed.
@@ -886,7 +932,9 @@ impl BusPeer {
     /// Waits at most `limit` (tokio time) for a bind. The bus calls it.
     /// `None` when no bind came in that time.
     pub async fn wait_bound(&self, limit: Duration) -> Option<Arc<PeerProcess>> {
-        let deadline = tokio::time::Instant::now() + limit;
+        // A limit too large for the clock waits with no deadline, as
+        // `tokio::time::timeout` does.
+        let deadline = tokio::time::Instant::now().checked_add(limit);
         loop {
             let notified = self.bound.notified();
             tokio::pin!(notified);
@@ -896,8 +944,13 @@ impl BusPeer {
             if let Some(process) = self.bound() {
                 return Some(process);
             }
-            if tokio::time::timeout_at(deadline, notified).await.is_err() {
-                return self.bound();
+            match deadline {
+                Some(deadline) => {
+                    if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                        return self.bound();
+                    }
+                }
+                None => notified.await,
             }
         }
     }
@@ -1013,11 +1066,43 @@ mod tests {
         PeerProcess::new(leader)
     }
 
+    /// A synthetic identity: the start time grows with the pid, so a higher
+    /// pid started later.
     fn identity(pid: u32) -> ProcessIdentity {
         ProcessIdentity {
             pid,
             started_at_us: 1_000 + i64::from(pid),
         }
+    }
+
+    fn facts(pid: u32, ppid: u32) -> ProcessFacts {
+        ProcessFacts {
+            pid,
+            ppid,
+            pgid: pid,
+            started_at_us: identity(pid).started_at_us,
+        }
+    }
+
+    /// The leader of the learn tests.
+    const LEADER: u32 = 10;
+    /// Direct children of the leader.
+    const CHILDREN: [u32; 8] = [11, 12, 13, 14, 15, 16, 17, 18];
+    /// A process with another parent.
+    const UNRELATED: u32 = 500;
+    /// A child of the first child.
+    const GRANDCHILD: u32 = 600;
+    /// The parent pid is the leader, but it started before the leader.
+    const OLDER_CHILD: u32 = 9;
+
+    /// A synthetic snapshot of the process table for the learn tests.
+    fn table() -> Vec<ProcessFacts> {
+        let mut all = vec![facts(1, 0), facts(LEADER, 1)];
+        all.extend(CHILDREN.iter().map(|pid| facts(*pid, LEADER)));
+        all.push(facts(UNRELATED, 1));
+        all.push(facts(GRANDCHILD, CHILDREN[0]));
+        all.push(facts(OLDER_CHILD, LEADER));
+        all
     }
 
     #[test]
@@ -1075,60 +1160,164 @@ mod tests {
         slot.mark_refused();
         assert!(slot.bind(live()).is_err());
         assert!(slot.refused());
+        // A bind of the process that the slot holds already is no new bind:
+        // the mark stays.
+        let fresh = BusPeer::default();
+        let process = live();
+        fresh.bind(Arc::clone(&process)).unwrap();
+        fresh.mark_refused();
+        fresh.bind(Arc::clone(&process)).unwrap();
+        assert!(fresh.refused(), "a bind of the same Arc keeps the mark");
+        assert!(Arc::ptr_eq(&fresh.bound().unwrap(), &process));
+    }
+
+    #[test]
+    fn the_candidates_are_the_leader_and_its_direct_children_until_the_bind() {
+        let all = table();
+        let process = PeerProcess::new(identity(LEADER));
+        let mut expected = vec![identity(LEADER)];
+        expected.extend(CHILDREN.iter().map(|pid| identity(*pid)));
+        assert_eq!(process.candidates(&all), expected);
+        // No leader in the snapshot, or the leader with another start time.
+        let no_leader: Vec<ProcessFacts> = all
+            .iter()
+            .copied()
+            .filter(|facts| facts.pid != LEADER)
+            .collect();
+        assert!(process.candidates(&no_leader).is_empty());
+        let reused: Vec<ProcessFacts> = all
+            .iter()
+            .map(|facts| ProcessFacts {
+                started_at_us: if facts.pid == LEADER {
+                    facts.started_at_us - 1
+                } else {
+                    facts.started_at_us
+                },
+                ..*facts
+            })
+            .collect();
+        assert!(process.candidates(&reused).is_empty());
+        // After the learn: the learned identity only.
+        assert!(process.learn(identity(CHILDREN[2]), &all));
+        assert_eq!(process.candidates(&all), vec![identity(CHILDREN[2])]);
+        // After a seal with nothing learned: the leader only.
+        let sealed = PeerProcess::new(identity(LEADER));
+        sealed.seal();
+        assert_eq!(sealed.candidates(&all), vec![identity(LEADER)]);
+    }
+
+    #[test]
+    fn the_learn_step_takes_the_leader_or_a_direct_child() {
+        let all = table();
+        let process = PeerProcess::new(identity(LEADER));
+        assert!(process.learn(identity(LEADER), &all), "the leader passes");
+        assert_eq!(process.state(), PeerState::Bound(identity(LEADER)));
+        let process = PeerProcess::new(identity(LEADER));
+        assert!(process.learn(identity(CHILDREN[0]), &all), "a child passes");
+        assert_eq!(process.state(), PeerState::Bound(identity(CHILDREN[0])));
+    }
+
+    /// Design section 7.2, O3, and test 4 of `docs/drivers.md`, "The npm
+    /// launcher of Codex and O3": only the leader and its direct children
+    /// can be learned.
+    #[test]
+    fn the_learn_step_refuses_each_other_owner_and_sets_nothing() {
+        let all = table();
+        let process = PeerProcess::new(identity(LEADER));
+        let not_in_the_table = identity(700);
+        let wrong_start = ProcessIdentity {
+            started_at_us: identity(CHILDREN[1]).started_at_us + 1,
+            ..identity(CHILDREN[1])
+        };
+        for owner in [
+            identity(UNRELATED),
+            identity(GRANDCHILD),
+            identity(OLDER_CHILD),
+            not_in_the_table,
+            wrong_start,
+        ] {
+            assert!(!process.learn(owner, &all), "{owner:?}");
+            assert_eq!(process.state(), PeerState::Learning, "{owner:?}");
+        }
+        // With no leader in the snapshot, no owner passes, also the leader.
+        let no_leader: Vec<ProcessFacts> = all
+            .iter()
+            .copied()
+            .filter(|facts| facts.pid != LEADER)
+            .collect();
+        for owner in [identity(LEADER), identity(CHILDREN[0])] {
+            assert!(!process.learn(owner, &no_leader), "{owner:?}");
+            assert_eq!(process.state(), PeerState::Learning);
+        }
+        // The state can still learn after the refusals.
+        assert!(process.learn(identity(CHILDREN[0]), &all));
     }
 
     #[test]
     fn the_learn_step_takes_one_identity_and_the_seal_ends_it() {
-        let leader = identity(10);
-        let (child, other) = (identity(11), identity(12));
+        let all = table();
+        let leader = identity(LEADER);
+        let (child, other) = (identity(CHILDREN[0]), identity(CHILDREN[1]));
         let process = PeerProcess::new(leader);
         assert_eq!(process.state(), PeerState::Learning);
         assert!(!process.is_sealed());
-        assert!(process.learn(child), "the first owner is learned");
+        assert!(process.learn(child, &all), "the first owner is learned");
         assert_eq!(process.state(), PeerState::Bound(child));
-        assert!(process.learn(child), "the learned identity passes again");
-        assert!(!process.learn(other), "a second owner does not pass");
         assert!(
-            !process.learn(leader),
+            process.learn(child, &all),
+            "the learned identity passes again"
+        );
+        assert!(!process.learn(other, &all), "a second owner does not pass");
+        assert!(
+            !process.learn(leader, &all),
             "after the learn, the leader does not pass"
         );
         process.seal();
         assert!(process.is_sealed());
         assert_eq!(process.state(), PeerState::Bound(child));
-        assert!(process.learn(child));
-        assert!(!process.learn(other));
+        assert!(process.learn(child, &all));
+        assert!(!process.learn(other, &all));
     }
 
     #[test]
     fn a_learn_after_the_seal_sets_nothing() {
-        let leader = identity(20);
+        let all = table();
+        let leader = identity(LEADER);
+        let child = identity(CHILDREN[0]);
         let process = PeerProcess::new(leader);
         process.seal();
         process.seal();
         assert_eq!(process.state(), PeerState::Bound(leader));
-        assert!(!process.learn(identity(21)), "a child after the seal");
+        assert!(!process.learn(child, &all), "a child after the seal");
         assert_eq!(process.state(), PeerState::Bound(leader));
-        assert!(process.learn(leader), "the leader passes after the seal");
+        assert!(
+            process.learn(leader, &all),
+            "the leader passes after the seal"
+        );
         // The learn of the leader set nothing: a child still does not pass.
-        assert!(!process.learn(identity(21)));
+        assert!(!process.learn(child, &all));
         assert_eq!(process.state(), PeerState::Bound(leader));
     }
 
-    /// Two learns of different owners at the same time from two threads:
-    /// exactly one passes, and a learn after the seal sets nothing.
+    /// Learns of 8 different owners at the same time from 8 threads: exactly
+    /// one passes, and a learn after the seal sets nothing. This is a smoke
+    /// test of "one state behind one lock", not a proof: the proof is that
+    /// `LearnState::learn` reads and writes under the one guard of `learn`.
     #[test]
-    fn two_learns_at_the_same_time_give_exactly_one_pass() {
-        for round in 0..500_u32 {
-            let process = PeerProcess::new(identity(1));
-            let barrier = Arc::new(std::sync::Barrier::new(2));
-            let threads: Vec<_> = [identity(2), identity(3)]
-                .into_iter()
-                .map(|owner| {
-                    let process = Arc::clone(&process);
-                    let barrier = Arc::clone(&barrier);
+    fn learns_at_the_same_time_give_exactly_one_pass() {
+        let all = Arc::new(table());
+        for round in 0..3_000_u32 {
+            let process = PeerProcess::new(identity(LEADER));
+            let barrier = Arc::new(std::sync::Barrier::new(CHILDREN.len()));
+            let threads: Vec<_> = CHILDREN
+                .iter()
+                .map(|pid| {
+                    let owner = identity(*pid);
+                    let (process, barrier, all) =
+                        (Arc::clone(&process), Arc::clone(&barrier), Arc::clone(&all));
                     std::thread::spawn(move || {
                         barrier.wait();
-                        (owner, process.learn(owner))
+                        (owner, process.learn(owner, &all))
                     })
                 })
                 .collect();
@@ -1142,25 +1331,27 @@ mod tests {
             assert_eq!(passed.len(), 1, "round {round}: {results:?}");
             assert_eq!(process.state(), PeerState::Bound(passed[0]));
             process.seal();
-            assert!(!process.learn(identity(4)));
+            assert!(!process.learn(identity(LEADER), &all));
             assert_eq!(process.state(), PeerState::Bound(passed[0]));
         }
         // The same race with the seal: a learn that loses to the seal sets
         // nothing, and one that wins is the bound process.
         for round in 0..500_u32 {
-            let process = PeerProcess::new(identity(1));
+            let process = PeerProcess::new(identity(LEADER));
             let barrier = Arc::new(std::sync::Barrier::new(2));
+            let child = identity(CHILDREN[0]);
             let learner = {
-                let (process, barrier) = (Arc::clone(&process), Arc::clone(&barrier));
+                let (process, barrier, all) =
+                    (Arc::clone(&process), Arc::clone(&barrier), Arc::clone(&all));
                 std::thread::spawn(move || {
                     barrier.wait();
-                    process.learn(identity(2))
+                    process.learn(child, &all)
                 })
             };
             barrier.wait();
             process.seal();
             let passed = learner.join().unwrap();
-            let expected = if passed { identity(2) } else { identity(1) };
+            let expected = if passed { child } else { identity(LEADER) };
             assert_eq!(process.state(), PeerState::Bound(expected), "round {round}");
         }
     }
@@ -1197,6 +1388,23 @@ mod tests {
         // A mark is no bind.
         slot.mark_refused();
         assert!(slot.wait_bound(Duration::from_millis(10)).await.is_none());
+    }
+
+    /// A limit too large for the clock does not panic: the wait has no
+    /// deadline and ends at the bind.
+    #[tokio::test(start_paused = true)]
+    async fn wait_bound_with_the_largest_limit_waits_for_the_bind() {
+        let slot = Arc::new(BusPeer::default());
+        let waiter = tokio::spawn({
+            let slot = Arc::clone(&slot);
+            async move { slot.wait_bound(Duration::MAX).await }
+        });
+        tokio::time::sleep(Duration::from_secs(3_600)).await;
+        assert!(!waiter.is_finished());
+        let process = live();
+        slot.bind(Arc::clone(&process)).unwrap();
+        assert!(Arc::ptr_eq(&waiter.await.unwrap().unwrap(), &process));
+        assert!(slot.wait_bound(Duration::MAX).await.is_some());
     }
 
     /// Compiles only when the two traits are object safe and the futures are
