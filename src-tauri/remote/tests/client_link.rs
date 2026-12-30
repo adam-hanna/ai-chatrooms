@@ -1205,7 +1205,11 @@ async fn an_open_change_is_out_again_before_the_app_hears_the_welcome() {
     // wire again first. Else a read of the UI can come before the change.
     let mut rig = rig(None, vec![Plan::Accept]);
     let mut session = rig.connect("boot-1").await;
-    let request = change_request();
+    // The frame is larger than the buffer of the test pipe (1 MiB), so its
+    // write ends only when the computer reads it. The app must not hear the
+    // Welcome before that.
+    let args = json!({ "text": "a".repeat(2 << 20) });
+    let request = CallRequest::new(phone_command(Effect::Change, &[], &args), args).unwrap();
     let change = rig.spawn_call(request);
     let (first, _stream) = session.next_call().await;
     session.computer.lose();
@@ -1218,12 +1222,17 @@ async fn an_open_change_is_out_again_before_the_app_hears_the_welcome() {
     rig.clock.advance(wire::RETRY_FIRST);
     let mut computer = rig.accepted.next().await;
     let (_control, _events) = computer.welcome("boot-1").await;
-    rig.welcome_event().await;
+    turns(50).await;
+    assert!(
+        rig.events.try_recv().is_err(),
+        "the app heard the Welcome before the open change was out again"
+    );
     let mut stream = computer
         .try_accept_bi()
-        .expect("the open change is out before the Welcome event");
+        .expect("the open change goes again before the Welcome event");
     let again: Call = read(&mut stream, CALL_FRAME_MAX).await;
     assert_eq!(again, first);
+    rig.welcome_event().await;
     write(
         &mut stream,
         &Reply::Done {
