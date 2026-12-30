@@ -18,8 +18,8 @@
 //!   13.1). Issue 1.1 builds its state machine, the endpoint and the
 //!   pairing; issue 2.1 builds the bridge, which adds the lanes of each
 //!   phone to `Core::fanout` (rule 7 of `tests/architecture.rs` allows it).
-//!   `state.rs` gives the notices of the phones to
-//!   `Notices::set_phone_notices`: rule 7 refuses `Core::notices` here.
+//!   `state.rs` calls `core.notices().set_phone_notices(..)` with the hook
+//!   of the bridge: rule 7 refuses `Core::notices` here.
 //!
 //! The rules of section 4.2: this module never writes to the store and never
 //! calls the hub or the supervisor; it calls the bodies of the commands

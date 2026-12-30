@@ -1139,8 +1139,9 @@ const STORE_HUB_SUPERVISOR: &[&str] = &["store", "hub", "supervisor", "superviso
 /// events: the bridge of issue 2.1 in `src/remote/` adds the lanes of each
 /// phone to it as a target (section 6.2), and it reads nothing of the store,
 /// the hub or the supervisor (phone issue 0.2, review of PR #559, P2-4).
-/// `notices` stays refused: `state.rs` gives the hook of the phones to the
-/// bridge (section 17).
+/// `notices` stays refused: `state.rs` calls
+/// `core.notices().set_phone_notices(..)` with the hook of the bridge
+/// (section 17).
 const REMOTE_MAY_CALL: &[&str] = &["events", "data_dir", "fanout"];
 
 /// Rule 7: the accessors of `Core` in `src/state.rs`: each `pub fn` of
