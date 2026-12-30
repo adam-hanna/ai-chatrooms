@@ -161,9 +161,9 @@ export function SettingsPage(props: SettingsPageProps): JSX.Element {
       ? [{ key: "updates", title: "Updates", node: <UpdatesGroup {...props.updatesGroup} /> }]
       : []),
     // Phone issue 2.2: "Remote access" on the desktop, "This phone" in the
-    // phone build (issue 4.1 fills it; it gives nothing yet, so the phone
-    // list has no row for it).
-    ...(phoneList ? [] : [{ key: "remote", title: "Remote access", node: remote }]),
+    // phone build (phone issue 4.1: the lock, the notices of the phone, the
+    // computers and "Start again on this phone").
+    { key: "remote", title: phoneList ? "This phone" : "Remote access", node: remote },
   ];
 
   /** One M4 group, when it has a value or a failed read. */

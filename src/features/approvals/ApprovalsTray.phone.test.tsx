@@ -10,7 +10,7 @@ import type { ApprovalView } from "../../bindings/ApprovalView";
 import { approval, member, ROOM_ID, summary } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { SHEET_CLASS } from "../roomSettings/Modal";
-import { ApprovalsTray } from "./ApprovalsTray";
+import { ApprovalsTray, ONLY_AT_COMPUTER, PHONE_EXACT_TEXT } from "./ApprovalsTray";
 
 vi.mock("../../core/platform", async (original) => {
   const real = await original<typeof import("../../core/platform")>();
@@ -73,13 +73,43 @@ describe("the approvals page", () => {
     expect(choices.map((button) => button.getAttribute("aria-label"))).toEqual([
       "Always allow each git commit command (proposed)",
       "Always allow each git command",
-      "Always allow this exact input",
+      `Always allow this exact input${ONLY_AT_COMPUTER}`,
     ]);
     await settle(() =>
       fireEvent.click(within(sheet).getByRole("button", { name: "Always allow each git command" })),
     );
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(onAnswer).toHaveBeenCalledWith("a", { kind: "always_allow", choice: "c-git" });
+  });
+
+  test("the exact choice is only at the computer: it is off, and the sheet says why (PR #609, point 10)", async () => {
+    const { onAnswer } = setup([GIT], (id) => MEMBERS[id as "impl"] ?? null);
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Always allow…" })));
+    const sheet = screen.getByRole("dialog");
+    const exact = within(sheet).getByRole("button", {
+      name: `Always allow this exact input${ONLY_AT_COMPUTER}`,
+    });
+    expect((exact as HTMLButtonElement).disabled).toBe(true);
+    const why = within(sheet).getByText(PHONE_EXACT_TEXT);
+    expect(exact.getAttribute("aria-describedby")).toBe(why.id);
+    fireEvent.click(exact);
+    expect(onAnswer).not.toHaveBeenCalled();
+    // Each prefix choice stays on.
+    for (const name of ["Always allow each git command"]) {
+      expect((within(sheet).getByRole("button", { name }) as HTMLButtonElement).disabled).toBe(
+        false,
+      );
+    }
+  });
+
+  test("the text is the one of the phone Rust", () => {
+    const sources = import.meta.glob("../../../mobile/src-tauri/src/proof.rs", {
+      query: "?raw",
+      import: "default",
+      eager: true,
+    }) as Record<string, string>;
+    const source = Object.values(sources).join("");
+    expect(source).toContain(PHONE_EXACT_TEXT);
   });
 
   test("the page opens at its top: the heading has the focus, not the first request", () => {

@@ -18,7 +18,7 @@ use aichatrooms_phone::device::{Device, DeviceLock, NO_DEVICE_LOCK, Proof, Scrip
 use aichatrooms_phone::lock::LOCKED;
 use aichatrooms_phone::notices::{self, RecordingNotifier};
 use aichatrooms_phone::phone::{
-    COMPUTER_CHANGED, LOCKED_AFTER_CHANGE, NOT_CONFIRMED, NetworkMaker, PAIRING_STOPPED,
+    CAN_SCAN, COMPUTER_CHANGED, LOCKED_AFTER_CHANGE, NOT_CONFIRMED, NetworkMaker, PAIRING_STOPPED,
     PROMPT_FAILED, Parts, Phone, PhoneError, SENT_WHILE_LOCKED, STARTED_AGAIN,
 };
 use aichatrooms_phone::plog::LogBuffer;
@@ -283,6 +283,23 @@ async fn while_locked_no_command_leaves_the_phone() {
     assert_eq!(view.settings, None);
     assert_eq!(view.link, None);
     assert!(!serde_json::to_string(&view).unwrap().contains("Desk"));
+}
+
+/// Phone issue 4.1: the UI shows the button of the camera only when the
+/// view says that this build can scan (only Android), also while locked.
+#[tokio::test]
+async fn the_view_says_if_the_camera_can_scan() {
+    assert_eq!(CAN_SCAN, cfg!(target_os = "android"));
+    for lock_on in [false, true] {
+        let rig = rig(Plan {
+            lock_on,
+            ..Plan::default()
+        })
+        .await;
+        let view = serde_json::to_value(rig.phone.view().await).unwrap();
+        assert_eq!(view["locked"], json!(lock_on));
+        assert_eq!(view["canScan"], json!(CAN_SCAN));
+    }
 }
 
 #[tokio::test]

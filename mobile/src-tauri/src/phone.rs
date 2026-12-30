@@ -141,6 +141,10 @@ pub const PAIRING_STOPPED: &str = "pairing_stopped";
 /// The sentence of [`PAIRING_STOPPED`].
 pub const PAIRING_STOPPED_TEXT: &str = "You stopped the pairing, so this phone did not save the computer. If the computer lists this phone, remove it there.";
 
+/// This build can read a pairing QR code with the camera (`phone_scan`).
+/// Only Android: the iOS camera needs `unsafe` code to load (design 24).
+pub const CAN_SCAN: bool = cfg!(target_os = "android");
+
 /// The folder in the data folder where a pairing in flight writes its
 /// computer, before the phone moves it into the list ([`Phone::pair_finish`]).
 pub const PAIRING_DIR: &str = "pairing";
@@ -227,6 +231,10 @@ pub struct PhoneView {
     pub locked: bool,
     pub device_lock: DeviceLock,
     pub mock_computer: bool,
+    /// This build can read a pairing QR code with the camera
+    /// (`phone_scan`): only Android in this version. The UI shows the
+    /// button of the camera only when it is `true` (phone issue 4.1).
+    pub can_scan: bool,
     pub version: String,
     /// Why the phone has no key: then "Start again on this phone".
     pub key_problem: Option<String>,
@@ -787,6 +795,7 @@ impl Phone {
             locked: true,
             device_lock: self.device_lock(),
             mock_computer: crate::MOCK_COMPUTER,
+            can_scan: CAN_SCAN,
             version: self.app_version.clone(),
             key_problem: None,
             list_problem: None,

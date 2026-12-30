@@ -1,0 +1,172 @@
+/*
+ * The screens that only the phone has (docs/design-phone.md, sections 12 and
+ * 14.1; phone issue 4.1). Each rule starts with [data-form="phone"].
+ */
+
+/* The shell fills the screen; the app takes what the line and the notices leave. */
+[data-form="phone"] .phone-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+[data-form="phone"] .phone-shell-app {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+/*
+ * The notices of the phone: one box with a height limit and its own scroll.
+ * The app has its own box of 40 %, so this one takes at most 20 %.
+ */
+[data-form="phone"] .phone-shell-notices {
+  flex: none;
+  max-height: 20%;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+[data-form="phone"] .phone-shell-notices > .notice:last-child {
+  margin-bottom: var(--space-2);
+}
+
+/* The line of a lost connection (design 12). */
+[data-form="phone"] .phone-offline-line {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  background: var(--color-error-bg);
+  border-bottom: 1px solid var(--color-error);
+}
+
+/* A screen of the shell: one column that scrolls. */
+[data-form="phone"] .phone-shell-page {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+[data-form="phone"] .phone-shell-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+}
+
+[data-form="phone"] .phone-shell-bar h1 {
+  margin: 0;
+}
+
+[data-form="phone"] .phone-shell-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+  padding: 0 var(--space-4) var(--space-4);
+}
+
+[data-form="phone"] .phone-shell-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+[data-form="phone"] .phone-computers {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+[data-form="phone"] .phone-computer {
+  padding: var(--space-3) 0;
+  border-bottom: 1px solid var(--color-border);
+}
+
+[data-form="phone"] .phone-computer-name {
+  overflow-wrap: anywhere;
+}
+
+[data-form="phone"] .phone-pair-form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+}
+
+[data-form="phone"] .phone-pair-form textarea {
+  width: 100%;
+  font-family: var(--font-mono, monospace);
+  overflow-wrap: anywhere;
+}
+
+/* The six digits: large, with space between them. */
+[data-form="phone"] .phone-digits {
+  font-size: 2.5rem;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.3em;
+  text-align: center;
+}
+
+/* The log scrolls in its own box; the page never scrolls to the side. */
+[data-form="phone"] .phone-log {
+  max-height: 50vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* The cover of design 12: plain, over each screen, with no content. */
+[data-form="phone"] .phone-cover {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  background: var(--color-bg);
+}
+
+/* A question with its buttons (a `fieldset`): no frame. */
+[data-form="phone"] .phone-question {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+[data-form="phone"] .phone-question > legend {
+  margin-bottom: var(--space-2);
+  padding: 0;
+}
+
+/* A text for a screen reader only (the six digits one by one). */
+[data-form="phone"] .phone-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* "This phone": one switch on each line, the box before its text. */
+[data-form="phone"] .phone-this-phone .settings-check {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  min-height: 44px;
+  padding: var(--space-1) 0;
+}
+
+[data-form="phone"] .phone-this-phone .settings-check input {
+  flex: none;
+  margin-top: 0.2em;
+}
+
+[data-form="phone"] .phone-this-phone .panel > button {
+  display: block;
+  margin-top: var(--space-2);
+}
