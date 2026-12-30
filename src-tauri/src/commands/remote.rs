@@ -7,14 +7,18 @@
 //! or change its settings (section 5.4). No bus tool reaches these commands
 //! (section 9.6).
 //!
-//! The commands do not wait for the core: remote access keeps its own state,
-//! which the page shows also when the core did not start. Each change
-//! answers with the new state, and `remote://changed` tells the window.
+//! The commands do not wait for the core: they take the handle of remote
+//! access ([`RemoteAccess`]), which the app keeps as Tauri state from its
+//! start (`lib.rs`), so the page shows a state also when the core did not
+//! start. Each change answers with the new state, and `remote://changed`
+//! tells the window.
 
 use aichatrooms_remote::view::{RemoteAccessChange, RemoteAccessView};
+use tauri::State;
 
 use super::support::not_implemented;
 use crate::error::CommandError;
+use crate::remote::RemoteAccess;
 
 /// The state of remote access, for the settings page.
 ///
@@ -22,7 +26,10 @@ use crate::error::CommandError;
 ///
 /// Until issue 1.1: "not implemented" (`internal`).
 #[tauri::command]
-pub async fn get_remote_access() -> Result<RemoteAccessView, CommandError> {
+pub async fn get_remote_access(
+    remote: State<'_, RemoteAccess>,
+) -> Result<RemoteAccessView, CommandError> {
+    let _ = remote;
     Err(not_implemented("get_remote_access"))
 }
 
@@ -33,9 +40,10 @@ pub async fn get_remote_access() -> Result<RemoteAccessView, CommandError> {
 /// Until issue 1.1: "not implemented" (`internal`).
 #[tauri::command]
 pub async fn set_remote_access(
+    remote: State<'_, RemoteAccess>,
     change: RemoteAccessChange,
 ) -> Result<RemoteAccessView, CommandError> {
-    let _ = change;
+    let _ = (remote, change);
     Err(not_implemented("set_remote_access"))
 }
 
@@ -46,7 +54,10 @@ pub async fn set_remote_access(
 ///
 /// Until issue 1.1: "not implemented" (`internal`).
 #[tauri::command]
-pub async fn begin_pairing() -> Result<RemoteAccessView, CommandError> {
+pub async fn begin_pairing(
+    remote: State<'_, RemoteAccess>,
+) -> Result<RemoteAccessView, CommandError> {
+    let _ = remote;
     Err(not_implemented("begin_pairing"))
 }
 
@@ -56,7 +67,10 @@ pub async fn begin_pairing() -> Result<RemoteAccessView, CommandError> {
 ///
 /// Until issue 1.1: "not implemented" (`internal`).
 #[tauri::command]
-pub async fn cancel_pairing() -> Result<RemoteAccessView, CommandError> {
+pub async fn cancel_pairing(
+    remote: State<'_, RemoteAccess>,
+) -> Result<RemoteAccessView, CommandError> {
+    let _ = remote;
     Err(not_implemented("cancel_pairing"))
 }
 
@@ -69,7 +83,10 @@ pub async fn cancel_pairing() -> Result<RemoteAccessView, CommandError> {
 ///
 /// Until issue 1.1: "not implemented" (`internal`).
 #[tauri::command]
-pub async fn revoke_phone(key: String) -> Result<RemoteAccessView, CommandError> {
-    let _ = key;
+pub async fn revoke_phone(
+    remote: State<'_, RemoteAccess>,
+    key: String,
+) -> Result<RemoteAccessView, CommandError> {
+    let _ = (remote, key);
     Err(not_implemented("revoke_phone"))
 }

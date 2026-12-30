@@ -7,10 +7,16 @@
 //! - [`settings`]: the read of `<data dir>/remote.json` before the core is
 //!   known (`state::start`). Issue 1.1 reads and checks the file
 //!   (section 9.2). Until then remote access is always off.
-//! - [`RemoteService`]: it starts after the core is ready (`state::launch`),
-//!   and `Core::shutdown` stops it first, in at most [`STOP_LIMIT`]
-//!   (section 13.1). Issue 1.1 builds its state machine, the endpoint and
-//!   the pairing; issue 2.1 builds the bridge, which adds the lanes of each
+//! - [`RemoteAccess`]: the handle that the app keeps as Tauri state from
+//!   its start (`lib.rs`), as `UpdateHold` of the updater. The commands of
+//!   remote access take it (`State<'_, RemoteAccess>`), so they work also
+//!   when the core did not start. The core keeps a clone, so that
+//!   `Core::shutdown` stops remote access first.
+//! - [`RemoteService`]: it starts after the core is ready (`state::start`),
+//!   and goes into the handle ([`RemoteAccess::attach`]). `Core::shutdown`
+//!   and `Core::abort` stop it first, in at most [`STOP_LIMIT`] (section
+//!   13.1). Issue 1.1 builds its state machine, the endpoint and the
+//!   pairing; issue 2.1 builds the bridge, which adds the lanes of each
 //!   phone to `Core::fanout` and the notices of the phones to
 //!   `Notices::set_phone_notices`.
 //!
@@ -64,6 +70,76 @@ pub async fn settings(data_dir: &Path) -> RemoteSettings {
     RemoteSettings::OFF
 }
 
+/// The handle of remote access (`docs/design-phone.md`, section 5.4).
+///
+/// The app keeps one as Tauri state from its start (`lib.rs`); each clone
+/// sees the same place. `state::start` gives a clone to the core, and puts
+/// the service in after the core is ready. The commands of remote access
+/// read it with no wait for the core. A stop takes the service and closes
+/// the place: a service that comes later gets back an error, and the caller
+/// stops it. Issue 1.1 adds the state that the page shows before the core
+/// is ready (the settings of [`settings`]).
+#[derive(Debug, Clone, Default)]
+pub struct RemoteAccess(Arc<Mutex<Slot>>);
+
+#[derive(Debug, Default)]
+struct Slot {
+    service: Option<Arc<RemoteService>>,
+    closed: bool,
+}
+
+impl RemoteAccess {
+    /// Keeps `service`.
+    ///
+    /// # Errors
+    ///
+    /// Gives the service back when the place is closed (the core stops).
+    pub fn attach(&self, service: Arc<RemoteService>) -> Result<(), Arc<RemoteService>> {
+        let mut slot = self.lock();
+        if slot.closed {
+            return Err(service);
+        }
+        slot.service = Some(service);
+        Ok(())
+    }
+
+    /// The service, when it started and no stop took it.
+    pub fn service(&self) -> Option<Arc<RemoteService>> {
+        self.lock().service.clone()
+    }
+
+    /// Takes the service, closes the place, and stops the service in at
+    /// most [`STOP_LIMIT`]. `false` when the stop did not end in time.
+    pub async fn stop(&self) -> bool {
+        let service = {
+            let mut slot = self.lock();
+            slot.closed = true;
+            slot.service.take()
+        };
+        match service {
+            Some(service) => stop_service(&service).await,
+            None => true,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Slot> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Stops `service` in at most [`STOP_LIMIT`]. `false` when the stop did not
+/// end in time.
+pub async fn stop_service(service: &RemoteService) -> bool {
+    if tokio::time::timeout(STOP_LIMIT, service.stop())
+        .await
+        .is_err()
+    {
+        tracing::warn!("remote access did not stop in time");
+        return false;
+    }
+    true
+}
+
 /// Remote access: the endpoint, the pairing and the phones
 /// (`docs/design-phone.md`, sections 7 to 10).
 ///
@@ -114,6 +190,22 @@ impl RemoteService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_stop_takes_the_service_and_closes_the_place_for_each_clone() {
+        let access = RemoteAccess::default();
+        let clone = access.clone();
+        let service = Arc::new(RemoteService {
+            state: Mutex::new(RemoteState::Off),
+        });
+        clone.attach(Arc::clone(&service)).unwrap();
+        assert!(access.service().is_some());
+        assert!(access.stop().await);
+        assert!(clone.service().is_none());
+        assert!(clone.attach(service).is_err());
+        // A second stop has nothing to stop.
+        assert!(access.stop().await);
+    }
 
     #[tokio::test]
     async fn the_stub_settings_are_off_for_any_folder() {

@@ -308,24 +308,44 @@ Issue 0.2 added `data://changed` (section 11.1). It replaced the `why_silent` te
 | --- | --- |
 | `get_remote_access`, `set_remote_access`, `begin_pairing`, `cancel_pairing`, `revoke_phone` | Only at the computer. A phone cannot let in another phone, turn remote access on or change its settings. It can only take rights away, with control frames and the proof of section 16: remove itself (`Unpair`), remove another phone (`RemovePhone`), turn remote access off (`TurnOff`) (section 8.4) |
 | `list_folders` | Allowed, a read (section 15) |
+| The commands of the in-app update (#485) | Only at the computer: a check, an install and a restart. After an update, the OS can ask a question at the computer (section 9.5), and nobody is there to answer. U1 merged first; issue 0.1 wrote the entries of its 10 commands (section 5.2) |
+| The wide rule of #499 | No new command is expected: the choice is a part of the answer in `answer_approval` (section 16.2) |
+| The switch of #500 | Allowed. The phone asks again when it turns the switch on, not when it turns it off (section 16.3). The command is `set_room_full_auto` (#500, `docs/design-m3.md`, section 19.3) |
 
 Issue 0.2 added these six commands as stubs that answer `internal` ("not implemented"); issue 1.1 builds the five commands of remote access, and issue 3.3 `list_folders`. The signatures (`src-tauri/src/commands/{remote,folders}.rs`):
 
 ```rust
-// Desktop only. They do not wait for the core: remote access keeps its own state.
-async fn get_remote_access() -> Result<RemoteAccessView, CommandError>;
-async fn set_remote_access(change: RemoteAccessChange) -> Result<RemoteAccessView, CommandError>;
-async fn begin_pairing() -> Result<RemoteAccessView, CommandError>;
-async fn cancel_pairing() -> Result<RemoteAccessView, CommandError>;
-async fn revoke_phone(key: String) -> Result<RemoteAccessView, CommandError>; // PairedPhone::key
+// Desktop only. They do not wait for the core: they take the handle of remote access.
+async fn get_remote_access(remote: State<'_, RemoteAccess>) -> Result<RemoteAccessView, CommandError>;
+async fn set_remote_access(remote: State<'_, RemoteAccess>, change: RemoteAccessChange)
+    -> Result<RemoteAccessView, CommandError>;
+async fn begin_pairing(remote: State<'_, RemoteAccess>) -> Result<RemoteAccessView, CommandError>;
+async fn cancel_pairing(remote: State<'_, RemoteAccess>) -> Result<RemoteAccessView, CommandError>;
+async fn revoke_phone(remote: State<'_, RemoteAccess>, key: String)   // PairedPhone::key
+    -> Result<RemoteAccessView, CommandError>;
 // A phone command: it waits for the core, and its body is `list_folders_with(&Core, FolderQuery)`.
 async fn list_folders(query: FolderQuery) -> Result<FolderPage, CommandError>;
 ```
 
 Each change of the five answers with the new state and tells `remote://changed`. The argument of `set_remote_access` is one change for each call (section 9.1).
-| The commands of the in-app update (#485) | Only at the computer: a check, an install and a restart. After an update, the OS can ask a question at the computer (section 9.5), and nobody is there to answer. U1 merged first; issue 0.1 wrote the entries of its 10 commands (section 5.2) |
-| The wide rule of #499 | No new command is expected: the choice is a part of the answer in `answer_approval` (section 16.2) |
-| The switch of #500 | Allowed. The phone asks again when it turns the switch on, not when it turns it off (section 16.3). The command is `set_room_full_auto` (#500, `docs/design-m3.md`, section 19.3) |
+
+**The handle of remote access** (`src-tauri/src/remote/mod.rs`, issue 0.2). The page must show a state also when the core did not start, so the service cannot live only in `Core`:
+
+```rust
+#[derive(Clone, Default)]
+pub struct RemoteAccess(/* Arc<Mutex<{ service: Option<Arc<RemoteService>>, closed: bool }>> */);
+impl RemoteAccess {
+    pub fn attach(&self, service: Arc<RemoteService>) -> Result<(), Arc<RemoteService>>; // Err: closed
+    pub fn service(&self) -> Option<Arc<RemoteService>>;
+    pub async fn stop(&self) -> bool; // takes the service, closes the place, STOP_LIMIT
+}
+```
+
+- `lib.rs` manages one `RemoteAccess` from the start of the app, as `UpdateHold` of the updater (`docs/design-updater.md`, section 7.1). Each clone sees the same place.
+- `state::start` reads `remote::settings`, gives a clone to the core (`CoreConfig::with_remote_access`), and after the core is ready starts `RemoteService::start(&core, settings)` and puts it in with `attach`. When `attach` gives the service back, the core stops already, and the caller stops the service.
+- `Core::shutdown` and `Core::abort` call `RemoteAccess::stop` first. After that, the place is closed.
+- The five commands take `State<'_, RemoteAccess>`. Issue 1.1 owns `remote/mod.rs` and `commands/remote.rs`: it adds to the handle the state that the page shows before the core is ready, and needs no change of `lib.rs` or `state.rs`.
+- `revoke_phone` takes the short key of 8 hex characters. Two phones can have the same short key: issue 1.1 refuses a key that matches more than one phone (`invalid`), and the page then shows the full key.
 
 No command answers a pairing question (section 8.2).
 
@@ -359,12 +379,16 @@ impl FanoutSink {
     pub fn new(window: Arc<dyn EventSink>) -> Self;
     pub fn add_target(&self, target: Arc<dyn EventSink>) -> TargetId; // under the lock
     pub fn remove_target(&self, id: TargetId) -> bool;                // under the lock
-    pub fn target_count(&self) -> usize;                              // with the window
+    pub fn target_count(&self) -> usize;                              // other than the window
 }
 // Core::fanout() -> Option<&Arc<FanoutSink>>; CoreParts::with_fanout(..)
 ```
 
 `Core::start_parts` puts the sink of the window behind it, and the notifier wraps it: `Notifier(FanoutSink(TauriSink))`. Under the lock, `emit` gives the event to the window, then to each other target. A target other than the window gets only an event with `phone_may_get(name)` (section 5.1): so `remote://changed`, which passes `EventSink`, reaches only the window. With no other target, the window gets the event with no copy. Issue 2.1 adds the lanes of each phone as a target.
+
+The rules of a target, because its `emit` runs under the lock: it never waits, it never calls back into the same `FanoutSink` (the lock is not reentrant), and it never panics (a panic goes into the caller of `emit`, for example the hub task). `emit` clones the event for each target under the lock; for a large message body, issue 2.1 gives the lanes of a phone a shared pointer, or serializes outside the lock.
+
+The mark of dropped activities (`ActivityEvent::lost`, #554) is not a part of the event that `emit` gets: each lane sets it when it drops an activity event. So `FanoutSink` passes each activity event as it is, and the activity lane of each phone sets its own mark (section 6.3).
 
 ### 6.3 The lanes of a phone
 
@@ -682,7 +706,7 @@ pub enum RemoteAccessChange {
 }
 ```
 
-The core reads the file before the core exists with `remote::settings(data_dir) -> RemoteSettings` (with a limit of 2 s; a fault or the limit means "off"). Issue 0.2 gives a stub that always says "off"; issue 1.1 reads and checks the file (section 9.2).
+The core reads the file before the core exists with `remote::settings(data_dir) -> RemoteSettings` (with a limit of 2 s; a fault or the limit means "off"). Issue 0.2 gives a stub that always says "off"; issue 1.1 reads and checks the file (section 9.2). The read must not block the async thread: issue 1.1 does the file read and the key store in a blocking task, else the limit of 2 s cannot work.
 
 Issue 0.1 built these types in `src-tauri/remote/src/view.rs`, with TypeScript bindings: `RemoteState` (`off`, `starting`, `on`, `failed { reason }`, with the tag `kind`), `StayAwake` (`never`, `while_agents_work`, `while_remote_access_is_on`), `PairedPhone { key, name, pairedAt, lastSeen, connected, confirmed }` (`key` is the short key, the first 8 hex characters), `LivePairing { text, endsAt, step }` (`Debug` hides `text`) with `PairingStep` (`show_code`, `asking { phoneName, digits }`, `paired { phoneName }`, `ended { reason }`), `LinkState` of the phone (`connecting`, `connected { relayed }`, `retrying { reason, nextTryAt }`, `stopped { reason }`), `UpdateSide`, and `Reason`: the one closed list of why something does not work, on both sides, with the sentence of this design in the comment of each kind. `SurfaceView` (`surface_view()`) is the surface as a list for the UI of section 4.3. A time is milliseconds since the Unix epoch. A new kind of `Reason` is a change of the snapshot (section 7.5).
 
@@ -800,6 +824,8 @@ The command sends it after its write. It holds no value: a screen that shows the
 
 Issue 0.2 built it. The payload is `{ "part": "<snake_case name>" }`. A command calls `Core::data_changed(part)` only after its write succeeded; a write that fails sends no event. The commands of each part: `set_agent_defaults`; `set_room_defaults`; `set_notification_settings`; `set_api_key_fallback` and `set_provider_settings` (after the write of the settings, also when the release of a key route after it is late); `set_repo_trust` (only when it writes: "not trusted" for a folder that does not exist writes nothing); `answer_approval` with "Always allow" and `revoke_approval_rule`; `save_template` and `delete_template`; `delete_worktree`.
 
+A limit of "Always allow": `answer_approval` sends the event when the supervisor answers `Ok`. The actor also answers `Ok` when its write of the rule fails (it tries the effect again later) or meets a conflict, so the event can come with no new rule, and a rule that a later try writes sends no event. This is rare, and a screen only reads the rules again. A fix needs a change of the actor (`supervisor/actor/approval.rs`), which issue 0.2 does not own.
+
 ### 11.2 The rules
 
 - The last write wins, as today with one window, with one exception: the permission preset.
@@ -833,7 +859,7 @@ The phone shows the last state in memory with a line at the top: "No connection.
 - A shutdown of the OS ends the app as today. `ends_core` stays the one place for the rule, with a test for each row of the table.
 - The shutdown stops remote access first, in at most 500 ms, inside the 5 s of today.
 
-Issue 0.2 built the hooks, each one a stub that keeps the behaviour of today. `state::start` reads `remote::settings` and, after the core is ready, starts `RemoteService::start(&core, settings)`; `Core::attach_remote` keeps it, and `Core::shutdown` stops it first with `remote::STOP_LIMIT` (500 ms). `launch` and `start_in` (the tests) start no remote access. `lib.rs` calls `background::on_setup(&App)`, `background::on_close(&Window) -> CloseAction` (`Close` or `Hide`) for a close request of the main window, and `background::on_run_event(&AppHandle, &RunEvent)` for each run event, before `ends_core`. The event of a click on the icon in the Dock (`RunEvent::Reopen`) exists only on macOS, and `tests/architecture.rs` permits no `cfg(target_os)` outside `process/platform.rs`: issue 2.3 gets the flag of that event from there and calls `background::on_reopen`.
+Issue 0.2 built the hooks, each one a stub that keeps the behaviour of today. `state::start` reads `remote::settings` and, after the core is ready, starts `RemoteService::start(&core, settings)` and puts it in the handle `RemoteAccess` (section 5.4). `Core::shutdown` stops it first with `remote::STOP_LIMIT` (500 ms). `Core::abort`, the test form of a kill, also stops it first: at a real kill the endpoint ends with the process. `launch` and `start_in` (the tests) start no remote access. `lib.rs` calls `background::on_setup(&App)`, `background::on_close(&Window) -> CloseAction` (`Close` or `Hide`) for a close request of the main window, and `background::on_run_event(&AppHandle, &RunEvent)` for each run event, before `ends_core`. The event of a click on the icon in the Dock (`RunEvent::Reopen`) exists only on macOS, and `tests/architecture.rs` permits no `cfg(target_os)` outside `process/platform.rs`: issue 2.3 gets the flag of that event from there and calls `background::on_reopen`. `on_run_event` runs for each event of the run loop: keep it cheap.
 
 ### 13.2 Start at login
 
@@ -890,7 +916,7 @@ pub struct FolderPage {
 
 - The roots are the home folder and the folders of the rooms that exist. A path outside of them is `invalid`. The core resolves the real path first, so a link does not lead out of a root.
 - It gives folders only: no files, no hidden names, no sizes, no content. A folder that is a link shows only when its real path is inside a root.
-- At most 500 entries, sorted by name. The read runs in a blocking task with a limit of 5 s, and at most 2 of them run at the same time. A network folder that does not answer gives a sentence.
+- At most 500 entries, sorted by name. The read runs in a blocking task with a limit of 5 s, and at most 2 of them run at the same time. A network folder that does not answer gives a sentence. Issue 0.2 gave `list_folders` as a stub. Issue 3.3 builds each rule of this list, with a test for each one: the roots, the real path, folders only, 500 entries, the limit of 5 s and at most 2 reads at the same time.
 - macOS can ask at the computer for the access to Documents, Desktop or Downloads. The phone then says "The computer asks for permission. Answer there, or choose another folder.".
 - The user can still type a path. `inspect_repo` checks the choice as today.
 
@@ -966,7 +992,7 @@ An agent that the user adds from the phone to such a room needs no proof of its 
 
 ## 17. Notifications on the phone
 
-- The computer decides about a notice with the rules of `notify/` that exist (approval needed, agent error, guardrail, API key in use, room quiet), and sends the frame `Notice` to each connected phone. The rule "no notice while the main window is in front" applies only to the computer. So the rules exist one time. Issue 0.2 built the hook: `notify::PhoneNotices` (`fn notice(&self, draft: &NoticeDraft)`, it must not wait), set with `Notices::set_phone_notices(Option<Arc<dyn PhoneNotices>>)`. The notifier gives each decided notice to it before the rule about the window in front. Issue 2.1 sets it.
+- The computer decides about a notice with the rules of `notify/` that exist (approval needed, agent error, guardrail, API key in use, room quiet), and sends the frame `Notice` to each connected phone. The rule "no notice while the main window is in front" applies only to the computer. So the rules exist one time. Issue 0.2 built the hook: `notify::PhoneNotices` (`fn notice(&self, notice: &PhoneNotice)`; it must not wait and must not panic), set with `Notices::set_phone_notices(Option<Arc<dyn PhoneNotices>>)`. `PhoneNotice { room, kind, count, text }` holds the text of the desktop notice. While the phones are set, the notifier keeps a second merge window for them. At its end it applies each rule of the desktop: the merge (one notice with its count), "still true", the limit of notices in each window and the switches of the user (also "quiet"); a room or a member that is gone gives no notice. Only the rule about the main window in front and the permission of the OS do not apply to a phone. Then it calls the hook. Issue 2.1 sets it.
 - A notice holds the same text as on the desktop: the room name and the kind, and for some kinds the name of one agent, a count or the names of guardrails. Never a message body, a tool input or a path.
 - **On the lock screen.** By default the phone shows only the kind, for example "An approval waits", with no room and no agent name, because other people can see a locked phone. The switch "Show room and agent names" in "This phone" is off by default.
 - The phone Rust shows the notices. The webview has no notification permission.

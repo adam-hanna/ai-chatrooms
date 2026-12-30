@@ -72,6 +72,11 @@ pub fn run() {
         // and the build has no `plugins.updater` until the key commit of
         // issue U6 (section 3). So the app sends no request.
         .manage(UpdateHold::default())
+        // Phone issue 0.2 (`docs/design-phone.md`, section 5.4): the handle
+        // of remote access. It lives longer than the core: the commands of
+        // remote access read it with no wait for the core, and
+        // `state::start` gives a clone to the core.
+        .manage(remote::RemoteAccess::default())
         .invoke_handler(commands::handler())
         .on_window_event(on_window_event)
         .setup(|app| {

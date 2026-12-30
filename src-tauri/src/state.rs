@@ -46,7 +46,7 @@ use crate::notify::{
     Desktop, NoNotices, Notices, Notifier, NotifierOptions, StartState, TauriDesktop,
 };
 use crate::process::{ProcessManager, ProcessSpawner, QUIT_GRACE, platform};
-use crate::remote::{self, RemoteService, RemoteSettings};
+use crate::remote::{self, RemoteAccess, RemoteService, RemoteSettings};
 use crate::store::{DATABASE_FILE, Store};
 use crate::supervisor::manager::{SupervisorOptions, spawn_supervisor_with};
 use crate::supervisor::{SupervisorDeps, SupervisorError, SupervisorHandle, supervisor_channel};
@@ -125,17 +125,10 @@ pub struct Core {
     /// point of the events, behind the notifier. `None` in tests of the
     /// commands that do not give one.
     fanout: Option<Arc<FanoutSink>>,
-    /// Phone issue 0.2: remote access, after the core is ready. `shutdown`
-    /// stops it first (`docs/design-phone.md`, section 13.1).
-    remote: std::sync::Mutex<RemoteSlot>,
-}
-
-/// The place of remote access in the core. `shutdown` takes the service and
-/// closes the place, so that a service that comes later is stopped at once.
-#[derive(Default)]
-struct RemoteSlot {
-    service: Option<Arc<RemoteService>>,
-    closed: bool,
+    /// Phone issue 0.2: the handle of remote access (a clone of the Tauri
+    /// state). `shutdown` and `abort` stop it first
+    /// (`docs/design-phone.md`, section 13.1). `None`: no remote access.
+    remote: Option<RemoteAccess>,
 }
 
 /// The work that `Core::abort` has not done yet.
@@ -223,6 +216,9 @@ pub struct CoreParts {
     /// section 6.2). `Core::start_with` gives it. `None` in tests of the
     /// commands.
     pub fanout: Option<Arc<FanoutSink>>,
+    /// Phone issue 0.2: the handle of remote access. `None`: no remote
+    /// access.
+    pub remote: Option<RemoteAccess>,
     /// The tasks of the core: the hub task, the supervisor manager task, and
     /// each other task that the core starts. `Core::abort` aborts them. A task
     /// that starts tasks of its own keeps them in a `JoinSet` (the manager
@@ -262,6 +258,7 @@ impl CoreParts {
             data_dir: None,
             notices: Arc::new(NoNotices),
             fanout: None,
+            remote: None,
             tasks: Vec::new(),
         }
     }
@@ -272,6 +269,14 @@ impl CoreParts {
     #[must_use]
     pub fn with_fanout(mut self, fanout: Arc<FanoutSink>) -> Self {
         self.fanout = Some(fanout);
+        self
+    }
+
+    /// Phone issue 0.2: the handle of remote access, which `shutdown` and
+    /// `abort` stop first.
+    #[must_use]
+    pub fn with_remote_access(mut self, remote: RemoteAccess) -> Self {
+        self.remote = Some(remote);
         self
     }
 
@@ -376,6 +381,9 @@ pub struct CoreConfig {
     pub desktop: Option<Arc<dyn Desktop>>,
     /// The limits of the notifier. The default: the limits of section 10.
     pub notifier_options: NotifierOptions,
+    /// Phone issue 0.2: the handle of remote access (`docs/design-phone.md`,
+    /// section 5.4). `None`: no remote access (the tests).
+    pub remote: Option<RemoteAccess>,
 }
 
 impl fmt::Debug for CoreConfig {
@@ -387,6 +395,7 @@ impl fmt::Debug for CoreConfig {
             .field("factories", &self.factories.len())
             .field("processes", &self.processes)
             .field("notices", &self.desktop.is_some())
+            .field("remote", &self.remote.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -414,7 +423,16 @@ impl CoreConfig {
             focus_server: None,
             desktop: None,
             notifier_options: NotifierOptions::default(),
+            remote: None,
         }
+    }
+
+    /// Phone issue 0.2: the handle of remote access. The core stops it
+    /// first in `shutdown` and `abort`.
+    #[must_use]
+    pub fn with_remote_access(mut self, remote: RemoteAccess) -> Self {
+        self.remote = Some(remote);
+        self
     }
 
     /// M4: the notices of section 10 on `desktop`.
@@ -513,6 +531,7 @@ impl Core {
             focus_server,
             desktop,
             notifier_options,
+            remote,
         } = config;
         // An app that Finder starts runs in `/`: each path is absolute.
         if !data_dir.is_absolute() {
@@ -591,7 +610,8 @@ impl Core {
         }
         .await;
         match started {
-            Ok(core) => {
+            Ok(mut core) => {
+                core.remote = remote;
                 *core
                     .instance
                     .lock()
@@ -828,7 +848,7 @@ impl Core {
             data_dir: parts.data_dir,
             notices: parts.notices,
             fanout: parts.fanout,
-            remote: std::sync::Mutex::new(RemoteSlot::default()),
+            remote: parts.remote,
         }
     }
 
@@ -869,7 +889,9 @@ impl Core {
         // Phone issue 0.2 (`docs/design-phone.md`, section 13.1): remote
         // access stops first, so that no phone calls a command while the
         // core stops.
-        if !self.stop_remote().await {
+        if let Some(remote) = &self.remote
+            && !remote.stop().await
+        {
             in_time = false;
         }
         self.close_focus();
@@ -984,53 +1006,10 @@ impl Core {
         report
     }
 
-    /// Takes remote access and closes its place, then stops it in at most
-    /// [`remote::STOP_LIMIT`]. `false` when the stop did not end in time.
-    async fn stop_remote(&self) -> bool {
-        let service = {
-            let mut slot = self
-                .remote
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            slot.closed = true;
-            slot.service.take()
-        };
-        match service {
-            Some(service) => stop_remote_service(&service).await,
-            None => true,
-        }
-    }
-
-    /// Phone issue 0.2: keeps remote access in the core, so that `shutdown`
-    /// stops it first. After the start of `shutdown`, the place is closed:
-    /// the service comes back as the error, and the caller stops it.
-    ///
-    /// # Errors
-    ///
-    /// Returns the service when the shutdown of the core already started.
-    pub fn attach_remote(
-        &self,
-        service: Arc<RemoteService>,
-    ) -> std::result::Result<(), Arc<RemoteService>> {
-        let mut slot = self
-            .remote
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.closed {
-            return Err(service);
-        }
-        slot.service = Some(service);
-        Ok(())
-    }
-
-    /// Phone issue 0.2: remote access, when it started and the shutdown did
-    /// not take it.
-    pub fn remote(&self) -> Option<Arc<RemoteService>> {
-        self.remote
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .service
-            .clone()
+    /// Phone issue 0.2: the handle of remote access, when the core has
+    /// one.
+    pub fn remote_access(&self) -> Option<&RemoteAccess> {
+        self.remote.as_ref()
     }
 
     /// Stops the focus server and removes its file (`instance.rs`). The lock
@@ -1095,6 +1074,10 @@ impl Core {
     /// cancelled (a time limit) loses nothing: the next call continues the
     /// work. A call after the work is done returns at once.
     ///
+    /// Phone issue 0.2: before each other step, remote access stops, as it
+    /// ends with the process at a real kill (`docs/design-phone.md`,
+    /// section 13.1).
+    ///
     /// What `abort` does not stop:
     ///
     /// - Child processes. After a real kill the watchdog and the startup sweep
@@ -1110,6 +1093,10 @@ impl Core {
     /// time limit shows it. Do not call `abort` from a task of the core: the
     /// call aborts its own task and does not complete.
     pub async fn abort(&self) {
+        // Phone issue 0.2: as after a real kill, no phone connection stays.
+        if let Some(remote) = &self.remote {
+            remote.stop().await;
+        }
         let mut stop = self.stop.lock().await;
         for task in &stop.tasks {
             task.abort();
@@ -1434,7 +1421,16 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
         Some(focus) => config.with_focus_server(focus),
         None => config,
     };
-    launch_with_remote(app, config, Some(remote_settings)).await;
+    // The handle of remote access is Tauri state of `lib.rs`. With no
+    // handle (an app that does not manage it), no remote access starts.
+    let remote = app
+        .try_state::<RemoteAccess>()
+        .map(|access| (access.inner().clone(), remote_settings));
+    let config = match &remote {
+        Some((access, _)) => config.with_remote_access(access.clone()),
+        None => config,
+    };
+    launch_with_remote(app, config, remote).await;
 }
 
 /// Reads the settings of remote access ([`remote::settings`]) in at most
@@ -1451,19 +1447,6 @@ async fn read_remote_settings(data_dir: &Path) -> RemoteSettings {
             RemoteSettings::OFF
         }
     }
-}
-
-/// Stops remote access in at most [`remote::STOP_LIMIT`]. `false` when the
-/// stop did not end in time.
-async fn stop_remote_service(service: &RemoteService) -> bool {
-    if tokio::time::timeout(remote::STOP_LIMIT, service.stop())
-        .await
-        .is_err()
-    {
-        tracing::warn!("remote access did not stop in time");
-        return false;
-    }
-    true
 }
 
 /// The factory of each provider of the build, each with its catalog entry
@@ -1559,7 +1542,7 @@ pub async fn launch<R: Runtime>(app: &AppHandle<R>, config: CoreConfig) {
 async fn launch_with_remote<R: Runtime>(
     app: &AppHandle<R>,
     config: CoreConfig,
-    remote: Option<RemoteSettings>,
+    remote: Option<(RemoteAccess, RemoteSettings)>,
 ) {
     let core = match Core::start_with(config).await {
         Ok(core) => Arc::new(core),
@@ -1593,11 +1576,11 @@ async fn launch_with_remote<R: Runtime>(
     }
 
     // Phone issue 0.2: remote access starts after the core is ready.
-    if let Some(settings) = remote {
+    if let Some((access, settings)) = remote {
         let service = RemoteService::start(&core, settings);
-        if let Err(service) = core.attach_remote(service) {
+        if let Err(service) = access.attach(service) {
             // The core stops already: remote access stops at once.
-            stop_remote_service(&service).await;
+            remote::stop_service(&service).await;
         }
     }
 }
@@ -2065,6 +2048,54 @@ mod tests {
         )
         .await;
         (store, providers, events)
+    }
+
+    /// Phone issue 0.2 (`docs/design-phone.md`, section 13.1): `shutdown`
+    /// takes remote access from its handle and closes the place, so that a
+    /// service that comes later is given back. A stub cannot show "first";
+    /// issue 1.1 tests the order with a real service.
+    #[tokio::test]
+    async fn the_shutdown_stops_remote_access_and_closes_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = base(dir.path()).await;
+        let access = RemoteAccess::default();
+        let core = Arc::new(Core::from_parts(
+            parts(&base).with_remote_access(access.clone()),
+        ));
+        assert!(core.remote_access().is_some());
+        access
+            .attach(RemoteService::start(&core, RemoteSettings::OFF))
+            .unwrap();
+        assert!(access.service().is_some());
+        core.shutdown().await;
+        assert!(access.service().is_none());
+        assert!(
+            access
+                .attach(RemoteService::start(&core, RemoteSettings::OFF))
+                .is_err()
+        );
+    }
+
+    /// Phone issue 0.2: `abort`, the test form of a kill, also stops remote
+    /// access, as a kill ends it with the process.
+    #[tokio::test]
+    async fn abort_stops_remote_access_and_closes_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = base(dir.path()).await;
+        let access = RemoteAccess::default();
+        let core = Arc::new(Core::from_parts(
+            parts(&base).with_remote_access(access.clone()),
+        ));
+        access
+            .attach(RemoteService::start(&core, RemoteSettings::OFF))
+            .unwrap();
+        core.abort().await;
+        assert!(access.service().is_none());
+        assert!(
+            access
+                .attach(RemoteService::start(&core, RemoteSettings::OFF))
+                .is_err()
+        );
     }
 
     fn parts(base: &(Store, Arc<ProviderService>, Arc<dyn EventSink>)) -> CoreParts {

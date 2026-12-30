@@ -107,6 +107,8 @@ where
         // The state of the app that `lib.rs` also manages: the hold of the
         // updater (`docs/design-updater.md`, section 7.1), which commands read.
         .manage(UpdateHold::default())
+        // Phone issue 0.2: the handle of remote access, as in `lib.rs`.
+        .manage(ai_chatrooms::remote::RemoteAccess::default())
         .invoke_handler(handler)
         // `test = true` stops a second copy of the macOS Info.plist symbol, which
         // the library already embeds.
@@ -3539,12 +3541,19 @@ fn data_harness(hub: HubMode, git_env: Option<Arc<AgentEnv>>) -> (Harness, mpsc:
     Harness::start(hub, None, git_env, |app| listen(app, DATA_CHANGED))
 }
 
-/// The next `data://changed` is the one of `part`.
-fn assert_data_event(received: &mpsc::Receiver<Value>, part: DataPart) {
+/// The next `data://changed` is the one of `part`, and the surface entry of
+/// `command` names the event in its `tells` (review of PR #559, P3-4).
+fn assert_data_event(received: &mpsc::Receiver<Value>, part: DataPart, command: &str) {
     let payload = received
         .recv_timeout(LIMIT)
         .unwrap_or_else(|_| panic!("no data://changed for {}", part_name(part)));
     assert_eq!(payload, json!({ "part": part_name(part) }));
+    let rule = aichatrooms_remote::surface::command(command)
+        .unwrap_or_else(|| panic!("{command} has no surface entry"));
+    assert!(
+        rule.tells.contains(&DATA_CHANGED),
+        "the surface entry of {command} does not tell {DATA_CHANGED}"
+    );
 }
 
 /// No `data://changed` came since the last check. The test sends a fence
@@ -3570,19 +3579,76 @@ fn assert_no_data_event(harness: &Harness, received: &mpsc::Receiver<Value>, par
     );
 }
 
+/// Makes each write of `table` fail (`on`), or lets it go again. A second
+/// connection to the database of the harness adds a trigger for each kind of
+/// write: the reads of the command still work, and only its write fails
+/// (review of PR #559, P1-1).
+fn fail_writes(harness: &Harness, table: &str, on: bool) {
+    use sqlx::ConnectOptions;
+    let path = harness.dir.path().join(store::DATABASE_FILE);
+    harness.block_on(async {
+        let mut connection = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .busy_timeout(LIMIT)
+            .connect()
+            .await
+            .unwrap();
+        for kind in ["INSERT", "UPDATE", "DELETE"] {
+            let name = format!("test_fail_{table}_{}", kind.to_lowercase());
+            let sql = if on {
+                format!(
+                    "CREATE TRIGGER {name} BEFORE {kind} ON {table} \
+                     BEGIN SELECT RAISE(ABORT, 'the test makes this write fail'); END"
+                )
+            } else {
+                format!("DROP TRIGGER IF EXISTS {name}")
+            };
+            // The names come from the test itself, not from a user.
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .execute(&mut connection)
+                .await
+                .unwrap();
+        }
+    });
+}
+
+/// The command fails at its write: `table` refuses each write. Then no
+/// `data://changed` comes.
+fn assert_failed_write_sends_none(
+    harness: &Harness,
+    received: &mpsc::Receiver<Value>,
+    part: DataPart,
+    table: &str,
+    command: &str,
+    args: Value,
+) {
+    fail_writes(harness, table, true);
+    let answer = harness.invoke(command, args);
+    fail_writes(harness, table, false);
+    assert!(answer.is_err(), "{command} did not fail: {answer:?}");
+    assert_no_data_event(harness, received, part);
+}
+
 #[test]
 fn the_write_of_the_agent_defaults_sends_data_changed_and_a_failed_write_sends_none() {
     let (harness, received) = data_harness(HubMode::Stopped, None);
     let part = DataPart::AgentDefaults;
-    let mut bad = valid_args("set_agent_defaults");
+    let command = "set_agent_defaults";
+    let mut bad = valid_args(command);
     bad["defaults"]["compactThreshold"] = json!(5);
-    let error = harness.invoke("set_agent_defaults", bad).unwrap_err();
+    let error = harness.invoke(command, bad).unwrap_err();
     assert_eq!(error_kind(&error), "invalid", "{error}");
     assert_no_data_event(&harness, &received, part);
-    harness
-        .invoke("set_agent_defaults", valid_args("set_agent_defaults"))
-        .unwrap();
-    assert_data_event(&received, part);
+    assert_failed_write_sends_none(
+        &harness,
+        &received,
+        part,
+        "app_meta",
+        command,
+        valid_args(command),
+    );
+    harness.invoke(command, valid_args(command)).unwrap();
+    assert_data_event(&received, part, command);
     assert_no_data_event(&harness, &received, part);
 }
 
@@ -3590,15 +3656,22 @@ fn the_write_of_the_agent_defaults_sends_data_changed_and_a_failed_write_sends_n
 fn the_write_of_the_room_defaults_sends_data_changed_and_a_failed_write_sends_none() {
     let (harness, received) = data_harness(HubMode::Stopped, None);
     let part = DataPart::RoomDefaults;
-    let mut bad = valid_args("set_room_defaults");
+    let command = "set_room_defaults";
+    let mut bad = valid_args(command);
     bad["settings"]["depthCap"] = json!(0);
-    let error = harness.invoke("set_room_defaults", bad).unwrap_err();
+    let error = harness.invoke(command, bad).unwrap_err();
     assert_eq!(error_kind(&error), "invalid", "{error}");
     assert_no_data_event(&harness, &received, part);
-    harness
-        .invoke("set_room_defaults", valid_args("set_room_defaults"))
-        .unwrap();
-    assert_data_event(&received, part);
+    assert_failed_write_sends_none(
+        &harness,
+        &received,
+        part,
+        "app_meta",
+        command,
+        valid_args(command),
+    );
+    harness.invoke(command, valid_args(command)).unwrap();
+    assert_data_event(&received, part, command);
     assert_no_data_event(&harness, &received, part);
 }
 
@@ -3606,16 +3679,14 @@ fn the_write_of_the_room_defaults_sends_data_changed_and_a_failed_write_sends_no
 fn the_write_of_the_notifications_sends_data_changed_and_a_failed_write_sends_none() {
     let (harness, received) = data_harness(HubMode::Stopped, None);
     let part = DataPart::Notifications;
-    let args = valid_args("set_notification_settings");
-    harness
-        .invoke("set_notification_settings", args.clone())
-        .unwrap();
-    assert_data_event(&received, part);
+    let command = "set_notification_settings";
+    let args = valid_args(command);
+    assert_failed_write_sends_none(&harness, &received, part, "app_meta", command, args.clone());
+    harness.invoke(command, args.clone()).unwrap();
+    assert_data_event(&received, part, command);
     // A closed store: the write fails.
     harness.block_on(harness.core.store().close());
-    let error = harness
-        .invoke("set_notification_settings", args)
-        .unwrap_err();
+    let error = harness.invoke(command, args).unwrap_err();
     assert_eq!(error_kind(&error), "unavailable", "{error}");
     assert_no_data_event(&harness, &received, part);
 }
@@ -3639,17 +3710,30 @@ fn the_write_of_the_provider_settings_sends_data_changed_and_a_failed_write_send
         .unwrap_err();
     assert_eq!(error_kind(&error), "invalid", "{error}");
     assert_no_data_event(&harness, &received, part);
+    // The store refuses the write of each command.
+    let turn_on = json!({ "provider": FAKE, "on": true });
+    assert_failed_write_sends_none(
+        &harness,
+        &received,
+        part,
+        "app_meta",
+        "set_api_key_fallback",
+        turn_on.clone(),
+    );
+    assert_failed_write_sends_none(
+        &harness,
+        &received,
+        part,
+        "app_meta",
+        "set_provider_settings",
+        valid_args("set_provider_settings"),
+    );
     // The switch turns the opt-in on, and the map keeps it on. Neither
     // releases a key route, so no supervisor is needed.
-    harness
-        .invoke(
-            "set_api_key_fallback",
-            json!({ "provider": FAKE, "on": true }),
-        )
-        .unwrap();
-    assert_data_event(&received, part);
+    harness.invoke("set_api_key_fallback", turn_on).unwrap();
+    assert_data_event(&received, part, "set_api_key_fallback");
     harness.invoke("set_provider_settings", on).unwrap();
-    assert_data_event(&received, part);
+    assert_data_event(&received, part, "set_provider_settings");
     assert_no_data_event(&harness, &received, part);
 }
 
@@ -3657,9 +3741,10 @@ fn the_write_of_the_provider_settings_sends_data_changed_and_a_failed_write_send
 fn the_write_of_a_repository_trust_sends_data_changed_and_a_failed_write_sends_none() {
     let (harness, received) = data_harness(HubMode::Stopped, None);
     let part = DataPart::RepoTrust;
+    let command = "set_repo_trust";
     let error = harness
         .invoke(
-            "set_repo_trust",
+            command,
             json!({ "path": "relative/folder", "trusted": true }),
         )
         .unwrap_err();
@@ -3670,37 +3755,52 @@ fn the_write_of_a_repository_trust_sends_data_changed_and_a_failed_write_sends_n
     let missing = harness.dir.path().join("gone");
     harness
         .invoke(
-            "set_repo_trust",
+            command,
             json!({ "path": missing.to_string_lossy(), "trusted": false }),
         )
         .unwrap();
     assert_no_data_event(&harness, &received, part);
     let folder = harness.dir.path().join("repo");
     fs::create_dir_all(&folder).unwrap();
-    let info = harness
-        .invoke(
-            "set_repo_trust",
-            json!({ "path": folder.to_string_lossy(), "trusted": true }),
-        )
-        .unwrap();
+    let trust = json!({ "path": folder.to_string_lossy(), "trusted": true });
+    assert_failed_write_sends_none(
+        &harness,
+        &received,
+        part,
+        "trusted_repos",
+        command,
+        trust.clone(),
+    );
+    let info = harness.invoke(command, trust).unwrap();
     assert_eq!(info["trusted"], true, "{info}");
-    assert_data_event(&received, part);
+    assert_data_event(&received, part, command);
     assert_no_data_event(&harness, &received, part);
 }
 
 #[test]
 fn a_new_or_revoked_approval_rule_sends_data_changed_and_a_failed_write_sends_none() {
-    // The supervisor answers each request: "Always allow" writes a rule,
-    // "Allow once" does not.
-    let supervisor: SupervisorAnswer = Box::new(|command| {
-        if let SupervisorCommand::AnswerApproval { reply, .. } = command {
-            let _ = reply.send(Ok(()));
-        }
-    });
+    // The supervisor answers each request. While `refuse` is on, it answers
+    // with an error, as when the write of the rule fails.
+    let refuse = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let supervisor: SupervisorAnswer = {
+        let refuse = Arc::clone(&refuse);
+        Box::new(move |command| {
+            if let SupervisorCommand::AnswerApproval { reply, .. } = command {
+                let answer = if refuse.load(std::sync::atomic::Ordering::SeqCst) {
+                    Err(SupervisorError::NotAnswerable)
+                } else {
+                    Ok(())
+                };
+                let _ = reply.send(answer);
+            }
+        })
+    };
     let (harness, received) = Harness::start(HubMode::Stopped, Some(supervisor), None, |app| {
         listen(app, DATA_CHANGED)
     });
     let part = DataPart::ApprovalRules;
+    let always =
+        json!({ "approvalId": "a1", "answer": { "kind": "always_allow", "choice": "exact" } });
     harness
         .invoke(
             "answer_approval",
@@ -3708,13 +3808,13 @@ fn a_new_or_revoked_approval_rule_sends_data_changed_and_a_failed_write_sends_no
         )
         .unwrap();
     assert_no_data_event(&harness, &received, part);
-    harness
-        .invoke(
-            "answer_approval",
-            json!({ "approvalId": "a1", "answer": { "kind": "always_allow", "choice": "exact" } }),
-        )
-        .unwrap();
-    assert_data_event(&received, part);
+    refuse.store(true, std::sync::atomic::Ordering::SeqCst);
+    let answer = harness.invoke("answer_approval", always.clone());
+    assert!(answer.is_err(), "{answer:?}");
+    assert_no_data_event(&harness, &received, part);
+    refuse.store(false, std::sync::atomic::Ordering::SeqCst);
+    harness.invoke("answer_approval", always).unwrap();
+    assert_data_event(&received, part, "answer_approval");
 
     // A rule in the store, as the supervisor writes it.
     let store = harness.core.store().supervisor();
@@ -3749,10 +3849,17 @@ fn a_new_or_revoked_approval_rule_sends_data_changed_and_a_failed_write_sends_no
         .unwrap_err();
     assert_eq!(error_kind(&error), "not_found", "{error}");
     assert_no_data_event(&harness, &received, part);
-    harness
-        .invoke("revoke_approval_rule", json!({ "ruleId": rule.id }))
-        .unwrap();
-    assert_data_event(&received, part);
+    let revoke = json!({ "ruleId": rule.id });
+    assert_failed_write_sends_none(
+        &harness,
+        &received,
+        part,
+        "approvals",
+        "revoke_approval_rule",
+        revoke.clone(),
+    );
+    harness.invoke("revoke_approval_rule", revoke).unwrap();
+    assert_data_event(&received, part, "revoke_approval_rule");
     assert_no_data_event(&harness, &received, part);
 }
 
@@ -3768,19 +3875,34 @@ fn the_write_of_a_template_sends_data_changed_and_a_failed_write_sends_none() {
         .unwrap_err();
     assert_eq!(error_kind(&error), "invalid", "{error}");
     assert_no_data_event(&harness, &received, part);
+    assert_failed_write_sends_none(
+        &harness,
+        &received,
+        part,
+        "templates",
+        "save_template",
+        valid_args("save_template"),
+    );
     let saved = harness
         .invoke("save_template", valid_args("save_template"))
         .unwrap();
-    assert_data_event(&received, part);
+    assert_data_event(&received, part, "save_template");
     let error = harness
         .invoke("delete_template", json!({ "id": "nothing" }))
         .unwrap_err();
     assert_eq!(error_kind(&error), "not_found", "{error}");
     assert_no_data_event(&harness, &received, part);
-    harness
-        .invoke("delete_template", json!({ "id": saved["id"] }))
-        .unwrap();
-    assert_data_event(&received, part);
+    let delete = json!({ "id": saved["id"] });
+    assert_failed_write_sends_none(
+        &harness,
+        &received,
+        part,
+        "templates",
+        "delete_template",
+        delete.clone(),
+    );
+    harness.invoke("delete_template", delete).unwrap();
+    assert_data_event(&received, part, "delete_template");
     assert_no_data_event(&harness, &received, part);
 }
 
@@ -3817,6 +3939,7 @@ fn the_delete_of_a_worktree_sends_data_changed_and_a_failed_delete_sends_none() 
     let env = Arc::new(AgentEnv::from_vars(vars.clone()));
     let (mut harness, received) = data_harness(HubMode::Stopped, Some(env));
     let part = DataPart::Worktrees;
+    let command = "delete_worktree";
 
     // A closed room with an agent that has a worktree.
     let room_id = "room-wt";
@@ -3855,21 +3978,23 @@ fn the_delete_of_a_worktree_sends_data_changed_and_a_failed_delete_sends_none() 
 
     // An agent with no worktree: no delete, no event.
     let error = harness
-        .invoke(
-            "delete_worktree",
-            json!({ "memberId": REVIEWER, "force": false }),
-        )
+        .invoke(command, json!({ "memberId": REVIEWER, "force": false }))
         .unwrap_err();
     assert_eq!(error_kind(&error), "invalid", "{error}");
     assert_no_data_event(&harness, &received, part);
+    // git refuses the remove of a worktree with a change: no event.
+    fs::write(plan.path.join("work.txt"), "not committed").unwrap();
+    let error = harness
+        .invoke(command, json!({ "memberId": "m-wt", "force": false }))
+        .unwrap_err();
+    assert_eq!(error_kind(&error), "invalid", "{error}");
+    assert!(plan.path.is_dir());
+    assert_no_data_event(&harness, &received, part);
     harness
-        .invoke(
-            "delete_worktree",
-            json!({ "memberId": "m-wt", "force": false }),
-        )
+        .invoke(command, json!({ "memberId": "m-wt", "force": true }))
         .unwrap();
     assert!(!plan.path.exists());
-    assert_data_event(&received, part);
+    assert_data_event(&received, part, command);
     assert_no_data_event(&harness, &received, part);
 }
 
@@ -3902,22 +4027,83 @@ fn the_commands_of_remote_access_and_the_folder_browser_are_stubs() {
     }
 }
 
-/// `resultPreviewBytes` is optional (`docs/design-phone.md`, section 6.5).
+/// `resultPreviewBytes` (`docs/design-phone.md`, section 6.5): both pages
+/// cut a tool result to it, no value and a value over the maximum give the
+/// 16 KiB of today, and 0 keeps no byte (review of PR #559, P1-2).
 #[test]
-fn read_transcript_and_read_turn_take_an_optional_preview_size() {
+fn read_transcript_and_read_turn_cut_a_tool_result_to_the_preview_size() {
+    use ai_chatrooms::commands::RESULT_PREVIEW_BYTES;
+    use ai_chatrooms::model::{SessionId, SessionOrigin, TurnEventKind, TurnTrigger};
+    use ai_chatrooms::store::NewTurn;
+
     let harness = Harness::new(None, None);
-    for args in [
-        valid_args("read_transcript"),
-        json!({ "memberId": REVIEWER, "beforeTurnId": null, "limit": null,
-            "resultPreviewBytes": 2048 }),
+    let length = 20 * 1024;
+    let summary = "r".repeat(length);
+    let turn = TurnId::from("t-preview");
+    harness.block_on(async {
+        let store = harness.core.store().supervisor();
+        let member = MemberId::from(REVIEWER);
+        let session = store
+            .open_session(
+                &member,
+                &SessionId::from("s-preview"),
+                SessionOrigin::Started,
+                Route::Subscription,
+                0,
+            )
+            .await
+            .unwrap();
+        store
+            .begin_turn(&NewTurn {
+                id: turn.clone(),
+                member,
+                session,
+                trigger: TurnTrigger::Delivery,
+                input: "input".into(),
+            })
+            .await
+            .unwrap();
+        store
+            .append_turn_event(
+                &turn,
+                0,
+                TurnEventKind::ToolResult,
+                &json!({ "id": "t", "ok": true, "summary": summary }),
+            )
+            .await
+            .unwrap();
+    });
+    // The bytes of the result that a page keeps, for each command.
+    let kept = |preview: Option<u64>| -> Vec<(usize, Value)> {
+        let mut transcript = json!({ "memberId": REVIEWER, "beforeTurnId": null, "limit": null });
+        let mut one = json!({ "memberId": REVIEWER, "turnId": turn.as_str(), "afterIdx": null });
+        if let Some(preview) = preview {
+            transcript["resultPreviewBytes"] = json!(preview);
+            one["resultPreviewBytes"] = json!(preview);
+        }
+        let page = harness.invoke("read_transcript", transcript).unwrap();
+        assert_command_result("read_transcript", &page);
+        let page_event = page[0]["events"][0].clone();
+        let one_event = harness.invoke("read_turn", one).unwrap()["events"][0].clone();
+        [page_event, one_event]
+            .into_iter()
+            .map(|event| {
+                let payload: Value =
+                    serde_json::from_str(event["payload"].as_str().unwrap()).unwrap();
+                let summary = payload["summary"].as_str().unwrap();
+                let text = summary.rsplit_once('\n').map_or(summary, |(kept, _)| kept);
+                (text.len(), event["cutBytes"].clone())
+            })
+            .collect()
+    };
+    let default = RESULT_PREVIEW_BYTES;
+    for (preview, bytes) in [
+        (None, default),
+        (Some(2048), 2048),
+        (Some(0), 0),
+        (Some(u64::from(u32::MAX)), default),
     ] {
-        let turns = harness.invoke("read_transcript", args).unwrap();
-        assert_command_result("read_transcript", &turns);
+        let expected = (bytes, json!(length - bytes));
+        assert_eq!(kept(preview), [expected.clone(), expected], "{preview:?}");
     }
-    // No turn row: the same answer with and with no preview size.
-    let mut with_size = valid_args("read_turn");
-    with_size["resultPreviewBytes"] = json!(2048);
-    let plain = harness.invoke("read_turn", valid_args("read_turn"));
-    let sized = harness.invoke("read_turn", with_size);
-    assert_eq!(plain, sized);
 }

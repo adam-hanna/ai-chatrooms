@@ -25,7 +25,8 @@ use ai_chatrooms::model::{
     RoomAction, RoomEventKind, RoomEventView, RoomSettings, RoomSummary, Route,
 };
 use ai_chatrooms::notify::{
-    Desktop, Notices, Notifier, NotifierOptions, Permission, StartState, TEST_TEXT,
+    Desktop, NoticeKind, Notices, Notifier, NotifierOptions, Permission, PhoneNotice, PhoneNotices,
+    StartState, TEST_TEXT,
 };
 use ai_chatrooms::process::ProcessManager;
 use ai_chatrooms::state::{Core, CoreParts};
@@ -873,4 +874,122 @@ fn moderator(provider: &ProviderId) -> ai_chatrooms::model::NewModerator {
             compact_threshold: None,
         },
     }
+}
+
+// ---------------------------------------------------------------------------
+// Phone issue 0.2 (`docs/design-phone.md`, section 17): the hook of the
+// phones gets each merged notice after the rules of the desktop, but the
+// rule about the window in front.
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct RecordingPhones {
+    notices: Mutex<Vec<PhoneNotice>>,
+}
+
+impl RecordingPhones {
+    fn notices(&self) -> Vec<PhoneNotice> {
+        self.notices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl PhoneNotices for RecordingPhones {
+    fn notice(&self, notice: &PhoneNotice) {
+        self.notices
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(notice.clone());
+    }
+}
+
+impl Harness {
+    fn phones(&self) -> Arc<RecordingPhones> {
+        let phones = Arc::new(RecordingPhones::default());
+        self.notifier
+            .set_phone_notices(Some(Arc::clone(&phones) as Arc<dyn PhoneNotices>));
+        phones
+    }
+
+    /// Waits until the phones have `count` notices, then one more window.
+    async fn phone_notices(&self, phones: &RecordingPhones, count: usize) -> Vec<PhoneNotice> {
+        let start = Instant::now();
+        while phones.notices().len() < count {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "only {:?}",
+                phones.notices()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(WINDOW * 2).await;
+        let notices = phones.notices();
+        for notice in &notices {
+            assert!(!notice.text.contains(MARKER), "{notice:?}");
+            assert!(!notice.text.contains('/'), "{notice:?}");
+        }
+        notices
+    }
+}
+
+#[tokio::test]
+async fn the_phones_get_one_merged_notice_with_its_count_also_while_the_window_is_focused() {
+    let h = Harness::new().await;
+    let room = h.room("billing").await;
+    let member = h.member(&room, "impl").await;
+    let other = h.member(&room, "review").await;
+    let phones = h.phones();
+    h.desktop.focused.store(true, Ordering::SeqCst);
+    for (id, who) in [("a1", &member), ("a2", &other), ("a3", &member)] {
+        h.approval(&room, who, id, ApprovalState::Open);
+    }
+    assert_eq!(
+        h.phone_notices(&phones, 1).await,
+        [PhoneNotice {
+            room: room.id.clone(),
+            kind: NoticeKind::Approval,
+            count: 3,
+            text: "\"billing\": 3 approvals wait".into(),
+        }]
+    );
+    // The window has the focus: the desktop shows nothing, as today.
+    assert!(h.desktop.shown().is_empty());
+}
+
+#[tokio::test]
+async fn a_notice_that_the_settings_turn_off_or_that_ends_in_the_window_never_reaches_the_phones() {
+    let h = Harness::new().await;
+    let room = h.room("billing").await;
+    let member = h.member(&room, "impl").await;
+    let other = h.member(&room, "review").await;
+    let core = h.core().await;
+    let mut settings = get_notification_settings_with(&core).await.unwrap();
+    settings.approval = false;
+    set_notification_settings_with(&core, settings)
+        .await
+        .unwrap();
+    let phones = h.phones();
+    // The switch "approval" is off.
+    h.approval(&room, &member, "a1", ApprovalState::Open);
+    // The error of "review" ends in the window: "still true" is false.
+    h.status(&other, MemberState::Idle, None).await;
+    h.status(&other, MemberState::Error, None).await;
+    h.status(&other, MemberState::Idle, None).await;
+    // The error of "impl" stays, and its switch is on.
+    h.status(&member, MemberState::Idle, None).await;
+    h.status(&member, MemberState::Error, None).await;
+    let notices = h.phone_notices(&phones, 1).await;
+    let texts: Vec<&str> = notices.iter().map(|notice| notice.text.as_str()).collect();
+    assert_eq!(texts, ["\"billing\": \"impl\" stopped with an error"]);
+    // The desktop gets the same notice: the window has no focus.
+    assert_eq!(h.desktop.shown(), texts);
+
+    // With no phones, no later notice reaches the old ones.
+    h.notifier.set_phone_notices(None);
+    h.status(&member, MemberState::Idle, None).await;
+    h.status(&member, MemberState::Error, None).await;
+    tokio::time::sleep(WINDOW * 3).await;
+    assert_eq!(phones.notices().len(), 1);
 }

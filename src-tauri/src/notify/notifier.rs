@@ -24,10 +24,8 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::desktop::{Desktop, Permission};
-use super::rules::{
-    Merged, NoticeDraft, Pending, Rules, Signal, WINDOW, decide, named_member, text,
-};
-use super::{Notices, NotifyError, PhoneNotices};
+use super::rules::{Merged, Pending, Rules, Signal, WINDOW, decide, named_member, text};
+use super::{Notices, NotifyError, PhoneNotice, PhoneNotices};
 use crate::events::{EventSink, UiEvent};
 use crate::store::Store;
 
@@ -75,23 +73,19 @@ struct Shared {
     asked: AtomicBool,
     /// The log has the line of a denied permission.
     denied_logged: AtomicBool,
-    /// Phone issue 0.2: the phones that get each decided notice
+    /// Phone issue 0.2: the phones that get each merged notice
     /// (`docs/design-phone.md`, section 17).
     phones: Mutex<Option<Arc<dyn PhoneNotices>>>,
 }
 
 impl Shared {
-    /// Gives a decided notice to the phones, when remote access set them.
-    /// The lock is held only for the copy of the handle.
-    fn to_phones(&self, draft: &NoticeDraft) {
-        let phones = self
-            .phones
+    /// The phones, when remote access set them. The lock is held only for
+    /// the copy of the handle.
+    fn phones(&self) -> Option<Arc<dyn PhoneNotices>> {
+        self.phones
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if let Some(phones) = phones {
-            phones.notice(draft);
-        }
+            .clone()
     }
 
     /// Runs one desktop call in a blocking task, with the time limit.
@@ -340,12 +334,20 @@ async fn run(
 ) {
     let mut pending = Pending::new(options.window);
     let mut sent: VecDeque<Instant> = VecDeque::new();
+    // Phone issue 0.2 (`docs/design-phone.md`, section 17): the merge window
+    // and the limit of the phones. Only the rule about the window in front
+    // is not in this path, so the desktop path does not change.
+    let mut phone_pending = Pending::new(options.window);
+    let mut phone_sent: VecDeque<Instant> = VecDeque::new();
     let mut focus = FocusCache {
         valid: options.focus_cache,
         last: None,
     };
     loop {
-        let due = pending.next_due();
+        let due = match (pending.next_due(), phone_pending.next_due()) {
+            (Some(desktop), Some(phones)) => Some(desktop.min(phones)),
+            (desktop, phones) => desktop.or(phones),
+        };
         let wait = async move {
             match due {
                 Some(due) => tokio::time::sleep_until(due).await,
@@ -359,14 +361,16 @@ async fn run(
                 };
                 if let Signal::RoomDeleted { room } = &signal {
                     pending.drop_room(room);
+                    phone_pending.drop_room(room);
                 }
                 let Some(draft) = decide(&mut rules, &signal) else {
                     continue;
                 };
-                // Phone issue 0.2 (`docs/design-phone.md`, section 17): the
-                // phones get each decided notice, before the rule about the
-                // window in front, which applies only to the computer.
-                shared.to_phones(&draft);
+                // Phone issue 0.2: the phones get the draft with no check of
+                // the focus, which applies only to the computer.
+                if shared.phones().is_some() {
+                    phone_pending.add(draft.clone(), Instant::now());
+                }
                 // The window is in front: the UI shows the same fact, also
                 // while the view "Agents" hides the chat (section 10.1).
                 if focus.is_focused(&shared).await {
@@ -377,6 +381,8 @@ async fn run(
             }
             () = wait => {
                 flush(&mut pending, &mut sent, &rules, &store, &shared, &options).await;
+                flush_phones(&mut phone_pending, &mut phone_sent, &rules, &store, &shared, &options)
+                    .await;
             }
         }
     }
@@ -418,6 +424,50 @@ async fn flush(
     }
 }
 
+/// Phone issue 0.2 (`docs/design-phone.md`, section 17): gives each merged
+/// notice of the phones whose window ended to the phones, with the rules of
+/// [`flush`] and [`send_one`] but the focus and the permission of the OS.
+async fn flush_phones(
+    pending: &mut Pending,
+    sent: &mut VecDeque<Instant>,
+    rules: &Rules,
+    store: &Store,
+    shared: &Shared,
+    options: &NotifierOptions,
+) {
+    let now = Instant::now();
+    for mut merged in pending.take_due(now) {
+        if !rules.still_true(&mut merged) {
+            continue;
+        }
+        while sent
+            .front()
+            .is_some_and(|at| now.duration_since(*at) >= options.window)
+        {
+            sent.pop_front();
+        }
+        if sent.len() >= options.max_per_window.max(1) {
+            let later = sent.front().map_or(now, |at| *at + options.window);
+            pending.defer(merged, later);
+            continue;
+        }
+        // Remote access can remove the phones while the window is open.
+        let Some(phones) = shared.phones() else {
+            continue;
+        };
+        let Some(text) = notice_text(&merged, store, options).await else {
+            continue;
+        };
+        phones.notice(&PhoneNotice {
+            room: merged.room.clone(),
+            kind: merged.kind,
+            count: merged.count,
+            text,
+        });
+        sent.push_back(now);
+    }
+}
+
 /// Reads the settings and the names, checks the focus and the permission,
 /// and sends one notice. `true` when the desktop took it.
 async fn send_one(
@@ -426,62 +476,9 @@ async fn send_one(
     shared: &Shared,
     options: &NotifierOptions,
 ) -> bool {
-    let limit = options.call_limit;
     let kind = merged.kind;
-    let settings = match tokio::time::timeout(limit, store.notification_settings()).await {
-        Ok(Ok(settings)) => settings,
-        Ok(Err(error)) => {
-            tracing::warn!(%error, ?kind, "no notice: cannot read the notification settings");
-            return false;
-        }
-        Err(_) => {
-            tracing::warn!(
-                ?kind,
-                "no notice: the read of the notification settings did not end in time"
-            );
-            return false;
-        }
-    };
-    if !kind.enabled(&settings) {
+    let Some(body) = notice_text(merged, store, options).await else {
         return false;
-    }
-    // The names come from the store at the send: a room or member that is
-    // gone (a delete) gives no notice.
-    let room = match tokio::time::timeout(limit, store.room(&merged.room)).await {
-        Ok(Ok(Some(room))) => room,
-        Ok(Ok(None)) => {
-            tracing::debug!(room = %merged.room, ?kind, "no notice: the room is gone");
-            return false;
-        }
-        Ok(Err(error)) => {
-            tracing::warn!(%error, ?kind, "no notice: cannot read the room");
-            return false;
-        }
-        Err(_) => {
-            tracing::warn!(?kind, "no notice: the read of the room did not end in time");
-            return false;
-        }
-    };
-    let agent = match named_member(merged) {
-        None => None,
-        Some(id) => match tokio::time::timeout(limit, store.member(id)).await {
-            Ok(Ok(Some(member))) if member.room_id == room.id => Some(member.name),
-            Ok(Ok(_)) => {
-                tracing::debug!(member = %id, ?kind, "no notice: the member is gone");
-                return false;
-            }
-            Ok(Err(error)) => {
-                tracing::warn!(%error, ?kind, "no notice: cannot read the member");
-                return false;
-            }
-            Err(_) => {
-                tracing::warn!(
-                    ?kind,
-                    "no notice: the read of the member did not end in time"
-                );
-                return false;
-            }
-        },
     };
     if shared.is_focused().await {
         tracing::debug!(?kind, "no notice: the main window has the focus");
@@ -500,7 +497,6 @@ async fn send_one(
             return false;
         }
     }
-    let body = text(merged, &room.name, agent.as_deref());
     match shared.show(body).await {
         Ok(()) => {
             tracing::debug!(room = %merged.room, ?kind, count = merged.count, "notice sent");
@@ -513,122 +509,66 @@ async fn send_one(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::sync::atomic::AtomicUsize;
-
-    use super::*;
-    use crate::events::RecordingSink;
-    use crate::model::{ApprovalId, ApprovalState, ApprovalView, MemberId, RoomId};
-    use crate::notify::rules::NoticeKind;
-
-    /// A desktop whose main window always has the focus.
-    struct FocusedDesktop {
-        shown: AtomicUsize,
-    }
-
-    impl Desktop for FocusedDesktop {
-        fn is_focused(&self) -> bool {
-            true
+/// Reads the settings and the names, and gives the text of the notice.
+/// `None` when the switch of its kind is off, when the room or the member
+/// is gone, or when a read fails.
+async fn notice_text(merged: &Merged, store: &Store, options: &NotifierOptions) -> Option<String> {
+    let limit = options.call_limit;
+    let kind = merged.kind;
+    let settings = match tokio::time::timeout(limit, store.notification_settings()).await {
+        Ok(Ok(settings)) => settings,
+        Ok(Err(error)) => {
+            tracing::warn!(%error, ?kind, "no notice: cannot read the notification settings");
+            return None;
         }
-        fn permission(&self) -> Result<Permission, String> {
-            Ok(Permission::Granted)
+        Err(_) => {
+            tracing::warn!(
+                ?kind,
+                "no notice: the read of the notification settings did not end in time"
+            );
+            return None;
         }
-        fn request_permission(&self) -> Result<Permission, String> {
-            Ok(Permission::Granted)
+    };
+    if !kind.enabled(&settings) {
+        return None;
+    }
+    // The names come from the store at the send: a room or member that is
+    // gone (a delete) gives no notice.
+    let room = match tokio::time::timeout(limit, store.room(&merged.room)).await {
+        Ok(Ok(Some(room))) => room,
+        Ok(Ok(None)) => {
+            tracing::debug!(room = %merged.room, ?kind, "no notice: the room is gone");
+            return None;
         }
-        fn show(&self, _text: &str) -> Result<(), String> {
-            self.shown.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+        Ok(Err(error)) => {
+            tracing::warn!(%error, ?kind, "no notice: cannot read the room");
+            return None;
         }
-    }
-
-    #[derive(Default)]
-    struct RecordingPhones {
-        drafts: Mutex<Vec<NoticeDraft>>,
-    }
-
-    impl PhoneNotices for RecordingPhones {
-        fn notice(&self, draft: &NoticeDraft) {
-            self.drafts.lock().unwrap().push(draft.clone());
+        Err(_) => {
+            tracing::warn!(?kind, "no notice: the read of the room did not end in time");
+            return None;
         }
-    }
-
-    fn approval(id: &str) -> UiEvent {
-        UiEvent::ApprovalChanged(ApprovalView {
-            id: ApprovalId::from(id),
-            room_id: RoomId::from("r1"),
-            member_id: MemberId::from("m1"),
-            member_name: Some("impl".into()),
-            room_name: Some("billing".into()),
-            tool: "Bash".into(),
-            input: "{}".into(),
-            cwd: None,
-            note: None,
-            state: ApprovalState::Open,
-            reason: None,
-            remember: false,
-            created_at: 0,
-            answered_at: None,
-            choices: Vec::new(),
-            unsandboxed: false,
-        })
-    }
-
-    /// Phone issue 0.2: the phones get each decided notice also while the
-    /// main window has the focus, and the desktop rule does not change.
-    #[tokio::test]
-    async fn the_phones_get_each_decided_notice_before_the_rule_of_the_window_in_front() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(&dir.path().join(crate::store::DATABASE_FILE))
-            .await
-            .unwrap();
-        let sink = Arc::new(RecordingSink::new());
-        let desktop = Arc::new(FocusedDesktop {
-            shown: AtomicUsize::new(0),
-        });
-        let options = NotifierOptions {
-            window: Duration::from_millis(50),
-            focus_cache: Duration::ZERO,
-            ..NotifierOptions::default()
-        };
-        let (notifier, task) = Notifier::start(
-            sink.clone(),
-            store.clone(),
-            desktop.clone(),
-            StartState::empty(),
-            options,
-        )
-        .await;
-        let phones = Arc::new(RecordingPhones::default());
-        notifier.set_phone_notices(Some(phones.clone()));
-        notifier.emit(approval("a1"));
-        let limit = Instant::now() + Duration::from_secs(10);
-        while phones.drafts.lock().unwrap().is_empty() {
-            assert!(Instant::now() < limit, "the phones got no notice");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let drafts = phones.drafts.lock().unwrap().clone();
-        assert_eq!(drafts.len(), 1);
-        assert_eq!(drafts[0].kind, NoticeKind::Approval);
-        assert_eq!(drafts[0].approval, Some(ApprovalId::from("a1")));
-
-        // The window has the focus: the desktop shows nothing, as today.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(desktop.shown.load(Ordering::SeqCst), 0);
-        // The event still went to the wrapped sink.
-        assert_eq!(sink.events().len(), 1);
-
-        // A remove: no later notice goes to the old phones, and a notice
-        // with no phones fails nothing.
-        notifier.set_phone_notices(None);
-        notifier.emit(approval("a2"));
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(phones.drafts.lock().unwrap().len(), 1);
-        assert_eq!(desktop.shown.load(Ordering::SeqCst), 0);
-
-        notifier.close();
-        task.await.unwrap();
-        store.close().await;
-    }
+    };
+    let agent = match named_member(merged) {
+        None => None,
+        Some(id) => match tokio::time::timeout(limit, store.member(id)).await {
+            Ok(Ok(Some(member))) if member.room_id == room.id => Some(member.name),
+            Ok(Ok(_)) => {
+                tracing::debug!(member = %id, ?kind, "no notice: the member is gone");
+                return None;
+            }
+            Ok(Err(error)) => {
+                tracing::warn!(%error, ?kind, "no notice: cannot read the member");
+                return None;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    ?kind,
+                    "no notice: the read of the member did not end in time"
+                );
+                return None;
+            }
+        },
+    };
+    Some(text(merged, &room.name, agent.as_deref()))
 }

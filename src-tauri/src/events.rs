@@ -215,7 +215,19 @@ pub trait EventSink: Send + Sync {
 /// target, and returns. It does no other work under the lock and never
 /// waits, so each screen sees the same order and a slow phone never delays
 /// the window, the hub or another phone. Each target must therefore keep
-/// the rule of [`EventSink::emit`]: it never waits.
+/// the rule of [`EventSink::emit`]: it never waits. Two more rules hold for
+/// each target, because its `emit` runs under the lock:
+///
+/// - It never calls back into the same `FanoutSink` (`emit`, `add_target`,
+///   `remove_target`, `target_count`): the lock is not reentrant, so the
+///   thread would lock itself.
+/// - It never panics: a panic under the lock goes into the caller of
+///   `emit`, for example the task of the hub.
+///
+/// The `lost` mark of the activity lane (`ActivityEvent::lost`) is not a
+/// part of an event that `emit` gets: each lane sets it when it drops an
+/// activity event. So `FanoutSink` passes each activity event as it is, and
+/// the lanes of a phone (issue 2.1) set their own mark.
 ///
 /// An add or a remove of a target takes the same lock, so a new target gets
 /// each event that `emit` starts after the add, and no event before it.
