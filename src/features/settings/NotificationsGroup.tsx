@@ -5,9 +5,16 @@
 
 import { type JSX, useId, useState } from "react";
 import type { NotificationSettings } from "../../bindings/NotificationSettings";
+import { COMMANDS } from "../../core/commands";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
+import { platform } from "../../core/platform";
+import { LateLine } from "../roomSettings/LateLine";
+import { pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
 import "./settings.css";
+
+/** The phone: why Back waits while a switch saves. */
+export const NOTIFICATIONS_REASON = pageWriteReason("Saving the setting.");
 
 export type NotificationsGroupProps = {
   settings: NotificationSettings;
@@ -68,6 +75,10 @@ export const TEST_SENT =
 export function NotificationsGroup(props: NotificationsGroupProps): JSX.Element {
   const id = useId();
   const [saving, setSaving] = useState<Toggle | null>(null);
+  const write = usePageWrite(saving !== null, NOTIFICATIONS_REASON, {
+    key: "settings:notifications",
+    what: "The notification settings were not saved",
+  });
   const [saveError, setSaveError] = useState<CoreError | null>(null);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<
@@ -80,8 +91,10 @@ export function NotificationsGroup(props: NotificationsGroupProps): JSX.Element 
     setSaveError(null);
     try {
       await props.onSave({ ...props.settings, [key]: on });
+      write.succeeded();
     } catch (reason: unknown) {
       setSaveError(toCoreError(reason));
+      write.failed(reason);
     } finally {
       setSaving(null);
     }
@@ -127,16 +140,20 @@ export function NotificationsGroup(props: NotificationsGroupProps): JSX.Element 
         </div>
       ))}
       <div aria-live="polite">{saving !== null && <p className="hint">Saving…</p>}</div>
+      <LateLine late={write.late} />
       {saveError !== null && (
         <p className="field-error" role="alert">
           The setting was not saved: {errorText(saveError)}
         </p>
       )}
-      <div className="settings-actions">
-        <button type="button" aria-disabled={testing} onClick={() => void test()}>
-          {testing ? "Sending…" : "Send a test notification"}
-        </button>
-      </div>
+      {/* The phone (phone issue 3.3): the test shows a notification of the computer. */}
+      {platform.canRun(COMMANDS.sendTestNotification) && (
+        <div className="settings-actions">
+          <button type="button" aria-disabled={testing} onClick={() => void test()}>
+            {testing ? "Sending…" : "Send a test notification"}
+          </button>
+        </div>
+      )}
       <div aria-live="polite">
         {testResult?.kind === "sent" && <p className="hint">{TEST_SENT}</p>}
       </div>

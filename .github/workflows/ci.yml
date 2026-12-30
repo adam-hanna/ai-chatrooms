@@ -40,8 +40,11 @@ jobs:
   macos:
     name: macOS (all checks and app bundle)
     runs-on: macos-15
-    # A step that hangs ends the job, not after the default of 6 hours.
-    timeout-minutes: 30
+    # A step that hangs ends the job, not after the default of 6 hours. On
+    # 2026-12-30 (UTC) 11 macOS jobs ended at the old limit of 30 minutes
+    # (four of them between 19:18 and 19:40; `scripts/check.mjs` took
+    # 1,648 s, then the bundle step was stopped), so the limit is 60.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -109,8 +112,12 @@ jobs:
   linux:
     name: Linux (all checks and builds)
     runs-on: ubuntu-24.04
-    # A step that hangs ends the job, not after the default of 6 hours.
-    timeout-minutes: 30
+    # A step that hangs ends the job, not after the default of 6 hours. On
+    # 2026-12-30 Linux jobs that passed took up to 27 minutes, and one job
+    # was stopped at the old limit of 30 minutes (run 52820890651, attempt 1;
+    # attempt 2 passed). With the full 19 minutes of the system packages
+    # step, the worst case is about 46 minutes, so the limit is 60.
+    timeout-minutes: 60
     env:
       # The system packages that Tauri needs, and zsh for the differential
       # test of the shell splitter (tests/shell_line_shells.rs, #499).
@@ -161,9 +168,9 @@ jobs:
         # continues them on a new connection. Before the retry,
         # `dpkg --configure -a` finishes the packages that a stopped try left
         # unpacked. Its error does not stop the step: the retry then gives the
-        # real error. The step limit stops a hang, and the job limit (30
-        # minutes) still has room for the checks (about 10 minutes with a cold
-        # cache).
+        # real error. The step limit stops a hang, and the job limit (60
+        # minutes) still has room for the checks (up to 27 minutes on
+        # 2026-12-30).
         timeout-minutes: 19
         env:
           CACHE_HIT: ${{ steps.apt-cache.outputs.cache-hit }}

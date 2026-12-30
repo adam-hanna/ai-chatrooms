@@ -1,0 +1,41 @@
+/*
+ * The phone form of the settings page (docs/design-phone.md, section 14.2,
+ * "Settings"; phone issue 3.3): a list of the groups, and one group as a page
+ * of the shell. Each rule starts with [data-form="phone"] (section 14.1).
+ */
+
+[data-form="phone"] .settings-page {
+  box-sizing: border-box;
+  max-width: none;
+  width: 100%;
+  padding: var(--space-3);
+}
+
+[data-form="phone"] .settings-phone-list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+[data-form="phone"] .settings-phone-row {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 44px;
+  text-align: start;
+}
+
+[data-form="phone"] .settings-group {
+  min-width: 0;
+  margin: 0;
+}
+
+[data-form="phone"] .settings-actions {
+  flex-wrap: wrap;
+}
+
+[data-form="phone"] .settings-path {
+  overflow-wrap: anywhere;
+}

@@ -52,6 +52,7 @@ import {
   MAX_NAME_LEN,
 } from "./validate";
 import "./agentForm.css";
+import "./agentForm.phone.css";
 
 export type { AdoptDraft, SessionsApi } from "./ExistingSession";
 export { adoptError, adoptOf, NO_ADOPT } from "./ExistingSession";

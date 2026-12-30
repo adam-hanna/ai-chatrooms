@@ -15,6 +15,7 @@ import type { RoomSettings as Settings } from "../../bindings/RoomSettings";
 import type { RoomSummary } from "../../bindings/RoomSummary";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
+import { platform } from "../../core/platform";
 import { ChangedLine } from "../settings/ChangedLine";
 import {
   checkSettings,
@@ -26,6 +27,12 @@ import {
 } from "./form";
 import { GuardrailField } from "./GuardrailField";
 import "./roomSettings.css";
+import "./roomSettings.phone.css";
+import { LateLine } from "./LateLine";
+import { pageWriteReason, usePageWrite } from "./pageWrite";
+
+/** The phone: why Back waits while the room settings save. */
+export const ROOM_SETTINGS_REASON = pageWriteReason("Saving the room settings.");
 
 export type RoomSettingsProps = {
   room: RoomSummary;
@@ -64,6 +71,12 @@ export function RoomSettings(props: RoomSettingsProps): JSX.Element {
   const [base, setBase] = useState<Loaded>(() => loadedOf(room));
   const [checked, setChecked] = useState(false);
   const [saving, setSaving] = useState(false);
+  // The phone: the page of the room waits for the save, at most 30 s.
+  const write = usePageWrite(saving, ROOM_SETTINGS_REASON, {
+    key: `room-settings:${room.id}`,
+    what: `The settings of the room ${room.name} were not saved`,
+    roomId: room.id,
+  });
   const [error, setError] = useState<CoreError | null>(null);
   const briefField = useRef<HTMLTextAreaElement>(null);
 
@@ -92,6 +105,9 @@ export function RoomSettings(props: RoomSettingsProps): JSX.Element {
   };
 
   useEffect(() => {
+    // The phone: the form is a page, and its heading takes the focus (the
+    // shell). A field with the focus would open the keyboard at once.
+    if (platform.form === "phone") return;
     briefField.current?.focus();
   }, []);
 
@@ -123,10 +139,14 @@ export function RoomSettings(props: RoomSettingsProps): JSX.Element {
     setSaving(true);
     try {
       await props.onSave(patch);
-      props.onClose();
+      write.succeeded();
+      // The form ends its hold of the page also when the caller keeps it.
+      setSaving(false);
+      if (!write.gone()) props.onClose();
     } catch (reason: unknown) {
       setError(toCoreError(reason));
       setSaving(false);
+      write.failed(reason);
     }
   }
 
@@ -191,6 +211,7 @@ export function RoomSettings(props: RoomSettingsProps): JSX.Element {
           <span className="room-settings-untrusted">{errorText(error)}</span>
         </p>
       )}
+      <LateLine late={write.late} />
     </form>
   );
 }
