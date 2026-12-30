@@ -38,7 +38,7 @@ name: Release
 #   own, checks the file names and compares the hash of each file with the
 #   output of the job that built it. Then it makes a signed build provenance
 #   attestation of the four files (issue #361). A user checks it with
-#   `gh attestation verify` (README, "Install").
+#   `gh attestation verify` (https://adam-hanna.github.io/ai-chatrooms/install#verify).
 # - `release` (contents: write) runs no checkout and no build code. It makes
 #   the same checks, writes SHA256SUMS from the job outputs and makes the
 #   draft release.
@@ -58,7 +58,7 @@ name: Release
 #
 # The Windows installer has no signature: no code signing certificate
 # exists. Windows SmartScreen warns at the first start of the installer
-# (README, "Install on Windows (preview)"). The Windows job gets no secret.
+# (https://adam-hanna.github.io/ai-chatrooms/install#windows). The Windows job gets no secret.
 #
 # The Linux files have no signature of their own. The attestation is the check
 # of their origin. The Linux job gets no secret.
@@ -952,18 +952,18 @@ jobs:
           if [ "$DEVELOPER_ID" = true ]; then
             signature="a Developer ID signature, notarized"
           else
-            signature="an ad-hoc signature. The first start needs \"Open Anyway\" (README, \"Install\")"
+            signature="an ad-hoc signature. The first start needs \"Open Anyway\" (https://adam-hanna.github.io/ai-chatrooms/install#first-start)"
           fi
           verify="--repo $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --source-digest $GITHUB_SHA"
           notes="AI Chatrooms $VERSION.
 
           **macOS:** \`$DMG_NAME\`, for macOS 15 or later on Apple silicon, with $signature.
 
-          **Windows (preview):** \`$INSTALLER_NAME\`, for Windows on x64. Preview, unsigned. The owner of this repository ran the app by hand on Windows with the real Claude Code and Codex CLIs. The automated tests on Windows use simulated CLIs, and no live test suite ran on Windows. Windows SmartScreen warns when you start the installer: click \"More info\", then \"Run anyway\". With Smart App Control on, Windows blocks the installer, and the preview cannot be installed. The installer installs the app for your user account only and needs no administrator rights. The app needs Git for Windows (README, \"Install on Windows (preview)\").
+          **Windows (preview):** \`$INSTALLER_NAME\`, for Windows on x64. Preview, unsigned. The owner of this repository ran the app by hand on Windows with the real Claude Code and Codex CLIs. The automated tests on Windows use simulated CLIs, and no live test suite ran on Windows. Windows SmartScreen warns when you start the installer: click \"More info\", then \"Run anyway\". With Smart App Control on, Windows blocks the installer, and the preview cannot be installed. The installer installs the app for your user account only and needs no administrator rights. The app needs Git for Windows (https://adam-hanna.github.io/ai-chatrooms/install#windows).
 
-          **Linux (preview):** \`$DEB_NAME\` for Debian 12 or later and Ubuntu 22.04 or later, and \`$APPIMAGE_NAME\` for other distributions with glibc 2.35 or later, both for x64. Preview: built and tested with simulated CLIs only, on a virtual screen with no graphics card; not yet run with the real Claude Code and Codex CLIs on Linux, and not yet started by a person on a Linux desktop. The app needs git (README, \"Install on Linux (preview)\").
+          **Linux (preview):** \`$DEB_NAME\` for Debian 12 or later and Ubuntu 22.04 or later, and \`$APPIMAGE_NAME\` for other distributions with glibc 2.35 or later, both for x64. Preview: built and tested with simulated CLIs only, on a virtual screen with no graphics card; not yet run with the real Claude Code and Codex CLIs on Linux, and not yet started by a person on a Linux desktop. The app needs git (https://adam-hanna.github.io/ai-chatrooms/install#linux).
 
-          Built from $GITHUB_SHA ($GITHUB_REF_NAME). SHA256SUMS holds the SHA-256 checksum of each of the four files. A check with it (\`shasum -a 256 -c --ignore-missing SHA256SUMS\` on macOS, \`Get-FileHash\` in PowerShell on Windows, \`sha256sum -c --ignore-missing SHA256SUMS\` on Linux) finds a damaged download only: a person who can replace a file can replace SHA256SUMS too. To check that this workflow of $GITHUB_REPOSITORY built a file from the commit $GITHUB_SHA, run \`gh attestation verify <file> $verify\` with the name of the file (README, \"Install\")."
+          Built from $GITHUB_SHA ($GITHUB_REF_NAME). SHA256SUMS holds the SHA-256 checksum of each of the four files. A check with it (\`shasum -a 256 -c --ignore-missing SHA256SUMS\` on macOS, \`Get-FileHash\` in PowerShell on Windows, \`sha256sum -c --ignore-missing SHA256SUMS\` on Linux) finds a damaged download only: a person who can replace a file can replace SHA256SUMS too. To check that this workflow of $GITHUB_REPOSITORY built a file from the commit $GITHUB_SHA, run \`gh attestation verify <file> $verify\` with the name of the file (https://adam-hanna.github.io/ai-chatrooms/install#verify)."
           gh release create "$TAG" \
             --repo "$GITHUB_REPOSITORY" \
             --draft \

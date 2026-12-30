@@ -22,7 +22,8 @@ Version 0.1.0 is published (29 December 2026). The steps of a release:
 3. Start the workflow "Release" by hand on `develop` (`gh workflow run release.yml --ref develop`). It makes the draft release.
 4. Look by eye at the draft build, and install the Windows preview by hand on a Windows 11 machine (`docs/windows.md`, "Not verified on Windows").
 5. Merge `develop` into `main`.
-6. Publish the draft (the owner decides each publish). The publish makes the tag `v<version>`. The tag starts no workflow (issue #497).
+6. Check that the workflow "Pages" deployed the documentation site from `main` (the push of step 5) with no error. The release notes link to the site.
+7. Publish the draft (the owner decides each publish). The publish makes the tag `v<version>`. The tag starts no workflow (issue #497).
 
 The Linux preview of 0.1.0 needed no step of the owner: it ships with no start on a real Linux desktop (owner decision of 28 December 2026; `docs/design-m4.md`, section 11.5, "Not verified on Linux").
 
