@@ -15,6 +15,7 @@ const WITH_UNTIL = {
   room_busy: "Waiting for a turn slot",
   turn_limit: "Held until 14:05: 30 turns in an hour",
   rate_limited: "Rate limited, next try at 14:05",
+  app_update: "Held: the app updates",
 } satisfies Record<HoldReason, string>;
 
 const WITHOUT_UNTIL = {
@@ -22,6 +23,7 @@ const WITHOUT_UNTIL = {
   room_busy: "Waiting for a turn slot",
   turn_limit: "Held: 30 turns in an hour",
   rate_limited: "Rate limited",
+  app_update: "Held: the app updates",
 } satisfies Record<HoldReason, string>;
 
 function rows<T extends string>(table: Record<T, string>): [T, string][] {

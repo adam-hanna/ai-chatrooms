@@ -14,6 +14,7 @@ mod ids;
 mod rows;
 mod settings;
 mod trust;
+mod update;
 mod view;
 mod worktree;
 
@@ -25,6 +26,7 @@ pub use ids::*;
 pub use rows::*;
 pub use settings::*;
 pub use trust::*;
+pub use update::*;
 pub use view::*;
 pub use worktree::*;
 

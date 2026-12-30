@@ -10,7 +10,10 @@
 //! must have a command that returns the same state. The UI listens first and then
 //! calls the command.
 //!
-//! The core sends each event except `core://ready` through [`EventSink`]. The
+//! The core sends each event except `core://ready` and `update://changed`
+//! through [`EventSink`]. `update://changed` must also go out while the core
+//! stops (`docs/design-updater.md`, section 4.2), so it uses
+//! `AppHandle::emit` ([`emit_update_changed`]). The
 //! hub, the supervisor and `cli_env` hold an `Arc<dyn EventSink>`. The app gives
 //! them a [`TauriSink`]. Tests give them a [`RecordingSink`].
 
@@ -27,7 +30,7 @@ use crate::commands::AppInfo;
 use crate::error::Result;
 use crate::model::{
     ActivityEvent, ApprovalView, MemberView, MessageView, ProviderStatus, RoomDeleted,
-    RoomEventView, RoomSummary,
+    RoomEventView, RoomSummary, UpdateStatus,
 };
 
 // The event names. One on each line, in alphabetical order of the name.
@@ -66,6 +69,12 @@ pub const ROOM_DELETED: &str = "room://deleted";
 /// payload is [`RoomEventView`]. The command `read_room_events` returns the
 /// same state.
 pub const ROOM_EVENT: &str = "room://event";
+/// The updater: its state changed (`docs/design-updater.md`, section 4.2).
+/// The payload is the full [`UpdateStatus`]. The command
+/// `get_update_status` returns the same state. It goes out with
+/// [`emit_update_changed`], not through [`EventSink`]. Desktop only: no
+/// phone gets it.
+pub const UPDATE_CHANGED: &str = "update://changed";
 
 /// Sends the [`CORE_READY`] event to all windows.
 ///
@@ -74,6 +83,17 @@ pub const ROOM_EVENT: &str = "room://event";
 /// Returns an error when Tauri cannot send the event.
 pub fn emit_core_ready<R: Runtime>(app: &AppHandle<R>, info: &AppInfo) -> Result<()> {
     app.emit(CORE_READY, info)?;
+    Ok(())
+}
+
+/// Sends the [`UPDATE_CHANGED`] event to all windows. It needs no core, so
+/// it also works while the core stops.
+///
+/// # Errors
+///
+/// Returns an error when Tauri cannot send the event.
+pub fn emit_update_changed<R: Runtime>(app: &AppHandle<R>, status: &UpdateStatus) -> Result<()> {
+    app.emit(UPDATE_CHANGED, status)?;
     Ok(())
 }
 

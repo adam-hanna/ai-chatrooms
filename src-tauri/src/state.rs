@@ -1197,6 +1197,31 @@ impl CoreState {
     }
 }
 
+/// The hold on new work of the updater (`docs/design-updater.md`, section
+/// 7.1): one value, in memory only. A restart clears it.
+///
+/// The app keeps one as Tauri state (`lib.rs`), next to [`CoreState`]: it
+/// lives longer than the core, and the update service sets it. The service
+/// sets it before it sends `HubCommand::SetUpdateHold { on: true }`, and
+/// clears it after `SetUpdateHold { on: false }`. The commands that start
+/// work with no claim read it (`State<'_, UpdateHold>`) and refuse while it
+/// is on. The moderator tools `compact` and `restart` reach the hub
+/// (`HubCommand::ModeratorControl`), which refuses them by its own flag.
+#[derive(Debug, Clone, Default)]
+pub struct UpdateHold(Arc<std::sync::atomic::AtomicBool>);
+
+impl UpdateHold {
+    /// `true` while the hold is on.
+    pub fn is_on(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Turns the hold on or off. Each clone sees the change.
+    pub fn set(&self, on: bool) {
+        self.0.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Runs `startup` in its own task. If the task panics before it sets the
 /// status, the status becomes failed, so that commands do not wait forever.
 pub async fn run_guarded<R, F>(app: AppHandle<R>, startup: F)
@@ -2057,5 +2082,23 @@ mod tests {
                 "round {round}: a caller returned early"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod update_hold_tests {
+    use super::UpdateHold;
+
+    /// `docs/design-updater.md`, section 7.1: off at the start, and each
+    /// clone sees a change.
+    #[test]
+    fn the_hold_is_off_at_the_start_and_shared_by_its_clones() {
+        let hold = UpdateHold::default();
+        let clone = hold.clone();
+        assert!(!hold.is_on());
+        hold.set(true);
+        assert!(clone.is_on());
+        clone.set(false);
+        assert!(!hold.is_on());
     }
 }

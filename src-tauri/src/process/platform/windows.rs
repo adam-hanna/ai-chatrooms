@@ -2071,6 +2071,36 @@ pub fn exit_signal_pipe() -> std::io::Result<std::fs::File> {
     Ok(std::fs::File::from(OwnedHandle::from(read)))
 }
 
+/// The updater (`docs/design-updater.md`, section 6): `Ok(true)` when the
+/// user can write `path`, `Ok(false)` when the system refuses it. The same
+/// function as in `unix.rs`. Issue U3 builds it.
+///
+/// # Errors
+///
+/// Returns another error of the system call. Until issue U3: an error of
+/// the kind `Unsupported`.
+pub fn can_write(path: &Path) -> std::io::Result<bool> {
+    let _ = path;
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "not implemented: can_write",
+    ))
+}
+
+/// The updater (`docs/design-updater.md`, sections 6.3 and 6.4): Windows
+/// has no AppImage. The same function as in `unix.rs`.
+///
+/// # Errors
+///
+/// Always an error of the kind `Unsupported`.
+pub fn start_app_image(path: &Path) -> std::io::Result<()> {
+    let _ = path;
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "an AppImage does not run on Windows",
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::process::Stdio;
