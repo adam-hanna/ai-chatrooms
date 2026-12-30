@@ -59,6 +59,17 @@ An agent on Full auto shows a warning badge on its card. The wizard shows a warn
 
 Use Full auto only in a repository and on a computer where you accept that an agent can run any command.
 
+### Full auto for every agent {#room-full-auto}
+
+The room switch **Full auto for every agent** puts each agent of the room on Full auto, also an agent that you add later. The moderator stays on Ask. The switch is in **Room settings**, and in the agent step of the New room wizard.
+
+- **On.** A dialog "Turn on Full auto for every agent?" names the agents and gives the Full auto warning. Click **Turn on Full auto** to confirm. In the wizard, **Start** asks you to confirm it. Each agent runs on Full auto from its next turn.
+- **Off.** No dialog. Each agent runs on its own preset again. The switch never changes the preset of an agent: the Edit form of an agent says "This room is on Full auto: the agent runs on Full auto, whatever this preset is." An agent that you added while the switch was on has the preset of its form, which starts at the default of Settings.
+- **An agent that runs a turn now** changes when that turn ends. After off, its badge says "Full auto until this turn ends" until then. A request that waits in the approvals tray still waits for your answer. The change can restart the process of an agent. Its context stays.
+- While the switch is on, the room shows **Full auto** next to its name in the list of rooms and in the room header. The timeline shows each change, with the names of the agents.
+- A [template](./templates-export-delete#templates) holds the switch. The save of a template asks nothing: the confirmation comes at **Start** of the room.
+- No agent and no bus tool can turn the switch on.
+
 ## The approvals tray
 
 The **Approvals** button in the top bar shows the count of open requests of all rooms. Each request shows the room, the agent, the tool, the exact input and the working directory.
