@@ -462,10 +462,30 @@ describe("the texts of the history", () => {
     await settle(() => core.answer("getAgent", header()));
     await settle(() => core.fail("readTranscript", new CoreError("database", "no database")));
     expect(screen.getByRole("alert").textContent).toContain("no database");
+    // "Read again" reads the header, then the first page (review of PR #594).
     fireEvent.click(screen.getByRole("button", { name: "Read again" }));
+    await settle(() => core.answer("getAgent", header()));
     await settle(() => core.answer("readTranscript", [turn("t1")]));
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.getByRole("article", { name: /Delivery/ })).toBeTruthy();
+  });
+
+  test("after a failed first page, no read starts by itself until the user asks again", async () => {
+    const core = new FakeAgentCore();
+    render(<AgentHistory member={IMPL} active={true} api={core.api} />);
+    await settle(() => core.listen());
+    await settle(() => core.answer("getAgent", header()));
+    const reads = () => core.log.filter((name) => name === "readTranscript").length;
+    expect(reads()).toBe(1);
+    await settle(() => core.fail("readTranscript", new CoreError("database", "no database")));
+    await settle();
+    await settle();
+    // Exactly one read: before, each failed read started the next one, with no end.
+    expect(reads()).toBe(1);
+    expect(core.waiting).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "Read again" }));
+    await settle(() => core.answer("getAgent", header()));
+    expect(reads()).toBe(2);
   });
 
   test("a compaction and a control of the moderator show as marks between the turns", async () => {

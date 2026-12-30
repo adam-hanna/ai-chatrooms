@@ -65,6 +65,9 @@ export const BackLayersContext = createContext<BackLayers | null>(null);
  *   gesture closes the layer under it.
  * - A layer with a write in flight gives `false`: it stays open, with its
  *   history entry. A dialog uses `busy`, a page `usePageBusy`.
+ * - Back never traps the user. A page refuses Back only while a write with
+ *   a time limit runs, and then shows why. A page whose write has no time
+ *   limit leaves at once and stays mounted until the write ends.
  * - React runs the effects of a child before the effects of its parent. So
  *   the layer of a page comes before the content of the page in the tree (a
  *   sibling before it, not a parent of it). Else a dialog that mounts with
@@ -81,27 +84,36 @@ export function useBackLayer(open: boolean, close: () => boolean | undefined): v
 }
 
 /**
- * The guard of one page of the phone: `hold` says that a write runs, and the
- * function that it gives says that the write ended. The page refuses to
- * close while a write runs.
+ * The guard of one page of the phone: `hold(reason)` says that a write runs,
+ * and the function that it gives says that the write ended. The shell
+ * decides what Back does on a page with a write in flight
+ * (docs/design-phone.md, section 14.1):
+ *
+ * - The write has a time limit (a send of the composer: 30 s). The page
+ *   refuses to close until the write ends, and the shell shows `reason`
+ *   after each refused Back.
+ * - The write has no time limit (an answer to an approval request). The page
+ *   leaves at once, and stays mounted, not visible, until the write ends.
+ *   So its state stays (no second answer), and the shell shows a failure
+ *   that comes while the page does not show.
  */
-export type PageGuard = { hold(): () => void };
+export type PageGuard = { hold(reason: string): () => void };
 
 /** The guard of the page that holds a component, or `null` (the desktop, a dialog test). */
 export const PageGuardContext = createContext<PageGuard | null>(null);
 
 /**
- * While `busy`, the page of the phone that holds this component refuses to
- * close: the back gesture and its Back button keep it, with its history
- * entry (the rule of `useBackLayer`). With no page (the desktop) it does
- * nothing.
+ * Says to the page of the phone that holds this component that a write runs
+ * while `busy` (`PageGuard`). `reason` is the short text that the shell
+ * shows when the page refuses Back, for example "Sending the message…".
+ * With no page (the desktop) it does nothing.
  */
-export function usePageBusy(busy: boolean): void {
+export function usePageBusy(busy: boolean, reason: string): void {
   const guard = useContext(PageGuardContext);
   useEffect(() => {
     if (!busy || guard === null) return;
-    return guard.hold();
-  }, [busy, guard]);
+    return guard.hold(reason);
+  }, [busy, guard, reason]);
 }
 
 /** The class of the box of a dialog in the phone form: a sheet from the bottom. */

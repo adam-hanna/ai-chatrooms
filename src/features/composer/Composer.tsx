@@ -78,6 +78,9 @@ const MAX_LISTED_UNKNOWN = 5;
  */
 export const SEND_TIME_LIMIT_MS = 30_000;
 
+/** The phone: why Back waits while a message is sent (`usePageBusy`). */
+export const PAGE_BUSY_SENDING = "Sending the message. Back works when it ends.";
+
 /**
  * The time that the parse of the newest text can take before the "To" line
  * says "checking the names" (issue #441). Until then the composer shows the
@@ -175,7 +178,8 @@ export function Composer(props: {
   const [caret, setCaret] = useState(0);
   const [sending, setSending] = useState(false);
   // The phone: a send in flight keeps the page of the room (its outcome shows here).
-  usePageBusy(sending);
+  // The phone: the page of the room waits for the send (at most SEND_TIME_LIMIT_MS).
+  usePageBusy(sending, PAGE_BUSY_SENDING);
   const [error, setError] = useState<string | null>(null);
   const [timedOut, setTimedOut] = useState(false);
   const [active, setActive] = useState(0);

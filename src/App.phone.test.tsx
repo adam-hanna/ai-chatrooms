@@ -186,13 +186,17 @@ describe("the approvals (design 14.2, Approvals tray)", () => {
     const { core, stack } = await startApp();
     expect(screen.queryByRole("button", { name: /approvals? wait/ })).toBeNull();
     await settle(() => core.emit(approvalChanged(approval("a"))));
-    expect(screen.getByRole("button", { name: /^1 approval waits/ })).toBeTruthy();
+    expect(approvalsBar().textContent).toBe("1 approval waits (all rooms) · Open");
     await settle(() => core.emit(approvalChanged(approval("b", { createdAt: 101 }))));
-    const bar = screen.getByRole("button", { name: /^2 approvals wait/ });
-    // The bar stays on the page of a room.
+    const bar = approvalsBar();
+    expect(bar.textContent).toBe("2 approvals wait (all rooms) · Open");
+    // The bar stays on the page of a room (the CSS hides it on its side).
     await openFirstRoom();
-    expect(screen.getByRole("button", { name: /^2 approvals wait/ })).toBeTruthy();
-    await settle(() => fireEvent.click(screen.getByRole("button", { name: /^2 approvals wait/ })));
+    expect(approvalsBar()).toBe(bar);
+    // The line of the room (on its side) has the same words and the whole count.
+    const line = within(element(document.querySelector(".room-phone-top")));
+    line.getByRole("button", { name: "2 approvals wait (all rooms)" });
+    await settle(() => fireEvent.click(bar));
     expect(bar.isConnected).toBe(false);
     expect(screen.getByRole("heading", { name: "Approvals", level: 1 })).toBeTruthy();
     // The page is open with no toggle: each request shows.
@@ -313,3 +317,13 @@ describe("the rules of a layer (useBackLayer, design 14.1)", () => {
     expect(stack.depth()).toBe(0);
   });
 });
+
+/** The bar with the count of the approvals of all rooms. */
+function approvalsBar(): HTMLElement {
+  return element(document.querySelector(".phone-approvals-bar"));
+}
+
+function element(value: Element | null): HTMLElement {
+  if (!(value instanceof HTMLElement)) throw new Error("no element");
+  return value;
+}

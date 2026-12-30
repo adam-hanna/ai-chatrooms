@@ -195,8 +195,9 @@
 /*
  * A phone on its side has a low screen: the header, the switch and the
  * composer would leave no place for the timeline. Then the page of the room
- * scrolls as a whole: the facts and the menu go up out of view, and the
- * switch, the view and the composer fill the height of the screen. The first
+ * scrolls as a whole, in its own page slot (App.phone.css): the facts, the
+ * menu and the switch go up out of view, and the view fills the height of
+ * the screen under the first line. The first
  * line of the header stays in view (sticky) with Back, the name, "Full
  * auto" and the count of the open requests (design 14.2, 16.3).
  */
@@ -228,8 +229,11 @@
     align-items: center;
   }
 
-  [data-form="phone"] .room-phone-top .badge.room-phone-side-sign {
-    padding: var(--space-1) var(--space-2);
+  /* A plain text with no border: the tap form of Full auto is in the facts row. */
+  [data-form="phone"] .room-phone-top .room-phone-side-full-auto {
+    color: var(--color-warning);
+    font-size: 0.87rem;
+    font-weight: 700;
   }
 
   [data-form="phone"] .room-phone-requests {
@@ -244,10 +248,19 @@
     padding: var(--space-1) var(--space-3);
   }
 
+  /*
+   * The switch and the signs scroll away with the facts. The view (the chat
+   * with its filters and the composer, the agents or the members) fills the
+   * screen under the line that stays.
+   */
   [data-form="phone"] .room-phone .room-timeline {
     flex: none;
-    height: calc(100dvh - var(--room-phone-side-line));
     border-top: 1px solid var(--color-border);
+  }
+
+  [data-form="phone"] .room-phone .room-views {
+    flex: none;
+    height: calc(100dvh - var(--room-phone-side-line));
   }
 }
 

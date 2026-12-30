@@ -184,8 +184,15 @@ describe("the line that stays in view on a phone on its side (P2-1)", () => {
     const line = within(top);
     line.getByRole("button", { name: "Back" });
     line.getByRole("heading", { name: "Review loop", level: 1 });
-    expect(top.querySelector(".room-phone-side-sign.badge")?.textContent).toBe("Full auto");
-    await settle(() => fireEvent.click(line.getByRole("button", { name: "2 open requests" })));
+    // A plain text, not a control and not the look of a button (P3-4): its tap form is in the facts.
+    const sign = top.querySelector(".room-phone-side-full-auto");
+    expect(sign?.textContent).toBe("Full auto");
+    expect(sign?.tagName).toBe("SPAN");
+    expect(sign?.classList.contains("badge")).toBe(false);
+    // The words of the bar: the count is of all rooms (P3-5).
+    await settle(() =>
+      fireEvent.click(line.getByRole("button", { name: "2 approvals wait (all rooms)" })),
+    );
     expect(onOpen).toHaveBeenCalledOnce();
     // The facts, with the tap form of Full auto, are not in this line.
     expect(top.contains(screen.getByRole("button", { name: FULL_AUTO_SIGN }))).toBe(false);

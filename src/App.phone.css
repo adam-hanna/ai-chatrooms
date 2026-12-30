@@ -16,6 +16,7 @@
   height: 24px;
 }
 
+/* The shell never scrolls: each page scrolls in its own slot, so a page under it adds no height. */
 [data-form="phone"] .phone-app {
   position: relative;
   height: 100%;
@@ -36,7 +37,7 @@
  * stay. It is not visible and gets no pointer; `inert` keeps the focus and
  * the screen reader out.
  */
-[data-form="phone"] .phone-slot.phone-slot-under {
+[data-form="phone"] .phone-app > .phone-slot.phone-slot-under {
   position: absolute;
   inset: 0;
   overflow: hidden;
@@ -118,16 +119,23 @@
   margin: var(--space-4) auto;
 }
 
-/* A phone on its side (room.phone.css): the page of a room scrolls as a whole. */
+/*
+ * A phone on its side (room.phone.css): the page of a room scrolls as a
+ * whole, in its own slot. The slot is the scroller, not the shell, so the
+ * list under it adds no height and keeps its own scroll place, and the room
+ * keeps its scroll place under the approvals page. The rule of a hidden slot
+ * above has a higher weight, so it stays clipped.
+ */
 @media (max-height: 520px) {
-  [data-form="phone"] .phone-app.phone-app-room {
+  [data-form="phone"] .phone-slot.phone-slot-room {
+    overflow-x: hidden;
     overflow-y: auto;
   }
 
-  [data-form="phone"] .phone-app-room .phone-slot,
-  [data-form="phone"] .phone-app-room .phone-page,
-  [data-form="phone"] .phone-app-room .phone-main {
+  [data-form="phone"] .phone-slot-room > .phone-page,
+  [data-form="phone"] .phone-slot-room > .phone-page > .phone-main {
     flex: none;
+    min-height: auto;
     overflow: visible;
   }
 

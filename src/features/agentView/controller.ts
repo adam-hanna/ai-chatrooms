@@ -133,17 +133,13 @@ export type AgentViewApi = {
  * and of "Load older turns"; `follow`: the turns of a read of the newest
  * page; `previewBytes`: the preview of a tool result (`undefined`: the
  * default of the core); `shrink`: a page that the bridge refuses as too large
- * is asked again with fewer turns; `waitAfterFailure`: after a failed read of
- * the first page, the loop does not read it again by itself (a phone on a
- * mobile network). The desktop keeps its behaviour: the loop reads the first
- * page again while the marks wait.
+ * is asked again with fewer turns.
  */
 export type HistoryPaging = {
   page: number;
   follow: number;
   previewBytes: number | undefined;
   shrink: boolean;
-  waitAfterFailure: boolean;
 };
 
 /** The desktop: 50 turns, each tool result up to 16 KiB (docs/design-agent-view.md, section 4.2). */
@@ -152,7 +148,6 @@ export const DESKTOP_PAGING: HistoryPaging = {
   follow: FOLLOW_PAGE,
   previewBytes: undefined,
   shrink: false,
-  waitAfterFailure: false,
 };
 
 /** The phone: 5 turns, each tool result up to 2 KiB (docs/design-phone.md, section 6.5). */
@@ -161,7 +156,6 @@ export const PHONE_PAGING: HistoryPaging = {
   follow: 5,
   previewBytes: 2048,
   shrink: true,
-  waitAfterFailure: true,
 };
 
 /** The sentence after the error of the core when one turn is too large for the phone. */
@@ -238,10 +232,11 @@ export function createHistoryController(
   /** The first page is in the state. */
   let loaded = false;
   /**
-   * With `paging.waitAfterFailure`: the read of the first page failed, and
-   * nobody asked again since. The loop then stops: it does not read the first
-   * page again by itself (review of PR #594, P2-4). A refresh, "Read again"
-   * or an event asks again.
+   * The read of the first page failed, and nobody asked again since. The loop
+   * then stops: it does not read the first page again by itself, on each
+   * form (review of PR #594). Before, a read that always failed started a new
+   * read at each answer, with no end. A refresh, "Read again" or an event
+   * asks again.
    */
   let firstFailed = false;
   /** `room://deleted` of the room: no more reads. */
@@ -442,7 +437,7 @@ export function createHistoryController(
       }
       if (wantOpenPart && !isEnded()) askOpenPart();
     } catch (reason: unknown) {
-      if (!loaded && paging.waitAfterFailure) firstFailed = true;
+      if (!loaded) firstFailed = true;
       fail(reason);
     }
   }

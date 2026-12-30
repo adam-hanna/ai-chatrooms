@@ -1014,11 +1014,12 @@ function PhoneRoom(props: {
           </h1>
           {/*
            * A phone on its side: this line stays in view (room.phone.css), so
-           * it has the signs too. The CSS shows them only there. The facts
-           * row below has the tap form of Full auto for a screen reader.
+           * it has the signs too. The CSS shows them only there. "Full auto"
+           * here is a plain text, not a control: the facts row below has its
+           * tap form (design 16.3), also for a screen reader.
            */}
           {summary.fullAuto && (
-            <span className="badge badge-warning room-phone-side-sign" aria-hidden="true">
+            <span className="room-phone-side-sign room-phone-side-full-auto" aria-hidden="true">
               Full auto
             </span>
           )}
@@ -1028,7 +1029,7 @@ function PhoneRoom(props: {
               className="room-phone-side-sign room-phone-requests"
               onClick={props.requests.onOpen}
             >
-              {openRequestsText(props.requests.count)}
+              {approvalsWaitText(props.requests.count)}
             </button>
           )}
           <button
@@ -1178,12 +1179,10 @@ function FullAutoSign(props: {
   );
 }
 
-/** The count of the open approval requests, in words: the bar of the phone. */
+/**
+ * The count of the open approval requests of all rooms, in words: the bar of
+ * the phone and the line of a room on a phone on its side say the same.
+ */
 export function approvalsWaitText(count: number): string {
-  return count === 1 ? "1 approval waits" : `${count} approvals wait`;
-}
-
-/** The count of the open approval requests in the line of a room on a phone on its side. */
-export function openRequestsText(count: number): string {
-  return count === 1 ? "1 open request" : `${count} open requests`;
+  return count === 1 ? "1 approval waits (all rooms)" : `${count} approvals wait (all rooms)`;
 }

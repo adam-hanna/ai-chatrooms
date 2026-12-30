@@ -284,8 +284,12 @@ export function ApprovalsTray(props: ApprovalsTrayProps): JSX.Element {
   const [openState, setOpen] = useState(false);
   const open = phone || openState;
   const [rows, setRows] = useState<Record<string, RowState>>({});
-  // The phone: an answer in flight keeps the approvals page (its outcome shows here).
-  usePageBusy(Object.values(rows).some((row) => row.phase === "sending"));
+  // The phone: an answer in flight keeps the tray mounted after Back, so the
+  // row stays "Sending the answer…" and gets no second answer (PhoneShell).
+  usePageBusy(
+    Object.values(rows).some((row) => row.phase === "sending"),
+    "Sending the answer…",
+  );
   const [notes, setNotes] = useState<TrayNote[]>([]);
   const panelId = useId();
   const button = useRef<HTMLButtonElement>(null);

@@ -8,8 +8,10 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { App, rendersRoomView } from "./App";
 import type { RoomSummary } from "./bindings/RoomSummary";
+import { CoreError } from "./core/errors";
 import { FakeAgentCore } from "./features/agentView/testing";
-import { resetSeen } from "./features/room/testDoubles";
+import { PAGE_BUSY_SENDING, SEND_TIME_LIMIT_MS } from "./features/composer/Composer";
+import { resetSeen, seen } from "./features/room/testDoubles";
 import { BackLayersContext } from "./features/roomSettings/Modal";
 import { createBackStack } from "./phone/nav";
 import { MARK_READ_INTERVAL_MS } from "./state/controller";
@@ -128,7 +130,9 @@ function slotOf(element: HTMLElement): HTMLElement {
 
 async function openApprovals(core: FakeCore): Promise<void> {
   await settle(() => core.emit(approvalChanged(approval("a"))));
-  await settle(() => fireEvent.click(screen.getByRole("button", { name: /^1 approval waits/ })));
+  const bar = document.querySelector<HTMLElement>(".phone-approvals-bar");
+  if (bar === null) throw new Error("no approvals bar");
+  await settle(() => fireEvent.click(bar));
   screen.getByRole("heading", { name: "Approvals", level: 1 });
 }
 
@@ -215,56 +219,173 @@ describe("the page of a room under the approvals page (P1-1)", () => {
   });
 });
 
-describe("a page with a write in flight (P2-3)", () => {
-  test("a send in flight keeps the page of the room at the back gesture and at Back", async () => {
+const RECEIPT = { seq: 3, deliveredTo: ["impl"], toHuman: false, waiting: null, noticeSeq: null };
+
+describe("a page with a write in flight: Back never traps the user (P2-3, P2-B)", () => {
+  test("a send in flight keeps the page of the room, and a refused Back says why", async () => {
     const { core, stack } = await startApp();
     await openRoom();
     type(TEXT);
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Send" })));
     await waitForCall(core, "postMessage");
+    expect(screen.queryByText(PAGE_BUSY_SENDING)).toBeNull();
     await settle(() => stack.back());
     expect(stack.depth()).toBe(1);
     screen.getByRole("heading", { name: "Review loop", level: 1 });
-    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Back" })));
-    screen.getByRole("heading", { name: "Review loop", level: 1 });
+    // The reason shows outside the pages, as a status.
+    expect(screen.getByText(PAGE_BUSY_SENDING).getAttribute("role")).toBe("status");
     await settle(() =>
-      core.resolve("postMessage", {
-        seq: 3,
-        deliveredTo: ["impl"],
-        toHuman: false,
-        waiting: null,
-        noticeSeq: null,
-      }),
+      fireEvent.click(pageOf("Review loop").getByRole("button", { name: "Back" })),
     );
+    screen.getByRole("heading", { name: "Review loop", level: 1 });
+    await settle(() => core.resolve("postMessage", RECEIPT));
+    expect(screen.queryByText(PAGE_BUSY_SENDING)).toBeNull();
     await settle(() => stack.back());
     expect(stack.depth()).toBe(0);
     expect(screen.getByRole("navigation", { name: "Rooms" })).toBeTruthy();
   });
 
-  test("an answer in flight keeps the approvals page", async () => {
+  test("a send with no answer frees the page after the time limit of the composer", async () => {
+    const { core, stack } = await startApp();
+    await openRoom();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      type(TEXT);
+      await settle(() => fireEvent.click(screen.getByRole("button", { name: "Send" })));
+      await waitForCall(core, "postMessage");
+      await settle(() => stack.back());
+      expect(stack.depth()).toBe(1);
+      await settle(() => vi.advanceTimersByTime(SEND_TIME_LIMIT_MS));
+      await settle(() => stack.back());
+      expect(stack.depth()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("Back leaves the approvals page at once; the answer goes on, and its row stays pending", async () => {
     const { core, stack } = await startApp();
     await openRoom();
     await openApprovals(core);
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Allow once" })));
+    await waitForCall(core, "answerApproval");
     await settle(() => stack.back());
-    screen.getByRole("heading", { name: "Approvals", level: 1 });
-    await settle(() => core.resolve("answerApproval", undefined));
-    await settle(() => stack.back());
+    expect(stack.depth()).toBe(1);
     screen.getByRole("heading", { name: "Review loop", level: 1 });
+    // The tray stays mounted, not visible, while its answer is in flight.
+    const hidden = screen.getByRole("heading", { name: "Approvals", level: 1, hidden: true });
+    expect(slotOf(hidden).hasAttribute("inert")).toBe(true);
+    // Back again: the user is not trapped on any page.
+    await openApprovals(core);
+    // The same row: still pending, so no second answer.
+    screen.getByText("Sending the answer…");
+    expect(screen.getByRole("button", { name: "Allow once" }).hasAttribute("disabled")).toBe(true);
+    expect(core.calls("answerApproval")).toHaveLength(1);
+    await settle(() => stack.back());
+    await settle(() => core.resolve("answerApproval", undefined));
+    // The answer ended: the tray goes.
+    expect(screen.queryByRole("heading", { name: "Approvals", hidden: true })).toBeNull();
+  });
+
+  test("a failed answer after Back shows on the page that shows then", async () => {
+    const { core, stack } = await startApp();
+    await openRoom();
+    await openApprovals(core);
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Allow once" })));
+    await waitForCall(core, "answerApproval");
+    await settle(() => stack.back());
+    await settle(() =>
+      core.reject("answerApproval", new CoreError("internal", "the store is busy")),
+    );
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toContain("The answer was not sent: the store is busy");
+    // The room page shows, with the notice above it.
+    screen.getByRole("heading", { name: "Review loop", level: 1 });
+    await settle(() => fireEvent.click(within(alert).getByRole("button", { name: "Open" })));
+    screen.getByRole("heading", { name: "Approvals", level: 1 });
+    expect(screen.queryByText(/The answer was not sent/)).toBeNull();
+  });
+
+  test("a failed answer while the approvals page shows stays on its row, with no notice", async () => {
+    const { core } = await startApp();
+    await openRoom();
+    await openApprovals(core);
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Allow once" })));
+    await waitForCall(core, "answerApproval");
+    await settle(() =>
+      core.reject("answerApproval", new CoreError("internal", "the store is busy")),
+    );
+    expect(screen.queryByText(/The answer was not sent/)).toBeNull();
+    expect(pageOf("Approvals").getByText(/the store is busy/)).toBeTruthy();
+  });
+});
+
+describe("the focus after Back (P3-2)", () => {
+  test("goes to the control that opened the page, else to the heading of the page", async () => {
+    const { core, stack } = await startApp();
+    const row = roomList().getByRole("button", { name: /^Review loop/ });
+    act(() => row.focus());
+    await openRoom();
+    await settle(() => stack.back());
+    expect(document.activeElement).toBe(row);
+    // The approvals bar opened the page. The bar is not there while the
+    // approvals show, so after Back it is a new element: the heading of the
+    // list takes the focus.
+    await settle(() => core.emit(approvalChanged(approval("a"))));
+    const bar = element(document.querySelector(".phone-approvals-bar"));
+    act(() => bar.focus());
+    await settle(() => fireEvent.click(bar));
+    screen.getByRole("heading", { name: "Approvals", level: 1 });
+    await settle(() => stack.back());
+    expect(document.activeElement).toBe(
+      screen.getByRole("navigation", { name: "Rooms" }).closest(".phone-slot")?.querySelector("h1"),
+    );
+  });
+
+  test("from the approvals page over a room: the room line button that opened it", async () => {
+    const { core, stack } = await startApp();
+    await openRoom();
+    await settle(() => core.emit(approvalChanged(approval("a"))));
+    const open = within(element(document.querySelector(".room-phone-top"))).getByRole("button", {
+      name: "1 approval waits (all rooms)",
+    });
+    act(() => open.focus());
+    await settle(() => fireEvent.click(open));
+    screen.getByRole("heading", { name: "Approvals", level: 1 });
+    await settle(() => stack.back());
+    expect(document.activeElement).toBe(open);
+  });
+});
+
+describe("the timeline under another page (V5) and the count (V10)", () => {
+  test("the timeline of a room under the approvals page is not active", async () => {
+    const { core, stack } = await startApp();
+    await openRoom();
+    expect(seen.timeline?.active).toBe(true);
+    await openApprovals(core);
+    expect(seen.timeline?.active).toBe(false);
+    await settle(() => stack.back());
+    expect(seen.timeline?.active).toBe(true);
   });
 });
 
 describe("the page bar of a room page that has no RoomView (P2-2)", () => {
   test("while the room is read, and after a failed read, Back shows", async () => {
     const { core, stack } = await startApp();
+    await settle(() => core.emit(approvalChanged(approval("a"))));
     await settle(() => fireEvent.click(roomList().getByRole("button", { name: /^Second room/ })));
     await waitForCall(core, "getRoom");
     screen.getByText("Reading the room…");
+    // On its side the bar stays: the page has no room line with the count (P3-3).
+    const shell = () => element(document.querySelector(".phone-app"));
+    expect(shell().classList.contains("phone-app-room")).toBe(false);
+    expect(document.querySelector(".phone-approvals-bar")).not.toBeNull();
     expect(screen.getByRole("heading", { name: "Second room", level: 1 })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Back" })).toBeTruthy();
     await settle(() => core.reject("getRoom", new Error("no network")));
     await settle();
     screen.getByText("The room could not be read.");
+    expect(shell().classList.contains("phone-app-room")).toBe(false);
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Back" })));
     expect(stack.depth()).toBe(0);
     expect(screen.getByRole("navigation", { name: "Rooms" })).toBeTruthy();
@@ -294,3 +415,8 @@ describe("the page bar of a room page that has no RoomView (P2-2)", () => {
     expect(rendersRoomView({ ...ready, room, view: "settings" })).toBe(false);
   });
 });
+
+function element(value: Element | null): HTMLElement {
+  if (!(value instanceof HTMLElement)) throw new Error("no element");
+  return value;
+}
