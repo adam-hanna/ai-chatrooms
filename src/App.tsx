@@ -593,8 +593,18 @@ function PhoneShell(props: {
   useEffect(() => {
     if (!mainBusy) setRefused(null);
   }, [mainBusy]);
-  // A failed answer that came while the approvals page did not show.
-  const [answerFailure, setAnswerFailure] = useState<string | null>(null);
+  // The failed answers that came while the approvals page did not show, one
+  // for each request. A notice goes when its request leaves the list.
+  const [answerFailures, setAnswerFailures] = useState<{ id: string; text: string }[]>([]);
+  const approvalsNow = useRef(state.approvals);
+  approvalsNow.current = state.approvals;
+  useEffect(() => {
+    const open = new Set(state.approvals.map((approval) => approval.id));
+    setAnswerFailures((current) => {
+      const next = current.filter((failure) => open.has(failure.id));
+      return next.length === current.length ? current : next;
+    });
+  }, [state.approvals]);
   // The control that opened each page, for the focus after Back.
   const openers = useRef<Partial<Record<PhonePage, HTMLElement>>>({});
   const closed = useRef<PhonePage | null>(null);
@@ -641,7 +651,20 @@ function PhoneShell(props: {
   // changes the top page (only the top page closes).
   useLayoutEffect(() => {
     const page = closed.current;
-    if (page === null) return;
+    if (page === null) {
+      // A page opened. When the focus is lost (on the body, or in the page
+      // under it), it goes to the heading of the page. A page that stays
+      // mounted (the approvals page while an answer runs) does not mount
+      // again, so it cannot move the focus itself (review of PR #594).
+      const active = document.activeElement;
+      if (
+        top !== null &&
+        (active === null || active === document.body || active.closest("[inert]") !== null)
+      ) {
+        slots.current.get(top)?.querySelector<HTMLElement>("h1")?.focus();
+      }
+      return;
+    }
     closed.current = null;
     const opener = openers.current[page];
     delete openers.current[page];
@@ -702,7 +725,7 @@ function PhoneShell(props: {
 
   const count = state.approvals.length;
   const openApprovals = useCallback(() => {
-    setAnswerFailure(null);
+    setAnswerFailures([]);
     openPage("approvals");
   }, [openPage]);
   // The answer goes on after Back. Its failure shows on the page that shows
@@ -712,13 +735,23 @@ function PhoneShell(props: {
       try {
         await actions.answerApproval(approvalId, value);
       } catch (reason: unknown) {
-        if (topNow.current !== "approvals") {
-          setAnswerFailure(`The answer was not sent: ${errorText(toCoreError(reason))}`);
+        // The controller read the list again before it gave the error: a
+        // request that left needs no answer, so it gets no notice.
+        const request = approvalsNow.current.find((item) => item.id === approvalId);
+        if (topNow.current !== "approvals" && request !== undefined) {
+          const agent =
+            request.memberName ?? props.findMember(request.memberId)?.name ?? "an agent";
+          const room = request.roomName ?? state.rooms[request.roomId]?.name ?? "a room";
+          const text = `The answer to ${agent} in ${room} was not sent: ${errorText(toCoreError(reason))}`;
+          setAnswerFailures((current) => [
+            ...current.filter((failure) => failure.id !== approvalId),
+            { id: approvalId, text },
+          ]);
         }
         throw reason;
       }
     },
-    [actions],
+    [actions, props.findMember, state.rooms],
   );
   // The count of all rooms for the line of a room (the same words as the bar).
   const requests = useMemo(() => ({ count, onOpen: openApprovals }), [count, openApprovals]);
@@ -739,17 +772,22 @@ function PhoneShell(props: {
         onRetry={actions.reload}
       />
       <RoomDeletedNotice deleted={state.roomDeleted} onDismiss={actions.dismissRoomDeleted} />
-      {answerFailure !== null && (
-        <div className="notice notice-error" role="alert">
-          <span>{answerFailure}</span>{" "}
+      {answerFailures.map((failure) => (
+        <div key={failure.id} className="notice notice-error" role="alert">
+          <span>{failure.text}</span>{" "}
           <button type="button" onClick={openApprovals}>
             Open
           </button>{" "}
-          <button type="button" onClick={() => setAnswerFailure(null)}>
+          <button
+            type="button"
+            onClick={() =>
+              setAnswerFailures((current) => current.filter((item) => item.id !== failure.id))
+            }
+          >
             OK
           </button>
         </div>
-      )}
+      ))}
       {refused !== null && mainBusy && (
         <p className="notice phone-busy" role="status">
           {refused}
