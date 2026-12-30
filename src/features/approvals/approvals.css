@@ -210,8 +210,18 @@
   font-size: 0.85rem;
 }
 
+/* #499: a long start of a command wraps in the button, also with no
+   space in it, so that each of its words shows (P2 of the review of PR
+   #514). */
+.approval-rules button {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
 .approval-rules code {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  overflow-wrap: anywhere;
 }
 
 .approval-proposal {

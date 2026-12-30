@@ -99,7 +99,7 @@ export function alwaysAllowCommandHint(command: boolean, input: string): string 
  * choice from its own data; the tray only names its words.
  */
 export function prefixRuleHint(agent: string): string {
-  return `A rule for the start of a command lets ${agent} run each command that starts with its words with no request, with any words after them and in any folder. A line with several commands runs with no request only when each of its commands has a rule. A line that the app cannot read with certainty always asks.`;
+  return `A rule for the start of a command lets ${agent} run each command that starts with its words with no request, with any words after them and in any folder. A line with several commands runs with no request only when each of its commands has a rule. A line that the app cannot read with certainty always asks. A rule for a command allows everything that this command can do, also when the command runs other programs or reads its arguments as code.`;
 }
 
 /**
@@ -122,8 +122,17 @@ function startTexts(choice: RuleChoice): string[] {
 }
 
 /**
- * #499: the accessible name and the text of the button of a choice: the
- * exact words of the rule, before the click.
+ * #499: the accessible name of the button of a choice: its text, and for
+ * the proposal of the core among several choices also the word "proposed"
+ * (the border alone does not tell a screen reader).
+ */
+export function choiceName(choice: RuleChoice, count: number): string {
+  return choice.proposal && count > 1 ? `${choiceLabel(choice)} (proposed)` : choiceLabel(choice);
+}
+
+/**
+ * #499: the text of the button of a choice: the exact words of the rule,
+ * before the click.
  */
 export function choiceLabel(choice: RuleChoice): string {
   if (choice.kind === "exact") {
@@ -699,7 +708,7 @@ function ApprovalItem(props: ItemProps): JSX.Element {
               type="button"
               className={choice.proposal ? "approval-proposal" : undefined}
               disabled={busy || !agentKnown}
-              aria-label={choiceLabel(choice)}
+              aria-label={choiceName(choice, approval.choices.length)}
               onClick={() => props.onAnswer({ kind: "always_allow", choice: choice.id })}
             >
               <ChoiceText choice={choice} />

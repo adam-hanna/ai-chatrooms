@@ -4,10 +4,13 @@
 //!
 //! A wide rule is the start of a command: its first word, or its first two
 //! words. It allows a line only when the app knows each command of the line
-//! with certainty. So this module reads a strict part of the shell grammar,
-//! the part that bash and zsh read in the same way, and refuses each other
-//! form. A refused line is "not certain" ([`Unsure`]): it gets no wide
-//! choice, no wide rule matches it, and it asks.
+//! with certainty. So this module accepts a small grammar that zsh, bash
+//! (3.2 and 5) and dash read in the same way, and it refuses each other
+//! form: it fails closed. The module does not look for bad forms. A line
+//! is certain only when each character and each operator of it is in the
+//! accepted grammar (`docs/design-always-allow.md`, section 3.2). Each
+//! other line is "not certain" ([`Unsure`]): it gets no wide choice, no
+//! wide rule matches it, and it asks.
 //!
 //! The module does not judge what a command does. It has no list of
 //! commands. Its one list ([`KEYWORDS`]) holds the reserved words of the
@@ -32,6 +35,10 @@ pub const MAX_COMMANDS: usize = 64;
 
 /// The longest plain word ([`is_plain`]).
 pub const MAX_PLAIN_BYTES: usize = 64;
+
+/// The longest first word of a command. A longer one is not certain, so
+/// that each start of a choice shows in full in the tray.
+pub const MAX_FIRST_WORD_BYTES: usize = 256;
 
 /// The ID of the choice "only this exact input" (the rule of `v0.1.0`).
 pub const CHOICE_EXACT: &str = "exact";
@@ -88,34 +95,55 @@ pub enum Unsure {
     TooManyCommands,
     /// A control character other than tab and line feed.
     Control,
+    /// A character that is not ASCII, in any place of the line. A shell in
+    /// a locale with another multibyte code can read such a byte and the
+    /// next one as one character.
+    NotAscii,
     /// A quote that does not close.
     Unclosed,
+    /// A line continuation (`\` and a line feed) in double quotes.
+    Continuation,
     /// A form of the grammar that the module does not read: an operator
     /// with no command, a backslash at the end, a redirection with no
-    /// target, `;;`.
+    /// target.
     Syntax,
-    /// A command substitution, a process substitution or an arithmetic
-    /// expansion: `$(…)`, a backtick, `<(…)`, `>(…)`, `$((…))`, `$[…]`.
+    /// An operator that the shells read in different ways: `;;`, `;&`,
+    /// `;|`, `&>`, `&|`, `&!`, `|&`.
+    Operator,
+    /// The text of a command substitution in any place, also in single
+    /// quotes: `$(`, `$[` or a backtick. A command such as a builtin that
+    /// reads its argument as code could run it. Also `<(` and `>(`.
     Substitution,
-    /// A parameter expansion other than `$NAME` and `${NAME}`, or the
-    /// quotes `$'…'` and `$"…"`.
+    /// A `$` outside double quotes, or a `$` form in double quotes other
+    /// than `$NAME` and `${NAME}`.
     Parameter,
     /// A here-document or a here-string (`<<`).
     HereDocument,
     /// A subshell, a group or a function: `(` or `)`.
     Subshell,
-    /// A comment (`#` at the start of a word).
+    /// A `#` outside quotes (a comment, or a zsh pattern).
     Comment,
+    /// A character outside quotes that the grammar does not accept: `!`,
+    /// `{`, `}`.
+    Character,
+    /// A redirection form that the shells read in different ways: a `<` or
+    /// `>` that touches a word, a file descriptor of more than one digit,
+    /// `<>`, `>|`, `>!`, a copy of a descriptor to a word, a target that is
+    /// not a plain word.
+    Redirection,
     /// A redirection of an output to a file other than `/dev/null`. The
     /// words of a rule do not show such a write.
     WritesFile,
     /// A variable assignment before the command (`NAME=value cmd`). It can
     /// change what the command does, and the words of a rule do not show it.
     Assignment,
-    /// The first word of a command is not a literal of visible ASCII
-    /// characters: a variable, a pattern, a quoted empty word, a word with
-    /// another character.
+    /// The first word of a command is not a literal: a pattern, a quoted
+    /// empty word, a word that starts with `-` or `%`, or a word longer
+    /// than [`MAX_FIRST_WORD_BYTES`].
     FirstWord,
+    /// The first word of a command is a relative path (`./run.sh`,
+    /// `bin/tool`): it names another file in each folder.
+    RelativePath,
     /// The first word of a command is a reserved word of the shell
     /// ([`KEYWORDS`]).
     Keyword,
@@ -211,6 +239,10 @@ pub fn is_plain(word: &Word) -> bool {
 
 /// Splits `line` into its commands, or tells why the line is not certain.
 ///
+/// The checks of the whole line come first: its length, its characters, and
+/// the text of a command substitution. Then the line continuations outside
+/// quotes are removed, and the parser reads the joined text.
+///
 /// # Errors
 ///
 /// Returns the [`Unsure`] of the first form that the module does not read.
@@ -224,8 +256,15 @@ pub fn split(line: &str) -> Result<Vec<Command>, Unsure> {
     {
         return Err(Unsure::Control);
     }
+    if !line.is_ascii() {
+        return Err(Unsure::NotAscii);
+    }
+    if has_substitution_text(line) {
+        return Err(Unsure::Substitution);
+    }
+    let joined = join_lines(line)?;
     Parser {
-        chars: line.chars().collect(),
+        chars: joined.chars().collect(),
         at: 0,
     }
     .line()
@@ -308,18 +347,96 @@ fn minimal(starts: impl Iterator<Item = Vec<String>>) -> Vec<Vec<String>> {
     out
 }
 
-/// The characters that end a word outside quotes.
-fn ends_word(c: char) -> bool {
-    matches!(
-        c,
-        ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' | '(' | ')'
-    )
+/// The text of a command substitution in any quoting: `$(` (also `$((`),
+/// `$[` or a backtick. Each line continuation is removed first, also in
+/// quotes, so that `$`, `\`, a line feed and `(` count as `$(`.
+fn has_substitution_text(line: &str) -> bool {
+    let bare = line.replace("\\\n", "");
+    bare.contains('`') || bare.contains("$(") || bare.contains("$[")
 }
 
-/// The characters that make a word not literal outside quotes: patterns,
-/// brace and tilde expansion, history and the zsh pattern characters.
+/// The line with each line continuation outside quotes removed (`\` and a
+/// line feed: each shell joins the two lines). A continuation in double
+/// quotes is not certain. In single quotes it stays as text.
+fn join_lines(line: &str) -> Result<String, Unsure> {
+    #[derive(PartialEq)]
+    enum Quote {
+        Outside,
+        Single,
+        Double,
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut quote = Quote::Outside;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            Quote::Outside => match c {
+                '\\' => match chars.next() {
+                    None => return Err(Unsure::Syntax),
+                    Some('\n') => {}
+                    Some(next) => {
+                        out.push('\\');
+                        out.push(next);
+                    }
+                },
+                '\'' => {
+                    quote = Quote::Single;
+                    out.push(c);
+                }
+                '"' => {
+                    quote = Quote::Double;
+                    out.push(c);
+                }
+                _ => out.push(c),
+            },
+            Quote::Single => {
+                if c == '\'' {
+                    quote = Quote::Outside;
+                }
+                out.push(c);
+            }
+            Quote::Double => match c {
+                '\\' => match chars.next() {
+                    None => return Err(Unsure::Unclosed),
+                    Some('\n') => return Err(Unsure::Continuation),
+                    Some(next) => {
+                        out.push('\\');
+                        out.push(next);
+                    }
+                },
+                '"' => {
+                    quote = Quote::Outside;
+                    out.push(c);
+                }
+                _ => out.push(c),
+            },
+        }
+    }
+    if quote == Quote::Outside {
+        Ok(out)
+    } else {
+        Err(Unsure::Unclosed)
+    }
+}
+
+/// A character of a word outside quotes that the shells give to the
+/// program as it is.
+fn plain_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(c, '_' | '-' | '.' | '/' | ',' | ':' | '@' | '%' | '+' | '=')
+}
+
+/// A character of a word outside quotes that makes the word not literal:
+/// a pattern, a tilde. The word is then certain as an argument, but not as
+/// a word of a start.
 fn pattern_char(c: char) -> bool {
-    matches!(c, '*' | '?' | '[' | ']' | '{' | '}' | '~' | '!' | '^' | '#')
+    matches!(c, '*' | '?' | '[' | ']' | '~' | '^')
+}
+
+/// The characters that can come directly after a redirection target or a
+/// descriptor: the end of the word.
+fn ends_target(c: Option<char>) -> bool {
+    matches!(c, None | Some(' ' | '\t' | '\n' | ';' | '&' | '|'))
 }
 
 struct Parser {
@@ -339,14 +456,10 @@ impl Parser {
         self.chars.get(self.at + ahead).copied()
     }
 
-    /// Skips spaces, tabs and line continuations (`\` and a line feed).
+    /// Skips spaces and tabs.
     fn blanks(&mut self) {
-        loop {
-            match (self.peek(0), self.peek(1)) {
-                (Some(' ' | '\t'), _) => self.at += 1,
-                (Some('\\'), Some('\n')) => self.at += 2,
-                _ => return,
-            }
+        while matches!(self.peek(0), Some(' ' | '\t')) {
+            self.at += 1;
         }
     }
 
@@ -360,6 +473,7 @@ impl Parser {
             let Some(c) = self.peek(0) else { break };
             match c {
                 '\n' => {
+                    // A line feed after `&&`, `||` or `|` continues the list.
                     self.at += 1;
                     if !current.words.is_empty() {
                         end(&mut current, &mut commands)?;
@@ -368,8 +482,8 @@ impl Parser {
                     }
                 }
                 ';' => {
-                    if self.peek(1) == Some(';') {
-                        return Err(Unsure::Syntax);
+                    if matches!(self.peek(1), Some(';' | '&' | '|')) {
+                        return Err(Unsure::Operator);
                     }
                     self.at += 1;
                     end(&mut current, &mut commands)?;
@@ -381,52 +495,42 @@ impl Parser {
                         end(&mut current, &mut commands)?;
                         need = true;
                     }
-                    Some('>') => {
-                        // `&>` and `&>>`: the output and the errors.
-                        self.at += 2;
-                        if self.peek(0) == Some('>') {
-                            self.at += 1;
-                        }
-                        self.write_target()?;
-                        current.redirects += 1;
-                    }
+                    Some('>' | '|' | '!') => return Err(Unsure::Operator),
                     _ => {
                         self.at += 1;
                         end(&mut current, &mut commands)?;
                         need = false;
                     }
                 },
-                '|' => {
-                    self.at += if matches!(self.peek(1), Some('|' | '&')) {
-                        2
-                    } else {
-                        1
-                    };
-                    end(&mut current, &mut commands)?;
-                    need = true;
-                }
+                '|' => match self.peek(1) {
+                    Some('|') => {
+                        self.at += 2;
+                        end(&mut current, &mut commands)?;
+                        need = true;
+                    }
+                    Some('&') => return Err(Unsure::Operator),
+                    _ => {
+                        self.at += 1;
+                        end(&mut current, &mut commands)?;
+                        need = true;
+                    }
+                },
                 '(' | ')' => return Err(Unsure::Subshell),
-                '`' => return Err(Unsure::Substitution),
-                '#' => return Err(Unsure::Comment),
                 '<' | '>' => {
                     self.redirect()?;
                     current.redirects += 1;
                 }
+                // One digit before `<` or `>` is a file descriptor (zsh and
+                // dash read only one digit).
+                c if c.is_ascii_digit() && matches!(self.peek(1), Some('<' | '>')) => {
+                    self.at += 1;
+                    self.redirect()?;
+                    current.redirects += 1;
+                }
                 _ => {
-                    let digits = self.chars[self.at..]
-                        .iter()
-                        .take_while(|c| c.is_ascii_digit())
-                        .count();
-                    if digits > 0 && matches!(self.peek(digits), Some('<' | '>')) {
-                        // `2>…`: a redirection of a file descriptor.
-                        self.at += digits;
-                        self.redirect()?;
-                        current.redirects += 1;
-                    } else {
-                        let word = self.word()?;
-                        current.words.push(word);
-                        need = false;
-                    }
+                    let word = self.word()?;
+                    current.words.push(word);
+                    need = false;
                 }
             }
             if commands.len() > MAX_COMMANDS {
@@ -448,74 +552,74 @@ impl Parser {
         Ok(commands)
     }
 
-    /// A redirection at `<` or `>` (after the digits of a file descriptor).
+    /// A redirection at `<` or `>` (after the one digit of a descriptor).
+    /// It must not touch a word before it: the caller comes here only at the
+    /// start of a word.
     fn redirect(&mut self) -> Result<(), Unsure> {
         match (self.peek(0), self.peek(1)) {
             (Some('<'), Some('<')) => Err(Unsure::HereDocument),
             (Some('<' | '>'), Some('(')) => Err(Unsure::Substitution),
-            (Some('<'), Some('>')) => {
-                // `<>`: opens the file to read and to write.
+            (Some('<'), Some('>')) | (Some('>'), Some('|' | '!')) => Err(Unsure::Redirection),
+            (Some('<' | '>'), Some('&')) => {
+                // A copy or a close of a descriptor: one digit or `-`, and
+                // then the end of the word.
                 self.at += 2;
-                self.write_target()
-            }
-            (Some('<'), Some('&')) => {
-                self.at += 2;
-                let word = self.target()?;
-                if is_descriptor(&word) {
+                match self.peek(0) {
+                    Some(c) if c.is_ascii_digit() || c == '-' => self.at += 1,
+                    _ => return Err(Unsure::Redirection),
+                }
+                if ends_target(self.peek(0)) {
                     Ok(())
                 } else {
-                    Err(Unsure::Syntax)
+                    Err(Unsure::Redirection)
                 }
             }
-            (Some('<'), _) => {
-                // An input: it reads a file and writes nothing.
-                self.at += 1;
-                self.target().map(|_| ())
-            }
-            (Some('>'), Some('>' | '|')) => {
+            (Some('>'), Some('>')) => {
                 self.at += 2;
-                self.write_target()
-            }
-            (Some('>'), Some('&')) => {
-                self.at += 2;
-                let word = self.target()?;
-                if is_descriptor(&word) || is_null_device(&word) {
-                    Ok(())
-                } else {
-                    // `>&file`: the output and the errors to a file.
-                    Err(Unsure::WritesFile)
-                }
+                self.null_target()
             }
             (Some('>'), _) => {
                 self.at += 1;
-                self.write_target()
+                self.null_target()
+            }
+            (Some('<'), _) => {
+                self.at += 1;
+                self.input_target()
             }
             _ => Err(Unsure::Syntax),
         }
     }
 
+    /// The plain characters of a redirection target, from the first
+    /// character after the blanks. The target must end the word.
+    fn bare_target(&mut self) -> Result<String, Unsure> {
+        self.blanks();
+        let mut text = String::new();
+        while let Some(c) = self.peek(0).filter(|c| plain_word_char(*c)) {
+            text.push(c);
+            self.at += 1;
+        }
+        if text.is_empty() && ends_target(self.peek(0)) {
+            return Err(Unsure::Syntax);
+        }
+        if !ends_target(self.peek(0)) {
+            return Err(Unsure::Redirection);
+        }
+        Ok(text)
+    }
+
     /// The target of an output: only `/dev/null` is certain.
-    fn write_target(&mut self) -> Result<(), Unsure> {
-        let word = self.target()?;
-        if is_null_device(&word) {
-            Ok(())
-        } else {
-            Err(Unsure::WritesFile)
+    fn null_target(&mut self) -> Result<(), Unsure> {
+        match self.bare_target() {
+            Ok(text) if text == "/dev/null" => Ok(()),
+            Err(Unsure::Syntax) => Err(Unsure::Syntax),
+            _ => Err(Unsure::WritesFile),
         }
     }
 
-    /// The word after a redirection operator.
-    fn target(&mut self) -> Result<Word, Unsure> {
-        while matches!(self.peek(0), Some(' ' | '\t')) {
-            self.at += 1;
-        }
-        match self.peek(0) {
-            None => Err(Unsure::Syntax),
-            Some('#') => Err(Unsure::Comment),
-            Some('`') => Err(Unsure::Substitution),
-            Some(c) if ends_word(c) => Err(Unsure::Syntax),
-            Some(_) => self.word(),
-        }
+    /// The target of an input: a word of plain characters.
+    fn input_target(&mut self) -> Result<(), Unsure> {
+        self.bare_target().map(|_| ())
     }
 
     /// One word, from a character that does not end a word.
@@ -529,13 +633,13 @@ impl Parser {
         // Each character so far is a character of a name, with no quotes.
         let mut name = true;
         while let Some(c) = self.peek(0) {
-            if ends_word(c) {
-                break;
-            }
             match c {
+                ' ' | '\t' | '\n' | ';' | '&' | '|' | '(' | ')' => break,
+                // A `<` or `>` that touches a word: zsh reads some of these
+                // forms as a pattern.
+                '<' | '>' => return Err(Unsure::Redirection),
                 '\\' => match self.peek(1) {
                     None => return Err(Unsure::Syntax),
-                    Some('\n') => self.at += 2,
                     Some(next) => {
                         word.text.push(next);
                         word.quoted = true;
@@ -565,11 +669,9 @@ impl Parser {
                     self.double(&mut word)?;
                     name = false;
                 }
-                '$' => {
-                    self.dollar(&mut word)?;
-                    name = false;
-                }
+                '$' => return Err(Unsure::Parameter),
                 '`' => return Err(Unsure::Substitution),
+                '#' => return Err(Unsure::Comment),
                 '=' if name && !word.text.is_empty() => {
                     word.assignment = true;
                     word.text.push('=');
@@ -595,7 +697,7 @@ impl Parser {
                     self.at += 1;
                     name = false;
                 }
-                c => {
+                c if plain_word_char(c) => {
                     let name_char = if word.text.is_empty() {
                         c.is_ascii_alphabetic() || c == '_'
                     } else {
@@ -607,6 +709,7 @@ impl Parser {
                     word.text.push(c);
                     self.at += 1;
                 }
+                _ => return Err(Unsure::Character),
             }
         }
         Ok(word)
@@ -625,7 +728,6 @@ impl Parser {
                 }
                 Some('\\') => match self.peek(1) {
                     None => return Err(Unsure::Unclosed),
-                    Some('\n') => self.at += 2,
                     Some(next @ ('$' | '`' | '"' | '\\')) => {
                         word.text.push(next);
                         self.at += 2;
@@ -635,7 +737,7 @@ impl Parser {
                         self.at += 1;
                     }
                 },
-                Some('$') => self.dollar(word)?,
+                Some('$') => self.quoted_parameter(word)?,
                 Some('`') => return Err(Unsure::Substitution),
                 Some(c) => {
                     word.text.push(c);
@@ -645,12 +747,17 @@ impl Parser {
         }
     }
 
-    /// A `$`: a parameter of a plain form, or a form that is not certain.
-    fn dollar(&mut self, word: &mut Word) -> Result<(), Unsure> {
-        word.literal = false;
+    /// A `$` in double quotes. Only these forms are certain: `$NAME` and
+    /// `${NAME}` with a name that is not `_`, with no `[` or `:` directly
+    /// after it (zsh reads a subscript or a modifier there), and a `$`
+    /// directly before the closing quote. Each other form is not certain.
+    fn quoted_parameter(&mut self, word: &mut Word) -> Result<(), Unsure> {
         match self.peek(1) {
-            Some('(' | '[') => Err(Unsure::Substitution),
-            Some('\'' | '"') => Err(Unsure::Parameter),
+            Some('"') => {
+                word.text.push('$');
+                self.at += 1;
+                return Ok(());
+            }
             Some('{') => {
                 let start = self.at + 2;
                 let close = self.chars[start..]
@@ -658,41 +765,37 @@ impl Parser {
                     .position(|c| *c == '}')
                     .ok_or(Unsure::Parameter)?;
                 let inside: String = self.chars[start..start + close].iter().collect();
-                let plain = is_name(&inside)
-                    || (!inside.is_empty() && inside.chars().all(|c| c.is_ascii_digit()));
-                if !plain {
+                if !is_name(&inside) || inside == "_" {
+                    return Err(Unsure::Parameter);
+                }
+                self.at = start + close + 1;
+                if self.peek(0) == Some('[') {
                     return Err(Unsure::Parameter);
                 }
                 word.text.push_str("${");
                 word.text.push_str(&inside);
                 word.text.push('}');
-                self.at = start + close + 1;
-                Ok(())
             }
             Some(c) if c.is_ascii_alphabetic() || c == '_' => {
-                word.text.push('$');
+                let mut name = String::new();
                 self.at += 1;
                 while let Some(c) = self
                     .peek(0)
                     .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
                 {
-                    word.text.push(c);
+                    name.push(c);
                     self.at += 1;
                 }
-                Ok(())
-            }
-            Some(c) if c.is_ascii_digit() || "@*#?$!-".contains(c) => {
+                if name == "_" || matches!(self.peek(0), Some('[' | ':')) {
+                    return Err(Unsure::Parameter);
+                }
                 word.text.push('$');
-                word.text.push(c);
-                self.at += 2;
-                Ok(())
+                word.text.push_str(&name);
             }
-            _ => {
-                word.text.push('$');
-                self.at += 1;
-                Ok(())
-            }
+            _ => return Err(Unsure::Parameter),
         }
+        word.literal = false;
+        Ok(())
     }
 }
 
@@ -713,8 +816,9 @@ fn end(current: &mut Current, commands: &mut Vec<Command>) -> Result<(), Unsure>
 }
 
 /// A command is certain when it has no assignment before it, and its first
-/// word is a literal of visible ASCII characters that is not a reserved
-/// word.
+/// word is a literal that is not a reserved word, does not start with `-`
+/// (a zsh precommand) or `%` (a zsh job), is not a relative path, and is not
+/// longer than [`MAX_FIRST_WORD_BYTES`].
 fn check(command: &Command) -> Result<(), Unsure> {
     let Some(first) = command.words.first() else {
         return Err(Unsure::Syntax);
@@ -725,9 +829,17 @@ fn check(command: &Command) -> Result<(), Unsure> {
     if KEYWORDS.contains(&first.text.as_str()) {
         return Err(Unsure::Keyword);
     }
-    if !first.literal || first.text.is_empty() || !first.text.chars().all(|c| c.is_ascii_graphic())
+    let text = &first.text;
+    if !first.literal
+        || text.is_empty()
+        || text.len() > MAX_FIRST_WORD_BYTES
+        || text.starts_with(['-', '%'])
+        || !text.chars().all(|c| c.is_ascii_graphic())
     {
         return Err(Unsure::FirstWord);
+    }
+    if text.contains('/') && !text.starts_with('/') {
+        return Err(Unsure::RelativePath);
     }
     Ok(())
 }
@@ -735,18 +847,6 @@ fn check(command: &Command) -> Result<(), Unsure> {
 fn is_name(text: &str) -> bool {
     text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-/// A file descriptor (`2`) or the close of one (`-`).
-fn is_descriptor(word: &Word) -> bool {
-    word.literal
-        && !word.quoted
-        && (word.text == "-"
-            || (!word.text.is_empty() && word.text.chars().all(|c| c.is_ascii_digit())))
-}
-
-fn is_null_device(word: &Word) -> bool {
-    word.literal && word.text == "/dev/null"
 }
 
 #[cfg(test)]

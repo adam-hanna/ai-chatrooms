@@ -24,6 +24,26 @@ afterEach(() => {
 });
 
 const ROOMS = { [ROOM_ID]: summary() };
+
+/** Reads a source file beside this test with Node (`process.getBuiltinModule`). */
+function readSource(relative: string): string {
+  const node: unknown = Reflect.get(globalThis, "process");
+  const load =
+    typeof node === "object" && node !== null ? Reflect.get(node, "getBuiltinModule") : null;
+  if (typeof load !== "function") {
+    throw new Error("the tests need Node");
+  }
+  const fs: unknown = Reflect.apply(load, node, ["node:fs"]);
+  const read = typeof fs === "object" && fs !== null ? Reflect.get(fs, "readFileSync") : null;
+  if (typeof read !== "function") {
+    throw new Error("no readFileSync");
+  }
+  const text: unknown = Reflect.apply(read, fs, [new URL(relative, import.meta.url), "utf8"]);
+  if (typeof text !== "string") {
+    throw new Error(`cannot read ${relative}`);
+  }
+  return text;
+}
 const MEMBERS = { impl: member("impl"), rev: member("rev") };
 
 function setup(
@@ -266,8 +286,9 @@ describe("the choices of Always allow", () => {
     openTray();
     const group = screen.getByRole("group", { name: "Always allow for impl" });
     const buttons = within(group).getAllByRole("button");
+    // The name of the proposal says that it is the proposal.
     expect(buttons.map((button) => button.getAttribute("aria-label"))).toEqual([
-      "Always allow each git commit command",
+      "Always allow each git commit command (proposed)",
       "Always allow each git command",
       "Always allow this exact input",
     ]);
@@ -278,12 +299,38 @@ describe("the choices of Always allow", () => {
     expect(buttons[1]?.className).not.toContain("approval-proposal");
     const text = item("a").textContent ?? "";
     expect(text).toContain("A rule for the start of a command lets impl run each command");
+    expect(text).toContain("A rule for a command allows everything that this command can do");
     expect(text).toContain("The exact rule lets impl");
     expect(text).not.toContain(NO_PREFIX_RULE_HINT);
     expect(text).not.toContain(UNSANDBOXED_RULE_WARNING);
     // The tray sends only the ID of the choice.
     await settle(() => fireEvent.click(buttons[0] as HTMLElement));
     expect(onAnswer.mock.calls).toEqual([["a", { kind: "always_allow", choice: "first-words" }]]);
+  });
+
+  test("a long start wraps in its button and shows in full", () => {
+    const long = `/opt/${"a".repeat(240)}`;
+    setup([
+      approval("a", {
+        input: JSON.stringify({ command: `${long} run` }),
+        choices: [
+          { id: "first-words", kind: "prefix", starts: [[long, "run"]], proposal: true },
+          { id: "exact", kind: "exact", starts: [], proposal: false },
+        ],
+      }),
+    ]);
+    openTray();
+    const group = screen.getByRole("group", { name: "Always allow for impl" });
+    const [button] = within(group).getAllByRole("button");
+    // The whole start is in the text, with no cut and no ellipsis.
+    expect(button?.querySelector("code")?.textContent).toBe(`${long} run`);
+    // The style sheet lets the button and its code wrap at any place.
+    const css = readSource("./approvals.css");
+    const rule = (selector: string) =>
+      new RegExp(`${selector.replace(".", "\\.")} \\{[^}]*overflow-wrap: anywhere;`);
+    expect(css).toMatch(rule(".approval-rules button"));
+    expect(css).toMatch(rule(".approval-rules code"));
+    expect(css).toMatch(/\.approval-rules button \{[^}]*max-width: 100%;/);
   });
 
   test("a chain shows each start of its one choice", () => {

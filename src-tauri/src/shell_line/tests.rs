@@ -37,6 +37,14 @@ fn each_line_gives_its_commands_or_asks() {
     const LS: &[&str] = &["ls"];
     let most_starts: &'static [&'static [&'static str]] =
         Box::leak(vec![LS; MAX_COMMANDS].into_boxed_slice());
+    let long_first = format!("/{} x", "a".repeat(MAX_FIRST_WORD_BYTES));
+    let most_first = format!("/{} x", "a".repeat(MAX_FIRST_WORD_BYTES - 1));
+    let most_first_word: &'static str =
+        Box::leak(format!("/{}", "a".repeat(MAX_FIRST_WORD_BYTES - 1)).into_boxed_str());
+    let most_first_starts: &'static [&'static [&'static str]] = Box::leak(
+        vec![Box::leak(vec![most_first_word, "x"].into_boxed_slice()) as &[&str]]
+            .into_boxed_slice(),
+    );
     let cases: Vec<(&str, Want)> = vec![
         // One command, and the start of a command.
         (
@@ -62,9 +70,9 @@ fn each_line_gives_its_commands_or_asks() {
         ("git 'commit' -m x", Starts(&[&["git"]])),
         ("git \"commit\"", Starts(&[&["git"]])),
         ("git co\\mmit", Starts(&[&["git"]])),
-        ("git $SUB", Starts(&[&["git"]])),
+        ("git \"$SUB\"", Starts(&[&["git"]])),
         ("git commit*", Starts(&[&["git"]])),
-        ("git cömmit", Starts(&[&["git"]])),
+        ("git cömmit", Asks(Unsure::NotAscii)),
         ("git commit.x", Starts(&[&["git"]])),
         // The words are equal or not: case, a path, trailing characters.
         (
@@ -73,7 +81,9 @@ fn each_line_gives_its_commands_or_asks() {
         ),
         ("Git commit", Starts(&[&["Git", "commit"]])),
         ("git commitx", Starts(&[&["git", "commitx"]])),
-        ("./script.sh run", Starts(&[&["./script.sh", "run"]])),
+        ("./script.sh run", Asks(Unsure::RelativePath)),
+        ("bin/tool run", Asks(Unsure::RelativePath)),
+        ("ls && ../x", Asks(Unsure::RelativePath)),
         // Quotes and escapes that hide an operator: one command.
         (
             "git commit -m \"a && rm -rf x\"",
@@ -98,13 +108,11 @@ fn each_line_gives_its_commands_or_asks() {
         ("git commit -m \"${MSG}\"", Starts(&[&["git", "commit"]])),
         (
             "git commit -m \"日本語のメッセージ\"",
-            Starts(&[&["git", "commit"]]),
+            Asks(Unsure::NotAscii),
         ),
-        (
-            "git commit -m \"\u{202e}txt\"",
-            Starts(&[&["git", "commit"]]),
-        ),
-        ("echo a#b", Starts(&[&["echo"]])),
+        ("git commit -m \"\u{202e}txt\"", Asks(Unsure::NotAscii)),
+        ("echo a#b", Asks(Unsure::Comment)),
+        ("echo 'a#b'", Starts(&[&["echo"]])),
         // Operators outside quotes: more than one command.
         (
             "git commit -m a&&rm -rf x",
@@ -116,7 +124,7 @@ fn each_line_gives_its_commands_or_asks() {
         ),
         ("a || b", Starts(&[&["a"], &["b"]])),
         ("a | b", Starts(&[&["a"], &["b"]])),
-        ("a |& b", Starts(&[&["a"], &["b"]])),
+        ("a |& b", Asks(Unsure::Operator)),
         ("a;b", Starts(&[&["a"], &["b"]])),
         ("a ; b ;", Starts(&[&["a"], &["b"]])),
         ("a & b", Starts(&[&["a"], &["b"]])),
@@ -137,7 +145,7 @@ fn each_line_gives_its_commands_or_asks() {
         // Redirections that write no file, and inputs.
         ("cargo test 2>&1", Starts(&[&["cargo", "test"]])),
         ("cargo test > /dev/null 2>&1", Starts(&[&["cargo", "test"]])),
-        ("cargo test &>/dev/null", Starts(&[&["cargo", "test"]])),
+        ("cargo test &>/dev/null", Asks(Unsure::Operator)),
         ("cargo test >>/dev/null", Starts(&[&["cargo", "test"]])),
         (
             "cargo test 2>/dev/null | tail -n 5",
@@ -168,11 +176,11 @@ fn each_line_gives_its_commands_or_asks() {
         ("git commit -m \"`rm`\"", Asks(Unsure::Substitution)),
         ("diff <(ls a) <(ls b)", Asks(Unsure::Substitution)),
         ("ls | tee >(rm x)", Asks(Unsure::Substitution)),
-        ("cat<(ls)", Asks(Unsure::Substitution)),
+        ("cat <(ls)", Asks(Unsure::Substitution)),
         ("echo $((1 + 2))", Asks(Unsure::Substitution)),
         ("echo $[1 + 2]", Asks(Unsure::Substitution)),
         // Parameters of other forms.
-        ("echo ${x:-$(rm)}", Asks(Unsure::Parameter)),
+        ("echo ${x:-$(rm)}", Asks(Unsure::Substitution)),
         ("echo ${!x}", Asks(Unsure::Parameter)),
         ("echo ${(e)x}", Asks(Unsure::Parameter)),
         ("echo ${x", Asks(Unsure::Parameter)),
@@ -180,18 +188,18 @@ fn each_line_gives_its_commands_or_asks() {
         ("$'\\x67it' commit", Asks(Unsure::Parameter)),
         ("echo $\"text\"", Asks(Unsure::Parameter)),
         // A variable or a pattern in the place of the first word.
-        ("$CMD commit", Asks(Unsure::FirstWord)),
-        ("${CMD} commit", Asks(Unsure::FirstWord)),
+        ("$CMD commit", Asks(Unsure::Parameter)),
+        ("${CMD} commit", Asks(Unsure::Parameter)),
         ("\"$CMD\" commit", Asks(Unsure::FirstWord)),
         ("* x", Asks(Unsure::FirstWord)),
         ("g?t status", Asks(Unsure::FirstWord)),
         ("~/bin/tool run", Asks(Unsure::FirstWord)),
         ("=git status", Asks(Unsure::FirstWord)),
         ("'' status", Asks(Unsure::FirstWord)),
-        ("g{i,}t status", Asks(Unsure::FirstWord)),
-        ("gіt commit", Asks(Unsure::FirstWord)),
-        ("git\u{a0}commit", Asks(Unsure::FirstWord)),
-        ("ls && $X", Asks(Unsure::FirstWord)),
+        ("g{i,}t status", Asks(Unsure::Character)),
+        ("gіt commit", Asks(Unsure::NotAscii)),
+        ("git\u{a0}commit", Asks(Unsure::NotAscii)),
+        ("ls && \"$X\"", Asks(Unsure::FirstWord)),
         // An assignment before the command.
         ("FOO=bar git commit", Asks(Unsure::Assignment)),
         ("GIT_EDITOR='rm -rf x' git commit", Asks(Unsure::Assignment)),
@@ -206,13 +214,14 @@ fn each_line_gives_its_commands_or_asks() {
         ("(rm -rf x)", Asks(Unsure::Subshell)),
         ("git status && (rm x)", Asks(Unsure::Subshell)),
         ("f() { rm x; }; f", Asks(Unsure::Subshell)),
-        ("{ rm x; }", Asks(Unsure::Keyword)),
+        ("{ rm x; }", Asks(Unsure::Character)),
         ("if true; then rm x; fi", Asks(Unsure::Keyword)),
         ("for f in a; do rm $f; done", Asks(Unsure::Keyword)),
-        ("! git status", Asks(Unsure::Keyword)),
+        ("! git status", Asks(Unsure::Character)),
         ("[[ -f x ]]", Asks(Unsure::Keyword)),
         ("time git commit", Asks(Unsure::Keyword)),
-        ("function f { rm x; }", Asks(Unsure::Keyword)),
+        ("function f { rm x; }", Asks(Unsure::Character)),
+        ("function f", Asks(Unsure::Keyword)),
         ("ls; while true; do rm x; done", Asks(Unsure::Keyword)),
         // Comments.
         ("# a comment", Asks(Unsure::Comment)),
@@ -220,18 +229,18 @@ fn each_line_gives_its_commands_or_asks() {
         ("git status ;# x", Asks(Unsure::Comment)),
         // A redirection to a file: the words do not show the write.
         ("echo x > out.txt", Asks(Unsure::WritesFile)),
-        ("echo x>out.txt", Asks(Unsure::WritesFile)),
+        ("echo x>out.txt", Asks(Unsure::Redirection)),
         ("echo x >> log", Asks(Unsure::WritesFile)),
-        ("echo x >| log", Asks(Unsure::WritesFile)),
+        ("echo x >| log", Asks(Unsure::Redirection)),
         ("cargo test 2> err.log", Asks(Unsure::WritesFile)),
-        ("cargo test &> log", Asks(Unsure::WritesFile)),
-        ("cargo test &>> log", Asks(Unsure::WritesFile)),
-        ("cargo test >& log", Asks(Unsure::WritesFile)),
-        ("cat <> file", Asks(Unsure::WritesFile)),
+        ("cargo test &> log", Asks(Unsure::Operator)),
+        ("cargo test &>> log", Asks(Unsure::Operator)),
+        ("cargo test >& log", Asks(Unsure::Redirection)),
+        ("cat <> file", Asks(Unsure::Redirection)),
         ("echo x > \"$F\"", Asks(Unsure::WritesFile)),
         ("echo x > /dev/null2", Asks(Unsure::WritesFile)),
-        ("echo x >! log", Asks(Unsure::WritesFile)),
-        ("git status 2>&1x", Asks(Unsure::WritesFile)),
+        ("echo x >! log", Asks(Unsure::Redirection)),
+        ("git status 2>&1x", Asks(Unsure::Redirection)),
         ("> out.txt git status", Asks(Unsure::WritesFile)),
         // Quotes that do not close, and other syntax.
         ("git commit -m \"unclosed", Asks(Unsure::Unclosed)),
@@ -241,13 +250,13 @@ fn each_line_gives_its_commands_or_asks() {
         ("git status &&", Asks(Unsure::Syntax)),
         ("git status |", Asks(Unsure::Syntax)),
         ("git status ||\n", Asks(Unsure::Syntax)),
-        ("a ;; b", Asks(Unsure::Syntax)),
+        ("a ;; b", Asks(Unsure::Operator)),
         ("a & | b", Asks(Unsure::Syntax)),
-        ("a &| b", Asks(Unsure::Syntax)),
+        ("a &| b", Asks(Unsure::Operator)),
         (";", Asks(Unsure::Syntax)),
         ("> /dev/null", Asks(Unsure::Syntax)),
         ("git status >", Asks(Unsure::Syntax)),
-        ("git status <&x", Asks(Unsure::Syntax)),
+        ("git status <&x", Asks(Unsure::Redirection)),
         ("a | | b", Asks(Unsure::Syntax)),
         // Control characters.
         ("git status\r", Asks(Unsure::Control)),
@@ -256,17 +265,80 @@ fn each_line_gives_its_commands_or_asks() {
         ("git status \u{1b}[31m", Asks(Unsure::Control)),
         ("git status \u{85}", Asks(Unsure::Control)),
         ("git commit -m 'a\u{7}b'", Asks(Unsure::Control)),
+        // Operators with no spaces (P2-3 of the review of PR #514).
+        ("a|b", Starts(&[&["a"], &["b"]])),
+        ("a||b", Starts(&[&["a"], &["b"]])),
+        ("a&&b", Starts(&[&["a"], &["b"]])),
+        ("a&b", Starts(&[&["a"], &["b"]])),
+        ("git commit -m x|sh", Starts(&[&["git", "commit"], &["sh"]])),
+        ("a|&b", Asks(Unsure::Operator)),
+        ("a;&b", Asks(Unsure::Operator)),
+        ("a;|b", Asks(Unsure::Operator)),
+        ("a &! b", Asks(Unsure::Operator)),
+        // The lines of the review of PR #514 that a shell reads in another
+        // way: each gets only the exact rule.
+        ("true <0-9>&- echo x", Asks(Unsure::Redirection)),
+        ("true x<->&- echo", Asks(Unsure::Redirection)),
+        ("true <1-3>&- echo", Asks(Unsure::Redirection)),
+        ("<1-2>/dev/null true", Asks(Unsure::Redirection)),
+        ("true 10>/dev/null echo", Asks(Unsure::Redirection)),
+        ("10>/dev/null true", Asks(Unsure::Redirection)),
+        ("true &>/dev/null echo x", Asks(Unsure::Operator)),
+        ("true &>>/dev/null echo x", Asks(Unsure::Operator)),
+        ("echo x >/dev/null; echo $~_", Asks(Unsure::Parameter)),
+        ("echo x; echo $HOME[_]", Asks(Unsure::Parameter)),
+        ("echo x; echo \"$HOME[_]\"", Asks(Unsure::Parameter)),
+        ("echo \"${HOME}[_]\"", Asks(Unsure::Parameter)),
+        ("echo \"$HOME:h\"", Asks(Unsure::Parameter)),
+        ("echo \"$_\"", Asks(Unsure::Parameter)),
+        ("echo \"${_}\"", Asks(Unsure::Parameter)),
+        ("echo \"$1\"", Asks(Unsure::Parameter)),
+        ("echo \"$#HOME\"", Asks(Unsure::Parameter)),
+        ("echo \"$+HOME\"", Asks(Unsure::Parameter)),
+        ("echo \"$~HOME\"", Asks(Unsure::Parameter)),
+        ("echo $\\\n~_", Asks(Unsure::Parameter)),
+        ("echo $HOME", Asks(Unsure::Parameter)),
+        ("echo $1", Asks(Unsure::Parameter)),
+        // A `$` before the closing quote is a plain character.
+        ("grep \"end$\" x", Starts(&[&["grep"]])),
+        // The text of a substitution in any quoting (P1-1).
+        ("printf -v 'a[$(rm x)]' y", Asks(Unsure::Substitution)),
+        ("read 'a[`rm x`]'", Asks(Unsure::Substitution)),
+        ("test 'a[$[1]]'", Asks(Unsure::Substitution)),
+        ("echo '$\\\n(rm x)'", Asks(Unsure::Substitution)),
+        // A non-ASCII byte in any place (P2-1).
+        ("true \u{101}\\;echo x", Asks(Unsure::NotAscii)),
+        ("echo '\u{101}'", Asks(Unsure::NotAscii)),
+        // A line continuation in double quotes.
+        ("echo \"a\\\nb\"", Asks(Unsure::Continuation)),
+        // The first word: a zsh precommand or job, a long word.
+        ("- git commit", Asks(Unsure::FirstWord)),
+        ("-x a", Asks(Unsure::FirstWord)),
+        ("%1", Asks(Unsure::FirstWord)),
+        (long_first.as_str(), Asks(Unsure::FirstWord)),
+        (most_first.as_str(), Starts(most_first_starts)),
+        // A redirection that touches a word or has another target.
+        ("cat x<y", Asks(Unsure::Redirection)),
+        ("cat <\"x\"", Asks(Unsure::Redirection)),
+        ("cat < x*", Asks(Unsure::Redirection)),
+        ("cargo test 2>&1>/dev/null", Asks(Unsure::Redirection)),
+        ("cargo test >& 2", Asks(Unsure::Redirection)),
         // Limits.
         (long_line.as_str(), Asks(Unsure::TooLong)),
         (many.as_str(), Asks(Unsure::TooManyCommands)),
     ];
+    let mut wrong = Vec::new();
     for (line, want) in cases {
         let got = starts_of(line);
-        match want {
-            Starts(starts) => assert_eq!(got, Ok(owned(starts)), "line: {line:?}"),
-            Asks(reason) => assert_eq!(got, Err(reason), "line: {line:?}"),
+        let expected = match want {
+            Starts(starts) => Ok(owned(starts)),
+            Asks(reason) => Err(reason),
+        };
+        if got != expected {
+            wrong.push(format!("{line:?}: got {got:?}, want {expected:?}"));
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
@@ -315,7 +387,7 @@ fn a_rule_matches_only_its_words_at_their_place() {
         ("Git commit", false, false),
         ("gitx commit", false, false),
         ("git", false, true),
-        ("git $X commit", false, true),
+        ("git \"$X\" commit", false, true),
         ("git commit && rm -rf x", false, false),
         ("git commit | sh", false, false),
         ("git commit -m \"$(rm x)\"", false, false),
@@ -461,8 +533,6 @@ fn argument() -> impl Strategy<Value = String> {
             "a && rm -rf x",
             "a;rm",
             "a | sh",
-            "$(rm x)",
-            "`rm`",
             "a\nrm x",
             "it's",
             "\"q\"",
@@ -472,13 +542,16 @@ fn argument() -> impl Strategy<Value = String> {
             ">out",
             "&",
             "",
-            "日本",
             "~",
             "=x",
             "a=b",
         ])
         .prop_map(str::to_owned),
-        "[ -~]{0,8}",
+        // The text of a substitution makes each line ask, in any quoting
+        // (section 4), so the generated words do not hold one.
+        "[ -~]{0,8}".prop_filter("no substitution text", |text| {
+            !text.contains('`') && !text.contains("$(") && !text.contains("$[")
+        }),
     ]
 }
 
@@ -531,7 +604,7 @@ fn render(text: &str, style: Style) -> String {
 
 fn operator() -> impl Strategy<Value = &'static str> {
     prop::sample::select(vec![
-        " ; ", " && ", " || ", " | ", " |& ", " & ", "\n", ";", "&&",
+        " ; ", " && ", " || ", " | ", " & ", "\n", ";", "&&", "|", "||",
     ])
 }
 

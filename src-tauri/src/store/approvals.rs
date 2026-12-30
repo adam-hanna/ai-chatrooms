@@ -675,8 +675,6 @@ mod tests {
         assert!(view.starts.is_empty());
     }
 
-    /// #499: a rule of `v0.1.0`, written before the migration, reads as an
-    /// exact rule with no shell line after it.
     /// The query plan of `query`, with `binds` as its parameters.
     async fn plan_of(store: &Store, query: &str, binds: &[&str]) -> Vec<String> {
         let mut plan = sqlx::query(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {query}")));
