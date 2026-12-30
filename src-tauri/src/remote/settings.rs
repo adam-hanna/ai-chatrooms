@@ -444,4 +444,19 @@ mod tests {
         std::fs::write(dir.path().join(SEEN_FILE), "x").unwrap();
         assert!(read_seen(dir.path()).is_empty());
     }
+
+    #[test]
+    fn a_mark_that_the_app_cannot_look_for_counts_as_there() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!off_marked(dir.path()));
+        mark_off(dir.path()).unwrap();
+        assert!(off_marked(dir.path()));
+        unmark_off(dir.path()).unwrap();
+        assert!(!off_marked(dir.path()));
+        // A folder name with a NUL byte: each OS refuses the look-up with
+        // an error that is not "not found". Fail closed: the mark counts.
+        let unknown = dir.path().join("a\0b");
+        assert!(unknown.join(OFF_FILE).try_exists().is_err());
+        assert!(off_marked(&unknown));
+    }
 }
