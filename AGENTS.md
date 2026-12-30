@@ -240,7 +240,8 @@ src-tauri/
   providers.json  the built-in provider catalog (M4): data only, no flag, no route variable
   remote/       the crate aichatrooms-remote that the desktop app and the phone app share:
                 frames, the surface of each command and event, pairing, the rule of a key store,
-                the view types (phone design 4.1). No Tauri, no network code, no provider name
+                the view types (phone design 4.1). No Tauri and no provider name; its only network
+                code is the phone side in `client.rs` (phone design 4.1, issue 1.2)
 src-tauri/src/
   hub/          rooms, routing, guardrails
   supervisor/   member actor, state machine, turn queue

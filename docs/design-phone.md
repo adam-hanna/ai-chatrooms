@@ -521,6 +521,19 @@ The reason bytes of a close: for `Version`, a `ComputerVersion { oldestProtocol,
 | Connection with no traffic | A keep-alive each 5 s, the end after 20 s |
 | Time between two tries | 1 s, doubled up to 30 s. A change of the network, or the app in front, tries at once |
 
+**What issue 1.2 added (the client, `remote/src/client.rs`).** Issues 2.1 and 3.1 build on these points:
+
+- The event stream is a unidirectional stream that the computer opens after the `Welcome` (`Connection::accept_uni` on the phone). The phone sends `Ack` and `Interest` on the control stream. The phone says its last `Interest` again after each `Welcome`.
+- A call is one bidirectional stream: the phone writes one `Call` frame and finishes its side, then reads one `Reply` frame. An open change goes again on a new stream with the same `Call` (the same request ID, command, arguments and confirmation).
+- The phone closes the connection with `BadFrame` and stops when a frame of the computer does not read (also a second `Welcome`), on each stream. A pairing connection has no close code: a pairing that ends with no answer is `Reason::Unreachable`.
+- A close code that the phone does not know, and a code 0, give the general text of a closed connection, `Reason::Stopping { update: false }` ("The app on the computer closed."), and the phone tries again (section 7.3). A connection that breaks with no close code gives `Reason::Unreachable` (or `Offline` when the OS says so), and the phone tries again. A `Version` close whose reason does not read names the phone as the side to update.
+- A poke (the app in front) or a change of the network ends the wait that follows it. A poke during a dial that fails gives a new try at once. A poke while the phone is connected does not undo a later stop or the first wait of 1 s, and no poke before a stop undoes that stop.
+- When a call stream ends with no `Reply` and the connection is still alive 1 s later, an open change ends with "It is not known if this action was done" and does not go again. When the connection ends too, it is a break, and the change goes again on the next connection. So the computer never ends a call stream with no `Reply`, also not by a reset or a drop (in `noq` 1.7.0 a dropped send stream is finished, not reset, so the phone sees a stream with no `Reply`). At a quit, the computer closes the connection (`RemoteOff` or `Stopping`) before its call tasks end.
+- The first answer of the computer to a pairing `Hello` has the limit of a `Welcome` (10 s); with no answer, the phone says that the computer does not answer.
+- The phone permits the computer one unidirectional stream (the events) and no bidirectional stream. `iroh` opens no stream of its own.
+- `Reason::WaitsForPassword` (section 9.5) is not made by the client: the phone does not know the system of the computer. Issue 4.1 decides it, or the `Welcome` gets a field for it.
+- The client stops to read the event stream while the phone app does not take its events (a queue of 64). The credit of section 6.3 then stops the sends of the computer.
+
 ### 7.5 The version
 
 - `PROTOCOL` starts at 1. The computer accepts each version from `OLDEST_PROTOCOL` to `PROTOCOL`. The phone sends its number, and the Welcome says the number in use.
