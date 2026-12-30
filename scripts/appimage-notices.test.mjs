@@ -13,7 +13,9 @@ import {
   checkNoSystemNotices,
   checkSystemNotices,
   checkSystemPackages,
+  followLinks,
   isElf,
+  licenceParts,
   packageName,
   packagesOfFiles,
   parseCopyright,
@@ -117,6 +119,33 @@ describe("the output of dpkg", () => {
     );
   });
 
+  test("a link of a -dev package counts for the package of its target", () => {
+    const matches = parseDpkgSearch(
+      [
+        "libglib2.0-dev:amd64: /usr/lib/x86_64-linux-gnu/libgio-2.0.so",
+        "libglib2.0-0:amd64: /usr/lib/x86_64-linux-gnu/libgio-2.0.so.0",
+      ].join("\n"),
+    );
+    const links = new Map([
+      [
+        "/usr/lib/x86_64-linux-gnu/libgio-2.0.so",
+        "/usr/lib/x86_64-linux-gnu/libgio-2.0.so.0.7200.4",
+      ],
+    ]);
+    const targets = parseDpkgSearch(
+      "libglib2.0-0:amd64: /usr/lib/x86_64-linux-gnu/libgio-2.0.so.0.7200.4",
+    );
+    const followed = followLinks(matches, links, targets);
+    expect(followed.get("/usr/lib/x86_64-linux-gnu/libgio-2.0.so")).toEqual(["libglib2.0-0:amd64"]);
+    expect([...packagesOfFiles(["usr/lib/libgio-2.0.so"], followed).packages.keys()]).toEqual([
+      "libglib2.0-0:amd64",
+    ]);
+    // A target with no package keeps the packages of the link.
+    expect(
+      followLinks(matches, links, new Map()).get("/usr/lib/x86_64-linux-gnu/libgio-2.0.so"),
+    ).toEqual(["libglib2.0-dev:amd64"]);
+  });
+
   test("the package of each file: one package, no package, more than one", () => {
     const search = parseDpkgSearch(
       [
@@ -193,6 +222,42 @@ describe("the check of the packages", () => {
       "libgtk-3-0 1.0-1: the licence GPL-2+ covers only files that the AppImage does not hold: only the tests and the build scripts",
     ]);
     expect(result.report).toContain("  licence GPL-2+: tests/* build/*");
+  });
+
+  test("a joined licence of Debian: each part is checked, and a part with alternatives needs a choice", () => {
+    expect(licenceParts("LGPL-2+ and LGPL-2.1+")).toEqual(["LGPL-2+", "LGPL-2.1+"]);
+    expect(licenceParts("Apache-2.0, and Expat or Unlicense, and zlib")).toEqual([
+      "Apache-2.0",
+      "Expat or Unlicense",
+      "zlib",
+    ]);
+    const joined = `Format: x\n\nFiles: *\nCopyright: 1 A\nLicense: LGPL-2+ and Expat or Unlicense\n`;
+    const reviewed = {
+      allowedLicences: ["Expat", "LGPL-2+"],
+      packages: [
+        {
+          package: "libj",
+          licences: ["LGPL-2+ and Expat or Unlicense"],
+          choices: { "Expat or Unlicense": "Expat" },
+          reason: "t",
+        },
+      ],
+    };
+    const passed = checkSystemPackages([pkg("libj", joined)], reviewed);
+    expect(passed.problems).toEqual([]);
+    expect(passed.entries[0].licences).toEqual([
+      'LGPL-2+ and Expat (the choice of "Expat or Unlicense")',
+    ]);
+    expect(
+      checkSystemPackages([pkg("libj", joined)], { ...reviewed, allowedLicences: ["Expat"] })
+        .problems,
+    ).toEqual([
+      'libj 1.0-1 has the licence "LGPL-2+", which is not on allowedLicences of scripts/notices/system.json',
+    ]);
+    const noChoice = { ...reviewed, packages: [{ ...reviewed.packages[0], choices: {} }] };
+    expect(checkSystemPackages([pkg("libj", joined)], noChoice).problems).toEqual([
+      'libj 1.0-1 has the licence "Expat or Unlicense": its entry must name the choice (choices)',
+    ]);
   });
 
   test("each case that must fail the run", () => {

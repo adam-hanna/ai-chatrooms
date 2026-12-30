@@ -3,8 +3,222 @@
     "The reviewed list of the packages of the build machine whose libraries the AppImage holds (scripts/appimage-notices.mjs, #607).",
     "allowedLicences: the licences of a copyright file of Debian that may ship, as the License fields write them. Add one only with a review. A GPL licence without an exception needs the word of the owner.",
     "packages: one entry for each package: package (the name with no architecture), licences (for a DEP-5 copyright file: each License field of the header and of the Files paragraphs, as the file writes it; for a free text: the licences that a person found in it), textSha256 (only for a free text: the SHA-256 of the text), choices (the chosen licence of a licence of the form \"A or B\"), notShipped (a licence that covers only files that the AppImage does not hold, with the reason; each one needs the word of the owner) and reason.",
-    "The list starts empty: the first run of the release workflow prints each package with its licences and a proposed entry, and fails. A person reviews each one and adds it."
+    "The first run of the release workflow (run 52828961919, 30 December 2026) printed 115 packages. The entries here are the packages with only the LGPL or permissive licences of the allow list of the crates. Each other package waits for a review (#607)."
   ],
-  "allowedLicences": [],
-  "packages": []
+  "allowedLicences": [
+    "Apache-2.0",
+    "BSD-2-clause",
+    "BSD-3-clause",
+    "Expat",
+    "LGPL-2+",
+    "LGPL-2.1",
+    "LGPL-2.1+",
+    "MIT"
+  ],
+  "packages": [
+    {
+      "package": "glib-networking",
+      "licences": ["LGPL-2+ and LGPL-2.1+"],
+      "reason": "The GIO modules of glib-networking (TLS, proxy). The copyright file (DEP-5) gives the LGPL 2 or later and the LGPL 2.1 or later for all files. The app links the modules at run time."
+    },
+    {
+      "package": "libatk1.0-0",
+      "licences": ["LGPL-2+"],
+      "textSha256": "555229078c523ad203ffc2f4b9e65d573639f4642429d93d297731f80ea75829",
+      "reason": "Free text, read by a person: the library is under the GNU Library General Public License 2 or later. The app links it at run time."
+    },
+    {
+      "package": "libbrotli1",
+      "licences": ["MIT"],
+      "reason": "The copyright file (DEP-5) gives the MIT licence for all files."
+    },
+    {
+      "package": "libcairo-gobject2",
+      "licences": ["LGPL-2.1 or MPL-1.1"],
+      "choices": {
+        "LGPL-2.1 or MPL-1.1": "LGPL-2.1"
+      },
+      "textSha256": "43e13456b18ed32d0ba0fac0a476a25ae5507ee8b9eb35bb4fb1750730227d6a",
+      "reason": "As libcairo2 (the same copyright file of cairo): the LGPL 2.1 is the choice."
+    },
+    {
+      "package": "libcairo2",
+      "licences": ["LGPL-2.1 or MPL-1.1"],
+      "choices": {
+        "LGPL-2.1 or MPL-1.1": "LGPL-2.1"
+      },
+      "textSha256": "43e13456b18ed32d0ba0fac0a476a25ae5507ee8b9eb35bb4fb1750730227d6a",
+      "reason": "Free text, read by a person: cairo is under the LGPL 2.1 or the MPL 1.1, at the choice of the user; the choice is the LGPL 2.1. The text also holds the MPL 1.1. The app links the library at run time."
+    },
+    {
+      "package": "libcap2",
+      "licences": ["BSD-3-clause or GPL-2", "BSD-3-clause or GPL-2+"],
+      "choices": {
+        "BSD-3-clause or GPL-2": "BSD-3-clause",
+        "BSD-3-clause or GPL-2+": "BSD-3-clause"
+      },
+      "reason": "The copyright file (DEP-5) gives the BSD 3-clause licence or the GPL 2 (the Debian packaging: or the GPL 2 or later); the choice is the BSD 3-clause licence."
+    },
+    {
+      "package": "libdeflate0",
+      "licences": ["Expat"],
+      "reason": "The copyright file (DEP-5) gives the MIT licence (Expat) for all files."
+    },
+    {
+      "package": "libepoxy0",
+      "licences": ["Expat"],
+      "reason": "The copyright file (DEP-5) gives the MIT licence (Expat) for all files."
+    },
+    {
+      "package": "libgudev-1.0-0",
+      "licences": ["LGPL-2+"],
+      "reason": "The copyright file (DEP-5) gives the LGPL 2 or later for all files. The app links the library at run time."
+    },
+    {
+      "package": "libharfbuzz-icu0",
+      "licences": ["MIT"],
+      "reason": "The copyright file (DEP-5) gives the MIT licence for all files."
+    },
+    {
+      "package": "libmanette-0.2-0",
+      "licences": ["LGPL-2.1+"],
+      "reason": "The copyright file (DEP-5) gives the LGPL 2.1 or later for all files. The app links the library at run time."
+    },
+    {
+      "package": "liborc-0.4-0",
+      "licences": ["BSD-2-clause", "BSD-3-clause"],
+      "textSha256": "9d3c5fbe1f7a05eddfdb471888f81b2ce73f0afb35a1a10ded425d910169b02c",
+      "reason": "Free text, read by a person: orc is under the BSD 2-clause licence; the Mersenne Twister code is under the BSD 3-clause licence."
+    },
+    {
+      "package": "libpcre2-8-0",
+      "licences": ["BSD-3-clause"],
+      "textSha256": "c7c434899127fa3b006e30b944122a2a55db003c98f9f72e2167de30c15fbf8b",
+      "reason": "Free text, read by a person: PCRE2 is under the BSD licence (3 clauses). The test data, which is in the public domain, is not in the library."
+    },
+    {
+      "package": "libpcre3",
+      "licences": ["BSD-3-clause"],
+      "textSha256": "c303f6108425d244076646c358877bb917fba7fdb25858ccc10331e2969d2524",
+      "reason": "Free text, read by a person: PCRE is under the BSD licence (3 clauses)."
+    },
+    {
+      "package": "libpixman-1-0",
+      "licences": ["MIT"],
+      "textSha256": "29ee4385dd0e34256d89fcfeb763083b84c0472884d0781363548e83a7ee823a",
+      "reason": "Free text, read by a person: pixman is under the MIT licence."
+    },
+    {
+      "package": "libseccomp2",
+      "licences": ["LGPL-2.1"],
+      "reason": "The copyright file (DEP-5) gives the LGPL 2.1 for all files. The app links the library at run time."
+    },
+    {
+      "package": "libwayland-server0",
+      "licences": ["MIT"],
+      "textSha256": "5d72ecf4258c0962be9e38e52239029cd0a8eef0b5494d5d66f83da045bff987",
+      "reason": "Free text, read by a person: wayland is under the X11 licence, the MIT (Expat) licence of X.org."
+    },
+    {
+      "package": "libwebp7",
+      "licences": ["BSD-3-clause", "Apache-2.0"],
+      "textSha256": "81cd1da9dcb5fa96748dbb7dd54cbb679d8f8ea2e1f7c7e1968a133025e97142",
+      "reason": "Free text, read by a person: libwebp is under the BSD 3-clause licence; the Debian packaging is under the Apache 2.0 licence."
+    },
+    {
+      "package": "libwebpdemux2",
+      "licences": ["BSD-3-clause", "Apache-2.0"],
+      "textSha256": "81cd1da9dcb5fa96748dbb7dd54cbb679d8f8ea2e1f7c7e1968a133025e97142",
+      "reason": "As libwebp7 (the same copyright file)."
+    },
+    {
+      "package": "libwebpmux3",
+      "licences": ["BSD-3-clause", "Apache-2.0"],
+      "textSha256": "81cd1da9dcb5fa96748dbb7dd54cbb679d8f8ea2e1f7c7e1968a133025e97142",
+      "reason": "As libwebp7 (the same copyright file)."
+    },
+    {
+      "package": "libwoff1",
+      "licences": ["Expat"],
+      "reason": "The copyright file (DEP-5) gives the MIT licence (Expat) for all files."
+    },
+    {
+      "package": "libxau6",
+      "licences": ["MIT"],
+      "textSha256": "3a56849868dc81b6fb1fc628c68687fafdc50eea79252e0d20f251f49c7e55dd",
+      "reason": "Free text, read by a person: a library of X.org under MIT and X11 style licences (permission notices with no copyleft)."
+    },
+    {
+      "package": "libxcomposite1",
+      "licences": ["MIT"],
+      "textSha256": "b0aae3a63c2289a545936235732fc32c42eeda2e2a3554fe4a1bc6c883f3437f",
+      "reason": "Free text, read by a person: a library of X.org under MIT and X11 style licences (permission notices with no copyleft)."
+    },
+    {
+      "package": "libxcursor1",
+      "licences": ["MIT"],
+      "textSha256": "129c75e6d3aba28c2dd7e63aa01646f2d2e761e4c2ff4bcedc1f1d97b72f18a1",
+      "reason": "Free text, read by a person: a library of X.org under MIT and X11 style licences (permission notices with no copyleft)."
+    },
+    {
+      "package": "libxdamage1",
+      "licences": ["MIT"],
+      "textSha256": "d3efd1ba1a92cf27b20839100ab2ce802f261e77286a53bed36c9c8e515231bf",
+      "reason": "Free text, read by a person: a library of X.org under MIT and X11 style licences (permission notices with no copyleft)."
+    },
+    {
+      "package": "libxdmcp6",
+      "licences": ["MIT"],
+      "textSha256": "2705d5246ae89b4ec33f860ebbd74de86cb47be4a4e020f64ee08a964297d84a",
+      "reason": "Free text, read by a person: a library of X.org under MIT and X11 style licences (permission notices with no copyleft)."
+    },
+    {
+      "package": "libxext6",
+      "licences": ["MIT"],
+      "textSha256": "4646e595129ee73e77fae1bc2ca52af1576637d24d913fc925b177459502a428",
+      "reason": "Free text, read by a person: a library of X.org under MIT and X11 style licences (permission notices with no copyleft)."
+    },
+    {
+      "package": "libxfixes3",
+      "licences": ["MIT"],
+      "textSha256": "e099de96e72fc123d5ce619ac7991cbad6f3d9bb893c9aa3e7ec9a2c04ce00fb",
+      "reason": "Free text, read by a person: a library of X.org under MIT and X11 style licences (permission notices with no copyleft)."
+    },
+    {
+      "package": "libxi6",
+      "licences": ["MIT"],
+      "textSha256": "1d513786ca960de7e33652e9e326556f02c41b485311a7deed9c488005ed2215",
+      "reason": "Free text, read by a person: a library of X.org under MIT and X11 style licences (permission notices with no copyleft)."
+    },
+    {
+      "package": "libxinerama1",
+      "licences": ["MIT"],
+      "textSha256": "c5bac5a4509615b1619081bb7189402344be1f6da885333dc0191bbf394635f0",
+      "reason": "Free text, read by a person: a library of X.org under MIT and X11 style licences (permission notices with no copyleft)."
+    },
+    {
+      "package": "libxkbcommon0",
+      "licences": ["MIT"],
+      "textSha256": "ba7e4f5758206b66f38c01582beb48d3a951bd107dcc35ee090eaa64655b2046",
+      "reason": "Free text, read by a person: a library of X.org under MIT and X11 style licences (permission notices with no copyleft)."
+    },
+    {
+      "package": "libxrandr2",
+      "licences": ["MIT"],
+      "textSha256": "6d3e03a731f0b058d51777b189624d9d01ff15a8ffe4300aa16e9618b3f66b2b",
+      "reason": "Free text, read by a person: a library of X.org under MIT and X11 style licences (permission notices with no copyleft)."
+    },
+    {
+      "package": "libxrender1",
+      "licences": ["MIT"],
+      "textSha256": "9eea521797a0e4faab079b620fb50af3b992bb4d7752cc0853445864caa92fec",
+      "reason": "Free text, read by a person: a library of X.org under MIT and X11 style licences (permission notices with no copyleft)."
+    },
+    {
+      "package": "libxslt1.1",
+      "licences": ["MIT"],
+      "textSha256": "453a54f72eee369880e218cf0e592a5d7999637eb3b0f5692e33991010e1fc63",
+      "reason": "Free text, read by a person: libxslt is under the MIT licence."
+    }
+  ]
 }

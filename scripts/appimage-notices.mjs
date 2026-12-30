@@ -51,10 +51,12 @@ import { createHash } from "node:crypto";
 import {
   closeSync,
   existsSync,
+  lstatSync,
   openSync,
   readdirSync,
   readFileSync,
   readSync,
+  realpathSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -188,6 +190,17 @@ export function parseCopyright(text) {
   return { format: "dep5", licences: Object.keys(files).sort(compareText), files };
 }
 
+/** The alternatives of a licence of Debian: "A or B", "A | B". */
+const ALTERNATIVES = /\s(or|\|)\s/i;
+
+/** The parts of a License field of Debian: "A and B", "A, and B or C". */
+export function licenceParts(licence) {
+  return licence
+    .split(/,?\s+and\s+/i)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
 /** True for a licence of the GPL family that is not the LGPL. */
 function strongCopyleft(licence) {
   return /(^|[^l])gpl/i.test(licence);
@@ -263,20 +276,26 @@ export function checkSystemPackages(packages, data) {
         );
         continue;
       }
-      const chosen = entry.choices?.[licence];
-      if (chosen === undefined && / or /i.test(licence)) {
-        problems.push(
-          `${label} has the licence "${licence}": its entry must name the choice (choices)`,
-        );
-        continue;
+      // A field of Debian can join licences: "A and B", "A, and B or C".
+      // Each part must be allowed; a part with alternatives needs a choice.
+      const parts = [];
+      for (const part of licenceParts(licence)) {
+        const chosen = entry.choices?.[part];
+        if (chosen === undefined && ALTERNATIVES.test(part)) {
+          problems.push(
+            `${label} has the licence "${part}": its entry must name the choice (choices)`,
+          );
+          continue;
+        }
+        const effective = chosen ?? part;
+        if (!allowed.has(effective)) {
+          problems.push(
+            `${label} has the licence "${effective}", which is not on allowedLicences of scripts/notices/system.json${strongCopyleft(effective) ? "; a GPL licence needs the word of the owner" : ""}`,
+          );
+        }
+        parts.push(chosen === undefined ? part : `${chosen} (the choice of "${part}")`);
       }
-      const effective = chosen ?? licence;
-      if (!allowed.has(effective)) {
-        problems.push(
-          `${label} has the licence "${effective}", which is not on allowedLicences of scripts/notices/system.json${strongCopyleft(effective) ? "; a GPL licence needs the word of the owner" : ""}`,
-        );
-      }
-      shown.push(chosen === undefined ? licence : `${chosen} (the choice of "${licence}")`);
+      if (parts.length > 0) shown.push(parts.join(" and "));
     }
     entries.push({ ...pkg, licences: shown, text: cleanText(pkg.copyright) });
   }
@@ -437,6 +456,20 @@ export function systemFilesOf(appDir, own) {
 }
 
 /**
+ * The output of `dpkg -S` with each link replaced by the packages of its
+ * target: `links` maps the path of a link to the path of its target, and
+ * `targets` is the output of `dpkg -S` for the targets. A link whose target
+ * has no package keeps its own packages.
+ */
+export function followLinks(matches, links, targets) {
+  const out = new Map();
+  for (const [path, names] of matches) {
+    out.set(path, targets.get(links.get(path)) ?? names);
+  }
+  return out;
+}
+
+/**
  * The packages of the files (paths in the AppDir), from the output of
  * `dpkg -S` for each base name. A file must come from exactly one package.
  * Returns `{ packages: Map<package, paths>, problems }`.
@@ -497,7 +530,18 @@ export function writeAppImageNotices({ appDir, productName, log }) {
   for (const path of others) log(`  ${path}`);
   const search = run("dpkg", ["-S", ...files.map((file) => `*/${basename(file)}`)]);
   if (search.error) throw new NoticesError(`dpkg -S failed: ${search.error.message}`);
-  const found = packagesOfFiles(files, parseDpkgSearch(search.stdout));
+  // A name that a -dev package holds as a link (libgio-2.0.so) belongs to
+  // the package of the file that the link points to.
+  const matches = parseDpkgSearch(search.stdout);
+  const links = new Map();
+  for (const path of matches.keys()) {
+    if (existsSync(path) && lstatSync(path).isSymbolicLink()) links.set(path, realpathSync(path));
+  }
+  const targets = links.size === 0 ? undefined : run("dpkg", ["-S", ...new Set(links.values())]);
+  const found = packagesOfFiles(
+    files,
+    followLinks(matches, links, parseDpkgSearch(targets?.stdout ?? "")),
+  );
   const names = [...found.packages.keys()].sort(compareText);
   const query =
     names.length === 0
