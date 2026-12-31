@@ -6,8 +6,9 @@ name: Mobile
 #   It starts on the emulator, and the list of rooms and a room must draw
 #   (mobile/scripts/launch-android.sh), with a screenshot of each.
 # - `ios`: a debug build with the mock computer for the iPhone simulator. It
-#   starts on the simulator and must connect to the mock computer
-#   (mobile/scripts/launch-ios.sh), with a screenshot.
+#   starts on the simulator, must connect to the mock computer (the system
+#   log of the simulator) and must draw the list of rooms (OCR of the
+#   screenshot) (mobile/scripts/launch-ios.sh).
 # - `android_release` and `ios_release`: the release builds with the commands
 #   of the jobs `android` and `ios` of release.yml (no mock computer, the key
 #   store of the OS): the unsigned arm64 .apk and the unsigned .ipa.
@@ -43,7 +44,9 @@ on:
   # file of src/ counts. PR #612 had a temporary trigger here (each PR that
   # changed this file or mobile/scripts/), only for the proof runs of the PR.
   pull_request:
-    branches: [main]
+    # TEMPORARY: develop, for the proof runs of fix round 1 of PR #612. On a
+    # PR into develop only the job ios runs. The last commit removes it.
+    branches: [main, develop]
     paths:
       - .github/workflows/mobile.yml
       - mobile/**
@@ -76,6 +79,7 @@ env:
 jobs:
   android:
     name: Android emulator (debug build, mock computer)
+    if: github.base_ref != 'develop' # TEMPORARY, PR #612
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -226,10 +230,20 @@ jobs:
           fi
           echo "path=${apps[0]}" >> "$GITHUB_OUTPUT"
 
+      - name: Read the room that the screen must show
+        id: texts
+        shell: bash
+        run: |
+          set -euo pipefail
+          room=$(jq -r '.answers.list_rooms[0].name' mobile/src-tauri/fixtures/computer.json)
+          echo "room=$room" >> "$GITHUB_OUTPUT"
+          echo "Room: $room"
+
       - name: Start the app on a simulator
         env:
           APP: ${{ steps.app.outputs.path }}
-        run: mobile/scripts/launch-ios.sh "$APP" launch-ios
+          ROOM: ${{ steps.texts.outputs.room }}
+        run: mobile/scripts/launch-ios.sh "$APP" launch-ios "$ROOM"
 
       - name: Upload the screenshot and the log
         if: always()
@@ -242,6 +256,7 @@ jobs:
 
   android_release:
     name: Android release build (unsigned .apk) and the test of sign-apk.sh
+    if: github.base_ref != 'develop' # TEMPORARY, PR #612
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -305,6 +320,7 @@ jobs:
 
   ios_release:
     name: iPhone release build (unsigned .ipa)
+    if: github.base_ref != 'develop' # TEMPORARY, PR #612
     runs-on: macos-15
     timeout-minutes: 60
     permissions:
