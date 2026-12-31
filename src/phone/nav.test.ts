@@ -142,4 +142,46 @@ describe("the back stack", () => {
     expect(plain.back()).toBe(true);
     expect(close).toHaveBeenCalledOnce();
   });
+
+  // Phone issue 4.1: after a reload, the history keeps the entries of the
+  // page before, and the new stack has no layer for them.
+  test("after a reload, a gesture on an old entry steps on back, and never traps the user", async () => {
+    const env = fakeEnv();
+    let state: unknown = { aichatroomsBack: true };
+    const history: HistoryLike = {
+      pushState: env.history.pushState,
+      go: env.history.go,
+      get state() {
+        return state;
+      },
+    };
+    const stack = createBackStack({ history, target: env.target });
+    stack.start();
+    // Two old entries of the page before the reload.
+    env.gesture();
+    expect(history.go).toHaveBeenCalledWith(-1);
+    await tick();
+    // The first entry of the page: no more step.
+    state = null;
+    vi.mocked(history.go).mockClear();
+    env.gesture();
+    expect(history.go).not.toHaveBeenCalled();
+    expect(stack.depth()).toBe(0);
+  });
+
+  test("with a layer, a gesture closes the layer as before, also on an old entry", () => {
+    const env = fakeEnv();
+    const history: HistoryLike = {
+      pushState: env.history.pushState,
+      go: env.history.go,
+      state: { aichatroomsBack: true },
+    };
+    const stack = createBackStack({ history, target: env.target });
+    stack.start();
+    const layer = vi.fn(() => true);
+    stack.push(layer);
+    env.gesture();
+    expect(layer).toHaveBeenCalledOnce();
+    expect(history.go).not.toHaveBeenCalled();
+  });
 });

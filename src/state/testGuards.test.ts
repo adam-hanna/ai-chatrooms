@@ -46,6 +46,7 @@
 
 import { describe, expect, test } from "vitest";
 import viteConfig from "../../vite.config.ts?raw";
+import { PHONE_BROWSER_MODULES, PHONE_MODULES } from "../phone/modules";
 
 const sources = import.meta.glob<string>("/src/**/*.{ts,tsx}", {
   query: "?raw",
@@ -178,13 +179,27 @@ function reach(starts: string[], files: Record<string, string>, values = false):
 }
 
 /**
+ * The roots of the app: `main.tsx`, and each module that the phone build
+ * exchanges (phone issue 4.1). The phone build reaches its modules only
+ * through the exchange of Vite, so the import graph of `main.tsx` does not
+ * show them: with no root of their own, a module of the phone that a test
+ * imports would count as a test helper, and the rules of the app code would
+ * not read it.
+ */
+const APP_ROOTS = [
+  "/src/main.tsx",
+  ...Object.values(PHONE_MODULES).map((path) => `/${path}`),
+  ...Object.values(PHONE_BROWSER_MODULES).map((path) => `/${path}`),
+];
+
+/**
  * The test helpers: each module that a test file or a setup file reaches
  * through relative imports, and that the app does not reach from `main.tsx`,
  * both at run time (type-only imports do not count on either side). A module that the app also
  * imports as a value is an app module, and the rules do not read it.
  */
 function testHelpers(files: Record<string, string>, setup: string[]): Set<string> {
-  const app = reach(["/src/main.tsx"], files, true);
+  const app = reach(APP_ROOTS, files, true);
   const roots = [...Object.keys(files).filter(isTest), ...setup];
   const helpers = new Set<string>();
   for (const path of reach(roots, files, true)) {
