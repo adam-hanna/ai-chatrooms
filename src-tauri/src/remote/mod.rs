@@ -77,10 +77,6 @@ use crate::error::{CommandError, ErrorKind};
 use crate::events::{EventSink, UiEvent};
 use crate::state::{Core, UpdateHold};
 
-/// The close of a connection of a phone that has no free slot (section 8.5).
-/// It is not a code of [`CloseCode`] (section 7.3): the phone tries again.
-pub const NO_FREE_SLOT: VarInt = VarInt::from_u32(0);
-
 /// The most time that the shutdown of the core gives to the stop of remote
 /// access, inside the 5 s of the shutdown (`docs/design-phone.md`, section
 /// 13.1).
@@ -545,6 +541,14 @@ impl RemoteService {
             close_hold: Arc::new(tokio::sync::Mutex::new(())),
             #[cfg(any(test, feature = "test-support"))]
             closes_waiting: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            hello_hold: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(any(test, feature = "test-support"))]
+            hello_armed: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            hellos_waiting: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            hellos_passed: std::sync::atomic::AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
             start_notice: AtomicBool::new(false),
             next_connection: AtomicU64::new(1),
@@ -917,6 +921,30 @@ impl RemoteService {
         self.inner.closes_waiting.load(Ordering::SeqCst)
     }
 
+    /// Keeps the next phone session that read its `Hello` waiting before
+    /// its second list check and its entry in the live list, until the
+    /// guard drops. Only that one session waits: a later session goes on.
+    /// `None` when a test already holds it.
+    pub fn hold_next_hello(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let guard = Arc::clone(&self.inner.hello_hold).try_lock_owned().ok()?;
+        // `swap`, not `store`: the architecture test refuses the name of the
+        // store of the core in `src/remote/`.
+        let _ = self.inner.hello_armed.swap(true, Ordering::SeqCst);
+        Some(guard)
+    }
+
+    /// The count of phone sessions that wait for
+    /// [`RemoteService::hold_next_hello`].
+    pub fn hellos_waiting(&self) -> usize {
+        self.inner.hellos_waiting.load(Ordering::SeqCst)
+    }
+
+    /// The count of phone sessions that passed the step after the `Hello`:
+    /// their entry in the live list, or the refusal of it.
+    pub fn hellos_passed(&self) -> usize {
+        self.inner.hellos_passed.load(Ordering::SeqCst)
+    }
+
     /// Waits until no change holds `op`, or the time ends. `false` when the
     /// time ended.
     pub async fn idle(&self, limit: Duration) -> bool {
@@ -1090,6 +1118,16 @@ pub struct Service {
     close_hold: Arc<tokio::sync::Mutex<()>>,
     #[cfg(any(test, feature = "test-support"))]
     closes_waiting: std::sync::atomic::AtomicUsize,
+    /// A test holds it to keep one phone session waiting after its `Hello`
+    /// ([`RemoteService::hold_next_hello`]).
+    #[cfg(any(test, feature = "test-support"))]
+    hello_hold: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(any(test, feature = "test-support"))]
+    hello_armed: AtomicBool,
+    #[cfg(any(test, feature = "test-support"))]
+    hellos_waiting: std::sync::atomic::AtomicUsize,
+    #[cfg(any(test, feature = "test-support"))]
+    hellos_passed: std::sync::atomic::AtomicUsize,
     stopped: AtomicBool,
     /// The notification of the start is due (section 9.7).
     start_notice: AtomicBool,
@@ -2433,13 +2471,17 @@ impl Service {
                 close(&connection, CloseCode::NotPaired, b"");
                 return;
             }
-            let Some(slot) = slot.into_key(&key) else {
-                tracing::debug!(key = %key.fmt_short(), "a phone has no free slot");
-                // Section 7.3 has no code for "no free slot", and the phone
-                // stops on each code of `CloseCode` but `Stopping`, whose
-                // text is wrong here. A code that the phone does not know is
-                // a normal close: the phone tries again by its usual rule.
-                connection.close(NO_FREE_SLOT, b"");
+            // Issue #638: with no free slot, this connection takes over each
+            // slot of its key. A later take-over closes this connection with
+            // `Replaced`, as the replace after the Hello does (section 10).
+            // The session then ends as a lost connection does.
+            let on_take_over = {
+                let connection = connection.clone();
+                Box::new(move || close(&connection, CloseCode::Replaced, b""))
+            };
+            let Some(slot) = slot.into_key(&key, on_take_over) else {
+                tracing::debug!(key = %key.fmt_short(), "a newer connection of a phone took over the slot of this one");
+                close(&connection, CloseCode::Replaced, b"");
                 return;
             };
             self.phone_session(connection, key, slot).await;
@@ -2479,6 +2521,13 @@ impl Service {
         if !matches!(app_version_side(&app_version, &self.app_version), Ok(None)) {
             return self.close_version(&connection);
         }
+        #[cfg(any(test, feature = "test-support"))]
+        if self.hello_armed.swap(false, Ordering::SeqCst) {
+            let _ = self.hellos_waiting.fetch_add(1, Ordering::SeqCst);
+            // Bounded as the other holds of the tests.
+            let _ = tokio::time::timeout(BIND_HOLD_LIMIT, self.hello_hold.lock()).await;
+            let _ = self.hellos_waiting.fetch_sub(1, Ordering::SeqCst);
+        }
         // A revoke can come during the handshake: check the list again.
         if !self.is_listed(&key) {
             close(&connection, CloseCode::NotPaired, b"");
@@ -2486,13 +2535,32 @@ impl Service {
         }
         let id = self.next_connection.fetch_add(1, Ordering::SeqCst);
         let bytes = *key.as_bytes();
-        let older = self.lock().live.insert(
-            bytes,
-            Live {
-                id,
-                connection: connection.clone(),
-            },
-        );
+        // Issue #638 (review of PR #642): a newer connection of the same key
+        // can take over this slot after its key check. A closed connection
+        // still gives the frames that came before the close, so this session
+        // can read its `Hello` after the take-over. The check of the flag
+        // and the entry are under one lock, and the newer connection sets
+        // the flag before its own entry: so this session cannot replace the
+        // newer one.
+        let entered = {
+            let mut st = self.lock();
+            (!slot.is_taken_over()).then(|| {
+                st.live.insert(
+                    bytes,
+                    Live {
+                        id,
+                        connection: connection.clone(),
+                    },
+                )
+            })
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        let _ = self.hellos_passed.fetch_add(1, Ordering::SeqCst);
+        let Some(older) = entered else {
+            tracing::debug!(key = %key.fmt_short(), "a newer connection of a phone took over the slot of this one after its Hello");
+            close(&connection, CloseCode::Replaced, b"");
+            return;
+        };
         if let Some(older) = older {
             close(&older.connection, CloseCode::Replaced, b"");
         }

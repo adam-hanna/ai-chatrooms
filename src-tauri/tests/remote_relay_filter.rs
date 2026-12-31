@@ -144,6 +144,10 @@ fn limits() -> Limits {
 }
 
 async fn rig() -> Rig {
+    rig_with(limits()).await
+}
+
+async fn rig_with(limits: Limits) -> Rig {
     let relay = start_relay().await;
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(MemoryStore::new());
@@ -154,7 +158,7 @@ async fn rig() -> Rig {
         Parts {
             events: Arc::new(RecordingSink::new()),
             net: NetConfig::custom(Arc::new(move |_| local_builder(&map, &ca))),
-            limits: limits(),
+            limits,
             app_version: APP.to_owned(),
             computer_name: "Desk".to_owned(),
             os: Some(os.clone()),
@@ -280,10 +284,13 @@ async fn handshake_then_close(device: &Endpoint, addr: EndpointAddr, alpn: &[u8]
 }
 
 /// The close code of the computer in a failed connect, if it has one.
+/// `iroh` 1.7 `Endpoint::connect` gives a close during the handshake as
+/// `ConnectError::Connecting` with a `ConnectingError::ConnectionError`; it
+/// never gives `ConnectError::Connection`. The client reads it the same way
+/// (`client.rs`, `ending_of_connect`, issue #638).
 fn close_code_of_connect(error: &ConnectError) -> Option<u64> {
     let source = match error {
-        ConnectError::Connection { source, .. }
-        | ConnectError::Connecting {
+        ConnectError::Connecting {
             source: ConnectingError::ConnectionError { source, .. },
             ..
         } => source,
@@ -523,6 +530,54 @@ async fn a_stalled_handshake_frees_its_slot() {
 }
 
 #[tokio::test]
+async fn a_take_over_ends_a_stalled_handshake_of_the_key_before_its_time_limit() {
+    // Issue #638 (review of PR #642): the accept loop drops a handshake whose
+    // slot a newer connection of the same key took over. The time limit of
+    // a handshake is longer than each wait of this test, so only the
+    // take-over can end it.
+    let rig = rig_with(Limits {
+        handshake: Duration::from_secs(120),
+        ..Limits::default()
+    })
+    .await;
+    let phone_p = rig.pair_phone("P").await;
+    let short = aichatrooms_remote::pairing::short_key(phone_p.public().as_bytes());
+    // The liar labels the packets of B with the key of P: B takes a slot of
+    // that key. No answer reaches B, and after the first packets no packet
+    // of B reaches the computer: the handshake stalls.
+    let liar = Liar::start(&rig, phone_p.clone()).await;
+    liar.drop_answers();
+    let b = loopback_device(SecretKey::generate()).await;
+    let dial = {
+        let addr = liar.as_computer(&rig);
+        let b = b.clone();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(WAIT, b.connect(addr, REMOTE_ALPN)).await;
+        })
+    };
+    wait_until(|| rig.counts().handshakes == 1).await;
+    liar.drop_requests();
+    assert_eq!(rig.counts().key_slots, vec![(short.clone(), 1)]);
+    // The test holds the other slot of the key.
+    let held = rig.service.hold_key_slots(&phone_p.public(), 2).unwrap();
+    assert_eq!(held.len(), 1);
+    // P connects with no relay. Its key check finds no free slot of its key
+    // and takes over both: the stalled handshake ends.
+    let p = loopback_device(phone_p).await;
+    let link = test_phone::connect(&p, rig.service.endpoint_addr().unwrap(), APP, WAIT)
+        .await
+        .unwrap();
+    assert!(matches!(
+        link.welcome,
+        aichatrooms_remote::wire::FromComputer::Welcome { .. }
+    ));
+    assert!(held[0].is_taken_over());
+    wait_until(|| rig.counts().handshakes == 0).await;
+    assert_eq!(rig.counts().key_slots, vec![(short, 1)]);
+    dial.abort();
+}
+
+#[tokio::test]
 async fn four_paired_phones_with_no_relay_leave_the_slots_of_strangers_free() {
     let rig = rig().await;
     let mut links = Vec::new();
@@ -554,12 +609,12 @@ async fn four_paired_phones_with_no_relay_leave_the_slots_of_strangers_free() {
 /// One session of a paired phone: it gets the Welcome, then it closes, and
 /// the computer ends the session and frees each slot of the key.
 ///
-/// The wait for the slots matters: a key has 2 slots (section 8.5), and a
-/// slot can end a little after the session. A dial by the relay of an
-/// endpoint that knows the direct address can also start a second
-/// handshake by the other route, which holds a slot until it ends. A new
-/// session with no free slot gets `NO_FREE_SLOT`, and this test is about
-/// the tries, not the slots.
+/// The wait for the slots keeps the tries of each connect apart: a slot can
+/// end a little after the session, and a dial by the relay of an endpoint
+/// that knows the direct address can also start a second handshake by the
+/// other route, which holds a slot until it ends. Since issue #638 a new
+/// session with no free slot takes over those slots, but a take-over is not
+/// the subject of this test: it is about the tries.
 async fn one_session(rig: &Rig, phone: &Endpoint, addr: EndpointAddr, what: &str) {
     let link = test_phone::connect(phone, addr, APP, WAIT)
         .await
@@ -661,6 +716,7 @@ async fn loopback_device(key: SecretKey) -> Endpoint {
 struct Liar {
     addr: SocketAddr,
     answers: Arc<AtomicBool>,
+    requests: Arc<AtomicBool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -690,14 +746,19 @@ impl Liar {
         let addr = socket.local_addr().unwrap();
         let peer: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
         let answers = Arc::new(AtomicBool::new(true));
+        let requests = Arc::new(AtomicBool::new(true));
 
         let up = {
             let socket = Arc::clone(&socket);
             let peer = Arc::clone(&peer);
+            let requests = Arc::clone(&requests);
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65536];
                 while let Ok((len, from)) = socket.recv_from(&mut buf).await {
                     *peer.lock().unwrap() = Some(from);
+                    if !requests.load(Ordering::SeqCst) {
+                        continue;
+                    }
                     let msg = ClientToRelayMsg::Datagrams {
                         dst_endpoint_id: computer,
                         datagrams: Datagrams::from(&buf[..len]),
@@ -738,6 +799,7 @@ impl Liar {
         Self {
             addr,
             answers,
+            requests,
             tasks: vec![up, down],
         }
     }
@@ -752,6 +814,11 @@ impl Liar {
 
     fn drop_answers(&self) {
         self.answers.store(false, Ordering::SeqCst);
+    }
+
+    /// No packet of B reaches the computer any more.
+    fn drop_requests(&self) {
+        self.requests.store(false, Ordering::SeqCst);
     }
 }
 
