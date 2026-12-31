@@ -324,19 +324,8 @@ async fn phone_scan(app: AppHandle, slot: State<'_, Slot>) -> Result<String, Pho
     }
     #[cfg(mobile)]
     {
-        // The camera question of the OS gives `Suspended`, and on iOS no
-        // return event may come after it. The answer to the camera question
-        // applies the return rule of the lock (`Phone::sheet_answered`). The
-        // camera starts only when the app is not locked after it.
-        let mark = phone.coming_back();
-        let answered = || {
-            if phone.sheet_answered(mark) {
-                let phone = phone.clone();
-                tauri::async_runtime::spawn(async move { phone.tell_interest().await });
-            }
-            !phone.is_locked()
-        };
-        crate::camera::scan(&app, &answered).await
+        // The lock rules of the scan are in `Phone::scan_code`.
+        crate::camera::scan(&app, &phone).await
     }
     #[cfg(not(mobile))]
     {
