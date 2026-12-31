@@ -952,7 +952,7 @@ The owner decided on 29 December 2026 that the key is a GitHub secret. The alter
   git fetch origin --tags && git diff <last tag> <new tag> -- .github/workflows/ scripts/write-latest-json.mjs scripts/verify-update-files.mjs mobile/scripts/sign-apk.sh mobile/scripts/android-cert.sha256
   ```
 
-  Each change must be one that the owner knows. With no change, approve. `mobile/scripts/sign-apk.sh` and `mobile/scripts/android-cert.sha256` are in the command because the job `sign_apk` runs them with the Android signing key (`docs/design-phone.md`, section 20.1).
+  Each change must be one that the owner knows. With no change, approve. `mobile/scripts/sign-apk.sh` and `mobile/scripts/android-cert.sha256` are in the command because the job `sign_apk` runs `sign-apk.sh` with the Android signing key and reads `android-cert.sha256` (`docs/design-phone.md`, section 20.2).
 
 **The job `macos-sign`** (only with D10). `needs: [macos]`, `runs-on: macos-15`, `permissions: {}`, `environment: release-signing`, only for a tag `v*`. It downloads the app of the job `macos` (an archive that keeps the bundle), creates a keychain of its own with a random password, imports the certificate, signs the app with `/usr/bin/codesign --force --options runtime` and the entitlements of the commit, deletes the keychain, checks the signature and the designated requirement, makes the DMG with `/usr/bin/hdiutil` and the macOS update file with `tar`, and gives their names and SHA-256 as outputs. It has the rules 1 to 6 of the job `sign` below. Its key step runs `/usr/bin/security` and `/usr/bin/codesign` by absolute path. A job `macos-verify` with no secret then starts the signed app with the smoke test of today. The job `sign` takes the macOS update file of `macos-sign`.
 

@@ -236,7 +236,10 @@ jobs:
           echo "room=$room" >> "$GITHUB_OUTPUT"
           echo "Room: $room"
 
+      # The boot wait and the OCR have no time limit of their own: the step
+      # has one (a run took about 7 minutes).
       - name: Start the app on a simulator
+        timeout-minutes: 20
         env:
           APP: ${{ steps.app.outputs.path }}
           ROOM: ${{ steps.texts.outputs.room }}

@@ -38,10 +38,11 @@ out=$(cd "$out" && pwd)
 log="$out/app-log.txt"
 echo "launch-ios: the app is $(du -sk "$app" | cut -f 1) KB"
 
-# The lines of the app in the system log of the simulator, into "$log".
+# The lines of the app in the system log of the simulator, into "$log". Only
+# the process of this launch ($pid): a line of an earlier try does not count.
 read_log() {
   xcrun simctl spawn "$device" log show --last 10m --style compact \
-    --predicate 'subsystem == "dev.aichatrooms.phone" AND category == "app"' \
+    --predicate "subsystem == \"dev.aichatrooms.phone\" AND category == \"app\" AND processIdentifier == $pid" \
     > "$log" 2>&1 || true
 }
 
@@ -84,10 +85,12 @@ xcrun simctl bootstatus "$device" -b
 xcrun simctl install "$device" "$app"
 # A launch right after the first boot can be refused while SpringBoard
 # starts ("denied by service delegate (SBMainWorkspace)"): try again.
+# simctl prints "<bundle>: <process ID>".
 launched=no
 for attempt in 1 2 3; do
   sleep 10
-  if xcrun simctl launch --terminate-running-process "$device" "$bundle"; then
+  if started=$(xcrun simctl launch --terminate-running-process "$device" "$bundle"); then
+    echo "$started"
     launched=yes
     break
   fi
@@ -96,6 +99,12 @@ done
 if [ "$launched" != yes ]; then
   diagnose
   echo "launch-ios: the simulator did not start the app" >&2
+  exit 1
+fi
+pid=$(sed -n "s/^$bundle: \([0-9][0-9]*\)\$/\1/p" <<< "$started" | tail -n 1)
+if [ -z "$pid" ]; then
+  echo "launch-ios: simctl launch gave no process ID" >&2
+  diagnose
   exit 1
 fi
 
