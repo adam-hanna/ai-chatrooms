@@ -7,6 +7,8 @@
 //! Each endpoint binds to 127.0.0.1 with no relay and no lookup. The key
 //! store is the store in memory.
 
+use std::io;
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,24 +25,49 @@ use aichatrooms_remote::pairing::PairFromComputer;
 use aichatrooms_remote::view::{RemoteAccessChange, RemoteState};
 use aichatrooms_remote::wire::{CloseCode, Confirmation, FromPhone, new_request_id};
 use iroh::{Endpoint, SecretKey};
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 const APP: &str = env!("CARGO_PKG_VERSION");
 const WAIT: Duration = Duration::from_secs(10);
+
+/// Issue #667: a test that binds the port of a closed endpoint again holds
+/// this lock to write ([`Rig::alone`]). Each other rig holds it to read
+/// while it lives. So no other test of this program binds a port while that
+/// test waits for the port: the port cannot go to the socket of another
+/// test. Each test that binds a socket makes its rig first, and no test
+/// holds two rigs at a time.
+static PORTS: RwLock<()> = RwLock::const_new(());
+
+enum Ports {
+    Shared(#[allow(dead_code, reason = "Held for its drop.")] RwLockReadGuard<'static, ()>),
+    Alone(#[allow(dead_code, reason = "Held for its drop.")] RwLockWriteGuard<'static, ()>),
+}
 
 struct Rig {
     dir: tempfile::TempDir,
     store: Arc<MemoryStore>,
     os: Arc<ScriptedOs>,
     sink: Arc<RecordingSink>,
+    _ports: Ports,
 }
 
 impl Rig {
-    fn new() -> Self {
+    async fn new() -> Self {
+        Self::with_ports(Ports::Shared(PORTS.read().await))
+    }
+
+    /// A rig while no other test of this program binds a socket.
+    async fn alone() -> Self {
+        Self::with_ports(Ports::Alone(PORTS.write().await))
+    }
+
+    fn with_ports(ports: Ports) -> Self {
         Self {
             dir: tempfile::tempdir().unwrap(),
             store: Arc::new(MemoryStore::new()),
             os: Arc::new(ScriptedOs::new()),
             sink: Arc::new(RecordingSink::new()),
+            _ports: ports,
         }
     }
 
@@ -69,7 +96,7 @@ impl Rig {
 
 #[tokio::test]
 async fn off_means_no_endpoint_and_no_socket() {
-    let rig = Rig::new();
+    let rig = Rig::alone().await;
     let service = rig.start().await;
     assert_eq!(service.state(), RemoteState::Off);
     assert!(!service.has_endpoint());
@@ -85,7 +112,7 @@ async fn off_means_no_endpoint_and_no_socket() {
     assert!(service.endpoint_addr().is_none());
     // The socket is closed: its port binds again.
     for socket in sockets {
-        std::net::UdpSocket::bind(socket).unwrap();
+        port_frees(socket).await;
     }
     assert!(service.view().checked);
     // The file says off, and a restart stays off.
@@ -98,7 +125,7 @@ async fn off_means_no_endpoint_and_no_socket() {
 
 #[tokio::test]
 async fn the_settings_of_the_stub_and_a_timeout_are_off() {
-    let rig = Rig::new();
+    let rig = Rig::new().await;
     let service = RemoteService::start_with(
         Parts {
             events: rig.sink.clone(),
@@ -124,7 +151,7 @@ async fn the_settings_of_the_stub_and_a_timeout_are_off() {
 
 #[tokio::test]
 async fn only_an_allow_in_the_question_of_the_os_turns_it_on() {
-    let rig = Rig::new();
+    let rig = Rig::new().await;
     rig.os.answer_turn_on(Answer::DoNotAllow);
     let service = rig.start().await;
     service.change(RemoteAccessChange::TurnOn).await.unwrap();
@@ -143,7 +170,7 @@ async fn only_an_allow_in_the_question_of_the_os_turns_it_on() {
 #[tokio::test]
 async fn the_view_and_the_question_give_the_same_warning() {
     use ai_chatrooms::remote::notices::other_system_warning;
-    let rig = Rig::new();
+    let rig = Rig::new().await;
     let expected = Some(other_system_warning(&[
         "each allowed command of a test agent".to_owned(),
     ]));
@@ -174,7 +201,7 @@ async fn the_view_and_the_question_give_the_same_warning() {
 
 #[tokio::test]
 async fn with_no_os_side_the_question_cannot_show_and_it_stays_off() {
-    let rig = Rig::new();
+    let rig = Rig::new().await;
     let service = rig.start_with_os(None).await;
     service.change(RemoteAccessChange::TurnOn).await.unwrap();
     assert_eq!(service.state(), RemoteState::Off);
@@ -183,7 +210,7 @@ async fn with_no_os_side_the_question_cannot_show_and_it_stays_off() {
 
 #[tokio::test]
 async fn the_handle_gives_the_os_side_to_the_service() {
-    let rig = Rig::new();
+    let rig = Rig::new().await;
     let access = RemoteAccess::default();
     access.set_os(rig.os.clone());
     let service = rig.start_with_os(None).await;
@@ -197,7 +224,7 @@ async fn the_handle_gives_the_os_side_to_the_service() {
 #[tokio::test]
 async fn a_file_that_says_on_with_no_valid_check_turns_nothing_on() {
     // A file that a program or a repository wrote, with "on" and a phone.
-    let rig = Rig::new();
+    let rig = Rig::new().await;
     let file = serde_json::json!({
         "settings": {
             "format": 1, "counter": 1, "on": true, "startAtLogin": true,
@@ -231,7 +258,7 @@ fn no_variable_and_no_argument_is_read_for_remote_access() {
 
 #[tokio::test]
 async fn start_at_login_works_only_while_remote_access_is_on_and_turns_off_with_it() {
-    let rig = Rig::new();
+    let rig = Rig::new().await;
     let service = rig.start().await;
     let error = service
         .change(RemoteAccessChange::StartAtLogin { on: true })
@@ -257,7 +284,7 @@ async fn start_at_login_works_only_while_remote_access_is_on_and_turns_off_with_
 
 #[tokio::test]
 async fn a_phone_turns_it_off_only_with_a_valid_confirmation() {
-    let rig = Rig::new();
+    let rig = Rig::new().await;
     let service = rig.start().await;
     service.change(RemoteAccessChange::TurnOn).await.unwrap();
     // The login item is on (issue #624): a valid "Turn off" of the phone
@@ -329,7 +356,7 @@ async fn a_phone_turns_it_off_only_with_a_valid_confirmation() {
 #[tokio::test]
 async fn a_slow_or_failed_removal_does_not_hold_the_turn_off_of_a_phone() {
     for case in ["slow", "refused", "no answer"] {
-        let rig = Rig::new();
+        let rig = Rig::new().await;
         let service = rig.start().await;
         service.change(RemoteAccessChange::TurnOn).await.unwrap();
         rig.os.set_login_item_by_hand(true);
@@ -392,6 +419,28 @@ async fn pair(service: &RemoteService) -> SecretKey {
     );
     phone.close().await;
     device
+}
+
+/// Waits until `socket` binds again, with the bound [`WAIT`] (issue #667).
+///
+/// The close of the endpoint does not close the file descriptor of its UDP
+/// socket at once: `netwatch` closes it in a blocking task of tokio when the
+/// last handle of the socket drops, and nothing waits for that task. So the
+/// port can still be bound for a moment after `TurnOff` returns. While the
+/// socket stays open, each bind fails with "address in use", and the wait
+/// fails at its bound. The caller holds [`Rig::alone`], so no socket of
+/// another test can take the port meanwhile.
+async fn port_frees(socket: SocketAddr) {
+    let start = tokio::time::Instant::now();
+    loop {
+        match std::net::UdpSocket::bind(socket) {
+            Ok(_) => return,
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse && start.elapsed() < WAIT => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(error) => panic!("{socket} does not bind again after {WAIT:?}: {error}"),
+        }
+    }
 }
 
 async fn wait_until(mut check: impl FnMut() -> bool) {

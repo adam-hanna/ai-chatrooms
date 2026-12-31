@@ -42,7 +42,7 @@ use aichatrooms_remote::wire::{
 use iroh::endpoint::{Connection, RecvStream};
 use iroh::{Endpoint, SecretKey};
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard, mpsc};
 
 /// The app version of both sides.
 pub const APP: &str = env!("CARGO_PKG_VERSION");
@@ -83,6 +83,21 @@ fn short_limits() -> Limits {
 pub struct Options {
     pub hook: Option<Hook>,
     pub lanes: Option<LaneLimits>,
+    /// No other rig of this test program lives while this rig lives: for a
+    /// test that binds the port of a closed endpoint again (issue #667).
+    pub alone: bool,
+}
+
+/// Issue #667: a rig with [`Options::alone`] holds this lock to write, each
+/// other rig holds it to read. So no other test of the program binds a port
+/// while that test waits for a port to bind again: the port cannot go to the
+/// socket of another test. Each test makes its rig before it binds a socket,
+/// and no test holds two rigs at a time.
+static PORTS: RwLock<()> = RwLock::const_new(());
+
+enum Ports {
+    Shared(#[allow(dead_code, reason = "Held for its drop.")] RwLockReadGuard<'static, ()>),
+    Alone(#[allow(dead_code, reason = "Held for its drop.")] RwLockWriteGuard<'static, ()>),
 }
 
 /// The core, the service and the stores of one test.
@@ -98,11 +113,17 @@ pub struct Rig {
     pub key_store: Arc<MemoryStore>,
     pub os: Arc<ScriptedOs>,
     options: Options,
+    _ports: Ports,
 }
 
 impl Rig {
     /// A rig with remote access on and no phone.
     pub async fn start(options: Options) -> Self {
+        let ports = if options.alone {
+            Ports::Alone(PORTS.write().await)
+        } else {
+            Ports::Shared(PORTS.read().await)
+        };
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         let repo = dir.path().join("repo");
@@ -138,6 +159,7 @@ impl Rig {
             key_store,
             os,
             options,
+            _ports: ports,
         }
     }
 
