@@ -1,0 +1,27 @@
+[package]
+# The insets of the Android window for the phone app (docs/design-phone.md,
+# section 14.1): the system bars, the display cutout and the keyboard. A
+# Tauri plugin only because Tauri builds the Kotlin of a plugin into the
+# Android project. It has no command, so the webview can call nothing of it.
+name = "tauri-plugin-aichatrooms-insets"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+# Tauri finds the Kotlin library of a plugin by this key.
+links = "tauri-plugin-aichatrooms-insets"
+
+[build-dependencies]
+# The version that the phone app has in its lock file (through its plugins).
+tauri-plugin = { version = "~2.8.1", features = ["build"] }
+
+[dependencies]
+tauri = { version = "~2.13.0", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"

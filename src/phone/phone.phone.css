@@ -7,8 +7,8 @@
 /*
  * The safe areas, in one place (review of PR #635, P2-3; insets.ts). iOS and
  * a browser: the CSS keeps the page clear of the system bars and the notch.
- * Android: the native side pads the parent of the webview (screen.rs), so the
- * CSS adds nothing, also when the System WebView fills env().
+ * Android: the native side pads the parent of the webview (mobile/plugins/
+ * insets), so the CSS adds nothing, also when the System WebView fills env().
  */
 [data-form="phone"] {
   --phone-inset-top: env(safe-area-inset-top);

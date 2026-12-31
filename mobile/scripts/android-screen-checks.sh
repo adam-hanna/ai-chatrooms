@@ -14,8 +14,9 @@
 #
 # The checks: the page leaves the insets to the native side
 # (data-insets="native", a body padding of 0); the text field of the
-# composer is above the keyboard; the room shows again after Home and a new
-# start; the log has the padding line and no failure line of screen.rs. The
+# composer is above the keyboard (upright); the room shows again after Home and a new
+# start; the log has the padding line of mobile/plugins/insets, also with
+# the keyboard, and no failure line. The
 # turns of the phone, the 3-button bar, the dark mode and the display cutout
 # give screenshots and values only: a person looks at them.
 set -uo pipefail
@@ -104,6 +105,59 @@ bounds_of() {
     head -n 1 | grep -oE '\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]' | tr -c '0-9' ' '
 }
 
+# One field of a JSON object of the page values, or the empty text.
+field_of() {
+  node -e 'try { const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); const x = v === null ? null : v[process.argv[2]]; if (x !== null && x !== undefined) console.log(x); } catch {}' "$out/page-$1.json" "$2"
+}
+
+# The keyboard: tap the text field of the composer, type, take a screenshot
+# and read the page. The field is above the keyboard when the viewport of
+# the page got smaller by at least 100 CSS pixels and the bottom of the field
+# is in it. $1 names the step; $2 is the mark of the check (PASS for a check,
+# INFO for values only). Then the field loses the focus, so the keyboard
+# goes away.
+keyboard() {
+  local name=$1 mark=$2 bounds before after bottom
+  values "before-keyboard-$name" > /dev/null
+  bounds=""
+  if dump "keyboard-$name-before"; then
+    bounds=$(bounds_of "keyboard-$name-before" android.widget.EditText)
+  fi
+  if [ -z "$bounds" ]; then
+    note INFO "keyboard $name: no text field of the composer in the screen tree"
+    return
+  fi
+  read -r fx1 fy1 fx2 fy2 <<< "$bounds"
+  adb shell input tap $(((fx1 + fx2) / 2)) $(((fy1 + fy2) / 2))
+  sleep 2
+  adb shell input text hello
+  sleep 3
+  adb shell dumpsys input_method > "$out/dumpsys-input-method-$name.txt" 2>&1 || true
+  shot "keyboard-$name" 1
+  values "keyboard-$name"
+  if ! grep -q 'mInputShown=true' "$out/dumpsys-input-method-$name.txt"; then
+    note INFO "keyboard $name: the keyboard did not show; see android-keyboard-$name.png"
+    return
+  fi
+  before=$(field_of "before-keyboard-$name" innerHeight)
+  after=$(field_of "keyboard-$name" innerHeight)
+  bottom=$(field_of "keyboard-$name" composerBottom)
+  if [ -z "$before" ] || [ -z "$after" ] || [ -z "$bottom" ]; then
+    note INFO "keyboard $name: no value of the page; see android-keyboard-$name.png"
+  elif node -e 'const [b, a, f] = process.argv.slice(1).map(Number); process.exit(a <= b - 100 && f <= a ? 0 : 1)' "$before" "$after" "$bottom"; then
+    note "$mark" "keyboard $name: the text field (bottom $bottom) is above the keyboard (viewport $before -> $after CSS px)"
+  else
+    local why="keyboard $name: the text field (bottom $bottom) is not above the keyboard (viewport $before -> $after CSS px)"
+    if [ "$mark" = PASS ]; then note FAIL "$why"; else note INFO "$why"; fi
+  fi
+  page 'document.activeElement instanceof HTMLElement && document.activeElement.blur(), true' > /dev/null || true
+  sleep 2
+  if adb shell dumpsys input_method | grep -q 'mInputShown=true'; then
+    adb shell input keyevent KEYCODE_BACK
+    sleep 2
+  fi
+}
+
 # 1. The start: the window and its insets, and the values of the page.
 adb shell dumpsys window windows > "$out/dumpsys-window-start.txt" 2>&1 || true
 values start
@@ -122,48 +176,7 @@ else
   note INFO "no value of the page (no debugging port): $(cat "$out/page-eval-error.txt" 2> /dev/null)"
 fi
 
-# 2. The keyboard: tap the text field of the composer, type, and compare the
-# field with the top of the keyboard window.
-field_before=""
-if dump keyboard-before; then
-  field_before=$(bounds_of keyboard-before android.widget.EditText)
-fi
-if [ -n "$field_before" ]; then
-  read -r fx1 fy1 fx2 fy2 <<< "$field_before"
-  adb shell input tap $(((fx1 + fx2) / 2)) $(((fy1 + fy2) / 2))
-  sleep 2
-  adb shell input text hello
-  sleep 3
-  adb shell dumpsys input_method > "$out/dumpsys-input-method.txt" 2>&1 || true
-  adb shell dumpsys window InputMethod > "$out/dumpsys-window-ime.txt" 2>&1 || true
-  shot keyboard 1
-  values keyboard
-  if grep -q 'mInputShown=true' "$out/dumpsys-input-method.txt"; then
-    note PASS "the keyboard shows"
-    dump keyboard-after || true
-    field=$(bounds_of keyboard-after android.widget.EditText)
-    ime_top=$(grep -oE '(^|[ m])[Ff]rame=\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]' "$out/dumpsys-window-ime.txt" |
-      head -n 1 | grep -oE '\[[0-9]+,[0-9]+\]' | head -n 1 | tr -c '0-9' ' ' | awk '{print $2}')
-    if [ -n "$field" ] && [ -n "$ime_top" ]; then
-      read -r _ _ _ field_bottom <<< "$field"
-      if [ "$field_bottom" -le "$ime_top" ]; then
-        note PASS "the text field (bottom $field_bottom) is above the keyboard (top $ime_top)"
-      else
-        note FAIL "the text field (bottom $field_bottom) is under the keyboard (top $ime_top)"
-      fi
-    else
-      note INFO "the field or the keyboard has no bounds (field: '$field', keyboard top: '$ime_top'); see android-keyboard.png"
-    fi
-    adb shell input keyevent KEYCODE_BACK
-    sleep 2
-  else
-    note INFO "the keyboard did not show; see android-keyboard.png"
-  fi
-else
-  note INFO "no text field of the composer in the screen tree"
-fi
-
-# 3. Home, then the app again: the room shows again.
+# 2. Home, then the app again: the room shows again.
 adb shell input keyevent KEYCODE_HOME
 sleep 3
 adb shell am start -n "$package/.MainActivity" > /dev/null
@@ -175,7 +188,7 @@ fi
 shot resumed
 values resumed
 
-# 4. A turn of the phone both ways.
+# 3. A turn of the phone both ways.
 adb shell settings put system accelerometer_rotation 0
 for turn in 1 3; do
   adb shell settings put system user_rotation "$turn"
@@ -183,6 +196,14 @@ for turn in 1 3; do
   adb shell dumpsys window windows > "$out/dumpsys-window-rotation-$turn.txt" 2>&1 || true
   values "rotation-$turn"
 done
+adb shell settings put system user_rotation 0
+sleep 3
+
+# 4. The keyboard, upright and turned.
+keyboard upright PASS
+adb shell settings put system user_rotation 1
+sleep 4
+keyboard rotation-1 INFO
 adb shell settings put system user_rotation 0
 sleep 3
 
@@ -231,20 +252,25 @@ else
 fi
 
 # 8. The whole log (all processes: the app started more than once), and the
-# lines of screen.rs.
+# lines of mobile/plugins/insets.
 adb logcat -d > "$out/logcat-all.txt" 2>&1 || true
 if grep -qF "phone: the padding of the system bars is set" "$out/logcat-all.txt"; then
   note PASS "the log has the padding line: $(grep -F "phone: the padding of the system bars is set" "$out/logcat-all.txt" | head -n 1 | sed 's/.*phone: /phone: /')"
 else
-  note FAIL "the log has no padding line of screen.rs"
+  note FAIL "the log has no padding line of mobile/plugins/insets"
 fi
-for line in "the padding of the system bars was not set" "the window had no insets at the start"; do
-  if grep -qF "phone: $line" "$out/logcat-all.txt"; then
-    note FAIL "the log has \"$line\""
-  else
-    note PASS "the log has no \"$line\""
-  fi
-done
+if grep -qF "phone: the padding of the system bars was not set" "$out/logcat-all.txt"; then
+  note FAIL "the log has \"the padding of the system bars was not set\""
+else
+  note PASS "the log has no \"the padding of the system bars was not set\""
+fi
+# The listener of mobile/plugins/insets saw the keyboard.
+grep -F "phone: the padding of the system bars is set" "$out/logcat-all.txt" | sed 's/.*phone: /phone: /' > "$out/padding-lines.txt" || true
+if grep -qE 'ime=[1-9]' "$out/padding-lines.txt"; then
+  note PASS "the padding followed the keyboard: $(grep -E 'ime=[1-9]' "$out/padding-lines.txt" | head -n 1)"
+else
+  note FAIL "no padding line has the keyboard (ime=0 in each line)"
+fi
 
 if [ "$failed" -ne 0 ]; then
   echo "android-screen-checks: FAIL" >&2

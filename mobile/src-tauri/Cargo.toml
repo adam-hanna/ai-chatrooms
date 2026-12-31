@@ -90,6 +90,10 @@ tauri-plugin-barcode-scanner = "~2.5.3"
 # through the JNI handle of Tauri (sections 12 and 16.1, `src/screen.rs`): the
 # version that `wry` uses.
 jni = "0.21.1"
+# The insets of the window: the system bars, the display cutout and the
+# keyboard (docs/design-phone.md, section 14.1). A local plugin with a Kotlin
+# listener and no command.
+tauri-plugin-aichatrooms-insets = { path = "../plugins/insets" }
 
 # iOS: the data protection Keychain, with "this device only" (section 20.1).
 [target.'cfg(target_os = "ios")'.dependencies]

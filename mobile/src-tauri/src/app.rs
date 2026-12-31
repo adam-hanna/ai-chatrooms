@@ -349,13 +349,14 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_biometric::init());
     #[cfg(target_os = "android")]
     let builder = builder.plugin(crate::camera::init());
+    // Android: the webview stays clear of the system bars, the display
+    // cutout and the keyboard (mobile/plugins/insets).
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(tauri_plugin_aichatrooms_insets::init());
     let result = builder
         .manage(Slot(slot))
         .invoke_handler(include!("command_list.rs"))
         .setup(move |app| {
-            // Android: the padding of the system bars at a cold start (screen.rs).
-            #[cfg(target_os = "android")]
-            crate::screen::fit_system_bars_soon(app.handle());
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 match start(handle, log).await {
@@ -368,17 +369,6 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Android: keep the webview clear of the system bars (screen.rs).
-            // Before the phone is ready too: the first `Resumed` comes early.
-            #[cfg(target_os = "android")]
-            if matches!(
-                event,
-                tauri::WindowEvent::Resumed
-                    | tauri::WindowEvent::Focused(true)
-                    | tauri::WindowEvent::Resized(_)
-            ) {
-                crate::screen::fit_system_bars(window.app_handle());
-            }
             let slot = window.state::<Slot>();
             let Some(phone) = slot.0.borrow().clone() else {
                 return;
