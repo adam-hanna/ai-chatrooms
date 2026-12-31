@@ -1797,42 +1797,166 @@ mod tests {
         }
     }
 
-    /// Section 3 and 12.1: when `plugins.updater` exists, it requires a
-    /// signed version, has no `dangerous…` key and no `allowDowngrades`, and
-    /// has one `https` endpoint.
-    #[test]
-    fn the_updater_configuration_keeps_the_rules_of_section_3() {
-        let text = std::fs::read_to_string(manifest_dir().join("tauri.conf.json")).unwrap();
-        let config: Value = serde_json::from_str(&text).unwrap();
+    /// The one endpoint of section 3.
+    const SECTION_3_ENDPOINT: &str =
+        "https://github.com/adam-hanna/ai-chatrooms/releases/latest/download/latest.json";
+
+    /// Each `dangerous…` and downgrade key at any depth, in both spellings
+    /// of the plugin.
+    fn weakening_keys(value: &Value, path: &str, found: &mut Vec<String>) {
+        if let Some(object) = value.as_object() {
+            for (key, inner) in object {
+                let here = format!("{path}.{key}");
+                let lower = key.to_lowercase();
+                if lower.starts_with("dangerous") || lower.replace('-', "") == "allowdowngrades" {
+                    found.push(here.clone());
+                }
+                weakening_keys(inner, &here, found);
+            }
+        }
+    }
+
+    /// The rules of section 3 for `tauri.conf.json`, after the key commit of
+    /// U6: `plugins.updater` exists, requires a signed version, has no key
+    /// that weakens the plugin, has exactly the endpoint of section 3, and
+    /// has a public key of one line of base64. Each broken rule is one text.
+    fn section_3_errors(config: &Value) -> Vec<String> {
         let Some(updater) = config
             .get("plugins")
             .and_then(|plugins| plugins.get(UPDATER_CONFIG_KEY))
         else {
-            return;
+            return vec!["tauri.conf.json has no plugins.updater".to_owned()];
         };
-        let updater = updater.as_object().unwrap();
-        assert_eq!(
-            updater.get("requireSignedVersion"),
-            Some(&Value::Bool(true))
-        );
-        assert!(!updater.contains_key("allowDowngrades"));
-        assert!(
-            updater
-                .keys()
-                .all(|key| !key.to_lowercase().starts_with("dangerous"))
-        );
-        let endpoints = updater["endpoints"].as_array().unwrap();
-        assert_eq!(endpoints.len(), 1);
-        assert!(
-            endpoints[0]
-                .as_str()
-                .unwrap()
-                .starts_with(RELEASE_ENDPOINT_PREFIX)
-        );
-        assert!(
-            !updater["pubkey"].as_str().unwrap().is_empty(),
-            "a configured build needs the public key of the owner"
-        );
+        let mut errors = Vec::new();
+        if updater.get("requireSignedVersion") != Some(&Value::Bool(true))
+            || updater.get("require-signed-version").is_some()
+        {
+            errors.push("requireSignedVersion is not true".to_owned());
+        }
+        weakening_keys(updater, "plugins.updater", &mut errors);
+        if updater.get("endpoints") != Some(&serde_json::json!([SECTION_3_ENDPOINT])) {
+            errors.push(format!("endpoints is not [{SECTION_3_ENDPOINT}]"));
+        }
+        let pubkey = updater.get("pubkey").and_then(Value::as_str).unwrap_or("");
+        let base64 = pubkey.trim_end_matches('=');
+        if base64.is_empty()
+            || !base64
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+        {
+            errors.push("pubkey is not one line of base64".to_owned());
+        }
+        errors
+    }
+
+    /// Sections 3 and 12.1, on the configuration of this checkout. After the
+    /// key commit of U6, a `tauri.conf.json` with no `plugins.updater` fails.
+    #[test]
+    fn the_updater_configuration_keeps_the_rules_of_section_3() {
+        let text = std::fs::read_to_string(manifest_dir().join("tauri.conf.json")).unwrap();
+        let config: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(section_3_errors(&config), Vec::<String>::new());
+        assert!(SECTION_3_ENDPOINT.starts_with(RELEASE_ENDPOINT_PREFIX));
+    }
+
+    /// The rules of section 3 refuse each change of the block of this
+    /// checkout: no block, each weakening key, another endpoint, no public
+    /// key.
+    #[test]
+    fn the_rules_of_section_3_refuse_each_weaker_block() {
+        let text = std::fs::read_to_string(manifest_dir().join("tauri.conf.json")).unwrap();
+        let good: Value = serde_json::from_str(&text).unwrap();
+        let changed = |change: &dyn Fn(&mut serde_json::Map<String, Value>)| {
+            let mut config = good.clone();
+            change(
+                config["plugins"][UPDATER_CONFIG_KEY]
+                    .as_object_mut()
+                    .unwrap(),
+            );
+            config
+        };
+        let mut no_block = good.clone();
+        no_block.as_object_mut().unwrap().remove("plugins");
+        let cases = [
+            ("no block", no_block),
+            (
+                "no requireSignedVersion",
+                changed(&|u| {
+                    u.remove("requireSignedVersion");
+                }),
+            ),
+            (
+                "requireSignedVersion false",
+                changed(&|u| {
+                    u.insert("requireSignedVersion".into(), Value::Bool(false));
+                }),
+            ),
+            (
+                "kebab spelling",
+                changed(&|u| {
+                    u.insert("require-signed-version".into(), Value::Bool(true));
+                }),
+            ),
+            (
+                "allowDowngrades",
+                changed(&|u| {
+                    u.insert("allowDowngrades".into(), Value::Bool(false));
+                }),
+            ),
+            (
+                "allow-downgrades",
+                changed(&|u| {
+                    u.insert("allow-downgrades".into(), Value::Bool(true));
+                }),
+            ),
+            (
+                "dangerous key",
+                changed(&|u| {
+                    u.insert("dangerousAcceptInvalidCerts".into(), Value::Bool(false));
+                }),
+            ),
+            (
+                "nested dangerous key",
+                changed(&|u| {
+                    u.insert("windows".into(), serde_json::json!({ "dangerousX": true }));
+                }),
+            ),
+            (
+                "http endpoint",
+                changed(&|u| {
+                    u.insert(
+                        "endpoints".into(),
+                        serde_json::json!([SECTION_3_ENDPOINT.replacen("https", "http", 1)]),
+                    );
+                }),
+            ),
+            (
+                "second endpoint",
+                changed(&|u| {
+                    u.insert(
+                        "endpoints".into(),
+                        serde_json::json!([SECTION_3_ENDPOINT, SECTION_3_ENDPOINT]),
+                    );
+                }),
+            ),
+            (
+                "no pubkey",
+                changed(&|u| {
+                    u.remove("pubkey");
+                }),
+            ),
+            (
+                "pubkey with a line end",
+                changed(&|u| {
+                    let key = format!("{}\n", u["pubkey"].as_str().unwrap());
+                    u.insert("pubkey".into(), Value::String(key));
+                }),
+            ),
+        ];
+        assert_eq!(section_3_errors(&good), Vec::<String>::new());
+        for (name, config) in cases {
+            assert!(!section_3_errors(&config).is_empty(), "{name}");
+        }
     }
 
     /// Section 4.3 (review of PR #579): no log line of the updater above
