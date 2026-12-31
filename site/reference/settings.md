@@ -31,7 +31,7 @@ The app warns when it was not tested with the version of a CLI. The CLI stays us
 ## Defaults for new agents {#agent-defaults}
 
 - **Permission preset**, **When the context is full: agents**, **When the context is full: the moderator**, **Threshold (percent)** and **Own git worktree** of each new agent. The start values are Edit in worktree, Compact for agents, Restart with handoff for the moderator, 75%, and Own git worktree on. When you set Full auto as the default, the page shows a warning.
-- **Provider, model and effort for each role preset** (for example "implementer"). When you choose that role in the agent form (New room or Add agent), the form sets each of these fields that you did not change in it, and one line under the model says what it set. A model that the provider no longer offers gives the default model of the provider. A provider that cannot run an agent now is not set.
+- **Provider, model and effort for each role preset**: one row each for planner, implementer, reviewer, tester, validator, debugger, researcher and writer. When you choose that role in the agent form (New room or Add agent), the form sets each of these fields that you did not change in it, and one line under the model says what it set. A model that the provider no longer offers gives the default model of the provider. A provider that cannot run an agent now is not set.
 - **Moderator (each new room).** The first row sets the provider, the model and the effort of the moderator of each new room.
 
 The preset and the worktree default do not apply to the moderator.
