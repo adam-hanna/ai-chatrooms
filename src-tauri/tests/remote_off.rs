@@ -260,6 +260,9 @@ async fn a_phone_turns_it_off_only_with_a_valid_confirmation() {
     let rig = Rig::new();
     let service = rig.start().await;
     service.change(RemoteAccessChange::TurnOn).await.unwrap();
+    // The login item is on (issue #624): a valid "Turn off" of the phone
+    // removes it, a refused one does not touch it.
+    rig.os.set_login_item_by_hand(true);
     let device = pair(&service).await;
     let phone = loopback_builder().secret_key(device).bind().await.unwrap();
     let mut link = test_phone::connect(&phone, service.endpoint_addr().unwrap(), APP, WAIT)
@@ -274,6 +277,11 @@ async fn a_phone_turns_it_off_only_with_a_valid_confirmation() {
     .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(service.state(), RemoteState::On);
+    assert!(
+        rig.os.login_writes().is_empty(),
+        "a refused Turn off writes nothing"
+    );
+    assert!(rig.os.login_item_now());
     let id = new_request_id().unwrap();
     link.send(&FromPhone::TurnOff {
         confirmation: Confirmation::for_turn_off(&id),
@@ -286,6 +294,8 @@ async fn a_phone_turns_it_off_only_with_a_valid_confirmation() {
     );
     wait_until(|| !service.has_endpoint()).await;
     assert_eq!(service.state(), RemoteState::Off);
+    wait_until(|| !rig.os.login_item_now()).await;
+    assert_eq!(rig.os.login_writes(), [false]);
     // The endpoint stops first, then the file gets "off".
     wait_until(|| {
         matches!(
@@ -308,6 +318,52 @@ async fn a_phone_turns_it_off_only_with_a_valid_confirmation() {
         panic!("a file");
     };
     assert_eq!(raw.claimed.unwrap().phones.len(), 1);
+}
+
+/// A removal of the login item that waits, fails or gets no answer does not
+/// hold the "Turn off" of a phone: remote access goes off, and the phone
+/// gets its close at once (issue #624). The item then stays, and the page
+/// shows it on while remote access is off.
+#[tokio::test]
+async fn a_slow_or_failed_removal_does_not_hold_the_turn_off_of_a_phone() {
+    for case in ["slow", "refused", "no answer"] {
+        let rig = Rig::new();
+        let service = rig.start().await;
+        service.change(RemoteAccessChange::TurnOn).await.unwrap();
+        rig.os.set_login_item_by_hand(true);
+        match case {
+            "slow" => rig.os.hold_login_writes_of(false),
+            "refused" => rig.os.refuse_login_writes(true),
+            _ => rig.os.login_writes_get_no_answer(true),
+        }
+        let device = pair(&service).await;
+        let phone = loopback_builder().secret_key(device).bind().await.unwrap();
+        let mut link = test_phone::connect(&phone, service.endpoint_addr().unwrap(), APP, WAIT)
+            .await
+            .unwrap();
+        let id = new_request_id().unwrap();
+        link.send(&FromPhone::TurnOff {
+            confirmation: Confirmation::for_turn_off(&id),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            link.closed_code(WAIT).await,
+            Some(u64::from(CloseCode::RemoteOff.code())),
+            "{case}"
+        );
+        assert_eq!(service.state(), RemoteState::Off, "{case}");
+        wait_until(|| rig.os.login_writes() == [false]).await;
+        assert!(rig.os.login_item_now(), "{case}: the item stays");
+        if case != "slow" {
+            let access = RemoteAccess::default();
+            access.attach(Arc::clone(&service)).unwrap();
+            let view = access.read_view().await;
+            assert!(view.start_at_login, "{case}: {view:?}");
+        }
+        rig.os.release_login();
+        service.stop().await;
+    }
 }
 
 async fn pair(service: &RemoteService) -> SecretKey {

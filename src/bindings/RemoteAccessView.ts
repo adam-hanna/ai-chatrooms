@@ -9,11 +9,13 @@ import type { StayAwake } from "./StayAwake";
  */
 export type RemoteAccessView = { state: RemoteState, 
 /**
- * `true` when `stayAwake`, `ownRelay`, `startAtLogin` and `phones` are
- * the stored values: the core checked the settings file in this run, or
- * no file exists (then the core keeps a change in memory and writes it
- * at the first "Turn on"). `false` before the check of a file: the core
- * gives default values, and the page shows none of them (issue #599).
+ * `true` when `stayAwake`, `ownRelay` and `phones` are the stored
+ * values: the core checked the settings file in this run, or no file
+ * exists (then the core keeps a change in memory and writes it at the
+ * first "Turn on"). `false` before the check of a file: the core gives
+ * default values, and the page shows none of them (issue #599).
+ * `startAtLogin` is the answer of the OS, also before the check (issue
+ * #624).
  */
 checked: boolean, 
 /**
@@ -23,10 +25,19 @@ checked: boolean,
  */
 systemWarning: string | null, 
 /**
- * Shown only while remote access is on (section 13.2). The value is what
- * the OS says, not what the app wrote.
+ * What the OS says about the login item of the app, not what the app
+ * wrote (section 13.2; issue #624): on macOS and Linux, that the file
+ * of the entry exists (issue #631). The core reads the OS at each read
+ * of this view by the page and after each change. When the OS did not
+ * answer ([`RemoteAccessView::start_at_login_unknown`]), and before the
+ * first read, it is the last value that the app knows.
  */
-startAtLogin: boolean, stayAwake: StayAwake, 
+startAtLogin: boolean, 
+/**
+ * `true` when the last read of the login item got no answer from the
+ * OS. The page then says so, and the switch still works.
+ */
+startAtLoginUnknown: boolean, stayAwake: StayAwake, 
 /**
  * One `https` URL, or `None` for the public relays (section 18).
  */
