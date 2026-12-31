@@ -154,6 +154,10 @@ pub const PAIRING_DIR: &str = "pairing";
 /// The time limit of the removal of the notifications in "Start again".
 pub const REMOVE_NOTICES_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The sentence of "Remove another phone" for a text that is not a short
+/// key.
+pub const NOT_A_SHORT_KEY: &str = "The short key of a phone has 8 characters: 0 to 9 and a to f.";
+
 /// The sentence when the open computer changed during the prompt.
 pub const COMPUTER_CHANGED: &str =
     "The open computer changed while the phone asked you. Nothing was sent.";
@@ -700,6 +704,15 @@ impl Phone {
         unlocked
     }
 
+    /// Now, on the wall clock and on the boot clock, for the time away of
+    /// the lock.
+    fn moment(&self) -> crate::lock::Moment {
+        crate::lock::Moment {
+            wall_ms: self.clock.now_ms(),
+            boot_ms: self.clock.boot_ms(),
+        }
+    }
+
     /// The app goes to the background: the first step, with no wait. While
     /// the app lock is on, the UI gets `phone://cover` before anything else,
     /// so that the screenshot of the app switcher shows the cover (design
@@ -708,7 +721,7 @@ impl Phone {
         let lock_on = self.settings.load().settings.lock;
         let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         self.away_count.fetch_add(1, Ordering::SeqCst);
-        self.lock.suspended(self.clock.now_ms());
+        self.lock.suspended(self.moment());
         if lock_on {
             self.ui
                 .emit(ui::PHONE_COVER, &serde_json::json!({ "cover": true }));
@@ -780,7 +793,7 @@ impl Phone {
         let lock_on = self.settings.load().settings.lock;
         let locked = {
             let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
-            let locked = self.lock.returning(self.clock.now_ms(), lock_on);
+            let locked = self.lock.returning(self.moment(), lock_on);
             if locked {
                 self.ui.emit(ui::PHONE_LOCKED, &Value::Null);
             }
@@ -806,7 +819,7 @@ impl Phone {
             if self.away_count.load(Ordering::SeqCst) != mark {
                 return None;
             }
-            let locked = self.lock.resumed(self.clock.now_ms(), lock_on);
+            let locked = self.lock.resumed(self.moment(), lock_on);
             if locked {
                 self.ui.emit(ui::PHONE_LOCKED, &Value::Null);
             }
@@ -1255,26 +1268,29 @@ impl Phone {
             .map(ComputerEntry::called)
     }
 
-    /// "Remove another phone" (design 8.4), with the proof.
+    /// "Remove another phone" (design 8.4), with the proof. The prompt names
+    /// the phone by the short key that this call checks and sends: the
+    /// webview gives no text of the prompt (design 16.1, issue 5.1).
     ///
     /// # Errors
     ///
-    /// Locked, no proof, or no connection.
-    pub async fn remove_phone(&self, phone: &str, phone_name: &str) -> Result<(), PhoneError> {
+    /// Locked, not a short key, no proof, or no connection.
+    pub async fn remove_phone(&self, phone: &str) -> Result<(), PhoneError> {
         self.check()?;
+        let phone = short_key_of(phone)?;
         let link = self.link().await.ok_or(CallError::NotConnected)?;
         refuse_when_not_connected(&link)?;
         let computer = self.open_computer_name().await.unwrap_or_default();
         self.check()?;
-        self.prove(proof::remove_phone_text(phone_name, &computer))
+        self.prove(proof::remove_phone_text(&phone, &computer))
             .await?;
         self.check()?;
         if !self.is_open_link(&link).await {
             return Err(PhoneError::unavailable(COMPUTER_CHANGED));
         }
         let id = wire::new_request_id().map_err(|_| CallError::NoRandom)?;
-        let confirmation = Confirmation::for_remove_phone(&id, phone);
-        Ok(link.remove_phone(phone, confirmation).await?)
+        let confirmation = Confirmation::for_remove_phone(&id, &phone);
+        Ok(link.remove_phone(&phone, confirmation).await?)
     }
 
     /// "Turn off remote access" (design 8.4), with the proof.
@@ -1846,6 +1862,18 @@ async fn pump(
                 phone.on_unpaired(&key, since).await;
             }
         }
+    }
+}
+
+/// The short key of another phone in `text` (design 10: 8 characters, 0 to
+/// 9 and a to f, in any case), in small letters. It is the text of the
+/// prompt and of the frame, so nothing else passes.
+fn short_key_of(text: &str) -> Result<String, PhoneError> {
+    let key = text.to_ascii_lowercase();
+    if key.len() == 8 && key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(key)
+    } else {
+        Err(PhoneError::invalid(NOT_A_SHORT_KEY))
     }
 }
 

@@ -111,34 +111,39 @@ mod tests {
 
     #[test]
     fn the_net_lines_below_warn_never_pass_and_the_buffer_is_bounded() {
-        let buffer = LogBuffer::default();
-        let subscriber = tracing_subscriber::registry().with(buffer.layer());
-        tracing::subscriber::with_default(subscriber, || {
-            tracing::debug!(target: "iroh::endpoint", "iroh debug line");
-            tracing::info!(target: "noq_proto", "noq info line");
-            tracing::warn!(target: "iroh::socket", "iroh warn line");
-            tracing::info!(target: "aichatrooms_phone", count = 3, "phone line");
-            for index in 0..MAX_LINES {
-                tracing::info!(target: "aichatrooms_phone", index, "fill");
-            }
-        });
-        let lines = buffer.lines();
-        assert_eq!(lines.len(), MAX_LINES);
-        assert!(!lines.iter().any(|line| line.contains("debug line")));
-        assert!(!lines.iter().any(|line| line.contains("noq info")));
-
+        // Each network target below WARN gives no line; its WARN line and
+        // the lines of the app pass (issue 5.1: the check comes before any
+        // fill, so the bound of the buffer cannot hide a line).
         let small = LogBuffer::default();
         let subscriber = tracing_subscriber::registry().with(small.layer());
         tracing::subscriber::with_default(subscriber, || {
+            tracing::debug!(target: "iroh::endpoint", "iroh debug line");
+            tracing::info!(target: "iroh", "iroh info line");
+            tracing::info!(target: "noq_proto", "noq info line");
+            tracing::trace!(target: "netwatch::netmon", "netwatch trace line");
+            tracing::info!(target: "n0_future", "n0 info line");
             tracing::warn!(target: "iroh::socket", "iroh warn line");
             tracing::info!(target: "aichatrooms_phone", count = 3, "phone line");
+            tracing::debug!(target: "aichatrooms_phone", "phone debug line");
         });
         assert_eq!(
             small.lines(),
             vec![
                 "WARN iroh::socket: iroh warn line".to_owned(),
                 "INFO aichatrooms_phone: phone line count=3".to_owned(),
+                "DEBUG aichatrooms_phone: phone debug line".to_owned(),
             ]
         );
+
+        let buffer = LogBuffer::default();
+        let subscriber = tracing_subscriber::registry().with(buffer.layer());
+        tracing::subscriber::with_default(subscriber, || {
+            for index in 0..=MAX_LINES {
+                tracing::info!(target: "aichatrooms_phone", index, "fill");
+            }
+        });
+        let lines = buffer.lines();
+        assert_eq!(lines.len(), MAX_LINES);
+        assert_eq!(lines[0], "INFO aichatrooms_phone: fill index=1");
     }
 }
