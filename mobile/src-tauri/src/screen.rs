@@ -315,5 +315,7 @@ fn pad_content(env: &mut JNIEnv<'_>, activity: &JObject<'_>) -> jni::errors::Res
             JValue::Int(bottom),
         ],
     )?;
+    // Pixels of the screen only: the Android run of mobile.yml reads this line.
+    tracing::info!(left, top, right, bottom, "phone: the padding of the system bars is set");
     Ok(true)
 }

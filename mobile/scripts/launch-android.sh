@@ -110,6 +110,11 @@ else
   adb exec-out screencap -p > "$out/android-rooms.png" || true
 fi
 check_log || status=1
+# The checks of the screen (insets, keyboard, Home, turns, dark mode, cutout;
+# android-screen-checks.sh), only after the room drew.
+if [ "$status" -eq 0 ]; then
+  "$(dirname "$0")/android-screen-checks.sh" "$out" "$package" "$room" "$message" || status=1
+fi
 if [ "$status" -ne 0 ]; then
   echo "launch-android: FAIL" >&2
   exit 1
