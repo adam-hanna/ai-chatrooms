@@ -904,12 +904,14 @@
           "file": "fuse-3.15.0.tar.xz",
           "url": "https://github.com/libfuse/libfuse/releases/download/fuse-3.15.0/fuse-3.15.0.tar.xz",
           "sha256": "70589cfd5e1cff7ccd6ac91c86c01be340b227285c5e200baa284e401eea2ca0",
+          "size": 4589124,
           "part": "libfuse 3.15.0 (LGPL 2.1), the file and the SHA-256 of scripts/common/install-dependencies.sh of type2-runtime 20251108"
         },
         {
           "file": "type2-runtime-20251108.tar.gz",
           "url": "https://github.com/AppImage/type2-runtime/archive/refs/tags/20251108.tar.gz",
           "sha256": "4c4f6df4647c9f01f871d7edd3716d8aeeffda9d22ffbebe3fccd95a6ab52c95",
+          "size": 31045,
           "part": "type2-runtime 20251108 (MIT): the runtime, the libfuse patch patches/libfuse/mount.c.diff and the build scripts"
         }
       ],

@@ -43,13 +43,22 @@
 // check trusts Launchpad over HTTPS, not the signing key of the archive.
 //
 // The runtime source is not an Ubuntu package: system.json pins each file
-// by its URL and its SHA-256 (`sourceArchive` of the runtime tool). The
-// version is the one that the runtime release uses (`versionsFrom`).
+// by its URL, its size and its SHA-256 (`sourceArchive` of the runtime
+// tool). The version is the one that the runtime release uses
+// (`versionsFrom`).
 //
-// Each request has a time limit and at most LIMITS.tries tries. A request
-// goes only to a host of LAUNCHPAD_HOSTS (Ubuntu) or RUNTIME_HOSTS (the
-// pinned runtime files), also after a redirect. The run collects each
-// failure, with the name of the package, and then fails.
+// The script first gets the file list of each source package (no file
+// download), and adds the sizes of all files. When the sum is more than
+// LIMITS.totalBytes, it downloads no file. Each download stops at its listed
+// size. Each try of a request has a time limit (for all its redirects
+// together), and a request has at most LIMITS.tries tries. The whole step
+// has the time limit LIMITS.stepMs: after it, each request that is left
+// fails at once, so the list of failures always prints before the time
+// limit of the job. A request goes only to a host of LAUNCHPAD_HOSTS
+// (Ubuntu) or RUNTIME_HOSTS (the pinned runtime files), also after a
+// redirect. The run collects each failure, with the name of the package,
+// and then fails. When Launchpad does not answer, the release build fails:
+// wait, and run it again. No switch skips the archive.
 //
 // The archive: `<top>/README.txt`, `<top>/SHA256SUMS`,
 // `<top>/ubuntu/<source>_<version>/<files of the .dsc>` and
@@ -76,7 +85,7 @@ import {
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import nodePath, { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   copyleftSourcesOfNotices,
@@ -97,6 +106,9 @@ export const LIMITS = {
   fileBytes: 1024 * 1024 * 1024,
   // A release file can have at most 2 GiB.
   totalBytes: 1900 * 1024 * 1024,
+  // The whole source step (a run of 30 December 2026 took 43 s). The job
+  // has 100 minutes, and the build before this step takes 45 to 60.
+  stepMs: 20 * 60_000,
   tries: 3,
   waitMs: 5_000,
   redirects: 5,
@@ -387,17 +399,35 @@ function transient(status) {
   return status === 408 || status === 429 || status >= 500;
 }
 
+/** The error when the time limit of the whole source step is over. */
+function stepOver() {
+  return new SourcesError(
+    `the source step used its time limit of ${LIMITS.stepMs / 60_000} minutes (LIMITS.stepMs); Launchpad or GitHub does not answer in time: wait, and run the release again`,
+  );
+}
+
 /**
  * A request with the rules of this script: each URL (also each redirect) on
- * one of `hosts`, at most LIMITS.redirects redirects, `limitMs` for each try,
- * and at most LIMITS.tries tries for a network error, a time out or a
- * transient status. `consume(response)` reads the body in the same try.
- * Returns what `consume` returns. Throws a SourcesError.
+ * one of `hosts`, at most LIMITS.redirects redirects, `limitMs` for each try
+ * (the redirects and the body included), and at most LIMITS.tries tries for
+ * a network error, a time out or a transient status. No try runs after
+ * `deadline` (a time of Date.now()), and a try stops at it.
+ * `consume(response)` reads the body in the same try. Returns what `consume`
+ * returns. Throws a SourcesError.
  */
-export async function request(url, { hosts, limitMs, consume, fetchImpl = fetch, log }) {
+export async function request(
+  url,
+  { hosts, limitMs, consume, fetchImpl = fetch, log, deadline = Number.POSITIVE_INFINITY },
+) {
   let last;
   for (let attempt = 1; attempt <= LIMITS.tries; attempt += 1) {
     let retry = false;
+    const left = deadline - Date.now();
+    if (left <= 0) throw stepOver();
+    // One signal for the whole try: each redirect and the body. When the
+    // rest of the step is shorter than `limitMs`, the step limit ends the try.
+    const byStep = left < limitMs;
+    const signal = AbortSignal.timeout(byStep ? left : limitMs);
     try {
       let current = url;
       for (let hop = 0; ; hop += 1) {
@@ -405,7 +435,7 @@ export async function request(url, { hosts, limitMs, consume, fetchImpl = fetch,
         if (problem !== undefined) throw new SourcesError(problem);
         const response = await fetchImpl(current, {
           redirect: "manual",
-          signal: AbortSignal.timeout(limitMs),
+          signal,
           headers: { "user-agent": "aichatrooms-release-build" },
         });
         if (response.status >= 300 && response.status < 400) {
@@ -425,11 +455,13 @@ export async function request(url, { hosts, limitMs, consume, fetchImpl = fetch,
         return await consume(response);
       }
     } catch (error) {
+      if (byStep && signal.aborted) throw stepOver();
       last = error;
       // A network error or a time out: a new try can fix it.
       if (!(error instanceof SourcesError)) retry = true;
       else if (error.retry === true) retry = true;
       if (!retry || attempt === LIMITS.tries) break;
+      if (Date.now() + LIMITS.waitMs * attempt >= deadline) throw stepOver();
       log?.(`try ${attempt} of ${url.split("?")[0]} failed: ${error.message}; next try`);
       await sleep(LIMITS.waitMs * attempt);
     }
@@ -439,17 +471,26 @@ export async function request(url, { hosts, limitMs, consume, fetchImpl = fetch,
     : new SourcesError(`${url.split("?")[0]}: ${last?.message ?? last}`);
 }
 
-/** The JSON of an answer of Launchpad, with a limit on its size. */
+/**
+ * The JSON of an answer of Launchpad. It reads the body as it comes, and
+ * stops at LIMITS.apiBytes bytes.
+ */
 export async function fetchJson(url, options) {
   return request(url, {
     ...options,
     hosts: LAUNCHPAD_HOSTS,
     limitMs: LIMITS.apiMs,
     consume: async (response) => {
-      const text = await response.text();
-      if (text.length > LIMITS.apiBytes) {
-        throw new SourcesError(`${url.split("?")[0]} gives more than ${LIMITS.apiBytes} bytes`);
+      const chunks = [];
+      let size = 0;
+      for await (const chunk of response.body ?? []) {
+        size += chunk.length;
+        if (size > LIMITS.apiBytes) {
+          throw new SourcesError(`${url.split("?")[0]} gives more than ${LIMITS.apiBytes} bytes`);
+        }
+        chunks.push(chunk);
       }
+      const text = Buffer.concat(chunks).toString("utf8");
       try {
         return JSON.parse(text);
       } catch {
@@ -462,14 +503,25 @@ export async function fetchJson(url, options) {
 /**
  * Downloads a file to `path` and checks its size and SHA-256 against
  * `expected` (`{ size, sha256 }`; `size` can be undefined). A file with
- * another size or SHA-256 counts as a failed try. Throws a SourcesError.
+ * another size or SHA-256 counts as a failed try. The file gets its name
+ * only after the check; a failure leaves no file and no `.part` file.
+ * Throws a SourcesError.
  */
-export async function downloadFile(url, path, expected, { hosts, fetchImpl, log }) {
+export async function downloadFile(url, path, expected, { hosts, fetchImpl, log, deadline }) {
   const partial = `${path}.part`;
+  try {
+    await download(url, partial, path, expected, { hosts, fetchImpl, log, deadline });
+  } finally {
+    rmSync(partial, { force: true });
+  }
+}
+
+async function download(url, partial, path, expected, { hosts, fetchImpl, log, deadline }) {
   await request(url, {
     hosts,
     fetchImpl,
     log,
+    deadline,
     limitMs: LIMITS.fileMs,
     consume: async (response) => {
       const hash = createHash("sha256");
@@ -508,15 +560,16 @@ export async function downloadFile(url, path, expected, { hosts, fetchImpl, log 
  * item of `sourcePackages`, from the API of Launchpad. No file download.
  * Throws a SourcesError.
  */
-export async function ubuntuSourceFiles(item, { series, fetchImpl, log }) {
+export async function ubuntuSourceFiles(item, { series, fetchImpl, log, deadline }) {
   const answer = await fetchJson(publicationsUrl(item.source, item.version, series), {
     fetchImpl,
     log,
+    deadline,
   });
   const chosen = choosePublication(answer, { ...item, series });
   if (chosen.problem !== undefined) throw new SourcesError(chosen.problem);
   const listed = checkSourceFiles(
-    await fetchJson(sourceFilesUrl(chosen.publication), { fetchImpl, log }),
+    await fetchJson(sourceFilesUrl(chosen.publication), { fetchImpl, log, deadline }),
     item,
   );
   if (listed.problems !== undefined) throw new SourcesError(listed.problems.join("; "));
@@ -524,13 +577,12 @@ export async function ubuntuSourceFiles(item, { series, fetchImpl, log }) {
 }
 
 /**
- * Downloads and checks the source package of one item of `sourcePackages`
- * into `<folder>/ubuntu/<source>_<version>`. Returns `{ pocket, status,
- * files, bytes }`. Throws a SourcesError with each problem.
+ * Downloads and checks the files of one item of `sourcePackages`, with the
+ * list that `ubuntuSourceFiles` gave, into `<folder>/ubuntu/<source>_<version>`.
+ * Then the .dsc file must agree with the list (`checkDsc`). Throws a
+ * SourcesError with each problem.
  */
-export async function getUbuntuSource(item, { series, folder, fetchImpl, log }) {
-  const { publication, listed } = await ubuntuSourceFiles(item, { series, fetchImpl, log });
-  const chosen = { publication };
+export async function getUbuntuSource(item, listed, { folder, fetchImpl, log, deadline }) {
   const target = join(folder, sourceFolder(item.source, item.version));
   mkdirSync(target, { recursive: true });
   for (const file of listed.files) {
@@ -538,6 +590,7 @@ export async function getUbuntuSource(item, { series, folder, fetchImpl, log }) 
       hosts: LAUNCHPAD_HOSTS,
       fetchImpl,
       log,
+      deadline,
     });
   }
   const problems = checkDsc(
@@ -547,15 +600,18 @@ export async function getUbuntuSource(item, { series, folder, fetchImpl, log }) 
     listed.dsc,
   );
   if (problems.length > 0) throw new SourcesError(problems.join("; "));
-  return {
-    pocket: chosen.publication.pocket,
-    status: chosen.publication.status,
-    files: listed.files,
-    bytes: listed.files.reduce((sum, file) => sum + file.size, 0),
-  };
 }
 
-/** The pinned runtime files (`sourceArchive` of the runtime tool of system.json). */
+/** The sum of the sizes of a file list. */
+function bytesOf(files) {
+  return files.reduce((sum, file) => sum + file.size, 0);
+}
+
+/**
+ * The pinned runtime files (`sourceArchive` of the runtime tool of
+ * system.json): each one with a plain name, a URL on RUNTIME_HOSTS, a size
+ * and a SHA-256.
+ */
 export function runtimeSourceFiles(data) {
   const tools = (data.tools ?? []).filter((tool) => tool.sourceArchive !== undefined);
   if (tools.length !== 1) {
@@ -568,6 +624,9 @@ export function runtimeSourceFiles(data) {
   for (const file of files) {
     if (!FILE_NAME.test(file.file ?? "")) problems.push(`the runtime file name ${file.file}`);
     if (!SHA256.test(file.sha256 ?? "")) problems.push(`no SHA-256 for ${file.file}`);
+    if (!Number.isSafeInteger(file.size) || file.size <= 0 || file.size > LIMITS.fileBytes) {
+      problems.push(`no size (1 to ${LIMITS.fileBytes} bytes) for ${file.file}`);
+    }
     const problem = urlProblem(file.url, RUNTIME_HOSTS);
     if (problem !== undefined) problems.push(problem);
   }
@@ -723,9 +782,21 @@ function seriesOfMachine() {
 }
 
 /**
+ * The file name of the archive `out` and its top folder. `paths` is
+ * node:path (the tests also give path.win32 and path.posix).
+ */
+export function archiveNames(out, paths = nodePath) {
+  const name = paths.basename(out);
+  return { name, top: sourceArchiveTop(name) };
+}
+
+/**
  * Makes the source archive `out` for the entries of the notices of the
- * AppImage (`writeAppImageNotices`). `log` prints a line. It collects each
- * failure, then throws a SourcesError with all of them.
+ * AppImage (`writeAppImageNotices`). `log` prints a line. First it gets the
+ * file list of each source package; when the sum of the sizes is more than
+ * LIMITS.totalBytes, it downloads nothing. It collects each failure, then
+ * throws a SourcesError with all of them. The whole step stops at
+ * LIMITS.stepMs.
  */
 export async function writeSourceArchive({
   entries,
@@ -737,6 +808,7 @@ export async function writeSourceArchive({
   fetchImpl = fetch,
   data = JSON.parse(readFileSync(DATA, "utf8")),
 }) {
+  const deadline = Date.now() + LIMITS.stepMs;
   const items = sourcePackages(entries);
   if (items.length === 0) {
     throw new SourcesError(
@@ -744,21 +816,46 @@ export async function writeSourceArchive({
     );
   }
   const runtime = runtimeSourceFiles(data);
-  const name = out.split("/").at(-1);
-  const top = sourceArchiveTop(name);
+  const { name, top } = archiveNames(out);
   const work = mkdtempSync(join(tmpdir(), "aichatrooms-sources-"));
+  const fail = (failures) =>
+    new SourcesError(
+      `the source archive of the AppImage fails (${failures.length}):\n${failures.map((each) => `  - ${each}`).join("\n")}`,
+    );
   try {
     const failures = [];
-    let total = 0;
     log(
       `sources: ${items.length} source packages for the ${entries.filter((entry) => SOURCE_CLASSES.includes(entry.class)).length} packages of the classes ${SOURCE_CLASSES.join(" and ")}, from Launchpad (${LAUNCHPAD_HOSTS.join(", ")}), series ${series}`,
     );
+    // 1. The file list of each source package, with no download.
+    const lists = [];
     for (const item of items) {
       try {
-        const got = await getUbuntuSource(item, { series, folder: work, fetchImpl, log });
-        total += got.bytes;
+        lists.push({
+          item,
+          ...(await ubuntuSourceFiles(item, { series, fetchImpl, log, deadline })),
+        });
+      } catch (error) {
+        if (!(error instanceof SourcesError)) throw error;
+        failures.push(`${labelOf(item)}: ${error.message}`);
+        log(`sources: FAILED ${labelOf(item)}: ${error.message}`);
+      }
+    }
+    // 2. The sum of the sizes, before the first download.
+    const total =
+      lists.reduce((sum, each) => sum + bytesOf(each.listed.files), 0) + bytesOf(runtime);
+    if (total > LIMITS.totalBytes) {
+      failures.push(
+        `the sources have ${total} bytes, more than the limit of ${LIMITS.totalBytes} bytes for a release file; no file was downloaded`,
+      );
+      throw fail(failures);
+    }
+    // 3. The downloads. Each one stops at its listed or pinned size.
+    for (const { item, publication, listed } of lists) {
+      try {
+        await getUbuntuSource(item, listed, { folder: work, fetchImpl, log, deadline });
         log(
-          `sources: ${item.source} ${item.version} (Launchpad: ${got.pocket}, ${got.status}) for ${item.packages.join(", ")}: ${got.files.length} files, ${got.bytes} bytes, size and SHA-256 checked, the .dsc file agrees`,
+          `sources: ${item.source} ${item.version} (Launchpad: ${publication.pocket}, ${publication.status}) for ${item.packages.join(", ")}: ${listed.files.length} files, ${bytesOf(listed.files)} bytes, size and SHA-256 checked, the .dsc file agrees`,
         );
       } catch (error) {
         if (!(error instanceof SourcesError)) throw error;
@@ -772,13 +869,11 @@ export async function writeSourceArchive({
         await downloadFile(
           file.url,
           join(work, RUNTIME_SOURCE_FOLDER, file.file),
-          { sha256: file.sha256 },
-          { hosts: RUNTIME_HOSTS, fetchImpl, log },
+          { size: file.size, sha256: file.sha256 },
+          { hosts: RUNTIME_HOSTS, fetchImpl, log, deadline },
         );
-        const { size } = hashFile(join(work, RUNTIME_SOURCE_FOLDER, file.file));
-        total += size;
         log(
-          `sources: runtime ${file.file}: ${size} bytes, SHA-256 ${file.sha256} (pinned in system.json)`,
+          `sources: runtime ${file.file}: ${file.size} bytes, SHA-256 ${file.sha256} (pinned in system.json)`,
         );
       } catch (error) {
         if (!(error instanceof SourcesError)) throw error;
@@ -786,16 +881,7 @@ export async function writeSourceArchive({
         log(`sources: FAILED the runtime source ${file.file}: ${error.message}`);
       }
     }
-    if (failures.length > 0) {
-      throw new SourcesError(
-        `the source archive of the AppImage fails (${failures.length}):\n${failures.map((each) => `  - ${each}`).join("\n")}`,
-      );
-    }
-    if (total > LIMITS.totalBytes) {
-      throw new SourcesError(
-        `the sources have ${total} bytes, more than the limit of ${LIMITS.totalBytes} bytes for a release file`,
-      );
-    }
+    if (failures.length > 0) throw fail(failures);
     writeFileSync(
       join(work, "README.txt"),
       readmeText({ product, version, series, items, runtime }),
@@ -919,15 +1005,32 @@ export function checkSourceArchive({ noticesText, folder, archiveName, data }) {
 }
 
 /**
+ * Runs the tar program of the system with `args` in the folder `cwd`, with
+ * the archive on its standard input (`-f -`). So no path goes to tar as an
+ * argument: GNU tar reads `C:\...` as a remote host, and the tar programs of
+ * Windows differ in how they read a path.
+ */
+export function runTar(archive, args, cwd) {
+  const input = openSync(archive, "r");
+  try {
+    return spawnSync("tar", [...args, "-f", "-"], {
+      cwd,
+      stdio: [input, "pipe", "pipe"],
+      encoding: "utf8",
+      timeout: 300_000,
+    });
+  } finally {
+    closeSync(input);
+  }
+}
+
+/**
  * Unpacks a source archive into `folder` with the tar program of the system.
  * Returns an error text, or undefined.
  */
 export function unpackSourceArchive(archive, folder) {
   mkdirSync(folder, { recursive: true });
-  const result = spawnSync("tar", ["-xf", archive, "-C", folder], {
-    encoding: "utf8",
-    timeout: 300_000,
-  });
+  const result = runTar(archive, ["-x"], folder);
   if (result.error || result.status !== 0) {
     return `tar cannot unpack ${archive}: ${result.error?.message ?? result.stderr.trim()}`;
   }
@@ -959,7 +1062,7 @@ async function sizes(args) {
         series,
         log: (line) => console.error(`appimage-sources: ${line}`),
       });
-      const bytes = listed.files.reduce((sum, file) => sum + file.size, 0);
+      const bytes = bytesOf(listed.files);
       total += bytes;
       console.log(
         `${source} ${version}: ${publication.pocket} ${publication.status}, ${listed.files.length} files, ${bytes} bytes`,

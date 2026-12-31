@@ -3,19 +3,20 @@
 // #619). Each package, version, file and answer of Launchpad here is invented:
 // the tests send no request.
 
-import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterEach, beforeAll, beforeEach, describe, expect, test } from "vitest";
+import { basename, join, posix, win32 } from "node:path";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "vitest";
 import { addSystemSection, renderSystemSection, sourceArchiveName } from "./appimage-notices.mjs";
 import {
+  archiveNames,
   checkDsc,
   checkSourceArchive,
   checkSourceFiles,
   choosePublication,
   downloadFile,
+  fetchJson,
   LAUNCHPAD_API,
   LAUNCHPAD_HOSTS,
   LIMITS,
@@ -23,6 +24,7 @@ import {
   publicationsUrl,
   RUNTIME_HOSTS,
   request,
+  runTar,
   runtimeSourceFiles,
   SourcesError,
   sourcePackages,
@@ -35,8 +37,15 @@ import { FIRST_LINE } from "./third-party-notices.mjs";
 
 const sha = (bytes) => createHash("sha256").update(bytes).digest("hex");
 
+const SAVED = { ...LIMITS };
 beforeAll(() => {
   LIMITS.waitMs = 0;
+});
+afterEach(() => {
+  Object.assign(LIMITS, SAVED, { waitMs: 0 });
+});
+afterAll(() => {
+  Object.assign(LIMITS, SAVED);
 });
 
 let dir;
@@ -90,6 +99,7 @@ const DATA = {
           file: "lib-1.0.tar.xz",
           url: "https://github.com/example/lib/releases/download/1.0/lib-1.0.tar.xz",
           sha256: sha(RUNTIME_FILE),
+          size: RUNTIME_FILE.length,
           part: "lib 1.0 (LGPL 2.1)",
         },
       ],
@@ -142,7 +152,7 @@ function fakeServer({ change = () => undefined, packages = PACKAGES } = {}) {
     seen.push(url);
     expect(init.redirect).toBe("manual");
     expect(init.signal).toBeInstanceOf(AbortSignal);
-    const changed = change(url);
+    const changed = change(url, init);
     if (changed !== undefined) return typeof changed === "function" ? changed() : changed;
     const parsed = new URL(url);
     const op = parsed.searchParams.get("ws.op");
@@ -251,6 +261,8 @@ describe("the list of source packages", () => {
     expect(bad({ url: "https://example.com/lib.tar.xz" })).toThrow(/not on an allowed host/);
     expect(bad({ sha256: "abc" })).toThrow(/no SHA-256 for lib-1.0.tar.xz/);
     expect(bad({ file: "../lib.tar.xz" })).toThrow(/the runtime file name/);
+    expect(bad({ size: undefined })).toThrow(/no size \(1 to \d+ bytes\) for lib-1.0.tar.xz/);
+    expect(bad({ size: LIMITS.fileBytes + 1 })).toThrow(/no size/);
     expect(() => runtimeSourceFiles({ tools: [] })).toThrow(/0 tools with a sourceArchive/);
   });
 
@@ -276,6 +288,8 @@ describe("the list of source packages", () => {
     expect(files[1].url).toBe(
       `https://github.com/AppImage/type2-runtime/archive/refs/tags/${release}.tar.gz`,
     );
+    // The sizes of the two files as the proof run of 30 December 2026 got them.
+    expect(files.map((file) => file.size)).toEqual([4589124, 31045]);
     expect(runtime.versionsFrom).toContain(
       `libfuse ${fuse} from scripts/common/install-dependencies.sh of type2-runtime ${release}`,
     );
@@ -360,6 +374,13 @@ describe("the version rule", () => {
       "Launchpad has no publication of this version in the Ubuntu archive of jammy (pockets Release, Security, Updates; states Published, Superseded); it has only: Proposed Deleted. The package does not come from the Ubuntu archive, or the version is wrong",
     );
     expect(fails([publication({ status: "Deleted" })])).toMatch(/it has only: Updates Deleted/);
+    // A published version in a pocket that does not count.
+    expect(fails([publication({ pocket: "Proposed" })])).toMatch(
+      /no publication of this version .*; it has only: Proposed Published\./,
+    );
+    expect(fails([publication({ pocket: "Backports" })])).toMatch(
+      /it has only: Backports Published/,
+    );
     expect(fails([publication({ distro_series_link: `${LAUNCHPAD_API}/ubuntu/noble` })])).toMatch(
       /^Launchpad has no publication of this version in the Ubuntu archive of jammy/,
     );
@@ -581,7 +602,57 @@ describe("the requests", () => {
         },
       ),
     ).rejects.toThrow("https://launchpadlibrarian.net/1/x gives more than 5 bytes");
-    expect(() => readFileSync(path)).toThrow();
+    expect(existsSync(path)).toBe(false);
+    expect(existsSync(`${path}.part`)).toBe(false);
+  });
+
+  test("an answer of the API stops at its size limit while it streams", async () => {
+    LIMITS.apiBytes = 10;
+    let pulls = 0;
+    // A long answer (8000 bytes in chunks of 8): a read that stops at the
+    // limit pulls only the first chunks.
+    const endless = () =>
+      new Response(
+        new ReadableStream({
+          pull(controller) {
+            pulls += 1;
+            controller.enqueue(new TextEncoder().encode("12345678"));
+            if (pulls === 1000) controller.close();
+          },
+        }),
+      );
+    await expect(
+      fetchJson("https://api.launchpad.net/1.0/x?ws.op=y", { fetchImpl: async () => endless() }),
+    ).rejects.toThrow("https://api.launchpad.net/1.0/x gives more than 10 bytes");
+    expect(pulls).toBeLessThan(5);
+    expect(
+      await fetchJson("https://api.launchpad.net/1.0/x", {
+        fetchImpl: async () => new Response('{"a":1}'),
+      }),
+    ).toEqual({ a: 1 });
+  });
+
+  test("the time limit of the whole step: each request that is left fails at once, and the list prints", async () => {
+    LIMITS.stepMs = 300;
+    // A file host that never answers: only a signal ends a request.
+    const server = fakeServer({
+      change: (url, init) =>
+        new URL(url).hostname === "launchpadlibrarian.net"
+          ? () =>
+              new Promise((_resolve, reject) => {
+                init.signal.addEventListener("abort", () => reject(init.signal.reason));
+              })
+          : undefined,
+    });
+    const started = Date.now();
+    const run = build(server);
+    await expect(run).rejects.toThrow(
+      /^the source archive of the AppImage fails \(4\):\n {2}- liblong0 \(source .*\): the source step used its time limit of 0\.005 minutes/,
+    );
+    await expect(run).rejects.toThrow(
+      /- the runtime source lib-1\.0\.tar\.xz: the source step used its time limit/,
+    );
+    expect(Date.now() - started).toBeLessThan(5_000);
   });
 });
 
@@ -599,7 +670,7 @@ describe("the archive", () => {
 
   test("the archive holds each source package and the runtime sources, and passes the check of the smoke test", async () => {
     const { out, lines, result, seen } = await build();
-    expect(out.endsWith("/AI-Chatrooms_1.0.0_AppImage-sources.tar")).toBe(true);
+    expect(basename(out)).toBe("AI-Chatrooms_1.0.0_AppImage-sources.tar");
     expect(result.items).toHaveLength(3);
     // Each request goes to a host of the lists.
     for (const url of seen) {
@@ -619,10 +690,10 @@ describe("the archive", () => {
       /^sources: wrote AI-Chatrooms_1\.0\.0_AppImage-sources\.tar: 3 source packages and 1 runtime files, \d+ bytes of sources, \d+ bytes in all$/,
     );
     // The tar program of the system reads it.
-    const listing = spawnSync("tar", ["-tf", out], { encoding: "utf8" });
+    const listing = runTar(out, ["-t"], dir);
     expect(listing.status, listing.stderr).toBe(0);
     const top = "AI-Chatrooms_1.0.0_AppImage-sources";
-    expect(listing.stdout.split("\n").filter(Boolean)).toEqual([
+    expect(listing.stdout.split(/\r?\n/).filter(Boolean)).toEqual([
       `${top}/README.txt`,
       `${top}/SHA256SUMS`,
       `${top}/runtime/lib-1.0.tar.xz`,
@@ -718,7 +789,54 @@ describe("the archive", () => {
     const run = build(server);
     await expect(run).rejects.toThrow(SourcesError);
     await expect(run).rejects.toThrow(
-      /^the source archive of the AppImage fails \(2\):\n {2}- libbar2 \(source bar 1:2\.0-1ubuntu0\.1\): Launchpad has no publication of this version in the Ubuntu archive of jammy .*\n {2}- the runtime source lib-1\.0\.tar\.xz: https:\/\/github\.com\/example\/lib\/releases\/download\/1\.0\/lib-1\.0\.tar\.xz gives 5 bytes with the SHA-256 [0-9a-f]{64}, not any bytes with [0-9a-f]{64}$/,
+      /^the source archive of the AppImage fails \(2\):\n {2}- libbar2 \(source bar 1:2\.0-1ubuntu0\.1\): Launchpad has no publication of this version in the Ubuntu archive of jammy .*\n {2}- the runtime source lib-1\.0\.tar\.xz: https:\/\/github\.com\/example\/lib\/releases\/download\/1\.0\/lib-1\.0\.tar\.xz gives 5 bytes with the SHA-256 [0-9a-f]{64}, not 34 bytes with [0-9a-f]{64}$/,
+    );
+  });
+
+  test("a .dsc file that does not agree with the file list of Launchpad fails in the build, by name", async () => {
+    // The .dsc file of foo lists another SHA-256 for its orig file. Launchpad
+    // lists the true size and SHA-256 of each file, so each download passes.
+    const foo = PACKAGES[0];
+    const dscName = "foo_1.0-1.dsc";
+    const wrong = foo.files[dscName]
+      .toString("utf8")
+      .replace(sha(foo.files["foo_1.0.orig.tar.xz"]), "0".repeat(64));
+    const packages = [
+      { ...foo, files: { ...foo.files, [dscName]: Buffer.from(wrong) } },
+      ...PACKAGES.slice(1),
+    ];
+    await expect(build(fakeServer({ packages }))).rejects.toThrow(
+      /^the source archive of the AppImage fails \(1\):\n {2}- libfoo-data, libfoo1 \(source foo 1\.0-1\): foo_1\.0\.orig\.tar\.xz has another size or SHA-256 than the \.dsc file lists$/,
+    );
+  });
+
+  test("the sum of the listed sizes over the limit: no file is downloaded", async () => {
+    const server = fakeServer();
+    const listed = PACKAGES.flatMap((item) => Object.values(item.files));
+    LIMITS.totalBytes =
+      listed.reduce((sum, bytes) => sum + bytes.length, 0) + RUNTIME_FILE.length - 1;
+    await expect(build(server)).rejects.toThrow(
+      `the source archive of the AppImage fails (1):\n  - the sources have ${LIMITS.totalBytes + 1} bytes, more than the limit of ${LIMITS.totalBytes} bytes for a release file; no file was downloaded`,
+    );
+    expect(server.seen.filter((url) => !url.startsWith(LAUNCHPAD_API))).toEqual([]);
+  });
+
+  test("the name of the archive comes from a Windows path and a POSIX path alike", () => {
+    const expected = {
+      name: "AI-Chatrooms_1.0.0_AppImage-sources.tar",
+      top: "AI-Chatrooms_1.0.0_AppImage-sources",
+    };
+    expect(
+      archiveNames(
+        "C:\\Users\\runner\\AppData\\Local\\Temp\\x\\out\\AI-Chatrooms_1.0.0_AppImage-sources.tar",
+        win32,
+      ),
+    ).toEqual(expected);
+    expect(archiveNames("/tmp/x/out/AI-Chatrooms_1.0.0_AppImage-sources.tar", posix)).toEqual(
+      expected,
+    );
+    expect(archiveNames(join("a", "b", "AI-Chatrooms_1.0.0_AppImage-sources.tar"))).toEqual(
+      expected,
     );
   });
 

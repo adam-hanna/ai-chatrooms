@@ -781,7 +781,10 @@ jobs:
       # GPL and LGPL code in the AppImage (scripts/appimage-sources.mjs,
       # #619): it downloads each source package from Launchpad and the pinned
       # runtime sources from GitHub, each with a time limit and at most three
-      # tries, and checks the size and the SHA-256 of each file.
+      # tries, and checks the size and the SHA-256 of each file. The whole
+      # source step stops after 20 minutes. When Launchpad or GitHub does not
+      # answer, this step fails on purpose: wait, then start the run again
+      # (docs/design-m4.md, section 11.5, "The source archive").
       - name: Build the release (Debian package and AppImage, no signature)
         run: pnpm release:linux
 
