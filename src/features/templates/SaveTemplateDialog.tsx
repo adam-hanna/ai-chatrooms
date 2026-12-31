@@ -14,6 +14,7 @@ import { Modal } from "../roomSettings/Modal";
 import { PAGE_WRITE_LATE_TEXT, pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
 import "./templates.css";
 import "./templates.phone.css";
+import { ActionsOffNote, useActionsOff } from "../actionsOff/actionsOff";
 
 /** The phone: why Back waits while a template is saved. */
 export const SAVE_TEMPLATE_REASON = pageWriteReason("Saving the template.");
@@ -97,9 +98,11 @@ export function SaveTemplateDialog(props: SaveTemplateDialogProps): JSX.Element 
     }
   }
 
+  // Design 12 (issue #632): the write is off while the phone has no connection.
+  const actionsOff = useActionsOff();
   function submit(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
-    if (saving) return;
+    if (saving || actionsOff.off) return;
     setChecked(true);
     if (empty) {
       nameField.current?.focus();
@@ -141,14 +144,22 @@ export function SaveTemplateDialog(props: SaveTemplateDialogProps): JSX.Element 
         {/* Out of the fieldset: after the time limit of the save, Cancel
             closes the sheet (the phone; review of PR #608, P1-B). */}
         {replacing === null && (
-          <div className="templates-dialog-actions">
-            <button type="submit" className="primary" disabled={saving}>
-              {saving ? "Saving…" : "Save"}
-            </button>
-            <button type="button" disabled={write.holding} onClick={props.onClose}>
-              Cancel
-            </button>
-          </div>
+          <>
+            <div className="templates-dialog-actions">
+              <button
+                type="submit"
+                className="primary"
+                disabled={saving || actionsOff.off}
+                aria-describedby={actionsOff.noteId}
+              >
+                {saving ? "Saving…" : "Save"}
+              </button>
+              <button type="button" disabled={write.holding} onClick={props.onClose}>
+                Cancel
+              </button>
+            </div>
+            <ActionsOffNote state={actionsOff} />
+          </>
         )}
       </form>
       {replacing !== null && (
@@ -161,7 +172,12 @@ export function SaveTemplateDialog(props: SaveTemplateDialogProps): JSX.Element 
             type="button"
             ref={replaceButton}
             disabled={saving}
-            onClick={() => void save(true)}
+            // The focus stays on the answer when the link breaks.
+            aria-disabled={actionsOff.off || undefined}
+            aria-describedby={actionsOff.noteId}
+            onClick={() => {
+              if (!actionsOff.off) void save(true);
+            }}
           >
             {saving ? "Saving…" : "Replace"}
           </button>{" "}
@@ -174,6 +190,7 @@ export function SaveTemplateDialog(props: SaveTemplateDialogProps): JSX.Element 
           >
             Cancel
           </button>
+          <ActionsOffNote state={actionsOff} />
         </fieldset>
       )}
       {error !== null && (

@@ -26,6 +26,7 @@ import {
   versionText,
 } from "./providerStatusText";
 import "./settings.css";
+import { ActionsOffNote, describedBy as joinIds, useActionsOff } from "../actionsOff/actionsOff";
 
 export type ProvidersGroupProps = {
   statuses: ProviderStatus[];
@@ -211,7 +212,9 @@ function ProviderSection(props: {
   const [confirming, setConfirming] = useState(false);
   const cancelButton = useRef<HTMLButtonElement>(null);
   const toggle = useRef<HTMLInputElement>(null);
-  const keyBlocked = props.blocked || props.settingsReadFailed;
+  // Design 12 (issue #632): the switch and its confirm are off with no connection.
+  const actionsOff = useActionsOff();
+  const keyBlocked = props.blocked || props.settingsReadFailed || actionsOff.off;
 
   // The question gets the focus on Cancel: Enter or Space never turns the
   // key on by accident (review of PR #354, P1-1).
@@ -372,7 +375,11 @@ function ProviderSection(props: {
             type="checkbox"
             checked={props.apiKeyOn}
             aria-disabled={keyBlocked}
-            aria-describedby={`${id}-key-warning${waitText !== null ? ` ${id}-key-wait` : ""}`}
+            aria-describedby={joinIds(
+              `${id}-key-warning`,
+              waitText !== null && `${id}-key-wait`,
+              actionsOff.noteId,
+            )}
             onChange={(event) => {
               if (keyBlocked) return;
               if (event.target.checked) {
@@ -388,6 +395,7 @@ function ProviderSection(props: {
         <p className="hint" id={`${id}-key-warning`}>
           {API_KEY_WARNING}
         </p>
+        <ActionsOffNote state={actionsOff} />
         {waitText !== null && (
           <p className="hint" id={`${id}-key-wait`}>
             {waitText}
@@ -411,7 +419,13 @@ function ProviderSection(props: {
               <button type="button" ref={cancelButton} onClick={cancel}>
                 Cancel
               </button>
-              <button type="button" className="primary" aria-disabled={keyBlocked} onClick={turnOn}>
+              <button
+                type="button"
+                className="primary"
+                aria-disabled={keyBlocked}
+                aria-describedby={actionsOff.noteId}
+                onClick={turnOn}
+              >
                 Use my API key
               </button>
             </div>

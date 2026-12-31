@@ -500,3 +500,98 @@ describe("the pages of the phone: a hidden page never adds to the height of the 
     }
   });
 });
+
+/** The rules inside each `@media` block of one file whose query is `query`. */
+function mediaRules(file: string, query: string): Rule[] {
+  const text = (CSS[file] ?? "").replace(/\/\*[\s\S]*?\*\//g, "");
+  const found: Rule[] = [];
+  let at = text.indexOf(`@media ${query} {`);
+  while (at !== -1) {
+    const open = text.indexOf("{", at);
+    let depth = 1;
+    let end = open + 1;
+    while (depth > 0 && end < text.length) {
+      if (text[end] === "{") depth += 1;
+      if (text[end] === "}") depth -= 1;
+      end += 1;
+    }
+    const inner = text.slice(open + 1, end - 1);
+    for (const match of inner.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      const body = new Map(
+        (match[2] ?? "")
+          .split(";")
+          .map((line) => line.trim())
+          .filter((line) => line.includes(":"))
+          .map(
+            (line) =>
+              [
+                line.slice(0, line.indexOf(":")).trim(),
+                line.slice(line.indexOf(":") + 1).trim(),
+              ] as const,
+          ),
+      );
+      for (const selector of (match[1] ?? "").split(",")) {
+        if (selector.trim().length > 0)
+          found.push({ file, selector: selector.trim().replace(/\s+/g, " "), body });
+      }
+    }
+    at = text.indexOf(`@media ${query} {`, end);
+  }
+  return found;
+}
+
+// Upright with the keyboard open, a phone 360 CSS px wide has a page of 520 px
+// or less, so the rules of a low screen apply. Enter adds a line on a phone,
+// so only Send sends, and Send must be in view (review of PR #635, verify
+// round 3, P2-1). A headless Chrome check (the PR) measured Send in view at
+// 320 x 357, 360 x 496 and 360 x 468, and no change at 384 x 522 and wider.
+describe("the keyboard on a low, narrow phone screen", () => {
+  const query = "(max-height: 520px) and (max-width: 480px)";
+  const room = mediaRules("/src/features/room/room.phone.css", query);
+  const shell = mediaRules("/src/App.phone.css", query);
+  const focus = ":has(.room-composer textarea:focus)";
+
+  test("only the focus of the text field hides the facts, the switch and the signs", () => {
+    for (const name of ["room-phone-facts", "room-switch", "room-phone-signs"]) {
+      const hides = room.filter(
+        (rule) => lastClasses(rule.selector)?.includes(name) && rule.body.get("display") === "none",
+      );
+      expect(hides.length, name).toBe(1);
+      for (const rule of hides) expect(rule.selector, name).toContain(focus);
+    }
+  });
+
+  // Verify round 4, P3-1: 48 px more for the messages while typing. "Filters: on" stays.
+  test("only the focus of the text field hides the Filters row, and only with no filter on", () => {
+    const hides = room.filter(
+      (rule) =>
+        /\.timeline-filter-bar(?![\w-])/.test(rule.selector) && rule.body.get("display") === "none",
+    );
+    expect(hides.map((rule) => rule.selector.replace(/\s+/g, " ").trim())).toEqual([
+      `[data-form="phone"] .room-phone${focus} .timeline-filter-bar:not(.timeline-filter-bar-on)`,
+    ]);
+  });
+
+  test("the view fills the slot of the room, and the slot is a size container", () => {
+    const views = room.filter((rule) => lastClasses(rule.selector)?.includes("room-views"));
+    expect(views.map((rule) => rule.body.get("height"))).toEqual([
+      "calc(100cqh - var(--room-phone-side-line))",
+    ]);
+    const slot = shell.filter((rule) => lastClasses(rule.selector)?.includes("phone-slot-room"));
+    expect(slot.map((rule) => rule.body.get("container-type"))).toEqual(["size"]);
+  });
+
+  test("the count of the requests leaves the line of the room only for the bar of all rooms", () => {
+    const count = room.filter((rule) =>
+      lastClasses(rule.selector)?.includes("room-phone-requests"),
+    );
+    expect(count.map((rule) => rule.body.get("display"))).toEqual(["none"]);
+    const bar = shell.filter((rule) => lastClasses(rule.selector)?.includes("phone-approvals-bar"));
+    expect(bar.map((rule) => rule.body.get("display"))).toEqual(["block"]);
+    // The bar of the narrow block comes after the rule of a low screen that hides it, with the same weight.
+    const text = CSS["/src/App.phone.css"] ?? "";
+    expect(text.lastIndexOf(`@media ${query}`)).toBeGreaterThan(
+      text.indexOf("@media (max-height: 520px) {"),
+    );
+  });
+});

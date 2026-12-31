@@ -539,3 +539,136 @@ describe("the room in front (phone design 6.3; review of PR #626, P2-A)", () => 
     expect(tell).toHaveBeenLastCalledWith(null, null);
   });
 });
+
+// Issue #632, review of PR #635, P2-2: after 30 s with no answer, Back works
+// while the send goes on. The send is held above the page of the room.
+describe("a send that outlives the page of its room (heldSends)", () => {
+  const NOT_KNOWN = "It is not known if this action was done. Look before you try again.";
+
+  /** Sends TEXT, waits for the time limit of the composer, and goes Back to the list. */
+  async function sendAndLeave(core: FakeCore, stack: ReturnType<typeof createBackStack>) {
+    await openRoom();
+    type(TEXT);
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Send" })));
+    await waitForCall(core, "postMessage");
+    await settle(() => vi.advanceTimersByTime(SEND_TIME_LIMIT_MS));
+    expect(screen.queryByRole("button", { name: "Send again" })).toBeNull();
+    await settle(() => stack.back());
+    expect(stack.depth()).toBe(0);
+    expect(screen.queryByLabelText("Message")).toBeNull();
+  }
+
+  function noticeText(): string {
+    return document.querySelector(".phone-notices")?.textContent ?? "";
+  }
+
+  test("a late failure gives a notice that names the room, and the text comes back", async () => {
+    const { core, stack } = await startApp();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await sendAndLeave(core, stack);
+      await settle(() => core.reject("postMessage", new CoreError("unavailable", NOT_KNOWN)));
+      expect(noticeText()).toContain('The message in "Review loop" was not sent:');
+      expect(noticeText()).toContain(NOT_KNOWN);
+      await openRoom();
+      expect(textBox().value).toBe(TEXT);
+      const composer = screen.getByRole("form", { name: "Composer" });
+      expect(within(composer).getByRole("alert").textContent).toContain(NOT_KNOWN);
+      // The user looks first, then sends again on purpose: a new send.
+      expect(screen.getByRole("button", { name: "Send" }).hasAttribute("disabled")).toBe(false);
+      // Back and the room again: the text came back once only.
+      await settle(() => stack.back());
+      await openRoom();
+      expect(textBox().value).toBe("");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a late success leaves no notice and no text", async () => {
+    const { core, stack } = await startApp();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await sendAndLeave(core, stack);
+      await settle(() => core.resolve("postMessage", RECEIPT));
+      expect(noticeText()).not.toContain("Review loop");
+      await openRoom();
+      expect(textBox().value).toBe("");
+      expect(
+        within(screen.getByRole("form", { name: "Composer" })).queryByRole("alert"),
+      ).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("the room again during the wait shows the send: the text, Sending… and no second send", async () => {
+    const { core, stack } = await startApp();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await sendAndLeave(core, stack);
+      await openRoom();
+      expect(textBox().value).toBe(TEXT);
+      const button = screen.getByRole("button", { name: "Sending…" });
+      expect(button.hasAttribute("disabled")).toBe(true);
+      await settle(() => fireEvent.click(button));
+      expect(core.calls("postMessage")).toHaveLength(1);
+      // The answer comes while this composer shows: it clears the text, with no notice.
+      await settle(() => core.resolve("postMessage", RECEIPT));
+      expect(textBox().value).toBe("");
+      expect(screen.getByRole("button", { name: "Send" })).toBeTruthy();
+      expect(noticeText()).not.toContain("Review loop");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("another room during the wait sends as usual; the failure of the first names the first", async () => {
+    const { core, stack } = await startApp();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await sendAndLeave(core, stack);
+      await settle(() => fireEvent.click(roomList().getByRole("button", { name: /^Second room/ })));
+      await waitForCall(core, "getRoom");
+      await settle(() => {
+        core.resolve("getRoom", {
+          room: SECOND,
+          members: [HUMAN, member("impl", { roomId: SECOND.id })],
+        });
+        core.resolve("readMessages", []);
+      });
+      screen.getByRole("heading", { name: "Second room", level: 1 });
+      expect(textBox().value).toBe("");
+      type("@impl in the second room");
+      expect(screen.getByRole("button", { name: "Send" }).hasAttribute("disabled")).toBe(false);
+      await settle(() => core.rejectAt("postMessage", 0, new CoreError("unavailable", NOT_KNOWN)));
+      expect(noticeText()).toContain('The message in "Review loop" was not sent:');
+      // The second room keeps its own text.
+      expect(textBox().value).toBe("@impl in the second room");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  test("a new app (as after a lock and an unlock) has no held send and no text", async () => {
+    const { core, stack } = await startApp();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await sendAndLeave(core, stack);
+      // The lock unmounts the app; the unlock mounts a new one.
+      cleanup();
+      const again = await startApp();
+      await openRoom();
+      expect(textBox().value).toBe("");
+      expect(screen.getByRole("button", { name: "Send" })).toBeTruthy();
+      // The old send ends after the lock: nothing shows, and nothing fails.
+      await settle(() =>
+        core.reject("postMessage", { kind: "sent_while_locked", message: "locked" }),
+      );
+      expect(noticeText()).toBe("");
+      expect(again.core.calls("postMessage")).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

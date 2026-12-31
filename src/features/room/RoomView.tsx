@@ -616,6 +616,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
           members={activeMembers}
           disabled={summary.state === "closed"}
           roomRunning={summary.state === "running"}
+          roomId={summary.id}
           onSend={send}
           {...composerM3}
         />

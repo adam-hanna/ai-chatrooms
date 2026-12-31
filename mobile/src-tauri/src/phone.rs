@@ -1085,6 +1085,10 @@ impl Phone {
         // during the prompt refuses the call.
         let link = self.link().await.ok_or(CallError::NotConnected)?;
         if request.needs_proof() {
+            // No prompt of the OS for a call that the client would refuse at
+            // once (design 12; review of PR #635, P3-a): the link has no
+            // session in the short delay before the UI turns the controls off.
+            refuse_when_not_connected(&link)?;
             let text =
                 proof::prompt_text(command, request.args(), &LinkReads(link.clone())).await?;
             // No prompt with names of the computer over a locked app.
@@ -1147,6 +1151,7 @@ impl Phone {
     pub async fn remove_phone(&self, phone: &str, phone_name: &str) -> Result<(), PhoneError> {
         self.check()?;
         let link = self.link().await.ok_or(CallError::NotConnected)?;
+        refuse_when_not_connected(&link)?;
         let computer = self.open_computer_name().await.unwrap_or_default();
         self.check()?;
         self.prove(proof::remove_phone_text(phone_name, &computer))
@@ -1168,6 +1173,7 @@ impl Phone {
     pub async fn turn_off(&self) -> Result<(), PhoneError> {
         self.check()?;
         let link = self.link().await.ok_or(CallError::NotConnected)?;
+        refuse_when_not_connected(&link)?;
         let computer = self.open_computer_name().await.unwrap_or_default();
         self.check()?;
         self.prove(proof::turn_off_text(&computer)).await?;
@@ -1680,5 +1686,16 @@ async fn pump(
                 phone.on_unpaired(&key, since).await;
             }
         }
+    }
+}
+
+/// Refuses with [`CallError::NotConnected`] while the link has no session,
+/// before a prompt of the OS: the client would refuse the call after the
+/// proof anyway (`Link::call` sends no change with no session).
+fn refuse_when_not_connected(link: &Link) -> Result<(), PhoneError> {
+    if matches!(*link.state().borrow(), LinkState::Connected { .. }) {
+        Ok(())
+    } else {
+        Err(CallError::NotConnected.into())
     }
 }

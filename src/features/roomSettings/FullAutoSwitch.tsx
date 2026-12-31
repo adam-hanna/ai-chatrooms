@@ -18,6 +18,12 @@ import { type PageWriteItem, pageWriteReason, usePageWrite } from "./pageWrite";
 export const FULL_AUTO_REASON = pageWriteReason("Changing Full auto for every agent.");
 
 import "./roomSettings.css";
+import {
+  type ActionsOff,
+  ActionsOffNote,
+  describedBy as joinIds,
+  useActionsOff,
+} from "../actionsOff/actionsOff";
 
 /** The label of the switch. */
 export const FULL_AUTO_SWITCH_LABEL = "Full auto for every agent";
@@ -82,8 +88,11 @@ export function FullAutoSwitch(props: FullAutoSwitchProps): JSX.Element {
   // The phone: the page and the dialog wait for the change, at most 30 s.
   const write = usePageWrite(busy, FULL_AUTO_REASON, props.writeItem);
   const [error, setError] = useState<CoreError | null>(null);
+  // Design 12 (issue #632): the switch is off while the phone has no connection.
+  const actionsOff = useActionsOff();
 
   async function change(on: boolean, expected: boolean): Promise<void> {
+    if (actionsOff.off) return;
     setBusy(true);
     setError(null);
     try {
@@ -106,10 +115,12 @@ export function FullAutoSwitch(props: FullAutoSwitchProps): JSX.Element {
           ref={box}
           type="checkbox"
           checked={props.on}
-          disabled={props.disabled === true || busy}
-          aria-describedby={
-            props.on && props.offTiming !== undefined ? `${id}-help ${id}-off` : `${id}-help`
-          }
+          disabled={props.disabled === true || busy || actionsOff.off}
+          aria-describedby={joinIds(
+            `${id}-help`,
+            props.on && props.offTiming !== undefined && `${id}-off`,
+            actionsOff.noteId,
+          )}
           onChange={(event) => {
             if (event.target.checked) {
               setError(null);
@@ -125,6 +136,7 @@ export function FullAutoSwitch(props: FullAutoSwitchProps): JSX.Element {
       <p className="hint" id={`${id}-help`}>
         {FULL_AUTO_SWITCH_HELP}
       </p>
+      <ActionsOffNote state={actionsOff} />
       {props.on && props.offTiming !== undefined && (
         <p className="hint" id={`${id}-off`}>
           {props.offTiming}
@@ -142,6 +154,7 @@ export function FullAutoSwitch(props: FullAutoSwitchProps): JSX.Element {
           timing={props.timing}
           busy={write.holding}
           late={write.late}
+          off={actionsOff}
           returnFocus={box}
           onConfirm={() => void change(true, asking)}
           onCancel={() => setAsking(null)}
@@ -157,6 +170,8 @@ export function FullAutoSwitch(props: FullAutoSwitchProps): JSX.Element {
  */
 export function FullAutoConfirm(props: {
   agentNames: readonly string[];
+  /** Design 12 (issue #632): the phone has no connection. */
+  off?: ActionsOff | undefined;
   timing?: string | undefined;
   busy: boolean;
   /** The phone: the change runs after its time limit (`usePageWrite`). Cancel works, confirm does not. */
@@ -201,7 +216,8 @@ export function FullAutoConfirm(props: {
         <button
           type="button"
           className="primary"
-          disabled={props.busy || props.late === true}
+          disabled={props.busy || props.late === true || props.off?.off === true}
+          aria-describedby={props.off?.noteId}
           onClick={props.onConfirm}
         >
           {props.busy ? "Turning on…" : "Turn on Full auto"}
@@ -210,6 +226,7 @@ export function FullAutoConfirm(props: {
           Cancel
         </button>
       </div>
+      {props.off !== undefined && <ActionsOffNote state={props.off} />}
     </Modal>
   );
 }

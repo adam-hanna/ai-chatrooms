@@ -21,6 +21,7 @@ import { type CoreError, toCoreError } from "./core/errors";
 import { platform } from "./core/platform";
 import type { AgentViewApi } from "./features/agentView/controller";
 import { ApprovalsTray } from "./features/approvals/ApprovalsTray";
+import { createHeldSends, HeldSendsContext } from "./features/composer/heldSends";
 import { approvalsWaitText, type RoomCalls, RoomView } from "./features/room/RoomView";
 import { type PageGuard, PageGuardContext, useBackLayer } from "./features/roomSettings/Modal";
 import { type LateFailure, LateFailureContext } from "./features/roomSettings/pageWrite";
@@ -692,6 +693,24 @@ function PhoneShell(props: {
   useEffect(() => {
     dropLateNotices((notice) => notice.roomId !== null && state.rooms[notice.roomId] === undefined);
   }, [state.rooms, dropLateNotices]);
+  // The sends of the composer that outlive the page of their room (issue
+  // #632, review of PR #635, P2-2): a late failure gives a notice that names
+  // the room, and the text comes back in the composer of the room.
+  const roomsNow = useRef(state.rooms);
+  roomsNow.current = state.rooms;
+  const [heldSends] = useState(() =>
+    createHeldSends((roomId, outcome) => {
+      const name = roomsNow.current[roomId]?.name ?? "a room";
+      addLateNotice({
+        key: `send:${roomId}`,
+        text:
+          outcome.kind === "failed"
+            ? `The message in "${name}" was not sent: ${outcome.error} The text is back in the composer of the room.`
+            : `The message in "${name}" can be in the room or not: ${outcome.error}`,
+        roomId,
+      });
+    }),
+  );
   // The control that opened each page, for the focus after Back.
   const openers = useRef<Partial<Record<PhonePage, HTMLElement>>>({});
   const closed = useRef<PhonePage | null>(null);
@@ -1043,45 +1062,47 @@ function PhoneShell(props: {
   return (
     <SubPageContext.Provider value={subHost}>
       <LateFailureContext.Provider value={lateFailures}>
-        <div className={roomPage ? "app phone-app phone-app-room" : "app phone-app"}>
-          {/* The layers come before the pages (the rule of `useBackLayer`). */}
-          {pages.map((page) => (
-            <PageLayer key={page} onClose={() => closePage(page)} />
-          ))}
-          {notices}
-          {approvalsBar}
-          <PageSlot shown={top === null} slotRef={slotRef("list")}>
-            {renderList()}
-          </PageSlot>
-          {mainOpen && (
-            <PageSlot
-              shown={top === "main"}
-              guard={guards.main}
-              room={props.roomRenders && state.view === "room"}
-              page={state.view === "wizard" || state.view === "settings"}
-              slotRef={slotRef("main")}
-            >
-              {renderMainPage()}
+        <HeldSendsContext.Provider value={heldSends}>
+          <div className={roomPage ? "app phone-app phone-app-room" : "app phone-app"}>
+            {/* The layers come before the pages (the rule of `useBackLayer`). */}
+            {pages.map((page) => (
+              <PageLayer key={page} onClose={() => closePage(page)} />
+            ))}
+            {notices}
+            {approvalsBar}
+            <PageSlot shown={top === null} slotRef={slotRef("list")}>
+              {renderList()}
             </PageSlot>
-          )}
-          {subOpen && (
-            <PageSlot shown={top === "sub"} guard={guards.sub} page slotRef={slotRef("sub")}>
-              <div className="phone-page">
-                <PageBar title={sub?.title ?? ""} onBack={() => closePage("sub")} />
-                <main className="app-main phone-main phone-sub" ref={setSubBody} />
-              </div>
-            </PageSlot>
-          )}
-          {approvalsMounted && (
-            <PageSlot
-              shown={top === "approvals"}
-              guard={guards.approvals}
-              slotRef={slotRef("approvals")}
-            >
-              {renderApprovals()}
-            </PageSlot>
-          )}
-        </div>
+            {mainOpen && (
+              <PageSlot
+                shown={top === "main"}
+                guard={guards.main}
+                room={props.roomRenders && state.view === "room"}
+                page={state.view === "wizard" || state.view === "settings"}
+                slotRef={slotRef("main")}
+              >
+                {renderMainPage()}
+              </PageSlot>
+            )}
+            {subOpen && (
+              <PageSlot shown={top === "sub"} guard={guards.sub} page slotRef={slotRef("sub")}>
+                <div className="phone-page">
+                  <PageBar title={sub?.title ?? ""} onBack={() => closePage("sub")} />
+                  <main className="app-main phone-main phone-sub" ref={setSubBody} />
+                </div>
+              </PageSlot>
+            )}
+            {approvalsMounted && (
+              <PageSlot
+                shown={top === "approvals"}
+                guard={guards.approvals}
+                slotRef={slotRef("approvals")}
+              >
+                {renderApprovals()}
+              </PageSlot>
+            )}
+          </div>
+        </HeldSendsContext.Provider>
       </LateFailureContext.Provider>
     </SubPageContext.Provider>
   );

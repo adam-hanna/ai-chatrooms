@@ -154,13 +154,29 @@ const FOCUSABLE =
   'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])';
 
 /**
- * Sets `inert` on each child of the body but `host`, and returns the
+ * The attribute of a child of the body that a dialog leaves out of `inert`:
+ * the live region of the phone shell (issue #616), so that a notice that
+ * comes while a sheet is open is still read. The desktop has no such child.
+ */
+export const OUTSIDE_INERT = "data-outside-inert";
+
+/** The class of the host of each open dialog: a child of the body. */
+export const SHEET_HOST_CLASS = "room-actions-host";
+
+/**
+ * Sets `inert` on each child of the body but `host` and the children with
+ * `OUTSIDE_INERT`, and returns the
  * function that gives each one its earlier value back.
  */
 function makeOthersInert(host: HTMLElement): () => void {
   const changed: HTMLElement[] = [];
   for (const child of document.body.children) {
-    if (child !== host && child instanceof HTMLElement && !child.hasAttribute("inert")) {
+    if (
+      child !== host &&
+      child instanceof HTMLElement &&
+      !child.hasAttribute("inert") &&
+      !child.hasAttribute(OUTSIDE_INERT)
+    ) {
       child.setAttribute("inert", "");
       changed.push(child);
     }
@@ -195,7 +211,7 @@ export function Modal(props: ModalProps): JSX.Element {
   // The layout effect runs before the focus effect below, so the page is
   // inert before the dialog takes the focus.
   useLayoutEffect(() => {
-    host.className = "room-actions-host";
+    host.className = SHEET_HOST_CLASS;
     document.body.appendChild(host);
     const restore = makeOthersInert(host);
     return () => {
