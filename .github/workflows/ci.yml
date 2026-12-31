@@ -118,7 +118,10 @@ jobs:
     # attempt 2 passed). With the full 19 minutes of the system packages
     # step, the worst case is about 46 minutes, so the limit is 60.
     timeout-minutes: 60
-    env:
+    # The job phone uses this environment and the four apt steps below with
+    # YAML aliases (`*linux_env`, `*apt_key`, ...), so that both jobs install
+    # the same packages from the same cache.
+    env: &linux_env
       # The system packages that Tauri needs, and zsh for the differential
       # test of the shell splitter (tests/shell_line_shells.rs, #499).
       APT_PACKAGES: >-
@@ -141,21 +144,24 @@ jobs:
       # same lists, apt makes the same plan again, and each file of that plan
       # is in the cache. The image lists alone are not sufficient: with them,
       # apt made a plan that needed files that the cache did not have.
-      - name: Make the key of the apt cache
+      - &apt_key
+        name: Make the key of the apt cache
         id: apt-key
         run: |
           list=$(printf '%s' "$APT_PACKAGES" | sha256sum | cut -c1-16)
           echo "key=apt-cache-$ImageOS-$ImageVersion-$list" >> "$GITHUB_OUTPUT"
           echo "APT_CACHE=$HOME/apt-cache" >> "$GITHUB_ENV"
 
-      - name: Restore the apt cache
+      - &apt_restore
+        name: Restore the apt cache
         id: apt-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.APT_CACHE }}
           key: ${{ steps.apt-key.outputs.key }}
 
-      - name: Install the system packages that Tauri needs
+      - &apt_install
+        name: Install the system packages that Tauri needs
         id: apt
         # With a cache hit, apt uses the cached lists and .deb files and does
         # not connect to the mirror. This takes less than 1 minute. When that
@@ -211,7 +217,8 @@ jobs:
 
       # Save directly after the install, so that a failure in a later step
       # does not lose the cache.
-      - name: Save the apt cache
+      - &apt_save
+        name: Save the apt cache
         if: steps.apt-cache.outputs.cache-hit != 'true' && steps.apt.outputs.save == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -239,5 +246,108 @@ jobs:
 
       - name: Frontend build
         run: pnpm build
+      # The phone bundle with Vite (docs/design-phone.md, section 20.3), as
+      # `build` above. About 1 minute, in the job that ends first.
+      - name: Phone frontend build
+        run: pnpm build:phone
       - name: Rust build
         run: pnpm build:rust
+
+  # docs/design-phone.md, section 20.3: the phone crate `mobile/src-tauri` is
+  # not in the workspace of src-tauri, so `check:ci` does not build it. The job
+  # `phone` checks it on the Linux host (format, clippy and tests, each with
+  # and without the feature `mock-computer`), only when a change can reach it.
+  # The job `phone_changes` decides that from the changed files. A PR that
+  # changes no phone file thus takes the same time as before: `phone_changes`
+  # takes less than 1 minute, in parallel to the other jobs. The build for
+  # Android and iOS is in mobile.yml.
+  phone_changes:
+    name: Phone files changed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      phone: ${{ steps.filter.outputs.phone }}
+    steps:
+      # A PR: the merge commit and its two parents, so that `HEAD^1` is the
+      # tip of the base branch. A push: the pushed commit and its parent.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      # The paths of section 20.3 (mobile/, src-tauri/remote/, src/phone/ and
+      # the lock files), src-tauri/Cargo.toml (a phone test reads the version
+      # of the desktop app there), the toolchain, package.json (the scripts
+      # phone:*) and this file. A push to develop compares with the commit before the push.
+      # When git cannot read that commit (a new branch, a force push), the job
+      # phone runs.
+      - name: Find the changed files
+        id: filter
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = pull_request ]; then
+            changed=$(git diff --name-only HEAD^1 HEAD)
+          elif [ -n "$BEFORE" ] && git fetch --quiet --depth=1 origin "$BEFORE" 2> /dev/null; then
+            changed=$(git diff --name-only "$BEFORE" HEAD)
+          else
+            echo "No commit to compare with: the phone job runs"
+            echo "phone=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          pattern='^(mobile/|src-tauri/remote/|src/phone/|pnpm-lock\.yaml$|src-tauri/Cargo\.lock$|src-tauri/Cargo\.toml$|rust-toolchain\.toml$|package\.json$|\.github/workflows/ci\.yml$)'
+          if matches=$(grep -E "$pattern" <<< "$changed"); then
+            echo "Phone files changed:"
+            printf '%s\n' "$matches"
+            echo "phone=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No phone file changed: the phone job is skipped"
+            echo "phone=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  phone:
+    name: Phone crate (format, clippy, tests)
+    needs: phone_changes
+    if: needs.phone_changes.outputs.phone == 'true'
+    runs-on: ubuntu-24.04
+    # A step that hangs ends the job, not after the default of 6 hours.
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    # The packages of the Linux job: Tauri needs them on the host too.
+    env: *linux_env
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - *apt_key
+      - *apt_restore
+      - *apt_install
+      - *apt_save
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - name: Install the Rust toolchain of rust-toolchain.toml
+        run: rustup toolchain install && rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: mobile/src-tauri
+
+      # The scripts run only cargo, so the job needs no `pnpm install`.
+      - name: Format check of the phone crate
+        run: pnpm phone:fmt:check
+      - name: Clippy of the phone crate
+        run: pnpm phone:lint
+      - name: Tests of the phone crate
+        run: pnpm phone:test

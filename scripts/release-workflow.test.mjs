@@ -6,14 +6,16 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: the tests read the GitHub expressions (`${{ }}`) of the workflow as text.
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
 import { sourceArchiveName } from "./appimage-notices.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
+const sha256 = (text) => createHash("sha256").update(text).digest("hex");
 const workflow = readFileSync(join(root, ".github", "workflows", "release.yml"), "utf8").replace(
   /\r\n/g,
   "\n",
@@ -684,15 +686,15 @@ describe("the source archive of the AppImage (#619)", () => {
         'check linux-sources "$SOURCES_NAME" "$SOURCES_SHA256" "$source_archive"',
       );
     }
-    expect(stepOf("attest", "Attest the six files")).toContain(
+    expect(stepOf("attest", "Attest the files of the builds")).toContain(
       "            linux-sources/${{ needs.linux.outputs.sources_name }}",
     );
     const sums = stepOf("release", "Make SHA256SUMS");
-    expect(sums).toContain('"$SOURCES_SHA256" "$SOURCES_NAME" > SHA256SUMS');
-    expect(sums).toContain('linux-sources/"$SOURCES_NAME" .');
+    expect(sums).toContain('"$SOURCES_SHA256" "$SOURCES_NAME" \\\n');
+    expect(sums).toContain('linux-sources/"$SOURCES_NAME" \\\n');
     const draft = stepOf("release", "Make the draft release");
     expect(draft).toContain(
-      'assets=("$DMG_NAME" "$UPDATE_NAME" "$INSTALLER_NAME" "$DEB_NAME" "$APPIMAGE_NAME" "$SOURCES_NAME")',
+      'assets=("$DMG_NAME" "$UPDATE_NAME" "$INSTALLER_NAME" "$DEB_NAME" "$APPIMAGE_NAME" "$SOURCES_NAME" "$IPA_NAME")',
     );
     expect(draft).toContain(
       "\\`$SOURCES_NAME\\` holds the source of the GPL and LGPL libraries in the AppImage",
@@ -722,6 +724,8 @@ describe("the whole workflow", () => {
     const builds = [
       "needs.version.result == 'success' && needs.macos.result == 'success' &&",
       "needs.windows.result == 'success' && needs.linux.result == 'success' &&",
+      "needs.android.result == 'success' && needs.ios.result == 'success' &&",
+      "(needs.sign_apk.result == 'success' || needs.sign_apk.result == 'skipped') &&",
     ];
     const signed = [
       "(needs.sign.result == 'success' || needs.sign.result == 'skipped') &&",
@@ -749,7 +753,7 @@ describe("the whole workflow", () => {
   // Each kind of run, with the jobs after the builds that run in it. The
   // builds pass. A job with no status function in its condition (`sign`,
   // `sign_proof`) runs only when each job of its `needs` passed, as in GitHub.
-  const ORDER = ["sign", "sign_proof", "verify", "attest", "release"];
+  const ORDER = ["sign_apk", "sign_apk_proof", "sign", "sign_proof", "verify", "attest", "release"];
   // The output `sign` of the job `version`: the script of its step "Check the
   // updater configuration", run with a stand-in for the configuration check.
   const updaterStep = stepsOf(job("version")).find(
@@ -781,7 +785,14 @@ describe("the whole workflow", () => {
     const run = {
       ref,
       inputs: { draft_release: draft, signing_proof: proof },
-      result: { version: "success", macos: "success", windows: "success", linux: "success" },
+      result: {
+        version: "success",
+        macos: "success",
+        windows: "success",
+        linux: "success",
+        android: "success",
+        ios: "success",
+      },
       outputs: { version: { sign: versionSign({ ref, draft, proof, configured }) } },
     };
     for (const name of ORDER) {
@@ -813,9 +824,13 @@ describe("the whole workflow", () => {
     [
       "a tag with the updater configured",
       { ref: tag, draft: true, configured: true },
-      ["sign", "verify", "attest", "release"],
+      ["sign_apk", "sign", "verify", "attest", "release"],
     ],
-    ["a tag with no updater", { ref: "refs/tags/v0.1.1", draft: true }, ["attest", "release"]],
+    [
+      "a tag with no updater",
+      { ref: "refs/tags/v0.1.1", draft: true },
+      ["sign_apk", "attest", "release"],
+    ],
     ["a tag with draft off", { ref: tag, draft: false, configured: true }, ["attest"]],
     [
       "proof on with draft on (ignored)",
@@ -830,12 +845,12 @@ describe("the whole workflow", () => {
     [
       "a proof run from a branch",
       { ref: branch, draft: false, proof: true },
-      ["sign_proof", "verify"],
+      ["sign_apk_proof", "sign_proof", "verify"],
     ],
     [
       "a proof run from develop",
       { ref: develop, draft: false, proof: true },
-      ["sign_proof", "verify"],
+      ["sign_apk_proof", "sign_proof", "verify"],
     ],
   ])("the jobs of a run: %s", (_, run, expected) => {
     expect(simulate({ proof: false, ...run })).toEqual(expected);
@@ -843,11 +858,13 @@ describe("the whole workflow", () => {
 
   onBash("a failure of a signing job or of verify stops attest and release", () => {
     const signed = { ref: tag, draft: true, proof: false, configured: true };
-    expect(simulate({ ...signed, fail: ["sign"] })).toEqual([]);
-    expect(simulate({ ...signed, fail: ["verify"] })).toEqual(["sign"]);
+    expect(simulate({ ...signed, fail: ["sign"] })).toEqual(["sign_apk"]);
+    expect(simulate({ ...signed, fail: ["verify"] })).toEqual(["sign_apk", "sign"]);
+    expect(simulate({ ...signed, fail: ["sign_apk"] })).toEqual(["sign", "verify"]);
     const proof = { ref: branch, draft: false, proof: true };
-    expect(simulate({ ...proof, fail: ["sign_proof"] })).toEqual([]);
-    expect(simulate({ ...proof, fail: ["verify"] })).toEqual(["sign_proof"]);
+    expect(simulate({ ...proof, fail: ["sign_proof"] })).toEqual(["sign_apk_proof"]);
+    expect(simulate({ ...proof, fail: ["verify"] })).toEqual(["sign_apk_proof", "sign_proof"]);
+    expect(simulate({ ...proof, fail: ["sign_apk_proof"] })).toEqual(["sign_proof", "verify"]);
   });
 
   test("only the known lines read a secret, and nothing reads all secrets", () => {
@@ -856,14 +873,14 @@ describe("the whole workflow", () => {
     expect(withSecrets.length).toBeGreaterThan(0);
     for (const expression of withSecrets) {
       expect(expression).toMatch(
-        /^secrets\.(?:APPLE_(?:CERTIFICATE|CERTIFICATE_PASSWORD|SIGNING_IDENTITY|ID|PASSWORD|TEAM_ID)(?: != '')?|TAURI_SIGNING_PRIVATE_KEY(?:_PASSWORD)?)$/,
+        /^secrets\.(?:APPLE_(?:CERTIFICATE|CERTIFICATE_PASSWORD|SIGNING_IDENTITY|ID|PASSWORD|TEAM_ID)(?: != '')?|TAURI_SIGNING_PRIVATE_KEY(?:_PASSWORD)?|ANDROID_(?:KEYSTORE|KEYSTORE_PASSWORD|KEY_ALIAS|KEY_PASSWORD))$/,
       );
     }
     for (const [name, lines] of jobs) {
       for (const line of lines.filter((one) => /^\s+(?:- )?if:/.test(one))) {
         expect(line, name).not.toMatch(/\bsecrets\b/);
       }
-      if (name !== "macos" && name !== "sign") {
+      if (name !== "macos" && name !== "sign" && name !== "sign_apk") {
         expect(lines.join("\n"), name).not.toMatch(/\bsecrets\s*[.[)]|\(\s*secrets\b/);
       }
     }
@@ -886,7 +903,14 @@ describe("the whole workflow", () => {
       );
       expect(lines, name).toContain('if [ "$WINDOWS_VERSION" != "$VERSION" ]; then');
       expect(lines, name).toContain('if [ "$LINUX_VERSION" != "$VERSION" ]; then');
+      if (name === "attest" || name === "release") {
+        expect(lines, name).toContain('if [ "$ANDROID_VERSION" != "$VERSION" ]; then');
+        expect(lines, name).toContain('if [ "$IOS_VERSION" != "$VERSION" ]; then');
+      }
     }
+    const signApk = stepsOf(job("sign_apk")).find((one) => nameOf(one).startsWith("Check the "));
+    expect(signApk).toContain("          VERSION: ${{ needs.version.outputs.version }}");
+    expect(runScripts(signApk)[0]).toContain('if [ "$ANDROID_VERSION" != "$VERSION" ]; then');
     const release = job("release").join("\n");
     expect(release).not.toMatch(
       /^ {10}(?:TAG|VERSION): \$\{\{ needs\.macos\.outputs\.(?:tag|version) \}\}/m,
@@ -894,7 +918,15 @@ describe("the whole workflow", () => {
   });
 
   test("an error line of a job after the builds prints no value of another job", () => {
-    for (const name of ["sign", "sign_proof", "verify", "attest", "release"]) {
+    for (const name of [
+      "sign_apk",
+      "sign_apk_proof",
+      "sign",
+      "sign_proof",
+      "verify",
+      "attest",
+      "release",
+    ]) {
       for (const step of stepsOf(job(name))) {
         const fromJobs = [...step.matchAll(/^ {10}([A-Z0-9_]+): .*\bneeds\.(?!version\.)/gm)].map(
           (match) => match[1],
@@ -922,11 +954,752 @@ describe("the whole workflow", () => {
   });
 });
 
+// The phone app in the release (docs/design-phone.md, section 20; issue
+// #531): the build jobs get no secret and no token that can write, and only
+// the step "Sign the .apk" of `sign_apk` gets the Android key.
+describe("the phone app in the release", () => {
+  const mobile = readFileSync(join(root, ".github", "workflows", "mobile.yml"), "utf8").replace(
+    /\r\n/g,
+    "\n",
+  );
+  const mobileJobs = jobsOf(mobile);
+
+  test("the build jobs android and ios have only contents: read and no secret", () => {
+    for (const name of ["android", "ios"]) {
+      const lines = job(name);
+      expect(lines, name).toContain("    permissions:");
+      expect(lines, name).toContain("      contents: read");
+      expect(lines.join("\n"), name).not.toMatch(/secrets|environment:|id-token|write/);
+      expect(lines, name).toContain("    needs: version");
+    }
+  });
+
+  test("the release builds are the builds of mobile.yml, with no mock computer", () => {
+    const buildStep = (lines, prefix) => {
+      const step = stepsOf(lines).find((one) => nameOf(one).startsWith(prefix));
+      expect(step, prefix).toBeDefined();
+      return runScripts(step)[0];
+    };
+    const android = buildStep(job("android"), "Build the release .apk");
+    expect(android).toBe(buildStep(mobileJobs.get("android_release"), "Build the release .apk"));
+    expect(android).toContain('"$tauri" android build --apk --target aarch64 --ci');
+    const ios = buildStep(job("ios"), "Build the release .ipa");
+    expect(ios).toBe(buildStep(mobileJobs.get("ios_release"), "Build the release .ipa"));
+    expect(ios).toContain('"$tauri" ios build --target aarch64 --no-sign --ci');
+    for (const script of [android, ios]) {
+      expect(script).not.toMatch(/--debug|mock-computer|--features/);
+    }
+    expect(job("ios").join("\n")).toContain("run: pnpm phone:test");
+  });
+
+  test("the targets come from rustup target add, not from rust-toolchain.toml", () => {
+    const toolchain = readFileSync(join(root, "rust-toolchain.toml"), "utf8");
+    expect(toolchain).not.toMatch(/targets|android|ios/);
+    expect(job("android").join("\n")).toContain("rustup target add aarch64-linux-android");
+    expect(job("ios").join("\n")).toContain("rustup target add aarch64-apple-ios");
+  });
+
+  const signApk = job("sign_apk");
+  const signApkText = signApk.join("\n");
+
+  test("sign_apk: no permission, the environment release-signing, only for a draft from a tag v*", () => {
+    expect(signApk).toContain("    permissions: {}");
+    expect(signApk).toContain("    environment: release-signing");
+    expect(conditionOf(signApk)).toBe(
+      "inputs.draft_release && startsWith(github.ref, 'refs/tags/v')",
+    );
+    // It waits for the approval with the job sign: after each build job.
+    expect(signApk).toContain("    needs: [version, macos, windows, linux, android, ios]");
+  });
+
+  test("sign_apk: only the step Sign the .apk names a secret, and only the four Android secrets", () => {
+    const withAndroid = allSteps.filter(({ step }) => /secrets\.ANDROID_/.test(step));
+    expect(withAndroid.map(({ job: name, step }) => `${name}: ${nameOf(step)}`)).toEqual([
+      "sign_apk: Sign the .apk",
+    ]);
+    const secrets = signApkText.match(/secrets\.\w+/g) ?? [];
+    expect(secrets.sort()).toEqual([
+      "secrets.ANDROID_KEYSTORE",
+      "secrets.ANDROID_KEYSTORE_PASSWORD",
+      "secrets.ANDROID_KEY_ALIAS",
+      "secrets.ANDROID_KEY_PASSWORD",
+    ]);
+  });
+
+  test("sign_apk: no npm, no cargo, no build code, and a checkout of mobile/scripts only", () => {
+    for (const forbidden of [/setup-node/, /pnpm/, /\bnpm\b/, /\bnpx\b/, /\bcargo\b/, /rustup/]) {
+      expect(signApkText).not.toMatch(forbidden);
+    }
+    const checkout = stepsOf(signApk).find((step) => step.includes("actions/checkout@"));
+    expect(checkout).toContain("persist-credentials: false");
+    expect(checkout).toContain("sparse-checkout: /mobile/scripts/");
+    expect(checkout).toContain("sparse-checkout-cone-mode: false");
+    expect(signApkText).not.toMatch(/GITHUB_PATH|GITHUB_ENV/);
+    for (const line of signApk.filter((one) => /^\s+(?:- )?uses: /.test(one))) {
+      expect(line).toMatch(
+        /uses: actions\/(download-artifact|upload-artifact|checkout)@[0-9a-f]{40} # v\d+\.\d+\.\d+$/,
+      );
+    }
+  });
+
+  test("sign_apk: the key step moves the base64 key out of the environment before a program starts", () => {
+    const step = stepsOf(signApk).find((one) => nameOf(one) === "Sign the .apk");
+    const lines = runScripts(step)[0]
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line !== "" && !line.startsWith("#"));
+    // Before the move: only the shell options and the function fail (bash
+    // builtins, no program).
+    const move = lines.indexOf("keystore=${ANDROID_KEYSTORE:-}");
+    expect(lines.slice(0, move)).toEqual([
+      "set -euo pipefail",
+      "fail() {",
+      'echo "::error::$1"',
+      "exit 1",
+      "}",
+    ]);
+    expect(lines[move + 1]).toBe("unset ANDROID_KEYSTORE");
+    expect(lines.filter((line) => /ANDROID_KEYSTORE(?!_)/.test(line)).length).toBe(2);
+    expect(lines).not.toContain("export keystore");
+    const decode = lines.indexOf(
+      'printf \'%s\' "$keystore" | base64 --decode > "$folder/release.keystore"',
+    );
+    expect(decode).toBeGreaterThan(move);
+    expect(lines[decode + 1]).toBe("keystore=");
+    // The key store is only in a temporary folder that the step deletes.
+    expect(lines).toContain("folder=$(mktemp -d)");
+    expect(lines).toContain("trap 'rm -rf \"$folder\"' EXIT");
+    expect(lines).toContain("certificate=repo/mobile/scripts/android-cert.sha256");
+    expect(lines.join("\n")).toMatch(/::warning::[^"]*This release has no \.apk\./);
+    expect(runScripts(step)[0]).not.toMatch(/set -x|printenv|\benv\b|\$\{#/);
+  });
+
+  // The key step in bash, with a stand-in for sign-apk.sh that records its
+  // arguments and its environment. The cases: no key and no certificate file,
+  // only one of the two, and both.
+  test.runIf(process.platform !== "win32").each([
+    ["no key and no certificate file", { key: false, certificate: false }, "skip"],
+    ["the certificate file with no key", { key: false, certificate: true }, "fail"],
+    ["the key with no certificate file", { key: true, certificate: false }, "fail"],
+    ["the key and an empty certificate file", { key: true, certificate: "" }, "fail"],
+    ["the key and the certificate file", { key: true, certificate: true }, "sign"],
+  ])("sign_apk: the key step with %s", (_, { key, certificate }, expected) => {
+    const step = stepsOf(signApk).find((one) => nameOf(one) === "Sign the .apk");
+    const folder = mkdtempSync(join(tmpdir(), "sign-apk-step-"));
+    try {
+      const scripts = join(folder, "repo", "mobile", "scripts");
+      mkdirSync(scripts, { recursive: true });
+      mkdirSync(join(folder, "unsigned"));
+      writeFileSync(
+        join(folder, "unsigned", "AI-Chatrooms_0.2.0_android-arm64-unsigned.apk"),
+        "apk",
+      );
+      if (certificate !== false) {
+        writeFileSync(
+          join(scripts, "android-cert.sha256"),
+          certificate === true ? "AB:CD\n" : certificate,
+        );
+      }
+      // The stand-in: it records its environment and copies the file.
+      writeFileSync(
+        join(scripts, "sign-apk.sh"),
+        [
+          "#!/usr/bin/env bash",
+          "set -eu",
+          'env > "$RECORD.env"',
+          'printf \'%s\\n\' "$@" > "$RECORD.args"',
+          'cp "$ANDROID_KEYSTORE_FILE" "$RECORD.keystore"',
+          'cp "$1" "$2"',
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      const output = join(folder, "output");
+      writeFileSync(output, "");
+      const record = join(folder, "record");
+      const result = spawnSync("bash", ["-eo", "pipefail", "-c", runScripts(step)[0]], {
+        cwd: folder,
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          GITHUB_OUTPUT: output,
+          RECORD: record,
+          VERSION: "0.2.0",
+          ANDROID_KEYSTORE: key ? Buffer.from("the key store").toString("base64") : "",
+          ANDROID_KEYSTORE_PASSWORD: key ? "store password" : "",
+          ANDROID_KEY_ALIAS: key ? "alias" : "",
+          ANDROID_KEY_PASSWORD: key ? "key password" : "",
+        },
+      });
+      const outputs = readFileSync(output, "utf8");
+      if (expected === "skip") {
+        expect(result.status, result.stderr).toBe(0);
+        expect(outputs).toBe("signed=false\n");
+        expect(result.stdout).toContain("::warning::");
+      } else if (expected === "fail") {
+        expect(result.status).not.toBe(0);
+        expect(result.stdout).toContain("::error::");
+        expect(outputs).toBe("");
+      } else {
+        expect(result.status, result.stderr).toBe(0);
+        const name = "AI-Chatrooms_0.2.0_android-arm64.apk";
+        expect(readFileSync(join(folder, "signed", name), "utf8")).toBe("apk");
+        expect(outputs).toContain("signed=true\n");
+        expect(outputs).toContain(`name=${name}\n`);
+        expect(outputs).toContain(`sha256=${sha256("apk")}\n`);
+        expect(readFileSync(`${record}.keystore`, "utf8")).toBe("the key store");
+        expect(readFileSync(`${record}.args`, "utf8")).toBe(
+          `unsigned/AI-Chatrooms_0.2.0_android-arm64-unsigned.apk\nsigned/${name}\nAB:CD\n`,
+        );
+        // sign-apk.sh gets the passwords and the path of the key store, never
+        // the base64 key store.
+        const environment = readFileSync(`${record}.env`, "utf8");
+        expect(environment).not.toMatch(/^ANDROID_KEYSTORE=/m);
+        expect(environment).not.toContain(Buffer.from("the key store").toString("base64"));
+        expect(environment).toMatch(/^ANDROID_KEYSTORE_FILE=/m);
+        expect(environment).toMatch(/^ANDROID_KEY_PASSWORD=key password$/m);
+      }
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  });
+
+  test("the draft takes the .apk only from sign_apk, and says when it has none", () => {
+    const release = job("release").join("\n");
+    expect(release).toContain("name: release-android\n");
+    expect(release).not.toContain("release-android-unsigned");
+    expect(job("attest").join("\n")).not.toContain("release-android-unsigned");
+    expect(release).toContain(
+      "this release has no .apk, because the environment release-signing has no Android signing key",
+    );
+    expect(release).toContain(
+      "this draft has no .apk. Only a release from a tag v* signs the .apk.",
+    );
+  });
+});
+
+// The proof of `sign_apk` (docs/design-updater.md, section 10.2;
+// docs/design-phone.md, section 20.2): its steps with a throwaway key.
+describe("the job sign_apk_proof", () => {
+  const proof = job("sign_apk_proof");
+  const throwaway = stepsOf(proof).find((one) => nameOf(one) === "Make a throwaway Android key");
+
+  test("no environment, no secret, no permission, and never with a draft or from a tag", () => {
+    const text = proof.join("\n");
+    expect(text).not.toMatch(/environment:|secrets\./);
+    expect(proof).toContain("    permissions: {}");
+    expect(conditionOf(proof)).toBe(conditionOf(job("sign_proof")));
+    expect(proof).toContain("    needs: [version, android]");
+  });
+
+  test("has the steps of sign_apk, with a throwaway key in place of the secrets", () => {
+    const placeholder = (step) =>
+      step.replace(
+        /^( +ANDROID_(?:KEYSTORE|KEYSTORE_PASSWORD|KEY_ALIAS|KEY_PASSWORD): )\$\{\{ .* \}\}$/gm,
+        "$1<the key>",
+      );
+    const real = stepsOf(job("sign_apk")).map(placeholder);
+    const steps = stepsOf(proof);
+    expect(steps.map(nameOf)).toEqual([
+      "Download the unsigned .apk",
+      "Check the values and the file against the job that made them",
+      "Check out the signing script",
+      "Make a throwaway Android key",
+      "Sign the .apk",
+      "Upload the signed .apk",
+    ]);
+    expect(steps.filter((step) => step !== throwaway).map(placeholder)).toEqual(real);
+    const key = steps.find((step) => nameOf(step) === "Sign the .apk");
+    for (const [variable, output] of [
+      ["ANDROID_KEYSTORE", "keystore"],
+      ["ANDROID_KEYSTORE_PASSWORD", "password"],
+      ["ANDROID_KEY_ALIAS", "alias"],
+      ["ANDROID_KEY_PASSWORD", "password"],
+    ]) {
+      expect(key).toContain(`          ${variable}: \${{ steps.throwaway.outputs.${output} }}`);
+    }
+  });
+
+  test("the throwaway key stays in a temp folder that the step deletes, masked in the log", () => {
+    const [script] = runScripts(throwaway);
+    const lines = script
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line !== "" && !line.startsWith("#"));
+    expect(lines.slice(0, 3)).toEqual([
+      "set -euo pipefail",
+      "folder=$(mktemp -d)",
+      "trap 'rm -rf \"$folder\"' EXIT",
+    ]);
+    // Each write goes to the temp folder, to /dev/null, to GITHUB_OUTPUT or
+    // to the certificate file of the checkout folder.
+    const targets = [...script.matchAll(/(?<![0-9&<])>>? *("[^"]*"|\S+)/g)].map(
+      (match) => match[1],
+    );
+    expect([...new Set(targets)].sort()).toEqual([
+      '"$GITHUB_OUTPUT"',
+      '"$folder/throwaway.sha256"',
+      "/dev/null",
+    ]);
+    expect(lines.filter((line) => /\b(cp|mv|tee|install|ln|dd)\b/.test(line))).toEqual([
+      'cp "$folder/throwaway.sha256" repo/mobile/scripts/android-cert.sha256',
+    ]);
+    expect(script).not.toMatch(/\bgit\b|-storepass [^:]|-keypass /);
+    expect(script).toContain('-keystore "$folder/throwaway.p12"');
+    const mask = (value) => lines.indexOf(`echo "::add-mask::${value}"`);
+    expect(mask("$PROOF_PASSWORD")).toBeGreaterThan(-1);
+    expect(mask("$PROOF_PASSWORD")).toBeLessThan(lines.indexOf("export PROOF_PASSWORD"));
+    expect(mask("$keystore")).toBeGreaterThan(-1);
+    expect(mask("$keystore")).toBeLessThan(lines.indexOf('echo "keystore=$keystore"'));
+  });
+});
+
+// A check of a hash that a change removes must fail a test (review of PR
+// #612). Each step that compares downloaded files with the outputs of the job
+// that made them runs here in bash, in a temporary folder with invented
+// files. With the right hashes it passes; with one wrong hash it fails.
+describe.runIf(process.platform !== "win32")("each check of a hash fails on a wrong file", () => {
+  const version = "0.2.0";
+  const update = `AI-Chatrooms_${version}_aarch64.app.tar.gz`;
+  const installer = `AI-Chatrooms_${version}_x64-setup.exe`;
+  const appimage = `AI-Chatrooms_${version}_x86_64.AppImage`;
+  // The prefix of each variable pair (<prefix>_NAME, <prefix>_SHA256), and
+  // its folder and file.
+  const files = {
+    DMG: ["macos", `AI-Chatrooms_${version}_aarch64.dmg`],
+    UPDATE: ["macos", update],
+    INSTALLER: ["windows", installer],
+    DEB: ["linux", `AI-Chatrooms_${version}_amd64.deb`],
+    APPIMAGE: ["linux", appimage],
+    SOURCES: ["linux-sources", `AI-Chatrooms_${version}_AppImage-sources.tar`],
+    IPA: ["ios", `AI-Chatrooms_${version}_ios-unsigned.ipa`],
+    APK: ["sign_apk", `AI-Chatrooms_${version}_android-arm64.apk`],
+    MACOS_SIG: ["signatures", `${update}.sig`],
+    WINDOWS_SIG: ["signatures", `${installer}.sig`],
+    LINUX_SIG: ["signatures", `${appimage}.sig`],
+    LATEST: ["latest", "latest.json"],
+  };
+  const envNames = (step) => [...step.matchAll(/^ {10}([A-Z0-9_]+): /gm)].map((m) => m[1]);
+
+  /** Runs the script of a step with the right values, and `change` on top. */
+  function stand(step, change = {}, extra = () => {}) {
+    const folder = mkdtempSync(join(tmpdir(), "release-hash-"));
+    try {
+      for (const [folderName, file] of Object.values(files)) {
+        mkdirSync(join(folder, folderName), { recursive: true });
+        writeFileSync(join(folder, folderName, file), `the file ${file}`);
+      }
+      const env = { PATH: process.env.PATH };
+      for (const name of envNames(step)) {
+        const pair = /^(.*)_(NAME|SHA256)$/.exec(name);
+        if (pair !== null && files[pair[1]] !== undefined) {
+          const file = files[pair[1]][1];
+          env[name] = pair[2] === "NAME" ? file : sha256(`the file ${file}`);
+        } else if (name === "LATEST_SHA256") {
+          env[name] = sha256("the file latest.json");
+        } else if (name === "VERSION" || name.endsWith("_VERSION")) {
+          env[name] = version;
+        } else if (name.endsWith("_TAG")) {
+          env[name] = `v${version}`;
+        } else if (name === "APK_SIGNED" || name === "SIGNED") {
+          env[name] = "true";
+        } else {
+          throw new Error(`no value for ${name}`);
+        }
+      }
+      Object.assign(env, change);
+      extra(folder);
+      const result = spawnSync("bash", ["-eo", "pipefail", "-c", runScripts(step)[0]], {
+        cwd: folder,
+        encoding: "utf8",
+        env,
+      });
+      let sums = "";
+      try {
+        sums = readFileSync(join(folder, "SHA256SUMS"), "utf8");
+      } catch {}
+      return { ...result, sums };
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  }
+
+  const checkSteps = [
+    ["sign", "Check the values and the files against the jobs that made them"],
+    ["sign_proof", "Check the values and the files against the jobs that made them"],
+    ["verify", "Check the files against the jobs that made them"],
+    ["attest", "Check the files against the jobs that made them"],
+    ["release", "Check the files against the jobs that made them"],
+  ];
+  const stepOf = (name, title) => {
+    const step = stepsOf(job(name)).find((one) => nameOf(one) === title);
+    expect(step, `${name}: ${title}`).toBeDefined();
+    return step;
+  };
+  // The files that each step must check. A change that removes the variable
+  // and its check together fails here.
+  const checked = {
+    sign: ["APPIMAGE", "DEB", "DMG", "INSTALLER", "UPDATE"],
+    sign_proof: ["APPIMAGE", "DEB", "DMG", "INSTALLER", "UPDATE"],
+    verify: ["APPIMAGE", "INSTALLER", "LINUX_SIG", "MACOS_SIG", "UPDATE", "WINDOWS_SIG"],
+    attest: Object.keys(files).sort(),
+    release: Object.keys(files).sort(),
+  };
+
+  test.each(checkSteps)("%s: the step checks the hash of each file", (name, title) => {
+    const step = stepOf(name, title);
+    const hashes = envNames(step)
+      .filter((variable) => variable.endsWith("_SHA256"))
+      .map((variable) => variable.replace(/_SHA256$/, ""))
+      .sort();
+    expect(hashes).toEqual(checked[name]);
+    const right = stand(step);
+    expect(right.status, right.stdout + right.stderr).toBe(0);
+    for (const prefix of hashes) {
+      const wrong = stand(step, { [`${prefix}_SHA256`]: sha256("another file") });
+      expect(wrong.status, `${name}: a wrong ${prefix}_SHA256 passed`).not.toBe(0);
+      expect(wrong.stdout, name).toContain("::error::");
+    }
+  });
+
+  test("attest and release: with no signed .apk, a folder sign_apk fails, and no folder passes", () => {
+    for (const name of ["attest", "release"]) {
+      const step = stepOf(name, "Check the files against the jobs that made them");
+      expect(stand(step, { APK_SIGNED: "false" }).status, name).not.toBe(0);
+      const none = stand(step, { APK_SIGNED: "false" }, (folder) =>
+        rmSync(join(folder, "sign_apk"), { recursive: true }),
+      );
+      expect(none.status, name + none.stdout).toBe(0);
+    }
+  });
+
+  test("sign_apk and sign_apk_proof: the check of the unsigned .apk", () => {
+    for (const name of ["sign_apk", "sign_apk_proof"]) {
+      const step = stepOf(name, "Check the values and the file against the job that made them");
+      const file = `AI-Chatrooms_${version}_android-arm64-unsigned.apk`;
+      const run = (hash) => {
+        const folder = mkdtempSync(join(tmpdir(), "release-hash-"));
+        try {
+          mkdirSync(join(folder, "unsigned"));
+          writeFileSync(join(folder, "unsigned", file), "the unsigned file");
+          return spawnSync("bash", ["-eo", "pipefail", "-c", runScripts(step)[0]], {
+            cwd: folder,
+            encoding: "utf8",
+            env: {
+              PATH: process.env.PATH,
+              VERSION: version,
+              ANDROID_VERSION: version,
+              APK_NAME: file,
+              APK_SHA256: hash,
+            },
+          });
+        } finally {
+          rmSync(folder, { recursive: true, force: true });
+        }
+      };
+      const right = run(sha256("the unsigned file"));
+      expect(right.status, name + right.stdout).toBe(0);
+      const wrong = run(sha256("another file"));
+      expect(wrong.status, `${name}: a wrong SHA-256 passed`).not.toBe(0);
+      expect(wrong.stdout).toContain("::error::");
+    }
+  });
+
+  test("release: SHA256SUMS has each file, and sha256sum -c checks the copies", () => {
+    const step = stepOf("release", "Make SHA256SUMS");
+    const lines = (sums) => sums.trim().split("\n").sort();
+    const line = (prefix) =>
+      prefix === "LATEST"
+        ? `${sha256("the file latest.json")}  latest.json`
+        : `${sha256(`the file ${files[prefix][1]}`)}  ${files[prefix][1]}`;
+    const all = stand(step);
+    expect(all.status, all.stdout + all.stderr).toBe(0);
+    expect(lines(all.sums)).toEqual(Object.keys(files).map(line).sort());
+    const builds = stand(step, { APK_SIGNED: "false", SIGNED: "false" });
+    expect(builds.status, builds.stderr).toBe(0);
+    expect(lines(builds.sums)).toEqual(
+      ["DMG", "UPDATE", "INSTALLER", "DEB", "APPIMAGE", "SOURCES", "IPA"].map(line).sort(),
+    );
+    for (const prefix of ["IPA", "APK", "APPIMAGE", "SOURCES"]) {
+      const wrong = stand(step, { [`${prefix}_SHA256`]: sha256("another file") });
+      expect(wrong.status, `a wrong ${prefix}_SHA256 passed sha256sum -c`).not.toBe(0);
+    }
+  });
+
+  test("attest: the attestation has each file of the release", () => {
+    const subjects = (title) =>
+      stepOf("attest", title)
+        .split("\n")
+        .filter((one) => /^ {12}\S/.test(one))
+        .map((one) => one.trim());
+    expect(subjects("Attest the files of the builds")).toEqual([
+      "macos/${{ needs.macos.outputs.dmg_name }}",
+      "macos/${{ needs.macos.outputs.update_name }}",
+      "windows/${{ needs.windows.outputs.installer_name }}",
+      "linux/${{ needs.linux.outputs.deb_name }}",
+      "linux/${{ needs.linux.outputs.appimage_name }}",
+      "linux-sources/${{ needs.linux.outputs.sources_name }}",
+      "ios/${{ needs.ios.outputs.ipa_name }}",
+    ]);
+    expect(subjects("Attest the signed .apk")).toEqual([
+      "sign_apk/${{ needs.sign_apk.outputs.apk_name }}",
+    ]);
+    expect(stepOf("attest", "Attest the signed .apk")).toContain(
+      "        if: needs.sign_apk.outputs.signed == 'true'",
+    );
+  });
+
+  test("version: the job checks the version of the phone app with --fetch", () => {
+    const step = stepOf("version", "Check the version of the phone app and the phone snapshot");
+    expect(runScripts(step)).toEqual(["node scripts/release-version.mjs --fetch"]);
+    expect(step).not.toMatch(/^ {8}(?:if|continue-on-error):/m);
+  });
+});
+
+// ci.yml (docs/design-phone.md, section 20.3): the phone crate in a job of its
+// own, only when a phone file changed, and the phone bundle in the Linux job.
+describe("the phone in ci.yml", () => {
+  const ci = readFileSync(join(root, ".github", "workflows", "ci.yml"), "utf8").replace(
+    /\r\n/g,
+    "\n",
+  );
+  const ciJobs = jobsOf(ci);
+
+  test("the Linux job builds the phone UI after the frontend build", () => {
+    const steps = stepsOf(ciJobs.get("linux"));
+    const build = steps.findIndex(
+      (step) => step.includes("run: pnpm build\n") || step.endsWith("run: pnpm build"),
+    );
+    const phone = steps.findIndex((step) => step.includes("run: pnpm build:phone"));
+    expect(build).toBeGreaterThan(-1);
+    expect(phone).toBe(build + 1);
+    for (const name of ["macos", "windows"]) {
+      expect(ciJobs.get(name).join("\n"), name).not.toContain("build:phone");
+    }
+  });
+
+  test("the job phone runs only after phone_changes says so, with the phone scripts", () => {
+    const phone = ciJobs.get("phone");
+    expect(phone).toContain("    needs: phone_changes");
+    expect(phone).toContain("    if: needs.phone_changes.outputs.phone == 'true'");
+    const text = phone.join("\n");
+    for (const script of ["pnpm phone:fmt:check", "pnpm phone:lint", "pnpm phone:test"]) {
+      expect(text).toContain(`run: ${script}`);
+    }
+    expect(text).toContain("workspaces: mobile/src-tauri");
+    expect(ciJobs.get("phone_changes")).toContain("    timeout-minutes: 5");
+  });
+
+  // The pattern of the step "Find the changed files", run with grep -E.
+  const filter = stepsOf(ciJobs.get("phone_changes")).find(
+    (step) => nameOf(step) === "Find the changed files",
+  );
+  const pattern = /^\s*pattern='([^']*)'$/m.exec(runScripts(filter)[0])?.[1];
+  const matches = (path) =>
+    spawnSync("grep", ["-qE", pattern], { input: `${path}\n`, encoding: "utf8" }).status === 0;
+
+  test.runIf(process.platform !== "win32").each([
+    ["mobile/src-tauri/src/lib.rs", true],
+    ["mobile/scripts/sign-apk.sh", true],
+    ["mobile/src-tauri/Cargo.lock", true],
+    ["src-tauri/remote/src/wire.rs", true],
+    ["src/phone/boot.tsx", true],
+    ["pnpm-lock.yaml", true],
+    ["src-tauri/Cargo.lock", true],
+    ["src-tauri/Cargo.toml", true],
+    ["rust-toolchain.toml", true],
+    ["package.json", true],
+    [".github/workflows/ci.yml", true],
+    ["src/App.tsx", false],
+    ["src-tauri/src/lib.rs", false],
+    ["src-tauri/remoteX/a.rs", false],
+    ["src-tauri/Cargo.toml.orig", false],
+    ["src-tauri/remote/Cargo.toml", true],
+    ["docs/design-phone.md", false],
+    ["site/package.json", false],
+    [".github/workflows/release.yml", false],
+  ])("the filter of phone files: %s is %s", (path, expected) => {
+    expect(pattern).toBeDefined();
+    expect(matches(path)).toBe(expected);
+  });
+
+  // The whole step script in a temporary git repository: a PR (a merge
+  // commit whose first parent is the base), and a push with no commit to
+  // compare with.
+  test.runIf(process.platform !== "win32")(
+    "the step finds the changed files of a PR and runs the job when it cannot compare",
+    () => {
+      const script = runScripts(filter)[0];
+      expect(script).toContain("changed=$(git diff --name-only HEAD^1 HEAD)");
+      expect(ciJobs.get("phone_changes").join("\n")).toContain("fetch-depth: 2");
+      const folder = mkdtempSync(join(tmpdir(), "phone-changes-"));
+      try {
+        const git = (...args) => {
+          const result = spawnSync("git", args, { cwd: folder, encoding: "utf8" });
+          expect(result.status, result.stderr).toBe(0);
+          return result.stdout.trim();
+        };
+        git("init", "-q", "-b", "base");
+        git("config", "user.email", "test@example.invalid");
+        git("config", "user.name", "test");
+        git("config", "commit.gpgsign", "false");
+        const write = (file, text) => {
+          mkdirSync(dirname(join(folder, file)), { recursive: true });
+          writeFileSync(join(folder, file), text);
+        };
+        write("README.md", "a\n");
+        git("add", "-A");
+        git("commit", "-q", "-m", "base");
+        const run = (event, before = "") => {
+          const output = join(folder, "..", `${basename(folder)}-output`);
+          writeFileSync(output, "");
+          const result = spawnSync("bash", ["-c", script], {
+            cwd: folder,
+            encoding: "utf8",
+            env: { ...process.env, EVENT: event, BEFORE: before, GITHUB_OUTPUT: output },
+          });
+          expect(result.status, result.stderr).toBe(0);
+          const text = readFileSync(output, "utf8");
+          rmSync(output, { force: true });
+          return text;
+        };
+        const pr = (file) => {
+          git("checkout", "-q", "-B", "topic", "base");
+          write(file, `${file}\n`);
+          git("add", "-A");
+          git("commit", "-q", "-m", file);
+          git("checkout", "-q", "base");
+          git("checkout", "-q", "-B", "merge", "base");
+          git("merge", "-q", "--no-ff", "-m", "merge", "topic");
+          return run("pull_request");
+        };
+        expect(pr("mobile/src-tauri/src/x.rs")).toBe("phone=true\n");
+        expect(pr("src/App.tsx")).toBe("phone=false\n");
+        expect(pr("src-tauri/Cargo.toml")).toBe("phone=true\n");
+        expect(run("push", "")).toBe("phone=true\n");
+      } finally {
+        rmSync(folder, { recursive: true, force: true });
+      }
+    },
+  );
+});
+
+// mobile.yml (docs/design-phone.md, sections 20.3 and 21.3).
+describe("mobile.yml", () => {
+  const mobile = readFileSync(join(root, ".github", "workflows", "mobile.yml"), "utf8").replace(
+    /\r\n/g,
+    "\n",
+  );
+  const mobileJobs = jobsOf(mobile);
+
+  test("the triggers: tags v*, by hand, each week; no pull_request_target", () => {
+    expect(mobile).toContain('  push:\n    tags: ["v*"]\n');
+    expect(mobile).toContain("  workflow_dispatch:\n");
+    expect(mobile).toMatch(/ {2}schedule:\n(?: {4}#.*\n)* {4}- cron: "\d+ \d+ \* \* \d"\n/);
+    expect(mobile).not.toContain("pull_request_target");
+  });
+
+  test("the pull_request trigger: only PRs into main, with the phone paths", () => {
+    const block = /\n {2}pull_request:\n((?: {4}.*\n)+)/.exec(mobile);
+    expect(block).not.toBeNull();
+    expect(block[1]).toContain("    branches: [main]\n");
+    for (const path of [
+      ".github/workflows/mobile.yml",
+      "mobile/**",
+      "src-tauri/remote/**",
+      "src/**",
+      "vite.config.ts",
+      "pnpm-lock.yaml",
+      "rust-toolchain.toml",
+    ]) {
+      expect(block[1]).toContain(`      - ${path}\n`);
+    }
+    expect(mobile).not.toContain("TEMPORARY");
+  });
+
+  test("only contents: read, and no secret", () => {
+    expect(mobile).toContain("permissions:\n  contents: read\n");
+    expect(mobile).not.toMatch(/secrets|id-token|: write/);
+    for (const [name, lines] of mobileJobs) {
+      expect(lines, name).toContain("      contents: read");
+    }
+  });
+
+  test("each action is pinned by its commit hash, and each artifact is kept 7 days", () => {
+    const uses = mobile.split("\n").filter((line) => /^\s+(?:- )?uses: /.test(line));
+    expect(uses.length).toBeGreaterThan(0);
+    for (const line of uses) {
+      expect(line).toMatch(/uses: [\w.-]+\/[\w.-]+@[0-9a-f]{40} # v\d+(\.\d+)*$/);
+    }
+    const uploads = mobile.split("\n").filter((line) => line.includes("upload-artifact@"));
+    expect(uploads.length).toBeGreaterThan(0);
+    expect(mobile.match(/retention-days: 7\n/g)).toHaveLength(uploads.length);
+  });
+
+  test("no run script has ${{ }}: each value goes through env", () => {
+    for (const script of runScripts(mobile)) {
+      expect(script).not.toContain("${{");
+    }
+  });
+
+  test("the debug builds have the mock computer, the release builds do not", () => {
+    const text = (name) => mobileJobs.get(name).join("\n");
+    expect(text("android")).toContain("--debug --features mock-computer");
+    expect(text("ios")).toContain("--debug --features mock-computer");
+    expect(text("android_release")).not.toContain("mock-computer");
+    expect(text("ios_release")).not.toContain("mock-computer");
+    expect(text("android")).toContain("mobile/scripts/launch-android.sh");
+    expect(text("ios")).toContain("mobile/scripts/launch-ios.sh");
+    expect(text("android_release")).toContain("mobile/scripts/sign-apk-test.sh");
+    expect(text("ios_release")).toContain("mobile/scripts/check-ipa.sh");
+  });
+
+  test("each release build checks the version of the app", () => {
+    expect(job("android").join("\n")).toContain(
+      'mobile/scripts/check-apk.sh "$unsigned" "$VERSION"',
+    );
+    expect(job("ios").join("\n")).toMatch(
+      /mobile\/scripts\/check-ipa\.sh mobile\/src-tauri\/gen\/apple\/build "release-files\/\$name" "\$VERSION"\n/,
+    );
+    expect(mobileJobs.get("android_release").join("\n")).toContain("mobile/scripts/check-apk.sh");
+    expect(mobileJobs.get("ios_release").join("\n")).toContain(
+      'mobile/scripts/check-ipa.sh mobile/src-tauri/gen/apple/build "" "$version"',
+    );
+  });
+
+  test("each iOS build makes its Xcode project with ios-init.sh (libresolv)", () => {
+    for (const text of [mobileJobs.get("ios"), mobileJobs.get("ios_release"), job("ios")]) {
+      const all = text.join("\n");
+      expect(all).toContain('scripts/ios-init.sh "$tauri"\n');
+      expect(all).not.toContain("ios init");
+    }
+    const script = readFileSync(join(root, "mobile", "scripts", "ios-init.sh"), "utf8");
+    expect(script).toContain('"$tauri" ios init --ci');
+    expect(script).toContain("- sdk: libresolv.tbd");
+    expect(script).toContain("xcodegen generate --spec project.yml");
+  });
+
+  test("each mobile job adds its targets with rustup target add", () => {
+    const targets = {
+      android: "x86_64-linux-android",
+      ios: "aarch64-apple-ios-sim",
+      android_release: "aarch64-linux-android",
+      ios_release: "aarch64-apple-ios",
+    };
+    for (const [name, target] of Object.entries(targets)) {
+      expect(mobileJobs.get(name).join("\n"), name).toContain(`rustup target add ${target}\n`);
+    }
+  });
+});
+
 // A syntax check of each script with `bash -n`. Not on Windows: the `bash` of
 // the path there can be the stub of WSL.
 describe.runIf(process.platform !== "win32")("the scripts", () => {
   test("each run script is valid bash", () => {
-    const scripts = runScripts(workflow);
+    const others = ["ci.yml", "mobile.yml"].map((name) =>
+      readFileSync(join(root, ".github", "workflows", name), "utf8").replace(/\r\n/g, "\n"),
+    );
+    const scripts = [workflow, ...others].flatMap(runScripts);
     expect(scripts.length).toBeGreaterThan(20);
     for (const script of scripts) {
       const result = spawnSync("bash", ["-n"], { input: script, encoding: "utf8" });
