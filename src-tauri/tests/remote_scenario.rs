@@ -83,9 +83,17 @@ const REVIEW: &str = "b, please review the change.";
 const SECOND: &str = "A second note from the phone.";
 const THIRD: &str = "A third note from the phone.";
 const REVIEWED: &str = "The change looks right.";
-/// The longest wait for a lost connection: the idle limit of QUIC
-/// (`wire::IDLE_END`, 20 s) and a margin for a busy machine.
-const LOST: Duration = Duration::from_secs(45);
+/// The longest wait for the client to see a lost connection: the idle
+/// limit of QUIC (`wire::IDLE_END`, 20 s), plus up to one keep-alive
+/// (`wire::KEEP_ALIVE`, 5 s; the idle timer starts again at the first
+/// keep-alive after the last packet that came), plus 35 s for a slow CI
+/// runner. The loss comes 20 to 25 s after the cut.
+const LOST: Duration = Duration::from_secs(60);
+/// The longest wait for the client to come back after the cut is mended.
+/// At worst a dial through the closed cut runs to its end
+/// (`wire::DIAL_WITH_LOOKUP`, 20 s), then the client waits
+/// (`retry_wait(1)`, 2 s) and dials again; plus 38 s for a slow CI runner.
+const BACK: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------------------
 // The hook of the bridge
@@ -1115,7 +1123,7 @@ async fn remote_scenario_the_whole_path_of_a_phone() {
 
     // Step 7: the connection of the first phone is lost in a change, while
     // remote access stays on (design 6.4). No packet passes the cut, so the
-    // connection ends at its idle limit with no close. The client tries
+    // connection ends at its idle limit with no close, 20 to 25 s later. The client tries
     // again by itself, with no poke, and the same life of the endpoint
     // serves the change again: it gets its kept answer from the ledger and
     // runs once.
@@ -1124,15 +1132,18 @@ async fn remote_scenario_the_whole_path_of_a_phone() {
     scene.gate.held().await;
     let ran = scene.gate.bodies("post_message");
     cut.cut();
+    // The first state that is not connected: `Retrying` lasts only the
+    // first wait of 1 s, so a test that comes late sees `Connecting`. Both
+    // show that the client saw the loss.
     a.until_state_within(LOST, "the client sees the lost connection", |state| {
-        matches!(state, LinkState::Retrying { .. })
+        !connected(state)
     })
     .await;
     // The body ends while the phone is away: its answer goes only into the
     // ledger.
     scene.gate.release();
     cut.mend();
-    a.until_state_within(LOST, "the client comes back by itself", connected)
+    a.until_state_within(BACK, "the client comes back by itself", connected)
         .await;
     assert!(!a.welcome().await, "the same boot");
     let answer = guard("the answer of the change", second).await.unwrap();
@@ -1341,12 +1352,43 @@ async fn remote_scenario_the_whole_path_of_a_phone() {
         )
     })
     .await;
-    let state = a.try_after_poke("the try of a removed phone ends").await;
+    // A new try of the removed phone reaches the key check and is refused.
+    // The proof that it reached the key check: the loop of the computer
+    // accepts one more connection (with no relay, a removed phone is a
+    // stranger until the key check).
+    //
+    // A try can also fail before the loop accepts it. The endpoint of the
+    // phone learned the real address of the computer in earlier
+    // connections, so `iroh` also sends Initials there, not only through
+    // the cut. The computer answers each unvalidated Initial with a Retry,
+    // and its token holds the address that it went to. When the Initial
+    // with the token then comes by the other route, `noq` refuses the token
+    // (`INVALID_TOKEN`) before the loop sees it, and the connect fails in a
+    // few ms. Such a try proves nothing about the key check, so the phone
+    // tries again, at most 5 times.
+    let mut refused = None;
+    for _ in 0..5 {
+        let accepted = scene.service.gate_counts().unwrap().accepted;
+        let state = a.try_after_poke("the try of a removed phone ends").await;
+        assert!(!connected(&state), "a removed phone connected: {state:?}");
+        if scene.service.gate_counts().unwrap().accepted > accepted {
+            refused = Some(state);
+            break;
+        }
+    }
+    let state = refused.expect("no try of the removed phone reached the key check");
+    // The computer closes with `NotPaired` right after its side of the
+    // handshake. When that close comes before the connect of the client
+    // ends, the client reads a failed connect: "no answer" (review of PR
+    // #621, P1-A). Both ends are a refusal.
     assert!(
         matches!(
             state,
             LinkState::Stopped {
                 reason: Reason::NotPaired
+            } | LinkState::Retrying {
+                reason: Reason::Unreachable,
+                ..
             }
         ),
         "{state:?}"

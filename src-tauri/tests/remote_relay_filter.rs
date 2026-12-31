@@ -51,7 +51,7 @@ use aichatrooms_remote::view::{PairingStep, RemoteAccessChange, RemoteState};
 use aichatrooms_remote::wire::{CloseCode, REMOTE_ALPN};
 use futures::{SinkExt as _, StreamExt as _};
 use iroh::dns::DnsResolver;
-use iroh::endpoint::{Builder, presets};
+use iroh::endpoint::{Builder, ConnectError, ConnectingError, ConnectionError, presets};
 use iroh::tls::CaTlsConfig;
 use iroh::{
     Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
@@ -254,17 +254,44 @@ async fn no_answer(endpoint: &Endpoint, addr: EndpointAddr, alpn: &[u8]) {
 /// The handshake of `device` with the computer completes (the control: the
 /// packets went through), and then the computer closes the connection. The
 /// close code.
+///
+/// The computer closes right after its side of the handshake. On 127.0.0.1
+/// that close can come before the connect of the device ends; the connect
+/// then fails with the close code of the computer (review of PR #621,
+/// P1-A). Both are the same refusal.
 async fn handshake_then_close(device: &Endpoint, addr: EndpointAddr, alpn: &[u8]) -> u64 {
-    let connection = tokio::time::timeout(WAIT, device.connect(addr, alpn))
+    let connection = match tokio::time::timeout(WAIT, device.connect(addr, alpn))
         .await
-        .expect("no handshake through the liar in time")
-        .expect("the handshake through the liar failed");
+        .expect("no handshake in time")
+    {
+        Ok(connection) => connection,
+        Err(error) => {
+            return close_code_of_connect(&error)
+                .unwrap_or_else(|| panic!("the handshake failed with no close: {error}"));
+        }
+    };
     match tokio::time::timeout(WAIT, connection.closed())
         .await
         .expect("the computer did not close the connection")
     {
         iroh::endpoint::ConnectionError::ApplicationClosed(close) => close.error_code.into_inner(),
         other => panic!("not a close of the computer: {other:?}"),
+    }
+}
+
+/// The close code of the computer in a failed connect, if it has one.
+fn close_code_of_connect(error: &ConnectError) -> Option<u64> {
+    let source = match error {
+        ConnectError::Connection { source, .. }
+        | ConnectError::Connecting {
+            source: ConnectingError::ConnectionError { source, .. },
+            ..
+        } => source,
+        _ => return None,
+    };
+    match source {
+        ConnectionError::ApplicationClosed(close) => Some(close.error_code.into_inner()),
+        _ => None,
     }
 }
 
@@ -525,13 +552,20 @@ async fn four_paired_phones_with_no_relay_leave_the_slots_of_strangers_free() {
 }
 
 /// One session of a paired phone: it gets the Welcome, then it closes, and
-/// the computer ends the session.
+/// the computer ends the session and frees each slot of the key.
+///
+/// The wait for the slots matters: a key has 2 slots (section 8.5), and a
+/// slot can end a little after the session. A dial by the relay of an
+/// endpoint that knows the direct address can also start a second
+/// handshake by the other route, which holds a slot until it ends. A new
+/// session with no free slot gets `NO_FREE_SLOT`, and this test is about
+/// the tries, not the slots.
 async fn one_session(rig: &Rig, phone: &Endpoint, addr: EndpointAddr, what: &str) {
     let link = test_phone::connect(phone, addr, APP, WAIT)
         .await
         .unwrap_or_else(|error| panic!("{what}: {error}"));
     link.connection.close(0u32.into(), b"");
-    wait_until(|| rig.service.live_sessions() == 0).await;
+    wait_until(|| rig.service.live_sessions() == 0 && rig.counts().key_slots.is_empty()).await;
 }
 
 #[tokio::test]
