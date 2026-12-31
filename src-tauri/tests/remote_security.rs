@@ -33,8 +33,12 @@
 //!   the phone and no other data of it
 //!   (`each_change_of_a_phone_has_an_info_line_with_its_short_key`).
 //! - Section 7.2: each phone key has its share of the request IDs of the
-//!   boot. A phone that used its share does not stop another phone, and an
-//!   ID never works twice (`a_phone_that_used_its_request_ids_does_not_stop_another`).
+//!   boot, for the confirmed calls and the control frames. A phone that used
+//!   its share does not stop another phone, and an ID never works twice
+//!   (`a_phone_that_used_its_request_ids_does_not_stop_another`). A full
+//!   share and the full limit of all phones each have one warning in a
+//!   boot, with the short key and the cause
+//!   (`a_used_up_share_has_one_warning_with_its_cause`).
 //! - Section 9.7: a change of the list writes the counter entry of the key
 //!   store and never the device key
 //!   (`a_change_of_the_list_never_writes_the_device_key`).
@@ -485,19 +489,104 @@ async fn a_phone_that_used_its_request_ids_does_not_stop_another() {
     // still works.
     let close = json!({ "roomId": room.as_str(), "action": "close" });
     let args = json!({ "roomId": room.as_str() });
-    let first_raw = rig.raw(&first).await;
+    let mut first_raw = rig.raw(&first).await;
     done(first_raw.call(&call_of("set_room_state", close)).await);
     let mut risky = call_of("delete_room", args.clone());
     let id = risky.request_id.clone().unwrap();
     risky.confirmation = Some(Confirmation::for_call(&id, "delete_room", &args));
     let (_, message) = failed(first_raw.call(&risky).await);
     assert_eq!(message, bridge::USED_REQUEST_ID);
-    first_raw.close().await;
-    let second_raw = rig.raw(&second).await;
+    let mut second_raw = rig.raw(&second).await;
     let mut risky = call_of("delete_room", args.clone());
     let id = risky.request_id.clone().unwrap();
     risky.confirmation = Some(Confirmation::for_call(&id, "delete_room", &args));
     done(second_raw.call(&risky).await);
+    // The control frames use the same share. The confirmed frames of the
+    // first phone change nothing; its `Unpair` after them, on the same
+    // stream, shows that the frames before it were read.
+    let third = rig.add_phone("Watch").await;
+    let remove_third = || {
+        let id = wire::new_request_id().unwrap();
+        FromPhone::RemovePhone {
+            phone: short(&third),
+            confirmation: Confirmation::for_remove_phone(&id, &short(&third)),
+        }
+    };
+    first_raw.control(&remove_third()).await;
+    let id = wire::new_request_id().unwrap();
+    first_raw
+        .control(&FromPhone::TurnOff {
+            confirmation: Confirmation::for_turn_off(&id),
+        })
+        .await;
+    first_raw.control(&FromPhone::Unpair).await;
+    assert_eq!(close_code(first_raw.connection()).await, not_paired());
+    first_raw.close().await;
+    assert_eq!(rig.service.state(), RemoteState::On);
+    let keys = |rig: &Rig| -> Vec<String> {
+        rig.service
+            .view()
+            .phones
+            .iter()
+            .map(|phone| phone.key.clone())
+            .collect()
+    };
+    assert_eq!(keys(&rig), vec![short(&second), short(&third)]);
+    // The same frame of the second phone removes the third phone.
+    second_raw.control(&remove_third()).await;
+    until("the second phone removes the third", || {
+        keys(&rig) == vec![short(&second)]
+    })
+    .await;
+    assert_eq!(rig.service.state(), RemoteState::On);
     second_raw.close().await;
     rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_used_up_share_has_one_warning_with_its_cause() {
+    let logs = ai_chatrooms::logging::capture(tracing::Level::WARN);
+    let rig = Rig::start(Options::default()).await;
+    let each = ai_chatrooms::remote::REQUEST_IDS_EACH;
+    let phones = ai_chatrooms::remote::REQUEST_IDS_MAX / each;
+    let key = |n: usize| [u8::try_from(n + 1).unwrap(); 32];
+    let mut last = String::new();
+    for n in 0..phones {
+        for _ in 0..each {
+            last = wire::new_request_id().unwrap();
+            assert!(rig.service.claim_request_id(&key(n), &last));
+        }
+    }
+    // The first key used its share: each new ID of it is refused, with one
+    // warning.
+    for _ in 0..5 {
+        let id = wire::new_request_id().unwrap();
+        assert!(!rig.service.claim_request_id(&key(0), &id));
+    }
+    // A new key has its share free, but the phones used the limit of all
+    // phones together: refused, with one warning of that cause.
+    for _ in 0..5 {
+        let id = wire::new_request_id().unwrap();
+        assert!(!rig.service.claim_request_id(&key(phones), &id));
+    }
+    rig.stop().await;
+    let text = logs.text();
+    let lines = |wanted: &str| -> Vec<String> {
+        text.lines()
+            .filter(|line| line.contains(wanted))
+            .map(str::to_owned)
+            .collect()
+    };
+    let share = lines("used its share of the request IDs");
+    let all = lines("request IDs of this start of the app are used up");
+    assert_eq!(share.len(), 1, "{text}");
+    assert_eq!(all.len(), 1, "{text}");
+    let short_of = |n: usize| aichatrooms_remote::pairing::short_key(&key(n));
+    assert!(share[0].contains(&short_of(0)), "{}", share[0]);
+    assert!(all[0].contains(&short_of(phones)), "{}", all[0]);
+    for n in [0, phones] {
+        let full = aichatrooms_remote::hex::encode(&key(n));
+        assert!(!text.contains(&full), "no full key: {text}");
+    }
+    assert!(!text.contains(&last), "no request ID: {text}");
 }
