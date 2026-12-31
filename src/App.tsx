@@ -2,6 +2,7 @@ import {
   type JSX,
   type ReactNode,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -28,7 +29,7 @@ import { SubPageContext, type SubPageHost } from "./features/roomSettings/subPag
 import { SettingsPage, type SettingsPageProps } from "./features/settings/SettingsPage";
 import { Sidebar } from "./features/sidebar/Sidebar";
 import { type UpdateApi, updateApi } from "./features/update/api";
-import { currentFacts, useRemoteOn } from "./features/update/facts";
+import { currentFacts, useRemoteState } from "./features/update/facts";
 import { UpdateDialog } from "./features/update/UpdateDialog";
 import {
   UpdateCover,
@@ -39,6 +40,7 @@ import {
 import { Wizard, type WizardProps } from "./features/wizard/Wizard";
 import type { CoreActions, CoreApi } from "./state/controller";
 import type { UiState } from "./state/reducer";
+import { RoomInFrontContext } from "./state/roomInFront";
 import { useCore } from "./state/useCore";
 import "./App.css";
 import "./App.phone.css";
@@ -71,10 +73,10 @@ export function App(props: {
   const updateCalls = props.updateApi ?? updateApi;
   const updateDialog = useUpdateDialog(update);
   // The state of remote access for the dialog "Update" (design-updater 7.6).
-  const remoteOn = useRemoteOn(platform.canRun(COMMANDS.getRemoteAccess));
+  const remote = useRemoteState(platform.canRun(COMMANDS.getRemoteAccess));
   const updateFacts = useMemo(
-    () => currentFacts(update, appName ?? "", remoteOn),
-    [update, appName, remoteOn],
+    () => currentFacts(update, appName ?? "", remote),
+    [update, appName, remote],
   );
   const roomId = state.activeRoomId;
   const calls = useMemo(
@@ -918,6 +920,14 @@ function PhoneShell(props: {
   useEffect(() => {
     if (!roomShows && activeRoomId !== null) actions.setChatShown(activeRoomId, false);
   }, [roomShows, activeRoomId, actions]);
+  // The phone app tells the computer the room in front (phone design 6.3).
+  // A room page (its chat or its view "Agents") is the room in front.
+  const tellRoomInFront = useContext(RoomInFrontContext);
+  const roomInFront = roomShows ? activeRoomId : null;
+  const roomInFrontName = roomInFront === null ? null : (state.rooms[roomInFront]?.name ?? null);
+  useEffect(() => {
+    tellRoomInFront?.(roomInFront, roomInFrontName);
+  }, [tellRoomInFront, roomInFront, roomInFrontName]);
 
   const count = state.approvals.length;
   const openApprovals = useCallback(() => {

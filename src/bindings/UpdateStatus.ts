@@ -41,4 +41,12 @@ lastInstall: InstallResult | null,
  * to one system ("On macOS also ..."). Issue U5: the UI does not guess
  * it from the webview.
  */
-system: UpdateSystem, };
+system: UpdateSystem, 
+/**
+ * Issue #604: the macOS program has the ad-hoc signature, for the row
+ * "`Confirm`, remote access on" of section 9.2. The core reads it from
+ * the code signature of its own program (`update/signature.rs`).
+ * Absent: not macOS, or not known; the dialog then shows the general
+ * sentence of the row.
+ */
+adHocSignature?: boolean, };

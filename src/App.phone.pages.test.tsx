@@ -18,6 +18,7 @@ import { createBackStack } from "./phone/nav";
 import { MARK_READ_INTERVAL_MS } from "./state/controller";
 import { type CommandName, FakeCore, INFO } from "./state/fakeCore";
 import { initialState } from "./state/reducer";
+import { RoomInFrontContext, type TellRoomInFront } from "./state/roomInFront";
 import {
   appended,
   approval,
@@ -71,13 +72,18 @@ async function waitForCall(core: FakeCore, name: CommandName): Promise<void> {
   expect(core.calls(name).length).toBeGreaterThan(0);
 }
 
-async function startApp(rooms: RoomSummary[] = [summary(), SECOND]) {
+async function startApp(
+  rooms: RoomSummary[] = [summary(), SECOND],
+  tell: TellRoomInFront | null = null,
+) {
   const core = new FakeCore();
   const agents = new FakeAgentCore();
   const stack = createBackStack(null);
   render(
     <BackLayersContext.Provider value={stack}>
-      <App api={core.api} agentApi={agents.api} />
+      <RoomInFrontContext.Provider value={tell}>
+        <App api={core.api} agentApi={agents.api} />
+      </RoomInFrontContext.Provider>
     </BackLayersContext.Provider>,
   );
   await settle(() => core.listen());
@@ -511,3 +517,25 @@ async function failAnswer(core: FakeCore, open: ApprovalView[]): Promise<void> {
   await settle(() => core.reject("answerApproval", new CoreError("internal", "the store is busy")));
   await settle(() => core.resolve("listApprovals", open));
 }
+
+describe("the room in front (phone design 6.3; review of PR #626, P2-A)", () => {
+  test("the page of a room, also its view Agents, is the room in front; another page is not", async () => {
+    const tell = vi.fn<TellRoomInFront>();
+    const { core, stack } = await startApp(undefined, tell);
+    expect(tell).toHaveBeenLastCalledWith(null, null);
+    await openRoom();
+    expect(tell).toHaveBeenLastCalledWith(ROOM_ID, "Review loop");
+    const count = tell.mock.calls.length;
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Agents" })));
+    expect(tell.mock.calls.length).toBe(count);
+    // The approvals page covers the room: no room in front.
+    await openApprovals(core);
+    expect(tell).toHaveBeenLastCalledWith(null, null);
+    await settle(() => stack.back());
+    expect(tell).toHaveBeenLastCalledWith(ROOM_ID, "Review loop");
+    // Back to the list: the user left the room.
+    await settle(() => stack.back());
+    expect(screen.getByRole("navigation", { name: "Rooms" })).toBeTruthy();
+    expect(tell).toHaveBeenLastCalledWith(null, null);
+  });
+});

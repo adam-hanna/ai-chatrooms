@@ -7,6 +7,8 @@
 //! - `source.rs` (U3): [`UpdateSource`] with `tauri-plugin-updater`. The only
 //!   file that names the plugin, and thus the only code that sends a request.
 //! - `record.rs` (U5): `update.json`, what the last install did.
+//! - `signature.rs` (#604): the fact "this build has the ad-hoc signature"
+//!   of section 9.2, from the code signature of the program.
 //!
 //! The types of the UI boundary are in `model/update.rs`, because the hub
 //! answers `HubCommand::SetUpdateHold` with [`WorkingMember`]. This module
@@ -53,6 +55,7 @@ use crate::state::UpdateHold;
 // the integration tests see only public items.
 pub mod place;
 pub mod record;
+pub mod signature;
 pub mod source;
 
 pub use crate::model::{
@@ -298,9 +301,9 @@ pub enum HoldError {
 }
 
 /// Remote access of the phone design (`docs/design-phone.md`, sections 4.1,
-/// 7.3 and 9.1), as the updater sees it (section 7.6). The phone issues 1.1
-/// and 2.1 give `RemoteService`; until they merge, the app gives
-/// [`NoRemoteAccess`].
+/// 7.3 and 9.1), as the updater sees it (section 7.6). The app gives the
+/// handle `remote::RemoteAccess` that it manages as Tauri state (phone issue
+/// 2.1, issue #604): the service never gets a stand-in.
 #[async_trait]
 pub trait RemoteAccess: Send + Sync {
     /// `true` when the state is `RemoteState::On` or `RemoteState::Starting`.
@@ -309,19 +312,6 @@ pub trait RemoteAccess: Send + Sync {
     /// reason "update", then stops remote access. The caller waits at most
     /// [`REMOTE_STOP_LIMIT`].
     async fn stop_for_update(&self);
-}
-
-/// The stand-in of remote access until the phone issues merge: always off.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct NoRemoteAccess;
-
-#[async_trait]
-impl RemoteAccess for NoRemoteAccess {
-    fn is_on(&self) -> bool {
-        false
-    }
-
-    async fn stop_for_update(&self) {}
 }
 
 /// Opens the release page in the browser. The app gives the opener plugin;
@@ -440,6 +430,10 @@ pub struct ServiceParts {
     /// `AICHATROOMS_UPDATE_NOW` of a debug build (section 12.3): an offer
     /// downloads, and a download restarts, with no click.
     pub update_now: bool,
+    /// The fact "this build has the ad-hoc signature" for the row
+    /// "`Confirm`, remote access on" of section 9.2
+    /// ([`signature::ad_hoc_signature_of_this_app`]). `None`: not known.
+    pub ad_hoc_signature: Option<bool>,
 }
 
 /// The refusal of a command of the service.
@@ -508,6 +502,7 @@ struct Inner {
     emit: EmitFn,
     timing: Timing,
     update_now: bool,
+    ad_hoc_signature: Option<bool>,
     state: Mutex<State>,
     /// Keeps the events in the order of the changes.
     emit_lock: Mutex<()>,
@@ -585,6 +580,7 @@ impl UpdateService {
             emit: parts.emit,
             timing: parts.timing,
             update_now: parts.update_now,
+            ad_hoc_signature: parts.ad_hoc_signature,
             state: Mutex::new(State {
                 auto_check: UpdateSettings::OFF.auto_check,
                 skipped: None,
@@ -623,6 +619,13 @@ impl UpdateService {
     /// `true` when this build can update (section 3).
     pub fn configured(&self) -> bool {
         self.inner.configured
+    }
+
+    /// Remote access as the rule of section 7.6 reads it: `true` when the
+    /// handle of [`ServiceParts::remote`] says on or starting. The same value
+    /// that `confirm(WhenIdle)` and the end of `Waiting` read (issue #604).
+    pub fn remote_is_on(&self) -> bool {
+        self.inner.remote.is_on()
     }
 
     /// `true` while the app must hold back an exit that it did not ask for
@@ -884,6 +887,7 @@ impl Inner {
             error: state.error.clone(),
             last_install: state.last_install.clone(),
             system: UpdateSystem::of_this_computer(),
+            ad_hoc_signature: self.ad_hoc_signature,
         }
     }
 
@@ -1842,6 +1846,7 @@ mod tests {
             "update/mod.rs",
             "update/place.rs",
             "update/record.rs",
+            "update/signature.rs",
             "update/source.rs",
             "lib.rs",
         ];
@@ -1978,7 +1983,7 @@ mod tests {
             configured: false,
             source: Arc::new(NotConfiguredSource),
             life: Arc::new(NoLife),
-            remote: Arc::new(NoRemoteAccess),
+            remote: Arc::new(crate::remote::RemoteAccess::default()),
             place: Arc::new(|| PlaceFacts::of(UpdateAction::Install)),
             opener: Arc::new(NoOpener),
             hold: hold.clone(),
@@ -1986,6 +1991,7 @@ mod tests {
             emit: Arc::new(|_| {}),
             timing,
             update_now: false,
+            ad_hoc_signature: None,
         });
         let core = Arc::new(CountingCore::default());
         *lock(&service.inner.core) = Some(Arc::clone(&core) as Arc<dyn UpdateCore>);

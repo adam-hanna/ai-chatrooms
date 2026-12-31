@@ -3,13 +3,17 @@
 //
 // - `system`, `UpdateOffer.path` and `Broken.previousApp`: fields of the
 //   core (U5, section 4.1).
-// - `remoteOn`: the state of remote access from `get_remote_access`, read at
+// - `remote`: the state of remote access from `get_remote_access`, read at
 //   the start, at each `remote://changed` and at each `core://resync` (phone
-//   issue 2.2; `useRemoteOn`). Today this fact is the only guard of section
-//   7.6: the core gives the update service a stand-in that is always off, so
-//   it does not refuse `confirm_update(when_idle)`. Issue #604 connects the
-//   real remote access to the update service.
-// - `adHocSignature`: no fact of the core gives it yet, so it is `false`.
+//   issue 2.2; `useRemoteState`): `on`, `off` or `unknown`. The core enforces
+//   the rule of section 7.6 itself (issue #604): the update service reads
+//   the same handle of remote access, and refuses `confirm_update(when_idle)`
+//   while remote access is on or starting. The dialog follows the rule: it
+//   offers "Restart when they finish" only when the state is known `off`.
+// - `adHocSignature`: `UpdateStatus.adHocSignature` of the core, which reads
+//   it from the code signature of its own program (issue #604). Absent
+//   (not macOS, or not known): `false`, so the dialog shows the general
+//   sentence of the row, which is true in each case.
 // - `appName`: the product name from `app_info` (`productName` of
 //   `tauri.conf.json`), for "move AI Chatrooms to the Applications folder".
 
@@ -20,16 +24,23 @@ import type { UpdatePhase } from "../../bindings/UpdatePhase";
 import type { UpdateStatus } from "../../bindings/UpdateStatus";
 import type { UpdateSystem } from "../../bindings/UpdateSystem";
 import { getRemoteAccess } from "../../core/commands";
-import { EVENTS, onCoreEvent } from "../../core/events";
+import { type CoreEvent, EVENTS, onCoreEvent } from "../../core/events";
 
 export type { UpdateSystem };
+
+/**
+ * The state of remote access for the dialog (section 7.6): `on` is the
+ * state `on` or `starting` of the core, `off` each other state of the core,
+ * and `unknown` before the first answer or after a failed first read.
+ */
+export type RemoteKnown = "on" | "off" | "unknown";
 
 export type UpdateFacts = {
   system: UpdateSystem;
   appName: string;
-  /** Remote access is `on` or `starting` (section 7.6). */
-  remoteOn: boolean;
-  /** The macOS app has the ad-hoc signature (a value that the release build sets). */
+  /** The state of remote access (section 7.6). */
+  remote: RemoteKnown;
+  /** The macOS app has the ad-hoc signature (from the core, `UpdateStatus.adHocSignature`). */
   adHocSignature: boolean;
 };
 
@@ -63,8 +74,11 @@ export function remoteOnOf(view: RemoteAccessView | null | undefined): boolean {
 /** Where the state of remote access comes from. The tests give a fake. */
 export type RemoteSource = {
   read(): Promise<RemoteAccessView>;
-  /** Calls `changed` at each `remote://changed` and `core://resync`. */
-  listen(changed: () => void): Promise<() => void>;
+  /**
+   * Calls `changed` at each `remote://changed`, with the view of its
+   * payload, and at each `core://resync`, with no view (then read again).
+   */
+  listen(changed: (view?: RemoteAccessView) => void): Promise<() => void>;
 };
 
 /** The events after which the state of remote access is read again. */
@@ -72,48 +86,69 @@ export function readsRemoteAgain(name: string): boolean {
   return name === EVENTS.remoteChanged || name === EVENTS.coreResync;
 }
 
+/**
+ * What an event of the core tells about remote access: the view of
+ * `remote://changed` (its payload is the whole view, review of PR #627,
+ * P3-4, so a failed read cannot keep an old state), "read" at
+ * `core://resync`, else `null`.
+ */
+export function remoteChangeOf(event: CoreEvent): RemoteAccessView | "read" | null {
+  if (event.name === EVENTS.remoteChanged) return event.payload;
+  if (readsRemoteAgain(event.name)) return "read";
+  return null;
+}
+
 export const remoteSource: RemoteSource = {
   read: getRemoteAccess,
   listen: (changed) =>
     onCoreEvent((event) => {
-      if (readsRemoteAgain(event.name)) changed();
+      const change = remoteChangeOf(event);
+      if (change === "read") changed();
+      else if (change !== null) changed(change);
     }),
 };
 
 /**
- * Remote access is on or starting, from the core. With `enabled` false (a
- * window that cannot run `get_remote_access`), or before the first answer,
- * it is `false`. When the first read fails, it is `true`: the safe side,
- * because the dialog then offers no "Restart when they finish" (section
- * 7.6), and the core does not refuse it yet (issue #604). A later failed
- * read keeps the last value.
+ * The state of remote access from the core: `on`, `off` or `unknown`. It is
+ * `unknown` before the first answer, after a failed first read, and with
+ * `enabled` false (a window that cannot run `get_remote_access`). A later
+ * failed read keeps the last known value (issue #598). A `remote://changed`
+ * gives the view of its payload with no read; a `core://resync` reads again. The dialog offers
+ * "Restart when they finish" only for `off` (section 7.6); the core refuses
+ * it anyway while remote access is on or starting (issue #604).
  */
-export function useRemoteOn(enabled: boolean, source: RemoteSource = remoteSource): boolean {
-  const [on, setOn] = useState(false);
+export function useRemoteState(enabled: boolean, source: RemoteSource = remoteSource): RemoteKnown {
+  const [state, setState] = useState<RemoteKnown>("unknown");
   useEffect(() => {
-    if (!enabled) {
-      setOn(false);
-      return;
-    }
+    setState("unknown");
+    if (!enabled) return;
     let live = true;
     let count = 0;
-    let answered = false;
     let unlisten: (() => void) | null = null;
+    const changed = (view?: RemoteAccessView) => {
+      if (view === undefined) {
+        read();
+        return;
+      }
+      if (!live) return;
+      // The view of the event is newer than each read that runs.
+      ++count;
+      setState(remoteOnOf(view) ? "on" : "off");
+    };
     const read = () => {
       const mine = ++count;
       source.read().then(
         (view) => {
           if (!live || mine !== count) return;
-          answered = true;
-          setOn(remoteOnOf(view));
+          setState(remoteOnOf(view) ? "on" : "off");
         },
         () => {
-          // The first read failed: the safe side. Else keep the last value.
-          if (live && mine === count && !answered) setOn(true);
+          // A failed read changes nothing: before the first answer the
+          // state stays `unknown`, after it the last known value stays.
         },
       );
     };
-    source.listen(read).then(
+    source.listen(changed).then(
       (stop) => {
         if (live) unlisten = stop;
         else stop();
@@ -128,20 +163,19 @@ export function useRemoteOn(enabled: boolean, source: RemoteSource = remoteSourc
       unlisten?.();
     };
   }, [enabled, source]);
-  return on;
+  return state;
 }
 
 /** The facts of this window. */
 export function currentFacts(
   status: UpdateStatus | null,
   appName: string,
-  remoteOn = false,
+  remote: RemoteKnown = "unknown",
 ): UpdateFacts {
   return {
     system: systemOf(status),
     appName,
-    remoteOn,
-    // No fact of the core gives the ad-hoc signature yet.
-    adHocSignature: false,
+    remote,
+    adHocSignature: status?.adHocSignature === true,
   };
 }

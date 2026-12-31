@@ -24,7 +24,7 @@ afterEach(() => {
 const FACTS: UpdateFacts = {
   system: "linux",
   appName: "Test App",
-  remoteOn: false,
+  remote: "off",
   adHocSignature: false,
 };
 
@@ -220,10 +220,22 @@ describe("after the download", () => {
   });
 
   test("remote access on: no Restart when they finish", () => {
-    show(status({ phase: { kind: "confirm", working: WORKING } }), { ...FACTS, remoteOn: true });
+    show(status({ phase: { kind: "confirm", working: WORKING } }), { ...FACTS, remote: "on" });
     expect(labels()).toEqual(["Restart now", "Later"]);
     expect(document.activeElement).toBe(button("Later"));
     expect(within(dialog()).getByText(/^Remote access is on\./)).toBeTruthy();
+  });
+
+  test("remote access unknown: no Restart when they finish, and its own sentence", () => {
+    show(status({ phase: { kind: "confirm", working: WORKING } }), {
+      ...FACTS,
+      remote: "unknown",
+    });
+    expect(labels()).toEqual(["Restart now", "Later"]);
+    expect(document.activeElement).toBe(button("Later"));
+    expect(
+      within(dialog()).getByText(/^The app cannot tell if remote access is on\./),
+    ).toBeTruthy();
   });
 
   test("waiting: the agents, waits for your approval, and Close in focus", async () => {
