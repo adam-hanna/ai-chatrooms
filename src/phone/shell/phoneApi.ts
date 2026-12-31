@@ -32,7 +32,8 @@ export type PhoneApi = {
   pairCancel(): Promise<void>;
   scan(): Promise<string>;
   removeComputer(computer: string): Promise<Removed>;
-  removePhone(phoneKey: string, phoneName: string): Promise<void>;
+  /** The prompt of the phone names the phone by this key (design 16.1). */
+  removePhone(phoneKey: string): Promise<void>;
   /** The room that the app shows, or `null` (phone design 6.3). */
   interest(room: string | null, roomName: string | null): Promise<void>;
   turnOff(): Promise<void>;
@@ -64,7 +65,7 @@ export const phoneApi: PhoneApi = {
   pairCancel: () => call("phone_pair_cancel"),
   scan: () => call("phone_scan"),
   removeComputer: (computer) => call("phone_remove_computer", { computer }),
-  removePhone: (phoneKey, phoneName) => call("phone_remove_phone", { phoneKey, phoneName }),
+  removePhone: (phoneKey) => call("phone_remove_phone", { phoneKey }),
   interest: (room, roomName) => call("phone_interest", { room, roomName }),
   turnOff: () => call("phone_turn_off"),
   startAgain: () => call("phone_start_again"),

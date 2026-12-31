@@ -374,11 +374,13 @@ pub async fn prompt_text(
     }
 }
 
-/// The text of the prompt for "Remove another phone".
-pub fn remove_phone_text(phone: &str, computer: &str) -> String {
+/// The text of the prompt for "Remove another phone": the short key that
+/// the phone Rust checked and sends (issue 5.1: the webview gives no text of
+/// a prompt).
+pub fn remove_phone_text(short_key: &str, computer: &str) -> String {
     format!(
-        "Remove the phone \"{}\" from \"{}\"",
-        name(phone),
+        "Remove the phone with the short key \"{}\" from \"{}\"",
+        name(short_key),
         name(computer)
     )
 }
@@ -605,8 +607,8 @@ mod tests {
     #[test]
     fn names_in_a_prompt_are_clean() {
         assert_eq!(
-            remove_phone_text("Pixel\u{202e}x", "Desk\n"),
-            "Remove the phone \"Pixelx\" from \"Desk\""
+            remove_phone_text("abcd\u{202e}1234", "Desk\n"),
+            "Remove the phone with the short key \"abcd1234\" from \"Desk\""
         );
         let long = format!("/{}", "a".repeat(300));
         assert_eq!(path(&long).unwrap().chars().count(), MAX_PATH_CHARS);

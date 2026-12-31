@@ -96,6 +96,7 @@ const DEPENDENCIES: &[&str] = &[
     "dev-dependencies: toml",
     r#"target.cfg(any(target_os = "android", target_os = "ios")).dependencies: keyring-core"#,
     r#"target.cfg(any(target_os = "android", target_os = "ios")).dependencies: tauri-plugin-biometric"#,
+    r#"target.cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple")).dependencies: rustix"#,
     r#"target.cfg(target_os = "android").dependencies: android-native-keyring-store"#,
     r#"target.cfg(target_os = "android").dependencies: jni"#,
     r#"target.cfg(target_os = "android").dependencies: tauri-plugin-aichatrooms-insets"#,
@@ -103,6 +104,15 @@ const DEPENDENCIES: &[&str] = &[
     r#"target.cfg(target_os = "ios").dependencies: apple-native-keyring-store"#,
     r#"target.cfg(target_os = "ios").dependencies: tauri-plugin-barcode-scanner"#,
 ];
+
+/// The direct dependencies of [`DEPENDENCIES`] with fixed features and no
+/// default features: the name, the features, and the reason.
+const FIXED_FEATURES: &[(&str, &[&str], &str)] = &[(
+    "rustix",
+    &["time"],
+    "the safe clock_gettime of the boot clock of the app lock \
+     (src/clock.rs, docs/design-phone.md section 16.1, issue 5.1)",
+)];
 
 /// The direct dependencies of each local plugin in `mobile/plugins/`.
 const PLUGIN_DEPENDENCIES: &[&str] = &["tauri", "tauri-plugin"];
@@ -671,4 +681,63 @@ fn the_word_check_finds_a_whole_word_only() {
     assert!(has_word(&format!("a `{word}` block"), &word));
     assert!(!has_word(&format!("not_{word}_here"), &word));
     assert!(!has_word(&format!("{word}ty"), &word));
+}
+
+/// Each table of the manifest `text` that names the dependency `name`, with
+/// its entry: `""` for a table that is not a target table.
+fn tables_of<'a>(manifest: &'a toml::Table, name: &str) -> Vec<(String, &'a toml::Value)> {
+    const KINDS: [&str; 5] = [
+        "dependencies",
+        "build-dependencies",
+        "build_dependencies",
+        "dev-dependencies",
+        "dev_dependencies",
+    ];
+    let mut found = Vec::new();
+    for kind in KINDS {
+        if let Some(entry) = manifest.get(kind).and_then(|table| table.get(name)) {
+            found.push((String::new(), entry));
+        }
+    }
+    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+        for (target, tables) in targets {
+            for kind in KINDS {
+                if let Some(entry) = tables.get(kind).and_then(|table| table.get(name)) {
+                    found.push((target.clone(), entry));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Each dependency of [`FIXED_FEATURES`] has no default features and only
+/// its features, in each table ([`DEPENDENCIES`] checks the tables).
+#[test]
+fn each_dependency_with_fixed_features_has_only_them() {
+    let manifest: toml::Table = std::fs::read_to_string(root().join("Cargo.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    for (name, features, reason) in FIXED_FEATURES {
+        let found = tables_of(&manifest, name);
+        assert!(!found.is_empty(), "{name} ({reason}): in no table");
+        for (table, entry) in &found {
+            assert_eq!(
+                entry.get("default-features").and_then(toml::Value::as_bool),
+                Some(false),
+                "{name} ({reason}) in {table:?}: no default features"
+            );
+            let mut got: Vec<&str> = entry
+                .get("features")
+                .and_then(toml::Value::as_array)
+                .map(|list| list.iter().filter_map(toml::Value::as_str).collect())
+                .unwrap_or_default();
+            got.sort_unstable();
+            assert_eq!(
+                got, *features,
+                "{name} ({reason}) in {table:?}: its features"
+            );
+        }
+    }
 }

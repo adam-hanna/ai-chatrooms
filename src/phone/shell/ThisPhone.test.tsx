@@ -173,7 +173,7 @@ describe("This phone", () => {
     });
     expect(submit.disabled).toBe(false);
     await settle(() => fireEvent.click(submit));
-    expect(phone.api.removePhone).toHaveBeenCalledWith("ab12cd34", "ab12cd34");
+    expect(phone.api.removePhone).toHaveBeenCalledWith("ab12cd34");
     expect(other.getByText(REQUEST_SENT_TEXT)).toBeTruthy();
   });
 

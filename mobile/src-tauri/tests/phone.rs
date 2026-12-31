@@ -255,10 +255,7 @@ async fn while_locked_no_command_leaves_the_phone() {
         rig.phone.rename_computer(&key, Some("n")),
         Err(locked.clone())
     );
-    assert_eq!(
-        rig.phone.remove_phone("abcd", "P").await,
-        Err(locked.clone())
-    );
+    assert_eq!(rig.phone.remove_phone("abcd").await, Err(locked.clone()));
     assert_eq!(rig.phone.turn_off().await, Err(locked.clone()));
     assert_eq!(rig.phone.set_lock(false).await, Err(locked.clone()));
     assert_eq!(
@@ -840,7 +837,7 @@ async fn a_risky_call_with_no_connection_asks_nothing_and_says_not_connected() {
     }
     assert_eq!(
         rig.phone
-            .remove_phone("abcd1234", "Old phone")
+            .remove_phone("abcd1234")
             .await
             .unwrap_err()
             .message,
@@ -864,16 +861,13 @@ async fn remove_phone_and_turn_off_need_the_proof() {
     rig.connected().await;
     assert_eq!(
         rig.phone
-            .remove_phone("abcd1234", "Old phone")
+            .remove_phone("abcd1234")
             .await
             .unwrap_err()
             .message,
         NOT_CONFIRMED
     );
-    rig.phone
-        .remove_phone("abcd1234", "Old phone")
-        .await
-        .unwrap();
+    rig.phone.remove_phone("abcd1234").await.unwrap();
     assert_eq!(
         rig.phone.turn_off().await.unwrap_err().message,
         NOT_CONFIRMED
@@ -906,12 +900,70 @@ async fn remove_phone_and_turn_off_need_the_proof() {
     }
     assert_eq!(
         rig.device.prompts()[0],
-        "Remove the phone \"Old phone\" from \"Desk\""
+        "Remove the phone with the short key \"abcd1234\" from \"Desk\""
     );
     assert_eq!(
         rig.device.prompts()[2],
         "Turn off remote access on \"Desk\""
     );
+}
+
+/// Design 16.1 (issue 5.1): the webview gives no text of the prompt of
+/// "Remove another phone". The prompt names the short key that the phone
+/// sends; another text gets no prompt and sends nothing.
+#[tokio::test]
+async fn the_prompt_of_a_removal_holds_only_the_key_that_the_phone_sends() {
+    let rig = rig(Plan {
+        answers: vec![Proof::Given],
+        ..Plan::default()
+    })
+    .await;
+    rig.connected().await;
+    for text in [
+        "Old phone",
+        "abcd123",
+        "abcd12345",
+        "abcd\u{202e}1234",
+        "abcd 1234",
+        "abcd123g",
+        "\"abcd1234\"",
+    ] {
+        assert_eq!(
+            rig.phone.remove_phone(text).await.unwrap_err().message,
+            aichatrooms_phone::phone::NOT_A_SHORT_KEY,
+            "{text:?}"
+        );
+    }
+    assert!(rig.device.prompts().is_empty(), "no prompt for a text");
+    rig.phone.remove_phone("ABCD1234").await.unwrap();
+    assert_eq!(
+        rig.device.prompts(),
+        vec!["Remove the phone with the short key \"abcd1234\" from \"Desk\"".to_owned()]
+    );
+    let computer = rig.computer.clone();
+    until("the removal", || {
+        computer
+            .control()
+            .iter()
+            .any(|frame| matches!(frame, FromPhone::RemovePhone { .. }))
+    })
+    .await;
+    let sent: Vec<String> = rig
+        .computer
+        .control()
+        .into_iter()
+        .filter_map(|frame| match frame {
+            FromPhone::RemovePhone {
+                phone,
+                confirmation,
+            } => {
+                assert!(confirmation.confirms_remove_phone(&phone));
+                Some(phone)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, ["abcd1234"]);
 }
 
 #[tokio::test]
@@ -2122,6 +2174,129 @@ async fn the_time_away_counts_from_the_question() {
     assert!(rig.phone.is_locked(), "the return locks");
 }
 
+/// Issue 5.1: the lock rule also applies when the wall clock of the phone
+/// changes during the time away.
+#[tokio::test]
+async fn the_time_away_also_counts_when_the_wall_clock_changes() {
+    // Ten minutes away, and the wall clock goes back by nine.
+    let (rig, clock) = camera_rig().await;
+    rig.phone.suspended().await;
+    clock.advance(Duration::from_secs(10 * 60));
+    clock.shift_wall(-9 * 60_000);
+    rig.phone.resumed().await;
+    assert!(rig.phone.is_locked(), "ten minutes on the boot clock");
+
+    // The phone sleeps for six minutes, and the wall clock goes back by five
+    // and a half: the monotonic clock of Rust stood still, the boot clock
+    // went on.
+    let (rig, clock) = camera_rig().await;
+    rig.phone.suspended().await;
+    clock.suspend(Duration::from_secs(6 * 60));
+    clock.shift_wall(-330_000);
+    rig.phone.resumed().await;
+    assert!(
+        rig.phone.is_locked(),
+        "six minutes of sleep on the boot clock"
+    );
+
+    // The second check: only the wall clock goes on by six minutes.
+    let (rig, clock) = camera_rig().await;
+    rig.phone.suspended().await;
+    clock.shift_wall(6 * 60_000);
+    rig.phone.resumed().await;
+    assert!(rig.phone.is_locked(), "six minutes on the wall clock");
+
+    // Two minutes of sleep: no lock.
+    let (rig, clock) = camera_rig().await;
+    rig.phone.suspended().await;
+    clock.suspend(Duration::from_secs(2 * 60));
+    rig.phone.resumed().await;
+    assert!(!rig.phone.is_locked(), "two minutes of sleep");
+
+    // One minute away with a small step of the network time: no lock.
+    let (rig, clock) = camera_rig().await;
+    rig.phone.suspended().await;
+    clock.advance(Duration::from_secs(60));
+    clock.shift_wall(-5_000);
+    rig.phone.resumed().await;
+    assert!(!rig.phone.is_locked());
+}
+
+/// Design 19.4 (issue 5.1): the phone never logs a message body, the
+/// arguments of a call, a secret or a QR text, at any level.
+#[tokio::test]
+async fn no_log_line_of_the_phone_holds_content_arguments_or_the_pairing_text() {
+    use tracing_subscriber::layer::SubscriberExt;
+    // With one dispatcher only, `tracing-core` caches the interest of a call
+    // site from the thread that reaches it first: often a thread of another
+    // test with no subscriber, so the call site would never log. A second
+    // dispatcher for the life of the process makes it ask each dispatcher
+    // (the same rule as `logging::capture` of the desktop crate).
+    static KEEPER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    KEEPER.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+    let buffer = LogBuffer::default();
+    let _logs =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(buffer.layer()));
+    tracing::callsite::rebuild_interest_cache();
+    let rig = rig(Plan {
+        paired: false,
+        answers: vec![Proof::Given],
+        ..Plan::default()
+    })
+    .await;
+    let text = rig.computer.pairing_text();
+    let secret = hex::encode(
+        &aichatrooms_remote::pairing::PairingText::parse(&text)
+            .unwrap()
+            .secret,
+    );
+    rig.phone.pair_begin(&text).await.unwrap();
+    rig.phone.pair_finish().await.unwrap();
+    rig.connected().await;
+    rig.phone
+        .remote_call("read_messages", json!({ "roomId": "r1" }))
+        .await
+        .unwrap();
+    rig.phone
+        .remote_call(
+            "post_message",
+            json!({
+                "roomId": "r1",
+                "draft": { "to": ["a"], "body": format!("typed {MARKER}"), "kind": null, "replyTo": null, "urgent": false },
+            }),
+        )
+        .await
+        .unwrap();
+    rig.phone
+        .remote_call("delete_room", json!({ "roomId": format!("r-{MARKER}") }))
+        .await
+        .unwrap();
+    rig.computer.push(Push::Event {
+        seq: 1,
+        name: "message://appended".to_owned(),
+        payload: json!({ "body": MARKER }),
+    });
+    let ui = rig.ui.clone();
+    until("the event", || {
+        ui.names().contains(&"message://appended".to_owned())
+    })
+    .await;
+    settle().await;
+    let lines = buffer.lines();
+    assert!(
+        lines.iter().any(|line| line.contains("aichatrooms_phone")),
+        "the capture saw lines of the phone: {lines:?}"
+    );
+    for line in &lines {
+        assert!(!line.contains(MARKER), "a line holds content: {line}");
+        assert!(!line.contains(&secret), "a line holds the secret: {line}");
+        assert!(
+            !line.contains(&text),
+            "a line holds the pairing text: {line}"
+        );
+    }
+}
+
 /// What the test camera does in a step of the scan.
 #[derive(Clone, Copy)]
 enum Step {
@@ -2474,7 +2649,7 @@ async fn a_switch_of_the_computer_during_the_prompt_of_a_control_sends_nothing()
         let caller = phone.clone();
         let control = tokio::spawn(async move {
             if which == "remove_phone" {
-                caller.remove_phone("abcd1234", "Old phone").await
+                caller.remove_phone("abcd1234").await
             } else {
                 caller.turn_off().await
             }

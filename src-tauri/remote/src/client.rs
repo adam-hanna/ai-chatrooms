@@ -136,6 +136,15 @@ pub trait Clock: Send + Sync {
         let start = *START.get_or_init(std::time::Instant::now);
         i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX)
     }
+    /// Milliseconds on a clock that never goes back, that nobody can set,
+    /// and that also counts the time while the device sleeps, from a fixed
+    /// point (the start of the device). The app lock of the phone measures
+    /// the time away on it (docs/design-phone.md, section 16.1). The default
+    /// is [`Clock::monotonic_ms`], which may not count a sleep: the phone
+    /// app gives a clock of the OS that does.
+    fn boot_ms(&self) -> i64 {
+        self.monotonic_ms()
+    }
     /// A future that ends after `wait`.
     fn sleep(&self, wait: Duration) -> BoxFuture<'static, ()>;
 }
@@ -2419,17 +2428,19 @@ pub mod testing {
     use super::{BoxFuture, Clock, millis};
 
     /// `now` is the monotonic time, the clock of each sleep; the wall clock
-    /// is `now + wall_shift`.
+    /// is `now + wall_shift`, and the boot clock is `now + asleep`.
     #[derive(Default)]
     struct State {
         now: i64,
         wall_shift: i64,
+        asleep: i64,
         sleepers: Vec<(i64, oneshot::Sender<()>)>,
     }
 
     /// The time moves only with [`ManualClock::advance`]. The wall clock can
     /// also jump alone ([`ManualClock::shift_wall`]), as the clock of a
-    /// phone that the user or the network sets.
+    /// phone that the user or the network sets, and a sleep of the device
+    /// moves the wall clock and the boot clock only ([`ManualClock::suspend`]).
     #[derive(Default)]
     pub struct ManualClock {
         state: Mutex<State>,
@@ -2442,6 +2453,7 @@ pub mod testing {
                 state: Mutex::new(State {
                     now: now_ms,
                     wall_shift: 0,
+                    asleep: 0,
                     sleepers: Vec::new(),
                 }),
             })
@@ -2467,10 +2479,19 @@ pub mod testing {
         }
 
         /// Moves the wall clock alone by `by` ms (back when negative). The
-        /// monotonic clock and each sleep do not move.
+        /// monotonic clock, the boot clock and each sleep do not move.
         pub fn shift_wall(&self, by: i64) {
             let mut state = self.state();
             state.wall_shift = state.wall_shift.saturating_add(by);
+        }
+
+        /// The device sleeps for `by`: the wall clock and the boot clock
+        /// move, the monotonic clock and each sleep do not (a monotonic
+        /// clock of the OS can stop while the device sleeps).
+        pub fn suspend(&self, by: Duration) {
+            let mut state = self.state();
+            state.wall_shift = state.wall_shift.saturating_add(millis(by));
+            state.asleep = state.asleep.saturating_add(millis(by));
         }
 
         /// The time of the monotonic clock.
@@ -2521,6 +2542,11 @@ pub mod testing {
 
         fn monotonic_ms(&self) -> i64 {
             self.state().now
+        }
+
+        fn boot_ms(&self) -> i64 {
+            let state = self.state();
+            state.now.saturating_add(state.asleep)
         }
 
         fn sleep(&self, wait: Duration) -> BoxFuture<'static, ()> {

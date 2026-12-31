@@ -1102,7 +1102,7 @@ impl Bridge {
                 Lookup::New => {
                     // A confirmed ID also goes into the list of the boot, so
                     // that no control frame uses it again (section 7.2).
-                    if proof && !service.claim_request_id(&id) {
+                    if proof && !service.claim_request_id(&link.key, &id) {
                         return invalid(USED_REQUEST_ID);
                     }
                     let (tx, rx) = watch::channel(None);
