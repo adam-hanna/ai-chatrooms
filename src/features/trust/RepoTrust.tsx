@@ -14,6 +14,12 @@ import { pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
 import "../roomSettings/roomSettings.css";
 import "./trust.css";
 import { useDataRevision } from "../../state/dataSignals";
+import {
+  type ActionsOff,
+  ActionsOffNote,
+  describedBy as joinIds,
+  useActionsOff,
+} from "../actionsOff/actionsOff";
 
 /** The two calls of the trust. Each one rejects with a `CoreError`. */
 export type TrustApi = {
@@ -165,8 +171,10 @@ export function RepoTrustPanel(props: RepoTrustPanelProps): JSX.Element {
     reload(path, true);
   }, [changes]);
 
+  // Design 12 (issue #632): the trust is off while the phone has no connection.
+  const actionsOff = useActionsOff();
   async function change(trusted: boolean): Promise<void> {
-    if (sending.current) return;
+    if (sending.current || actionsOff.off) return;
     sending.current = true;
     setBusy(true);
     setError(null);
@@ -205,6 +213,7 @@ export function RepoTrustPanel(props: RepoTrustPanelProps): JSX.Element {
           id={id}
           info={load.info}
           busy={busy}
+          off={actionsOff}
           existing={props.existing}
           switchRef={switchRef}
           onTrust={() => setAsking(true)}
@@ -222,6 +231,7 @@ export function RepoTrustPanel(props: RepoTrustPanelProps): JSX.Element {
           root={load.info.root ?? path}
           busy={write.holding}
           late={write.late}
+          off={actionsOff}
           returnFocus={[switchRef]}
           onTrust={() => void change(true)}
           onClose={() => setAsking(false)}
@@ -235,6 +245,7 @@ function TrustBody(props: {
   id: string;
   info: RepoTrustInfo;
   busy: boolean;
+  off: ActionsOff;
   existing: boolean;
   switchRef: RefObject<HTMLInputElement | null>;
   onTrust: () => void;
@@ -286,8 +297,8 @@ function TrustBody(props: {
           ref={props.switchRef}
           type="checkbox"
           checked={info.trusted}
-          disabled={props.busy}
-          aria-describedby={`${id}-allows ${id}-costs ${id}-applies`}
+          disabled={props.busy || props.off.off}
+          aria-describedby={joinIds(`${id}-allows ${id}-costs ${id}-applies`, props.off.noteId)}
           onChange={(event) => {
             if (event.target.checked) {
               props.onTrust();
@@ -298,6 +309,7 @@ function TrustBody(props: {
         />
         {TRUST_LABEL}
       </label>
+      <ActionsOffNote state={props.off} />
       <p className="hint" id={`${id}-allows`}>
         {TRUST_ALLOWS} {TRUST_WHICH_FILES}
       </p>
@@ -322,6 +334,8 @@ export function TrustQuestion(props: {
   root: string;
   busy: boolean;
   late: boolean;
+  /** Design 12 (issue #632): the phone has no connection. */
+  off?: ActionsOff | undefined;
   returnFocus: RefObject<HTMLElement | null>[];
   onTrust: () => void;
   onClose: () => void;
@@ -352,9 +366,10 @@ export function TrustQuestion(props: {
             when the dialog opens under the pointer: it does not trust. */}
         <button
           type="button"
-          aria-disabled={props.busy || props.late}
+          aria-disabled={props.busy || props.late || props.off?.off === true}
+          aria-describedby={props.off?.noteId}
           onClick={(event) => {
-            if (event.detail < 2 && !props.late) props.onTrust();
+            if (event.detail < 2 && !props.late && props.off?.off !== true) props.onTrust();
           }}
         >
           {props.busy || props.late ? "Saving…" : "Trust"}
@@ -372,6 +387,7 @@ export function TrustQuestion(props: {
           Cancel
         </button>
       </div>
+      {props.off !== undefined && <ActionsOffNote state={props.off} />}
     </Modal>
   );
 }

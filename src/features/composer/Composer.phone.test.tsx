@@ -5,10 +5,18 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { MessageDraft } from "../../bindings/MessageDraft";
-import { HUMAN, member } from "../../state/testing";
+import { deferred, HUMAN, member } from "../../state/testing";
 import { chooseOption, failOnConsoleErrors, settle } from "../../state/testingDom";
-import { SHEET_CLASS } from "../roomSettings/Modal";
-import { Composer, PHONE_KEYS_TEXT, PHONE_OPTIONS_LABEL, SENT_ANYWAY_KINDS } from "./Composer";
+import { PageGuardContext, SHEET_CLASS } from "../roomSettings/Modal";
+import {
+  Composer,
+  PHONE_KEYS_TEXT,
+  PHONE_OPTIONS_LABEL,
+  PHONE_SEND_WAIT_TEXT,
+  SEND_TIME_LIMIT_MS,
+  SEND_TIMEOUT_TEXT,
+  SENT_ANYWAY_KINDS,
+} from "./Composer";
 
 vi.mock("../../core/platform", async (original) => {
   const real = await original<typeof import("../../core/platform")>();
@@ -19,6 +27,7 @@ failOnConsoleErrors();
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
 });
 
 const IMPL = member("m-impl", { name: "impl", role: "implementer" });
@@ -150,5 +159,100 @@ describe("a send that can be in the room", () => {
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Send" })));
     expect(textBox().value).toBe("@impl fix it");
     expect(screen.getByRole("alert").textContent).toBe(sentence);
+  });
+});
+
+// Issue #632, part 2: the client of the phone keeps a change over a break of
+// the link and sends it again with the same request ID for up to 5 minutes
+// (`OPEN_CHANGE_LIFE` in src-tauri/remote/src/client.rs). A "Send again"
+// after 30 s would make a second request with a new ID: a second message.
+describe("a send with no answer after the time limit", () => {
+  function renderHeld(answer: () => Promise<void>) {
+    const onSend = vi.fn((_draft: MessageDraft) => answer());
+    const holds: string[] = [];
+    const guard = {
+      hold(reason: string) {
+        holds.push(reason);
+        return () => {
+          holds.splice(holds.indexOf(reason), 1);
+        };
+      },
+    };
+    render(
+      <PageGuardContext.Provider value={guard}>
+        <Composer
+          members={[HUMAN, IMPL, REVIEWER]}
+          disabled={false}
+          roomRunning={true}
+          onSend={onSend}
+        />
+      </PageGuardContext.Provider>,
+    );
+    return { onSend, holds };
+  }
+
+  function sendButton(): HTMLButtonElement {
+    return screen.getByRole("button", { name: /^(Send|Sending…|Send again)$/ });
+  }
+
+  test("offers no Send again: Send stays off until the answer, and the page is free", async () => {
+    vi.useFakeTimers();
+    const answer = deferred<void>();
+    const { onSend, holds } = renderHeld(() => answer.promise);
+    type("@impl go");
+    await settle(() => fireEvent.click(sendButton()));
+    expect(holds.length).toBe(1);
+    expect(textBox().readOnly).toBe(true);
+    await settle(() => vi.advanceTimersByTime(SEND_TIME_LIMIT_MS));
+    // No "Send again", no time-out alert: the send still goes.
+    expect(sendButton().textContent).toBe("Sending…");
+    expect(sendButton().disabled).toBe(true);
+    expect(screen.queryByText(SEND_TIMEOUT_TEXT)).toBeNull();
+    expect(screen.getByText(PHONE_SEND_WAIT_TEXT).getAttribute("role")).toBe("status");
+    // Back works again: the page holds nothing.
+    expect(holds).toEqual([]);
+    // The text stays editable in the long wait (before it, it is read-only).
+    expect(textBox().readOnly).toBe(false);
+    // A second tap sends nothing.
+    await settle(() => fireEvent.click(sendButton()));
+    expect(onSend).toHaveBeenCalledOnce();
+    // The answer comes (the client sent it again after a reconnect).
+    await settle(() => answer.resolve());
+    expect(textBox().value).toBe("");
+    expect(sendButton().textContent).toBe("Send");
+    expect(screen.queryByText(PHONE_SEND_WAIT_TEXT)).toBeNull();
+  });
+
+  test("a text that the user changed in the long wait stays after the answer", async () => {
+    vi.useFakeTimers();
+    const answer = deferred<void>();
+    renderHeld(() => answer.promise);
+    type("@impl go");
+    await settle(() => fireEvent.click(sendButton()));
+    await settle(() => vi.advanceTimersByTime(SEND_TIME_LIMIT_MS));
+    type("@impl the next message");
+    expect(textBox().value).toBe("@impl the next message");
+    await settle(() => answer.resolve());
+    expect(textBox().value).toBe("@impl the next message");
+    expect(sendButton().textContent).toBe("Send");
+  });
+
+  test("an answer of the client after 5 minutes ('not known') ends the wait and keeps the text", async () => {
+    vi.useFakeTimers();
+    const answer = deferred<void>();
+    renderHeld(() => answer.promise);
+    type("@impl go");
+    await settle(() => fireEvent.click(sendButton()));
+    await settle(() => vi.advanceTimersByTime(SEND_TIME_LIMIT_MS));
+    await settle(() =>
+      answer.reject({
+        kind: "unavailable",
+        message: "It is not known if this action was done. Look before you try again.",
+      }),
+    );
+    expect(textBox().value).toBe("@impl go");
+    expect(screen.getByRole("alert").textContent).toContain("Look before you try again.");
+    expect(sendButton().textContent).toBe("Send");
+    expect(screen.queryByText(PHONE_SEND_WAIT_TEXT)).toBeNull();
   });
 });
