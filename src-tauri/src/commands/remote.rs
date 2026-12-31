@@ -18,7 +18,9 @@ use tauri::State;
 use crate::error::CommandError;
 use crate::remote::RemoteAccess;
 
-/// The state of remote access, for the settings page.
+/// The state of remote access, for the settings page. It reads the login
+/// item from the OS first, so the page shows what the OS says
+/// (`docs/design-phone.md`, section 13.2; issue #624). It writes nothing.
 ///
 /// # Errors
 ///
@@ -27,7 +29,7 @@ use crate::remote::RemoteAccess;
 pub async fn get_remote_access(
     remote: State<'_, RemoteAccess>,
 ) -> Result<RemoteAccessView, CommandError> {
-    Ok(remote.view())
+    Ok(remote.read_view().await)
 }
 
 /// One change of the settings of remote access. Returns the new state.

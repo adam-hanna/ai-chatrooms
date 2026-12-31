@@ -793,6 +793,16 @@ function ApprovalItem(props: ItemProps): JSX.Element {
   );
 }
 
+/** The phone: the mark of a choice that only the computer can send (PR #609, point 10). */
+export const ONLY_AT_COMPUTER = " (only at the computer)";
+
+/**
+ * The phone: why (design 16.2). The text of `proof::NO_TEXT` of the phone
+ * Rust, which refuses such a choice.
+ */
+export const PHONE_EXACT_TEXT =
+  "The phone cannot show what this action does, so it does not send it. Do it at the computer.";
+
 /**
  * The phone form of Always allow (docs/design-phone.md, section 16.2): one
  * button that opens a sheet with the choices of the core, in its order, with
@@ -858,22 +868,35 @@ function PhoneAlwaysAllow(props: {
           </h2>
           <fieldset className="approval-rules approval-sheet-rules">
             <legend className="approval-sr-only">The rules that the app offers</legend>
-            {approval.choices.map((choice) => (
-              <button
-                key={choice.id}
-                type="button"
-                className={choice.proposal ? "approval-proposal" : undefined}
-                disabled={props.busy}
-                aria-label={choiceName(choice, approval.choices.length)}
-                onClick={() => {
-                  setOpen(false);
-                  props.onAnswer({ kind: "always_allow", choice: choice.id });
-                }}
-              >
-                <ChoiceText choice={choice} />
-              </button>
-            ))}
+            {approval.choices.map((choice) => {
+              // Phone issue 4.1 (PR #609, point 10): the phone refuses each
+              // choice that is not a prefix rule (`proof::NO_TEXT`), so the
+              // sheet shows it as a choice of the computer only.
+              const atComputer = choice.kind !== "prefix";
+              return (
+                <button
+                  key={choice.id}
+                  type="button"
+                  className={choice.proposal ? "approval-proposal" : undefined}
+                  disabled={props.busy || atComputer}
+                  aria-label={`${choiceName(choice, approval.choices.length)}${atComputer ? ONLY_AT_COMPUTER : ""}`}
+                  aria-describedby={atComputer ? `${id}-computer` : undefined}
+                  onClick={() => {
+                    setOpen(false);
+                    props.onAnswer({ kind: "always_allow", choice: choice.id });
+                  }}
+                >
+                  <ChoiceText choice={choice} />
+                  {atComputer && ONLY_AT_COMPUTER}
+                </button>
+              );
+            })}
           </fieldset>
+          {approval.choices.some((choice) => choice.kind !== "prefix") && (
+            <p className="hint" id={`${id}-computer`}>
+              {PHONE_EXACT_TEXT}
+            </p>
+          )}
           {props.note !== null && (
             <p className="approval-note">
               <strong>Warning:</strong> {visibleText(props.note)}

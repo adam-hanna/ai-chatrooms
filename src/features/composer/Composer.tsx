@@ -90,6 +90,17 @@ export const PAGE_BUSY_SENDING = "Sending the message. Back works when it ends."
  */
 export const CHECKING_DELAY_MS = 300;
 
+/**
+ * The phone (phone issue 4.1; PR #609, points 4 and 9): the kinds of an
+ * error after which the message can be in the room. `sent_while_locked`: the
+ * phone sent it, then the app locked before the answer. `started_again`:
+ * "Start again on this phone" ran while the send waited. The composer then
+ * keeps no text to send again and shows the sentence as a status, not as an
+ * error. The values are the error kinds of the phone Rust
+ * (`mobile/src-tauri/src/lock.rs`, `phone.rs`).
+ */
+export const SENT_ANYWAY_KINDS: readonly string[] = ["sent_while_locked", "started_again"];
+
 export const SEND_TIMEOUT_TEXT =
   "The core did not answer in 30 seconds. The message can be in the room or not. Look at the timeline. To send the same text again, click Send again.";
 
@@ -181,6 +192,8 @@ export function Composer(props: {
   // The phone: the page of the room waits for the send (at most SEND_TIME_LIMIT_MS).
   usePageBusy(sending, PAGE_BUSY_SENDING);
   const [error, setError] = useState<string | null>(null);
+  // A sentence after a send that can be in the room (SENT_ANYWAY_KINDS).
+  const [sentAnyway, setSentAnyway] = useState<string | null>(null);
   const [timedOut, setTimedOut] = useState(false);
   const [active, setActive] = useState(0);
   // The `@` whose list the human closed with Escape.
@@ -347,6 +360,7 @@ export function Composer(props: {
     setCaret(event.target.selectionStart);
     setActive(0);
     setError(null);
+    setSentAnyway(null);
   }
 
   function choose(name: string, current: MentionQuery): void {
@@ -376,6 +390,7 @@ export function Composer(props: {
     inFlight.current = true;
     setSending(true);
     setError(null);
+    setSentAnyway(null);
     setTimedOut(false);
     // The recipients are the ones that the "To" line shows now.
     const draft: MessageDraft = {
@@ -396,8 +411,7 @@ export function Composer(props: {
         textBox.current?.focus();
       }
     }, SEND_TIME_LIMIT_MS);
-    try {
-      await onSend(draft);
+    const clearSent = (): void => {
       if (current() && textNow.current === draft.body) {
         // After the time limit, the human can have changed the text. Then
         // the text stays.
@@ -408,14 +422,27 @@ export function Composer(props: {
         setUrgentOn(false);
         setClosedAt(null);
       }
+    };
+    try {
+      await onSend(draft);
+      clearSent();
       if (current()) {
         setTimedOut(false);
         setUnanswered(null);
       }
     } catch (reason) {
-      if (current()) {
+      const coreError = toCoreError(reason);
+      if (SENT_ANYWAY_KINDS.includes(coreError.kind)) {
+        // The message can be in the room: no text to send again.
+        clearSent();
+        if (current()) {
+          setSentAnyway(errorText(coreError));
+          setTimedOut(false);
+          setUnanswered(null);
+        }
+      } else if (current()) {
         // Show the text of the core. Decide on nothing in it.
-        setError(errorText(toCoreError(reason)));
+        setError(errorText(coreError));
         setTimedOut(false);
         setUnanswered(null);
       }
@@ -634,6 +661,11 @@ export function Composer(props: {
         {timedOut && (
           <p id={ids.notice} className="field-error" role="alert">
             {SEND_TIMEOUT_TEXT}
+          </p>
+        )}
+        {sentAnyway !== null && (
+          <p className="composer-sent-anyway" role="status">
+            {sentAnyway}
           </p>
         )}
         <p

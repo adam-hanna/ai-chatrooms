@@ -7,6 +7,7 @@ import { emit } from "@tauri-apps/api/event";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { afterEach, describe, expect, test } from "vitest";
 import { EVENTS } from "../../core/events";
+import { LOCKED_TEXT, onLockedAnswer } from "./lockedAnswer";
 import { transport } from "./transport";
 
 afterEach(() => {
@@ -48,5 +49,39 @@ describe("the phone transport", () => {
       await emit(name, { name, n: 2 });
       expect(seen, name).toEqual([{ name, n: 1 }]);
     }
+  });
+
+  // Phone issue 4.1: the commands of the phone itself go to the phone Rust.
+  test("a command of the phone goes to the phone Rust directly, not to remote_call", async () => {
+    const calls: [string, unknown][] = [];
+    mockIPC((command, args) => {
+      calls.push([command, args]);
+      return null;
+    });
+    await transport.call("phone_open", { computer: "k1" });
+    await transport.call("phone_state", {});
+    expect(calls).toEqual([
+      ["phone_open", { computer: "k1" }],
+      ["phone_state", {}],
+    ]);
+  });
+
+  test("the answer of a locked app tells the shell, then comes to the caller (PR #609, point 3)", async () => {
+    let heard = 0;
+    const stop = onLockedAnswer(() => {
+      heard += 1;
+    });
+    mockIPC(() => {
+      throw { kind: "unavailable", message: LOCKED_TEXT };
+    });
+    await expect(transport.call("list_rooms", {})).rejects.toEqual({
+      kind: "unavailable",
+      message: LOCKED_TEXT,
+    });
+    await expect(transport.call("phone_log", {})).rejects.toBeDefined();
+    expect(heard).toBe(2);
+    stop();
+    await expect(transport.call("list_rooms", {})).rejects.toBeDefined();
+    expect(heard).toBe(2);
   });
 });

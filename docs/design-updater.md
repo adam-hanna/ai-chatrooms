@@ -309,6 +309,10 @@ pub struct UpdateStatus {
     pub last_install: Option<InstallResult>,   // Updated { from, to } | Failed { from, to, text }
     /// U5: the system of this computer, for the lines of section 9.2 that apply to one system.
     pub system: UpdateSystem,                  // "macos" | "windows" | "linux" | "other"
+    /// #604: the macOS program has the ad-hoc signature (the row "Confirm, remote access on" of
+    /// section 9.2), from update/signature.rs. None ("adHocSignature" absent in JSON): not macOS,
+    /// or not known; the dialog then shows the general sentence of the row.
+    pub ad_hoc_signature: Option<bool>,
 }
 
 pub enum UpdateSystem { Macos, Windows, Linux, Other }   // U5; UpdateSystem::of_this_computer()
@@ -358,7 +362,7 @@ Each enum with data has `serde(tag = "kind")`: for example `{ "kind": "open_page
 
 The status is desktop only (section 4.2): `get_update_status` is `Access::DesktopOnly`, and `update://changed` is `EventRule::DesktopOnly` and stays outside `FanoutSink`. So the path of the app in `UpdateOffer.path` and `UpdatePhase::Broken` goes only to the window of the computer. The log gets no such path above debug level.
 
-Not in the status (U5): the state of remote access and the ad-hoc signature that the row "`Confirm`, remote access on" of section 9.2 needs. They come with the phone issues (section 16, U5).
+The row "`Confirm`, remote access on" of section 9.2 needs two facts. The ad-hoc signature is in the status (`ad_hoc_signature`, issue #604). The core reads it from the code signature of its own program: the flag `CS_ADHOC` of the code directory in the `LC_CODE_SIGNATURE` blob of the Mach-O file, with `std::fs` only (no Security framework call, no child process, no `unsafe`; `update/signature.rs`). So a Developer ID build, a certificate of U10 or a new signature after the build gives the right value with no setting of the release build. A file that does not read gives `None`. The state of remote access is not in the status: the UI reads it with `get_remote_access` (`useRemoteState` in `src/features/update/facts.ts`), and the core enforces the rule of section 7.6 itself.
 
 `DataInfo` (`model/view.rs`, section 8.3) gets one field:
 
@@ -410,7 +414,8 @@ pub struct UpdateService;                        // Clone; Tauri state of the ap
 pub struct ServiceParts { pub current_version: String, pub configured: bool,
     pub source: Arc<dyn UpdateSource>, pub life: Arc<dyn AppLife>, pub remote: Arc<dyn RemoteAccess>,
     pub place: PlaceFn, pub opener: Arc<dyn OpenUrl>, pub hold: UpdateHold,
-    pub clock: Arc<dyn WallClock>, pub emit: EmitFn, pub timing: Timing, pub update_now: bool }
+    pub clock: Arc<dyn WallClock>, pub emit: EmitFn, pub timing: Timing, pub update_now: bool,
+    pub ad_hoc_signature: Option<bool> }        // #604: signature::ad_hoc_signature_of_this_app()
 pub struct Timing { first_check, interval, wake, poll, second_ask, progress_gap,
     hold_off_wait, hold_off_retry, install_exit_limit }   // Timing::default(): the times of sections 5.1 and 7
 pub enum ServiceError { Unavailable(String), Invalid(String), Internal(String) }   // the kinds of the commands
@@ -425,11 +430,12 @@ pub enum ServiceError { Unavailable(String), Invalid(String), Internal(String) }
     fn data_dir(&self) -> Option<PathBuf>;
 }
 pub enum HoldError { Stopped, Failed(String) }               // HubError::Stopped gives Stopped
-#[async_trait] pub trait RemoteAccess: Send + Sync {         // RemoteService of the phone design gives it
+#[async_trait] pub trait RemoteAccess: Send + Sync {         // remote::RemoteAccess gives it (#604)
     fn is_on(&self) -> bool;                                 // RemoteState::On or Starting
     async fn stop_for_update(&self);                         // the close code Stopping, reason "update"
 }
-pub struct NoRemoteAccess;                                   // the stand-in until phone 1.1 and 2.1: always off
+// No stand-in (issue #604): lib.rs makes one remote::RemoteAccess, manages it as Tauri state and
+// gives a clone of it to ServiceParts.remote. The tests give the same type, off with no service in it.
 pub trait OpenUrl: Send + Sync { fn open(&self, url: &str) -> Result<(), String>; }   // commands::OpenerUrl
 pub struct NotConfiguredSource;                              // each call: NotConfigured, no request
 pub type PlaceFn = Arc<dyn Fn() -> PlaceFacts + Send + Sync>;
@@ -769,6 +775,7 @@ A restart can bring a macOS question at the computer: a folder permission, or th
 - When remote access is on, `confirm_update(when_idle)` is refused, and the dialog has no button "Restart when they finish" (section 9.2). When remote access goes on during `Waiting`, the end of the work gives `Confirm`, not `Installing` (row 11). This is stricter than the phone design needs: it asks only for the text of section 9.2, which "matters most for 'Restart when they finish'".
 - Only a click in the window of the computer starts `Installing`. A phone cannot call an update command: the bridge refuses it (section 4.2).
 - The phone does not get `update://changed`. It learns of the restart from the stop of remote access with the reason "update" before the shutdown (section 7.2, step 3; phone design 7.3). Phone issue 2.1 builds the close with this reason. Issue U5 builds the call in the install.
+- **The owner of the connection: issue #604.** PR #600 (phone issue 2.1) gave the update service the real handle `remote::RemoteAccess`, so the refusal of `confirm_update(when_idle)` and the stop for the update read the real state (on or starting), and the stop never waits for the lock of the changes and has its own limit. Issue #604 removed the stand-in `NoRemoteAccess` (`lib.rs::UpdateWiring` manages the one handle and gives it to the update service; a test runs the same wiring with the mock runtime of Tauri and attaches a real remote service), added the ad-hoc fact to `UpdateStatus` (section 4.1), the state `unknown` of the dialog (section 9.2), and the core tests of each row with the real handle and the real remote service on 127.0.0.1 (section 12.1).
 - `Installing` with remote access on is still possible: the person at the computer clicks "Restart now". The dialog says what the phone will see.
 
 ## 8. The database copy
@@ -884,13 +891,14 @@ Move the copy, do not duplicate it, so that `backups/` does not keep a second, o
 | `Downloading` | "Downloading 12 of 90 MB". With no total: the count only | Cancel |
 | `Confirm`, no agent works | "The update is ready. The app restarts to install it." | **Restart now**, Later |
 | `Confirm`, agents work | "The update is ready. These agents work now:" with the room and the name of each. "If you restart now, their replies in progress are lost. The agents start this work again after the restart, and can do a part of it two times." | **Restart when they finish**, Restart now, Cancel |
-| `Confirm`, remote access on | The text of the row above or the row "no agent works", and: "Remote access is on. After the restart, this computer can show a question, and the phone waits until someone answers it." On macOS with the ad-hoc signature (a value that the release build sets) the second sentence is: "After the restart, the phone cannot connect until somebody types the password at this computer." (phone design 22.1) | **Restart now**, Later |
+| `Confirm`, remote access on | The text of the row above or the row "no agent works", and: "Remote access is on. After the restart, this computer can show a question, and the phone waits until someone answers it." On macOS with the ad-hoc signature (`UpdateStatus.adHocSignature`, which the core reads from the code signature of its program, section 4.1) the second sentence is: "After the restart, the phone cannot connect until somebody types the password at this computer." (phone design 22.1) | **Restart now**, Later |
 | `Waiting` | "New turns wait. The app restarts when these agents finish:" with "waits for your approval" where it is true. "Messages between agents wait for the moderator until the restart." | Restart now, Cancel |
 | `Installing` | "Installing. The app restarts by itself." The page covers the window and has no button | - |
 | `Broken` | "The update failed, and the app could not be put back. Your data is safe. The earlier app is at <path>." The path is `previousApp`; with no path the last sentence is left out | Open release page |
 | Error | "The update failed: <text>. The app did not change." | **Try again**, Release page |
 
 - "The path" in the rows above is `UpdateOffer.path` (U5). "On macOS" means `UpdateStatus.system` is `macos`.
+- **Remote access not known** (issue #604). The UI reads the state of remote access with `get_remote_access` at the start and at `core://resync`, and takes the view of the payload of each `remote://changed` with no read: `on` (the state `on` or `starting`), `off`, or `unknown` (before the first answer, or after a failed first read; a later failed read keeps the last known value). Only `off` gives the rows with "Restart when they finish". With `unknown`, the row is "`Confirm`, remote access on" with the sentence "The app cannot tell if remote access is on. If it is on, after the restart this computer can show a question, and the phone waits until someone answers it." On macOS with the ad-hoc signature: "The app cannot tell if remote access is on. If it is on, after the restart the phone cannot connect until somebody types the password at this computer." The core refuses `confirm_update(when_idle)` while remote access is on or starting, whatever the UI shows.
 - **The first focus** (review of PR #578, P1-1 and P3-a). The dialog can open by itself while the user types (9.1). So the first focus never goes to a button that changes something in the core (**Update and restart**, **Try again**, **Restart now**, **Restart when they finish**, Skip this version, Cancel, and Close of the Error row, which removes the error), also when it is the first button of the row. The first focus goes to Later, else to a Close that only closes the dialog, else to the title of the dialog (the rows "`Confirm`, agents work" and Error). Later and the other Close buttons only close the dialog. A first button that changes nothing in the core (**Open release page**, which opens the browser) keeps the first focus. When a new row removes the button with the focus, the focus goes to the first-focus control of the new row. The dialogs of Delete room, the trust of a repository and "Full auto for every agent" have the same rule. A key press that was meant for the composer never starts a step.
 - **The switch off** (5.2). The core refuses `start_update` and `check_for_update`, so the rows "Offer, `Install`" and Error, and the line after a restart, have no **Update and restart** and no **Try again** while "Check for updates" is off. They show: "Updates are off. Turn on “Check for updates” in the settings to update the app here." The other buttons stay.
 - **Close** of the Error row calls `dismiss_update_result`, so the offer with "Skip this version" comes back. The dialog also opens by itself when a download ends with an error or with a reason to open the release page (rows 4 and 6 of section 7), not after a cancel.
@@ -1048,9 +1056,9 @@ The updater replaces the program of the user, so a fault here affects each user.
 - The hold, with the real hub and `FakeDriver`: no turn starts between "on" and "off"; a post in this time is stored; "off" wakes each member; a batch that the hub gave out just before "on" is in the answer, also before the supervisor wrote `running`; each refused path of section 7.1 is refused, and each permitted path works; the gate escalates no item during the hold, and an item whose limit passed gets a new limit at "off"; `recover` clears a stored `app_update` reason. `tests/hub_property.rs` gets the hold as a new input, and no delivery is lost.
 - The install order: `update.json`, the end of the core, the end of the watchdog, no live recorded child, `install`, the restart. Also with a turn that runs: its delivery is `pending` with no counted attempt. Also a recorded child that does not end: no install, and a restart in the old version.
 - The restart process (section 6.4): no `child_processes` row, no watchdog entry, and a startup sweep leaves a stand-in process alive.
-- Remote access (section 7.6): with remote access on, `confirm_update(when_idle)` is refused, and the end of the work in `Waiting` gives `Confirm`.
+- Remote access (section 7.6), with the real handle `remote::RemoteAccess` and the real remote service on 127.0.0.1, on and starting (issue #604, `tests/update_service.rs`): `confirm_update(when_idle)` is refused, with no agent and with agents that work, and "Restart now" works; the rule follows a "Turn off"; the end of the work in `Waiting` gives `Confirm`; the status carries the ad-hoc fact.
 - The event: `update://changed` goes out also after `Core::shutdown`.
-- The phone side (with a stand-in `RemoteService`): the install stops remote access with the reason "update" before `Core::shutdown`; the remote rows of section 9.2; "Update the phone app too" only at a change of the minor version. The refusal of each update command from a phone is the test of phone design 5.1.
+- The phone side (with the real `RemoteService` on 127.0.0.1, issue #604): the install stops remote access with the reason "update" before `Core::shutdown`, in its own limit, also while a "Turn on" holds the lock of the changes; the remote rows of section 9.2; "Update the phone app too" only at a change of the minor version. The refusal of each update command from a phone is the test of phone design 5.1.
 - `record.rs`: each row of section 7.4, a damaged file, and the wait for the lock.
 - `store/copy.rs`: no copy for a new database; a copy at a change of the version with no migration; a copy before a migration; the content and the mode; a failure leaves the database at its old version; **a failure after migration 1 of 2, then a second start: no second copy, and the first copy still opens with the migrator of the earlier version**; older copies stay until a complete start; 30 days; Delete room deletes the copy before the room; a damaged copy and a copy without the last migration fail the check; a failed migration row gets no copy; the side files of a partial file go; a SQLite error text holds no path; the case of the review of PR #543 in section 8.3 and a complete start with no way back.
 - The configuration: when `plugins.updater` exists, `requireSignedVersion` is true, it has no `dangerous…` key and no `allowDowngrades`, and it has one `https` endpoint. No updater permission is in `capabilities/`. `tests/architecture.rs`: only `update/source.rs` names the plugin.
@@ -1272,7 +1280,7 @@ These are drafts. They are not on GitHub. Common rules for each issue:
 
 - **Goal.** Sections 5.1, 5.2, 6.4, 7.2, 7.3 and 7.4.
 - **Read first.** Sections 4 to 7; `docs/design.md`, sections 4.4 and 4.5; `instance.rs`; `lib.rs`; `process/watchdog.rs`.
-- **Build.** `UpdateService`, `record.rs`, the real `AppLife`, the stop of remote access with the reason "update" before `Core::shutdown` and the remote rule of section 7.6 (the phone issues 1.1 and 2.1 give `RemoteService`; until they merge, a stand-in that is always off), `end_watchdog` and the check for live recorded children, the wait for the lock, the restart of each package by the rules of 6.4, the window to the front, the flush of the log on Windows, `AICHATROOMS_UPDATE_NOW` in debug builds only.
+- **Build.** `UpdateService`, `record.rs`, the real `AppLife`, the stop of remote access with the reason "update" before `Core::shutdown` and the remote rule of section 7.6 (PR #600 and issue #604 connect the real remote access; section 7.6, "The owner of the connection"), `end_watchdog` and the check for live recorded children, the wait for the lock, the restart of each package by the rules of 6.4, the window to the front, the flush of the log on Windows, `AICHATROOMS_UPDATE_NOW` in debug builds only.
 - **Owns.** `update/mod.rs`, `update/record.rs`, `commands/update.rs`, `lib.rs`, `state.rs`, `instance.rs`, `process/manager.rs`, `process/watchdog.rs` (`end_watchdog`), `tests/update_service.rs`, `tests/ipc.rs` (the update tests), `tests/process_cleanup.rs` (remove `UPDATER_STUB_U5`), `tests/m1_scenario.rs` (only `STUBS_UPD_U5`).
 - **Notes from the review of U1 (PR #537).**
   - The service holds a lock for each write of `settings.updates`: `set_update_settings` and `skip_update`. Read, change and write under that lock, and emit the state of the service, not an `idle` status. Today `set_update_settings` reads and writes in two store calls and emits `UpdateStatus::idle`: two fast clicks can emit in the other order, and after U5 an idle status would clear an offer in the UI.
@@ -1290,7 +1298,7 @@ These are drafts. They are not on GitHub. Common rules for each issue:
   - One answer costs one read of the rooms and two reads for each room that is not closed. A call every 2 s is acceptable; do not ask more often.
 - **Acceptance.** The service, order, restart-process and record tests of 12.1. With the switch off, a test counts zero requests at the server of U3. A cancel works in each state that permits it. No path leaves the hold on without an install.
 - **Built (PR #579).** The contracts that U5 added are in section 4.3. The additions to the types of section 4.1 for the UI (U7): `UpdateOffer.path`, `UpdateStatus.system` (`UpdateSystem`) and `UpdatePhase::Broken { text, previous_app }`; the row `UnknownPackage` of section 9.2. `update.json` got the key `seen` (section 7.4). `skip_update` does not wait for the core; with no core it answers `unavailable`. The review of PR #579 added: the list of `Confirm` read again each 2 s, the order of row 10, no exit during the install (section 7.2), the read of `update.json` under the lock, and the log rule of section 4.3. Issue #585 added the end of row 7 after 5 failed reads and tests for five rules of the review. Not verified: a real install, a real restart, a quit during the install, and the Windows and AppImage paths (each needs a release build; U8 and the proof of section 12.4).
-- **For the phone issue 2.2.** `UpdateStatus` does not hold the state of remote access or the ad-hoc signature of the build, which the row "`Confirm`, remote access on" of section 9.2 needs: issue 2.2 feeds these two facts to the UI (and gives `RemoteService` to the update service as its `RemoteAccess`). Until then the UI takes both as "off".
+- **Remote access (issue #604).** Phone issue 2.2 (PR #596) gave the UI the state of remote access. Issue #604 owns the connection to the update service (section 7.6, "The owner of the connection"): the real handle with no stand-in, `UpdateStatus.ad_hoc_signature`, and the state `unknown` of the dialog (section 9.2).
 - **Wave 3, size L, high risk. Live: no.** For a smaller first version, "Restart when they finish" (rows 9, 11 and 12) can be a PR of its own.
 
 ### U6 The release workflow and the scripts

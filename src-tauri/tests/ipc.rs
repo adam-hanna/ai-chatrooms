@@ -110,8 +110,8 @@ mod update_stand_ins {
     use ai_chatrooms::events;
     use ai_chatrooms::state::UpdateHold;
     use ai_chatrooms::update::{
-        AppLife, NoRemoteAccess, OpenPageReason, OpenUrl, Package, PlaceFacts, ProgressFn, Release,
-        ServiceParts, StopError, Timing, UpdateAction, UpdateError, UpdateService, UpdateSource,
+        AppLife, OpenPageReason, OpenUrl, Package, PlaceFacts, ProgressFn, Release, ServiceParts,
+        StopError, Timing, UpdateAction, UpdateError, UpdateService, UpdateSource,
     };
     use tauri::test::MockRuntime;
     use tauri::{AppHandle, Manager};
@@ -185,7 +185,13 @@ mod update_stand_ins {
             configured: false,
             source: Arc::new(CountingSource(Arc::clone(&calls.source))),
             life: Arc::new(NoLife),
-            remote: Arc::new(NoRemoteAccess),
+            // The handle of remote access that the test app manages, as in
+            // `lib.rs` (issue #604).
+            remote: Arc::new(
+                app.state::<ai_chatrooms::remote::RemoteAccess>()
+                    .inner()
+                    .clone(),
+            ),
             place: Arc::new(|| {
                 PlaceFacts::of(UpdateAction::OpenPage {
                     reason: OpenPageReason::UnknownPackage,
@@ -199,6 +205,7 @@ mod update_stand_ins {
             }),
             timing: Timing::default(),
             update_now: false,
+            ad_hoc_signature: None,
         });
         app.manage(service);
         app.manage(calls);
@@ -2751,6 +2758,7 @@ fn remote_off() -> aichatrooms_remote::view::RemoteAccessView {
         checked: false,
         system_warning: None,
         start_at_login: false,
+        start_at_login_unknown: false,
         stay_awake: aichatrooms_remote::view::StayAwake::default(),
         own_relay: None,
         phones: Vec::new(),

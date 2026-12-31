@@ -24,7 +24,7 @@ import {
 const LINUX: UpdateFacts = {
   system: "linux",
   appName: "Test App",
-  remoteOn: false,
+  remote: "off",
   adHocSignature: false,
 };
 const MAC: UpdateFacts = { ...LINUX, system: "macos" };
@@ -238,7 +238,7 @@ describe("the rows of section 9.2", () => {
   });
 
   test("Confirm, remote access on: no Restart when they finish", () => {
-    const remote = { ...LINUX, remoteOn: true };
+    const remote: UpdateFacts = { ...LINUX, remote: "on" };
     const idle = view(status({ phase: { kind: "confirm", working: [] } }), remote);
     expect(idle.row).toBe("confirm_remote");
     expect(texts(idle)).toEqual([
@@ -258,7 +258,7 @@ describe("the rows of section 9.2", () => {
   });
 
   test("Confirm, remote access on, macOS with the ad-hoc signature: the password sentence", () => {
-    const facts = { ...MAC, remoteOn: true, adHocSignature: true };
+    const facts: UpdateFacts = { ...MAC, remote: "on", adHocSignature: true };
     const result = view(status({ phase: { kind: "confirm", working: [] } }), facts);
     expect(texts(result)).toEqual([
       "The update is ready. The app restarts to install it.",
@@ -267,10 +267,35 @@ describe("the rows of section 9.2", () => {
     // The ad-hoc value counts only on macOS.
     const other = view(status({ phase: { kind: "confirm", working: [] } }), {
       ...LINUX,
-      remoteOn: true,
+      remote: "on",
       adHocSignature: true,
     });
     expect(texts(other)[1]).toMatch(/^Remote access is on\. After the restart, this computer can/);
+  });
+
+  test("Confirm, remote access unknown: the safe side, with its own sentence (issue #604)", () => {
+    const unknown: UpdateFacts = { ...LINUX, remote: "unknown" };
+    for (const working of [[], WORKING]) {
+      const result = view(status({ phase: { kind: "confirm", working } }), unknown);
+      expect(result.row).toBe("confirm_remote");
+      expect(texts(result).at(-1)).toBe(
+        "The app cannot tell if remote access is on. If it is on, after the restart this computer can show a question, and the phone waits until someone answers it.",
+      );
+      // No "Restart when they finish" unless remote access is known off.
+      expect(buttons(result)).toEqual(["**Restart now**", "Later"]);
+      expect(firstFocus(result)?.label).toBe("Later");
+    }
+    const adHoc = view(status({ phase: { kind: "confirm", working: [] } }), {
+      ...MAC,
+      remote: "unknown",
+      adHocSignature: true,
+    });
+    expect(texts(adHoc).at(-1)).toBe(
+      "The app cannot tell if remote access is on. If it is on, after the restart the phone cannot connect until somebody types the password at this computer.",
+    );
+    // Only a known "off" gives "Restart when they finish".
+    const off = view(status({ phase: { kind: "confirm", working: WORKING } }), LINUX);
+    expect(buttons(off)).toEqual(["**Restart when they finish**", "Restart now", "Cancel"]);
   });
 
   test("Waiting: the agents, waits for your approval where it is true", () => {
@@ -409,7 +434,7 @@ describe("the first focus (section 9.2)", () => {
     expect(focus(status({ error: "no", autoCheck: false }))).toBe("title");
     // Confirm with no agent, and with remote access on: Later, not Restart now.
     expect(focus(status({ phase: { kind: "confirm", working: [] } }))).toBe("Later");
-    const remote = { ...LINUX, remoteOn: true };
+    const remote: UpdateFacts = { ...LINUX, remote: "on" };
     expect(focus(status({ phase: { kind: "confirm", working: WORKING } }), remote)).toBe("Later");
     // Confirm with agents at work: no Later and no Close, so the title.
     expect(focus(status({ phase: { kind: "confirm", working: WORKING } }))).toBe("title");
