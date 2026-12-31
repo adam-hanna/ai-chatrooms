@@ -288,7 +288,7 @@ async fn while_locked_no_command_leaves_the_phone() {
 /// Phone issue 4.1: the UI shows the button of the camera only when the
 /// view says that this build can scan (only Android), also while locked.
 #[tokio::test]
-async fn the_view_says_if_the_camera_can_scan() {
+async fn the_view_gives_the_camera_and_the_short_key_of_this_phone() {
     assert_eq!(CAN_SCAN, cfg!(target_os = "android"));
     for lock_on in [false, true] {
         let rig = rig(Plan {
@@ -299,6 +299,18 @@ async fn the_view_says_if_the_camera_can_scan() {
         let view = serde_json::to_value(rig.phone.view().await).unwrap();
         assert_eq!(view["locked"], json!(lock_on));
         assert_eq!(view["canScan"], json!(CAN_SCAN));
+        // The short key of this phone shows only while the app is unlocked.
+        if lock_on {
+            assert_eq!(view["shortKey"], Value::Null);
+        } else {
+            let short = view["shortKey"].as_str().unwrap();
+            assert_eq!(short.len(), 8);
+            assert!(
+                short
+                    .chars()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+            );
+        }
     }
 }
 
@@ -396,8 +408,34 @@ async fn only_the_proof_unlocks_and_the_unlock_gives_one_resync() {
             .any(|frame| matches!(frame, FromPhone::Interest { front: true, .. }))
     })
     .await;
+    // The UI says its room; a lock ends that interest: the frame after the
+    // lock names no room (so an unlock cannot say the old room again).
+    rig.phone
+        .interest(Some("r1".into()), Some("Billing".into()))
+        .await
+        .unwrap();
+    until("the interest in the room", || {
+        computer.control().iter().any(|frame| {
+            matches!(frame, FromPhone::Interest { room: Some(room), front: true } if room == "r1")
+        })
+    })
+    .await;
     // A lock again: no content after it.
     rig.phone.lock_now().await;
+    until("the interest with no room", || {
+        matches!(
+            computer
+                .control()
+                .iter()
+                .rev()
+                .find(|frame| matches!(frame, FromPhone::Interest { .. })),
+            Some(FromPhone::Interest {
+                room: None,
+                front: false
+            })
+        )
+    })
+    .await;
     rig.ui.clear();
     rig.computer.push(Push::Event {
         seq: 9,
@@ -474,6 +512,43 @@ async fn five_minutes_in_the_background_lock_the_app() {
     rig.phone.resumed().await;
     assert!(rig.phone.is_locked());
     assert!(rig.ui.names().contains(&ui::PHONE_LOCKED.to_owned()));
+}
+
+/// The last interest frame that the computer got.
+fn last_interest(computer: &StandIn) -> Option<(Option<String>, bool)> {
+    computer
+        .control()
+        .iter()
+        .rev()
+        .find_map(|frame| match frame {
+            FromPhone::Interest { room, front } => Some((room.clone(), *front)),
+            _ => None,
+        })
+}
+
+#[tokio::test]
+async fn the_background_ends_the_interest_in_the_room_and_the_front_says_it_again() {
+    let rig = rig(Plan::default()).await;
+    rig.connected().await;
+    rig.phone
+        .interest(Some("r1".into()), Some("Billing".into()))
+        .await
+        .unwrap();
+    let computer = rig.computer.clone();
+    until("the room in front", || {
+        last_interest(&computer) == Some((Some("r1".to_owned()), true))
+    })
+    .await;
+    rig.phone.suspended().await;
+    until("not in front", || {
+        last_interest(&computer) == Some((Some("r1".to_owned()), false))
+    })
+    .await;
+    rig.phone.resumed().await;
+    until("in front again", || {
+        last_interest(&computer) == Some((Some("r1".to_owned()), true))
+    })
+    .await;
 }
 
 // ---------------------------------------------------------------------------

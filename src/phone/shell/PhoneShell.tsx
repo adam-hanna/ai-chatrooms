@@ -18,10 +18,12 @@
 // - A read that started before a lock or an unlock gives nothing: each read
 //   has the number of the lock state that it started in.
 
-import { type JSX, useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, type JSX, useCallback, useEffect, useRef, useState } from "react";
 import { App } from "../../App";
 import type { LinkState } from "../../bindings/LinkState";
+import { EVENTS } from "../../core/events";
 import { clearParseCache } from "../../features/markdown/runner";
+import { RoomInFrontContext } from "../../state/roomInFront";
 import { errorKind, errorMessage, PhoneShellContext } from "./context";
 import { type PhoneApi, phoneApi } from "./phoneApi";
 import {
@@ -35,11 +37,13 @@ import {
   type PairingStep,
   ReadFailedScreen,
   StartingScreen,
+  useLinkMemory,
 } from "./screens";
 import {
   isRemovalProblem,
   NOT_TOLD_TEXT,
-  noticeText,
+  type NoticePart,
+  noticeParts,
   PAIRING_STOPPED,
   READ_FAILED_START,
   RESTARTED_TEXT,
@@ -48,7 +52,7 @@ import {
 import { PHONE_EVENTS, type PhoneNotice, type PhoneView } from "./types";
 
 /** One notice of the phone in the app. */
-type ShownNotice = { id: number; text: string; problem: boolean };
+type ShownNotice = { id: number; parts: NoticePart[]; problem: boolean };
 
 export type PhoneShellProps = {
   api?: PhoneApi;
@@ -56,12 +60,17 @@ export type PhoneShellProps = {
   renderApp?: () => JSX.Element;
 };
 
-/** The view of a locked app: the lock only, as `Phone::locked_view` gives it. */
-function lockedView(view: PhoneView | null): PhoneView | null {
-  if (view === null) return null;
+/**
+ * The view of a locked app: the lock only, as `Phone::locked_view` gives it
+ * (design 16.1). It keeps what the lock screen and "Start again" need and
+ * what tells nothing of a computer: the status of the screen lock, the build
+ * facts and the version. No computer, no key, no link, no settings.
+ */
+export function lockedView(view: PhoneView): PhoneView {
   return {
     ...view,
     locked: true,
+    shortKey: null,
     keyProblem: null,
     listProblem: null,
     settingsProblem: null,
@@ -115,6 +124,18 @@ export function PhoneShell(props: PhoneShellProps): JSX.Element {
   // The number of the last pairing (a scan or a text). An answer of an older
   // one changes nothing.
   const attempt = useRef(0);
+  // The room that the app says it shows (`RoomInFrontContext`), and the last
+  // interest that went to the phone Rust (`undefined`: none yet, or say it
+  // again). A ref: the effect of the app runs before the effect of the shell
+  // in the same commit, so the shell reads the room of this commit.
+  const reported = useRef<{ room: string; name: string | null } | null>(null);
+  const [told, setTold] = useState(0);
+  const [resend, setResend] = useState(0);
+  const lastSent = useRef<string | null | undefined>(undefined);
+  const tellRoomInFront = useCallback((room: string | null, name: string | null) => {
+    reported.current = room === null ? null : { room, name };
+    setTold((value) => value + 1);
+  }, []);
 
   const read = useCallback(() => {
     const at = generation.current;
@@ -142,14 +163,18 @@ export function PhoneShell(props: PhoneShellProps): JSX.Element {
     setPairing(null);
     setConnectedOnce(null);
     setFlash(null);
+    // The lock ends the interest (the phone Rust forgets the room too):
+    // after the unlock the shell says the room again from nothing.
+    reported.current = null;
+    lastSent.current = undefined;
     clearParseCache();
     read();
   }, [read]);
 
-  const addNotice = useCallback((text: string, problem: boolean) => {
+  const addNotice = useCallback((parts: NoticePart[], problem: boolean) => {
     nextNotice.current += 1;
     const id = nextNotice.current;
-    setNotices((current) => [...current, { id, text, problem }]);
+    setNotices((current) => [...current, { id, parts, problem }]);
   }, []);
 
   // The listeners first, then the first read (point 2).
@@ -181,11 +206,20 @@ export function PhoneShell(props: PhoneShellProps): JSX.Element {
         (payload) => {
           const notice = readNotice(payload);
           if (notice !== null && shownInApp(notice.kind)) {
-            addNotice(noticeText(notice), isRemovalProblem(notice.kind));
+            addNotice(noticeParts(notice), isRemovalProblem(notice.kind));
           }
         },
       ],
-      [PHONE_EVENTS.restarted, () => addNotice(RESTARTED_TEXT, true)],
+      [PHONE_EVENTS.restarted, () => addNotice([RESTARTED_TEXT], true)],
+      // After a resync the shell says its interest again. The client also
+      // says the last one after each Welcome (phone design 6.3).
+      [
+        EVENTS.coreResync,
+        () => {
+          lastSent.current = undefined;
+          setResend((value) => value + 1);
+        },
+      ],
     ];
     Promise.all(handlers.map(([event, handler]) => api.listen(event, handler))).then(
       (unlisten) => {
@@ -209,6 +243,7 @@ export function PhoneShell(props: PhoneShellProps): JSX.Element {
   // The open computer answered once: the app shows from now on, also while
   // the link tries again (design 12).
   const open = view?.open ?? null;
+  const memory = useLinkMemory(view !== null && !view.locked ? view.link : null, open);
   const connectedNow = view !== null && !view.locked && view.link?.kind === "connected";
   useEffect(() => {
     if (connectedNow && open !== null) setConnectedOnce(open);
@@ -388,6 +423,7 @@ export function PhoneShell(props: PhoneShellProps): JSX.Element {
         api={api}
         computer={computer?.called ?? "the computer"}
         link={view.link}
+        memory={memory}
         onChoose={() => setChoosing(true)}
       />
     );
@@ -395,13 +431,40 @@ export function PhoneShell(props: PhoneShellProps): JSX.Element {
     appShown = true;
     screen = (
       <>
-        <NoConnectionLine api={api} link={view.link} onChoose={() => setChoosing(true)} />
-        <div className="phone-shell-app">{renderApp()}</div>
+        <NoConnectionLine
+          api={api}
+          link={view.link}
+          memory={memory}
+          onChoose={() => setChoosing(true)}
+        />
+        <div className="phone-shell-app">
+          <RoomInFrontContext.Provider value={tellRoomInFront}>
+            {renderApp()}
+          </RoomInFrontContext.Provider>
+        </div>
       </>
     );
   }
 
   const unlocked = view !== null && !view.locked;
+  // The room in front: only while the app shows. The lock screen, the list
+  // of computers, pairing and "Connecting" show no room. When the app goes
+  // from the screen its room goes too; when it shows again, it says its room.
+  useEffect(() => {
+    void told;
+    void resend;
+    if (!appShown) reported.current = null;
+    if (!unlocked) return;
+    const room = reported.current;
+    const key = room === null ? null : `${room.room}\n${room.name ?? ""}`;
+    if (lastSent.current === key) return;
+    lastSent.current = key;
+    api.interest(room?.room ?? null, room?.name ?? null).catch(() => {
+      // A refusal (locked, or no link yet): say it at the next chance.
+      if (lastSent.current === key) lastSent.current = undefined;
+    });
+  }, [api, unlocked, appShown, told, resend]);
+
   return (
     <PhoneShellContext.Provider value={shell}>
       <div
@@ -417,7 +480,20 @@ export function PhoneShell(props: PhoneShellProps): JSX.Element {
                 className={notice.problem ? "notice notice-error" : "notice"}
                 role={notice.problem ? "alert" : "status"}
               >
-                <span>{notice.text}</span>{" "}
+                <span>
+                  {notice.parts.map((part, index) =>
+                    typeof part === "string" ? (
+                      // The parts of one notice do not change: the place is a stable key.
+                      // biome-ignore lint/suspicious/noArrayIndexKey: the parts never move.
+                      <Fragment key={index}>{part}</Fragment>
+                    ) : (
+                      // biome-ignore lint/suspicious/noArrayIndexKey: the parts never move.
+                      <Fragment key={index}>
+                        "<bdi>{part.name}</bdi>"
+                      </Fragment>
+                    ),
+                  )}
+                </span>{" "}
                 <button
                   type="button"
                   onClick={() =>

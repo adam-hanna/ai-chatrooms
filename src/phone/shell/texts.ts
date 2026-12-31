@@ -56,7 +56,7 @@ export function reasonText(reason: Reason): string {
     case "unreachable":
       return "The computer does not answer. If it removed this phone, pair it again.";
     case "waits_for_password":
-      return "The computer does not answer. After an update, macOS can wait for a person to type the password at the computer.";
+      return `The computer does not answer. ${PASSWORD_HINT}`;
     case "offline":
       return "The phone has no network.";
     case "code_used":
@@ -97,16 +97,6 @@ function unknownReason(_reason: never): string {
   return "The phone cannot reach the computer now.";
 }
 
-/** The reasons after which the phone tries again by itself (`CloseCode::tries_again`, design 7.3). */
-export function triesAgain(reason: Reason): boolean {
-  return (
-    reason.kind === "stopping" ||
-    reason.kind === "unreachable" ||
-    reason.kind === "offline" ||
-    reason.kind === "waits_for_password"
-  );
-}
-
 // ---------------------------------------------------------------------------
 // The line with no connection (design 12)
 
@@ -135,51 +125,87 @@ export const NOTICE_KINDS = [
 
 export type NoticeKindName = (typeof NOTICE_KINDS)[number];
 
-/** A name in a text, as the computer gave it, in quotes. */
-function quoted(name: string | null): string {
-  return `"${name === null || name.trim() === "" ? "?" : name}"`;
+/**
+ * A name of the computer as the phone shows it: no control or format
+ * character (Unicode Cc and Cf, also each mark that changes the direction of
+ * text), no line or paragraph separator, and no white space at the ends, as
+ * `pairing::clean_name` of the shared crate (review of PR #626, P3-6). The
+ * name is not cut. `?` when nothing is left.
+ */
+export function cleanName(raw: string | null): string {
+  const kept = (raw ?? "").replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, "").trim();
+  return kept === "" ? "?" : kept;
 }
 
-const NOTICE_TEXTS: Record<NoticeKindName, (notice: PhoneNotice) => string> = {
+/** A part of the text of a notice: words, or a name that the screen isolates (`<bdi>`). */
+export type NoticePart = string | { name: string };
+
+function nameOf(raw: string | null): NoticePart {
+  return { name: cleanName(raw) };
+}
+
+const NOTICE_PARTS: Record<NoticeKindName, (notice: PhoneNotice) => NoticePart[]> = {
   approval: (n) =>
     n.count > 1
-      ? `${quoted(n.roomName)}: ${n.count} approvals wait.`
+      ? [nameOf(n.roomName), `: ${n.count} approvals wait.`]
       : n.memberName !== null
-        ? `${quoted(n.roomName)}: ${quoted(n.memberName)} needs approval.`
-        : `${quoted(n.roomName)}: an approval waits.`,
+        ? [nameOf(n.roomName), ": ", nameOf(n.memberName), " needs approval."]
+        : [nameOf(n.roomName), ": an approval waits."],
   agent_error: (n) =>
     n.count > 1
-      ? `${quoted(n.roomName)}: ${n.count} agents stopped with an error.`
-      : `${quoted(n.roomName)}: ${n.memberName !== null ? quoted(n.memberName) : "an agent"} stopped with an error.`,
+      ? [nameOf(n.roomName), `: ${n.count} agents stopped with an error.`]
+      : n.memberName !== null
+        ? [nameOf(n.roomName), ": ", nameOf(n.memberName), " stopped with an error."]
+        : [nameOf(n.roomName), ": an agent stopped with an error."],
   guardrail: (n) =>
     n.count > 1
-      ? `${quoted(n.roomName)}: ${n.count} messages wait for your decision.`
-      : `${quoted(n.roomName)}: a message waits for your decision.`,
-  quiet: (n) => `${quoted(n.roomName)} is quiet.`,
+      ? [nameOf(n.roomName), `: ${n.count} messages wait for your decision.`]
+      : [nameOf(n.roomName), ": a message waits for your decision."],
+  quiet: (n) => [nameOf(n.roomName), " is quiet."],
   api_key_route: (n) =>
     n.count > 1
-      ? `${quoted(n.roomName)}: ${n.count} agents now use your API key.`
-      : `${quoted(n.roomName)}: ${n.memberName !== null ? quoted(n.memberName) : "an agent"} now uses your API key.`,
-  new_phone: (n) =>
-    `A new phone ${quoted(n.memberName)} connected to ${quoted(n.roomName)}. If it is not yours, remove it at the computer.`,
-  not_saved: (n) =>
-    `The removal is in effect, but ${quoted(n.roomName)} did not save it. After a restart of the app on the computer, the phone can be in the list again. Check the list of phones at the computer.`,
-  not_removed: (n) =>
-    `${quoted(n.roomName)} did not remove the phone. The list of phones is as before.`,
-  removed: (n) => `The phone ${quoted(n.memberName)} was removed.`,
-  removal_pending: () =>
+      ? [nameOf(n.roomName), `: ${n.count} agents now use your API key.`]
+      : n.memberName !== null
+        ? [nameOf(n.roomName), ": ", nameOf(n.memberName), " now uses your API key."]
+        : [nameOf(n.roomName), ": an agent now uses your API key."],
+  new_phone: (n) => [
+    "A new phone ",
+    nameOf(n.memberName),
+    " connected to ",
+    nameOf(n.roomName),
+    ". If it is not yours, remove it at the computer.",
+  ],
+  not_saved: (n) => [
+    "The removal is in effect, but ",
+    nameOf(n.roomName),
+    " did not save it. After a restart of the app on the computer, the phone can be in the list again. Check the list of phones at the computer.",
+  ],
+  not_removed: (n) => [
+    nameOf(n.roomName),
+    " did not remove the phone. The list of phones is as before.",
+  ],
+  removed: (n) => ["The phone ", nameOf(n.memberName), " was removed."],
+  removal_pending: () => [
     "The removal did not end yet. The computer can show a question first. Check the list of phones at the computer later.",
+  ],
 };
 
 function isKnownKind(kind: string): kind is NoticeKindName {
   return (NOTICE_KINDS as readonly string[]).includes(kind);
 }
 
-/** The text of a notice in the app. A kind that this build does not know gets a general text. */
-export function noticeText(notice: PhoneNotice): string {
+/** The parts of the text of a notice. A kind that this build does not know gets a general text. */
+export function noticeParts(notice: PhoneNotice): NoticePart[] {
   return isKnownKind(notice.kind)
-    ? NOTICE_TEXTS[notice.kind](notice)
-    : "Something on your computer needs your attention.";
+    ? NOTICE_PARTS[notice.kind](notice)
+    : ["Something on your computer needs your attention."];
+}
+
+/** The text of a notice, with each name in quotes (for a test and a screen reader). */
+export function noticeText(notice: PhoneNotice): string {
+  return noticeParts(notice)
+    .map((part) => (typeof part === "string" ? part : `"${part.name}"`))
+    .join("");
 }
 
 /**
@@ -245,10 +271,22 @@ export const PAIR_STOPPING = "Stopping the pairing… This can take up to 2 seco
 export const PAIR_SCAN_BUSY = "Waiting for the camera…";
 
 export const CONNECTING_TITLE = "Connecting";
+/** The heading of a link that stopped: the phone does not try by itself. */
+export const NO_CONNECTION_TITLE = "No connection";
 export const CHOOSE_ANOTHER = "Choose another computer";
 
 export const OTHER_PHONE_HINT =
-  "Type the short key of the other phone: the first 8 characters of its key, as the list of phones at the computer shows them. The phone app cannot read that list.";
+  "Type the short key of the other phone, as the list of phones at the computer shows it, or as 'Remove another phone' on the other phone shows it. The phone app cannot read the list of the computer.";
+/** P2-B of the review of PR #626: the key of this phone is not the way to remove it. */
+export const OWN_KEY_TEXT =
+  "This is the short key of this phone. To remove this phone, use Remove this computer.";
+export const SHORT_KEY_FORM =
+  "A short key has 8 characters: the digits 0 to 9 and the letters a to f.";
+/** The answer of the phone Rust says only that the request went (P3-4 of the review of PR #626). */
+export const REQUEST_SENT_TEXT =
+  "The request went to the computer. While the phone is connected, a notice shows the result.";
+export const TURN_OFF_SENT_TEXT =
+  "The request went to the computer. When the computer turns remote access off, the line at the top says so.";
 export const TURN_OFF_QUESTION =
   "Turn off remote access on the computer? Each phone loses its connection. Only a person at the computer can turn it on again.";
 export const NEWER_PHONE_APP = "A newer phone app exists.";

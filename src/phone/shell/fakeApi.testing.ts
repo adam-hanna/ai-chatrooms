@@ -5,6 +5,7 @@
 import { vi } from "vitest";
 import type { LinkState } from "../../bindings/LinkState";
 import type { UnlistenFn } from "../../core/transport";
+import { LOCKED_TEXT } from "../core/lockedAnswer";
 import type { PhoneApi } from "./phoneApi";
 import type { ComputerView, PhoneSettings, PhoneView } from "./types";
 
@@ -40,6 +41,9 @@ export const SETTINGS: PhoneSettings = {
   name: "Test phone",
 };
 
+/** The short key of the phone of the tests. */
+export const OWN_SHORT_KEY = "e5e5e5e5";
+
 export const CONNECTED: LinkState = { kind: "connected", relayed: false };
 
 /** A view of an open, connected computer. */
@@ -49,6 +53,7 @@ export function openView(change: Partial<PhoneView> = {}): PhoneView {
     deviceLock: "set",
     mockComputer: false,
     canScan: false,
+    shortKey: OWN_SHORT_KEY,
     version: "1.2.3",
     keyProblem: null,
     listProblem: null,
@@ -67,6 +72,7 @@ export function openView(change: Partial<PhoneView> = {}): PhoneView {
 export function lockedView(): PhoneView {
   return openView({
     locked: true,
+    shortKey: null,
     computers: [],
     open: null,
     link: null,
@@ -143,6 +149,13 @@ export function fakePhoneApi(first: PhoneView = openView()) {
       order.push("removePhone");
       return Promise.resolve();
     }),
+    // Not in `order`: the shell says the interest at each change of screen.
+    // As the phone Rust, the fake refuses it while the view is locked.
+    interest: fn<"interest">((_room: string | null, _name: string | null) =>
+      view.locked
+        ? Promise.reject({ kind: "unavailable", message: LOCKED_TEXT })
+        : Promise.resolve(),
+    ),
     turnOff: fn<"turnOff">(answer("turnOff", () => undefined)),
     startAgain: fn<"startAgain">(answer("startAgain", () => undefined)),
     appInfo: fn<"appInfo">(() => {

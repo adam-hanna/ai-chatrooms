@@ -13,6 +13,7 @@ import {
   type FakePhone,
   fakePhoneApi,
   NOTICE_LIMIT_TEXT,
+  OWN_SHORT_KEY,
   openView,
   pending,
   SETTINGS,
@@ -23,9 +24,13 @@ import {
   NEWER_PHONE_APP,
   NO_DEVICE_LOCK_TEXT,
   NOT_TOLD_TEXT,
+  OWN_KEY_TEXT,
   REMOVE_COMPUTER_QUESTION,
+  REQUEST_SENT_TEXT,
+  SHORT_KEY_FORM,
   START_AGAIN_LABEL,
   TURN_OFF_QUESTION,
+  TURN_OFF_SENT_TEXT,
 } from "./texts";
 import type { PhoneView } from "./types";
 
@@ -154,17 +159,41 @@ describe("This phone", () => {
     const other = part("Other phones");
     const submit = other.getByRole("button", { name: "Remove the phone" }) as HTMLButtonElement;
     expect(submit.disabled).toBe(true);
-    fireEvent.change(other.getByLabelText("Short key of the phone"), { target: { value: "xyz" } });
+    fireEvent.change(other.getByLabelText("Short key of the other phone"), {
+      target: { value: "xyz" },
+    });
     expect(submit.disabled).toBe(true);
-    fireEvent.change(other.getByLabelText("Short key of the phone"), {
+    // The button is off, and a sentence says why.
+    expect(other.getByText(SHORT_KEY_FORM)).toBeTruthy();
+    fireEvent.change(other.getByLabelText("Short key of the other phone"), {
       target: { value: "AB12CD34" },
     });
     expect(submit.disabled).toBe(false);
     await settle(() => fireEvent.click(submit));
     expect(phone.api.removePhone).toHaveBeenCalledWith("ab12cd34", "ab12cd34");
-    expect(
-      other.getByText("The request went to the computer. A notice shows the result."),
-    ).toBeTruthy();
+    expect(other.getByText(REQUEST_SENT_TEXT)).toBeTruthy();
+  });
+
+  test("shows the short key of this phone, and refuses it with the right way (P2-B)", async () => {
+    const { phone } = renderGroup();
+    await settle();
+    const other = part("Other phones");
+    expect(other.getByText(OWN_SHORT_KEY)).toBeTruthy();
+    fireEvent.change(other.getByLabelText("Short key of the other phone"), {
+      target: { value: OWN_SHORT_KEY.toUpperCase() },
+    });
+    expect(other.getByText(OWN_KEY_TEXT)).toBeTruthy();
+    const submit = other.getByRole("button", { name: "Remove the phone" }) as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+    fireEvent.submit(submit.closest("form") as HTMLFormElement);
+    await settle();
+    expect(phone.api.removePhone).not.toHaveBeenCalled();
+  });
+
+  test("with no key yet, the group says so", async () => {
+    renderGroup(openView({ shortKey: null }));
+    await settle();
+    expect(screen.getByText("The short key of this phone is not known yet.")).toBeTruthy();
   });
 
   test("a refusal of the computer shows as it came (PR #600)", async () => {
@@ -175,7 +204,7 @@ describe("This phone", () => {
     phone.api.removePhone.mockRejectedValueOnce({ kind: "unavailable", message });
     renderGroup(view, phone);
     const other = part("Other phones");
-    fireEvent.change(other.getByLabelText("Short key of the phone"), {
+    fireEvent.change(other.getByLabelText("Short key of the other phone"), {
       target: { value: "ab12cd34" },
     });
     await click("Remove the phone", other);
@@ -190,7 +219,10 @@ describe("This phone", () => {
     expect(phone.api.turnOff).not.toHaveBeenCalled();
     await click("Turn off", remote);
     expect(phone.api.turnOff).toHaveBeenCalledOnce();
-    expect(remote.getByText("Remote access is off on the computer.")).toBeTruthy();
+    // The answer says only that the request went: the line of the shell
+    // shows "Remote access is off" when the computer did it (P3-4).
+    expect(remote.getByText(TURN_OFF_SENT_TEXT)).toBeTruthy();
+    expect(remote.queryByText("Remote access is off on the computer.")).toBeNull();
   });
 
   test("the version, and 'A newer phone app exists.' when the computer has a newer patch", async () => {

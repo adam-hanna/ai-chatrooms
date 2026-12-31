@@ -235,6 +235,10 @@ pub struct PhoneView {
     /// (`phone_scan`): only Android in this version. The UI shows the
     /// button of the camera only when it is `true` (phone issue 4.1).
     pub can_scan: bool,
+    /// The short key of this phone (`pairing::short_key` of its device
+    /// key): the 8 characters that the list of phones of a computer shows.
+    /// `None` while locked or with no device key (phone issue 4.1).
+    pub short_key: Option<String>,
     pub version: String,
     /// Why the phone has no key: then "Start again on this phone".
     pub key_problem: Option<String>,
@@ -602,6 +606,7 @@ impl Phone {
         };
         if locked {
             tracing::info!("phone: locked");
+            self.forget_room();
             self.say_interest().await;
         }
     }
@@ -697,6 +702,7 @@ impl Phone {
         };
         if locked {
             tracing::info!("phone: locked after the time in the background");
+            self.forget_room();
         }
         // Again at each return: Android can make the window of the activity
         // again, with no flag.
@@ -745,7 +751,10 @@ impl Phone {
         let inner = self.inner.lock().await;
         view.key_problem = match &inner.key {
             Some(KeyState::Problem(why)) => Some(why.clone()),
-            Some(KeyState::Ready(_)) => None,
+            Some(KeyState::Ready(net)) => {
+                view.short_key = Some(pairing::short_key(&net.device_key()));
+                None
+            }
             None => Some("The key of this phone is not ready yet.".to_owned()),
         };
         let open = inner.active.as_ref().map(|active| active.key.clone());
@@ -796,6 +805,7 @@ impl Phone {
             device_lock: self.device_lock(),
             mock_computer: crate::MOCK_COMPUTER,
             can_scan: CAN_SCAN,
+            short_key: None,
             version: self.app_version.clone(),
             key_problem: None,
             list_problem: None,
@@ -1008,6 +1018,16 @@ impl Phone {
         };
         self.say_interest().await;
         Ok(())
+    }
+
+    /// A lock ends the interest in the room: the UI of the lock screen
+    /// shows no room, and after the unlock the UI says its room again
+    /// (phone issue 4.1, review of PR #626, P2-A).
+    fn forget_room(&self) {
+        *self
+            .open_room
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = OpenRoom::default();
     }
 
     /// Tells the computer the room and if the app is in front and not

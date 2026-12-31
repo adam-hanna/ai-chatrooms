@@ -2,6 +2,7 @@ import {
   type JSX,
   type ReactNode,
   useCallback,
+  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -39,6 +40,7 @@ import {
 import { Wizard, type WizardProps } from "./features/wizard/Wizard";
 import type { CoreActions, CoreApi } from "./state/controller";
 import type { UiState } from "./state/reducer";
+import { RoomInFrontContext } from "./state/roomInFront";
 import { useCore } from "./state/useCore";
 import "./App.css";
 import "./App.phone.css";
@@ -918,6 +920,14 @@ function PhoneShell(props: {
   useEffect(() => {
     if (!roomShows && activeRoomId !== null) actions.setChatShown(activeRoomId, false);
   }, [roomShows, activeRoomId, actions]);
+  // The phone app tells the computer the room in front (phone design 6.3).
+  // A room page (its chat or its view "Agents") is the room in front.
+  const tellRoomInFront = useContext(RoomInFrontContext);
+  const roomInFront = roomShows ? activeRoomId : null;
+  const roomInFrontName = roomInFront === null ? null : (state.rooms[roomInFront]?.name ?? null);
+  useEffect(() => {
+    tellRoomInFront?.(roomInFront, roomInFrontName);
+  }, [tellRoomInFront, roomInFront, roomInFrontName]);
 
   const count = state.approvals.length;
   const openApprovals = useCallback(() => {

@@ -19,7 +19,6 @@ import {
   SENT_WHILE_LOCKED,
   STARTED_AGAIN,
   shownInApp,
-  triesAgain,
 } from "./texts";
 
 const REASON_SOURCES = import.meta.glob("../../bindings/Reason.ts", {
@@ -92,7 +91,6 @@ describe("the reasons", () => {
       { kind: "stopping", update: false },
       { kind: "stopping", update: true },
       { kind: "unreachable" },
-      { kind: "waits_for_password" },
       { kind: "code_used" },
     ] as Reason[]) {
       expect(docs, reason.kind).toContain(reasonText(reason));
@@ -104,14 +102,6 @@ describe("the reasons", () => {
     expect(reasonText({ kind: "version", side: "computer" })).toBe(
       "Update the app on the computer.",
     );
-  });
-
-  test("the phone tries again by itself after a stop of the computer and a lost network", () => {
-    expect(triesAgain({ kind: "stopping", update: true })).toBe(true);
-    expect(triesAgain({ kind: "unreachable" })).toBe(true);
-    expect(triesAgain({ kind: "offline" })).toBe(true);
-    expect(triesAgain({ kind: "not_paired" })).toBe(false);
-    expect(triesAgain({ kind: "remote_off" })).toBe(false);
   });
 });
 

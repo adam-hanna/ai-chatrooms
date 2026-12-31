@@ -31,6 +31,8 @@ export type PhoneApi = {
   scan(): Promise<string>;
   removeComputer(computer: string): Promise<Removed>;
   removePhone(phoneKey: string, phoneName: string): Promise<void>;
+  /** The room that the app shows, or `null` (phone design 6.3). */
+  interest(room: string | null, roomName: string | null): Promise<void>;
   turnOff(): Promise<void>;
   startAgain(): Promise<void>;
   /** `app_info` of the computer, for the line "A newer phone app exists." */
@@ -60,6 +62,7 @@ export const phoneApi: PhoneApi = {
   scan: () => call("phone_scan"),
   removeComputer: (computer) => call("phone_remove_computer", { computer }),
   removePhone: (phoneKey, phoneName) => call("phone_remove_phone", { phoneKey, phoneName }),
+  interest: (room, roomName) => call("phone_interest", { room, roomName }),
   turnOff: () => call("phone_turn_off"),
   startAgain: () => call("phone_start_again"),
   appInfo: () => transport.call<AppInfo>("app_info", {}),

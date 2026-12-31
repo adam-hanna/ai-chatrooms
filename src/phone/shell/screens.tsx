@@ -6,6 +6,7 @@ import { type JSX, type ReactNode, useEffect, useId, useRef, useState } from "re
 import type { LinkState } from "../../bindings/LinkState";
 import { useBackLayer } from "../../features/roomSettings/Modal";
 import { type Action, useAction } from "./context";
+import { hintFrom, type LinkMemory, NO_MEMORY, nextMemory } from "./linkMemory";
 import type { PhoneApi } from "./phoneApi";
 import {
   CHOOSE_ANOTHER,
@@ -15,6 +16,7 @@ import {
   LOCKED_TITLE,
   NO_COMPUTER_TEXT,
   NO_CONNECTION_TEXT,
+  NO_CONNECTION_TITLE,
   NOT_UNLOCKED,
   PAIR_BEGIN_BUSY,
   PAIR_DIGITS_TEXT,
@@ -31,7 +33,6 @@ import {
   START_AGAIN_LABEL,
   START_AGAIN_QUESTION,
   STARTING_TEXT,
-  triesAgain,
   UNLOCK_WAITING,
 } from "./texts";
 import type { ComputerView, PairingView, Removed } from "./types";
@@ -430,66 +431,76 @@ export function PairingScreen(props: {
 // The link: "Connecting" and the line with no connection (design 12)
 
 /**
- * The time from which the computer has not answered: `null` while the link
- * is connected or not known. It re-renders when the hint of design 9.5 is due.
+ * The memory of the link (`linkMemory.ts`), kept by the shell for the open
+ * computer, so that it runs through each `connecting` and through a change
+ * of screen. It renders again when the hint of design 9.5 is due.
  */
-export function useNoAnswerSince(link: LinkState | null): number | null {
-  const waiting =
-    link !== null && link.kind !== "connected" && link.kind !== "connecting"
-      ? link.reason.kind === "unreachable"
-      : false;
-  const [since, setSince] = useState<number | null>(null);
+export function useLinkMemory(link: LinkState | null, open: string | null): LinkMemory {
+  const [state, setState] = useState<{ open: string | null; memory: LinkMemory }>({
+    open,
+    memory: NO_MEMORY,
+  });
   const [, setTick] = useState(0);
-  if (waiting && since === null) setSince(Date.now());
-  if (!waiting && since !== null) setSince(null);
+  const base = state.open === open ? state.memory : NO_MEMORY;
+  const next = nextMemory(base, link, Date.now());
+  if (next !== state.memory || state.open !== open) setState({ open, memory: next });
+  const due = hintFrom(next, PASSWORD_HINT_AFTER_MS);
   useEffect(() => {
-    if (since === null) return;
-    const left = since + PASSWORD_HINT_AFTER_MS - Date.now();
+    if (due === null) return;
+    const left = due - Date.now();
     if (left <= 0) return;
     const timer = setTimeout(() => setTick((value) => value + 1), left);
     return () => clearTimeout(timer);
-  }, [since]);
-  return since;
+  }, [due]);
+  return next;
 }
 
-/** The sentence of a link that is not connected, with the hint of design 9.5 when it is due. */
-export function linkText(link: LinkState | null, noAnswerSince: number | null): string {
-  if (link === null || link.kind === "connecting") return NO_CONNECTION_TEXT;
-  if (link.kind === "connected") return "";
-  const hint =
-    noAnswerSince !== null && Date.now() - noAnswerSince >= PASSWORD_HINT_AFTER_MS
-      ? ` ${PASSWORD_HINT}`
-      : "";
-  const again = link.kind === "retrying" ? " Trying again…" : "";
-  return `${reasonText(link.reason)}${hint}${again}`;
+/**
+ * The sentence of a link that is not connected. During a try after a failed
+ * one, the last reason stays, with "Trying again…". The hint of design 9.5
+ * comes when it is due.
+ */
+export function linkText(link: LinkState | null, memory: LinkMemory): string {
+  if (link?.kind === "connected") return "";
+  if (memory.reason === null) return NO_CONNECTION_TEXT;
+  const due = hintFrom(memory, PASSWORD_HINT_AFTER_MS);
+  const hint = due !== null && Date.now() >= due ? ` ${PASSWORD_HINT}` : "";
+  const trying = link === null || link.kind !== "stopped";
+  return `${reasonText(memory.reason)}${hint}${trying ? " Trying again…" : ""}`;
+}
+
+/** True while a try runs (or the state is not known yet): "Try again now" is off. */
+function trying(link: LinkState | null): boolean {
+  return link === null || link.kind === "connecting";
 }
 
 export function ConnectingScreen(props: {
   api: PhoneApi;
   computer: string;
   link: LinkState | null;
+  memory: LinkMemory;
   onChoose: () => void;
 }): JSX.Element {
-  const since = useNoAnswerSince(props.link);
   const retry = useAction();
-  const waiting = props.link === null || props.link.kind === "connecting";
+  const first = props.memory.reason === null;
+  const stopped = props.link?.kind === "stopped";
   return (
-    <ShellPage title={CONNECTING_TITLE}>
+    <ShellPage title={stopped ? NO_CONNECTION_TITLE : CONNECTING_TITLE}>
       <p>
         Computer: <strong>{props.computer}</strong>
       </p>
       <p role="status">
-        {waiting ? `Connecting to ${props.computer}…` : linkText(props.link, since)}
+        {first ? `Connecting to ${props.computer}…` : linkText(props.link, props.memory)}
       </p>
-      {!waiting && (
-        <button
-          type="button"
-          disabled={retry.busy}
-          onClick={() => retry.run(() => props.api.retry())}
-        >
-          Try again now
-        </button>
-      )}
+      {/* The buttons keep their place during each try: "Try again now" is
+          only off while a try runs. */}
+      <button
+        type="button"
+        disabled={retry.busy || trying(props.link)}
+        onClick={() => retry.run(() => props.api.retry())}
+      >
+        Try again now
+      </button>
       <ErrorLine text={retry.error} />
       <button type="button" onClick={props.onChoose}>
         {CHOOSE_ANOTHER}
@@ -502,21 +513,24 @@ export function ConnectingScreen(props: {
 export function NoConnectionLine(props: {
   api: PhoneApi;
   link: LinkState | null;
+  memory: LinkMemory;
   onChoose: () => void;
 }): JSX.Element | null {
-  const since = useNoAnswerSince(props.link);
   const retry = useAction();
   if (props.link?.kind === "connected") return null;
-  const stopped =
-    props.link !== null && props.link.kind === "stopped" && !triesAgain(props.link.reason);
+  // A link that stopped keeps its buttons also during the try that "Try
+  // again now" starts, so that they do not move.
+  const buttons =
+    props.link?.kind === "stopped" ||
+    (trying(props.link) && props.memory.stopped && props.memory.reason !== null);
   return (
     <div className="phone-offline-line" role="status">
-      <span>{linkText(props.link, since)}</span>
-      {stopped && (
+      <span>{linkText(props.link, props.memory)}</span>
+      {buttons && (
         <span className="phone-shell-buttons">
           <button
             type="button"
-            disabled={retry.busy}
+            disabled={retry.busy || trying(props.link)}
             onClick={() => retry.run(() => props.api.retry())}
           >
             Try again now

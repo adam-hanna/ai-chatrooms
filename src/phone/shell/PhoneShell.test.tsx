@@ -3,10 +3,12 @@
 // and each step, and no state shows an empty screen.
 
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { type JSX, useState } from "react";
+import { type JSX, useContext, useEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import type { LinkState } from "../../bindings/LinkState";
 import type { Reason } from "../../bindings/Reason";
+import { EVENTS } from "../../core/events";
+import { RoomInFrontContext } from "../../state/roomInFront";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import {
   COMPUTER,
@@ -18,9 +20,10 @@ import {
   openView,
   pending,
 } from "./fakeApi.testing";
-import { PhoneShell } from "./PhoneShell";
+import { PhoneShell, lockedView as shellLockedView } from "./PhoneShell";
 import {
   CHOOSE_ANOTHER,
+  COMPUTERS_TITLE,
   LOCKED_TITLE,
   NO_COMPUTER_TEXT,
   NO_CONNECTION_TEXT,
@@ -30,7 +33,6 @@ import {
   PAIR_DIGITS_TEXT,
   PAIR_STOPPING,
   PASSWORD_HINT,
-  PASSWORD_HINT_AFTER_MS,
   RESTARTED_TEXT,
   reasonText,
   START_AGAIN_BUSY,
@@ -85,6 +87,14 @@ function draft(): HTMLInputElement {
   return screen.getByLabelText("Draft") as HTMLInputElement;
 }
 
+/** Each event that the shell listens to: the phone events and the resync. */
+const SHELL_EVENTS = [...Object.values(PHONE_EVENTS), EVENTS.coreResync];
+
+/** The text of the box of the notices of the phone ("" with no box). */
+function noticesText(): string {
+  return document.querySelector(".phone-shell-notices")?.textContent ?? "";
+}
+
 /** No state shows an empty screen: the shell always has words. */
 function expectWords(): void {
   const text = document.body.textContent ?? "";
@@ -98,11 +108,7 @@ describe("the start", () => {
     const firstRead = phone.order.indexOf("state");
     expect(firstRead).toBeGreaterThan(0);
     const listens = phone.order.filter((entry) => entry.startsWith("listen "));
-    expect(listens.sort()).toEqual(
-      Object.values(PHONE_EVENTS)
-        .map((event) => `listen ${event}`)
-        .sort(),
-    );
+    expect(listens.sort()).toEqual(SHELL_EVENTS.map((event) => `listen ${event}`).sort());
     expect(phone.order.slice(0, firstRead).filter((entry) => !entry.startsWith("listen "))).toEqual(
       [],
     );
@@ -131,7 +137,7 @@ describe("the start", () => {
   test("the listeners stop when the shell goes", async () => {
     const phone = fakePhoneApi();
     await show(phone);
-    expect(phone.listenerCount()).toBe(Object.values(PHONE_EVENTS).length);
+    expect(phone.listenerCount()).toBe(SHELL_EVENTS.length);
     cleanup();
     expect(phone.listenerCount()).toBe(0);
   });
@@ -164,12 +170,12 @@ describe("the lock (PR #609, points 2, 3 and 6)", () => {
         count: 1,
       }),
     );
-    expect(screen.getByText('The phone "Old" was removed.')).toBeTruthy();
+    expect(noticesText()).toContain('The phone "Old" was removed.');
     phone.setView(lockedView());
     await settle(() => phone.emit(PHONE_EVENTS.locked));
     expect(screen.queryByRole("main", { name: "The app" })).toBeNull();
     expect(screen.queryByText(/a secret draft/)).toBeNull();
-    expect(screen.queryByText('The phone "Old" was removed.')).toBeNull();
+    expect(noticesText()).not.toContain("was removed");
     expect(document.body.textContent).not.toContain(COMPUTER.called);
     expect(screen.getByRole("heading", { name: LOCKED_TITLE })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Unlock" })).toBeTruthy();
@@ -180,7 +186,7 @@ describe("the lock (PR #609, points 2, 3 and 6)", () => {
     await click("Unlock");
     expect(draft().value).toBe("");
     // The notices of before the lock went from memory too.
-    expect(screen.queryByText('The phone "Old" was removed.')).toBeNull();
+    expect(noticesText()).not.toContain("was removed");
   });
 
   test("the lock drops the view at once, before the read of the locked state answers", async () => {
@@ -190,6 +196,54 @@ describe("the lock (PR #609, points 2, 3 and 6)", () => {
     await settle(() => phone.emit(PHONE_EVENTS.locked));
     expect(screen.queryByRole("main", { name: "The app" })).toBeNull();
     expect(screen.getByRole("heading", { name: LOCKED_TITLE })).toBeTruthy();
+  });
+
+  test("the view of a locked app holds nothing of a computer (design 16.1)", () => {
+    const full = openView({
+      listProblem: "The list cannot be read.",
+      settingsProblem: "The settings cannot be read.",
+      keyProblem: "The key cannot be read.",
+      pairing: { digits: "123456", computerName: "Desk three" },
+    });
+    expect(shellLockedView(full)).toEqual({
+      ...full,
+      locked: true,
+      shortKey: null,
+      keyProblem: null,
+      listProblem: null,
+      settingsProblem: null,
+      computers: [],
+      open: null,
+      link: null,
+      pairing: null,
+      settings: null,
+    });
+    const text = JSON.stringify(shellLockedView(full));
+    for (const secret of [
+      COMPUTER.called,
+      COMPUTER.key,
+      OTHER_COMPUTER.called,
+      "Desk three",
+      "e5e5e5e5",
+    ]) {
+      expect(text).not.toContain(secret);
+    }
+  });
+
+  test("a read of the lock that answers after the read of the unlock changes nothing", async () => {
+    const phone = fakePhoneApi(lockedView());
+    await show(phone);
+    const lockRead = pending<PhoneView>();
+    const unlockRead = pending<PhoneView>();
+    phone.api.state.mockReturnValueOnce(lockRead.promise).mockReturnValueOnce(unlockRead.promise);
+    await settle(() => phone.emit(PHONE_EVENTS.locked));
+    await settle(() => phone.emit(PHONE_EVENTS.unlocked));
+    await settle(() => unlockRead.resolve(openView()));
+    expect(screen.getByRole("main", { name: "The app" })).toBeTruthy();
+    // The slow read of the lock answers last: the app stays.
+    await settle(() => lockRead.resolve(lockedView()));
+    expect(screen.getByRole("main", { name: "The app" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: LOCKED_TITLE })).toBeNull();
   });
 
   test("the answer 'The app is locked' of any command shows the lock screen, not an error", async () => {
@@ -558,17 +612,116 @@ describe("the link (design 12)", () => {
     expect(screen.getByRole("heading", { name: "Computers" })).toBeTruthy();
   });
 
-  test("after 2 minutes with no answer, the hint about the password shows (design 9.5)", async () => {
+  // The real order of the client (`run` in src-tauri/remote/src/client.rs):
+  // `connecting` at the start of each try, then `retrying` with the reason;
+  // a wait of at most 30 s between two tries (`RETRY_MAX`).
+  const UNREACHABLE: LinkState = {
+    kind: "retrying",
+    reason: { kind: "unreachable" },
+    nextTryAt: 0,
+  };
+
+  /** One try of the client: `connecting`, 5 s of dial, then `retrying(unreachable)`, then a wait of 25 s. */
+  async function oneTry(phone: FakePhone): Promise<void> {
+    await settle(() => phone.emit(PHONE_EVENTS.link, { kind: "connecting" }));
+    await act(async () => {
+      vi.advanceTimersByTime(5_000);
+    });
+    await settle(() => phone.emit(PHONE_EVENTS.link, UNREACHABLE));
+    await act(async () => {
+      vi.advanceTimersByTime(25_000);
+    });
+  }
+
+  test("after a restart for an update and 2 minutes of tries with no answer, the hint shows (design 9.5)", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const phone = fakePhoneApi();
+    await show(phone);
+    const line = () => document.querySelector(".phone-offline-line")?.textContent ?? "";
+    // The computer closes with `Stopping` for an update; the client waits, then tries.
+    await settle(() =>
+      phone.emit(PHONE_EVENTS.link, {
+        kind: "retrying",
+        reason: { kind: "stopping", update: true },
+        nextTryAt: 0,
+      }),
+    );
+    expect(line()).toContain("The app on the computer restarts for an update.");
+    await act(async () => {
+      vi.advanceTimersByTime(1_000);
+    });
+    // 3 tries: 90 s with no answer. No hint yet, and the sentence stays during each try.
+    for (let n = 0; n < 3; n += 1) {
+      await settle(() => phone.emit(PHONE_EVENTS.link, { kind: "connecting" }));
+      expect(line()).toContain("Trying again…");
+      await act(async () => {
+        vi.advanceTimersByTime(5_000);
+      });
+      await settle(() => phone.emit(PHONE_EVENTS.link, UNREACHABLE));
+      await act(async () => {
+        vi.advanceTimersByTime(25_000);
+      });
+    }
+    expect(line()).toContain(reasonText({ kind: "unreachable" }));
+    expect(line()).not.toContain(PASSWORD_HINT);
+    // 2 more tries: past 2 minutes. The hint shows, also during the next `connecting`.
+    await oneTry(phone);
+    await oneTry(phone);
+    expect(line()).toContain(PASSWORD_HINT);
+    await settle(() => phone.emit(PHONE_EVENTS.link, { kind: "connecting" }));
+    expect(line()).toContain(PASSWORD_HINT);
+    // A connection ends it.
+    await settle(() => phone.emit(PHONE_EVENTS.link, CONNECTED));
+    expect(document.querySelector(".phone-offline-line")).toBeNull();
+  });
+
+  test("with no restart for an update, no hint, also after 4 minutes of tries", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const phone = fakePhoneApi();
+    await show(phone);
+    for (let n = 0; n < 8; n += 1) await oneTry(phone);
+    const line = document.querySelector(".phone-offline-line")?.textContent ?? "";
+    expect(line).toContain(reasonText({ kind: "unreachable" }));
+    expect(line).not.toContain(PASSWORD_HINT);
+  });
+
+  test("on 'Connecting', the sentence and the buttons keep their place during each try (P1-A)", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const phone = fakePhoneApi(openView({ link: UNREACHABLE }));
+    await show(phone);
+    const names = () => screen.getAllByRole("button").map((button) => button.textContent);
+    const before = names();
+    expect(before).toEqual(["Try again now", CHOOSE_ANOTHER]);
+    await settle(() => phone.emit(PHONE_EVENTS.link, { kind: "connecting" }));
+    expect(names()).toEqual(before);
+    expect(screen.getByRole("button", { name: "Try again now" })).toHaveProperty("disabled", true);
+    expect(screen.getByRole("status").textContent).toBe(
+      `${reasonText({ kind: "unreachable" })} Trying again…`,
+    );
+    await settle(() => phone.emit(PHONE_EVENTS.link, UNREACHABLE));
+    expect(names()).toEqual(before);
+    expect(screen.getByRole("button", { name: "Try again now" })).toHaveProperty("disabled", false);
+  });
+
+  test("a link that stopped has the heading 'No connection', not 'Connecting' (P3-2)", async () => {
     const phone = fakePhoneApi(
-      openView({ link: { kind: "retrying", reason: { kind: "unreachable" }, nextTryAt: 0 } }),
+      openView({ link: { kind: "stopped", reason: { kind: "remote_off" } } }),
     );
     await show(phone);
-    expect(screen.getByRole("status").textContent).not.toContain(PASSWORD_HINT);
-    await act(async () => {
-      vi.advanceTimersByTime(PASSWORD_HINT_AFTER_MS + 10);
-    });
-    expect(screen.getByRole("status").textContent).toContain(PASSWORD_HINT);
+    expect(screen.getByRole("heading", { name: "No connection" })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Connecting" })).toBeNull();
+  });
+
+  test("the buttons of a stopped link stay in the line during the try of 'Try again now'", async () => {
+    const phone = fakePhoneApi();
+    await show(phone);
+    await settle(() =>
+      phone.emit(PHONE_EVENTS.link, { kind: "stopped", reason: { kind: "remote_off" } }),
+    );
+    expect(screen.getByRole("button", { name: CHOOSE_ANOTHER })).toBeTruthy();
+    await settle(() => phone.emit(PHONE_EVENTS.link, { kind: "connecting" }));
+    expect(screen.getByRole("button", { name: CHOOSE_ANOTHER })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Try again now" })).toHaveProperty("disabled", true);
   });
 
   test("a payload that is not a link changes nothing", async () => {
@@ -631,10 +784,28 @@ describe("the notices (design 17; PR #608, PR #609 point 8)", () => {
         roomId: "room-1",
       }),
     );
-    expect(screen.getByText("Something on your computer needs your attention.")).toBeTruthy();
+    expect(noticesText()).toContain("Something on your computer needs your attention.");
     await settle(() => phone.emit(PHONE_EVENTS.notice, { kind: "removed", roomId: "x" }));
-    expect(screen.getByText('The phone "?" was removed.')).toBeTruthy();
+    expect(noticesText()).toContain('The phone "?" was removed.');
     await settle(() => phone.emit(PHONE_EVENTS.notice, null));
+  });
+
+  test("each name is isolated from the text around it, with no control or direction character (P3-6)", async () => {
+    const phone = fakePhoneApi();
+    await show(phone);
+    await settle(() =>
+      phone.emit(PHONE_EVENTS.notice, {
+        kind: "new_phone",
+        roomName: "Desk\u202e one\u0007",
+        memberName: "\u2066Pixel\u2069\n",
+        count: 1,
+      }),
+    );
+    const names = [...document.querySelectorAll(".phone-shell-notices bdi")].map(
+      (element) => element.textContent,
+    );
+    expect(names).toEqual(["Pixel", "Desk one"]);
+    expect(noticesText()).toContain('A new phone "Pixel" connected to "Desk one".');
   });
 
   test("phone://restarted says that an action on the way is not known", async () => {
@@ -660,5 +831,103 @@ describe("no empty screen", () => {
     const phone = fakePhoneApi(view);
     await show(phone);
     expectWords();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// The room in front (phone design 6.3; review of PR #626, P2-A)
+
+/** An app that says its room as the phone layout of `App.tsx` does. */
+function RoomApp(props: { start: string | null }): JSX.Element {
+  const tell = useContext(RoomInFrontContext);
+  const [room, setRoom] = useState(props.start);
+  useEffect(() => {
+    tell?.(room, room === null ? null : `Room ${room}`);
+  }, [tell, room]);
+  return (
+    <main aria-label="The app">
+      <h1>The rooms</h1>
+      <button type="button" onClick={() => setRoom("r1")}>
+        Open r1
+      </button>
+      <button type="button" onClick={() => setRoom("r2")}>
+        Open r2
+      </button>
+      <button type="button" onClick={() => setRoom(null)}>
+        Leave the room
+      </button>
+    </main>
+  );
+}
+
+describe("the room in front", () => {
+  async function showRooms(phone: FakePhone, start: string | null = null): Promise<void> {
+    render(<PhoneShell api={phone.api} renderApp={() => <RoomApp start={start} />} />);
+    await settle();
+  }
+  const calls = (phone: FakePhone) => phone.api.interest.mock.calls;
+  const last = (phone: FakePhone) => calls(phone).at(-1);
+
+  test("the shell says the room that shows, each change, and the leave", async () => {
+    const phone = fakePhoneApi();
+    await showRooms(phone);
+    expect(calls(phone)).toEqual([[null, null]]);
+    await click("Open r1");
+    expect(last(phone)).toEqual(["r1", "Room r1"]);
+    await click("Open r2");
+    expect(last(phone)).toEqual(["r2", "Room r2"]);
+    await click("Leave the room");
+    expect(last(phone)).toEqual([null, null]);
+    // No call when nothing changed.
+    const count = calls(phone).length;
+    await click("Leave the room");
+    expect(calls(phone).length).toBe(count);
+  });
+
+  test("another screen of the shell shows no room", async () => {
+    const phone = fakePhoneApi();
+    await showRooms(phone, "r1");
+    expect(last(phone)).toEqual(["r1", "Room r1"]);
+    await settle(() =>
+      phone.emit(PHONE_EVENTS.link, { kind: "stopped", reason: { kind: "remote_off" } }),
+    );
+    await click(CHOOSE_ANOTHER);
+    expect(screen.getByRole("heading", { name: COMPUTERS_TITLE })).toBeTruthy();
+    expect(last(phone)).toEqual([null, null]);
+  });
+
+  test("no call while locked, and no room stays after the lock", async () => {
+    const phone = fakePhoneApi();
+    await showRooms(phone, "r1");
+    expect(last(phone)).toEqual(["r1", "Room r1"]);
+    phone.setView(lockedView());
+    const count = calls(phone).length;
+    await settle(() => phone.emit(PHONE_EVENTS.locked));
+    expect(screen.getByRole("heading", { name: LOCKED_TITLE })).toBeTruthy();
+    expect(calls(phone).length).toBe(count);
+    // The unlock: the shell says the room again from nothing. An app that
+    // shows no room gives "no room", not the room of before the lock.
+    phone.setView(openView());
+    await settle(() => phone.emit(PHONE_EVENTS.unlocked));
+    expect(calls(phone).slice(count)).toEqual([["r1", "Room r1"]]);
+  });
+
+  test("after a resync the shell says its room again", async () => {
+    const phone = fakePhoneApi();
+    await showRooms(phone, "r1");
+    const count = calls(phone).length;
+    await settle(() => phone.emit(EVENTS.coreResync, { lost: 0 }));
+    expect(calls(phone).slice(count)).toEqual([["r1", "Room r1"]]);
+  });
+
+  test("a refused call is said again at the next resync", async () => {
+    const phone = fakePhoneApi();
+    phone.api.interest.mockRejectedValueOnce({ kind: "unavailable", message: "No link." });
+    await showRooms(phone);
+    await settle(() => phone.emit(EVENTS.coreResync, { lost: 0 }));
+    expect(calls(phone)).toEqual([
+      [null, null],
+      [null, null],
+    ]);
   });
 });

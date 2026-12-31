@@ -53,6 +53,8 @@ export type PhoneView = {
   deviceLock: DeviceLock;
   mockComputer: boolean;
   canScan: boolean;
+  /** The short key of this phone (8 hex characters), `null` while locked or with no key. */
+  shortKey: string | null;
   version: string;
   keyProblem: string | null;
   listProblem: string | null;

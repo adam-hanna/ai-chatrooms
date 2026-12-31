@@ -19,8 +19,12 @@ import {
   NOT_TOLD_TEXT,
   newerPhoneAppExists,
   OTHER_PHONE_HINT,
+  OWN_KEY_TEXT,
   REMOVE_COMPUTER_QUESTION,
+  REQUEST_SENT_TEXT,
+  SHORT_KEY_FORM,
   TURN_OFF_QUESTION,
+  TURN_OFF_SENT_TEXT,
 } from "./texts";
 import type { NoticeSwitches, PhoneSettings } from "./types";
 
@@ -218,16 +222,29 @@ function NoticesPart(props: { shell: PhoneShell; settings: PhoneSettings }): JSX
 }
 
 function OtherPhonePart(props: { shell: PhoneShell }): JSX.Element {
-  const { api } = props.shell;
+  const { api, view } = props.shell;
   const [key, setKey] = useState("");
   const [sent, setSent] = useState(false);
   const remove = useAction();
   const id = useId();
   const shortKey = key.trim().toLowerCase();
-  const valid = SHORT_KEY.test(shortKey);
+  const own = view.shortKey !== null && shortKey === view.shortKey;
+  const valid = SHORT_KEY.test(shortKey) && !own;
+  // Why the button is off, once the user typed something.
+  const problem =
+    shortKey === "" ? null : own ? OWN_KEY_TEXT : SHORT_KEY.test(shortKey) ? null : SHORT_KEY_FORM;
   return (
     <section className="panel" aria-label="Other phones">
       <h2>Remove another phone</h2>
+      <p>
+        {view.shortKey === null ? (
+          "The short key of this phone is not known yet."
+        ) : (
+          <>
+            Short key of this phone: <code className="phone-short-key">{view.shortKey}</code>
+          </>
+        )}
+      </p>
       <form
         onSubmit={(event) => {
           event.preventDefault();
@@ -244,27 +261,37 @@ function OtherPhonePart(props: { shell: PhoneShell }): JSX.Element {
           );
         }}
       >
-        <label htmlFor={`${id}-key`}>Short key of the phone</label>
+        <label htmlFor={`${id}-key`}>Short key of the other phone</label>
         <input
           id={`${id}-key`}
+          className="phone-key-field"
           value={key}
           maxLength={8}
           autoCapitalize="off"
           autoComplete="off"
           autoCorrect="off"
           spellCheck={false}
-          aria-describedby={`${id}-hint`}
-          onChange={(event) => setKey(event.target.value)}
+          aria-describedby={`${id}-hint${problem === null ? "" : ` ${id}-problem`}`}
+          aria-invalid={problem !== null}
+          onChange={(event) => {
+            setKey(event.target.value);
+            setSent(false);
+          }}
         />
         <p className="hint" id={`${id}-hint`}>
           {OTHER_PHONE_HINT}
         </p>
+        {problem !== null && (
+          <p className="field-error" id={`${id}-problem`}>
+            {problem}
+          </p>
+        )}
         <button type="submit" disabled={!valid || remove.busy}>
           Remove the phone
         </button>
       </form>
       {remove.busy && <p role="status">Waiting for your confirmation and the computer…</p>}
-      {sent && <p role="status">The request went to the computer. A notice shows the result.</p>}
+      {sent && <p role="status">{REQUEST_SENT_TEXT}</p>}
       {remove.error !== null && (
         <p className="field-error" role="alert">
           {remove.error}
@@ -311,7 +338,7 @@ function TurnOffPart(props: { shell: PhoneShell }): JSX.Element {
           Turn off remote access…
         </button>
       )}
-      {done && <p role="status">Remote access is off on the computer.</p>}
+      {done && <p role="status">{TURN_OFF_SENT_TEXT}</p>}
       {turnOff.error !== null && (
         <p className="field-error" role="alert">
           {turnOff.error}

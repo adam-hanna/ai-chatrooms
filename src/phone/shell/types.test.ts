@@ -35,6 +35,7 @@ describe("the types of the phone Rust", () => {
         deviceLock: true,
         mockComputer: true,
         canScan: true,
+        shortKey: true,
         version: true,
         keyProblem: true,
         listProblem: true,

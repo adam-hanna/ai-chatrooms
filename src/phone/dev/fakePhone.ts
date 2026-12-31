@@ -4,9 +4,12 @@
 // with invented data. Each name here is invented.
 //
 // The query `?phone=<scene>` of the page chooses the first state, for a look
-// at each screen: `locked`, `key`, `none` (no computer), `pairing`, `digits`,
-// `connecting`, `unreachable`, `offline` (the app with the line of a lost
-// connection), `notices`. With no query the app is open and connected.
+// at each screen: `locked`, `key` (the key cannot be read), `none` (no
+// computer; "Pair a computer" leads to the pairing screens), `connecting`,
+// `unreachable` (a computer that does not answer), `offline` (a link that
+// stopped before the first connection: "No connection"), `lost` (the app,
+// then the line of a link that stopped), `notices`. With no query the app is
+// open and connected.
 
 import type { LinkState } from "../../bindings/LinkState";
 import type { ComputerView, PhoneSettings, PhoneView } from "../shell/types";
@@ -55,6 +58,7 @@ export function createFakePhone(scene: string, emit: FakeEmit) {
   let open: string | null = scene === "none" ? null : FAKE_COMPUTER.key;
   let link: LinkState | null = linkOf(scene);
   let noticesSent = false;
+  let lostSent = false;
 
   function sendNotices(): void {
     emit("phone://notice", {
@@ -91,6 +95,7 @@ export function createFakePhone(scene: string, emit: FakeEmit) {
       deviceLock: "set",
       mockComputer: true,
       canScan: false,
+      shortKey: null,
       version: "1.2.3",
       keyProblem: null,
       listProblem: null,
@@ -109,6 +114,7 @@ export function createFakePhone(scene: string, emit: FakeEmit) {
         scene === "key"
           ? "The key of this phone cannot be read, for example after a restore from a backup. Start again on this phone, then pair each computer again."
           : null,
+      shortKey: "e5e5e5e5",
       computers: computers.map((computer) => ({ ...computer, open: computer.key === open })),
       open,
       link: open === null ? null : link,
@@ -123,6 +129,14 @@ export function createFakePhone(scene: string, emit: FakeEmit) {
       if (scene === "notices" && !noticesSent) {
         noticesSent = true;
         queueMicrotask(sendNotices);
+      }
+      // The app shows first; then the link stops, so the line shows over it.
+      if (scene === "lost" && !lostSent) {
+        lostSent = true;
+        setTimeout(() => {
+          link = { kind: "stopped", reason: { kind: "remote_off" } };
+          emit("phone://link", link);
+        }, 500);
       }
       return view();
     },
@@ -162,6 +176,7 @@ export function createFakePhone(scene: string, emit: FakeEmit) {
       return { toldTheComputer: false };
     },
     phone_remove_phone: () => null,
+    phone_interest: () => null,
     phone_turn_off: () => null,
     phone_start_again: () => {
       locked = false;
