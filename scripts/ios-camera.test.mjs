@@ -5,6 +5,10 @@
 //   camera scan when its Info.plist has no NSCameraUsageDescription, so the
 //   check of the .ipa fails without it.
 // - mobile/scripts/launch-ios.sh and the scan probe of the phone Rust.
+// - The scene manifest of the iPhone app (#646): with it, the app gets an
+//   event when it is active again after Control Center, so the cover of the
+//   app lock goes. check-ipa.sh fails without it, and launch-ios.sh proves
+//   the event after a trip to the background.
 
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -61,6 +65,50 @@ describe("the scan probe of the simulator run", () => {
   });
 });
 
+describe("the scene manifest of the iPhone app", () => {
+  test("Info.ios.plist has a scene manifest with one scene and no delegate class", () => {
+    const manifest = /<key>UIApplicationSceneManifest<\/key>\s*<dict>([\s\S]*?)<\/dict>/.exec(
+      iosPlist,
+    )?.[1];
+    expect(manifest).toBeDefined();
+    expect(manifest).toMatch(/<key>UIApplicationSupportsMultipleScenes<\/key>\s*<false\/>/);
+    // tao gives each scene its own delegate: a class name here would replace it.
+    expect(manifest).not.toContain("UISceneConfigurations");
+    expect(manifest).not.toContain("UISceneDelegateClassName");
+  });
+
+  test("check-ipa.sh checks the scene manifest of the app", () => {
+    const text = readFileSync(script, "utf8");
+    expect(text).toContain(
+      `scenes=$(/usr/libexec/PlistBuddy -c 'Print :UIApplicationSceneManifest:UIApplicationSupportsMultipleScenes' "$app/Info.plist" 2> /dev/null || true)`,
+    );
+    expect(text).toContain(`if [ "$scenes" != "false" ]; then`);
+  });
+
+  test("launch-ios.sh proves the return event after a trip, before the record", () => {
+    const launch = readFileSync(join(root, "mobile", "scripts", "launch-ios.sh"), "utf8");
+    const proofs = launch.indexOf('echo "launch-ios: the app runs with the mock computer');
+    const trip = launch.indexOf('xcrun simctl launch "$device" com.apple.Preferences');
+    const record = launch.indexOf("record_question() {");
+    expect(proofs).toBeGreaterThan(0);
+    expect(trip).toBeGreaterThan(proofs);
+    expect(record).toBeGreaterThan(trip);
+    const step = launch.slice(trip, record);
+    expect(step).toContain('[ "$resumed" -gt "$away" ] && [ "$active" -gt "$resumed" ]');
+    for (const event of ["Suspended", "Resumed", "Focused(true)"]) {
+      expect(step).toContain(`last_line "phone: window event: ${event}"`);
+      // The lines that the phone Rust writes for each window event.
+      expect(readFileSync(join(root, "mobile", "src-tauri", "src", "app.rs"), "utf8")).toContain(
+        `tracing::info!("phone: window event: ${event}");`,
+      );
+    }
+    expect(step).toContain('grep -qF -- "$room" "$out/ocr-back.txt"');
+    // The process of the start comes back: no new start.
+    expect(step).toContain('xcrun simctl launch "$device" "$bundle")');
+    expect(step).not.toContain("--terminate-running-process");
+  });
+});
+
 describe("the camera text of the iPhone app", () => {
   test("Info.ios.plist says that the camera reads only the pairing code", () => {
     expect(cameraText).toBe(
@@ -77,12 +125,21 @@ describe("the camera text of the iPhone app", () => {
   });
 });
 
-/** An Info.plist of the app, with the camera text `camera` (none when undefined). */
-function appPlist(camera) {
+/** The scene manifest of an Info.plist, with `UIApplicationSupportsMultipleScenes` `multiple`. */
+function sceneManifest(multiple) {
+  return `  <key>UIApplicationSceneManifest</key>\n  <dict>\n    <key>UIApplicationSupportsMultipleScenes</key>\n    <${multiple}/>\n  </dict>\n`;
+}
+
+/**
+ * An Info.plist of the app, with the camera text `camera` (none when
+ * undefined) and the scene entries `scene` (the manifest of Info.ios.plist
+ * when undefined).
+ */
+function appPlist(camera, scene = sceneManifest(false)) {
   const entry =
-    camera === undefined
+    (camera === undefined
       ? ""
-      : `  <key>NSCameraUsageDescription</key>\n  <string>${camera}</string>\n`;
+      : `  <key>NSCameraUsageDescription</key>\n  <string>${camera}</string>\n`) + scene;
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -124,7 +181,17 @@ describe.runIf(process.platform === "darwin")("check-ipa.sh on an .ipa", () => {
   test("passes with the camera text of Info.ios.plist", () => {
     const result = checkIpa(appPlist(cameraText));
     expect(result.status, result.stderr).toBe(0);
-    expect(result.stdout).toContain("with the camera text");
+    expect(result.stdout).toContain("with the camera text and the scene manifest");
+  });
+
+  test.each([
+    ["no scene manifest", ""],
+    ["several scenes", sceneManifest(true)],
+    ["a manifest with no scene key", "  <key>UIApplicationSceneManifest</key>\n  <dict/>\n"],
+  ])("fails with %s", (_name, scene) => {
+    const result = checkIpa(appPlist(cameraText, scene));
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("does not hold the scene manifest of Info.ios.plist");
   });
 
   test.each([

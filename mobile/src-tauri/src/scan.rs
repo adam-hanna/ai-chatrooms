@@ -8,14 +8,13 @@
 //!   scan would replace it with no answer.
 //! - The camera starts right after the answer to the permission question,
 //!   when the app says that it may ([`ScanHost::may_start`]: the app is
-//!   unlocked and in front). No return event is needed: iOS gives no event
-//!   at the end of a system sheet (the camera question, Face ID, Control
-//!   Center). With no scene manifest, tao 0.38.1 sends `Suspended` at "will
-//!   resign active", `Resumed` only at "will enter foreground", and
-//!   `Focused(true)` only when the window becomes key again. So a "going
-//!   away" during the permission step does not end the scan; the app
-//!   decides at the answer, and [`Permission::asked`] tells it if the OS
-//!   showed a question.
+//!   unlocked and in front). The scan does not wait for a return event. On
+//!   Android the answer comes before `Resumed`. On iOS the app has a scene
+//!   manifest (#646), so tao 0.38.1 sends `Focused(true)` at "did become
+//!   active" after a system sheet, but the answer of the plugin can come
+//!   before that event. So a "going away" during the permission step does
+//!   not end the scan; the app decides at the answer, and
+//!   [`Permission::asked`] tells it if the OS showed a question.
 //! - A "going away" or a "leave" (Back) while the camera runs ends the scan
 //!   with the plugin command `cancel`, but not in the first
 //!   [`Limits::setup`] of the scan. The plugin gives no "started" event, and
@@ -82,7 +81,8 @@ pub trait Scanner: Send + Sync {
 }
 
 /// The permission step. A decided permission ([`GRANTED`] or [`DENIED`])
-/// sends no request. Else the request goes out, and the state is read
+/// sends no request. Else the request goes out, `host` hears that it
+/// returned ([`ScanHost::request_returned`]), and the state is read
 /// again: the answer counts as a question ([`Permission::asked`]) only when
 /// the state changed. An answer that changes nothing (iOS gives "prompt"
 /// also for a camera that the phone does not allow to change, so no
@@ -92,7 +92,7 @@ pub trait Scanner: Send + Sync {
 /// # Errors
 ///
 /// An error of the plugin in the first read or in the request.
-pub async fn permission(scanner: &dyn Scanner) -> Result<Permission, Failed> {
+pub async fn permission(scanner: &dyn Scanner, host: &dyn ScanHost) -> Result<Permission, Failed> {
     let before = scanner.check().await?;
     if before == GRANTED || before == DENIED {
         return Ok(Permission {
@@ -101,6 +101,7 @@ pub async fn permission(scanner: &dyn Scanner) -> Result<Permission, Failed> {
         });
     }
     let answer = scanner.request().await?;
+    host.request_returned();
     let asked = match scanner.check().await {
         Ok(after) => after != before,
         Err(Failed) => false,
@@ -116,6 +117,11 @@ pub trait ScanHost: Sync {
     /// The permission step got its answer. `asked`: the OS showed the
     /// camera question ([`Permission::asked`]).
     fn answered(&self, asked: bool);
+    /// The request of the permission step returned, before the second read
+    /// of the state. [`ScanHost::answered`] can then refuse a "going away"
+    /// that came after this point: it is not the question. A host that does
+    /// not keep this point ends no time away at the answer.
+    fn request_returned(&self) {}
     /// The camera may start now: the app is unlocked and in front.
     fn may_start(&self) -> bool;
 }
@@ -211,7 +217,7 @@ impl ScanState {
             id
         };
         let _end = EndRun { state: self, id };
-        let permission = match tokio::time::timeout_at(deadline, permission(scanner)).await {
+        let permission = match tokio::time::timeout_at(deadline, permission(scanner, host)).await {
             Ok(Ok(permission)) => permission,
             Ok(Err(Failed)) | Err(_) => return Err(PhoneError::unavailable(NO_ANSWER)),
         };
@@ -682,14 +688,60 @@ mod tests {
         ];
         for (states, answer, expected, requests) in cases {
             let script = Script::new(states, answer);
-            let got = permission(&script).await.unwrap();
+            let host = TestHost::open();
+            let got = permission(&script, &host).await.unwrap();
             assert_eq!(got, expected, "{states:?} {answer:?}");
             assert_eq!(script.requests.load(Ordering::SeqCst), requests);
         }
         // An error of the first read or of the request: no answer.
-        assert!(permission(&Script::new(&[None], None)).await.is_err());
+        let host = TestHost::open();
+        assert!(
+            permission(&Script::new(&[None], None), &host)
+                .await
+                .is_err()
+        );
         let failed = Script::new(&[Some("prompt")], None);
-        assert!(permission(&failed).await.is_err());
+        assert!(permission(&failed, &host).await.is_err());
+    }
+
+    /// #646: the host hears the return of the request after the request and
+    /// before the second read of the state, once. A decided permission and
+    /// a failed request give no such point.
+    #[tokio::test]
+    async fn the_host_hears_the_return_of_the_request_before_the_second_read() {
+        /// Keeps the count of reads still to come at each return.
+        struct Order<'a> {
+            script: &'a Script,
+            seen: Mutex<Vec<(usize, usize)>>,
+        }
+        impl ScanHost for Order<'_> {
+            fn answered(&self, _asked: bool) {}
+            fn request_returned(&self) {
+                let reads = self.script.states.lock().unwrap().len();
+                let requests = self.script.requests.load(Ordering::SeqCst);
+                self.seen.lock().unwrap().push((reads, requests));
+            }
+            fn may_start(&self) -> bool {
+                true
+            }
+        }
+        type Case = (&'static [Option<&'static str>], Option<&'static str>, bool);
+        let cases: [Case; 4] = [
+            (&[Some("prompt"), Some(GRANTED)], Some(GRANTED), true),
+            (&[Some("prompt"), None], Some(GRANTED), true),
+            (&[Some(GRANTED)], None, false),
+            (&[Some("prompt")], None, false),
+        ];
+        for (states, answer, returned) in cases {
+            let script = Script::new(states, answer);
+            let order = Order {
+                script: &script,
+                seen: Mutex::new(Vec::new()),
+            };
+            let _ = permission(&script, &order).await;
+            let expected = if returned { vec![(1, 1)] } else { Vec::new() };
+            assert_eq!(*order.seen.lock().unwrap(), expected, "{states:?}");
+        }
     }
 
     /// Verify round 5, P3-1: the app goes away after the answer and before

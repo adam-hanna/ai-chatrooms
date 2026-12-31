@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aichatrooms_phone::device::{Device, DeviceLock, NO_DEVICE_LOCK, Proof, ScriptedDevice};
-use aichatrooms_phone::lock::LOCKED;
+use aichatrooms_phone::lock::{LOCK_AFTER, LOCKED};
 use aichatrooms_phone::notices::{self, RecordingNotifier};
 use aichatrooms_phone::phone::{
     CAN_SCAN, COMPUTER_CHANGED, LOCKED_AFTER_CHANGE, NOT_CONFIRMED, NetworkMaker, PAIRING_STOPPED,
@@ -2174,6 +2174,8 @@ struct TestCamera {
     clock: Arc<ManualClock>,
     access: Access,
     in_permission: Step,
+    /// Runs after the request returned, in the second read.
+    after_request: Step,
     in_scan: Step,
     checks: std::sync::atomic::AtomicUsize,
     scans: std::sync::atomic::AtomicUsize,
@@ -2186,6 +2188,7 @@ impl TestCamera {
             clock: clock.clone(),
             access,
             in_permission: Step::Nothing,
+            after_request: Step::Nothing,
             in_scan: Step::Nothing,
             checks: std::sync::atomic::AtomicUsize::new(0),
             scans: std::sync::atomic::AtomicUsize::new(0),
@@ -2230,6 +2233,7 @@ impl Scanner for TestCamera {
                 self.run(self.in_permission).await;
                 return Ok(self.access.before.to_owned());
             }
+            self.run(self.after_request).await;
             self.access.after.map(str::to_owned).ok_or(Failed)
         })
     }
@@ -2278,6 +2282,98 @@ async fn an_answer_with_no_question_keeps_the_time_away() {
         rig.phone.resumed().await;
         assert!(rig.phone.is_locked(), "an hour away locks at the return");
     }
+}
+
+/// #646: a "going away" after the request of the permission step returned
+/// is not the camera question, also when the question gave no "going away"
+/// of its own. The answer then changes nothing: the cover stays, no camera
+/// starts, and a return an hour later locks.
+#[tokio::test]
+async fn a_going_away_after_the_request_returned_is_not_the_question() {
+    for access in [ASKED_YES, ASKED_NO] {
+        let (rig, clock) = camera_rig().await;
+        let state = ScanState::default();
+        let mut camera = TestCamera::new(&rig, &clock, access);
+        camera.after_request = Step::GoAway(Duration::ZERO);
+        rig.phone
+            .scan_code(&state, &camera, LIMITS)
+            .await
+            .unwrap_err();
+        assert_eq!(camera.scans(), 0, "no camera while the app is away");
+        assert_eq!(
+            rig.ui.events().last().unwrap(),
+            &(ui::PHONE_COVER.to_owned(), json!({ "cover": true })),
+            "the cover stays"
+        );
+        clock.advance(Duration::from_secs(60 * 60));
+        rig.phone.resumed().await;
+        assert!(rig.phone.is_locked(), "an hour away locks at the return");
+    }
+
+    // The question gave its "going away" before the request returned, and
+    // one more came after that point: the answer changes nothing either.
+    let (rig, clock) = camera_rig().await;
+    let state = ScanState::default();
+    let mut camera = TestCamera::new(&rig, &clock, ASKED_YES);
+    camera.in_permission = Step::GoAway(Duration::from_secs(5));
+    camera.after_request = Step::GoAway(Duration::ZERO);
+    rig.phone
+        .scan_code(&state, &camera, LIMITS)
+        .await
+        .unwrap_err();
+    assert_eq!(camera.scans(), 0);
+    clock.advance(Duration::from_secs(60 * 60));
+    rig.phone.resumed().await;
+    assert!(rig.phone.is_locked());
+}
+
+/// #646: a system sheet that the app did not open (Control Center, the
+/// notification centre) gives a "going away", and on iOS the end of the
+/// sheet gives `Focused(true)` at "did become active". That return takes
+/// the return rule of the lock: a short sheet takes the cover off with no
+/// lock, a sheet of [`LOCK_AFTER`] or more locks first. A second return
+/// event of the same trip (`Resumed`, then `Focused(true)`) changes
+/// nothing more.
+#[tokio::test]
+async fn the_end_of_a_system_sheet_takes_the_return_rule() {
+    let (rig, clock) = camera_rig().await;
+    rig.phone.going_away();
+    assert_eq!(
+        rig.ui.events().last().unwrap(),
+        &(ui::PHONE_COVER.to_owned(), json!({ "cover": true }))
+    );
+    clock.advance(Duration::from_secs(20));
+    let mark = rig.phone.coming_back();
+    rig.phone.resumed_from(mark).await;
+    assert!(!rig.phone.is_locked(), "a short sheet does not lock");
+    assert_eq!(
+        rig.ui.events().last().unwrap(),
+        &(ui::PHONE_COVER.to_owned(), json!({ "cover": false })),
+        "the cover goes at the end of the sheet"
+    );
+
+    rig.phone.going_away();
+    clock.advance(LOCK_AFTER);
+    rig.ui.clear();
+    for _ in 0..2 {
+        let mark = rig.phone.coming_back();
+        rig.phone.resumed_from(mark).await;
+    }
+    assert!(rig.phone.is_locked(), "a sheet at the limit locks");
+    let names = rig.ui.names();
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| *name == ui::PHONE_LOCKED)
+            .count(),
+        1,
+        "one lock for the trip: {names:?}"
+    );
+    assert_eq!(
+        names[..2],
+        [ui::PHONE_LOCKED.to_owned(), ui::PHONE_COVER.to_owned()],
+        "the lock screen is there before the cover goes"
+    );
 }
 
 /// Verify round 5: the camera question with a second "going away" in it:

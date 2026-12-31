@@ -11,7 +11,11 @@
 # the app with their own Apple ID, and a profile in the file would hold
 # account data. The Info.plist must hold the camera text of
 # mobile/src-tauri/Info.ios.plist (NSCameraUsageDescription): iOS stops the
-# app at the camera scan when the text is missing (#613). With <version> (an
+# app at the camera scan when the text is missing (#613). The Info.plist
+# must also hold the scene manifest of Info.ios.plist with one scene
+# (UIApplicationSceneManifest, UIApplicationSupportsMultipleScenes false):
+# with no manifest, iOS gives the app no event when it is active again after
+# Control Center, and the cover of the app lock stays (#646). With <version> (an
 # empty <copy to> copies nothing), the app
 # must have that version, with no pre-release part: iOS allows only
 # MAJOR.MINOR.PATCH in CFBundleShortVersionString, so the Tauri CLI drops
@@ -68,12 +72,17 @@ if [ -z "$camera_text" ] || [ "$camera" != "$camera_text" ]; then
   echo "check-ipa: the app does not hold the camera text of Info.ios.plist (NSCameraUsageDescription: \"$camera\")" >&2
   exit 1
 fi
+scenes=$(/usr/libexec/PlistBuddy -c 'Print :UIApplicationSceneManifest:UIApplicationSupportsMultipleScenes' "$app/Info.plist" 2> /dev/null || true)
+if [ "$scenes" != "false" ]; then
+  echo "check-ipa: the app does not hold the scene manifest of Info.ios.plist with one scene (UIApplicationSupportsMultipleScenes: \"$scenes\")" >&2
+  exit 1
+fi
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")
 if [ -n "$expected" ] && [ "$version" != "${expected%%-*}" ]; then
   echo "check-ipa: the app has the version $version, not ${expected%%-*}" >&2
   exit 1
 fi
-echo "check-ipa: $(basename "$app"), $identifier, version $version, for the iPhone, no provisioning profile, with the camera text"
+echo "check-ipa: $(basename "$app"), $identifier, version $version, for the iPhone, no provisioning profile, with the camera text and the scene manifest"
 # Information only: the signature state of the app.
 codesign -dv "$app" 2>&1 | sed 's/^/check-ipa: codesign: /' || true
 

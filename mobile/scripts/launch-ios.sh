@@ -28,6 +28,14 @@
 # At the end, one more start with no camera permission records the camera
 # question of iOS (it fails nothing).
 #
+# A fourth proof, for the return of the app (#646): a trip to the Settings app
+# of the simulator and back. With the scene manifest of Info.ios.plist, tao
+# sends `Focused(true)` at "did become active". So the log must show
+# `Suspended`, then `Resumed`, then `Focused(true)`, and the screen must show
+# <room name> again (the cover of the app lock is gone). The simulator cannot
+# open Control Center, so only a real iPhone shows the event after a system
+# sheet (docs/design-phone.md, section 24).
+#
 # The out folder gets the screenshot, the text that OCR read and the log of the
 # app. On a failure it also gets the system log of the simulator for the app
 # and the crash reports of the app. The data is the invented data of the
@@ -172,6 +180,58 @@ if ! grep -qF "phone: scan probe: unavailable: No code was read. Type the code t
 fi
 echo "launch-ios: the scan probe ended with no code and the way to the typed code, and the app runs"
 echo "launch-ios: the app runs with the mock computer and the list of rooms drew"
+
+# The fourth proof: the trip to the Settings app and back (#646). simctl
+# launch of a running app brings it to the front with the same process.
+if ! xcrun simctl launch "$device" com.apple.Preferences; then
+  echo "launch-ios: the simulator did not start its Settings app" >&2
+  diagnose
+  exit 1
+fi
+sleep 5
+back=$(xcrun simctl launch "$device" "$bundle")
+echo "$back"
+if [ "$(sed -n "s/^$bundle: \([0-9][0-9]*\)\$/\1/p" <<< "$back" | tail -n 1)" != "$pid" ]; then
+  echo "launch-ios: the app did not come back with the same process" >&2
+  diagnose
+  exit 1
+fi
+# The line number of the last match of $1 in "$log", or 0.
+last_line() {
+  grep -nF -- "$1" "$log" | tail -n 1 | cut -d: -f1 | grep . || echo 0
+}
+waited=0
+while :; do
+  read_log
+  away=$(last_line "phone: window event: Suspended")
+  resumed=$(last_line "phone: window event: Resumed")
+  active=$(last_line "phone: window event: Focused(true)")
+  if [ "$away" -gt 0 ] && [ "$resumed" -gt "$away" ] && [ "$active" -gt "$resumed" ]; then
+    break
+  fi
+  if [ "$waited" -ge 30 ]; then
+    echo "launch-ios: after the trip, the log has no Suspended, then Resumed, then Focused(true). The window events:" >&2
+    grep -F "phone: window event" "$log" >&2 || true
+    diagnose
+    exit 1
+  fi
+  sleep 5
+  waited=$((waited + 5))
+done
+echo "launch-ios: after the trip, the log has Suspended, then Resumed, then Focused(true)"
+sleep 5
+xcrun simctl io "$device" screenshot "$out/ios-back.png"
+if ! swift "$here/ocr.swift" "$out/ios-back.png" > "$out/ocr-back.txt" 2> "$out/ocr-error.txt"; then
+  cat "$out/ocr-error.txt" >&2
+  echo "launch-ios: OCR of the screenshot after the trip failed" >&2
+  exit 1
+fi
+if ! grep -qF -- "$room" "$out/ocr-back.txt"; then
+  echo "launch-ios: after the trip, the screenshot does not show \"$room\". OCR read:" >&2
+  cat "$out/ocr-back.txt" >&2
+  exit 1
+fi
+echo "launch-ios: after the trip, the screen shows \"$room\" again"
 
 # One more scan, only for the record (#613): it fails nothing. The camera
 # permission is reset, so the scan probe asks the camera question of iOS,

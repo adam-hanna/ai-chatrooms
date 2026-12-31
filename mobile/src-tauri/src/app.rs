@@ -427,11 +427,15 @@ pub fn run() {
                     });
                 }
                 // On iOS, `Suspended` is "will resign active" and also comes
-                // for a system sheet (the Face ID prompt of the app itself),
-                // after which no `Resumed` comes. The focus that comes back
-                // ends that state. Not verified on a phone (issue 4.2). The
-                // prompt of the app lock and the camera question of a scan
-                // do not wait for it (`Phone::sheet_answered`).
+                // for a system sheet (Control Center, the notification
+                // centre, the Face ID prompt of the app itself), after which
+                // no `Resumed` comes. The app has a scene manifest
+                // (`Info.ios.plist`, #646), so tao sends `Focused(true)` at
+                // "did become active": the true end of each sheet. It goes
+                // through the return rule of the lock (time check, then the
+                // cover). Not verified on a phone (#536). The prompt of the
+                // app lock and the camera question of a scan do not wait for
+                // it (`Phone::sheet_answered`).
                 tauri::WindowEvent::Focused(true) => {
                     tracing::info!("phone: window event: Focused(true)");
                     let mark = phone.coming_back();

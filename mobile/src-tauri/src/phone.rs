@@ -41,7 +41,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use aichatrooms_remote::client::{
     self, BoxFuture, CallError, CallRequest, Challenged, Clock, Link, LinkConfig, LinkEvent,
@@ -586,6 +586,7 @@ impl Phone {
         let host = ScanAt {
             phone: self,
             mark: self.coming_back(),
+            at_request: OnceLock::new(),
         };
         let result = state.scan(scanner, limits, &host).await;
         self.release(since, result, PhoneError::locked())
@@ -595,8 +596,10 @@ impl Phone {
     /// question of a scan (#613), with the mark `mark` taken before the
     /// question. Call it only when the OS showed the question: the user can
     /// answer a question only while the app is in front (iOS: a tap;
-    /// Android: the answer comes at the return to the app). iOS may send no
-    /// return event after a system sheet. So when exactly one "going away"
+    /// Android: the answer comes at the return to the app). The answer of
+    /// the plugin can come before the return event (Android: `Resumed`;
+    /// iOS: `Focused(true)` at "did become active", #646), and the camera
+    /// starts at the answer. So when exactly one "going away"
     /// came since `mark` and no return took it, the answer applies the
     /// return rule of the lock ([`Phone::resumed_from`]): a time away of
     /// [`crate::lock::LOCK_AFTER`] or more locks, then the cover goes. The
@@ -1615,18 +1618,27 @@ impl Phone {
 struct ScanAt<'a> {
     phone: &'a Arc<Phone>,
     mark: u64,
+    /// The mark when the request of the permission step returned.
+    at_request: OnceLock<u64>,
 }
 
 impl ScanHost for ScanAt<'_> {
     /// Only when the OS showed the camera question (`asked`) does the
     /// answer apply the return rule of the lock ([`Phone::sheet_answered`]).
     /// With no question, a "going away" since `mark` is a real one: the
-    /// answer changes nothing.
+    /// answer changes nothing. The one "going away" must also have come
+    /// before the request returned (#646): a "going away" after that point
+    /// is not the question, so the answer then changes nothing either.
     fn answered(&self, asked: bool) {
-        if asked && self.phone.sheet_answered(self.mark) {
+        let alone = self.at_request.get() == Some(&(self.mark + 1));
+        if asked && alone && self.phone.sheet_answered(self.mark) {
             let phone = self.phone.clone();
             tokio::spawn(async move { phone.tell_interest().await });
         }
+    }
+
+    fn request_returned(&self) {
+        let _ = self.at_request.set(self.phone.coming_back());
     }
 
     /// The app is unlocked and in front.
