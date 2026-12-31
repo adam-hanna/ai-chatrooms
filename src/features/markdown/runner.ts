@@ -261,6 +261,16 @@ export function setParseRunner(next: ParseRunner | null): void {
 }
 
 /**
+ * Empties the cache and keeps the runner. The phone calls it at the lock of
+ * the app, so that no message body of the computer stays in memory
+ * (docs/design-phone.md, section 16.1; phone issue 4.1). A parse that runs
+ * still gives its outcome to its caller, but it does not go into the cache.
+ */
+export function clearParseCache(): void {
+  cache.clear();
+}
+
+/**
  * The outcome of `body`: from the cache, or from the runner. A settled result
  * comes back at once; a parse in the worker comes back as a promise. The
  * cache keeps the last `CACHE_SIZE` bodies.
