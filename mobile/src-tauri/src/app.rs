@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use aichatrooms_remote::client::{BoxFuture, EndpointPlan, IrohNetwork, Network, SystemClock};
+use aichatrooms_remote::client::{BoxFuture, EndpointPlan, IrohNetwork, Network};
 use aichatrooms_remote::identity::DeviceKey;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -155,7 +155,7 @@ async fn start(app: AppHandle, log: LogBuffer) -> Result<Arc<Phone>, String> {
         notifier: notifier(&app),
         ui: Arc::new(TauriUi(app.clone())),
         networks,
-        clock: Arc::new(SystemClock),
+        clock: Arc::new(crate::clock::PhoneClock),
         app_version: app.package_info().version.to_string(),
         log,
         start_unlocked,

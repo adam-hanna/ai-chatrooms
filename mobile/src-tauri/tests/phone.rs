@@ -2132,14 +2132,34 @@ async fn the_time_away_also_counts_when_the_wall_clock_changes() {
     clock.advance(Duration::from_secs(10 * 60));
     clock.shift_wall(-9 * 60_000);
     rig.phone.resumed().await;
-    assert!(rig.phone.is_locked(), "ten minutes on the monotonic clock");
+    assert!(rig.phone.is_locked(), "ten minutes on the boot clock");
 
-    // The phone sleeps: only the wall clock goes on.
+    // The phone sleeps for six minutes, and the wall clock goes back by five
+    // and a half: the monotonic clock of Rust stood still, the boot clock
+    // went on.
+    let (rig, clock) = camera_rig().await;
+    rig.phone.suspended().await;
+    clock.suspend(Duration::from_secs(6 * 60));
+    clock.shift_wall(-330_000);
+    rig.phone.resumed().await;
+    assert!(
+        rig.phone.is_locked(),
+        "six minutes of sleep on the boot clock"
+    );
+
+    // The second check: only the wall clock goes on by six minutes.
     let (rig, clock) = camera_rig().await;
     rig.phone.suspended().await;
     clock.shift_wall(6 * 60_000);
     rig.phone.resumed().await;
     assert!(rig.phone.is_locked(), "six minutes on the wall clock");
+
+    // Two minutes of sleep: no lock.
+    let (rig, clock) = camera_rig().await;
+    rig.phone.suspended().await;
+    clock.suspend(Duration::from_secs(2 * 60));
+    rig.phone.resumed().await;
+    assert!(!rig.phone.is_locked(), "two minutes of sleep");
 
     // One minute away with a small step of the network time: no lock.
     let (rig, clock) = camera_rig().await;

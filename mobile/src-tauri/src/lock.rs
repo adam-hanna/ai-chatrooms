@@ -28,20 +28,21 @@ use crate::device::{DeviceLock, Proof};
 /// The time in the background after which the app locks again.
 pub const LOCK_AFTER: Duration = Duration::from_secs(5 * 60);
 
-/// How far the wall clock may go back, against the monotonic clock, during
-/// a time away before that time counts as long ([`Lock::resumed`]). A step
-/// of the network time is a few seconds at most.
+/// How far the wall clock may go back, against the boot clock, during a
+/// time away before that time counts as long ([`Lock::resumed`]). A step of
+/// the network time is a few seconds at most.
 pub const WALL_BACK_SLACK: Duration = Duration::from_secs(30);
 
 /// A moment on the two clocks of the phone (`Clock::now_ms` and
-/// `Clock::monotonic_ms` of the shared crate).
+/// `Clock::boot_ms` of the shared crate; `crate::clock::PhoneClock` in the
+/// app). Only the memory of the process holds it, never a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Moment {
     /// Milliseconds of the wall clock. The user and the network can set it.
     pub wall_ms: i64,
-    /// Milliseconds of the monotonic clock. It never goes back, but it can
-    /// stop while the phone sleeps.
-    pub mono_ms: i64,
+    /// Milliseconds of the boot clock: it goes on while the phone sleeps,
+    /// it never goes back, and nobody can set it.
+    pub boot_ms: i64,
 }
 
 impl Moment {
@@ -49,7 +50,7 @@ impl Moment {
     pub const fn both(ms: i64) -> Self {
         Self {
             wall_ms: ms,
-            mono_ms: ms,
+            boot_ms: ms,
         }
     }
 }
@@ -59,16 +60,20 @@ fn millis(time: Duration) -> i64 {
 }
 
 /// `true` when the time away from `since` to `now` is [`LOCK_AFTER`] or
-/// more. Each clock alone can say so: the wall clock goes on while the
-/// phone sleeps, and the monotonic clock does not follow a change of the
-/// wall clock (issue 5.1). A wall clock that went back during the time away
-/// by more than [`WALL_BACK_SLACK`] also counts as long, because then the
-/// wall clock tells nothing of that time.
+/// more (issue 5.1). The boot clock decides: it counts the time while the
+/// phone sleeps, and a change of the wall clock does not move it. A boot
+/// clock that went back counts as long (it cannot in one start of the
+/// phone). The wall clock is a second check: [`LOCK_AFTER`] or more on it
+/// also counts as long, and so does a wall clock that went back during the
+/// time away by more than [`WALL_BACK_SLACK`] against the boot clock.
 fn away_long(since: Moment, now: Moment) -> bool {
     let limit = millis(LOCK_AFTER);
     let wall = now.wall_ms.saturating_sub(since.wall_ms);
-    let mono = now.mono_ms.saturating_sub(since.mono_ms);
-    wall >= limit || mono >= limit || wall < mono.saturating_sub(millis(WALL_BACK_SLACK))
+    let boot = now.boot_ms.saturating_sub(since.boot_ms);
+    boot >= limit
+        || boot < 0
+        || wall >= limit
+        || wall < boot.saturating_sub(millis(WALL_BACK_SLACK))
 }
 
 /// The sentence of each command while the app is locked.
@@ -259,7 +264,8 @@ mod tests {
         assert!(!twice.resumed(at(60 * minute), true), "no suspend before");
     }
 
-    /// Issue 5.1: the time away counts on both clocks.
+    /// Issue 5.1: the boot clock decides the time away, and the wall clock
+    /// is a second check.
     #[test]
     fn the_time_away_counts_on_both_clocks() {
         let away = |since: Moment, now: Moment| {
@@ -269,26 +275,36 @@ mod tests {
         };
         let since = Moment {
             wall_ms: 1_000 * MINUTE,
-            mono_ms: 7 * MINUTE,
+            boot_ms: 7 * MINUTE,
         };
-        let after = |wall: i64, mono: i64| Moment {
+        let after = |wall: i64, boot: i64| Moment {
             wall_ms: since.wall_ms + wall,
-            mono_ms: since.mono_ms + mono,
+            boot_ms: since.boot_ms + boot,
         };
-        // The phone slept: the monotonic clock stopped, the wall clock went on.
-        assert!(away(since, after(6 * MINUTE, MINUTE)));
+        assert!(away(since, after(6 * MINUTE, 6 * MINUTE)));
+        // The phone slept for 6 minutes and the wall clock says 1 minute.
+        assert!(away(since, after(MINUTE, 6 * MINUTE)), "the boot clock");
         // The wall clock went back by 9 minutes in a time away of 10 minutes.
+        assert!(away(since, after(MINUTE, 10 * MINUTE)), "the boot clock");
+        // Only the boot clock says so: 5 minutes and 10 s on it, 4 minutes
+        // and 50 s on the wall clock.
         assert!(
-            away(since, after(MINUTE, 10 * MINUTE)),
-            "the monotonic clock"
+            away(since, after(5 * MINUTE - 10_000, 5 * MINUTE + 10_000)),
+            "the boot clock alone"
         );
-        // The wall clock went back in a short time away, with a sleep.
+        // The second check of the wall clock: it went back by more than the
+        // slack in a short time away, before the start, or it went on by 5
+        // minutes.
         assert!(
             away(since, after(MINUTE, 2 * MINUTE)),
             "the wall clock went back by more than the slack"
         );
         assert!(away(since, after(-3 * MINUTE, MINUTE)), "before the start");
-        // A step of the network time is no time away.
+        assert!(away(since, after(5 * MINUTE, MINUTE)), "the wall clock");
+        // A boot clock that went back counts as long.
+        assert!(away(since, after(MINUTE, -1)), "the boot clock went back");
+        // A short time away, also with a step of the network time.
+        assert!(!away(since, after(4 * MINUTE, 4 * MINUTE)));
         assert!(!away(since, after(MINUTE, MINUTE + 20_000)));
         assert!(!away(since, after(4 * MINUTE, 3 * MINUTE)));
     }

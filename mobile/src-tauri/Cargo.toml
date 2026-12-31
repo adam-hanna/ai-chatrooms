@@ -73,6 +73,12 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
   "std",
 ] }
 
+# The clock of the app lock that goes on while the phone sleeps
+# (`src/clock.rs`, docs/design-phone.md section 16.1): the safe
+# `clock_gettime` (the version of the lock file; only the feature is new).
+[target.'cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))'.dependencies]
+rustix = { version = "1.1.7", default-features = false, features = ["time"] }
+
 # The plugins that only a phone has. The phone Rust calls them; the webview
 # gets no permission of them (docs/design-phone.md, sections 16.1 and 19.4).
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]

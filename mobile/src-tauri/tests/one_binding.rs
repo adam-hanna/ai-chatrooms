@@ -81,6 +81,7 @@ const DEPENDENCIES: &[&str] = &[
     "iroh",
     "jni",
     "keyring-core",
+    "rustix",
     "serde",
     "serde_json",
     "tauri",
@@ -95,6 +96,17 @@ const DEPENDENCIES: &[&str] = &[
     "tracing",
     "tracing-subscriber",
 ];
+
+/// The direct dependencies of [`DEPENDENCIES`] that the crate may have only
+/// in one target table and with fixed features: the name, the table, the
+/// features, and the reason.
+const TARGET_DEPENDENCIES: &[(&str, &str, &[&str], &str)] = &[(
+    "rustix",
+    r#"cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))"#,
+    &["time"],
+    "the safe clock_gettime of the boot clock of the app lock \
+     (src/clock.rs, docs/design-phone.md section 16.1, issue 5.1)",
+)];
 
 /// The direct dependencies of each local plugin in `mobile/plugins/`.
 const PLUGIN_DEPENDENCIES: &[&str] = &["tauri", "tauri-plugin"];
@@ -637,4 +649,64 @@ fn the_word_check_finds_a_whole_word_only() {
     assert!(has_word(&format!("a `{word}` block"), &word));
     assert!(!has_word(&format!("not_{word}_here"), &word));
     assert!(!has_word(&format!("{word}ty"), &word));
+}
+
+/// Each table of the manifest `text` that names the dependency `name`, with
+/// its entry: `""` for a table that is not a target table.
+fn tables_of<'a>(manifest: &'a toml::Table, name: &str) -> Vec<(String, &'a toml::Value)> {
+    const KINDS: [&str; 5] = [
+        "dependencies",
+        "build-dependencies",
+        "build_dependencies",
+        "dev-dependencies",
+        "dev_dependencies",
+    ];
+    let mut found = Vec::new();
+    for kind in KINDS {
+        if let Some(entry) = manifest.get(kind).and_then(|table| table.get(name)) {
+            found.push((String::new(), entry));
+        }
+    }
+    if let Some(targets) = manifest.get("target").and_then(toml::Value::as_table) {
+        for (target, tables) in targets {
+            for kind in KINDS {
+                if let Some(entry) = tables.get(kind).and_then(|table| table.get(name)) {
+                    found.push((target.clone(), entry));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Each dependency of [`TARGET_DEPENDENCIES`] is only in its table, with no
+/// default features and only its features.
+#[test]
+fn each_target_dependency_has_its_table_and_its_features() {
+    let manifest: toml::Table = std::fs::read_to_string(root().join("Cargo.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    for (name, target, features, reason) in TARGET_DEPENDENCIES {
+        let found = tables_of(&manifest, name);
+        assert_eq!(
+            found.len(),
+            1,
+            "{name} ({reason}): one table only: {found:?}"
+        );
+        let (table, entry) = &found[0];
+        assert_eq!(table, target, "{name} ({reason}): its table");
+        assert_eq!(
+            entry.get("default-features").and_then(toml::Value::as_bool),
+            Some(false),
+            "{name} ({reason}): no default features"
+        );
+        let mut got: Vec<&str> = entry
+            .get("features")
+            .and_then(toml::Value::as_array)
+            .map(|list| list.iter().filter_map(toml::Value::as_str).collect())
+            .unwrap_or_default();
+        got.sort_unstable();
+        assert_eq!(got, *features, "{name} ({reason}): its features");
+    }
 }

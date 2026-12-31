@@ -678,11 +678,12 @@ impl Phone {
         unlocked
     }
 
-    /// Now, on both clocks, for the time away of the lock.
+    /// Now, on the wall clock and on the boot clock, for the time away of
+    /// the lock.
     fn moment(&self) -> crate::lock::Moment {
         crate::lock::Moment {
             wall_ms: self.clock.now_ms(),
-            mono_ms: self.clock.monotonic_ms(),
+            boot_ms: self.clock.boot_ms(),
         }
     }
 
