@@ -17,6 +17,7 @@ import { errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
 import { platform } from "../../core/platform";
 import { isRemoved } from "../../state/members";
+import { ActionsOffNote, describedBy as joinIds, useActionsOff } from "../actionsOff/actionsOff";
 import { textsOf } from "../markdown/pipeline";
 import { useDraftOutcome } from "../markdown/runner";
 import { Modal, usePageBusy } from "../roomSettings/Modal";
@@ -100,6 +101,16 @@ export const CHECKING_DELAY_MS = 300;
  * (`mobile/src-tauri/src/lock.rs`, `phone.rs`).
  */
 export const SENT_ANYWAY_KINDS: readonly string[] = ["sent_while_locked", "started_again"];
+
+/**
+ * The phone (issue #632): after `SEND_TIME_LIMIT_MS` the send goes on. The
+ * client of the phone sends a change again after a break of the link, with
+ * the same request ID, until its answer comes or for up to 5 minutes; the
+ * computer posts it at most once. So the composer does not offer "Send
+ * again": Send stays off until the answer, and Back works again.
+ */
+export const PHONE_SEND_WAIT_TEXT =
+  "No answer yet. The phone sends the message again when the connection comes back, for up to 5 minutes, and the computer posts it at most once. Send stays off until the answer comes. Back works: the message still goes.";
 
 export const SEND_TIMEOUT_TEXT =
   "The core did not answer in 30 seconds. The message can be in the room or not. Look at the timeline. To send the same text again, click Send again.";
@@ -188,9 +199,12 @@ export function Composer(props: {
   const [urgentOn, setUrgentOn] = useState(false);
   const [caret, setCaret] = useState(0);
   const [sending, setSending] = useState(false);
-  // The phone: a send in flight keeps the page of the room (its outcome shows here).
-  // The phone: the page of the room waits for the send (at most SEND_TIME_LIMIT_MS).
-  usePageBusy(sending, PAGE_BUSY_SENDING);
+  // The phone (issue #632): the send passed `SEND_TIME_LIMIT_MS` and still runs.
+  const [waitingLong, setWaitingLong] = useState(false);
+  // The phone: the page of the room waits for the send, at most SEND_TIME_LIMIT_MS.
+  usePageBusy(sending && !waitingLong, PAGE_BUSY_SENDING);
+  // Design 12 (issue #632): Send is off while the phone has no connection.
+  const actionsOff = useActionsOff();
   const [error, setError] = useState<string | null>(null);
   // A sentence after a send that can be in the room (SENT_ANYWAY_KINDS).
   const [sentAnyway, setSentAnyway] = useState<string | null>(null);
@@ -273,7 +287,8 @@ export function Composer(props: {
   const stored = kind === "fyi";
   const noRecipient = view.recipients.length === 0;
   const toModerator = noRecipient && !stored && moderator !== null;
-  const ready = !disabled && !sending && !empty && (stored || !noRecipient || toModerator);
+  const ready =
+    !disabled && !actionsOff.off && !sending && !empty && (stored || !noRecipient || toModerator);
   // Without `holding`, `view` is `mentions`: a send uses the names that show.
   const canSend = ready && !checking;
 
@@ -392,6 +407,7 @@ export function Composer(props: {
     setError(null);
     setSentAnyway(null);
     setTimedOut(false);
+    setWaitingLong(false);
     // The recipients are the ones that the "To" line shows now.
     const draft: MessageDraft = {
       to: mentions.recipients,
@@ -402,7 +418,12 @@ export function Composer(props: {
     };
     let late = false;
     timer.current = setTimeout(() => {
-      if (current()) {
+      if (current() && phone) {
+        // The phone: the client still holds the change (issue #632). Send
+        // stays off until it ends; the page and the text are free again.
+        late = true;
+        setWaitingLong(true);
+      } else if (current()) {
         late = true;
         inFlight.current = false;
         setSending(false);
@@ -454,6 +475,7 @@ export function Composer(props: {
         }
         inFlight.current = false;
         setSending(false);
+        setWaitingLong(false);
         if (!late) {
           textBox.current?.focus();
         }
@@ -571,7 +593,7 @@ export function Composer(props: {
       // for the outcome of the newest text (issue #441).
       disabled={holding ? !ready : !canSend}
       aria-busy={sending}
-      aria-describedby={ids.to}
+      aria-describedby={joinIds(ids.to, actionsOff.noteId)}
     >
       {sending ? "Sending…" : unanswered !== null && unanswered === text ? "Send again" : "Send"}
     </button>
@@ -596,7 +618,7 @@ export function Composer(props: {
           className="composer-text"
           rows={3}
           value={text}
-          readOnly={sending}
+          readOnly={sending && !waitingLong}
           placeholder="Write a message. Name an agent with @."
           aria-describedby={describedBy}
           aria-invalid={error !== null}
@@ -663,6 +685,12 @@ export function Composer(props: {
             {SEND_TIMEOUT_TEXT}
           </p>
         )}
+        {waitingLong && (
+          <p className="composer-sent-anyway" role="status">
+            {PHONE_SEND_WAIT_TEXT}
+          </p>
+        )}
+        <ActionsOffNote state={actionsOff} />
         {sentAnyway !== null && (
           <p className="composer-sent-anyway" role="status">
             {sentAnyway}

@@ -24,6 +24,7 @@ import { Modal, usePageBusy } from "../roomSettings/Modal";
 import { boxText, type InputView, inputView, lastLine, lineCount, visibleText } from "./inputView";
 import "./approvals.css";
 import "./approvals.phone.css";
+import { ActionsOffNote, useActionsOff } from "../actionsOff/actionsOff";
 
 export type ApprovalsTrayProps = {
   /** The open requests of each room. */
@@ -596,6 +597,9 @@ function ApprovalItem(props: ItemProps): JSX.Element {
   const id = useId();
   const reasonField = useRef<HTMLInputElement>(null);
   const busy = row.phase === "sending" || row.phase === "sent";
+  // Design 12 (issue #632): each answer is off with no connection.
+  const actionsOff = useActionsOff();
+  const off = busy || actionsOff.off;
   const { agent, room, agentKnown } = props.names;
   const tool = visibleText(approval.tool);
   const view = inputView(approval.input);
@@ -618,6 +622,7 @@ function ApprovalItem(props: ItemProps): JSX.Element {
   }, [row.phase]);
 
   function deny(): void {
+    if (actionsOff.off) return;
     const reason = row.reason.trim();
     props.onAnswer({ kind: "deny", reason: reason.length === 0 ? null : reason });
   }
@@ -639,7 +644,7 @@ function ApprovalItem(props: ItemProps): JSX.Element {
     }
     // A held key repeats: it answers nothing. A key that was down when the
     // focus came by itself answers nothing until it is released.
-    if (!onItem || busy || event.repeat || props.keysWait()) {
+    if (!onItem || off || event.repeat || props.keysWait()) {
       return;
     }
     if (event.key === "a" || event.key === "A") {
@@ -713,7 +718,12 @@ function ApprovalItem(props: ItemProps): JSX.Element {
             }}
           />
           <div className="approval-actions">
-            <button type="button" onClick={deny}>
+            <button
+              type="button"
+              disabled={actionsOff.off}
+              aria-describedby={actionsOff.noteId}
+              onClick={deny}
+            >
               Deny
             </button>
             <button type="button" onClick={props.onCloseReason}>
@@ -726,22 +736,30 @@ function ApprovalItem(props: ItemProps): JSX.Element {
           <button
             type="button"
             className="primary"
-            disabled={busy}
+            disabled={off}
+            aria-describedby={actionsOff.noteId}
             onClick={() => props.onAnswer({ kind: "allow_once" })}
           >
             Allow once
           </button>
-          <button type="button" disabled={busy} onClick={props.onOpenReason}>
+          <button
+            type="button"
+            disabled={off}
+            aria-describedby={actionsOff.noteId}
+            onClick={props.onOpenReason}
+          >
             Deny…
           </button>
         </div>
       )}
+      <ActionsOffNote state={actionsOff} />
       {platform.form === "phone" ? (
         <PhoneAlwaysAllow
           approval={approval}
           agent={agent}
           agentKnown={agentKnown}
-          busy={busy}
+          busy={off}
+          offNote={actionsOff.noteId}
           shown={row.phase !== "reason"}
           prefix={prefix}
           note={note}
@@ -758,8 +776,9 @@ function ApprovalItem(props: ItemProps): JSX.Element {
                   key={choice.id}
                   type="button"
                   className={choice.proposal ? "approval-proposal" : undefined}
-                  disabled={busy || !agentKnown}
+                  disabled={off || !agentKnown}
                   aria-label={choiceName(choice, approval.choices.length)}
+                  aria-describedby={actionsOff.noteId}
                   onClick={() => props.onAnswer({ kind: "always_allow", choice: choice.id })}
                 >
                   <ChoiceText choice={choice} />
@@ -817,6 +836,8 @@ function PhoneAlwaysAllow(props: {
   agent: string;
   agentKnown: boolean;
   busy: boolean;
+  /** The ID of the sentence "no connection" (issue #632), or `undefined`. */
+  offNote: string | undefined;
   /** `false` while the reason field of Deny is open. */
   shown: boolean;
   prefix: boolean;
@@ -848,6 +869,7 @@ function PhoneAlwaysAllow(props: {
             type="button"
             aria-haspopup="dialog"
             disabled={props.busy}
+            aria-describedby={props.offNote}
             onClick={() => setOpen(true)}
           >
             Always allow…

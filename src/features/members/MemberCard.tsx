@@ -13,6 +13,7 @@ import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import { errorKey, errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
 import type { MemberActivity } from "../../state/reducer";
+import { ActionsOffNote, describedBy as joinIds, useActionsOff } from "../actionsOff/actionsOff";
 import { ABOUT_LABEL } from "../agentForm/validate";
 import { pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
 import { ContextActionsPart, ContextMeter, type MemberM3Calls } from "./ContextControls";
@@ -379,8 +380,10 @@ function MemberErrorPart(props: {
     return () => clearTimeout(timer);
   }, [waiting, pending]);
 
+  // Design 12 (issue #632): Retry is off while the phone has no connection.
+  const actionsOff = useActionsOff();
   async function retry(): Promise<void> {
-    if (running.current || busy) {
+    if (running.current || busy || actionsOff.off) {
       return;
     }
     running.current = true;
@@ -438,12 +441,13 @@ function MemberErrorPart(props: {
         type="button"
         className="member-retry"
         aria-label={`${busy ? "Retrying…" : "Retry"} ${member.name}`}
-        aria-disabled={busy}
-        aria-describedby={`${id}-hint`}
+        aria-disabled={busy || actionsOff.off}
+        aria-describedby={joinIds(`${id}-hint`, actionsOff.noteId)}
         onClick={() => void retry()}
       >
         {busy ? "Retrying…" : "Retry"}
       </button>
+      <ActionsOffNote state={actionsOff} />
       {failure !== null && (
         <p className="field-error" role="alert">
           Retry failed:{" "}
@@ -494,8 +498,10 @@ function HoldRetry(props: {
     return () => clearTimeout(timer);
   }, [waiting, pending]);
 
+  // Design 12 (issue #632): Retry is off while the phone has no connection.
+  const actionsOff = useActionsOff();
   async function retry(): Promise<void> {
-    if (running.current || busy) {
+    if (running.current || busy || actionsOff.off) {
       return;
     }
     running.current = true;
@@ -524,12 +530,13 @@ function HoldRetry(props: {
         type="button"
         className="member-retry"
         aria-label={`${busy ? "Retrying…" : "Retry"} ${member.name}`}
-        aria-disabled={busy}
-        aria-describedby={`${id}-hint`}
+        aria-disabled={busy || actionsOff.off}
+        aria-describedby={joinIds(`${id}-hint`, actionsOff.noteId)}
         onClick={() => void retry()}
       >
         {busy ? "Retrying…" : "Retry"}
       </button>
+      <ActionsOffNote state={actionsOff} />
       {failure !== null && (
         <p className="field-error" role="alert">
           Retry failed:{" "}

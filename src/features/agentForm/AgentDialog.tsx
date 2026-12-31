@@ -56,6 +56,7 @@ import { MODERATOR_MODEL_HINT } from "./moderatorStart";
 import { MODERATOR_ROLE } from "./rolePresets";
 import { agentErrors, editErrors, hasErrors } from "./validate";
 import "./agentDialog.css";
+import { ActionsOffNote, useActionsOff } from "../actionsOff/actionsOff";
 
 /** The text above the buttons of "Replace moderator" (design-m5 15.2). */
 export const REPLACE_WARNING =
@@ -341,9 +342,12 @@ export function AgentDialog(props: AgentDialogProps): JSX.Element {
     props.onClose();
   }
 
+  // Design 12 (issue #632): the write is off while the phone has no connection.
+  const actionsOff = useActionsOff();
+
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (running.current) return;
+    if (running.current || actionsOff.off) return;
     setFailure(null);
     if (props.kind === "moderator") {
       setShowErrors(true);
@@ -465,7 +469,8 @@ export function AgentDialog(props: AgentDialogProps): JSX.Element {
                 type="submit"
                 ref={submitButton}
                 className="primary"
-                aria-disabled={busy || blocked}
+                aria-disabled={busy || blocked || actionsOff.off}
+                aria-describedby={actionsOff.noteId}
               >
                 {busy ? busyLabel(submitLabel) : submitLabel}
               </button>
@@ -480,6 +485,7 @@ export function AgentDialog(props: AgentDialogProps): JSX.Element {
               </button>
             </div>
           )}
+          {!asking && <ActionsOffNote state={actionsOff} />}
           {write.late && (
             <p className="hint" role="status">
               {PAGE_WRITE_LATE_TEXT}

@@ -365,6 +365,17 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // Android: keep the webview clear of the system bars (screen.rs).
+            // Before the phone is ready too: the first `Resumed` comes early.
+            #[cfg(target_os = "android")]
+            if matches!(
+                event,
+                tauri::WindowEvent::Resumed
+                    | tauri::WindowEvent::Focused(true)
+                    | tauri::WindowEvent::Resized(_)
+            ) {
+                crate::screen::fit_system_bars(window.app_handle());
+            }
             let slot = window.state::<Slot>();
             let Some(phone) = slot.0.borrow().clone() else {
                 return;
