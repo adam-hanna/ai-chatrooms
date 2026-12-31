@@ -472,6 +472,64 @@ describe("the text", () => {
 describe("the data of the repository", () => {
   const data = join(root, "scripts", "notices");
   const allow = JSON.parse(readFileSync(join(data, "allow.json"), "utf8"));
+  // The MPL-2.0 crates of the Android phone app (#611), allowed by name.
+  const ANDROID_MPL = ["cssparser", "dtoa-short", "selectors"];
+
+  test("MPL-2.0 only for option-ext and for the three Android crates, and not on another target (#611)", () => {
+    const texts = Object.fromEntries(
+      readdirSync(join(data, "texts")).map((name) => [
+        name.slice(0, -4),
+        cleanText(readFileSync(join(data, "texts", name), "utf8")),
+      ]),
+    );
+    const mplFile = { LICENSE: readFileSync(join(data, "texts", "MPL-2.0.txt"), "utf8") };
+    const problemsOf = (name, target, files = mplFile) => {
+      const pkg = crate(name, "9.9.9", "MPL-2.0", files, {
+        repository: `https://example.com/${name}`,
+      });
+      return checkPackages(cratesOf(`${name} v9.9.9`, metadataOf([pkg])), allow, texts, { target })
+        .problems;
+    };
+    for (const name of ANDROID_MPL) {
+      expect(problemsOf(name, "aarch64-linux-android"), name).toEqual([]);
+      for (const target of ["aarch64-apple-ios", ...RELEASE_TARGETS]) {
+        expect(problemsOf(name, target), `${name} ${target}`).toEqual([
+          `crate ${name} 9.9.9 has the licence "MPL-2.0", which is not on the allow list scripts/notices/allow.json (allowedFor allows it by name only for aarch64-linux-android, not for ${target})`,
+        ]);
+      }
+    }
+    for (const target of [...PHONE_TARGETS, ...RELEASE_TARGETS]) {
+      expect(problemsOf("option-ext", target), target).toEqual([]);
+      // A fourth MPL-2.0 crate fails on each target.
+      expect(problemsOf("fourth-mpl", target), target).toEqual([
+        'crate fourth-mpl 9.9.9 has the licence "MPL-2.0", which is not on the allow list scripts/notices/allow.json',
+      ]);
+    }
+    // selectors has no licence file: the standard text of Mozilla goes in
+    // the notices, with the Source line.
+    const selectors = crate(
+      "selectors",
+      "0.41.0",
+      "MPL-2.0",
+      {},
+      {
+        repository: "https://github.com/servo/stylo",
+      },
+    );
+    const { entries, problems } = checkPackages(
+      cratesOf("selectors v0.41.0", metadataOf([selectors])),
+      allow,
+      texts,
+      { target: "aarch64-linux-android" },
+    );
+    expect(problems).toEqual([]);
+    const text = renderNotices({ product: "P", version: "1", target: "t", entries });
+    expect(text).toContain(
+      "\nselectors 0.41.0\n  Licence: MPL-2.0\n  Source: https://github.com/servo/stylo\n          https://crates.io/crates/selectors/0.41.0\n",
+    );
+    expect(text).toContain("Mozilla Public License Version 2.0");
+    expect(text).toContain("8. Litigation");
+  });
   test("the reviewed Android libraries: sorted, each file present and used, each licence allowed (#611)", () => {
     const reviewed = JSON.parse(readFileSync(join(data, "android-libraries.json"), "utf8"));
     const keys = reviewed.libraries.map((l) => `${l.group}:${l.name}:${l.version}`);
@@ -547,14 +605,24 @@ describe("the data of the repository", () => {
     for (const entry of allow.waitForOwner) {
       expect(allow.allowed).not.toContain(entry.expression);
     }
-    // Each licence that is allowed for one package names the decision of the owner.
+    // Each licence that is allowed for one package names the decision of the
+    // owner. The three Android crates of #611 wait for the word of the owner.
     for (const entry of allow.allowedFor) {
       expect(allow.allowed).not.toContain(entry.expression);
-      expect(entry.decision).toMatch(/^owner decision of \d{4}-\d{2}-\d{2}$/);
+      const decision = ANDROID_MPL.includes(entry.name)
+        ? /^owner decision of \d{4}-\d{2}-\d{2}$|^waits for the owner \(asked on 2026-12-30\)$/
+        : /^owner decision of \d{4}-\d{2}-\d{2}$/;
+      expect(entry.decision).toMatch(decision);
       expect(entry.reason.length).toBeGreaterThan(20);
     }
     expect(allow.allowedFor.map((e) => `${e.kind} ${e.name}: ${e.expression}`)).toEqual([
       "crate option-ext: MPL-2.0",
+      ...ANDROID_MPL.map((name) => `crate ${name}: MPL-2.0`),
+    ]);
+    // option-ext is in the program of each target; the three only on Android.
+    expect(allow.allowedFor.map((e) => [e.name, e.targets])).toEqual([
+      ["option-ext", undefined],
+      ...ANDROID_MPL.map((name) => [name, ["aarch64-linux-android"]]),
     ]);
     // Each licence that the app may ship is compatible with the GPL 3 (#607).
     expect(notGpl3Compatible(allow)).toEqual([]);
