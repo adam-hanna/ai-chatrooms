@@ -561,6 +561,17 @@ describe("the keyboard on a low, narrow phone screen", () => {
     }
   });
 
+  // Verify round 4, P3-1: 48 px more for the messages while typing. "Filters: on" stays.
+  test("only the focus of the text field hides the Filters row, and only with no filter on", () => {
+    const hides = room.filter(
+      (rule) =>
+        /\.timeline-filter-bar(?![\w-])/.test(rule.selector) && rule.body.get("display") === "none",
+    );
+    expect(hides.map((rule) => rule.selector.replace(/\s+/g, " ").trim())).toEqual([
+      `[data-form="phone"] .room-phone${focus} .timeline-filter-bar:not(.timeline-filter-bar-on)`,
+    ]);
+  });
+
   test("the view fills the slot of the room, and the slot is a size container", () => {
     const views = room.filter((rule) => lastClasses(rule.selector)?.includes("room-views"));
     expect(views.map((rule) => rule.body.get("height"))).toEqual([

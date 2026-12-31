@@ -6,6 +6,7 @@
 //   node screen-verdict.mjs keyboard <before.json> <after.json> <name>
 //   node screen-verdict.mjs refocus <before.json> <after.json> <name>
 //   node screen-verdict.mjs bars <dumpsys window windows> <screen tree> <name>
+//   node screen-verdict.mjs crash <whole log> <crash log> <package> <starts>
 //
 // Each prints one line for each check: "PASS <text>", "FAIL <text>" or
 // "INFO <text>". The shell script writes the lines to checks.txt.
@@ -94,7 +95,15 @@ export function barsVerdict(dumpsys, tree, name) {
   const view = webViewBounds(tree);
   if (view === null) return [`FAIL bars ${name}: no WebView in the screen tree`];
   const bars = barWindows(dumpsys);
-  if (bars.length === 0) return [`INFO bars ${name}: Android shows no system bar`];
+  // Each step of the script shows the status bar (also on its side, in both
+  // images). No status bar is a fault, or a new format of the dump that the
+  // check no longer reads. A navigation bar is not required: the API 34
+  // image shows none.
+  if (!bars.some((bar) => bar.type === "STATUS_BAR")) {
+    return [
+      `FAIL bars ${name}: the window dump has no visible status bar (a new format of \`dumpsys window windows\`?)`,
+    ];
+  }
   const lines = [];
   for (const bar of bars) {
     const ok = !overlap(view, bar.box);
@@ -102,6 +111,44 @@ export function barsVerdict(dumpsys, tree, name) {
       `${ok ? "PASS" : "FAIL"} bars ${name}: the WebView [${view}] ${ok ? "is clear of" : "is under"} the ${bar.type === "STATUS_BAR" ? "status bar" : "navigation bar"} [${bar.box}]`,
     );
   }
+  return lines;
+}
+
+function escape(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * The app did not stop by itself during the checks. `log` is the whole log
+ * (`adb logcat -d`, with the crash buffer), `crash` the crash buffer
+ * (`adb logcat -d -b crash`), `starts` the count of the starts of the app
+ * process that the scripts make (the first start, and each start after a
+ * force-stop). A crash, an ANR or a start that the scripts did not make (the
+ * process died, and a step opened the app again) is a FAIL.
+ */
+export function crashVerdict(log, crash, pkg, starts) {
+  const name = escape(pkg);
+  const lines = [];
+  const started = log.match(new RegExp(`Start proc \\d+:${name}/`, "g"))?.length ?? 0;
+  lines.push(
+    `${started === starts ? "PASS" : "FAIL"} the app process started ${started} times, and the scripts started it ${starts} times`,
+  );
+  // A Java crash names the process ("Process: <package>, PID: n"), a native
+  // crash names it between ">>>" and "<<<". The crash of another process (for
+  // example of uiautomator) has neither.
+  const crashed = new RegExp(`Process: ${name}[,\\s]|>>> ${name}(:\\S+)? <<<`);
+  const found = `${crash}\n${log}`.split("\n").find((line) => crashed.test(line));
+  lines.push(
+    found === undefined
+      ? "PASS the log has no crash of the app"
+      : `FAIL the log has a crash of the app: ${found.trim()}`,
+  );
+  const anr = log.split("\n").find((line) => new RegExp(`ANR in ${name}(\\s|:|$)`).test(line));
+  lines.push(
+    anr === undefined
+      ? "PASS the log has no ANR of the app"
+      : `FAIL the log has an ANR of the app: ${anr.trim()}`,
+  );
   return lines;
 }
 
@@ -122,7 +169,7 @@ function text(path) {
 }
 
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [kind, first, second, name] = process.argv.slice(2);
+  const [kind, first, second, name, count] = process.argv.slice(2);
   const lines =
     kind === "keyboard"
       ? keyboardVerdict(json(first), json(second), name)
@@ -130,6 +177,8 @@ if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.a
         ? refocusVerdict(json(first), json(second), name)
         : kind === "bars"
           ? barsVerdict(text(first), text(second), name)
-          : [`FAIL screen-verdict: no check "${kind}"`];
+          : kind === "crash"
+            ? crashVerdict(text(first), text(second), name, Number(count))
+            : [`FAIL screen-verdict: no check "${kind}"`];
   for (const line of lines) console.log(line);
 }

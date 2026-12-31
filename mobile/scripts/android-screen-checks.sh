@@ -26,13 +26,15 @@
 #   shows; after the focus leaves the field, the rows of the room are back;
 # - the room shows again after Home, and the list of rooms after a new start;
 # - the log has the padding line of mobile/plugins/insets, also with the
-#   keyboard, and no failure line.
+#   keyboard, and no failure line;
+# - the app did not stop by itself: the room is still on the screen before
+#   the turns and before the keyboard, the log has no crash and no ANR of the
+#   app, and the app process started only as often as the scripts started it.
 # The keyboard on its side gives values only.
 #
-# Android can stop the app on an emulator with Google Play services (run
-# 52899874145). The job uses the image with no Google Play services, and
-# each step that needs the room opens it again when it is not on the screen,
-# with a line in checks.txt.
+# Android stopped the app on an emulator with Google Play services (run
+# 52899874145). The job uses the image with no Google Play services, so a
+# room that is not on the screen is a fault of the app: a FAIL.
 set -uo pipefail
 
 out=${1:?usage: android-screen-checks.sh <out> <package> <room> <message>}
@@ -43,6 +45,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 checks="$out/checks.txt"
 port=9333
 failed=0
+# The starts of the app process by the scripts: launch-android.sh started it
+# one time. Each force-stop and start below adds one.
+starts=1
 : > "$checks"
 
 note() {
@@ -152,13 +157,23 @@ bars() {
   fi
 }
 
-# The room is on the screen (upright), or it opens again. $1 names the step.
+# The room is still on the screen (upright). Else the app stopped or lost
+# its page: a FAIL. The room then opens again, so that the later steps still
+# give their values. $1 names the step.
 ensure_room() {
   if dump "$1-check" && grep -qF -- "$message" "$out/$1-check.xml"; then
+    note PASS "$1: the room is still on the screen"
     return 0
   fi
-  note INFO "$1: the room was not on the screen (Android can stop the app on an emulator); it opens again"
+  note FAIL "$1: the room was not on the screen (the app stopped or lost its page; see the crash checks at the end); it opens again"
   open_room "$1-again" || note FAIL "$1: the room did not open again"
+}
+
+# The app process stops, and the app starts again (a cold start).
+cold_start() {
+  adb shell am force-stop "$package"
+  starts=$((starts + 1))
+  adb shell am start -n "$package/.MainActivity" > /dev/null
 }
 
 # The keyboard: tap the text field of the composer, type, take a screenshot
@@ -274,8 +289,7 @@ fi
 adb shell cmd uimode night yes > /dev/null 2>&1 || true
 shot dark 4
 bars dark
-adb shell am force-stop "$package"
-adb shell am start -n "$package/.MainActivity" > /dev/null
+cold_start
 if wait_for_text dark-cold "$room" 120; then
   note PASS "the list of rooms shows at a cold start in the dark mode"
 else
@@ -291,8 +305,7 @@ tall=com.android.internal.display.cutout.emulation.tall
 if grep -qF "$tall" "$out/overlays.txt"; then
   adb shell cmd overlay enable "$tall" > /dev/null 2>&1 || true
   sleep 3
-  adb shell am force-stop "$package"
-  adb shell am start -n "$package/.MainActivity" > /dev/null
+  cold_start
   if wait_for_text cutout "$room" 120; then
     note PASS "the list of rooms shows with the cutout"
   else
@@ -306,9 +319,11 @@ else
   note INFO "no cutout overlay on this image"
 fi
 
-# 8. The whole log (all processes: the app started more than once), and the
-# lines of mobile/plugins/insets.
+# 8. The whole log (all processes: the app started more than once), the
+# crashes, and the lines of mobile/plugins/insets.
 adb logcat -d > "$out/logcat-all.txt" 2>&1 || true
+adb logcat -d -b crash > "$out/logcat-crash.txt" 2>&1 || true
+verdict PASS crash "$out/logcat-all.txt" "$out/logcat-crash.txt" "$package" "$starts"
 if grep -qF "phone: the padding of the system bars is set" "$out/logcat-all.txt"; then
   note PASS "the log has the padding line: $(grep -F "phone: the padding of the system bars is set" "$out/logcat-all.txt" | head -n 1 | sed 's/.*phone: /phone: /')"
 else

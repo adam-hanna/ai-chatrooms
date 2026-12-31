@@ -78,6 +78,9 @@ check_log() {
 # Android about notifications (the app asks after the start) covers the
 # app, and the screen tree holds only that question.
 adb install -r -g "$apk"
+# A large log buffer: android-screen-checks.sh counts the starts of the app
+# process in the whole log at the end (run 52965005346 wrote about 1 MB).
+adb logcat -G 16M || true
 adb logcat -c
 adb shell am start -W -n "$package/.MainActivity"
 

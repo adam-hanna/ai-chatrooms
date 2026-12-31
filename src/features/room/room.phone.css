@@ -288,7 +288,10 @@
  * Send must be in view: Enter adds a line on a phone, so only Send sends
  * (review of PR #635, verify round 3, P2-1). So the facts row, the switch and
  * the signs of Chat go away, and the view fills the slot under the line that
- * stays. They come back when the field loses the focus.
+ * stays. The Filters row of the messages also goes away while no filter is on
+ * (verify round 4, P3-1: 48 px more for the messages); "Filters: on" stays,
+ * because it tells that messages are hidden. They come back when the field
+ * loses the focus.
  *
  * A WebView older than Chromium 105 has no :has() and no container units: it
  * keeps the layout of a low screen for the view, with the bar of all rooms.
@@ -310,7 +313,10 @@
 
   [data-form="phone"] .room-phone:has(.room-composer textarea:focus) .room-phone-facts,
   [data-form="phone"] .room-phone:has(.room-composer textarea:focus) .room-switch,
-  [data-form="phone"] .room-phone:has(.room-composer textarea:focus) .room-phone-signs {
+  [data-form="phone"] .room-phone:has(.room-composer textarea:focus) .room-phone-signs,
+  [data-form="phone"]
+    .room-phone:has(.room-composer textarea:focus)
+    .timeline-filter-bar:not(.timeline-filter-bar-on) {
     display: none;
   }
 }
