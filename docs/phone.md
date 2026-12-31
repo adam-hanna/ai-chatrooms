@@ -7,7 +7,7 @@ Nothing of the phone app ran on a real phone yet, and no run contacted a public 
 ## State (31 December 2026)
 
 - Merged: the issues 0.1 to 4.3 of `docs/design-phone-issues.md` and the spike S0: the shared crate, the desktop side (endpoint, key store, settings file, pairing, bridge, tray and the life of the app), the client of the phone, the phone app in Rust, the narrow layout, the screens that only the phone has, the builds, the signing and CI (#531, PR #612), and the scenario test (#532, PR #621). Also merged: #598, #599 and #604; "Start at login" from the OS (#624, PR #630); the tries of a paired phone on a direct path (#628, PR #621); each action off with no connection, a notice under a sheet and the Android system bars and keyboard (#632, #616, PR #635); the redial and the take-over at the key check (#638, #639, PR #642); the camera scan on the iPhone (#613, PR #643); the licence notices in the `.apk` and the `.ipa` (#611, PR #644); the Android scan with the open-source decoder ZXing (#647, PR #651); the security review (#533, PR #654) and its follow-ups (#655, PR #656); the scene manifest of iOS (#646, PR #653).
-- Open: 5.2 (#534, this guide), and the owner steps P0 (#535) and P1 (#536). For P0, the key, the committed certificate SHA-256 and the four secrets are there (31 December 2026). The owner has not yet confirmed the two backups, and no draft from a tag has a signed `.apk` yet ("P0" below). Also open: #625 (the iPhone list of computers in the Keychain, and Hide or Minimize during a pairing), #631 ("Start at login" on macOS after a change in System Settings), #636 (remove one phone after a start with remote access off), #645 (a reload of the page on Android), #648 (a close code that reaches the phone as a lost connection) and #649 (the time away after a proof prompt).
+- Open: 5.2 (#534, this guide), and the owner steps P0 (#535) and P1 (#536). For P0, the key with its two backups, the committed certificate SHA-256 and the four secrets are there (31 December 2026). No draft from a tag has a signed `.apk` yet: the first release run from a tag proves it ("P0" below). Also open: #625 (the iPhone list of computers in the Keychain, and Hide or Minimize during a pairing), #631 ("Start at login" on macOS after a change in System Settings), #636 (remove one phone after a start with remote access off), #645 (a reload of the page on Android), #648 (a close code that reaches the phone as a lost connection) and #649 (the time away after a proof prompt).
 - The iPhone app is experimental (owner decision of 29 December 2026): an `.ipa` with no signature. No store and no registration (owner decision 3), and no Apple Developer account.
 
 ## How it works
@@ -129,7 +129,7 @@ The release steps are in `AGENTS.md`, "Current state", and in `docs/design-updat
 
 ## Owner steps
 
-The owner steps that are still open for the phone and the release: P0 (#535, the Android signing key: the two backups to confirm, and the first draft from a tag with a signed `.apk`) and P1 (#536, the session with real phones) below, and from the updater S3 (the update signing key and the commit of its public key), S4 (the proof with two pre-releases) and S5 with U10 (#513, the fixed macOS certificate, only with D10): `AGENTS.md`, "Current state", and `docs/design-updater.md`, section 13. The app needs no store, no registration and no Apple Developer account.
+The owner steps that are still open for the phone and the release: P0 (#535, the Android signing key: only the first draft from a tag with a signed `.apk` is left) and P1 (#536, the session with real phones) below, and from the updater S3 (the update signing key and the commit of its public key), S4 (the proof with two pre-releases) and S5 with U10 (#513, the fixed macOS certificate, only with D10): `AGENTS.md`, "Current state", and `docs/design-updater.md`, section 13. The app needs no store, no registration and no Apple Developer account.
 
 ### P0: the Android signing key (#535)
 
@@ -149,8 +149,8 @@ keytool -list -v -keystore aichatrooms-release.jks -alias aichatrooms
 
 | Step | Result | Date |
 | --- | --- | --- |
-| The key made, with two backups | The key is made. The owner has not yet confirmed the two backups. | 31 December 2026 |
-| `android-cert.sha256` committed | Committed with this PR (part of #535): `5C:87:53:CA:73:C2:DE:B6:59:B3:9D:DA:CE:C9:4C:E2:86:D1:D5:C2:61:3E:91:D4:BD:43:F5:20:D4:41:94:1F` | 31 December 2026 |
+| The key made, with two backups | The key is made. The owner confirmed the two backups on the same day. | 31 December 2026 |
+| `android-cert.sha256` committed | Committed with PR #659: `5C:87:53:CA:73:C2:DE:B6:59:B3:9D:DA:CE:C9:4C:E2:86:D1:D5:C2:61:3E:91:D4:BD:43:F5:20:D4:41:94:1F` | 31 December 2026 |
 | The four secrets in `release-signing` | Set. The orchestrator read the four secret names in the environment through the GitHub API. The environment has the owner as required reviewer and permits only tags `v*`. A tag ruleset restricts the creation, the update and the deletion of tags `v*`. | 31 December 2026 |
 | A draft from a tag has a signed `.apk` | | |
 
