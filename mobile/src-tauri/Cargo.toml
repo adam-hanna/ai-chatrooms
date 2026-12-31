@@ -77,15 +77,15 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 tauri-plugin-biometric = "~2.5.0"
 # The key store of the phone, behind one API (sections 9.3 and 9.4).
 keyring-core = "1.1.1"
+# The camera, for the pairing code (section 8.1). On iOS its Swift class
+# loads through `src/ios_binding.rs`, the one exception of the phone crate to
+# the rule on unchecked code (owner decision of 30 December 2026, #613).
+tauri-plugin-barcode-scanner = "~2.5.3"
 
 # Android: an AES key in the Android Keystore wraps the device key, as in
 # `vibe-code` (section 9.4; not verified, section 24).
 [target.'cfg(target_os = "android")'.dependencies]
 android-native-keyring-store = "2.0.0"
-# The camera, for the pairing code (section 8.1). Android only: on iOS the
-# plugin loads only with `unsafe` code, so iOS pairs by the typed code in
-# v0.2.0 (section 24).
-tauri-plugin-barcode-scanner = "~2.5.3"
 # The flag `FLAG_SECURE` of the window and `KeyguardManager.isDeviceSecure()`,
 # through the JNI handle of Tauri (sections 12 and 16.1, `src/screen.rs`): the
 # version that `wry` uses.
@@ -109,7 +109,10 @@ tokio = { version = "1.54.1", default-features = false, features = [
 ] }
 
 [lints.rust]
-# The phone app gives no `unsafe` (docs/design-phone.md, section 19.4).
+# The phone app gives no unchecked code (docs/design-phone.md, section
+# 19.4). The one exception is the macro of `src/ios_binding.rs`: the lint
+# does not report code from a macro of another crate, and
+# `tests/one_binding.rs` keeps the macro in that one file.
 unsafe_code = "forbid"
 
 [lints.clippy]
@@ -128,7 +131,7 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
-# The Swift packages of Tauri and of the two plugins with iOS code. swift-rs
+# The Swift packages of Tauri and of the three plugins with iOS code. swift-rs
 # builds a Swift package with `swift build -c debug` only when Cargo gives the
 # build script of its crate DEBUG=true, and `package."*"` above gives
 # DEBUG=false. In the Swift release configuration the `Logger` of Tauri drops
@@ -145,4 +148,7 @@ debug = "line-tables-only"
 debug = "line-tables-only"
 
 [profile.dev.package.tauri-plugin-biometric]
+debug = "line-tables-only"
+
+[profile.dev.package.tauri-plugin-barcode-scanner]
 debug = "line-tables-only"

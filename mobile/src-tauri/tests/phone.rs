@@ -286,10 +286,14 @@ async fn while_locked_no_command_leaves_the_phone() {
 }
 
 /// Phone issue 4.1: the UI shows the button of the camera only when the
-/// view says that this build can scan (only Android), also while locked.
+/// view says that this build can scan (Android and iOS, issue #613), also
+/// while locked.
 #[tokio::test]
 async fn the_view_gives_the_camera_and_the_short_key_of_this_phone() {
-    assert_eq!(CAN_SCAN, cfg!(target_os = "android"));
+    assert_eq!(
+        CAN_SCAN,
+        cfg!(any(target_os = "android", target_os = "ios"))
+    );
     for lock_on in [false, true] {
         let rig = rig(Plan {
             lock_on,
@@ -2955,6 +2959,63 @@ async fn back_during_the_wait_for_the_computer_saves_nothing() {
             .is_empty()
     );
     assert!(!dir.path().join("pairing").exists(), "the folder goes");
+}
+
+/// P3 of review round 5 of PR #609: a "Back" right at the start of
+/// `pair_finish` stops the pairing. The phone holds its state from the take
+/// of the pairing until the stop handle is stored, so "Back" finds one of
+/// them. Else "Back" finds neither, the pairing waits for the computer, and
+/// its computer goes into the list. Each try starts "Back" at a slightly
+/// other time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn back_at_the_start_of_the_finish_always_stops_the_pairing() {
+    const TRIES: u32 = 500;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(settings::FILE), r#"{"lock":false}"#).unwrap();
+    let computer = StandIn::new(COMPUTER, "Desk", env!("CARGO_PKG_VERSION"));
+    let _hold = computer.hold_pairing();
+    let phone = start_with(
+        dir.path(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(ScriptedDevice::new(DeviceLock::Set, [])),
+        Arc::new(RecordingUi::default()),
+        &computer,
+    )
+    .await;
+    let runtime = tokio::runtime::Handle::current();
+    for attempt in 0..TRIES {
+        phone.pair_begin(&computer.pairing_text()).await.unwrap();
+        // Both start together on two threads of their own; "Back" then
+        // waits a little more at each try.
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let (caller, go, handle) = (phone.clone(), start.clone(), runtime.clone());
+        let finish = tokio::task::spawn_blocking(move || {
+            go.wait();
+            handle.block_on(caller.pair_finish())
+        });
+        let (back, go, handle) = (phone.clone(), start.clone(), runtime.clone());
+        let cancel = std::thread::spawn(move || {
+            go.wait();
+            for _ in 0..(attempt % 100) * 50 {
+                std::hint::spin_loop();
+            }
+            handle.block_on(back.pair_cancel());
+        });
+        tokio::task::spawn_blocking(move || cancel.join().unwrap())
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), finish)
+            .await
+            .unwrap_or_else(|_| panic!("try {attempt}: Back did not stop the pairing"))
+            .unwrap();
+        // "Back" took the pairing before the finish, or stopped the finish.
+        let error = result.unwrap_err();
+        assert!(
+            error.kind == PAIRING_STOPPED || error.message == "No pairing is open.",
+            "try {attempt}: {error:?}"
+        );
+    }
+    assert!(phone.view().await.computers.is_empty(), "the list stays");
 }
 
 /// P3-2 of review round 4: a notification of the computer of before that

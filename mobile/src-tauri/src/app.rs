@@ -294,20 +294,19 @@ async fn phone_start_again(slot: State<'_, Slot>) -> Result<(), PhoneError> {
     phone(&slot).await?.start_again().await
 }
 
-/// Reads a pairing QR code with the camera. Only Android has it in this
-/// version; on iOS the user types the code (the plugin of iOS needs `unsafe`
-/// code to load, see the PR of issue 3.1).
+/// Reads a pairing QR code with the camera, on Android and iOS
+/// (`src/camera.rs`). When the scan gives no code, the user types the code.
 #[tauri::command]
 async fn phone_scan(app: AppHandle, slot: State<'_, Slot>) -> Result<String, PhoneError> {
     let phone = phone(&slot).await?;
     if phone.is_locked() {
         return Err(PhoneError::locked());
     }
-    #[cfg(target_os = "android")]
+    #[cfg(mobile)]
     {
         crate::camera::scan(&app).await
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(mobile))]
     {
         let _ = app;
         Err(PhoneError::unavailable(
@@ -347,17 +346,21 @@ pub fn run() {
     let builder = tauri::Builder::default().plugin(tauri_plugin_notification::init());
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_biometric::init());
-    #[cfg(target_os = "android")]
+    #[cfg(mobile)]
     let builder = builder.plugin(crate::camera::init());
     let result = builder
         .manage(Slot(slot))
         .invoke_handler(include!("command_list.rs"))
         .setup(move |app| {
             let handle = app.handle().clone();
+            #[cfg(all(feature = "mock-computer", debug_assertions, mobile))]
+            let probe = handle.clone();
             tauri::async_runtime::spawn(async move {
                 match start(handle, log).await {
                     Ok(phone) => {
                         let _ = ready.send(Some(phone));
+                        #[cfg(all(feature = "mock-computer", debug_assertions, mobile))]
+                        crate::camera::probe(&probe).await;
                     }
                     Err(why) => tracing::error!("phone: the app did not start: {why}"),
                 }
@@ -374,6 +377,10 @@ pub fn run() {
                 tauri::WindowEvent::Suspended => {
                     // The cover goes before the app is away (design 12).
                     phone.going_away();
+                    // The scan covers the whole screen: it ends when the app
+                    // goes away, so that the user can type the code.
+                    let app = window.app_handle().clone();
+                    tauri::async_runtime::spawn(async move { crate::camera::stop(&app).await });
                     tauri::async_runtime::spawn(async move { phone.tell_interest().await });
                 }
                 #[cfg(mobile)]

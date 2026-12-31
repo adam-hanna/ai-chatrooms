@@ -20,6 +20,12 @@
 #   reads the screenshot with the Vision framework of macOS. The screen must
 #   show <room name>, a room of the recorded answers of the mock computer.
 #
+# A third proof, for the camera scan of the pairing code (#613): the app gets
+# the camera permission of the simulator and AICHATROOMS_SCAN_PROBE=1, so it
+# runs one scan at its start (`camera::probe`). The simulator has no camera,
+# so the log must say that the scan gave no code, the way to the typed code,
+# and the app must keep running. A tap on "Scan the code" runs the same scan.
+#
 # The out folder gets the screenshot, the text that OCR read and the log of the
 # app. On a failure it also gets the system log of the simulator for the app
 # and the crash reports of the app. The data is the invented data of the
@@ -83,13 +89,16 @@ device=${device%% *}
 xcrun simctl boot "$device" || true
 xcrun simctl bootstatus "$device" -b
 xcrun simctl install "$device" "$app"
+# The camera permission before the start, so that the scan probe asks no
+# question that nobody can answer.
+xcrun simctl privacy "$device" grant camera "$bundle"
 # A launch right after the first boot can be refused while SpringBoard
 # starts ("denied by service delegate (SBMainWorkspace)"): try again.
 # simctl prints "<bundle>: <process ID>".
 launched=no
 for attempt in 1 2 3; do
   sleep 10
-  if started=$(xcrun simctl launch --terminate-running-process "$device" "$bundle"); then
+  if started=$(SIMCTL_CHILD_AICHATROOMS_SCAN_PROBE=1 xcrun simctl launch --terminate-running-process "$device" "$bundle"); then
     echo "$started"
     launched=yes
     break
@@ -151,4 +160,13 @@ if ! grep -qF -- "$room" "$out/ocr.txt"; then
   exit 1
 fi
 echo "launch-ios: the screen shows \"$room\""
+
+read_log
+if ! grep -qF "phone: scan probe: unavailable: No code was read. Type the code that the computer shows." "$log"; then
+  echo "launch-ios: the log has no end of the scan probe with the way to the typed code. The lines of the probe:" >&2
+  grep -F "phone: scan probe" "$log" >&2 || true
+  diagnose
+  exit 1
+fi
+echo "launch-ios: the scan probe ended with no code and the way to the typed code, and the app runs"
 echo "launch-ios: the app runs with the mock computer and the list of rooms drew"

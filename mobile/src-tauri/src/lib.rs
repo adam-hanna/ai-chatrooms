@@ -41,7 +41,7 @@ compile_error!(
 );
 
 mod app;
-#[cfg(target_os = "android")]
+#[cfg(mobile)]
 mod camera;
 pub mod device;
 pub mod keys;
@@ -123,7 +123,13 @@ mod tests {
         );
         // Each `cfg` that names the feature also needs a debug build, but the
         // guard itself, which is the opposite.
-        for file in ["src/lib.rs", "src/app.rs", "src/phone.rs", "src/mock.rs"] {
+        for file in [
+            "src/lib.rs",
+            "src/app.rs",
+            "src/phone.rs",
+            "src/mock.rs",
+            "src/camera.rs",
+        ] {
             let text = read(file);
             for (index, line) in text.lines().enumerate() {
                 if line.contains("feature = \"mock-computer\"")
@@ -238,7 +244,14 @@ mod tests {
         let csp = &config["app"]["security"]["csp"];
         for (directive, value) in csp.as_object().unwrap() {
             let value = value.as_str().unwrap();
-            assert!(!value.contains("unsafe"), "{directive}: {value}");
+            // Each keyword source is 'self' or 'none': no keyword that
+            // permits inline code, `eval` or a hash.
+            for source in value.split_whitespace().filter(|s| s.starts_with('\'')) {
+                assert!(
+                    source == "'self'" || source == "'none'",
+                    "{directive}: {value}"
+                );
+            }
             assert!(
                 !value.contains("http:") || value == "ipc: http://ipc.localhost",
                 "{directive}"

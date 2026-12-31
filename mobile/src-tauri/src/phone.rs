@@ -142,8 +142,8 @@ pub const PAIRING_STOPPED: &str = "pairing_stopped";
 pub const PAIRING_STOPPED_TEXT: &str = "You stopped the pairing, so this phone did not save the computer. If the computer lists this phone, remove it there.";
 
 /// This build can read a pairing QR code with the camera (`phone_scan`).
-/// Only Android: the iOS camera needs `unsafe` code to load (design 24).
-pub const CAN_SCAN: bool = cfg!(target_os = "android");
+/// Android and iOS (`src/camera.rs`); a computer has no camera plugin.
+pub const CAN_SCAN: bool = cfg!(any(target_os = "android", target_os = "ios"));
 
 /// The folder in the data folder where a pairing in flight writes its
 /// computer, before the phone moves it into the list ([`Phone::pair_finish`]).
@@ -232,7 +232,7 @@ pub struct PhoneView {
     pub device_lock: DeviceLock,
     pub mock_computer: bool,
     /// This build can read a pairing QR code with the camera
-    /// (`phone_scan`): only Android in this version. The UI shows the
+    /// (`phone_scan`): Android and iOS. The UI shows the
     /// button of the camera only when it is `true` (phone issue 4.1).
     pub can_scan: bool,
     /// The short key of this phone (`pairing::short_key` of its device
@@ -1222,33 +1222,33 @@ impl Phone {
     /// Locked, no pairing, or the pairing failed.
     pub async fn pair_finish(self: &Arc<Self>) -> Result<ComputerView, PhoneError> {
         let since = self.ticket()?;
-        let challenged = self
-            .inner
-            .lock()
-            .await
-            .pairing
-            .take()
-            .ok_or_else(|| PhoneError::invalid("No pairing is open."))?;
-        // The client writes the computer into a list of its own folder, not
-        // into the list of the phone: the phone moves it under `gate` only
-        // when no "Start again" ran (V3-P2-1).
-        let number = self.pairings.fetch_add(1, Ordering::SeqCst);
-        let staging_dir = self.data_dir.join(PAIRING_DIR).join(number.to_string());
-        remove_dir(&staging_dir)?;
-        std::fs::create_dir_all(&staging_dir).map_err(|error| {
-            PhoneError::io(format!("The pairing folder was not made: {}", error.kind()))
-        })?;
-        let staging = PairedList::in_dir(&staging_dir);
-        let clock = self.clock.clone();
-        let (ended_tx, ended) = tokio::sync::watch::channel(false);
         let stopped = Arc::new(AtomicBool::new(false));
-        let task = tokio::spawn(async move {
-            let result = challenged.finish(&staging, &*clock).await;
-            let _ = ended_tx.send(true);
-            result
-        });
-        {
+        // One hold of the state from the take of `pairing` until `finishing`
+        // is stored, so that a "Back" always finds one of them (review of
+        // PR #609, round 5, P3).
+        let (task, staging_dir) = {
             let mut inner = self.inner.lock().await;
+            let challenged = inner
+                .pairing
+                .take()
+                .ok_or_else(|| PhoneError::invalid("No pairing is open."))?;
+            // The client writes the computer into a list of its own folder,
+            // not into the list of the phone: the phone moves it under `gate`
+            // only when no "Start again" ran (V3-P2-1).
+            let number = self.pairings.fetch_add(1, Ordering::SeqCst);
+            let staging_dir = self.data_dir.join(PAIRING_DIR).join(number.to_string());
+            remove_dir(&staging_dir)?;
+            std::fs::create_dir_all(&staging_dir).map_err(|error| {
+                PhoneError::io(format!("The pairing folder was not made: {}", error.kind()))
+            })?;
+            let staging = PairedList::in_dir(&staging_dir);
+            let clock = self.clock.clone();
+            let (ended_tx, ended) = tokio::sync::watch::channel(false);
+            let task = tokio::spawn(async move {
+                let result = challenged.finish(&staging, &*clock).await;
+                let _ = ended_tx.send(true);
+                result
+            });
             if !self.same_epoch(since) {
                 task.abort();
                 return Err(started_again());
@@ -1258,7 +1258,8 @@ impl Phone {
                 stopped: stopped.clone(),
                 ended,
             });
-        }
+            (task, staging_dir)
+        };
         let id = task.id();
         let joined = task.await;
         {
