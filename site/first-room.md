@@ -41,7 +41,7 @@ Click **Add agent** for each agent. The dialog has these fields:
 | Field | Example |
 | --- | --- |
 | Name | `impl` (1 to 24 lowercase letters, digits and hyphens) |
-| Role | `implementer`. A role preset fills a default prompt. |
+| Role | `implementer`. A role preset fills a default prompt and a default description. The presets are `planner`, `implementer`, `reviewer`, `tester`, `validator`, `debugger`, `researcher` and `writer`. You can also type a role of your own. |
 | Provider, Model, Effort | The provider and the model of the agent |
 | About this agent | "Writes the code and the tests." The other agents see this text. |
 | Prompt | The agent gets this text after the protocol card and the brief. |
