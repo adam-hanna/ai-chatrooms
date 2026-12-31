@@ -337,14 +337,40 @@ describe("the role", () => {
     expect(lastValue(onChange)).toMatchObject({ role: "reviewer", prompt: "My own text." });
   });
 
-  test("the role presets are the five of PRD 11.6", () => {
+  test("the role presets are the nine of PRD 11.6", () => {
     expect(ROLE_PRESETS.map((preset) => preset.role)).toEqual([
       "moderator",
+      "planner",
       "implementer",
       "reviewer",
       "tester",
+      "validator",
+      "debugger",
       "researcher",
+      "writer",
     ]);
+  });
+
+  test("each role preset has a prompt and a description that are not empty", () => {
+    for (const preset of ROLE_PRESETS) {
+      expect(preset.prompt.trim(), `prompt of ${preset.role}`).not.toBe("");
+      expect(preset.about.trim(), `description of ${preset.role}`).not.toBe("");
+    }
+  });
+
+  test("the new role presets fill their prompt and description (issue #663)", async () => {
+    const { onChange } = renderForm();
+    await settle();
+    for (const role of ["planner", "validator", "debugger", "writer"]) {
+      const preset = ROLE_PRESETS.find((item) => item.role === role);
+      if (preset === undefined) throw new Error(`no preset ${role}`);
+      fireEvent.change(field("Role"), { target: { value: role } });
+      expect(lastValue(onChange)).toMatchObject({
+        role,
+        prompt: preset.prompt,
+        about: preset.about,
+      });
+    }
   });
 });
 
