@@ -107,6 +107,23 @@ describe("the scene manifest of the iPhone app", () => {
     expect(step).toContain('xcrun simctl launch "$device" "$bundle")');
     expect(step).not.toContain("--terminate-running-process");
   });
+
+  test("each start of launch-ios.sh turns off the notification question of the mock build", () => {
+    const starts = launch
+      .split("\n")
+      .filter((line) => line.includes("xcrun simctl launch --terminate-running-process"));
+    expect(starts.length).toBe(2);
+    for (const line of starts) {
+      expect(line).toContain("SIMCTL_CHILD_AICHATROOMS_NO_NOTICE_QUESTION=1 ");
+    }
+    // Only a debug build with the mock computer reads the variable.
+    expect(appRust).toContain(
+      '#[cfg(all(feature = "mock-computer", debug_assertions, mobile))]\nconst NO_NOTICE_QUESTION: &str = "AICHATROOMS_NO_NOTICE_QUESTION";',
+    );
+    expect(appRust).toContain(
+      'if std::env::var_os(NO_NOTICE_QUESTION).is_some_and(|value| value == "1") {',
+    );
+  });
 });
 
 // check-ipa.sh reads the plist with PlistBuddy of macOS; the iOS jobs run on

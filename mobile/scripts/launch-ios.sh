@@ -36,6 +36,11 @@
 # open Control Center, so only a real iPhone shows the event after a system
 # sheet (docs/design-phone.md, section 24).
 #
+# Each start sets AICHATROOMS_NO_NOTICE_QUESTION=1: the mock build then asks
+# no question about notifications. Nobody answers it on the simulator, and
+# while it shows, iOS keeps the app not active (the fourth proof needs an
+# active app) and the cover can hide the screen of the first proof.
+#
 # The out folder gets the screenshot, the text that OCR read and the log of the
 # app. On a failure it also gets the system log of the simulator for the app
 # and the crash reports of the app. The data is the invented data of the
@@ -108,7 +113,7 @@ xcrun simctl privacy "$device" grant camera "$bundle"
 launched=no
 for attempt in 1 2 3; do
   sleep 10
-  if started=$(SIMCTL_CHILD_AICHATROOMS_SCAN_PROBE=1 xcrun simctl launch --terminate-running-process "$device" "$bundle"); then
+  if started=$(SIMCTL_CHILD_AICHATROOMS_NO_NOTICE_QUESTION=1 SIMCTL_CHILD_AICHATROOMS_SCAN_PROBE=1 xcrun simctl launch --terminate-running-process "$device" "$bundle"); then
     echo "$started"
     launched=yes
     break
@@ -241,7 +246,7 @@ echo "launch-ios: after the trip, the screen shows \"$room\" again"
 record_question() {
   xcrun simctl privacy "$device" reset camera "$bundle" || return 0
   local again
-  again=$(SIMCTL_CHILD_AICHATROOMS_SCAN_PROBE=1 xcrun simctl launch --terminate-running-process "$device" "$bundle") || return 0
+  again=$(SIMCTL_CHILD_AICHATROOMS_NO_NOTICE_QUESTION=1 SIMCTL_CHILD_AICHATROOMS_SCAN_PROBE=1 xcrun simctl launch --terminate-running-process "$device" "$bundle") || return 0
   pid=$(sed -n "s/^$bundle: \([0-9][0-9]*\)\$/\1/p" <<< "$again" | tail -n 1)
   if [ -z "$pid" ]; then
     return 0

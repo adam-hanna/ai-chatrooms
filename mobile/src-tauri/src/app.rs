@@ -126,7 +126,22 @@ fn device(app: &AppHandle) -> Arc<dyn Device> {
     }
 }
 
+/// The variable of the simulator run of `mobile.yml`
+/// (`mobile/scripts/launch-ios.sh`): with `1`, a debug build with the mock
+/// computer asks no question about notifications. Nobody can answer the
+/// question on the simulator, and while it shows, iOS keeps the app not
+/// active, so the run cannot see the return of the app (#646).
+#[cfg(all(feature = "mock-computer", debug_assertions, mobile))]
+const NO_NOTICE_QUESTION: &str = "AICHATROOMS_NO_NOTICE_QUESTION";
+
 fn notifier(app: &AppHandle) -> Arc<dyn Notifier> {
+    #[cfg(all(feature = "mock-computer", debug_assertions, mobile))]
+    {
+        if std::env::var_os(NO_NOTICE_QUESTION).is_some_and(|value| value == "1") {
+            tracing::info!("phone: no question about notifications in this run");
+            return Arc::new(crate::notices::LogNotifier);
+        }
+    }
     #[cfg(mobile)]
     {
         Arc::new(crate::notices::MobileNotifier(app.clone()))
