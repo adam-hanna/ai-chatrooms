@@ -9,6 +9,12 @@
 //! - The switch test with the real plugin uses a server on 127.0.0.1 and a
 //!   test key that the test makes in memory, as `tests/update_server.rs`
 //!   does. No key is in the repository.
+//! - The service gets the real handle of remote access
+//!   (`ai_chatrooms::remote::RemoteAccess`), as in `lib.rs` (issue #604).
+//!   With no service in it, remote access is off. The tests of the rule of
+//!   section 7.6 put the real remote service of the phone design in it, on
+//!   or starting, from `tests/remote_rig/` on 127.0.0.1: no relay, no
+//!   lookup, the key store in memory.
 //! - The tests of the real core run `Core::start_with` with `FakeProvider`
 //!   agents. The watchdog test runs the app binary as the watchdog. The
 //!   restart-process test runs only where `platform::start_app_image` works
@@ -16,6 +22,7 @@
 //!   there).
 
 mod common;
+mod remote_rig;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -37,6 +44,7 @@ use ai_chatrooms::model::{
 use ai_chatrooms::process::platform::{self, IdentityCheck};
 use ai_chatrooms::process::watchdog::{WatchdogEntry, WatchdogLink};
 use ai_chatrooms::process::{ProcessManager, Signal, StopTarget};
+use ai_chatrooms::remote::RemoteAccess as RemoteHandle;
 use ai_chatrooms::state::{
     Core, CoreConfig, StopLimits, UpdateAtStart, UpdateHold, stop_core_for_update,
 };
@@ -48,15 +56,18 @@ use ai_chatrooms::update::source::{
 };
 use ai_chatrooms::update::{
     AppLife, BROKEN_TEXT, BUSY_TEXT, ConfirmWhen, HoldError, InstallResult, LIST_READ_TRIES,
-    LIST_UNKNOWN_TEXT, NO_OFFER_TEXT, NOT_CONFIGURED_TEXT, NoRemoteAccess, OpenPageReason, OpenUrl,
-    Package, PlaceFacts, ProgressFn, RELEASE_PAGE_URL, REMOTE_ON_TEXT, Release, RemoteAccess,
+    LIST_UNKNOWN_TEXT, NO_OFFER_TEXT, NOT_CONFIGURED_TEXT, OpenPageReason, OpenUrl, Package,
+    PlaceFacts, ProgressFn, RELEASE_PAGE_URL, REMOTE_ON_TEXT, Release, RemoteAccess,
     STEP_STOPPED_TEXT, SWITCH_OFF_TEXT, ServiceError, ServiceParts, StopError, Timing,
     UpdateAction, UpdateCore, UpdateError, UpdatePhase, UpdateService, UpdateSource, UpdateStatus,
     UpdateSystem, WorkingMember,
 };
+use aichatrooms_remote::view::{RemoteAccessChange, RemoteState};
+use aichatrooms_remote::wire::{self as remote_wire, CloseCode};
 use async_trait::async_trait;
 use common::{Sink, WAIT, eventually};
 use serde_json::json;
+use tauri::Manager;
 use tauri::test::{mock_builder, mock_context, noop_assets};
 
 /// The version of the app in the fake tests.
@@ -299,20 +310,6 @@ impl UpdateCore for FakeCore {
 }
 
 #[derive(Default)]
-struct FakeRemote {
-    on: AtomicBool,
-}
-
-#[async_trait]
-impl RemoteAccess for FakeRemote {
-    fn is_on(&self) -> bool {
-        self.on.load(Ordering::SeqCst)
-    }
-
-    async fn stop_for_update(&self) {}
-}
-
-#[derive(Default)]
 struct KeepUrl(Mutex<Vec<String>>);
 
 impl OpenUrl for KeepUrl {
@@ -350,7 +347,9 @@ struct Rig {
     source: Arc<FakeSource>,
     life: Arc<FakeLife>,
     core: Arc<FakeCore>,
-    remote: Arc<FakeRemote>,
+    /// The real handle of remote access, as `lib.rs` gives it. Off until a
+    /// test puts a service in it ([`LiveRemote::attach`]).
+    remote: RemoteHandle,
     opener: Arc<KeepUrl>,
     place: Arc<Mutex<UpdateAction>>,
     statuses: Arc<Mutex<Vec<UpdateStatus>>>,
@@ -411,7 +410,7 @@ impl Rig {
             off_failures: AtomicUsize::new(0),
             panic_on: AtomicBool::new(false),
         });
-        let remote = Arc::new(FakeRemote::default());
+        let remote = RemoteHandle::default();
         let opener = Arc::new(KeepUrl::default());
         let place = Arc::new(Mutex::new(UpdateAction::Install));
         let statuses: Arc<Mutex<Vec<UpdateStatus>>> = Arc::default();
@@ -422,7 +421,7 @@ impl Rig {
             configured,
             source: real.unwrap_or_else(|| Arc::clone(&source) as Arc<dyn UpdateSource>),
             life: Arc::clone(&life) as Arc<dyn AppLife>,
-            remote: Arc::clone(&remote) as Arc<dyn RemoteAccess>,
+            remote: Arc::new(remote.clone()) as Arc<dyn RemoteAccess>,
             place: {
                 let place = Arc::clone(&place);
                 Arc::new(move || PlaceFacts {
@@ -444,6 +443,7 @@ impl Rig {
             },
             timing,
             update_now,
+            ad_hoc_signature: Some(true),
         });
         Self {
             service,
@@ -1480,42 +1480,324 @@ async fn no_late_on_comes_after_a_cancel() {
     assert_eq!(rig.source.installs.load(Ordering::SeqCst), 0);
 }
 
-/// Section 7.6: with remote access on, "when idle" is refused.
+// ---------------------------------------------------------------------------
+// Remote access (section 7.6, the rows of section 9.2 that name it; issue
+// #604): the real handle with the real remote service on 127.0.0.1
+// ---------------------------------------------------------------------------
+
+/// The state of the real remote service in a test of section 7.6. Both count
+/// as "on" (`RemoteState::On` or `RemoteState::Starting`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RemoteMode {
+    On,
+    /// A "Turn on" waits in the bind of its endpoint, as on a slow network.
+    /// It holds the lock of the changes (`op`) all that time.
+    Starting,
+}
+
+const REMOTE_MODES: [RemoteMode; 2] = [RemoteMode::On, RemoteMode::Starting];
+
+/// The real remote service of the phone design (`tests/remote_rig/`): its
+/// own core with `FakeProvider`, its endpoint on 127.0.0.1, the key store in
+/// memory.
+struct LiveRemote {
+    rig: remote_rig::Rig,
+    /// The bind that waits, in [`RemoteMode::Starting`].
+    bind: Option<tokio::sync::OwnedMutexGuard<()>>,
+    turn_on: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl LiveRemote {
+    async fn start(mode: RemoteMode) -> Self {
+        let rig = remote_rig::Rig::start(remote_rig::Options::default()).await;
+        let mut live = Self {
+            rig,
+            bind: None,
+            turn_on: None,
+        };
+        if mode == RemoteMode::Starting {
+            let service = Arc::clone(&live.rig.service);
+            service.change(RemoteAccessChange::TurnOff).await.unwrap();
+            live.bind = Some(service.hold_bind().unwrap());
+            live.turn_on = Some(tokio::spawn({
+                let service = Arc::clone(&service);
+                async move {
+                    // The answer does not count: the test stops the service.
+                    let _ = service.change(RemoteAccessChange::TurnOn).await;
+                }
+            }));
+            until("the bind of Turn on waits", || service.binds_waiting() > 0).await;
+        }
+        let expected = match mode {
+            RemoteMode::On => RemoteState::On,
+            RemoteMode::Starting => RemoteState::Starting,
+        };
+        assert_eq!(live.rig.service.state(), expected);
+        live
+    }
+
+    /// Puts the service into `access`, as `state::start` does: remote access
+    /// is then on for the update service.
+    fn attach(&self, access: &RemoteHandle) {
+        assert!(!RemoteAccess::is_on(access));
+        access.attach(Arc::clone(&self.rig.service)).ok().unwrap();
+        assert!(RemoteAccess::is_on(access));
+    }
+
+    async fn stop(mut self) {
+        drop(self.bind.take());
+        if let Some(turn_on) = self.turn_on.take() {
+            tokio::time::timeout(WAIT, turn_on).await.unwrap().unwrap();
+        }
+        self.rig.stop().await;
+    }
+}
+
+/// `Confirm` with this list of the agents that work (section 9.2: the rows
+/// "no agent works" and "agents work").
+async fn rig_in_confirm_with(list: Vec<WorkingMember>) -> Rig {
+    let rig = Rig::with_offer(true).await;
+    *rig.core.default_answer.lock().unwrap() = list.clone();
+    rig.service.start_update().await.unwrap();
+    until("Confirm with the list", || {
+        rig.phase()
+            == UpdatePhase::Confirm {
+                working: list.clone(),
+            }
+    })
+    .await;
+    rig
+}
+
+/// Row 9 and the row "`Confirm`, remote access on" of section 9.2, with the
+/// real handle: "when idle" is refused while remote access is on or
+/// starting, with no agent and with agents that work; the hold stays off;
+/// "Restart now" still works. With remote access off, "when idle" works.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn with_remote_access_on_when_idle_is_refused() {
+async fn when_idle_is_refused_while_the_real_remote_access_is_on_or_starting() {
+    for mode in REMOTE_MODES {
+        for list in [vec![], vec![working("impl")]] {
+            let rig = rig_in_confirm_with(list.clone()).await;
+            let live = LiveRemote::start(mode).await;
+            live.attach(&rig.remote);
+            let events = rig.statuses.lock().unwrap().len();
+            assert_eq!(
+                rig.service.confirm(ConfirmWhen::WhenIdle).await,
+                Err(ServiceError::Invalid(REMOTE_ON_TEXT.to_owned())),
+                "{mode:?}, {list:?}"
+            );
+            // A refusal changes nothing and sends no event.
+            assert_eq!(
+                rig.phase(),
+                UpdatePhase::Confirm {
+                    working: list.clone()
+                }
+            );
+            assert_eq!(rig.statuses.lock().unwrap().len(), events);
+            assert!(!rig.hold.is_on());
+            assert!(!rig.core.hold_calls().contains(&true));
+            // "Restart now" (the only other button of the row) works.
+            rig.service.confirm(ConfirmWhen::Now).await.unwrap();
+            until("the restart", || {
+                rig.life.restarts.load(Ordering::SeqCst) == 1
+            })
+            .await;
+            assert_eq!(rig.source.installs.load(Ordering::SeqCst), 1);
+            live.stop().await;
+        }
+    }
+}
+
+/// Issue #604, the wiring of `lib.rs` with the mock runtime of Tauri:
+/// `UpdateWiring` manages the handle of remote access, and the update
+/// service gets that same handle (no stand-in, no second handle), and the
+/// ad-hoc fact of the program. A service in the managed handle, on or
+/// starting, is on for the rule of section 7.6.
+///
+/// The mock app has no `plugins.updater`, so its service can never reach
+/// `Confirm`: the test reads `remote_is_on`, the value that
+/// `confirm(WhenIdle)` reads. The tests above show the refusal with that
+/// value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_app_gives_the_update_service_its_managed_handle_and_the_ad_hoc_fact() {
+    for mode in REMOTE_MODES {
+        let (builder, wiring) = ai_chatrooms::UpdateWiring::manage(mock_builder());
+        let app = builder.build(mock_context(noop_assets())).unwrap();
+        wiring.install(&app);
+        let service = app.state::<UpdateService>().inner().clone();
+        assert!(!service.remote_is_on(), "{mode:?}");
+        let status = service.status();
+        assert_eq!(
+            status.ad_hoc_signature,
+            ai_chatrooms::update::signature::ad_hoc_signature_of_this_app()
+        );
+        if (std::env::consts::OS, std::env::consts::ARCH) == ("macos", "aarch64") {
+            // The linker signs the test program ad hoc.
+            assert_eq!(status.ad_hoc_signature, Some(true));
+        }
+        let live = LiveRemote::start(mode).await;
+        live.attach(&app.state::<RemoteHandle>());
+        assert!(service.remote_is_on(), "{mode:?}");
+        live.stop().await;
+        assert!(!service.remote_is_on(), "{mode:?}");
+    }
+}
+
+/// The row "`Confirm`, remote access on" of section 9.2: the status carries
+/// the fact "this build has the ad-hoc signature" that the app gives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_status_carries_the_ad_hoc_fact_of_the_app() {
     let rig = Rig::in_confirm().await;
-    rig.remote.on.store(true, Ordering::SeqCst);
+    assert_eq!(rig.service.status().ad_hoc_signature, Some(true));
+    let last = rig.statuses.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last.ad_hoc_signature, Some(true));
+}
+
+/// The rule follows the live state of the handle: "when idle" is refused
+/// while remote access is on, and accepted after a "Turn off".
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn when_idle_follows_the_state_of_the_real_remote_access() {
+    let rig = rig_in_confirm_with(vec![working("impl")]).await;
+    let live = LiveRemote::start(RemoteMode::On).await;
+    live.attach(&rig.remote);
     assert_eq!(
         rig.service.confirm(ConfirmWhen::WhenIdle).await,
         Err(ServiceError::Invalid(REMOTE_ON_TEXT.to_owned()))
     );
-    assert!(matches!(rig.phase(), UpdatePhase::Confirm { .. }));
-    assert!(!rig.hold.is_on());
+    live.rig
+        .service
+        .change(RemoteAccessChange::TurnOff)
+        .await
+        .unwrap();
+    assert!(!RemoteAccess::is_on(&rig.remote));
+    rig.service.confirm(ConfirmWhen::WhenIdle).await.unwrap();
+    until("Waiting", || {
+        matches!(rig.phase(), UpdatePhase::Waiting { .. })
+    })
+    .await;
+    rig.service.cancel().await.unwrap();
+    until("Idle", || rig.phase() == UpdatePhase::Idle).await;
+    live.stop().await;
 }
 
-/// Row 11 with remote access on: the end of the work gives `Confirm` with
-/// an empty list, and the hold goes off.
+/// Row 11 with the real handle: remote access that goes on (or starting)
+/// during `Waiting` gives `Confirm` with an empty list at the end of the
+/// work, not `Installing`; the hold goes off. "Restart now" then works.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn remote_access_that_goes_on_in_waiting_gives_confirm() {
-    let rig = Rig::in_confirm().await;
-    *rig.core.default_answer.lock().unwrap() = vec![working("impl")];
-    rig.service.confirm(ConfirmWhen::WhenIdle).await.unwrap();
-    until("the hold", || rig.hold.is_on()).await;
-    rig.remote.on.store(true, Ordering::SeqCst);
-    rig.core.default_answer.lock().unwrap().clear();
-    until("Confirm", || {
-        rig.phase() == UpdatePhase::Confirm { working: vec![] }
-    })
-    .await;
-    until("the hold is off", || !rig.hold.is_on()).await;
-    assert_eq!(rig.source.installs.load(Ordering::SeqCst), 0);
-    assert_eq!(rig.life.restarts.load(Ordering::SeqCst), 0);
-    // "Restart now" still works.
-    rig.service.confirm(ConfirmWhen::Now).await.unwrap();
-    until("the restart", || {
-        rig.life.restarts.load(Ordering::SeqCst) == 1
-    })
-    .await;
+async fn real_remote_access_that_goes_on_in_waiting_gives_confirm() {
+    for mode in REMOTE_MODES {
+        let rig = Rig::in_confirm().await;
+        *rig.core.default_answer.lock().unwrap() = vec![working("impl")];
+        rig.service.confirm(ConfirmWhen::WhenIdle).await.unwrap();
+        until("the hold", || rig.hold.is_on()).await;
+        let live = LiveRemote::start(mode).await;
+        live.attach(&rig.remote);
+        rig.core.default_answer.lock().unwrap().clear();
+        until("Confirm", || {
+            rig.phase() == UpdatePhase::Confirm { working: vec![] }
+        })
+        .await;
+        until("the hold is off", || !rig.hold.is_on()).await;
+        assert_eq!(rig.source.installs.load(Ordering::SeqCst), 0, "{mode:?}");
+        assert_eq!(rig.life.restarts.load(Ordering::SeqCst), 0, "{mode:?}");
+        // Still no "when idle" while remote access is on.
+        assert_eq!(
+            rig.service.confirm(ConfirmWhen::WhenIdle).await,
+            Err(ServiceError::Invalid(REMOTE_ON_TEXT.to_owned()))
+        );
+        rig.service.confirm(ConfirmWhen::Now).await.unwrap();
+        until("the restart", || {
+            rig.life.restarts.load(Ordering::SeqCst) == 1
+        })
+        .await;
+        live.stop().await;
+    }
+}
+
+/// The real handle as `TauriLife` gives it to [`stop_core_for_update`], with
+/// a record of the end of its stop: the time, and if the hub still answered
+/// (so `Core::shutdown` had not run yet).
+struct ProbeRemote {
+    access: RemoteHandle,
+    hub: HubHandle,
+    log: Log,
+}
+
+#[async_trait]
+impl RemoteAccess for ProbeRemote {
+    fn is_on(&self) -> bool {
+        RemoteAccess::is_on(&self.access)
+    }
+
+    async fn stop_for_update(&self) {
+        let start = Instant::now();
+        RemoteAccess::stop_for_update(&self.access).await;
+        let in_limit = start.elapsed() < ai_chatrooms::update::REMOTE_STOP_LIMIT;
+        let alive = self.hub.set_update_hold(false).await.is_ok();
+        push(
+            &self.log,
+            format!(
+                "remote stop, in limit={in_limit}, on={}, hub alive={alive}",
+                RemoteAccess::is_on(&self.access)
+            ),
+        );
+    }
+}
+
+/// The close code and the reason bytes of a connection that the computer
+/// closed.
+async fn close_of(connection: &iroh::endpoint::Connection) -> (u64, Vec<u8>) {
+    match tokio::time::timeout(WAIT, connection.closed()).await {
+        Ok(iroh::endpoint::ConnectionError::ApplicationClosed(close)) => {
+            (close.error_code.into_inner(), close.reason.to_vec())
+        }
+        other => panic!("not closed by the computer: {other:?}"),
+    }
+}
+
+/// Section 7.2, step 3, and section 7.6 with the real handle: the stop of
+/// the core for an update first stops remote access, in its own limit and
+/// while the hub still answers; each phone gets the close code `Stopping`
+/// with the reason "update". With remote access starting, the "Turn on"
+/// holds the lock of the changes: the stop does not wait for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_stop_for_an_update_stops_the_real_remote_access_before_the_core() {
+    for mode in REMOTE_MODES {
+        let live = LiveRemote::start(mode).await;
+        let access = RemoteHandle::default();
+        live.attach(&access);
+        let raw = match mode {
+            RemoteMode::On => {
+                let phone = live.rig.add_phone("Pixel").await;
+                Some(live.rig.raw(&phone).await)
+            }
+            // No endpoint yet: no phone can connect.
+            RemoteMode::Starting => None,
+        };
+        let log: Log = Arc::default();
+        let probe = ProbeRemote {
+            access: access.clone(),
+            hub: live.rig.core.hub().clone(),
+            log: Arc::clone(&log),
+        };
+        stop_core_for_update(&live.rig.core, &probe, StopLimits::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["remote stop, in limit=true, on=false, hub alive=true".to_owned()],
+            "{mode:?}"
+        );
+        // `Core::shutdown` ran after it.
+        assert!(live.rig.core.hub().set_update_hold(false).await.is_err());
+        if let Some(raw) = raw {
+            let (code, reason) = close_of(raw.connection()).await;
+            assert_eq!(code, u64::from(CloseCode::Stopping.code()));
+            assert_eq!(reason, remote_wire::STOPPING_FOR_UPDATE);
+            raw.close().await;
+        }
+        live.stop().await;
+    }
 }
 
 /// Section 7.2, step 4: a recorded child that still lives gives no install
@@ -1561,7 +1843,7 @@ async fn a_stopped_child_that_still_lives_stops_the_install() {
             .unwrap()
             .record_stop_for_tests(sleeper.id())
     );
-    let result = stop_core_for_update(&core, &NoRemoteAccess, StopLimits::default()).await;
+    let result = stop_core_for_update(&core, &RemoteHandle::default(), StopLimits::default()).await;
     // The test started this process and holds its handle.
     sleeper.kill().unwrap();
     sleeper.wait().unwrap();

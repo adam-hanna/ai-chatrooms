@@ -29,7 +29,7 @@ import { SubPageContext, type SubPageHost } from "./features/roomSettings/subPag
 import { SettingsPage, type SettingsPageProps } from "./features/settings/SettingsPage";
 import { Sidebar } from "./features/sidebar/Sidebar";
 import { type UpdateApi, updateApi } from "./features/update/api";
-import { currentFacts, useRemoteOn } from "./features/update/facts";
+import { currentFacts, useRemoteState } from "./features/update/facts";
 import { UpdateDialog } from "./features/update/UpdateDialog";
 import {
   UpdateCover,
@@ -73,10 +73,10 @@ export function App(props: {
   const updateCalls = props.updateApi ?? updateApi;
   const updateDialog = useUpdateDialog(update);
   // The state of remote access for the dialog "Update" (design-updater 7.6).
-  const remoteOn = useRemoteOn(platform.canRun(COMMANDS.getRemoteAccess));
+  const remote = useRemoteState(platform.canRun(COMMANDS.getRemoteAccess));
   const updateFacts = useMemo(
-    () => currentFacts(update, appName ?? "", remoteOn),
-    [update, appName, remoteOn],
+    () => currentFacts(update, appName ?? "", remote),
+    [update, appName, remote],
   );
   const roomId = state.activeRoomId;
   const calls = useMemo(
