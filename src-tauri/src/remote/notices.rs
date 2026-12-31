@@ -35,9 +35,9 @@ pub trait RemoteOs: Send + Sync + 'static {
     /// The pairing question (section 8.1, step 5).
     fn ask_pairing(&self, phone_name: &str, digits: &str) -> Answer;
 
-    /// "Turn on remote access?" (section 8.2), with the warning of section
-    /// 19.3 for this system.
-    fn ask_turn_on(&self) -> Answer;
+    /// "Turn on remote access?" (section 8.2), with `warning`, the warning
+    /// of section 19.3 for this system ([`system_warning`]).
+    fn ask_turn_on(&self, warning: Option<&str>) -> Answer;
 
     /// "Reset remote access?" (section 9.2).
     fn ask_reset(&self) -> Answer;
@@ -71,20 +71,54 @@ pub fn pairing_question(phone_name: &str, digits: &str) -> String {
     )
 }
 
-/// The warning of section 19.3 on Windows and Linux, in the question "Turn
-/// on remote access?". This module has no provider name (section 4.2), so
-/// the text says "a CLI that runs allowed commands with no sandbox" where
-/// the design names the CLI; the settings page (issue 2.2) shows the text of
-/// the design.
-pub const OTHER_SYSTEM_WARNING: &str = "On this system, a program that runs as your user can \
+/// The general words of the warning of section 19.3, for a catalog with no
+/// text `remoteNote` (issue #598). This module has no provider name (section
+/// 4.2): the CLIs whose allowed commands run with no sandbox are named by
+/// the catalog, and [`other_system_warning`] puts their texts in.
+pub const OTHER_SYSTEM_GENERAL: &str = "On this system, a program that runs as your user can \
      turn on remote access and let in a device of its choice. An agent is such a program when \
      it runs a command with no sandbox: on Full auto, after 'Allow once' or an 'Always allow' \
      rule, and each allowed command of an agent whose CLI runs allowed commands with no \
      sandbox. The app tells you at each start which phones are paired.";
 
-/// The text of "Turn on remote access?" for the system `os` (the value of
-/// `std::env::consts::OS`).
-pub fn turn_on_question(os: &str) -> String {
+/// The warning of section 19.3 on Windows and Linux, with the texts
+/// `remoteNote` of the catalog (`notes`, issue #598): each one names the
+/// allowed commands of one CLI that run with no sandbox. With no note, the
+/// general words ([`OTHER_SYSTEM_GENERAL`]).
+pub fn other_system_warning(notes: &[String]) -> String {
+    let notes: Vec<&str> = notes
+        .iter()
+        .map(|note| note.trim())
+        .filter(|note| !note.is_empty())
+        .collect();
+    if notes.is_empty() {
+        return OTHER_SYSTEM_GENERAL.to_owned();
+    }
+    let mut cases = vec![
+        "on Full auto",
+        "after 'Allow once' or an 'Always allow' rule",
+    ];
+    cases.extend(notes);
+    let last = cases.pop().unwrap_or_default();
+    format!(
+        "On this system, a program that runs as your user can turn on remote access and let \
+         in a device of its choice. An agent is such a program when it runs a command with no \
+         sandbox: {}, and {last}. The app tells you at each start which phones are paired.",
+        cases.join(", ")
+    )
+}
+
+/// The warning of section 19.3 for the system `os` (the value of
+/// `std::env::consts::OS`): `None` on macOS, else
+/// [`other_system_warning`]. The settings page and the question "Turn on
+/// remote access?" show this one text.
+pub fn system_warning(os: &str, notes: &[String]) -> Option<String> {
+    (os != "macos").then(|| other_system_warning(notes))
+}
+
+/// The text of "Turn on remote access?" with `warning`, the warning of
+/// [`system_warning`].
+pub fn turn_on_question(warning: Option<&str>) -> String {
     // The sentences of section 19.3.
     let mut text = String::from(
         "Turn on remote access?\n\n\
@@ -98,9 +132,9 @@ pub fn turn_on_question(os: &str) -> String {
          computer in the app can find its IP addresses. A removed phone and a \
          person who saw the QR code know this address.",
     );
-    if os != "macos" {
+    if let Some(warning) = warning {
         text.push_str("\n\n");
-        text.push_str(OTHER_SYSTEM_WARNING);
+        text.push_str(warning);
     }
     text
 }
@@ -186,11 +220,8 @@ impl<R: Runtime> RemoteOs for TauriOs<R> {
         )
     }
 
-    fn ask_turn_on(&self) -> Answer {
-        self.ask(
-            turn_on_question(std::env::consts::OS),
-            MessageDialogKind::Warning,
-        )
+    fn ask_turn_on(&self, warning: Option<&str>) -> Answer {
+        self.ask(turn_on_question(warning), MessageDialogKind::Warning)
     }
 
     fn ask_reset(&self) -> Answer {
@@ -262,6 +293,7 @@ mod stand_in {
         script: Mutex<Script>,
         wake: Condvar,
         calls: Mutex<Vec<OsCall>>,
+        turn_on_warnings: Mutex<Vec<Option<String>>>,
     }
 
     /// The most time that a held pairing question waits. Then it answers
@@ -282,6 +314,7 @@ mod stand_in {
                 }),
                 wake: Condvar::new(),
                 calls: Mutex::new(Vec::new()),
+                turn_on_warnings: Mutex::new(Vec::new()),
             }
         }
     }
@@ -335,6 +368,14 @@ mod stand_in {
             self.wake.notify_all();
         }
 
+        /// The warning of each question "Turn on" so far, in order.
+        pub fn turn_on_warnings(&self) -> Vec<Option<String>> {
+            self.turn_on_warnings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+
         /// Each call so far.
         pub fn calls(&self) -> Vec<OsCall> {
             self.calls
@@ -372,8 +413,12 @@ mod stand_in {
             script.released.unwrap_or(Answer::DoNotAllow)
         }
 
-        fn ask_turn_on(&self) -> Answer {
+        fn ask_turn_on(&self, warning: Option<&str>) -> Answer {
             self.record(OsCall::AskTurnOn);
+            self.turn_on_warnings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(warning.map(str::to_owned));
             let script = self.lock();
             if !script.hold_turn_on {
                 return script.turn_on;
@@ -420,10 +465,36 @@ mod tests {
     }
 
     #[test]
-    fn the_warning_of_19_3_is_in_the_question_only_on_windows_and_linux() {
-        assert!(!turn_on_question("macos").contains(OTHER_SYSTEM_WARNING));
-        assert!(turn_on_question("windows").contains(OTHER_SYSTEM_WARNING));
-        assert!(turn_on_question("linux").contains(OTHER_SYSTEM_WARNING));
+    fn the_warning_of_19_3_is_only_for_windows_and_linux() {
+        let notes = ["each allowed command of a P agent".to_owned()];
+        assert_eq!(system_warning("macos", &notes), None);
+        for os in ["windows", "linux", "freebsd"] {
+            let warning = system_warning(os, &notes).unwrap();
+            assert_eq!(warning, other_system_warning(&notes));
+            assert!(turn_on_question(Some(&warning)).ends_with(&format!("\n\n{warning}")));
+        }
+        assert!(!turn_on_question(None).contains("On this system"));
+    }
+
+    #[test]
+    fn the_warning_names_each_note_of_the_catalog() {
+        assert_eq!(other_system_warning(&[]), OTHER_SYSTEM_GENERAL);
+        assert_eq!(
+            other_system_warning(&["  ".to_owned()]),
+            OTHER_SYSTEM_GENERAL
+        );
+        assert_eq!(
+            other_system_warning(&["each allowed command of a P agent".to_owned()]),
+            "On this system, a program that runs as your user can turn on remote access and let \
+             in a device of its choice. An agent is such a program when it runs a command with \
+             no sandbox: on Full auto, after 'Allow once' or an 'Always allow' rule, and each \
+             allowed command of a P agent. The app tells you at each start which phones are \
+             paired."
+        );
+        assert!(
+            other_system_warning(&["the P case".to_owned(), "the Q case".to_owned()])
+                .contains("an 'Always allow' rule, the P case, and the Q case. The app")
+        );
     }
 
     #[test]

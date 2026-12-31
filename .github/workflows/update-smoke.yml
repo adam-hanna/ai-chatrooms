@@ -1,0 +1,159 @@
+name: Update smoke test
+
+# docs/design-updater.md, section 12.3 (issue U8): on macOS, Windows and
+# Linux, an installed build 0.0.1 of the app updates itself to 0.0.2 and
+# starts again (scripts/update-smoke.mjs). Run it before each release that
+# changes the updater, Tauri or the updater plugin:
+#
+#   gh workflow run update-smoke.yml --ref <branch>
+#
+# The triggers. `workflow_dispatch` is the normal way. GitHub starts a
+# workflow by hand only when the file is on the default branch (`develop`),
+# so the workflow also runs for a pull request that changes the smoke test
+# itself (this file or its script), and for no other change. There is no
+# other trigger. scripts/update-smoke.test.mjs checks these rules.
+#
+# The workflow has no secret, no environment and no write permission. The
+# update key is a throwaway key that the script makes in the job. The script
+# never prints it, no step uploads it, and it is gone with the runner. The
+# real key of the owner and the draft releases are not used.
+#
+# Each action is pinned to a commit SHA, with its tag in a comment, as in
+# ci.yml and release.yml.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/update-smoke.yml
+      - scripts/update-smoke.mjs
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # No step runs the login shell of the runner account. The script also
+  # gives the app this variable.
+  AICHATROOMS_NO_LOGIN_SHELL: "1"
+
+jobs:
+  smoke:
+    name: Update smoke test (${{ matrix.system }})
+    runs-on: ${{ matrix.runner }}
+    # Two debug builds and three starts of the app. The Windows runner builds
+    # slower than the two others.
+    timeout-minutes: 100
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: macos
+            runner: macos-15
+            run_args: ""
+          - system: windows
+            runner: windows-2025
+            run_args: ""
+          # The Linux job also checks that the Debian package sees the
+          # update and opens the release page (section 6).
+          - system: linux
+            runner: ubuntu-22.04
+            run_args: --deb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The token stays out of .git/config.
+          persist-credentials: false
+
+      # The packages of the Linux job of release.yml: the system packages
+      # that Tauri needs, Xvfb for the screen of the app, and fuse3 for the
+      # mount of the AppImage. A slow mirror can hang, so each of two tries
+      # has a limit, as in release.yml.
+      - name: Install the system packages that Tauri and the test need
+        if: matrix.system == 'linux'
+        timeout-minutes: 19
+        shell: bash
+        env:
+          APT_PACKAGES: >-
+            libwebkit2gtk-4.1-dev
+            build-essential
+            curl
+            wget
+            file
+            libxdo-dev
+            libssl-dev
+            libayatana-appindicator3-dev
+            librsvg2-dev
+            xvfb
+            fuse3
+        run: |
+          install() {
+            sudo timeout 540 sh -c "apt-get update && apt-get install -y $APT_PACKAGES"
+          }
+          install || {
+            echo "apt did not complete in 9 minutes or failed: one retry"
+            sudo dpkg --configure -a || true
+            install
+          }
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install the Rust toolchain of rust-toolchain.toml
+        shell: bash
+        run: rustup toolchain install && rustup show active-toolchain
+
+      # The two builds share this target folder: the second one builds only
+      # the crate of the app again.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: src-tauri
+          key: update-smoke
+
+      - run: pnpm install --frozen-lockfile
+
+      # Makes the throwaway key, builds 0.0.1 and 0.0.2 (debug builds), signs
+      # the update files and deletes the private keys. The script changes the
+      # version of src-tauri/Cargo.toml and Cargo.lock for each build and
+      # writes the two files back at the end.
+      - name: Build 0.0.1 and 0.0.2
+        timeout-minutes: 75
+        shell: bash
+        env:
+          WORK: ${{ runner.temp }}/update-smoke
+        run: node scripts/update-smoke.mjs build --work "$WORK"
+
+      # Installs 0.0.1, serves latest.json on 127.0.0.1, and watches the
+      # update to 0.0.2, also with a quit during the install. The script has
+      # its own limit of 17 minutes (RUN_LIMIT_MS), so that a hang ends with
+      # the log tail and the clean-up before this limit.
+      - name: Install 0.0.1 and update it to 0.0.2
+        timeout-minutes: 20
+        shell: bash
+        env:
+          WORK: ${{ runner.temp }}/update-smoke
+          RUN_ARGS: ${{ matrix.run_args }}
+        run: node scripts/update-smoke.mjs run --work "$WORK" $RUN_ARGS
+
+      # The script writes src-tauri/Cargo.toml and Cargo.lock back after the
+      # builds. A test leaves the tree as it was.
+      - name: The tree is as it was
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          changed=$(git status --porcelain --untracked-files=no)
+          if [ -n "$changed" ]; then
+            echo "::error::The test changed files of the tree:"
+            echo "$changed"
+            exit 1
+          fi

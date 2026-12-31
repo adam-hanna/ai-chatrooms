@@ -158,6 +158,7 @@ async fn rig() -> Rig {
             app_version: APP.to_owned(),
             computer_name: "Desk".to_owned(),
             os: Some(os.clone()),
+            system_warning: None,
         },
         settings,
     );

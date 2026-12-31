@@ -275,10 +275,12 @@ async fn run(
     }
     let computer = inner.computer_key();
     let device = match read_device_key(&device_key) {
+        // Issue #599: a key whose short key another paired phone has is
+        // refused too, so that a short key always names one phone.
         Ok(device)
             if computer.is_some_and(|computer| {
                 device_key_is_allowed(&device, pairing, computer.as_bytes())
-            }) =>
+            }) && !inner.short_key_taken(&device) =>
         {
             device
         }

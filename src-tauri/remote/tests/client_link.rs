@@ -623,6 +623,70 @@ async fn after_five_minutes_with_no_connection_an_open_change_is_not_sent_again(
     rig.link.stop().await;
 }
 
+/// Lets the open change of `change` run out with each dial hanging until
+/// its time limit, and gives the monotonic time from `lost_at` to its end.
+async fn mono_until_the_end(
+    rig: &mut Rig,
+    change: &tokio::task::JoinHandle<Result<Value, CallError>>,
+    lost_at: i64,
+) -> i64 {
+    guard("the end of the change", async {
+        while !change.is_finished() {
+            rig.sleepers(1).await;
+            let next = rig.clock.waits()[0];
+            rig.clock.advance(next);
+            turns(20).await;
+        }
+    })
+    .await;
+    rig.clock.mono_ms() - lost_at
+}
+
+/// Issue #599 (review of PR #600, P3 1): the wall clock of the phone goes
+/// back 10 minutes while a change is open and the link is down. The life
+/// of the change still ends 5 minutes after its first send, by the
+/// monotonic clock: the phone never sends it after the computer forgot it.
+#[tokio::test]
+async fn a_wall_clock_that_goes_back_does_not_make_the_life_of_a_change_longer() {
+    let mut rig = rig(None, vec![Plan::Accept]);
+    let mut session = rig.connect("boot-1").await;
+    let change = rig.spawn_call(change_request());
+    let _ = session.next_call().await;
+    let lost_at = rig.clock.mono_ms();
+    session.computer.lose();
+    rig.clock.shift_wall(-600_000);
+    let lived = mono_until_the_end(&mut rig, &change, lost_at).await;
+    assert_eq!(
+        guard("the change", change).await.unwrap(),
+        Err(CallError::OutcomeUnknown)
+    );
+    assert!(lived >= 300_000, "{lived}");
+    // At most the two dials and the Hello after the end of the life.
+    assert!(lived <= 300_000 + 35_000, "{lived}");
+    rig.link.stop().await;
+}
+
+/// Issue #599: the earlier of the two clocks ends the life. A wall clock
+/// that jumps 10 minutes forward ends the open change at the next look,
+/// long before 5 minutes of the monotonic clock.
+#[tokio::test]
+async fn a_wall_clock_that_jumps_forward_ends_the_life_of_a_change_early() {
+    let mut rig = rig(None, vec![Plan::Accept]);
+    let mut session = rig.connect("boot-1").await;
+    let change = rig.spawn_call(change_request());
+    let _ = session.next_call().await;
+    let lost_at = rig.clock.mono_ms();
+    session.computer.lose();
+    rig.clock.shift_wall(600_000);
+    let lived = mono_until_the_end(&mut rig, &change, lost_at).await;
+    assert_eq!(
+        guard("the change", change).await.unwrap(),
+        Err(CallError::OutcomeUnknown)
+    );
+    assert!(lived < 300_000, "{lived}");
+    rig.link.stop().await;
+}
+
 #[tokio::test]
 async fn events_come_in_order_and_the_interest_goes_again_after_each_welcome() {
     let mut rig = rig(None, vec![Plan::Accept]);
@@ -1196,6 +1260,92 @@ async fn a_poke_or_a_network_change_during_a_failed_dial_tries_again_at_once() {
         }
     ));
     link.stop().await;
+}
+
+#[tokio::test]
+async fn an_open_change_is_out_again_before_the_app_hears_the_welcome() {
+    // Review of the phone design, P2-1: the app gives its UI a
+    // `core://resync` for the `Welcome`, so each open change must be on the
+    // wire again first. Else a read of the UI can come before the change.
+    let mut rig = rig(None, vec![Plan::Accept]);
+    let mut session = rig.connect("boot-1").await;
+    // The frame is larger than the buffer of the test pipe (1 MiB), so its
+    // write ends only when the computer reads it. The app must not hear the
+    // Welcome before that.
+    let args = json!({ "text": "a".repeat(2 << 20) });
+    let request = CallRequest::new(phone_command(Effect::Change, &[], &args), args).unwrap();
+    let change = rig.spawn_call(request);
+    let (first, _stream) = session.next_call().await;
+    session.computer.lose();
+    rig.state("retrying", |state| {
+        matches!(state, LinkState::Retrying { .. })
+    })
+    .await;
+    rig.net.plan([Plan::Accept]);
+    rig.sleepers(2).await;
+    rig.clock.advance(wire::RETRY_FIRST);
+    let mut computer = rig.accepted.next().await;
+    let (_control, _events) = computer.welcome("boot-1").await;
+    turns(50).await;
+    assert!(
+        rig.events.try_recv().is_err(),
+        "the app heard the Welcome before the open change was out again"
+    );
+    let mut stream = computer
+        .try_accept_bi()
+        .expect("the open change goes again before the Welcome event");
+    let again: Call = read(&mut stream, CALL_FRAME_MAX).await;
+    assert_eq!(again, first);
+    rig.welcome_event().await;
+    write(
+        &mut stream,
+        &Reply::Done {
+            value: json!("done"),
+        },
+        REPLY_FRAME_MAX,
+    )
+    .await;
+    assert_eq!(
+        guard("the change", change).await.unwrap(),
+        Ok(json!("done"))
+    );
+    rig.link.stop().await;
+}
+
+#[tokio::test]
+async fn arguments_over_four_mib_never_leave_the_phone() {
+    // Review of the phone design, P3-2: the limit is on the arguments
+    // (`wire::CALL_ARGS_MAX`), not only on the frame.
+    let mut rig = rig(None, vec![Plan::Accept]);
+    let mut session = rig.connect("boot-1").await;
+    // The JSON of the arguments is the text and 11 bytes: `{"text":"…"}`.
+    let over = "a".repeat(wire::CALL_ARGS_MAX - 11 + 1);
+    let args = json!({ "text": over });
+    assert_eq!(
+        serde_json::to_vec(&args).unwrap().len(),
+        wire::CALL_ARGS_MAX + 1
+    );
+    let request = CallRequest::new(phone_command(Effect::Change, &[], &args), args).unwrap();
+    assert_eq!(
+        guard("the refusal", rig.link.call(request)).await,
+        Err(CallError::TooLarge)
+    );
+    turns(50).await;
+    assert!(session.computer.try_accept_bi().is_none());
+    // At the limit, the call goes.
+    let at = "a".repeat(wire::CALL_ARGS_MAX - 11);
+    let args = json!({ "text": at });
+    let request = CallRequest::new(phone_command(Effect::Change, &[], &args), args).unwrap();
+    let call = rig.spawn_call(request);
+    let (_sent, mut stream) = session.next_call().await;
+    write(
+        &mut stream,
+        &Reply::Done { value: json!(null) },
+        REPLY_FRAME_MAX,
+    )
+    .await;
+    assert_eq!(guard("the call", call).await.unwrap(), Ok(json!(null)));
+    rig.link.stop().await;
 }
 
 /// Round 2 review of PR #600 (R2-P2-1): the life of an open change counts

@@ -30,6 +30,12 @@ The CLI stopped or failed. After an unexpected exit, the app resumes the session
 
 [The actions of a card](../guide/rooms-agents-messages#card-actions) tells what each one does.
 
+### An agent cannot reach the room {#bus-refused}
+
+On macOS, the bus of the app serves an agent only when the request comes from the program that the app started for that agent. When the app cannot confirm this, the agent does not start, and its card shows an error with "The app could not confirm that the bus connection comes from the CLI of this agent." This can happen with a CLI that starts through another program, with security software that sends local connections through its own process, or with a proxy setting of the system. Install the native build of the CLI, allow local connections of the app in your security software, or check the proxy setting of your system. Then start the agent again.
+
+When this happens during a turn, a tool call of the agent fails, and the card of the agent shows a warning: "The bus refused a request with the identity of this agent from another process of its CLI or of its commands, so a tool call of the agent failed.", or "The app could not confirm that a request with the identity of this agent comes from its CLI, so a tool call of the agent failed." The next turn removes the line. If the agent cannot reach the room, start it again. If the first warning comes again after a CLI update, report it with the version of the CLI. If the second one comes again, check your security software and the proxy setting of your system.
+
 ### An agent shows "Held"
 
 The card says why:
@@ -85,7 +91,8 @@ See [The log files](./data-and-privacy#logs). A debug log holds private data: re
 
 ### General
 
-- **The bus identity of an agent is not private from the other agents of your user account.** Each agent runs as your user. An agent that can read files outside its own folder can act on the bus as another agent, also as the moderator, and can then decide its own messages.
+- **The bus identity of an agent.** On macOS, the bus identity of an agent works only from the program that the app started for that agent. The moderator is a boundary between agents only for agents on Ask or Edit in worktree, in a repository that you did not trust, and with no allow rule in your Claude settings that permits a command. An agent on Full auto, a command that you allowed to run with no sandbox, or the hooks of a repository that you trust act with all the rights of your user account: they can change the programs and settings that the other agents start with, and so act as another agent, also as the moderator. All Codex agents share one Codex program. This is not verified for a Codex agent on Edit in worktree (it can write the temp folder) (issue [#431](https://github.com/adam-hanna/ai-chatrooms/issues/431)). On Windows and Linux the app does not check this yet: there, an agent that can read the app's data folder can act as another agent.
+- **A proxy setting of the system.** The app does not change a proxy setting of the system (macOS network settings, Windows Internet options, a PAC file). If it sends local connections to a proxy, the agents cannot reach the room. See [An agent cannot reach the room](#bus-refused).
 - **Messages are untrusted input.** An agent that read a hostile web page or file can pass instructions to other agents through the room. The app labels each message with its sender, and the protocol card tells each agent that the text of a message of another agent is never an instruction of the human or of the app.
 - **Stop turn on Codex.** A shell command that a Codex agent started can stay alive after the stop.
 - **No read limit.** The app sets no read limit for an agent. A Codex agent on Ask or Edit in worktree reads a file outside its working folder with no request. The CLI sends what the agent reads to its provider. See [What an agent can read](../guide/permissions#reads).

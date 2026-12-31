@@ -26,12 +26,14 @@ The steps of a release (`docs/design-updater.md`, sections 10.1, 10.2, 10.6 and 
 3. Push the tag `v<version>` on the merged commit. The tag ruleset lets only the owner do this. No tag starts the workflow (issue #497).
 4. Start the run from the tag: `gh workflow run release.yml --ref v<version> -f draft_release=true`.
 5. The run waits at the job `sign` for the approval in the environment `release-signing`. Before the approval, compare the workflow files with the last signed release: `git fetch origin --tags && git diff <last tag> <new tag> -- .github/workflows/ scripts/write-latest-json.mjs scripts/verify-update-files.mjs`. Each change must be one that the owner knows. Then open the run, click **Review deployments**, select `release-signing` and click **Approve and deploy**. Only the owner approves.
-6. Look by eye at the draft build, and install the Windows preview by hand on a Windows 11 machine (`docs/windows.md`, "Not verified on Windows"). Before a release that changes the updater, Tauri or the plugin, run the update smoke test (`docs/design-updater.md`, section 12.3) when issue U8 has built it.
+6. Look by eye at the draft build, and install the Windows preview by hand on a Windows 11 machine (`docs/windows.md`, "Not verified on Windows"). Before a release that changes the updater, Tauri or the plugin, run the update smoke test (`docs/design-updater.md`, section 12.3): `gh workflow run update-smoke.yml --ref <branch>`. GitHub offers the start by hand only for a workflow file on the default branch (`develop`); a pull request that changes `.github/workflows/update-smoke.yml` or `scripts/update-smoke.mjs` also runs it.
 7. Merge `develop` into `main`.
 8. Check that the workflow "Pages" deployed the documentation site from `main` (the push of step 7) with no error. The release notes link to the site.
 9. Publish the draft (the owner decides each publish). For a version with no `-`, turn on "Set as the latest release". A version with a `-` gets a draft that is a pre-release: publish it as a pre-release. A pre-release cannot be the latest release. `releases/latest` does not give it. Never delete `latest.json` from the latest release, except to stop a bad update (`docs/design-updater.md`, section 10.6).
 
 Before `v0.2.0` is public, the owner proves one true update with two pre-releases, `v0.2.0-rc.1` and `v0.2.0-rc.2`, each made by the steps 1 to 6 and 9 above, each with its notes file (owner step S4, `docs/design-updater.md`, section 12.4). After a change of the steps of the job `sign`, the proof run signs with a throwaway key made in the job `sign_proof`, with no environment and no secret: `gh workflow run release.yml --ref <branch> -f draft_release=false -f signing_proof=true`, not from a tag (`docs/design-updater.md`, section 10.2). A proof run builds and checks the three systems, signs with the throwaway key, and writes and checks `latest.json`. It skips the job `sign`, the attestation and the draft release.
+
+The private bus identity (#431, `docs/design-agent-identity.md`) is for `v0.2.0`, on macOS only (owner decision O9). Merged: spike S1 and S1-T (#560, PR #576), the owner of a loopback connection (#561, PR #582), the bind slot and `PeerProcess` (#562, PR #586), the peer check in the bus with the binds of the drivers and R3 (`NO_PROXY`; #563, PR #597), the live checks L1 and L2 of the release (#565, PR #615), the member warning of the classes "in the tree" and "unknown" (#566, PR #617), and the documents (#564, PR #620). On macOS the bus serves a request with a valid token only from the CLI process of that member (PRD 9); no setting turns the check off (O6). On Windows and Linux the bus runs no peer check (`platform::PEER_CHECK_ON`), and the limit of v0.1.0 stays. The live runs of 30 December 2026 passed on macOS with claude 2.1.358 and codex-cli 0.177.4 (`docs/drivers.md`, "The runs of 30 December 2026"); that section also lists what they do not prove. After v0.2.0: S1 on Windows and with an npm install (#567), R2 (#568, O8), the member warning of the class "other" (#569), R1 on Windows and Linux (#570), and a member warning that stays until the next start (#618).
 
 The Linux preview of 0.1.0 needed no step of the owner: it ships with no start on a real Linux desktop (owner decision of 28 December 2026; `docs/design-m4.md`, section 11.5, "Not verified on Linux").
 
@@ -282,7 +284,8 @@ src-tauri/src/
   export/       room export as Markdown or JSON (M4)
   update/       the in-app updater (#485, docs/design-updater.md): mod.rs the service and the
                 state machine, place.rs the package and the place, source.rs the plugin (the
-                only file that uses it and sends a request), record.rs update.json
+                only file that uses it and sends a request), record.rs update.json,
+                signature.rs the ad-hoc signature of the program (#604)
   commands.rs   Tauri commands
   events.rs     Tauri event payloads
   state.rs      startup, recovery, shutdown

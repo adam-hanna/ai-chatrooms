@@ -462,8 +462,13 @@ impl std::fmt::Debug for NetConfig {
 
 impl NetConfig {
     /// The app (section 10): the public relays of the `iroh` preset, or the
-    /// own relay of the user, and the lookup service, which gets the relay
-    /// of the computer and never its IP addresses.
+    /// own relay of the user, and the lookup service of the preset, also
+    /// with an own relay (section 19.3). The record that the computer
+    /// publishes holds its relay URL only, never its IP addresses
+    /// (`AddrFilter::relay_only`). But each publish is a direct HTTPS
+    /// request of the computer, at each change and every 5 minutes while
+    /// remote access is on, so the service sees the IP address of the
+    /// computer and when remote access is on.
     pub fn public() -> Self {
         Self {
             make: Arc::new(|own_relay: Option<&RelayUrl>| {

@@ -11,6 +11,11 @@
     "dev:phone": "vite --mode phone-browser",
     "build": "pnpm typecheck && vite build && node scripts/check-parse-worker.mjs",
     "build:phone": "pnpm typecheck && vite build --mode phone && node scripts/check-parse-worker.mjs mobile/dist",
+    "phone:ui": "vite --mode phone",
+    "phone:test": "cargo test --locked --manifest-path mobile/src-tauri/Cargo.toml --all-targets && cargo test --locked --manifest-path mobile/src-tauri/Cargo.toml --all-targets --features mock-computer",
+    "phone:lint": "cargo clippy --locked --manifest-path mobile/src-tauri/Cargo.toml --all-targets -- -D warnings && cargo clippy --locked --manifest-path mobile/src-tauri/Cargo.toml --all-targets --features mock-computer -- -D warnings",
+    "phone:fmt": "cargo fmt --manifest-path mobile/src-tauri/Cargo.toml",
+    "phone:fmt:check": "cargo fmt --manifest-path mobile/src-tauri/Cargo.toml --check",
     "typecheck": "tsc -b",
     "lint": "biome check .",
     "format": "biome check --write .",
@@ -36,6 +41,7 @@
     "release:linux": "node scripts/release-linux.mjs",
     "release:smoke:linux": "node scripts/release-smoke-linux.mjs",
     "release:smoke:linux:containers": "node scripts/release-smoke-linux-containers.mjs",
+    "update:smoke": "node scripts/update-smoke.mjs",
     "build:rust": "cargo build --locked --manifest-path src-tauri/Cargo.toml --workspace"
   },
   "dependencies": {

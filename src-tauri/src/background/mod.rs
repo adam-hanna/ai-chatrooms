@@ -425,6 +425,9 @@ pub trait AppParts: Send + Sync {
     async fn stop_remote(&self);
     /// "Turn off" of remote access, as from the page.
     async fn turn_off(&self);
+    /// Ends the live pairing of remote access, as "Cancel" of the page
+    /// does. It never waits.
+    fn cancel_pairing(&self);
     /// Ends the app through its exit events.
     fn exit(&self);
     /// The data directory, when the core is ready.
@@ -659,6 +662,10 @@ impl Background {
             Away::Hide => self.os.window.hide(),
             Away::Minimize => self.os.window.minimize(),
         }
+        // Issue #599: the settings page stays mounted while the window is
+        // away, so its pairing code would stay live with nobody to see it.
+        // The core ends the pairing window.
+        self.os.app.cancel_pairing();
         // Counted after the call of the OS: a moment of the loop that read
         // the window before it is then old ([`Facts`]).
         self.engine().went_away(away);
@@ -998,6 +1005,12 @@ impl<R: Runtime> AppParts for TauriApp<R> {
         };
         if let Err(error) = access.change(RemoteAccessChange::TurnOff).await {
             tracing::warn!(error = %error.message, "the turn off of the tray did not complete");
+        }
+    }
+
+    fn cancel_pairing(&self) {
+        if let Some(service) = self.access().and_then(|access| access.service()) {
+            let _ = service.cancel_pairing();
         }
     }
 

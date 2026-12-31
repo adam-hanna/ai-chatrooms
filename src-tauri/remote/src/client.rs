@@ -81,7 +81,9 @@ pub const CODE_USED: &str = "Another device used this code. Choose 'Do not allow
 /// from its first send (section 6.4). The ledger of the computer keeps an
 /// ended entry for this time from the end of the change, which is later
 /// than the first send: so the phone never sends a change again after the
-/// computer forgot it.
+/// computer forgot it. The life ends at the earlier of this time on the
+/// wall clock and on the monotonic clock, so a wall clock that goes back
+/// does not make it longer (issue #599).
 pub const OPEN_CHANGE_LIFE: Duration = Duration::from_secs(5 * 60);
 
 /// At most this many changes are open at the same time (the 64 entries of
@@ -125,6 +127,15 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait Clock: Send + Sync {
     /// Milliseconds since the Unix epoch.
     fn now_ms(&self) -> i64;
+    /// Milliseconds on a clock that never goes back, from a fixed point of
+    /// this process: the clock of [`Clock::sleep`]. The default is the
+    /// monotonic clock of the OS (`std::time::Instant`); a clock of a test
+    /// that moves its own time gives its own.
+    fn monotonic_ms(&self) -> i64 {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let start = *START.get_or_init(std::time::Instant::now);
+        i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX)
+    }
     /// A future that ends after `wait`.
     fn sleep(&self, wait: Duration) -> BoxFuture<'static, ()>;
 }
@@ -461,7 +472,19 @@ impl std::error::Error for CallError {}
 
 /// One call before it leaves the phone. Only [`CallRequest::new`] makes one,
 /// so a command that a phone cannot call never leaves the phone.
-#[derive(Clone, PartialEq)]
+///
+/// It is not `Clone` (issue #599): [`Link::call`] takes it, so its request
+/// ID goes out with one call only, and a copy cannot give that ID a new
+/// life after the computer forgot it (then the change could run twice). A
+/// new try is a new request with a new ID.
+///
+/// ```compile_fail
+/// use aichatrooms_remote::client::CallRequest;
+/// fn copy(request: CallRequest) -> (CallRequest, CallRequest) {
+///     (request.clone(), request)
+/// }
+/// ```
+#[derive(PartialEq)]
 pub struct CallRequest {
     command: String,
     args: Value,
@@ -559,13 +582,21 @@ enum CallFault {
     BadFrame,
 }
 
-/// One call on its own stream: one frame out, one frame back.
-async fn call_on(session: &Session, call: &Call) -> Result<Reply, CallFault> {
+/// One call on its own stream: one frame out, one frame back. `written`
+/// hears when the frame is out (or when the call ends before that).
+async fn call_on(
+    session: &Session,
+    call: &Call,
+    written: Option<oneshot::Sender<()>>,
+) -> Result<Reply, CallFault> {
     let (mut send, mut recv) = session.conn.open_bi().await.map_err(|_| CallFault::Lost)?;
     wire::write_frame(&mut send, call, CALL_FRAME_MAX)
         .await
         .map_err(|_| CallFault::Lost)?;
     let _ = send.shutdown().await;
+    if let Some(written) = written {
+        let _ = written.send(());
+    }
     match wire::read_frame::<Reply, _>(&mut recv, REPLY_FRAME_MAX).await {
         Ok(reply) => Ok(reply),
         Err(error) if error.close_code().is_some() => Err(CallFault::BadFrame),
@@ -674,15 +705,44 @@ struct OpenChange {
     done: oneshot::Sender<Result<Value, CallError>>,
     /// The session whose task runs it now, if one does.
     on_session: Option<u64>,
-    /// The time of its first send. It is never sent again from
-    /// [`OPEN_CHANGE_LIFE`] after it, also when connections come and go.
+    /// The time of its first send, on the wall clock and on the monotonic
+    /// clock. It is never sent again from [`OPEN_CHANGE_LIFE`] after it on
+    /// either clock, also when connections come and go.
     first_sent: i64,
+    first_sent_mono: i64,
     _slot: OwnedSemaphorePermit,
 }
 
+/// A time on both clocks of [`Clock`].
+#[derive(Clone, Copy)]
+struct Now {
+    wall: i64,
+    mono: i64,
+}
+
+impl Now {
+    fn of(clock: &dyn Clock) -> Self {
+        Self {
+            wall: clock.now_ms(),
+            mono: clock.monotonic_ms(),
+        }
+    }
+}
+
 impl OpenChange {
-    fn end_of_life(&self) -> i64 {
-        self.first_sent.saturating_add(millis(OPEN_CHANGE_LIFE))
+    /// The milliseconds of life that are left at `now`: the fewer of the two
+    /// clocks. Zero or less: the life ended.
+    fn life_left(&self, now: Now) -> i64 {
+        let life = millis(OPEN_CHANGE_LIFE);
+        let wall = self
+            .first_sent
+            .saturating_add(life)
+            .saturating_sub(now.wall);
+        let mono = self
+            .first_sent_mono
+            .saturating_add(life)
+            .saturating_sub(now.mono);
+        wall.min(mono)
     }
 }
 
@@ -749,17 +809,21 @@ impl Shared {
         self.state.send_replace(state);
     }
 
-    /// The first end of life of an open change.
-    fn open_deadline(inner: &Inner) -> Option<i64> {
-        inner.open.values().map(OpenChange::end_of_life).min()
+    /// The least life that an open change has left at `now`, in ms.
+    fn open_deadline(inner: &Inner, now: Now) -> Option<i64> {
+        inner
+            .open
+            .values()
+            .map(|change| change.life_left(now))
+            .min()
     }
 
     /// Takes each open change at the end of its life at `now`.
-    fn take_expired(inner: &mut Inner, now: i64) -> Vec<OpenChange> {
+    fn take_expired(inner: &mut Inner, now: Now) -> Vec<OpenChange> {
         let expired: Vec<String> = inner
             .open
             .iter()
-            .filter(|(_, change)| change.end_of_life() <= now)
+            .filter(|(_, change)| change.life_left(now) <= 0)
             .map(|(id, _)| id.clone())
             .collect();
         expired
@@ -807,10 +871,11 @@ impl Shared {
             if self.pokes.load(Ordering::SeqCst) > seen {
                 return;
             }
-            let now = self.clock.now_ms();
-            let deadline = Self::open_deadline(&self.inner());
-            if deadline.is_some_and(|deadline| deadline <= now) {
-                let open = Self::take_expired(&mut self.inner(), now);
+            let both = Now::of(&*self.clock);
+            let now = both.wall;
+            let left = Self::open_deadline(&self.inner(), both);
+            if left.is_some_and(|left| left <= 0) {
+                let open = Self::take_expired(&mut self.inner(), both);
                 Self::fail_open(open);
                 continue;
             }
@@ -818,7 +883,7 @@ impl Shared {
                 return;
             }
             let wake = wake_at.map(|at| self.clock.sleep(until(now, at)));
-            let expire = deadline.map(|at| self.clock.sleep(until(now, at)));
+            let expire = left.map(|left| self.clock.sleep(until(0, left)));
             tokio::select! {
                 () = self.poke.notified() => {}
                 () = maybe(wake) => return,
@@ -941,7 +1006,7 @@ async fn begin(
     computer_name: String,
     app_version: String,
 ) {
-    let now = shared.clock.now_ms();
+    let now = Now::of(&*shared.clock);
     let (restarted, stale, interest) = {
         let mut inner = shared.inner();
         let restarted = inner
@@ -964,6 +1029,37 @@ async fn begin(
         tracing::info!("remote link: the app on the computer restarted");
     }
     Shared::fail_open(stale);
+    // Each open change goes again first, and the app hears the `Welcome` only
+    // after its frame is out (or after a short limit). The app gives its UI a
+    // `core://resync` for the `Welcome`, and the reads of the UI then come
+    // after the changes on the computer (review of the phone design, P2-1).
+    let again: Vec<String> = {
+        let mut inner = shared.inner();
+        inner
+            .open
+            .iter_mut()
+            .filter(|(_, change)| change.on_session != Some(session.id))
+            .map(|(id, change)| {
+                change.on_session = Some(session.id);
+                id.clone()
+            })
+            .collect()
+    };
+    let mut written = Vec::with_capacity(again.len());
+    for id in again {
+        tracing::debug!("remote link: an open change goes again with its request ID");
+        let (out, heard) = oneshot::channel();
+        written.push(heard);
+        shared.spawn(run_change(shared.clone(), session.clone(), id, Some(out)));
+    }
+    if !written.is_empty() {
+        let all_out = async {
+            for heard in written {
+                let _ = heard.await;
+            }
+        };
+        let _ = within(&*shared.clock, CONTROL_WRITE_LIMIT, all_out).await;
+    }
     shared.set_state(LinkState::Connected {
         relayed: session.conn.relayed(),
     });
@@ -979,22 +1075,6 @@ async fn begin(
     shared.spawn(read_events(shared.clone(), session.clone()));
     if let Some(interest) = interest {
         let _ = session.send_control(&*shared.clock, &interest).await;
-    }
-    let again: Vec<String> = {
-        let mut inner = shared.inner();
-        inner
-            .open
-            .iter_mut()
-            .filter(|(_, change)| change.on_session != Some(session.id))
-            .map(|(id, change)| {
-                change.on_session = Some(session.id);
-                id.clone()
-            })
-            .collect()
-    };
-    for id in again {
-        tracing::debug!("remote link: an open change goes again with its request ID");
-        shared.spawn(run_change(shared.clone(), session.clone(), id));
     }
 }
 
@@ -1029,7 +1109,12 @@ async fn read_events(shared: Arc<Shared>, session: Arc<Session>) {
     }
 }
 
-async fn run_change(shared: Arc<Shared>, session: Arc<Session>, id: String) {
+async fn run_change(
+    shared: Arc<Shared>,
+    session: Arc<Session>,
+    id: String,
+    written: Option<oneshot::Sender<()>>,
+) {
     let Some(call) = shared
         .inner()
         .open
@@ -1042,7 +1127,7 @@ async fn run_change(shared: Arc<Shared>, session: Arc<Session>, id: String) {
         let Ok(_permit) = shared.calls.acquire().await else {
             return;
         };
-        call_on(&session, &call).await
+        call_on(&session, &call, written).await
     };
     match outcome {
         Ok(reply) => shared.resolve(&id, reply_result(reply)),
@@ -1070,7 +1155,7 @@ async fn run_read(shared: &Shared, session: &Session, call: &Call) -> Result<Val
     let Ok(_permit) = shared.calls.acquire().await else {
         return Err(CallError::Lost);
     };
-    let work = call_on(session, call);
+    let work = call_on(session, call, None);
     let outcome = if OWN_LIMIT_READS.contains(&call.command.as_str()) {
         Some(work.await)
     } else {
@@ -1251,6 +1336,13 @@ impl Link {
             request_id,
             confirmation,
         };
+        // The arguments alone have a limit of 4 MiB (`wire::CALL_ARGS_MAX`),
+        // not only the frame: a larger call never leaves the phone (review of
+        // the phone design, P3-2).
+        let args_len = serde_json::to_vec(&call.args).map_or(usize::MAX, |bytes| bytes.len());
+        if args_len > wire::CALL_ARGS_MAX {
+            return Err(CallError::TooLarge);
+        }
         wire::encode(&call, CALL_FRAME_MAX).map_err(|_| CallError::TooLarge)?;
         if is_change {
             self.change(call).await
@@ -1282,7 +1374,7 @@ impl Link {
             .await
             .map_err(|_| CallError::NotConnected)?;
         let (done, answer) = oneshot::channel();
-        let first_sent = self.shared.clock.now_ms();
+        let first = Now::of(&*self.shared.clock);
         let session = {
             let mut inner = self.shared.inner();
             let session = inner.session.clone().ok_or(CallError::NotConnected)?;
@@ -1295,14 +1387,15 @@ impl Link {
                     call,
                     done,
                     on_session: Some(session.id),
-                    first_sent,
+                    first_sent: first.wall,
+                    first_sent_mono: first.mono,
                     _slot: slot,
                 },
             );
             session
         };
         self.shared
-            .spawn(run_change(self.shared.clone(), session, id));
+            .spawn(run_change(self.shared.clone(), session, id, None));
         answer.await.unwrap_or(Err(CallError::OutcomeUnknown))
     }
 
@@ -2094,13 +2187,18 @@ pub mod testing {
 
     use super::{BoxFuture, Clock, millis};
 
+    /// `now` is the monotonic time, the clock of each sleep; the wall clock
+    /// is `now + wall_shift`.
     #[derive(Default)]
     struct State {
         now: i64,
+        wall_shift: i64,
         sleepers: Vec<(i64, oneshot::Sender<()>)>,
     }
 
-    /// The time moves only with [`ManualClock::advance`].
+    /// The time moves only with [`ManualClock::advance`]. The wall clock can
+    /// also jump alone ([`ManualClock::shift_wall`]), as the clock of a
+    /// phone that the user or the network sets.
     #[derive(Default)]
     pub struct ManualClock {
         state: Mutex<State>,
@@ -2112,6 +2210,7 @@ pub mod testing {
             Arc::new(Self {
                 state: Mutex::new(State {
                     now: now_ms,
+                    wall_shift: 0,
                     sleepers: Vec::new(),
                 }),
             })
@@ -2134,6 +2233,18 @@ pub mod testing {
             for (_, wake) in due {
                 let _ = wake.send(());
             }
+        }
+
+        /// Moves the wall clock alone by `by` ms (back when negative). The
+        /// monotonic clock and each sleep do not move.
+        pub fn shift_wall(&self, by: i64) {
+            let mut state = self.state();
+            state.wall_shift = state.wall_shift.saturating_add(by);
+        }
+
+        /// The time of the monotonic clock.
+        pub fn mono_ms(&self) -> i64 {
+            self.state().now
         }
 
         /// The sleeps that wait now. A sleep whose future was dropped does
@@ -2173,6 +2284,11 @@ pub mod testing {
 
     impl Clock for ManualClock {
         fn now_ms(&self) -> i64 {
+            let state = self.state();
+            state.now.saturating_add(state.wall_shift)
+        }
+
+        fn monotonic_ms(&self) -> i64 {
             self.state().now
         }
 
