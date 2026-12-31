@@ -1523,3 +1523,416 @@ async fn the_bridge_tasks_end_before_the_wait_for_the_endpoint() {
     raw.close().await;
     rig.stop().await;
 }
+
+// ---------------------------------------------------------------------------
+// A connect over more than one route (docs/design-phone.md, section 8.5,
+// issue #638)
+
+/// Where one connect of the phone is, for [`TwoRoutes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// The first packets of a connect: both routes carry them. Only the
+    /// first `Retry` of the computer goes to the phone.
+    Fresh,
+    /// A forced connect after its `Retry`: each packet of the phone goes to
+    /// the computer by the other route, so the token names another address.
+    Token,
+    /// A forced connect after the refusal: the later copies of the phone go
+    /// nowhere, so that they start no handshake.
+    Refused,
+    /// A connect that is not forced: on the route of its `Retry` only.
+    Plain,
+}
+
+/// What the two routes saw, and when they force the refusal.
+struct RouteState {
+    phase: Phase,
+    /// The port of the phone of the `Retry` of each connect.
+    retries: Vec<u16>,
+    /// The refusals that went to the phone.
+    refused: usize,
+    /// Forces the refusal for the `Retry` with this index and this port of
+    /// the phone.
+    force: Box<dyn Fn(usize, u16) -> bool + Send>,
+    /// One line for each packet, for the message of a failed test.
+    trace: Vec<String>,
+}
+
+/// Two UDP forwarders on 127.0.0.1 to the computer: two direct routes of one
+/// phone. They make the fault of section 8.5 on purpose, with no sleep and
+/// no timer: the packet with the token reaches the computer by another route
+/// than the packet that got the `Retry`. `iroh` sends the first packets of a
+/// connect on both routes. The computer answers the copy that comes first
+/// with a `Retry` whose token names the address of that route; only that
+/// `Retry` goes to the phone. For a forced connect, each later packet of the
+/// phone then goes to the computer by the other route, and the computer
+/// refuses the token at once (`INVALID_TOKEN`). A connect that is not forced
+/// goes on the route of its `Retry` only.
+struct TwoRoutes {
+    addrs: Vec<std::net::SocketAddr>,
+    state: Arc<std::sync::Mutex<RouteState>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TwoRoutes {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A QUIC version 1 `Retry` packet: long header, type 3.
+fn is_retry(packet: &[u8]) -> bool {
+    packet.len() > 5 && packet[0] & 0xf0 == 0xf0 && packet[1..5] == [0, 0, 0, 1]
+}
+
+/// The destination and the source connection ID of a QUIC version 1 packet
+/// with a long header. The IDs have no header protection.
+fn long_ids(packet: &[u8]) -> Option<(&[u8], &[u8])> {
+    if packet.len() < 7 || packet[0] & 0x80 == 0 || packet[1..5] != [0, 0, 0, 1] {
+        return None;
+    }
+    let dcid_end = 6 + usize::from(packet[5]);
+    let scid_len = usize::from(*packet.get(dcid_end)?);
+    let scid = packet.get(dcid_end + 1..dcid_end + 1 + scid_len)?;
+    Some((&packet[6..dcid_end], scid))
+}
+
+/// The two connection IDs of a QUIC version 1 `Initial` packet with no
+/// token: the first packets of a connect, also when the phone sends them
+/// again. A new connect has new IDs. The type and the token length have no
+/// header protection.
+fn first_initial(packet: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if packet.first()? & 0xb0 != 0x80 {
+        return None;
+    }
+    let (dcid, scid) = long_ids(packet)?;
+    let token = 7 + dcid.len() + scid.len();
+    // A token length of 0 is the one byte 0 (a QUIC varint).
+    (packet.get(token) == Some(&0)).then(|| (dcid.to_vec(), scid.to_vec()))
+}
+
+impl TwoRoutes {
+    async fn start(
+        computer: std::net::SocketAddr,
+        force: impl Fn(usize, u16) -> bool + Send + 'static,
+    ) -> Self {
+        use tokio::net::UdpSocket;
+        let state = Arc::new(std::sync::Mutex::new(RouteState {
+            phase: Phase::Plain,
+            retries: Vec::new(),
+            refused: 0,
+            force: Box::new(force),
+            trace: Vec::new(),
+        }));
+        let mut fronts = Vec::new();
+        let mut backs = Vec::new();
+        for _ in 0..2 {
+            let back = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            back.connect(computer).await.unwrap();
+            fronts.push(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            backs.push(back);
+        }
+        let addrs = fronts.iter().map(|f| f.local_addr().unwrap()).collect();
+        let task = tokio::spawn({
+            let state = Arc::clone(&state);
+            async move {
+                let mut phone: [Option<std::net::SocketAddr>; 2] = [None, None];
+                // The route of the last packet of the phone, and of the
+                // `Retry` of the connect.
+                let mut last = 0usize;
+                let mut retry_route = 0usize;
+                // The connection IDs of the first packets of the connect:
+                // the one that the phone chose for the computer, and its own.
+                let mut connect: Option<Vec<u8>> = None;
+                let mut phone_cid: Option<Vec<u8>> = None;
+                let mut bufs = [
+                    vec![0u8; 65_536],
+                    vec![0u8; 65_536],
+                    vec![0u8; 65_536],
+                    vec![0u8; 65_536],
+                ];
+                loop {
+                    let [b0, b1, b2, b3] = &mut bufs;
+                    // (route, from the phone, the bytes)
+                    let (route, up, packet) = tokio::select! {
+                        got = fronts[0].recv_from(b0) => match got {
+                            Ok((len, from)) => { phone[0] = Some(from); (0, true, b0[..len].to_vec()) }
+                            Err(_) => continue,
+                        },
+                        got = fronts[1].recv_from(b1) => match got {
+                            Ok((len, from)) => { phone[1] = Some(from); (1, true, b1[..len].to_vec()) }
+                            Err(_) => continue,
+                        },
+                        got = backs[0].recv(b2) => match got { Ok(len) => (0, false, b2[..len].to_vec()), Err(_) => continue },
+                        got = backs[1].recv(b3) => match got { Ok(len) => (1, false, b3[..len].to_vec()), Err(_) => continue },
+                    };
+                    // Where the bytes go: (route, to the phone).
+                    let target: Option<(usize, bool)> = {
+                        let mut st = state.lock().unwrap();
+                        if up {
+                            last = route;
+                            if let Some((id, phone_id)) = first_initial(&packet) {
+                                // A packet that the phone sends again keeps
+                                // the phase of its connect.
+                                if connect.as_ref() != Some(&id) {
+                                    connect = Some(id);
+                                    phone_cid = Some(phone_id);
+                                    st.phase = Phase::Fresh;
+                                }
+                            }
+                            match st.phase {
+                                Phase::Fresh => Some((route, false)),
+                                // The packet with the token goes by the other
+                                // route than its `Retry`.
+                                Phase::Token => Some((1 - retry_route, false)),
+                                Phase::Refused => None,
+                                Phase::Plain => Some((retry_route, false)),
+                            }
+                        } else if long_ids(&packet)
+                            .is_some_and(|(to, _)| Some(to) != phone_cid.as_deref())
+                        {
+                            // A late packet of an earlier connect of the
+                            // phone (a second refusal, a late `Retry`).
+                            None
+                        } else {
+                            match st.phase {
+                                // The first `Retry`, by either route: the
+                                // computer answers each first packet that it
+                                // has not seen by its connection ID, so the
+                                // copy that comes first gets it.
+                                Phase::Fresh if is_retry(&packet) => {
+                                    let index = st.retries.len();
+                                    let port = phone[route].map_or(0, |a| a.port());
+                                    st.retries.push(port);
+                                    retry_route = route;
+                                    st.phase = if (st.force)(index, port) {
+                                        Phase::Token
+                                    } else {
+                                        Phase::Plain
+                                    };
+                                    Some((route, true))
+                                }
+                                // The refusal; the late `Retry` of the
+                                // other route goes nowhere.
+                                Phase::Token if route != retry_route && !is_retry(&packet) => {
+                                    st.refused += 1;
+                                    st.phase = Phase::Refused;
+                                    Some((last, true))
+                                }
+                                Phase::Plain if route == retry_route => Some((last, true)),
+                                _ => None,
+                            }
+                        }
+                    };
+                    {
+                        let mut st = state.lock().unwrap();
+                        let kind = if is_retry(&packet) {
+                            "retry"
+                        } else if first_initial(&packet).is_some() {
+                            "first"
+                        } else if packet[0] & 0x80 != 0 {
+                            "long"
+                        } else {
+                            "short"
+                        };
+                        let line = format!(
+                            "{} route {route} port {} {kind} {} -> {target:?} ({:?})",
+                            if up { "up" } else { "down" },
+                            phone[route].map_or(0, |a| a.port()),
+                            packet.len(),
+                            st.phase
+                        );
+                        if st.trace.len() < 500 {
+                            st.trace.push(line);
+                        }
+                    }
+                    match target {
+                        Some((to, true)) => {
+                            if let Some(addr) = phone[to] {
+                                let _ = fronts[to].send_to(&packet, addr).await;
+                            }
+                        }
+                        Some((to, false)) => {
+                            let _ = backs[to].send(&packet).await;
+                        }
+                        None => {}
+                    }
+                }
+            }
+        });
+        Self { addrs, state, task }
+    }
+
+    /// The ports of the phone of each `Retry`, and the count of refusals.
+    fn seen(&self) -> (Vec<u16>, usize) {
+        let state = self.state.lock().unwrap();
+        (state.retries.clone(), state.refused)
+    }
+
+    /// The lines of each packet so far.
+    fn trace(&self) -> String {
+        self.state.lock().unwrap().trace.join("\n")
+    }
+}
+
+/// The endpoint of `phone` with the two routes as its known direct routes.
+async fn net_on(
+    routes: &TwoRoutes,
+    phone: &remote_rig::Phone,
+) -> aichatrooms_remote::client::IrohNetwork {
+    aichatrooms_remote::client::IrohNetwork::bind(
+        &phone.key,
+        aichatrooms_remote::client::EndpointPlan::loopback_routes(&routes.addrs),
+        Arc::new(|| true),
+    )
+    .await
+    .unwrap()
+}
+
+async fn dial(
+    rig: &Rig,
+    net: &aichatrooms_remote::client::IrohNetwork,
+    routes: &TwoRoutes,
+) -> Result<Arc<dyn aichatrooms_remote::client::Connection>, aichatrooms_remote::client::Ending> {
+    use aichatrooms_remote::client::{Network as _, Route};
+    let computer = *rig.service.endpoint_id().unwrap().as_bytes();
+    match tokio::time::timeout(remote_rig::WAIT, net.dial(computer, Route::Lookup)).await {
+        Ok(result) => result,
+        Err(_) => panic!("the dial did not end:\n{}", routes.trace()),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_retry_token_dials_again_at_once_on_the_same_endpoint() {
+    let rig = Rig::start(Options::default()).await;
+    let phone = rig.add_phone("Pixel").await;
+    // The first connect meets the race, the second one does not.
+    let routes = TwoRoutes::start(rig.addr(), |index, _| index < 1).await;
+    let net = net_on(&routes, &phone).await;
+    let socket = net.bound_sockets();
+    let conn = dial(&rig, &net, &routes)
+        .await
+        .expect("the second connect passes");
+    assert_eq!(
+        &conn.computer(),
+        rig.service.endpoint_id().unwrap().as_bytes()
+    );
+    let (retries, refused) = routes.seen();
+    assert_eq!(
+        refused,
+        1,
+        "refused tokens: {retries:?}\n{}",
+        routes.trace()
+    );
+    assert_eq!(retries.len(), 2, "{}", routes.trace());
+    assert!(
+        retries.iter().all(|port| *port == retries[0]),
+        "one endpoint: {retries:?}"
+    );
+    assert_eq!(net.bound_sockets(), socket, "no new endpoint");
+    conn.close(0, b"");
+    net.close().await;
+    rig.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_refused_token_dials_with_a_new_endpoint_with_the_same_key() {
+    let rig = Rig::start(Options::default()).await;
+    let phone = rig.add_phone("Pixel").await;
+    // Each connect of the first endpoint meets the race.
+    let first = Arc::new(std::sync::OnceLock::new());
+    let routes = TwoRoutes::start(rig.addr(), {
+        let first = Arc::clone(&first);
+        move |_, port| *first.get_or_init(|| port) == port
+    })
+    .await;
+    let net = net_on(&routes, &phone).await;
+    let old = net.bound_sockets();
+    let conn = dial(&rig, &net, &routes)
+        .await
+        .expect("the new endpoint passes");
+    let (retries, refused) = routes.seen();
+    assert_eq!(
+        refused,
+        2,
+        "refused tokens: {retries:?}\n{}",
+        routes.trace()
+    );
+    assert_eq!(retries.len(), 3, "{}", routes.trace());
+    assert_eq!(retries[1], retries[0], "two connects of the old endpoint");
+    assert_ne!(
+        retries[2], retries[0],
+        "the third connect came from a new socket"
+    );
+    assert_ne!(net.bound_sockets(), old);
+    // The same key: the key check of the computer put the connection in a
+    // slot of the key of the phone.
+    let short = aichatrooms_remote::pairing::short_key(&phone.public);
+    until("the key check of the phone key", || {
+        rig.service
+            .gate_counts()
+            .unwrap()
+            .key_slots
+            .iter()
+            .any(|(key, _)| *key == short)
+    })
+    .await;
+    // The old endpoint is closed: its socket is free again.
+    until("the old socket is free", || {
+        old.iter()
+            .all(|addr| std::net::UdpSocket::bind(addr).is_ok())
+    })
+    .await;
+    conn.close(0, b"");
+    net.close().await;
+    rig.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dial_whose_token_is_always_refused_ends_after_three_connects() {
+    let rig = Rig::start(Options::default()).await;
+    let phone = rig.add_phone("Pixel").await;
+    let routes = TwoRoutes::start(rig.addr(), |_, _| true).await;
+    let net = net_on(&routes, &phone).await;
+    assert_eq!(
+        dial(&rig, &net, &routes).await.err(),
+        Some(aichatrooms_remote::client::Ending::Lost)
+    );
+    let (retries, refused) = routes.seen();
+    assert_eq!(
+        (retries.len(), refused),
+        (3, 3),
+        "{retries:?}\n{}",
+        routes.trace()
+    );
+    let ports: std::collections::BTreeSet<u16> = retries.into_iter().collect();
+    assert_eq!(ports.len(), 2, "one new endpoint");
+    net.close().await;
+    rig.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_endpoint_after_the_close_of_the_network_takes_no_place() {
+    // Review of PR #642: a close of the network during the change of the
+    // endpoint must not leave the new endpoint open in its place. The close
+    // marks the network first, and the change checks the mark when it puts
+    // the new endpoint in place.
+    let rig = Rig::start(Options::default()).await;
+    let phone = rig.add_phone("Pixel").await;
+    let net = aichatrooms_remote::client::IrohNetwork::bind(
+        &phone.key,
+        aichatrooms_remote::client::EndpointPlan::loopback(rig.addr()),
+        Arc::new(|| true),
+    )
+    .await
+    .unwrap();
+    let before = net.bound_sockets();
+    net.close().await;
+    assert!(
+        guard("the new endpoint", net.renew_for_test())
+            .await
+            .is_err()
+    );
+    assert_eq!(net.bound_sockets(), before, "the closed endpoint stays");
+    rig.stop().await;
+}

@@ -401,7 +401,10 @@ async fn the_phone_goes_away_while_the_panel_is_open_and_a_late_allow_pairs_noth
     })
     .await;
     assert!(rig.service.view().phones.is_empty());
-    assert!(rig.service.pairing_public_key().is_none());
+    // The late task tells first and ends the window after that, so the end
+    // can come a little after the tell (it failed at times under load).
+    wait_until(|| rig.service.pairing_public_key().is_none()).await;
+    assert!(rig.service.view().phones.is_empty());
 }
 
 #[tokio::test]
@@ -723,14 +726,66 @@ async fn a_new_connection_of_a_phone_replaces_the_old_one() {
 }
 
 #[tokio::test]
-async fn a_phone_with_no_free_slot_gets_a_close_after_which_it_tries_again() {
+async fn a_phone_with_no_free_slot_takes_over_the_slots_of_its_key() {
+    // Issue #638: both slots of the key are in use, by handshakes through
+    // the relay that did not end (section 8.5: at most 2 for each key).
     let rig = rig().await;
     let device = rig.pair_phone("Pixel").await;
-    // Both slots of the key are in use (section 8.5: at most 2 for each key).
-    let _held = rig.service.hold_key_slots(&device.public(), 2).unwrap();
-    assert_eq!(_held.len(), 2);
+    let held = rig.service.hold_key_slots(&device.public(), 2).unwrap();
+    assert_eq!(held.len(), 2);
+    // The key check proves the key: the new connection takes over both
+    // slots and gets its Welcome, where it got the code 0 before.
+    let (_phone, _link) = rig.connect(&device).await;
+    assert!(held.iter().all(|slot| slot.is_taken_over()));
+    assert_eq!(rig.service.live_sessions(), 1);
+    let short = aichatrooms_remote::pairing::short_key(device.public().as_bytes());
+    assert_eq!(
+        rig.service.gate_counts().unwrap().key_slots,
+        vec![(short.clone(), 1)],
+        "the take-over adds no slot"
+    );
+    // A slot that was taken over frees nothing when it ends.
+    drop(held);
+    assert_eq!(
+        rig.service.gate_counts().unwrap().key_slots,
+        vec![(short, 1)]
+    );
+}
+
+#[tokio::test]
+async fn a_phone_with_no_free_slot_takes_over_its_old_session() {
+    // The old session holds one slot, which the computer does not see as
+    // lost yet; a dropped handshake holds the other one.
+    let rig = rig().await;
+    let device = rig.pair_phone("Pixel").await;
+    let (_a, first) = rig.connect(&device).await;
+    let held = rig.service.hold_key_slots(&device.public(), 2).unwrap();
+    assert_eq!(held.len(), 1);
+    let (_b, _second) = rig.connect(&device).await;
+    // The old session closes with `Replaced`: a second device with the same
+    // key stops there and does not push the new one out in a loop.
+    assert_eq!(
+        first.closed_code(WAIT).await,
+        Some(u64::from(CloseCode::Replaced.code())),
+        "{:?}",
+        first.connection.close_reason()
+    );
+    assert!(held[0].is_taken_over());
+    assert_eq!(rig.service.live_sessions(), 1);
+}
+
+#[tokio::test]
+async fn the_take_over_closes_the_old_session_before_the_hello() {
+    // The new connection sends no Hello: the replace of section 10 never
+    // runs, and the old session must still end, so that the key never has
+    // more connections than slots.
+    let rig = rig().await;
+    let device = rig.pair_phone("Pixel").await;
+    let (_a, first) = rig.connect(&device).await;
+    let held = rig.service.hold_key_slots(&device.public(), 2).unwrap();
+    assert_eq!(held.len(), 1);
     let phone = endpoint(device.clone()).await;
-    let connection = tokio::time::timeout(
+    let _silent = tokio::time::timeout(
         WAIT,
         phone.connect(
             rig.service.endpoint_addr().unwrap(),
@@ -740,19 +795,66 @@ async fn a_phone_with_no_free_slot_gets_a_close_after_which_it_tries_again() {
     .await
     .unwrap()
     .unwrap();
-    let code = match tokio::time::timeout(WAIT, connection.closed())
-        .await
-        .unwrap()
-    {
-        iroh::endpoint::ConnectionError::ApplicationClosed(close) => close.error_code.into_inner(),
-        other => panic!("not an application close: {other:?}"),
-    };
-    assert_eq!(code, ai_chatrooms::remote::NO_FREE_SLOT.into_inner());
-    // Not a code of section 7.3: the phone tries again by its usual rule, and
-    // does not stop as on `Replaced`.
-    assert!(CloseCode::from_code(code).is_none());
-    assert_ne!(code, u64::from(CloseCode::Replaced.code()));
-    assert_eq!(rig.service.live_sessions(), 0);
+    assert_eq!(
+        first.closed_code(WAIT).await,
+        Some(u64::from(CloseCode::Replaced.code()))
+    );
+    assert!(held[0].is_taken_over());
+}
+
+#[tokio::test]
+async fn a_session_that_was_taken_over_after_its_hello_does_not_replace_the_newer_one() {
+    // Review of PR #642: the old connection read its Hello before a newer
+    // connection of the same key took over its slot. The hold keeps the old
+    // session between its Hello and its entry in the live list, so the
+    // order is forced: the newer session enters first, then the old one
+    // goes on. It must not close the newer one.
+    let rig = rig().await;
+    let device = rig.pair_phone("Pixel").await;
+    let hold = rig.service.hold_next_hello().unwrap();
+    let old_phone = endpoint(device.clone()).await;
+    let addr = rig.service.endpoint_addr().unwrap();
+    let old = tokio::spawn(async move {
+        let result = test_phone::connect(&old_phone, addr, APP, WAIT).await;
+        (old_phone, result.err())
+    });
+    wait_until(|| rig.service.hellos_waiting() == 1).await;
+    // The old session holds one slot of the key; the test holds the other.
+    let held = rig.service.hold_key_slots(&device.public(), 2).unwrap();
+    assert_eq!(held.len(), 1);
+    let (_new_phone, newer) = rig.connect(&device).await;
+    assert!(held[0].is_taken_over());
+    assert_eq!(rig.service.hellos_passed(), 1, "the newer session entered");
+    drop(hold);
+    wait_until(|| rig.service.hellos_passed() == 2).await;
+    let (_old_phone, refused) = tokio::time::timeout(WAIT, old).await.unwrap().unwrap();
+    assert!(refused.is_some(), "the old session gets no Welcome");
+    assert_eq!(
+        newer.connection.close_reason(),
+        None,
+        "the newer session lives on"
+    );
+    assert_eq!(rig.service.live_sessions(), 1);
+}
+
+#[tokio::test]
+async fn a_removed_phone_takes_over_no_slot() {
+    // The key check refuses a key that is not in the list before any
+    // take-over: the slots of the paired phone stay.
+    let rig = rig().await;
+    let device = rig.pair_phone("Pixel").await;
+    let (_a, first) = rig.connect(&device).await;
+    let stranger = endpoint(SecretKey::generate()).await;
+    let held = rig.service.hold_key_slots(&stranger.id(), 2).unwrap();
+    assert_eq!(held.len(), 2, "the test gate lists each key");
+    assert!(
+        test_phone::connect(&stranger, rig.service.endpoint_addr().unwrap(), APP, WAIT)
+            .await
+            .is_err()
+    );
+    assert!(held.iter().all(|slot| !slot.is_taken_over()));
+    assert_eq!(rig.service.live_sessions(), 1);
+    assert_eq!(first.closed_code(Duration::from_millis(200)).await, None);
 }
 
 #[tokio::test]
