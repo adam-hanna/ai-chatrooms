@@ -90,6 +90,13 @@ pub const SETTINGS_LIMIT: Duration = Duration::from_secs(2);
 /// 7.2). When the list is full, a new ID is refused: fail closed.
 pub const REQUEST_IDS_MAX: usize = 4096;
 
+/// The share of [`REQUEST_IDS_MAX`] of one phone key for the boot (issue
+/// 5.1): a phone that used its share gets no new ID until the next start of
+/// the app, and the other phones keep theirs. The share stays after a
+/// removal of the phone, and no ID is ever dropped, so each ID still works
+/// once in a boot.
+pub const REQUEST_IDS_EACH: usize = REQUEST_IDS_MAX / MAX_PHONES;
+
 /// The most time that a bind waits for the hold of a test
 /// ([`RemoteService::hold_bind`]), as the other holds of the tests.
 #[cfg(any(test, feature = "test-support"))]
@@ -559,7 +566,7 @@ impl RemoteService {
             start_notice: AtomicBool::new(false),
             next_connection: AtomicU64::new(1),
             pairing_tx,
-            request_ids: Mutex::new(HashSet::new()),
+            request_ids: Mutex::new(RequestIds::default()),
             bridge: bridge.map(|parts| Arc::new(Bridge::new(parts))),
         });
         match &initial {
@@ -732,11 +739,11 @@ impl RemoteService {
         Ok(self.inner.view())
     }
 
-    /// `true` when `id` is a request ID that this boot did not see, and
-    /// keeps it (section 7.2). Issue 2.1 uses the same list for the IDs of
-    /// the calls.
-    pub fn claim_request_id(&self, id: &str) -> bool {
-        self.inner.claim_request_id(id)
+    /// `true` when `id` is a request ID that this boot did not see and the
+    /// phone `key` has room in its share, and keeps it (section 7.2). Issue
+    /// 2.1 uses the same list for the IDs of the calls.
+    pub fn claim_request_id(&self, key: &[u8; 32], id: &str) -> bool {
+        self.inner.claim_request_id(key, id)
     }
 
     /// The boot ID of the Welcome.
@@ -1171,7 +1178,7 @@ pub struct Service {
     start_notice: AtomicBool,
     next_connection: AtomicU64,
     pairing_tx: watch::Sender<u64>,
-    request_ids: Mutex<HashSet<String>>,
+    request_ids: Mutex<RequestIds>,
     /// The bridge of the calls and the events (issue 2.1). `None` in tests
     /// of the pairing and the settings.
     bridge: Option<Arc<Bridge>>,
@@ -2345,7 +2352,7 @@ impl Service {
         self.lock().lists(key)
     }
 
-    fn claim_request_id(&self, id: &str) -> bool {
+    fn claim_request_id(&self, key: &[u8; 32], id: &str) -> bool {
         if !aichatrooms_remote::wire::is_request_id(id) {
             return false;
         }
@@ -2353,10 +2360,19 @@ impl Service {
             .request_ids
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if ids.len() >= REQUEST_IDS_MAX || ids.contains(id) {
+        if ids.seen.contains(id) {
             return false;
         }
-        ids.insert(id.to_owned());
+        let used = ids.used.get(key).copied().unwrap_or(0);
+        if used >= REQUEST_IDS_EACH || ids.seen.len() >= REQUEST_IDS_MAX {
+            tracing::warn!(
+                phone = %short_key(key),
+                "a phone used its share of the request IDs of this start of the app"
+            );
+            return false;
+        }
+        ids.seen.insert(id.to_owned());
+        ids.used.insert(*key, used + 1);
         true
     }
 
@@ -2849,7 +2865,7 @@ impl Service {
                     confirmation,
                 }) => {
                     if confirmation.confirms_remove_phone(&phone)
-                        && self.claim_request_id(&confirmation.request_id)
+                        && self.claim_request_id(key.as_bytes(), &confirmation.request_id)
                     {
                         let bytes = *key.as_bytes();
                         let phone = phone.to_ascii_lowercase();
@@ -2869,7 +2885,7 @@ impl Service {
                 }
                 Ok(FromPhone::TurnOff { confirmation }) => {
                     if confirmation.confirms_turn_off()
-                        && self.claim_request_id(&confirmation.request_id)
+                        && self.claim_request_id(key.as_bytes(), &confirmation.request_id)
                     {
                         let inner = Arc::clone(self);
                         // The turn off closes this connection: run it in a
@@ -2921,12 +2937,22 @@ impl Service {
     /// with `Replaced`, so that no connection stays outside the list of
     /// connections (a later revoke closes each connection in it). `false`
     /// when this connection closed.
+    ///
+    /// Issue 5.1: when another change removed the phone in the meantime, or
+    /// remote access went off, this connection closes with `NotPaired`. The
+    /// check of the list and the entry are under one lock, as in the step
+    /// after the `Hello`.
     fn restore_live(&self, key: &[u8; 32], live: Option<Live>, connection: &Connection) -> bool {
         let Some(live) = live else {
             close(connection, CloseCode::Replaced, b"");
             return false;
         };
         let mut st = self.lock();
+        if !st.lists(key) {
+            drop(st);
+            close(connection, CloseCode::NotPaired, b"");
+            return false;
+        }
         if st.live.contains_key(key) {
             drop(st);
             close(connection, CloseCode::Replaced, b"");
@@ -3056,6 +3082,15 @@ impl crate::update::RemoteAccess for RemoteAccess {
             tracing::warn!("remote access did not stop in time for the update");
         }
     }
+}
+
+/// The request IDs of this boot (section 7.2): each ID that a phone used,
+/// and the count of each phone key, for its share ([`REQUEST_IDS_EACH`]).
+/// Nothing is ever removed in a boot.
+#[derive(Default)]
+struct RequestIds {
+    seen: HashSet<String>,
+    used: HashMap<[u8; 32], usize>,
 }
 
 /// What the step after the `Hello` found ([`Service::phone_session`]).
@@ -3314,6 +3349,7 @@ mod tests {
         assert_eq!(STOP_LIMIT, Duration::from_millis(500));
         assert_eq!(SETTINGS_LIMIT, Duration::from_secs(2));
         assert_eq!(REQUEST_IDS_MAX, 4096);
+        assert_eq!(REQUEST_IDS_EACH, 512);
         assert_eq!(BIND_HOLD_LIMIT, Duration::from_secs(20));
     }
 

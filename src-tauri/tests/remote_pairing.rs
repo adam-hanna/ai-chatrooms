@@ -986,7 +986,7 @@ async fn a_phone_removes_another_phone_only_with_a_valid_confirmation() {
     );
     assert_eq!(rig.service.view().phones.len(), 1);
     // The same request ID again is refused in this boot.
-    assert!(!rig.service.claim_request_id(&id));
+    assert!(!rig.service.claim_request_id(first.public().as_bytes(), &id));
 }
 
 #[tokio::test]

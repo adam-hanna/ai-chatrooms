@@ -1,8 +1,10 @@
 //! The removal of a phone against its work in flight (phone issue 5.1;
 //! `docs/design-phone.md`, sections 6.1, 6.4, 7.2 and 8.4): the rule "the
 //! core removes the entry, writes the file, then closes the connection with
-//! `NotPaired`; no new call of the phone starts after the write; a change
-//! that already runs ends".
+//! `NotPaired`. No call whose list check runs after the change of the list
+//! in memory runs. The core changes that list right after it writes the
+//! file and the counter. A change whose checks passed before runs to its
+//! end, and its answer is not kept".
 //!
 //! What the code promises, exactly:
 //!
@@ -16,7 +18,11 @@
 //!   lock, so a change whose check passed just before the list in memory
 //!   changed can start its body just after the write.
 //! - A session that read its `Hello` before the removal gets no `Welcome`
-//!   (`a_removal_during_the_hello_gives_no_welcome`).
+//!   (`a_removal_during_the_hello_gives_no_welcome`). The test holds the
+//!   session before the list check; that the check and the live entry are
+//!   under one lock comes from a reading of `phone_session`, not from a
+//!   test. The same holds for the list check when a failed removal puts the
+//!   live entry back (`restore_live`).
 //! - A control frame that the session reads after the removal changes
 //!   nothing (`a_control_change_read_after_a_removal_changes_nothing`).
 //! - Section 7.2: the computer refuses a confirmed request ID that it saw
@@ -26,6 +32,9 @@
 //!   and its removal have one line at the level info, with the short key of
 //!   the phone and no other data of it
 //!   (`each_change_of_a_phone_has_an_info_line_with_its_short_key`).
+//! - Section 7.2: each phone key has its share of the request IDs of the
+//!   boot. A phone that used its share does not stop another phone, and an
+//!   ID never works twice (`a_phone_that_used_its_request_ids_does_not_stop_another`).
 //! - Section 9.7: a change of the list writes the counter entry of the key
 //!   store and never the device key
 //!   (`a_change_of_the_list_never_writes_the_device_key`).
@@ -449,5 +458,46 @@ async fn a_change_of_the_list_never_writes_the_device_key() {
         "each change of the list writes the counter"
     );
     assert_eq!(rig.key_store.writes(Entry::DeviceKey), device_writes);
+    rig.stop().await;
+}
+
+#[tokio::test]
+async fn a_phone_that_used_its_request_ids_does_not_stop_another() {
+    let rig = Rig::start(Options::default()).await;
+    let (room, _) = rig
+        .room("share", &[("a", PermissionPreset::Ask, "p")])
+        .await;
+    let first = rig.add_phone("Pixel").await;
+    let second = rig.add_phone("Tablet").await;
+    let mut ids = Vec::new();
+    for _ in 0..ai_chatrooms::remote::REQUEST_IDS_EACH {
+        let id = wire::new_request_id().unwrap();
+        assert!(rig.service.claim_request_id(&first.public, &id));
+        ids.push(id);
+    }
+    // The share of the first phone is used: a new ID of it is refused.
+    let fresh = wire::new_request_id().unwrap();
+    assert!(!rig.service.claim_request_id(&first.public, &fresh));
+    // An ID of the first phone never works again, also for another phone.
+    assert!(!rig.service.claim_request_id(&first.public, &ids[0]));
+    assert!(!rig.service.claim_request_id(&second.public, &ids[0]));
+    // A confirmed call of the first phone is refused; the second phone
+    // still works.
+    let close = json!({ "roomId": room.as_str(), "action": "close" });
+    let args = json!({ "roomId": room.as_str() });
+    let first_raw = rig.raw(&first).await;
+    done(first_raw.call(&call_of("set_room_state", close)).await);
+    let mut risky = call_of("delete_room", args.clone());
+    let id = risky.request_id.clone().unwrap();
+    risky.confirmation = Some(Confirmation::for_call(&id, "delete_room", &args));
+    let (_, message) = failed(first_raw.call(&risky).await);
+    assert_eq!(message, bridge::USED_REQUEST_ID);
+    first_raw.close().await;
+    let second_raw = rig.raw(&second).await;
+    let mut risky = call_of("delete_room", args.clone());
+    let id = risky.request_id.clone().unwrap();
+    risky.confirmation = Some(Confirmation::for_call(&id, "delete_room", &args));
+    done(second_raw.call(&risky).await);
+    second_raw.close().await;
     rig.stop().await;
 }
