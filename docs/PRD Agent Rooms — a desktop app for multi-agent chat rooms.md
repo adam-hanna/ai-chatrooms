@@ -1305,7 +1305,7 @@ The same form is used in the New room wizard, Add agent and Edit. M5 (owner deci
 | Field | Control | Rules |
 | --- | --- | --- |
 | Name | Text | Unique in the room. Lowercase letters, digits and hyphens. At most 24 characters. Not editable after creation. |
-| Role | Select with free text | Presets: moderator, implementer, reviewer, tester, researcher. A preset fills a default prompt. (M5) The preset `moderator` is not offered for an agent: the moderator has its own step. |
+| Role | Select with free text | Presets: moderator, planner, implementer, reviewer, tester, validator, debugger, researcher, writer. A preset fills a default prompt and a default description. (M5) The preset `moderator` is not offered for an agent: the moderator has its own step. |
 | Moderator | Toggle (M2 to M4; removed in M5) | At most one per room. Turning it on for one agent turns it off for the other after confirmation. From M5 no agent is marked: the wizard has the step "Moderator", and the card of the moderator has Replace (section 4, F1 and F2). |
 | Provider | Select | Claude Code and Codex. Each shows Installed, Not found or Login needed (section 5 (e)). |
 | Model | Select | From the provider at runtime: both CLIs give a model list with no turn (section 6.3). `providers.json` is the fallback for Claude Code. |
