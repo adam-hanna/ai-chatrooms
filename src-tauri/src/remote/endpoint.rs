@@ -138,7 +138,7 @@ impl Verdict {
             Self::Ignore => "ignore",
             Self::Retry => "retry",
             Self::Accept(slot) => match slot.kind {
-                SlotKind::Stranger => "accept-stranger",
+                SlotKind::Stranger { .. } => "accept-stranger",
                 SlotKind::Key(_) => "accept-key",
                 SlotKind::Ended => "accept-ended",
             },
@@ -192,6 +192,27 @@ impl GateState {
             *count = count.saturating_sub(1);
             if *count == 0 {
                 self.key_slots.remove(key);
+            }
+        }
+    }
+
+    /// Gives back one try of a stranger at `at`, and one try of `source` at
+    /// `at` (section 8.5): only for a connection whose key check proved a
+    /// key in the list. An entry that the window forgot is not there; then
+    /// nothing changes.
+    fn give_back(&mut self, at: Instant, source: Option<IpAddr>) {
+        if let Some(index) = self.tries.iter().position(|seen| *seen == at) {
+            self.tries.remove(index);
+        }
+        let Some(ip) = source else {
+            return;
+        };
+        if let Some(tries) = self.sources.get_mut(&ip) {
+            if let Some(index) = tries.iter().position(|seen| *seen == at) {
+                tries.remove(index);
+            }
+            if tries.is_empty() {
+                self.sources.remove(&ip);
             }
         }
     }
@@ -279,7 +300,10 @@ impl Gate {
                 if state.stranger_room() {
                     state.tries.push_back(now);
                     state.stranger_slots += 1;
-                    Verdict::Accept(self.slot(SlotKind::Stranger))
+                    Verdict::Accept(self.slot(SlotKind::Stranger {
+                        at: now,
+                        source: None,
+                    }))
                 } else {
                     Verdict::Ignore
                 }
@@ -294,7 +318,10 @@ impl Gate {
                 if state.stranger_room() && state.count_source(addr.ip(), now) {
                     state.tries.push_back(now);
                     state.stranger_slots += 1;
-                    Verdict::Accept(self.slot(SlotKind::Stranger))
+                    Verdict::Accept(self.slot(SlotKind::Stranger {
+                        at: now,
+                        source: Some(addr.ip()),
+                    }))
                 } else {
                     Verdict::Ignore
                 }
@@ -346,7 +373,12 @@ impl Gate {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotKind {
-    Stranger,
+    /// A slot of a stranger: the time of its try, and its source address
+    /// for a connection with no relay.
+    Stranger {
+        at: Instant,
+        source: Option<IpAddr>,
+    },
     Key([u8; 32]),
     Ended,
 }
@@ -362,11 +394,21 @@ impl Slot {
     /// The key check proved `key`, a key in the list: the connection moves
     /// to a slot of that key (section 8.5). `None` when that key has
     /// [`KEY_SLOTS`] already; the slot of the stranger ends in each case.
+    ///
+    /// A slot of a stranger also gives back its try of a stranger and its
+    /// try of the source address: the connection is a paired phone, not a
+    /// stranger. Call this only after the handshake proved `key` and the
+    /// list holds it. A connection that never gets here (a failed or
+    /// stalled handshake, a key that is not in the list, a pairing session)
+    /// keeps its tries.
     pub fn into_key(mut self, key: &PublicKey) -> Option<Slot> {
         if self.kind == SlotKind::Key(*key.as_bytes()) {
             return Some(self);
         }
         let mut state = self.gate.lock();
+        if let SlotKind::Stranger { at, source } = self.kind {
+            state.give_back(at, source);
+        }
         Self::release(&mut state, self.kind);
         self.kind = SlotKind::Ended;
         if state.take_key(key) {
@@ -380,7 +422,9 @@ impl Slot {
 
     fn release(state: &mut GateState, kind: SlotKind) {
         match kind {
-            SlotKind::Stranger => state.stranger_slots = state.stranger_slots.saturating_sub(1),
+            SlotKind::Stranger { .. } => {
+                state.stranger_slots = state.stranger_slots.saturating_sub(1)
+            }
             SlotKind::Key(key) => state.release_key(&key),
             SlotKind::Ended => {}
         }
@@ -806,6 +850,82 @@ mod tests {
         );
         drop(slot);
         assert!(gate.counts(now).key_slots.is_empty());
+    }
+
+    /// Accepts one connection with no relay from `seen` at `at`.
+    fn accept(gate: &Gate, seen: &Seen, at: Instant) -> Slot {
+        let none = |_: &PublicKey| false;
+        match gate.decide(seen, &none, None, at) {
+            Verdict::Accept(slot) => slot,
+            other => panic!("not accepted: {}", other.name()),
+        }
+    }
+
+    #[test]
+    fn a_paired_phone_with_no_relay_gets_its_tries_back_at_the_key_check() {
+        // Issue #628: 7 connections in a minute from one address, each one
+        // proves a key in the list.
+        let gate = Gate::new();
+        let start = Instant::now();
+        let phone = key(1);
+        for n in 0..7u64 {
+            let at = start + Duration::from_secs(n);
+            let slot = accept(&gate, &ip(1, true), at);
+            assert_eq!(gate.counts(at).stranger_tries, 1);
+            let slot = slot.into_key(&phone).unwrap();
+            let counts = gate.counts(at);
+            assert_eq!((counts.stranger_tries, counts.sources), (0, 0), "{n}");
+            drop(slot);
+        }
+        // A third slot of the key: no slot, but the tries come back too.
+        let listed = move |k: &PublicKey| *k == phone;
+        let _first = gate.decide(&Seen::Relay(phone), &listed, None, start);
+        let _second = gate.decide(&Seen::Relay(phone), &listed, None, start);
+        let third = accept(&gate, &ip(1, true), start);
+        assert!(third.into_key(&phone).is_none());
+        assert_eq!(gate.counts(start).stranger_tries, 0);
+    }
+
+    #[test]
+    fn a_stranger_keeps_its_tries_also_next_to_a_paired_phone_at_its_address() {
+        let gate = Gate::new();
+        let now = Instant::now();
+        let phone = key(1);
+        for n in 0..SOURCE_TRIES {
+            // The handshake of the stranger fails, or proves a key that is
+            // not in the list: the slot drops with no key check.
+            drop(accept(&gate, &ip(1, true), now));
+            if n + 1 < SOURCE_TRIES {
+                // A paired phone from the same address between them.
+                drop(accept(&gate, &ip(1, true), now).into_key(&phone));
+            }
+        }
+        let none = |_: &PublicKey| false;
+        assert_eq!(gate.decide(&ip(1, true), &none, None, now).name(), "ignore");
+        assert_eq!(gate.counts(now).stranger_tries, SOURCE_TRIES);
+        // The give-back takes only the try of its own connection.
+        let later = now + Duration::from_secs(1);
+        let slot = accept(&gate, &ip(2, true), later);
+        drop(slot.into_key(&phone));
+        assert_eq!(gate.counts(later).stranger_tries, SOURCE_TRIES);
+        // A paired phone that is behind an address whose tries are used up
+        // is also ignored: the loop cannot see its key before the handshake.
+        assert_eq!(
+            gate.decide(&ip(1, true), &none, None, later).name(),
+            "ignore"
+        );
+    }
+
+    #[test]
+    fn a_try_that_the_window_forgot_is_not_given_back_twice() {
+        let gate = Gate::new();
+        let start = Instant::now();
+        let slot = accept(&gate, &ip(1, true), start);
+        let later = start + COUNT_WINDOW;
+        let _other = accept(&gate, &ip(1, true), later);
+        assert_eq!(gate.counts(later).stranger_tries, 1);
+        drop(slot.into_key(&key(1)));
+        assert_eq!(gate.counts(later).stranger_tries, 1, "the later try stays");
     }
 
     #[test]

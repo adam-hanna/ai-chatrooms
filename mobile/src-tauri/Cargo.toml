@@ -127,3 +127,22 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# The Swift packages of Tauri and of the two plugins with iOS code. swift-rs
+# builds a Swift package with `swift build -c debug` only when Cargo gives the
+# build script of its crate DEBUG=true, and `package."*"` above gives
+# DEBUG=false. In the Swift release configuration the `Logger` of Tauri drops
+# each line. On iOS Tauri sends the standard output of the Rust to that
+# `Logger` (the system log, subsystem dev.aichatrooms.phone, category app), so
+# the log of a debug build reached nothing, and mobile.yml reads it (PR #612).
+# Each plugin package has its own copy of the Tauri package, so the plugins
+# need it too. A release build does not use these lines: its Swift code stays
+# in the release configuration, with no log.
+[profile.dev.package.tauri]
+debug = "line-tables-only"
+
+[profile.dev.package.tauri-plugin-notification]
+debug = "line-tables-only"
+
+[profile.dev.package.tauri-plugin-biometric]
+debug = "line-tables-only"
