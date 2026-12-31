@@ -129,7 +129,7 @@ The release steps are in `AGENTS.md`, "Current state", and in `docs/design-updat
 
 ## Owner steps
 
-The owner steps that are still open for the phone and the release: P0 (#535, the Android signing key) and P1 (#536, the session with real phones) below, and from the updater S3 (the update signing key and the commit of its public key), S4 (the proof with two pre-releases) and S5 with U10 (#513, the fixed macOS certificate, only with D10): `AGENTS.md`, "Current state", and `docs/design-updater.md`, section 13. The app needs no store, no registration and no Apple Developer account.
+The owner steps that are still open for the phone and the release: P0 (#535, the Android signing key) and P1 (#536, the session with real phones) below, and from the updater S4 (the proof with two pre-releases; S3, the update signing key and the commit of its public key, is done since 31 December 2026) and S5 with U10 (#513, the fixed macOS certificate, only with D10): `AGENTS.md`, "Current state", and `docs/design-updater.md`, section 13. The app needs no store, no registration and no Apple Developer account.
 
 ### P0: the Android signing key (#535)
 

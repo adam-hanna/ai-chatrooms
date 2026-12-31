@@ -2,7 +2,7 @@
 
 The app tells the user when a new release exists. One button downloads it, installs it and starts the app again. The owner chose this on 28 December 2026 (option (B) of `docs/design-m4.md`, section 11.4) for the release `v0.2.0`.
 
-Status: decided by the owner on 29 December 2026 (section 15). Issue U1 (#504) put the contracts of section 4 in the code, with stubs, and the switch of section 5.2. Issue U3 (#506) built `update/source.rs`, `update/place.rs`, `platform::can_write`, `platform::start_app_image`, `platform::others_can_change` and the fake update server (sections 3, 5.3, 6 and 12.2). Issue U2 (#505) built the database copy (section 8). Issue U4 (#507) built the hold on new work (section 7.1). Issue U5 (#508) built the update service, `update.json`, the install, the restart and the wait for the lock (sections 5, 6.4 and 7); the additions of U5 to the contracts are in section 4.3. Issue U6 (#509, PR #575) built the release workflow and the scripts of section 10, but the key commit (section 16, U6): #509 stays open for that commit after owner step S3. Issue U7 (#510, PR #578) built the UI (section 9). Issue U9 (#512) wrote the documents. Open: U8 (#511, the update smoke test) and U10 (#513, the fixed macOS certificate), and the owner steps S3, S4 and S5. The issues of section 16 record what they built in their own entries. Section 15 has the decisions of the owner. Section 16 has the issues. The code blocks are the contract between these issues: change one only together with this document.
+Status: decided by the owner on 29 December 2026 (section 15). Issue U1 (#504) put the contracts of section 4 in the code, with stubs, and the switch of section 5.2. Issue U3 (#506) built `update/source.rs`, `update/place.rs`, `platform::can_write`, `platform::start_app_image`, `platform::others_can_change` and the fake update server (sections 3, 5.3, 6 and 12.2). Issue U2 (#505) built the database copy (section 8). Issue U4 (#507) built the hold on new work (section 7.1). Issue U5 (#508) built the update service, `update.json`, the install, the restart and the wait for the lock (sections 5, 6.4 and 7); the additions of U5 to the contracts are in section 4.3. Issue U6 (#509, PR #575) built the release workflow and the scripts of section 10. The owner did owner step S3 on 31 December 2026 (section 13), and the key commit of U6 (PR #661, 31 December 2026) put `plugins.updater` with the public key of the owner in `tauri.conf.json` (section 3). Issue U7 (#510, PR #578) built the UI (section 9). Issue U8 (#511, PR #603) built the update smoke test (section 12.3). Issue U9 (#512) wrote the documents. Open: U10 (#513, the fixed macOS certificate), and the owner steps S4 and S5. The issues of section 16 record what they built in their own entries. Section 15 has the decisions of the owner. Section 16 has the issues. The code blocks are the contract between these issues: change one only together with this document.
 
 `vibe-code` (`app/src-tauri/src/update.rs`, commit `1cf7236`) is the starting point. Section 14 lists what is different here.
 
@@ -142,7 +142,7 @@ Do this before issue U10. It needs a certificate in a keychain that the owner ch
 
 Do not go below 2.14.0. Version 2.13.2 made the macOS install safe (one atomic swap, and the old app comes back after a failure). Version 2.14.0 checks the signature again in `install`.
 
-`src-tauri/tauri.conf.json`, from the commit with the owner's public key (section 13, U6):
+`src-tauri/tauri.conf.json`, from the commit with the owner's public key (section 13, U6; PR #661, 31 December 2026):
 
 ```json
 "plugins": {
@@ -1123,6 +1123,8 @@ Do this in your own terminal, with AI Chatrooms and each other tool that runs ag
 
 **The update signing key (S3)**
 
+Done by the owner on 31 December 2026: the key exists (steps 1 to 3), with two backups (step 4) and a backup test that passed (step 10). The environment `release-signing` has the owner as the required reviewer and permits only tags `v*` (step 5). The secrets `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` are in that environment, and the repository variable `UPDATER_PUBKEY` holds the public key (step 7). The public key went to the key commit of U6 (step 9, PR #661). The owner changed step 11 (below). This record does not cover the tag ruleset (step 6) and the check of step 8.
+
 1. Download `cargo-tauri-aarch64-apple-darwin.zip` of the release `tauri-cli-v2.13.0` from `https://github.com/tauri-apps/tauri/releases`. `shasum -a 256` of the file must give `222e3bf173cb79d80075dcabdc8df6c4def0776bdcd9229893cb410c64b635f4` (GitHub API, 29 December 2026). Unpack it to `~/aichatrooms-tools/cargo-tauri`. Do not use the CLI of a worktree.
 2. Make a long new password in your password manager.
 3. `mkdir -m 700 ~/aichatrooms-keys && ~/aichatrooms-tools/cargo-tauri signer generate -w ~/aichatrooms-keys/updater.key`. Type the password at the prompt.
@@ -1150,11 +1152,13 @@ Do this in your own terminal, with AI Chatrooms and each other tool that runs ag
     ```
 
     The last command must say that the signature is good. (The Tauri CLI does not ask for the password itself, so the subshell asks for it. A password on a command line is visible to each process of the computer.)
-11. Delete `~/aichatrooms-keys`. The backups and the secrets stay.
+11. Keep a copy of the key files (`updater.key` and `updater.key.pub`) on your computer, in a folder that only you can read (for example `~/aichatrooms-keys` with the mode 700 of step 3). Keep the password only in your password manager. The test files of step 10 (`restored.key`, `test.txt`, `test.txt.sig`) can go. The backups and the secrets stay.
+
+    The owner decided this on 31 December 2026. **It differs from the first design**, which deleted the folder, so that no copy of the key stayed on the computer. The key file is encrypted with its password. So the password is then the only protection of this copy: a program or a person that can read the folder and gets the password can sign an update (section 11, T4). Never keep the password in a file on this computer.
 
 **The certificate of D10 (S6, only with D10)**
 
-1. `mkdir -m 700 ~/aichatrooms-keys` and, in it:
+1. `mkdir -m 700 ~/aichatrooms-keys` (when the folder does not exist yet: S3, step 11, can keep it) and, in it:
 
    ```sh
    openssl req -x509 -newkey rsa:3072 -nodes -keyout cert.key -out cert.pem -days 7300 \
@@ -1167,7 +1171,7 @@ Do this in your own terminal, with AI Chatrooms and each other tool that runs ag
    The second command asks for a new password: make it in your password manager.
 2. Back up `cert.p12` as in step 4 above, apart from its password.
 3. `base64 -i cert.p12 | gh secret set MACOS_CERT_P12 --env release-signing --repo adam-hanna/ai-chatrooms`, then `gh secret set MACOS_CERT_PASSWORD --env release-signing --repo adam-hanna/ai-chatrooms`.
-4. Send `cert.pem` (public) to the agent of U10. Delete `~/aichatrooms-keys`.
+4. Send `cert.pem` (public) to the agent of U10. Delete `cert.key` and `cert.p12` from `~/aichatrooms-keys`. Do not delete the folder when it holds the copy of the update key of S3, step 11.
 
 **At each release:** raise the version with a PR, push the tag `v<version>` on the merged commit, and start the run with `gh workflow run release.yml --ref v<version> -f draft_release=true` (section 10.1). When the run waits at `sign`, compare the workflow files (section 10.2), then open the run and click **Review deployments**, **Approve**.
 
@@ -1227,7 +1231,7 @@ These are drafts. They are not on GitHub. Common rules for each issue:
 | 3 | U5 the state machine and the install | L | U2, U3, U4 | High |
 | 3 | U6 the release workflow and the scripts | M | U1 | High: the key |
 | 3 | U7 the UI | M | U1 | |
-| 4 | S3 owner step: the key (section 13), then the key commit of U6 | - | U6 | - |
+| 4 | S3 owner step: the key (section 13), then the key commit of U6 (both done, 31 December 2026; the key commit is PR #661) | - | U6 | - |
 | 4 | U8 the update smoke test | M | U5, U6 | |
 | 4 | U10 the fixed macOS certificate (only with D10) | M | U6, S5 | High: a second key |
 | 4 | S6 owner step: the certificate (section 13) | - | U10 | - |
@@ -1309,7 +1313,7 @@ These are drafts. They are not on GitHub. Common rules for each issue:
 - **Owns.** `.github/workflows/release.yml`, `scripts/write-latest-json.mjs`, `scripts/verify-update-files.mjs` and their tests, `docs/releases/**`, `tauri.conf.json` (`plugins.updater` only).
 - **Acceptance.** **Before the merge, one run on the branch signs the three update files with a throwaway key made in the job, with no environment, and runs `write-latest-json` and `verify` on them.** This run uses the steps of `sign` with the throwaway key in place of the secrets. A run from the branch with `draft_release` off passes, and no signature is made. The verify script refuses: a changed file, another key, no version, a wrong version, a fourth platform key, a URL of another repository, a changed `pubkey`. No step but one names a secret of the key, no `run:` script of `sign` has `${{ needs.`, and each action of `sign` is pinned by its commit hash.
 - **Wave 3, size M, high risk. Live: no.**
-- **Built (U6), but the key commit.** The jobs `version` (outputs `version` and `sign`), `sign`, `sign_proof`, `verify`, and the conditions of `attest` and `release`; the macOS update file in the job `macos`; the pre-release rule and the update line of the draft text; the two scripts with their tests in `scripts/`; the notes `docs/releases/0.2.0.md`, with only the changes that are merged (the PR that completes the updater UI, or the release PR, adds the updater to them). The details are in sections 10.1, 10.2 and 10.5 ("As built (U6)"). The tests of `scripts/` run in Vitest: `vite.config.ts` includes `scripts/**/*.test.mjs` (one line outside "Owns"). **Left for after S3:** the commit with `plugins.updater` and the public key of the owner in `tauri.conf.json`, and the configuration test of 12.1 on it. The acceptance run on the branch (`signing_proof`) needs a person to start it.
+- **Built (U6).** The jobs `version` (outputs `version` and `sign`), `sign`, `sign_proof`, `verify`, and the conditions of `attest` and `release`; the macOS update file in the job `macos`; the pre-release rule and the update line of the draft text; the two scripts with their tests in `scripts/`; the notes `docs/releases/0.2.0.md`, with only the changes that are merged (the PR that completes the updater UI, or the release PR, adds the updater to them). The details are in sections 10.1, 10.2 and 10.5 ("As built (U6)"). The tests of `scripts/` run in Vitest: `vite.config.ts` includes `scripts/**/*.test.mjs` (one line outside "Owns"). **The key commit (PR #661, 31 December 2026, after owner step S3):** `plugins.updater` of section 3 in `tauri.conf.json`, with the public key of the owner (key ID `72290AAE2A1FB032`), the same text as the repository variable `UPDATER_PUBKEY`. `verify-update-files.mjs --check-config --version 0.2.0` now prints `configured` with that variable, so a run from a tag `v0.2.0` (or `v0.2.0-rc.N`) with `draft_release` on gets the output `sign` true. The configuration test of 12.1 (`update::tests::the_updater_configuration_keeps_the_rules_of_section_3`) now runs on this block. A release build now registers the plugin and checks the endpoint of section 3. A debug build with no `AICHATROOMS_UPDATE_ENDPOINT` registers the plugin too, but its source has no endpoint (section 3), so it still shows "Updates are not set up in this build." and sends no request. The proof run (`signing_proof`) does not read this key: `sign_proof` signs with its throwaway key, and `verify` checks with the throwaway public key (section 10.2). The acceptance run on the branch (`signing_proof`) needs a person to start it.
 
 ### U7 The UI
 
