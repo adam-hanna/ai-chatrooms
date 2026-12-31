@@ -14,7 +14,10 @@
 //
 // `decoder-test` runs the JVM unit test of the decoder of the scan plugin
 // (mobile/plugins/scan/android/src/test/) and fails unless its report shows
-// each test, with no failure and no skipped test.
+// each test, with no failure and no skipped test. The Android Gradle plugin 9
+// makes the unit test task only for the debug build type of a library
+// (run 52976142366 found no `testReleaseUnitTest`); the decoder is the same
+// code in both build types.
 //
 // The verdicts are plain functions, so that scripts/scan-checks.test.mjs
 // runs them on recorded text.
@@ -168,10 +171,10 @@ export function main(argv) {
     finish("libraries", problems);
     return;
   }
-  gradle(project, [`${PLUGIN_PROJECT}:testReleaseUnitTest`], false);
+  gradle(project, [`${PLUGIN_PROJECT}:testDebugUnitTest`], false);
   const reports = resolve(
     project,
-    "../../../plugins/scan/android/build/test-results/testReleaseUnitTest",
+    "../../../plugins/scan/android/build/test-results/testDebugUnitTest",
   );
   const texts = existsSync(reports)
     ? readdirSync(reports)
