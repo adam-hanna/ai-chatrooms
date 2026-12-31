@@ -22,6 +22,7 @@ use aichatrooms_phone::phone::{
     PROMPT_FAILED, Parts, Phone, PhoneError, SENT_WHILE_LOCKED, STARTED_AGAIN,
 };
 use aichatrooms_phone::plog::LogBuffer;
+use aichatrooms_phone::scan::{Failed, LIMITS, ScanState, Scanner};
 use aichatrooms_phone::settings::{self, Patch};
 use aichatrooms_phone::standin::{self, Answer, StandIn};
 use aichatrooms_phone::ui::{self, RecordingUi};
@@ -286,10 +287,14 @@ async fn while_locked_no_command_leaves_the_phone() {
 }
 
 /// Phone issue 4.1: the UI shows the button of the camera only when the
-/// view says that this build can scan (only Android), also while locked.
+/// view says that this build can scan (Android and iOS, issue #613), also
+/// while locked.
 #[tokio::test]
 async fn the_view_gives_the_camera_and_the_short_key_of_this_phone() {
-    assert_eq!(CAN_SCAN, cfg!(target_os = "android"));
+    assert_eq!(
+        CAN_SCAN,
+        cfg!(any(target_os = "android", target_os = "ios"))
+    );
     for lock_on in [false, true] {
         let rig = rig(Plan {
             lock_on,
@@ -2018,6 +2023,355 @@ async fn a_late_return_after_a_newer_going_away_changes_nothing() {
     assert_eq!(rig.ui.events().last().unwrap().1, json!({ "cover": false }));
 }
 
+/// A rig with the app lock on, unlocked, and its clock.
+async fn camera_rig() -> (Rig, Arc<ManualClock>) {
+    let clock = ManualClock::new(1_800_000_000_000);
+    let rig = rig(Plan {
+        lock_on: true,
+        answers: vec![Proof::Given],
+        clock: clock.clone(),
+        ..Plan::default()
+    })
+    .await;
+    assert!(rig.phone.unlock().await);
+    rig.ui.clear();
+    (rig, clock)
+}
+
+/// Verify round 3 of PR #643, P0: the answer to the camera question
+/// applies the return rule of the lock. A long time away locks at the
+/// answer, and the return event after it keeps the lock.
+#[tokio::test]
+async fn the_answer_after_a_long_time_away_locks_before_the_return() {
+    let (rig, clock) = camera_rig().await;
+    let mark = rig.phone.coming_back();
+    rig.phone.going_away();
+    clock.advance(Duration::from_secs(60 * 60));
+    assert!(rig.phone.sheet_answered(mark));
+    assert!(rig.phone.is_locked(), "an hour away locks at the answer");
+    assert_eq!(
+        rig.ui.names()[1..],
+        [ui::PHONE_LOCKED.to_owned(), ui::PHONE_COVER.to_owned()],
+        "the lock screen is there before the cover goes"
+    );
+    let back = rig.phone.coming_back();
+    rig.phone.resumed_from(back).await;
+    assert!(rig.phone.is_locked(), "the return keeps the lock");
+}
+
+/// The return event first, then the answer: the return locks, and the
+/// answer changes nothing.
+#[tokio::test]
+async fn the_answer_after_the_return_keeps_the_lock() {
+    let (rig, clock) = camera_rig().await;
+    let mark = rig.phone.coming_back();
+    rig.phone.going_away();
+    clock.advance(Duration::from_secs(60 * 60));
+    let back = rig.phone.coming_back();
+    rig.phone.resumed_from(back).await;
+    assert!(rig.phone.is_locked());
+    rig.phone.sheet_answered(mark);
+    assert!(rig.phone.is_locked(), "the answer does not unlock");
+}
+
+/// A normal camera question takes seconds: no lock, and the cover goes with
+/// no return event. A later trip to the background counts from its own
+/// "going away": a long one locks.
+#[tokio::test]
+async fn a_short_question_takes_the_cover_off_and_a_later_trip_still_locks() {
+    let (rig, clock) = camera_rig().await;
+    let mark = rig.phone.coming_back();
+    assert!(!rig.phone.sheet_answered(mark), "no question came");
+    rig.phone.going_away();
+    clock.advance(Duration::from_secs(5));
+    assert!(rig.phone.sheet_answered(mark));
+    assert!(!rig.phone.is_locked(), "five seconds do not lock");
+    assert_eq!(
+        rig.ui.events().last().unwrap(),
+        &(ui::PHONE_COVER.to_owned(), json!({ "cover": false })),
+        "the cover goes with no return event"
+    );
+    rig.phone.suspended().await;
+    clock.advance(Duration::from_secs(6 * 60));
+    rig.phone.resumed().await;
+    assert!(rig.phone.is_locked(), "six minutes away lock");
+}
+
+/// The time away counts from the "going away" of the question, also when
+/// no other event came before the answer. A second "going away" during the
+/// question makes the answer change nothing, and the time away stays for
+/// the return.
+#[tokio::test]
+async fn the_time_away_counts_from_the_question() {
+    let (rig, clock) = camera_rig().await;
+    let mark = rig.phone.coming_back();
+    rig.phone.going_away();
+    clock.advance(Duration::from_secs(2 * 60));
+    clock.advance(Duration::from_secs(4 * 60));
+    assert!(rig.phone.sheet_answered(mark));
+    assert!(rig.phone.is_locked(), "six minutes since the question lock");
+
+    let (rig, clock) = camera_rig().await;
+    let mark = rig.phone.coming_back();
+    rig.phone.going_away();
+    rig.phone.going_away();
+    clock.advance(Duration::from_secs(10 * 60));
+    assert!(!rig.phone.sheet_answered(mark));
+    assert!(!rig.phone.is_locked(), "the answer decides nothing here");
+    rig.phone.resumed().await;
+    assert!(rig.phone.is_locked(), "the return locks");
+}
+
+/// What the test camera does in a step of the scan.
+#[derive(Clone, Copy)]
+enum Step {
+    Nothing,
+    /// A "going away", then this time on the clock.
+    GoAway(Duration),
+    /// Two "going away" events, then this time on the clock.
+    GoAwayTwice(Duration),
+    /// The app locks.
+    Lock,
+}
+
+/// The permission of the test camera: the state before the request, the
+/// answer of the request and the state after it (`None`: an error).
+#[derive(Clone, Copy)]
+struct Access {
+    before: &'static str,
+    answer: Option<&'static str>,
+    after: Option<&'static str>,
+}
+
+/// Given before: no request, no question.
+const DECIDED: Access = Access {
+    before: "granted",
+    answer: None,
+    after: None,
+};
+const ASKED_YES: Access = Access {
+    before: "prompt",
+    answer: Some("granted"),
+    after: Some("granted"),
+};
+const ASKED_NO: Access = Access {
+    before: "prompt",
+    answer: Some("denied"),
+    after: Some("denied"),
+};
+/// A request whose answer changes nothing (iOS gives "prompt" also for a
+/// camera that the phone does not allow to change): no question.
+const NOT_CHANGED: Access = Access {
+    before: "prompt",
+    answer: Some("denied"),
+    after: Some("prompt"),
+};
+
+/// A camera for [`Phone::scan_code`]: its permission step and its scan run
+/// a [`Step`], then answer at once.
+struct TestCamera {
+    phone: Arc<Phone>,
+    clock: Arc<ManualClock>,
+    access: Access,
+    in_permission: Step,
+    in_scan: Step,
+    checks: std::sync::atomic::AtomicUsize,
+    scans: std::sync::atomic::AtomicUsize,
+}
+
+impl TestCamera {
+    fn new(rig: &Rig, clock: &Arc<ManualClock>, access: Access) -> Self {
+        Self {
+            phone: rig.phone.clone(),
+            clock: clock.clone(),
+            access,
+            in_permission: Step::Nothing,
+            in_scan: Step::Nothing,
+            checks: std::sync::atomic::AtomicUsize::new(0),
+            scans: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    async fn run(&self, step: Step) {
+        match step {
+            Step::Nothing => {}
+            Step::GoAway(time) => {
+                self.phone.going_away();
+                self.clock.advance(time);
+            }
+            Step::GoAwayTwice(time) => {
+                self.phone.going_away();
+                self.phone.going_away();
+                self.clock.advance(time);
+            }
+            Step::Lock => self.phone.lock_now().await,
+        }
+    }
+
+    fn checks(&self) -> usize {
+        self.checks.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn scans(&self) -> usize {
+        self.scans.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Scanner for TestCamera {
+    /// The step of the permission runs at the first read, before any
+    /// answer.
+    fn check(&self) -> BoxFuture<'_, Result<String, Failed>> {
+        let first = self
+            .checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            == 0;
+        Box::pin(async move {
+            if first {
+                self.run(self.in_permission).await;
+                return Ok(self.access.before.to_owned());
+            }
+            self.access.after.map(str::to_owned).ok_or(Failed)
+        })
+    }
+
+    fn request(&self) -> BoxFuture<'_, Result<String, Failed>> {
+        Box::pin(async move { self.access.answer.map(str::to_owned).ok_or(Failed) })
+    }
+
+    fn scan(&self) -> BoxFuture<'_, Result<String, Failed>> {
+        self.scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            self.run(self.in_scan).await;
+            Ok("aichatrooms-pair:test".to_owned())
+        })
+    }
+
+    fn cancel(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
+/// Verify rounds 4 and 5 of PR #643: with no camera question (a decided
+/// permission, or a request that changes nothing), a "going away" in the
+/// permission step is a real one. The answer then changes nothing: the
+/// cover stays, no camera starts, and a return an hour later locks.
+#[tokio::test]
+async fn an_answer_with_no_question_keeps_the_time_away() {
+    for access in [DECIDED, NOT_CHANGED] {
+        let (rig, clock) = camera_rig().await;
+        let state = ScanState::default();
+        let mut camera = TestCamera::new(&rig, &clock, access);
+        camera.in_permission = Step::GoAway(Duration::ZERO);
+        let ended = rig
+            .phone
+            .scan_code(&state, &camera, LIMITS)
+            .await
+            .unwrap_err();
+        assert_ne!(ended.message, LOCKED);
+        assert_eq!(camera.scans(), 0, "no camera while the app is away");
+        assert_eq!(
+            rig.ui.events().last().unwrap(),
+            &(ui::PHONE_COVER.to_owned(), json!({ "cover": true })),
+            "the cover stays"
+        );
+        clock.advance(Duration::from_secs(60 * 60));
+        rig.phone.resumed().await;
+        assert!(rig.phone.is_locked(), "an hour away locks at the return");
+    }
+}
+
+/// Verify round 5: the camera question with a second "going away" in it:
+/// the answer changes nothing, the cover stays and no camera starts. The
+/// app locked before a scan: no camera question over the lock screen.
+#[tokio::test]
+async fn the_answer_needs_the_question_alone_and_an_unlocked_app() {
+    let (rig, clock) = camera_rig().await;
+    let state = ScanState::default();
+    let mut camera = TestCamera::new(&rig, &clock, ASKED_YES);
+    camera.in_permission = Step::GoAwayTwice(Duration::from_secs(60));
+    rig.phone
+        .scan_code(&state, &camera, LIMITS)
+        .await
+        .unwrap_err();
+    assert_eq!(camera.scans(), 0);
+    assert_eq!(
+        rig.ui.events().last().unwrap(),
+        &(ui::PHONE_COVER.to_owned(), json!({ "cover": true })),
+        "the cover stays"
+    );
+
+    let (rig, clock) = camera_rig().await;
+    rig.phone.lock_now().await;
+    let camera = TestCamera::new(&rig, &clock, ASKED_YES);
+    let ended = rig
+        .phone
+        .scan_code(&state, &camera, LIMITS)
+        .await
+        .unwrap_err();
+    assert_eq!(ended.message, LOCKED);
+    assert_eq!(camera.checks(), 0, "no camera question while locked");
+}
+
+/// The camera starts only when the app is unlocked and in front after the
+/// permission step: with no question and no "going away"; after a short
+/// question (the cover goes). After a long question the app locks and no
+/// camera starts, also for "Don't allow".
+#[tokio::test]
+async fn the_camera_starts_only_when_the_app_is_unlocked_and_in_front() {
+    let (rig, clock) = camera_rig().await;
+    let state = ScanState::default();
+    let camera = TestCamera::new(&rig, &clock, DECIDED);
+    let code = rig.phone.scan_code(&state, &camera, LIMITS).await.unwrap();
+    assert_eq!(
+        (code.as_str(), camera.scans()),
+        ("aichatrooms-pair:test", 1)
+    );
+
+    let mut camera = TestCamera::new(&rig, &clock, ASKED_YES);
+    camera.in_permission = Step::GoAway(Duration::from_secs(5));
+    rig.phone.scan_code(&state, &camera, LIMITS).await.unwrap();
+    assert_eq!(
+        camera.scans(),
+        1,
+        "the camera starts after a short question"
+    );
+    assert_eq!(
+        rig.ui.events().last().unwrap(),
+        &(ui::PHONE_COVER.to_owned(), json!({ "cover": false }))
+    );
+
+    for access in [ASKED_YES, ASKED_NO] {
+        let (rig, clock) = camera_rig().await;
+        let mut camera = TestCamera::new(&rig, &clock, access);
+        camera.in_permission = Step::GoAway(Duration::from_secs(60 * 60));
+        let ended = rig
+            .phone
+            .scan_code(&state, &camera, LIMITS)
+            .await
+            .unwrap_err();
+        assert_eq!(ended.message, LOCKED);
+        assert!(rig.phone.is_locked(), "an hour in the question locks");
+        assert_eq!(camera.scans(), 0);
+    }
+}
+
+/// Verify round 4, P3-1: the app locks while the camera runs, and a code
+/// comes before the scan ends: the code does not go to the webview.
+#[tokio::test]
+async fn a_code_after_a_lock_does_not_reach_the_webview() {
+    let (rig, clock) = camera_rig().await;
+    let state = ScanState::default();
+    let mut camera = TestCamera::new(&rig, &clock, DECIDED);
+    camera.in_scan = Step::Lock;
+    let ended = rig
+        .phone
+        .scan_code(&state, &camera, LIMITS)
+        .await
+        .unwrap_err();
+    assert_eq!(ended.message, LOCKED);
+    assert_eq!(camera.scans(), 1);
+}
+
 /// A network whose pairing waits until the test lets it go.
 struct SlowPairing {
     inner: Arc<dyn Network>,
@@ -3006,6 +3360,63 @@ async fn back_during_the_wait_for_the_computer_saves_nothing() {
             .is_empty()
     );
     assert!(!dir.path().join("pairing").exists(), "the folder goes");
+}
+
+/// P3 of review round 5 of PR #609: a "Back" right at the start of
+/// `pair_finish` stops the pairing. The phone holds its state from the take
+/// of the pairing until the stop handle is stored, so "Back" finds one of
+/// them. Else "Back" finds neither, the pairing waits for the computer, and
+/// its computer goes into the list. Each try starts "Back" at a slightly
+/// other time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn back_at_the_start_of_the_finish_always_stops_the_pairing() {
+    const TRIES: u32 = 500;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(settings::FILE), r#"{"lock":false}"#).unwrap();
+    let computer = StandIn::new(COMPUTER, "Desk", env!("CARGO_PKG_VERSION"));
+    let _hold = computer.hold_pairing();
+    let phone = start_with(
+        dir.path(),
+        Arc::new(MemoryStore::new()),
+        Arc::new(ScriptedDevice::new(DeviceLock::Set, [])),
+        Arc::new(RecordingUi::default()),
+        &computer,
+    )
+    .await;
+    let runtime = tokio::runtime::Handle::current();
+    for attempt in 0..TRIES {
+        phone.pair_begin(&computer.pairing_text()).await.unwrap();
+        // Both start together on two threads of their own; "Back" then
+        // waits a little more at each try.
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let (caller, go, handle) = (phone.clone(), start.clone(), runtime.clone());
+        let finish = tokio::task::spawn_blocking(move || {
+            go.wait();
+            handle.block_on(caller.pair_finish())
+        });
+        let (back, go, handle) = (phone.clone(), start.clone(), runtime.clone());
+        let cancel = std::thread::spawn(move || {
+            go.wait();
+            for _ in 0..(attempt % 100) * 50 {
+                std::hint::spin_loop();
+            }
+            handle.block_on(back.pair_cancel());
+        });
+        tokio::task::spawn_blocking(move || cancel.join().unwrap())
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(2), finish)
+            .await
+            .unwrap_or_else(|_| panic!("try {attempt}: Back did not stop the pairing"))
+            .unwrap();
+        // "Back" took the pairing before the finish, or stopped the finish.
+        let error = result.unwrap_err();
+        assert!(
+            error.kind == PAIRING_STOPPED || error.message == "No pairing is open.",
+            "try {attempt}: {error:?}"
+        );
+    }
+    assert!(phone.view().await.computers.is_empty(), "the list stays");
 }
 
 /// P3-2 of review round 4: a notification of the computer of before that

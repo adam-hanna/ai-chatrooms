@@ -375,6 +375,8 @@ export function PhoneShell(props: PhoneShellProps): JSX.Element {
       );
       return false;
     }
+    // `phone_pair_cancel` also ends a scan of the code that runs (#613).
+    if (now.step === "scanning") void api.pairCancel().catch(() => undefined);
     setStep(null);
     return true;
   }
