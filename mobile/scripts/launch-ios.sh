@@ -177,8 +177,20 @@ if ! grep -qF -- "$room" "$out/ocr.txt"; then
 fi
 echo "launch-ios: the screen shows \"$room\""
 
+# The end of the probe: from its file in the temporary folder of the app
+# (`camera::PROBE_FILE`), else from the system log. The system log can cut a
+# line of the app, when several lines come in one read of the stdout pipe of
+# Tauri; the file has the whole line.
+probe_end="phone: scan probe: unavailable: No code was read. Type the code that the computer shows."
+probe_file=""
+if data=$(xcrun simctl get_app_container "$device" "$bundle" data 2> /dev/null); then
+  probe_file=$(find "$data" -name aichatrooms-scan-probe.txt -type f 2> /dev/null | head -n 1)
+fi
 read_log
-if ! grep -qF "phone: scan probe: unavailable: No code was read. Type the code that the computer shows." "$log"; then
+if [ -n "$probe_file" ] && grep -qxF -- "$probe_end" "$probe_file"; then
+  cp "$probe_file" "$out/scan-probe.txt"
+  echo "launch-ios: the file of the app has the end of the scan probe"
+elif ! grep -qF -- "$probe_end" "$log"; then
   echo "launch-ios: the log has no end of the scan probe with the way to the typed code. The lines of the probe:" >&2
   grep -F "phone: scan probe" "$log" >&2 || true
   diagnose

@@ -182,6 +182,11 @@ pub fn leave(app: &AppHandle) {
 #[cfg(all(feature = "mock-computer", debug_assertions))]
 pub const PROBE_VARIABLE: &str = "AICHATROOMS_SCAN_PROBE";
 
+/// The file of the end of the scan probe, in the temporary folder of the
+/// app ([`probe`]).
+#[cfg(all(feature = "mock-computer", debug_assertions))]
+pub const PROBE_FILE: &str = "aichatrooms-scan-probe.txt";
+
 /// The app for the scan probe: it logs the answer. The probe logs no code,
 /// so it needs no check of the lock.
 #[cfg(all(feature = "mock-computer", debug_assertions))]
@@ -203,7 +208,10 @@ impl crate::scan::ScanHost for Probe {
 /// runs one scan at its start and logs the kind and the sentence of the
 /// answer, never the text of a code. The simulator has no camera, so the
 /// answer is "no code": the way to the typed code, with no crash. A tap on
-/// "Scan the code" runs the same [`scan`].
+/// "Scan the code" runs the same [`scan`]. The line of the end also goes
+/// into [`PROBE_FILE`] in the temporary folder: the system log of iOS can
+/// cut a line of the app, when several lines come in one read of the pipe
+/// of Tauri.
 #[cfg(all(feature = "mock-computer", debug_assertions))]
 pub async fn probe(app: &AppHandle) {
     if std::env::var_os(PROBE_VARIABLE).is_none_or(|value| value != "1") {
@@ -214,8 +222,13 @@ pub async fn probe(app: &AppHandle) {
         tracing::info!("phone: scan probe: the camera is not ready");
         return;
     };
-    match camera.state.scan(&camera.plugin, LIMITS, &Probe).await {
-        Ok(_) => tracing::info!("phone: scan probe: a code was read"),
-        Err(error) => tracing::info!("phone: scan probe: {}: {}", error.kind, error.message),
+    let line = match camera.state.scan(&camera.plugin, LIMITS, &Probe).await {
+        Ok(_) => "phone: scan probe: a code was read".to_owned(),
+        Err(error) => format!("phone: scan probe: {}: {}", error.kind, error.message),
+    };
+    tracing::info!("{line}");
+    let file = std::env::temp_dir().join(PROBE_FILE);
+    if let Err(error) = std::fs::write(&file, format!("{line}\n")) {
+        tracing::info!("phone: scan probe: the file of the end was not written: {error}");
     }
 }
