@@ -141,7 +141,8 @@ async fn lost_by(step: Step, how: Break) {
             assert_eq!(
                 raw.link.closed_code(remote_rig::WAIT).await,
                 Some(u64::from(wire::CloseCode::Replaced.code())),
-                "the old session closes as on a replace"
+                "the old session closes as on a replace; close reason: {:?}",
+                raw.link.connection.close_reason()
             );
             assert!(held[0].is_taken_over());
             assert!(guard("the lost call", open).await.unwrap().is_err());
