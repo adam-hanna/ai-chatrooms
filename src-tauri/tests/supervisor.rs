@@ -3708,8 +3708,16 @@ async fn a_long_open_part_comes_with_its_end_and_the_count_of_the_cut() {
     let seq = h.post(&room.id, "a", "x").await;
     h.wait_sleep(|left| left == JOIN).await;
     h.clock.advance(JOIN);
-    h.eventually("the text", async || !h.sink.activity(a).is_empty())
-        .await;
+    // #623: wait for the text itself, not for any activity. The turn start
+    // is an activity too, and a call before the text goes out finds all of
+    // the part in the text that waits, so it gives no `whole` activity.
+    h.eventually("the text", async || {
+        h.sink
+            .activity(a)
+            .iter()
+            .any(|event| event.kind == ActivityKind::Text)
+    })
+    .await;
     h.supervisor.send_open_part(a.clone()).await.unwrap();
     h.eventually("the whole part", async || {
         h.sink.activity(a).iter().any(|event| event.whole)
