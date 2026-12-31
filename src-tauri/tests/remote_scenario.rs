@@ -27,9 +27,9 @@ mod remote_rig;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -82,6 +82,10 @@ const FIRST: &str = "Run the tests, then ask b for a review.";
 const REVIEW: &str = "b, please review the change.";
 const SECOND: &str = "A second note from the phone.";
 const THIRD: &str = "A third note from the phone.";
+const REVIEWED: &str = "The change looks right.";
+/// The longest wait for a lost connection: the idle limit of QUIC
+/// (`wire::IDLE_END`, 20 s) and a margin for a busy machine.
+const LOST: Duration = Duration::from_secs(45);
 
 // ---------------------------------------------------------------------------
 // The hook of the bridge
@@ -165,6 +169,87 @@ impl Gate {
 }
 
 // ---------------------------------------------------------------------------
+// The cut
+// ---------------------------------------------------------------------------
+
+/// A UDP relay of the test between one phone and the computer, on
+/// 127.0.0.1. While it is cut, it drops each packet in both directions: the
+/// connection is lost with no close, as on a network that goes away.
+struct Cut {
+    addr: SocketAddr,
+    open: Arc<AtomicBool>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Cut {
+    async fn start(computer: SocketAddr) -> Self {
+        let bind = || tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0));
+        let front = Arc::new(bind().await.unwrap());
+        let back = Arc::new(bind().await.unwrap());
+        let addr = front.local_addr().unwrap();
+        let open = Arc::new(AtomicBool::new(true));
+        let phone: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+        // A receive error goes on to the next datagram: on Windows a UDP
+        // socket reports an ICMP "port unreachable" of an earlier send as
+        // an error of the next receive (while the computer restarts).
+        let up = {
+            let (front, back, open, phone) =
+                (front.clone(), back.clone(), open.clone(), phone.clone());
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                loop {
+                    let Ok((len, from)) = front.recv_from(&mut buf).await else {
+                        tokio::task::yield_now().await;
+                        continue;
+                    };
+                    *phone.lock().unwrap() = Some(from);
+                    if open.load(Ordering::SeqCst) {
+                        let _ = back.send_to(&buf[..len], computer).await;
+                    }
+                }
+            })
+        };
+        let down = {
+            let open = open.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                loop {
+                    let Ok((len, _)) = back.recv_from(&mut buf).await else {
+                        tokio::task::yield_now().await;
+                        continue;
+                    };
+                    let to = *phone.lock().unwrap();
+                    if let Some(to) = to.filter(|_| open.load(Ordering::SeqCst)) {
+                        let _ = front.send_to(&buf[..len], to).await;
+                    }
+                }
+            })
+        };
+        Self {
+            addr,
+            open,
+            tasks: vec![up, down],
+        }
+    }
+
+    fn cut(&self) {
+        self.open.store(false, Ordering::SeqCst);
+    }
+
+    fn mend(&self) {
+        self.open.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Cut {
+    fn drop(&mut self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The computer
 // ---------------------------------------------------------------------------
 
@@ -173,12 +258,8 @@ impl Gate {
 /// so `list_folders` reads no folder of the user.
 ///
 /// Each connection comes from 127.0.0.1 with no relay, so the filter of the
-/// endpoint counts it as a try of a stranger: at most
-/// `endpoint::SOURCE_TRIES` (5) in a minute from one address, for each life
-/// of the endpoint (design 8.5). A sixth try gets no answer. Each life of
-/// the endpoint in the scenario thus has at most 4 connections: the
-/// pairings and the first sessions; Turn on and the restart start a new
-/// life.
+/// endpoint counts it as a try of a stranger until the key check; the key
+/// check of a paired phone gives the try back (design 8.5, issue #628).
 struct Scene {
     _dir: tempfile::TempDir,
     data: PathBuf,
@@ -325,13 +406,19 @@ impl Scene {
     /// The phone app pairs with this computer: the QR text of the window,
     /// the real client, and "Allow" at the computer.
     async fn pair(&self, name: &str) -> PhoneApp {
+        self.pair_at(name, self.addr()).await
+    }
+
+    /// Pairs a phone that knows the computer at `computer`: the computer
+    /// itself, or a [`Cut`] in front of it.
+    async fn pair_at(&self, name: &str, computer: SocketAddr) -> PhoneApp {
         let store = MemoryStore::new();
         let (key, _) = identity::load_or_make_device_key(&store).unwrap();
         let public = *SecretKey::from_bytes(key.secret_bytes())
             .public()
             .as_bytes();
         let net = Arc::new(
-            IrohNetwork::bind(&key, EndpointPlan::loopback(self.addr()), Arc::new(|| true))
+            IrohNetwork::bind(&key, EndpointPlan::loopback(computer), Arc::new(|| true))
                 .await
                 .unwrap(),
         );
@@ -382,7 +469,7 @@ impl Scene {
         phone
     }
 
-    /// A room is in the list of the phones of the computer.
+    /// A phone is in the list of the phones of the computer.
     fn has_phone(&self, name: &str) -> bool {
         self.service
             .view()
@@ -545,8 +632,17 @@ impl PhoneApp {
 
     /// Waits until the state of the link passes `check`.
     async fn until_state(&self, what: &str, check: impl Fn(&LinkState) -> bool) -> LinkState {
+        self.until_state_within(WAIT, what, check).await
+    }
+
+    async fn until_state_within(
+        &self,
+        limit: Duration,
+        what: &str,
+        check: impl Fn(&LinkState) -> bool,
+    ) -> LinkState {
         let mut state = self.link.state();
-        guard(what, async {
+        tokio::time::timeout(limit, async {
             loop {
                 let now = state.borrow_and_update().clone();
                 if check(&now) {
@@ -556,6 +652,19 @@ impl PhoneApp {
             }
         })
         .await
+        .unwrap_or_else(|_| panic!("the step did not come in {limit:?}: {what}"))
+    }
+
+    /// A poke, and the end of the try that it starts: the state after it.
+    /// The watch is taken before the poke, so the old state does not count
+    /// (review of PR #621, P1-1).
+    async fn try_after_poke(&self, what: &str) -> LinkState {
+        let mut watch = self.link.state();
+        let _ = watch.borrow_and_update();
+        self.link.poke();
+        guard("the new try starts", watch.changed()).await.unwrap();
+        self.until_state(what, |state| !matches!(state, LinkState::Connecting))
+            .await
     }
 
     /// A call of the phone app, as the UI makes it.
@@ -719,7 +828,14 @@ fn scripts(fake: &FakeControl) {
     fake.script_for_text(
         PROMPT_B,
         FakeScript {
-            turns: vec![FakeTurn::new(vec![FakeStep::Text("reviewed".into())])],
+            turns: vec![FakeTurn::new(vec![
+                FakeStep::Send {
+                    to: vec!["human".to_owned()],
+                    body: REVIEWED.to_owned(),
+                    kind: None,
+                },
+                FakeStep::Text("reviewed".into()),
+            ])],
             ..FakeScript::default()
         },
     );
@@ -810,7 +926,10 @@ async fn remote_scenario_the_whole_path_of_a_phone() {
 
     // Step 1: the phone app pairs with the real client (design 8.1). Its
     // first connection confirms the entry at the computer.
-    let mut a = scene.pair("Pixel").await;
+    // The first phone reaches the computer through a cut that the test can
+    // open and close (step 7).
+    let cut = Cut::start(scene.addr()).await;
+    let mut a = scene.pair_at("Pixel", cut.addr).await;
     assert!(scene.has_phone("Pixel"));
 
     // Step 2: the New room wizard on the phone (design 15, #608): the reads
@@ -969,6 +1088,13 @@ async fn remote_scenario_the_whole_path_of_a_phone() {
         }
     })
     .await;
+    // b was idle before the decision, so its state alone proves nothing:
+    // its message to the human comes from the turn, then the turn ends.
+    loop {
+        if body_of(&a.event(MESSAGE_APPENDED).await) == REVIEWED {
+            break;
+        }
+    }
     wait_member(&a, &room, "b", MemberState::Idle).await;
 
     // Step 6: a second phone. The first one hears of it (design 9.7), and
@@ -986,17 +1112,55 @@ async fn remote_scenario_the_whole_path_of_a_phone() {
         defaults
     );
 
-    // Step 7: the connection breaks in a change, and the phone comes back
-    // (design 6.4). The break is a "Turn off" at the computer while the
-    // change holds after its body: "Turn off" takes effect at once and never
-    // waits (PR #595). A "Turn on" that a "Turn off" overtakes answers
-    // `conflict`. After "Turn off" the client is refused; after "Turn on" it
-    // connects again with the same pairing, and the open change gets its
-    // kept answer (the same boot: "Turn off" keeps the ledger).
+    // Step 7: the connection of the first phone is lost in a change, while
+    // remote access stays on (design 6.4). No packet passes the cut, so the
+    // connection ends at its idle limit with no close. The client tries
+    // again by itself, with no poke, and the same life of the endpoint
+    // serves the change again: it gets its kept answer from the ledger and
+    // runs once.
     scene.gate.arm(Step::AfterBody, "post_message");
     let second = a.spawn_call("post_message", post(&room, "a", SECOND));
     scene.gate.held().await;
+    let ran = scene.gate.bodies("post_message");
+    cut.cut();
+    a.until_state_within(LOST, "the client sees the lost connection", |state| {
+        matches!(state, LinkState::Retrying { .. })
+    })
+    .await;
+    // The body ends while the phone is away: its answer goes only into the
+    // ledger.
+    scene.gate.release();
+    cut.mend();
+    a.until_state_within(LOST, "the client comes back by itself", connected)
+        .await;
+    assert!(!a.welcome().await, "the same boot");
+    let answer = guard("the answer of the change", second).await.unwrap();
+    // The count of bodies is the check of "once": a second run of the same
+    // post would also get the refusal of a duplicate post of the hub
+    // (PRD 7.5), so the count of messages alone cannot show it.
+    assert_eq!(
+        scene.gate.bodies("post_message"),
+        ran,
+        "the change ran once"
+    );
+    answer.unwrap();
+    assert_eq!(count(&a, &room, SECOND).await, 1);
+
+    // Step 8: "Turn off" in the middle of a change takes effect at once and
+    // never waits (PR #595). A "Turn on" that a "Turn off" overtakes
+    // answers `conflict`. After "Turn off" the client is refused; after
+    // "Turn on" it connects again with the same pairing, and the open
+    // change gets its kept answer (the same boot: "Turn off" keeps the
+    // ledger). The `seq` of the events grows over each reconnect: `next`
+    // checks it on each push.
     let before = a.last_seq;
+    scene.gate.arm(Step::AfterBody, "mark_room_read");
+    let mark = a.spawn_call(
+        "mark_room_read",
+        json!({ "roomId": room.as_str(), "seq": 1 }),
+    );
+    scene.gate.held().await;
+    let marks = scene.gate.bodies("mark_room_read");
     tokio::time::timeout(AT_ONCE, scene.service.change(RemoteAccessChange::TurnOff))
         .await
         .expect("Turn off waited for the change")
@@ -1042,8 +1206,7 @@ async fn remote_scenario_the_whole_path_of_a_phone() {
         .unwrap_err();
     assert_eq!(error.kind, ai_chatrooms::error::ErrorKind::Conflict);
     assert_eq!(scene.service.state(), RemoteState::Off);
-    // The held change ends while remote access is off: its answer goes
-    // into the ledger, and no phone gets it.
+    // The held change ends while remote access is off.
     scene.gate.release();
     scene
         .service
@@ -1053,33 +1216,26 @@ async fn remote_scenario_the_whole_path_of_a_phone() {
     assert_eq!(scene.service.state(), RemoteState::On);
     a.link.poke();
     assert!(!a.welcome().await, "the same boot after Turn on");
-    guard("the answer of the change", second)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(count(&a, &room, SECOND).await, 1, "the change ran once");
-    assert_eq!(scene.gate.bodies("post_message"), 2, "FIRST and SECOND");
+    let answer = guard("the answer of mark_room_read", mark).await.unwrap();
+    assert_eq!(
+        scene.gate.bodies("mark_room_read"),
+        marks,
+        "the change ran once"
+    );
+    answer.unwrap();
     b.link.poke();
     assert!(!b.welcome().await);
-    // The lanes keep their order across the reconnect: the `seq` grows
-    // (`next` checks it), and the events come in the order of the window.
-    let window = ["w1", "w2", "w3"];
-    for body in window {
-        post_message_with(&scene.core, room.clone(), draft("a", body))
-            .await
-            .unwrap();
-    }
-    let mut seen = Vec::new();
-    while seen.len() < window.len() {
-        let body = body_of(&a.event(MESSAGE_APPENDED).await);
-        if window.contains(&body.as_str()) {
-            seen.push(body);
+    post_message_with(&scene.core, room.clone(), draft("a", "w1"))
+        .await
+        .unwrap();
+    loop {
+        if body_of(&a.event(MESSAGE_APPENDED).await) == "w1" {
+            break;
         }
     }
-    assert_eq!(seen, window);
     assert!(a.last_seq > before);
 
-    // Step 8: the computer refuses by itself what the client refuses
+    // Step 9: the computer refuses by itself what the client refuses
     // first: a raw connection of a third paired phone sends each command
     // that is not on the phone list (each one is refused by name, before
     // its arguments are read: design 5.1, 6.1 step 2), and the switch of
@@ -1122,12 +1278,13 @@ async fn remote_scenario_the_whole_path_of_a_phone() {
     probe.connection.close(0u32.into(), b"");
     probe_endpoint.close().await;
 
-    // Step 9: a restart of the app with a change whose answer is lost. The
+    // Step 10: a restart of the app with a change whose answer is lost. The
     // new boot ID ends the change: `OutcomeUnknown`, and no second run
     // (design 6.4).
     scene.gate.arm(Step::AfterBody, "post_message");
     let third = a.spawn_call("post_message", post(&room, "a", THIRD));
     scene.gate.held().await;
+    let ran = scene.gate.bodies("post_message");
     scene.restart().await;
     a.link.poke();
     assert!(a.welcome().await, "a new boot ID");
@@ -1135,11 +1292,14 @@ async fn remote_scenario_the_whole_path_of_a_phone() {
         guard("the end of the change", third).await.unwrap(),
         Err(CallError::OutcomeUnknown)
     );
-    assert_eq!(count(&a, &room, THIRD).await, 1, "no second run");
+    // The phone sent nothing again: no new body (the count of messages
+    // alone cannot show it, see step 7).
+    assert_eq!(scene.gate.bodies("post_message"), ran, "no second run");
+    assert_eq!(count(&a, &room, THIRD).await, 1);
     b.link.poke();
     assert!(b.welcome().await);
 
-    // Step 10: a removal of the second phone that passes its limit of 5 s
+    // Step 11: a removal of the second phone that passes its limit of 5 s
     // (a panel of the OS holds the lock) gives `removal_pending` at once
     // and its result later (design 6.3).
     let reset = scene.hold_the_lock().await;
@@ -1165,7 +1325,7 @@ async fn remote_scenario_the_whole_path_of_a_phone() {
     .await;
     assert!(!scene.has_phone("Tablet"));
 
-    // Step 11: the computer removes the first phone. It closes at once, and
+    // Step 12: the computer removes the first phone. It closes at once, and
     // a new try is refused.
     let hex = aichatrooms_remote::hex::encode(&a.public);
     guard("the revoke", scene.service.revoke_phone(&hex))
@@ -1180,16 +1340,16 @@ async fn remote_scenario_the_whole_path_of_a_phone() {
         )
     })
     .await;
-    a.link.poke();
-    let state = a
-        .until_state("the try of a removed phone fails", |state| {
-            matches!(
-                state,
-                LinkState::Retrying { .. } | LinkState::Stopped { .. }
-            )
-        })
-        .await;
-    assert!(!connected(&state), "{state:?}");
+    let state = a.try_after_poke("the try of a removed phone ends").await;
+    assert!(
+        matches!(
+            state,
+            LinkState::Stopped {
+                reason: Reason::NotPaired
+            }
+        ),
+        "{state:?}"
+    );
     assert!(!scene.has_phone("Pixel"));
 
     a.stop().await;
@@ -1230,6 +1390,39 @@ async fn remote_scenario_a_phone_on_a_slow_link() {
         .await
         .unwrap();
     let room = RoomId::from(snapshot["room"]["id"].as_str().unwrap());
+
+    // A backlog in the lanes of the slow phone (review of PR #621, P1-2).
+    // It reads nothing, so it sends no `Ack`: two messages of 4 KiB use the
+    // credit, and three small ones then wait in the lanes. When it reads,
+    // the five come in the order of the window.
+    let backlog = [
+        format!("big-1 {}", "y".repeat(4 * 1024)),
+        format!("big-2 {}", "y".repeat(4 * 1024)),
+        "small-1".to_owned(),
+        "small-2".to_owned(),
+        "small-3".to_owned(),
+    ];
+    for body in &backlog {
+        post_message_with(&scene.core, room.clone(), draft("a", body))
+            .await
+            .unwrap();
+    }
+    until("the small messages wait in the lanes", || {
+        scene
+            .service
+            .lane_stats(&slow.public)
+            .iter()
+            .any(|stats| stats.queued > 0)
+    })
+    .await;
+    let mut seen = Vec::new();
+    while seen.len() < backlog.len() {
+        let body = body_of(&slow.event(MESSAGE_APPENDED).await);
+        if backlog.contains(&body) {
+            seen.push(body);
+        }
+    }
+    assert!(seen == backlog, "the order of the backlog");
 
     // The slow phone stops to read. The messages of the room pass the byte
     // limit of its lanes several times.

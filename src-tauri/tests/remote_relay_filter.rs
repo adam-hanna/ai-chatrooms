@@ -11,7 +11,12 @@
 //!   refused;
 //! - a stalled handshake frees its slot;
 //! - four paired phones in sessions with no relay leave the slots of
-//!   strangers free, so a pairing still works.
+//!   strangers free, so a pairing still works;
+//! - a paired phone connects 7 times in a minute, with no relay and through
+//!   the relay, because the key check gives back the tries of a paired key
+//!   (issue #628); a stranger still gets no answer after 5 tries from one
+//!   address, also while a paired phone connects from that address; a
+//!   removed phone counts as a stranger.
 //!
 //! This is the one test of the app with a relay (the exception of the common
 //! rules of `docs/design-phone-issues.md`). Each socket binds to 127.0.0.1.
@@ -43,6 +48,7 @@ use aichatrooms_remote::hex;
 use aichatrooms_remote::identity::MemoryStore;
 use aichatrooms_remote::pairing::{PairFromComputer, PairFromPhone, PairRefusal};
 use aichatrooms_remote::view::{PairingStep, RemoteAccessChange, RemoteState};
+use aichatrooms_remote::wire::{CloseCode, REMOTE_ALPN};
 use futures::{SinkExt as _, StreamExt as _};
 use iroh::dns::DnsResolver;
 use iroh::endpoint::{Builder, presets};
@@ -515,6 +521,92 @@ async fn four_paired_phones_with_no_relay_leave_the_slots_of_strangers_free() {
     for link in &links {
         assert!(link.connection.close_reason().is_none());
     }
+}
+
+/// One session of a paired phone: it gets the Welcome, then it closes, and
+/// the computer ends the session.
+async fn one_session(rig: &Rig, phone: &Endpoint, addr: EndpointAddr, what: &str) {
+    let link = test_phone::connect(phone, addr, APP, WAIT)
+        .await
+        .unwrap_or_else(|error| panic!("{what}: {error}"));
+    link.connection.close(0u32.into(), b"");
+    wait_until(|| rig.service.live_sessions() == 0).await;
+}
+
+#[tokio::test]
+async fn a_paired_phone_connects_seven_times_in_a_minute() {
+    // Issue #628: each connection with no relay is a try of a stranger and
+    // of its address until the key check; the key check gives them back.
+    let rig = rig().await;
+    let device = rig.pair_phone("Pixel").await;
+    let paired = rig.counts().stranger_tries;
+    let direct = loopback_device(device.clone()).await;
+    for n in 0..7 {
+        one_session(
+            &rig,
+            &direct,
+            rig.service.endpoint_addr().unwrap(),
+            &format!("session {n} with no relay"),
+        )
+        .await;
+    }
+    // The relay path: after the first session, `iroh` sends the first
+    // packet of a new connection to the direct address that it learned, so
+    // such a session can count as a try of the address (review of PR #621).
+    // The key check gives it back too.
+    let relayed = rig.device(device).await;
+    for n in 0..7 {
+        one_session(
+            &rig,
+            &relayed,
+            rig.by_relay(),
+            &format!("session {n} by the relay"),
+        )
+        .await;
+    }
+    let counts = rig.counts();
+    assert_eq!(counts.stranger_tries, paired, "{counts:?}");
+    assert_eq!(counts.sources, 0, "{counts:?}");
+}
+
+#[tokio::test]
+async fn a_stranger_gets_no_answer_after_five_tries_while_a_paired_phone_connects() {
+    let rig = rig().await;
+    let device = rig.pair_phone("Pixel").await;
+    let phone = loopback_device(device).await;
+    let stranger = loopback_device(SecretKey::generate()).await;
+    let addr = rig.service.endpoint_addr().unwrap();
+    // Both on 127.0.0.1: one source address.
+    for n in 0..5 {
+        let code = handshake_then_close(&stranger, addr.clone(), REMOTE_ALPN).await;
+        assert_eq!(code, u64::from(CloseCode::NotPaired.code()), "try {n}");
+        if n < 4 {
+            one_session(&rig, &phone, addr.clone(), &format!("session {n}")).await;
+        }
+    }
+    // 9 connections from the address in this minute, 5 of the stranger.
+    no_answer(&stranger, addr.clone(), REMOTE_ALPN).await;
+    // The phone is behind the same address, and the loop cannot see its key
+    // before the handshake: it waits for the minute too, or uses the relay.
+    no_answer(&phone, addr, REMOTE_ALPN).await;
+}
+
+#[tokio::test]
+async fn a_removed_phone_counts_as_a_stranger() {
+    let rig = rig().await;
+    let device = rig.pair_phone("Pixel").await;
+    let phone = loopback_device(device.clone()).await;
+    let addr = rig.service.endpoint_addr().unwrap();
+    one_session(&rig, &phone, addr.clone(), "the paired phone").await;
+    rig.service
+        .revoke_phone(&hex::encode(device.public().as_bytes()))
+        .await
+        .unwrap();
+    for n in 0..5 {
+        let code = handshake_then_close(&phone, addr.clone(), REMOTE_ALPN).await;
+        assert_eq!(code, u64::from(CloseCode::NotPaired.code()), "try {n}");
+    }
+    no_answer(&phone, addr, REMOTE_ALPN).await;
 }
 
 // ---------------------------------------------------------------------------
