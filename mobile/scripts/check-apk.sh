@@ -7,8 +7,9 @@
 #
 # The .apk must have the package name of the phone app, the version name
 # <version> (the version of tauri.conf.json, which is the version of the
-# desktop app: scripts/release-version.mjs), and the library of the app for
-# arm64. It uses aapt2 of the newest build-tools of the Android SDK.
+# desktop app: scripts/release-version.mjs), no `debuggable` flag, and the
+# library of the app for arm64. It uses aapt2 of the newest build-tools of the
+# Android SDK.
 set -euo pipefail
 trap 'echo "check-apk: line $LINENO exited $?: $BASH_COMMAND" >&2' ERR
 
@@ -41,8 +42,15 @@ if [ "$found" != "$version" ]; then
   echo "check-apk: the .apk has the version name $found, not $version" >&2
   exit 1
 fi
-if ! unzip -l "$apk" | grep -q 'lib/arm64-v8a/'; then
+if grep -q '^application-debuggable' <<< "$badging"; then
+  echo "check-apk: the .apk is debuggable: a release .apk must not be" >&2
+  exit 1
+fi
+# The list goes into a variable first: under pipefail, `grep -q` behind a pipe
+# can stop unzip with SIGPIPE and fail the check of a good file.
+listing=$(unzip -l "$apk")
+if ! grep -q 'lib/arm64-v8a/' <<< "$listing"; then
   echo "check-apk: the .apk has no library for arm64" >&2
   exit 1
 fi
-echo "check-apk: $package, version $found, with the library for arm64"
+echo "check-apk: $package, version $found, not debuggable, with the library for arm64"

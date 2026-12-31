@@ -65,9 +65,13 @@ name: Release
 #   draft from a tag v*) signs the .apk with the Android key (owner step P0,
 #   issue #535) and checks its certificate against
 #   mobile/scripts/android-cert.sha256 (docs/design-phone.md, section 20.2).
-#   Its checkout has only mobile/scripts, and it runs no build code. With no
-#   key, it gives `signed` "false": the release then has no .apk, and its
+#   Its checkout has only mobile/scripts/, and it runs no build code. With no
+#   key and no android-cert.sha256, it gives `signed` "false": the release then has no .apk, and its
 #   notes say so. It uploads the signed .apk (`release-android`).
+# - `sign_apk_proof` (no permission, no environment) has the steps of
+#   `sign_apk`, but makes a throwaway key and its android-cert.sha256 in the
+#   job in place of the secrets and the file of the commit. A run with
+#   `signing_proof` starts it, as `sign_proof`. No release takes its .apk.
 # - `sign` (no permission, the environment `release-signing`) runs no
 #   checkout, no npm and no cargo. It checks each value of another job against
 #   a strict pattern, checks the three update files against the outputs of the
@@ -144,7 +148,7 @@ on:
         type: boolean
         default: true
       signing_proof:
-        description: "Sign the update files with a throwaway key made in the job (needs draft_release off; not from a tag). A proof run attests nothing."
+        description: "Sign the update files and the Android .apk with throwaway keys made in the jobs (needs draft_release off; not from a tag). A proof run attests nothing."
         type: boolean
         default: false
 
@@ -1089,24 +1093,28 @@ jobs:
   # key. The key is a set of secrets of the environment `release-signing`
   # (owner step P0, issue #535), so the job runs only for a draft from a tag
   # v*, after the approval of the owner. It needs all build jobs, so that it
-  # waits for the approval at the same time as the job `sign`: the owner
-  # approves both in one dialog. The rules:
+  # signs nothing for a run with a failed build. The job `sign` needs only the
+  # desktop builds, so it can wait for the approval before this job: then the
+  # owner approves two times. The rules:
   # 1. Each value of another job goes into a step only through `env:`, and the
   #    job checks the name and the SHA-256 of the downloaded .apk against the
   #    outputs of the job `android`.
-  # 2. The checkout has only mobile/scripts (sign-apk.sh and the expected
-  #    certificate SHA-256 in android-cert.sha256), with no token in
+  # 2. The checkout has only mobile/scripts/ (sign-apk.sh and the expected
+  #    certificate SHA-256 in android-cert.sha256; not cone mode, so no file
+  #    of the root of the repository), with no token in
   #    .git/config. The job runs no npm, no cargo and no build code. It runs
   #    zipalign and apksigner of the Android SDK of the runner image.
-  # 3. Only the step "Sign the .apk" names a secret. It decodes the key store
-  #    into a temporary folder that it deletes, removes the base64 text from
-  #    its environment before it starts a program, and prints no secret.
-  #    sign-apk.sh gives the passwords to apksigner with `env:`.
+  # 3. Only the step "Sign the .apk" names a secret. It moves the base64 key
+  #    store into a shell variable that it does not export, before it starts
+  #    a program, decodes it into a temporary folder that it deletes, and
+  #    prints no secret. sign-apk.sh gives the passwords to apksigner with
+  #    `env:`.
   # 4. sign-apk.sh checks the certificate of the signed file against
   #    android-cert.sha256 of the commit, and gives no file for another
   #    certificate.
-  # 5. With no key in the environment, the job passes with `signed` "false":
-  #    the release has no .apk, and its notes say so.
+  # 5. With no key in the environment and no android-cert.sha256 in the
+  #    commit, the job passes with `signed` "false": the release has no .apk,
+  #    and its notes say so. With one of the two and not the other, it fails.
   # 6. No step writes to GITHUB_PATH or GITHUB_ENV.
   sign_apk:
     name: Sign the Android .apk
@@ -1170,8 +1178,8 @@ jobs:
         with:
           path: repo
           persist-credentials: false
-          sparse-checkout: mobile/scripts
-          sparse-checkout-cone-mode: true
+          sparse-checkout: /mobile/scripts/
+          sparse-checkout-cone-mode: false
 
       - name: Sign the .apk
         id: sign
@@ -1188,21 +1196,194 @@ jobs:
             echo "::error::$1"
             exit 1
           }
-          if [ -z "$ANDROID_KEYSTORE" ]; then
-            unset ANDROID_KEYSTORE
+          # The key store leaves the environment before the step starts a
+          # program. The shell variable is not exported: no program gets it.
+          keystore=${ANDROID_KEYSTORE:-}
+          unset ANDROID_KEYSTORE
+          certificate=repo/mobile/scripts/android-cert.sha256
+          if [ -z "$keystore" ]; then
+            if [ -e "$certificate" ]; then
+              fail "The commit has mobile/scripts/android-cert.sha256, but the environment release-signing has no Android signing key (owner step P0, issue #535)."
+            fi
             echo "::warning::The environment release-signing has no Android signing key (owner step P0, issue #535). This release has no .apk."
             echo "signed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          certificate=repo/mobile/scripts/android-cert.sha256
           if [ ! -s "$certificate" ]; then
-            unset ANDROID_KEYSTORE
             fail "The Android signing key is set, but the commit has no mobile/scripts/android-cert.sha256 with the SHA-256 of its certificate (owner step P0)."
           fi
           folder=$(mktemp -d)
           trap 'rm -rf "$folder"' EXIT
-          printf '%s' "$ANDROID_KEYSTORE" | base64 --decode > "$folder/release.keystore"
+          printf '%s' "$keystore" | base64 --decode > "$folder/release.keystore"
+          keystore=
+          export ANDROID_KEYSTORE_FILE="$folder/release.keystore"
+          name="AI-Chatrooms_${VERSION}_android-arm64.apk"
+          mkdir -p signed
+          repo/mobile/scripts/sign-apk.sh \
+            "unsigned/AI-Chatrooms_${VERSION}_android-arm64-unsigned.apk" "signed/$name" \
+            "$(cat "$certificate")"
+          rm -rf "$folder"
+          sha256=$(sha256sum "signed/$name" | cut -d ' ' -f 1)
+          printf '%s  %s\n' "$sha256" "$name"
+          {
+            echo "signed=true"
+            echo "name=$name"
+            echo "sha256=$sha256"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload the signed .apk
+        if: steps.sign.outputs.signed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-android
+          path: signed/
+          if-no-files-found: error
+          retention-days: 7
+
+  # docs/design-updater.md, section 10.2, and docs/design-phone.md, section
+  # 20.2: the proof of `sign_apk`, for a run with `signing_proof` (not a draft,
+  # not from a tag). It has the steps of `sign_apk` with a throwaway key made
+  # in the job in place of the four secrets, and no environment: the checkout,
+  # sign-apk.sh, the certificate check and the hash steps run once before the
+  # real key exists. No release takes its .apk: a proof run makes no draft and
+  # no attestation. Keep the steps the same as the steps of `sign_apk`, but
+  # the key (scripts/release-workflow.test.mjs checks it).
+  sign_apk_proof:
+    name: Sign the Android .apk with a throwaway key (proof, no environment)
+    needs: [version, android]
+    if: >-
+      inputs.signing_proof && !inputs.draft_release &&
+      !startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {}
+    outputs:
+      signed: ${{ steps.sign.outputs.signed }}
+      apk_name: ${{ steps.sign.outputs.name }}
+      apk_sha256: ${{ steps.sign.outputs.sha256 }}
+    steps:
+      - name: Download the unsigned .apk
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-android-unsigned
+          path: unsigned
+
+      - name: Check the values and the file against the job that made them
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          ANDROID_VERSION: ${{ needs.android.outputs.version }}
+          APK_NAME: ${{ needs.android.outputs.apk_name }}
+          APK_SHA256: ${{ needs.android.outputs.apk_sha256 }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          # An error line holds no value of another job: only fixed text, the
+          # version of the job version, and hashes that passed the pattern.
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]]; then
+            fail "The job version gives no version of the form MAJOR.MINOR.PATCH with an optional -rc.N"
+          fi
+          if [ "$ANDROID_VERSION" != "$VERSION" ]; then
+            fail "The android job gives another version than $VERSION of the job version"
+          fi
+          expected="AI-Chatrooms_${VERSION}_android-arm64-unsigned.apk"
+          if [ "$APK_NAME" != "$expected" ]; then
+            fail "The android job gives another file name than $expected"
+          fi
+          if ! [[ "$APK_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            fail "The android job gives no SHA-256 for $expected"
+          fi
+          found=$(ls -A unsigned)
+          if [ "$found" != "$expected" ]; then
+            fail "The artifact of the android job must hold only $expected. It holds other files."
+          fi
+          actual=$(sha256sum "unsigned/$expected" | cut -d ' ' -f 1)
+          if [ "$actual" != "$APK_SHA256" ]; then
+            fail "unsigned/$expected has the SHA-256 $actual, not the SHA-256 that the android job gave"
+          fi
+          echo "unsigned/$expected: SHA-256 $actual, the same as the output of the android job"
+
+      - name: Check out the signing script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          persist-credentials: false
+          sparse-checkout: /mobile/scripts/
+          sparse-checkout-cone-mode: false
+
+      # The proof only: a throwaway key store with a random password, made in
+      # a temporary folder that the step deletes. The log masks the key store
+      # and the password. They go to the key step as step outputs, in place of
+      # the secrets of `sign_apk`. The SHA-256 of its certificate goes into
+      # android-cert.sha256 of the checkout folder (never into a commit), in
+      # place of the file of the commit.
+      - name: Make a throwaway Android key
+        id: throwaway
+        shell: bash
+        run: |
+          set -euo pipefail
+          folder=$(mktemp -d)
+          trap 'rm -rf "$folder"' EXIT
+          PROOF_PASSWORD=$(openssl rand -hex 32)
+          echo "::add-mask::$PROOF_PASSWORD"
+          export PROOF_PASSWORD
+          keytool -genkeypair -keystore "$folder/throwaway.p12" -storetype PKCS12 \
+            -storepass:env PROOF_PASSWORD -alias throwaway -keyalg RSA -keysize 2048 \
+            -validity 2 -dname "CN=Throwaway proof key, O=Not a release key" > /dev/null 2>&1
+          keytool -list -v -keystore "$folder/throwaway.p12" -storetype PKCS12 \
+            -storepass:env PROOF_PASSWORD -alias throwaway |
+            sed -n 's/^[[:space:]]*SHA256: \([0-9A-F:]*\)$/\1/p' > "$folder/throwaway.sha256"
+          if ! [ -s "$folder/throwaway.sha256" ]; then
+            echo "::error::keytool gave no SHA-256 for the throwaway key"
+            exit 1
+          fi
+          cp "$folder/throwaway.sha256" repo/mobile/scripts/android-cert.sha256
+          keystore=$(base64 -w 0 < "$folder/throwaway.p12")
+          echo "::add-mask::$keystore"
+          {
+            echo "keystore=$keystore"
+            echo "password=$PROOF_PASSWORD"
+            echo "alias=throwaway"
+          } >> "$GITHUB_OUTPUT"
+          echo "The certificate of the throwaway key: SHA-256 $(cat "$folder/throwaway.sha256")"
+
+      - name: Sign the .apk
+        id: sign
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          ANDROID_KEYSTORE: ${{ steps.throwaway.outputs.keystore }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ steps.throwaway.outputs.password }}
+          ANDROID_KEY_ALIAS: ${{ steps.throwaway.outputs.alias }}
+          ANDROID_KEY_PASSWORD: ${{ steps.throwaway.outputs.password }}
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          # The key store leaves the environment before the step starts a
+          # program. The shell variable is not exported: no program gets it.
+          keystore=${ANDROID_KEYSTORE:-}
           unset ANDROID_KEYSTORE
+          certificate=repo/mobile/scripts/android-cert.sha256
+          if [ -z "$keystore" ]; then
+            if [ -e "$certificate" ]; then
+              fail "The commit has mobile/scripts/android-cert.sha256, but the environment release-signing has no Android signing key (owner step P0, issue #535)."
+            fi
+            echo "::warning::The environment release-signing has no Android signing key (owner step P0, issue #535). This release has no .apk."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ ! -s "$certificate" ]; then
+            fail "The Android signing key is set, but the commit has no mobile/scripts/android-cert.sha256 with the SHA-256 of its certificate (owner step P0)."
+          fi
+          folder=$(mktemp -d)
+          trap 'rm -rf "$folder"' EXIT
+          printf '%s' "$keystore" | base64 --decode > "$folder/release.keystore"
+          keystore=
           export ANDROID_KEYSTORE_FILE="$folder/release.keystore"
           name="AI-Chatrooms_${VERSION}_android-arm64.apk"
           mkdir -p signed

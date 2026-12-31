@@ -61,8 +61,14 @@ if [ ! -s "$work/good.apk" ]; then
 fi
 
 echo "sign-apk-test: case 2, the key and the certificate of another key"
-if sign_with first second "$work/wrong.apk"; then
+if sign_with first second "$work/wrong.apk" 2> "$work/wrong.err"; then
   echo "sign-apk-test: FAIL: sign-apk.sh passed for a wrong certificate" >&2
+  exit 1
+fi
+cat "$work/wrong.err" >&2
+# The failure must be the certificate check, not an earlier error.
+if ! grep -qF "is signed with another certificate" "$work/wrong.err"; then
+  echo "sign-apk-test: FAIL: sign-apk.sh failed for another reason than the certificate" >&2
   exit 1
 fi
 if [ -e "$work/wrong.apk" ]; then
