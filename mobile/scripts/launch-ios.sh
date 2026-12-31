@@ -36,6 +36,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 log="$out/app-log.txt"
+echo "launch-ios: the app is $(du -sk "$app" | cut -f 1) KB"
 
 # The lines of the app in the system log of the simulator, into "$log".
 read_log() {

@@ -45,7 +45,8 @@ on:
   # changed this file or mobile/scripts/), only for the proof runs of the PR.
   pull_request:
     # TEMPORARY: develop, for the proof runs of fix round 1 of PR #612. On a
-    # PR into develop only the job ios runs. The last commit removes it.
+    # PR into develop only the jobs ios and android_release run. The last
+    # commit removes it.
     branches: [main, develop]
     paths:
       - .github/workflows/mobile.yml
@@ -256,7 +257,6 @@ jobs:
 
   android_release:
     name: Android release build (unsigned .apk) and the test of sign-apk.sh
-    if: github.base_ref != 'develop' # TEMPORARY, PR #612
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
