@@ -59,9 +59,22 @@ fn boot_ms() -> i64 {
     #[cfg(target_vendor = "apple")]
     let id = rustix::time::ClockId::Monotonic;
     let now = rustix::time::clock_gettime(id);
-    now.tv_sec
+    millis_of(now.tv_sec, i64::from(now.tv_nsec))
+}
+
+/// The milliseconds of a reading of `clock_gettime`: the whole seconds and
+/// the nanoseconds of the current second. It saturates at the limits of
+/// `i64`.
+#[cfg(any(
+    test,
+    target_os = "android",
+    target_os = "linux",
+    target_vendor = "apple"
+))]
+fn millis_of(seconds: i64, nanos: i64) -> i64 {
+    seconds
         .saturating_mul(1_000)
-        .saturating_add(i64::from(now.tv_nsec) / 1_000_000)
+        .saturating_add(nanos / 1_000_000)
 }
 
 #[cfg(not(any(target_os = "android", target_os = "linux", target_vendor = "apple")))]
@@ -82,6 +95,40 @@ mod tests {
         let second = clock.boot_ms();
         assert!(second - first >= 45, "{first} then {second}");
         assert!(second - first < 60_000, "{first} then {second}");
+    }
+
+    /// The unit of each part of a reading (issue #655).
+    #[test]
+    fn a_reading_gives_milliseconds() {
+        assert_eq!(millis_of(1, 500_000_000), 1_500);
+        assert_eq!(millis_of(2, 0), 2_000);
+        assert_eq!(millis_of(0, 999_999_999), 999);
+        assert_eq!(millis_of(0, 1_000_000), 1);
+        assert_eq!(millis_of(86_400, 0), 86_400_000);
+        assert_eq!(millis_of(i64::MAX, 999_999_999), i64::MAX);
+        assert_eq!(millis_of(i64::MAX / 1_000, 999_999_999), i64::MAX);
+    }
+
+    /// The clock counts from the start of the device, not from 1970: it is
+    /// not the wall clock, which the user can set (issue #655). A device
+    /// that has run for 10 years is not a host of these tests.
+    #[cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn the_boot_clock_is_not_the_wall_clock() {
+        const TEN_YEARS_MS: i64 = 10 * 365 * 86_400_000;
+        // 1 January 2026, 00:00 UTC: the wall clock of a host is later.
+        const A_DAY_OF_2026_MS: i64 = 1_767_225_600_000;
+        let clock = PhoneClock;
+        let wall = clock.now_ms();
+        let boot = clock.boot_ms();
+        assert!(
+            wall > A_DAY_OF_2026_MS,
+            "the wall clock of the host: {wall}"
+        );
+        assert!(
+            (0..TEN_YEARS_MS).contains(&boot),
+            "the boot clock is far below the wall clock: {boot} against {wall}"
+        );
     }
 
     /// On each system of the phone app (and of the test hosts), the clock
