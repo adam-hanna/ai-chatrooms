@@ -265,12 +265,12 @@ describe("the desktop", () => {
       import: "default",
       eager: true,
     }) as Record<string, string>;
-    for (const name of ["ActionsOffContext.Provider", "LinkDownContext.Provider"]) {
-      const providers = Object.entries(files)
-        .filter(([path, text]) => !path.includes(".test.") && text.includes(name))
-        .map(([path]) => path);
-      expect(providers).toEqual(["../../phone/shell/PhoneShell.tsx"]);
-    }
+    const providers = Object.entries(files)
+      .filter(
+        ([path, text]) => !path.includes(".test.") && text.includes("ActionsOffContext.Provider"),
+      )
+      .map(([path]) => path);
+    expect(providers).toEqual(["../../phone/shell/PhoneShell.tsx"]);
   });
 });
 

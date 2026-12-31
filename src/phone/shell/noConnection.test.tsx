@@ -31,19 +31,6 @@ function ActApp(): JSX.Element {
   );
 }
 
-/** An app that shows the raw state of the link (`down`) and one control. */
-function DownApp(): JSX.Element {
-  const off = useActionsOff();
-  return (
-    <main aria-label="The app">
-      <span data-testid="down">{off.down ? "down" : "up"}</span>
-      <button type="button" disabled={off.off}>
-        Act
-      </button>
-    </main>
-  );
-}
-
 async function show(phone: FakePhone): Promise<void> {
   render(<PhoneShell api={phone.api} renderApp={() => <ActApp />} />);
   await settle();
@@ -84,19 +71,6 @@ describe("the start of 'no connection'", () => {
     expect(actOff()).toBe(false);
     await wait(1);
     expect(actOff()).toBe(true);
-  });
-
-  test("the raw state: LinkDownContext is on at once, with no delay (review of PR #635, P3-3)", async () => {
-    vi.useFakeTimers();
-    const phone = fakePhoneApi();
-    render(<PhoneShell api={phone.api} renderApp={() => <DownApp />} />);
-    await settle();
-    expect(screen.getByTestId("down").textContent).toBe("up");
-    await link(phone, RETRYING);
-    expect(screen.getByTestId("down").textContent).toBe("down");
-    expect(actOff()).toBe(false);
-    await link(phone, CONNECTED);
-    expect(screen.getByTestId("down").textContent).toBe("up");
   });
 
   test("a link that tries again turns the actions off only after the short delay", async () => {

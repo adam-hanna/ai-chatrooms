@@ -41,7 +41,7 @@ import type { RepoInfo } from "../../bindings/RepoInfo";
 import type { RoomSettings } from "../../bindings/RoomSettings";
 import type { TemplateSummary } from "../../bindings/TemplateSummary";
 import { errorText, shortenHome, shortenHomePaths } from "../../core/coreText";
-import { CoreError, toCoreError } from "../../core/errors";
+import { type CoreError, toCoreError } from "../../core/errors";
 import { platform } from "../../core/platform";
 import { AgentDialog } from "../agentForm/AgentDialog";
 import { moderatorStartProvider, moderatorStartValues } from "../agentForm/moderatorStart";
@@ -99,12 +99,7 @@ import { FolderBrowser } from "./FolderBrowser";
 import { type FolderApi, folderApi } from "./folderApi";
 import "./wizard.css";
 import "./wizard.phone.css";
-import {
-  type ActionsOff,
-  ActionsOffNote,
-  NOT_CONNECTED_TEXT,
-  useActionsOff,
-} from "../actionsOff/actionsOff";
+import { type ActionsOff, ActionsOffNote, useActionsOff } from "../actionsOff/actionsOff";
 import { ChangedLine, CLOSE_LINE, usePresetChange } from "../settings/ChangedLine";
 
 /** The hint of the moderator step (design-m5 15.1). */
@@ -922,13 +917,6 @@ export function Wizard(props: WizardProps): JSX.Element {
   }
 
   async function create(spec: NewRoom, done: () => void, anyway = false): Promise<void> {
-    if (actionsOff.down) {
-      // The phone has no connection: say it before a create with Full auto
-      // asks for the proof of the user (review of PR #635, P3-3).
-      setSubmitError(new CoreError("unavailable", NOT_CONNECTED_TEXT));
-      done();
-      return;
-    }
     if (waiting && !anyway) {
       // An earlier create waits: ask first. Nothing is sent until "yes".
       done();

@@ -27,8 +27,8 @@ use aichatrooms_phone::standin::{self, Answer, StandIn};
 use aichatrooms_phone::ui::{self, RecordingUi};
 use aichatrooms_remote::client::testing::ManualClock;
 use aichatrooms_remote::client::{
-    BoxFuture, Clock, Connection, Ending, EndpointError, Network, OUTCOME_UNKNOWN, PairingEndpoint,
-    Route, SystemClock,
+    BoxFuture, CallError, Clock, Connection, Ending, EndpointError, Network, OUTCOME_UNKNOWN,
+    PairingEndpoint, Route, SystemClock,
 };
 use aichatrooms_remote::hex;
 use aichatrooms_remote::identity::{self, Entry, KeyStore, MemoryStore, StoreError, StoreFault};
@@ -796,6 +796,57 @@ async fn a_risky_call_leaves_the_phone_only_after_the_proof_with_its_confirmatio
         .unwrap();
     assert_eq!(rig.device.prompts().len(), before);
     assert_eq!(rig.calls_of("post_message")[0].confirmation, None);
+}
+
+#[tokio::test]
+async fn a_risky_call_with_no_connection_asks_nothing_and_says_not_connected() {
+    // Design 12 (review of PR #635, P3-a): in the short delay before the UI
+    // turns its controls off, a risky call must not show the prompt of the
+    // OS: the client would refuse it after the proof anyway.
+    let rig = rig(Plan {
+        answers: vec![Proof::Given; 4],
+        ..Plan::default()
+    })
+    .await;
+    rig.connected().await;
+    rig.computer.set_online(false);
+    rig.computer.lose();
+    let mut down = false;
+    for _ in 0..2000 {
+        if !matches!(
+            rig.phone.view().await.link,
+            Some(LinkState::Connected { .. })
+        ) {
+            down = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(down, "the link did not go down");
+    let not_connected = CallError::NotConnected.message();
+    let trust = json!({ "path": "/work/app", "trusted": true });
+    assert!(surface::needs_proof("set_repo_trust", &trust));
+    for (command, args) in [
+        ("set_repo_trust", trust),
+        ("delete_room", json!({ "roomId": "r1" })),
+    ] {
+        let error = rig.phone.remote_call(command, args).await.unwrap_err();
+        assert_eq!(error.message, not_connected, "{command}");
+    }
+    assert_eq!(
+        rig.phone
+            .remove_phone("abcd1234", "Old phone")
+            .await
+            .unwrap_err()
+            .message,
+        not_connected
+    );
+    assert_eq!(
+        rig.phone.turn_off().await.unwrap_err().message,
+        not_connected
+    );
+    assert!(rig.device.prompts().is_empty(), "no prompt of the OS");
+    assert!(rig.computer.calls().is_empty());
 }
 
 #[tokio::test]

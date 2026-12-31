@@ -38,12 +38,13 @@
 //! (from `setup`) then tries again a few times; each `Resumed`, `Focused` and
 //! `Resized` of the window also calls [`fit_system_bars`].
 //!
-//! Not handled: the keyboard on Android 15 and later. Edge to edge, Android
-//! does not resize the window for the keyboard, and this file has no
+//! Not handled: the keyboard. The app is edge to edge on each Android
+//! version (`enableEdgeToEdge()`), so Android does not fit the window to the
+//! keyboard, and this padding leaves the keyboard out. This file has no
 //! listener of the insets (that needs a Java class, and the app has none).
 //! If the System WebView does not move the page for the keyboard itself, the
-//! composer is under the keyboard. The Android run of `mobile.yml` must show
-//! it (`docs/design-phone.md`, section 24).
+//! composer is under the keyboard, also on Android 11 to 14. The Android run
+//! of `mobile.yml` must show it (`docs/design-phone.md`, section 24).
 //!
 //! Not built here: no Android tools on the machine of issue 3.1. Issue 4.2
 //! does the first build, and a person checks the app switcher on a phone

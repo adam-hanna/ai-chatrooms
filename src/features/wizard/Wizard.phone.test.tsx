@@ -12,12 +12,7 @@ import type { RepoInfo } from "../../bindings/RepoInfo";
 import { CoreError } from "../../core/errors";
 import { deferred, provider } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
-import {
-  ACTIONS_OFF_TEXT,
-  ActionsOffContext,
-  LinkDownContext,
-  NOT_CONNECTED_TEXT,
-} from "../actionsOff/actionsOff";
+import { ACTIONS_OFF_TEXT, ActionsOffContext } from "../actionsOff/actionsOff";
 import { DEFAULT_ROOM_SETTINGS } from "../roomSettings/limits";
 import { type PageGuard, PageGuardContext } from "../roomSettings/Modal";
 import { PAGE_WRITE_LATE_TEXT, PAGE_WRITE_LIMIT_MS } from "../roomSettings/pageWrite";
@@ -650,26 +645,24 @@ describe("the wizard with no connection", () => {
     const onCreate = vi.fn(props.onCreate ?? (() => Promise.resolve()));
     const api = makeApi();
     const folders = folderApi();
-    const tree = (off: boolean, down: boolean) => (
+    const tree = (off: boolean) => (
       <ActionsOffContext.Provider value={off}>
-        <LinkDownContext.Provider value={down}>
-          <Wizard
-            providers={[READY]}
-            templates={[]}
-            api={api}
-            onCreate={onCreate}
-            onCancel={vi.fn()}
-            folderApi={folders}
-            createWaiting={props.createWaiting}
-          />
-        </LinkDownContext.Provider>
+        <Wizard
+          providers={[READY]}
+          templates={[]}
+          api={api}
+          onCreate={onCreate}
+          onCancel={vi.fn()}
+          folderApi={folders}
+          createWaiting={props.createWaiting}
+        />
       </ActionsOffContext.Provider>
     );
-    const view = render(tree(false, false));
+    const view = render(tree(false));
     return {
       onCreate,
-      link(off: boolean, down = off) {
-        view.rerender(tree(off, down));
+      link(off: boolean) {
+        view.rerender(tree(off));
       },
     };
   }
@@ -753,20 +746,5 @@ describe("the wizard with no connection", () => {
       "disabled",
       false,
     );
-  });
-
-  test("in the short delay before the controls go off, a create with Full auto says 'not connected' and sends nothing (no proof prompt)", async () => {
-    const { onCreate, link } = renderLinked();
-    await settle();
-    await fillToLastStep(true);
-    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Start" })));
-    // The link broke less than ACTIONS_OFF_DELAY_MS ago: the controls are still on.
-    link(false, true);
-    const confirm = screen.getByRole("dialog", { name: "Turn on Full auto for every agent?" });
-    const turnOn = within(confirm).getByRole("button", { name: "Turn on Full auto" });
-    expect(turnOn).toHaveProperty("disabled", false);
-    await settle(() => fireEvent.click(turnOn));
-    expect(onCreate).not.toHaveBeenCalled();
-    expect(screen.getByText(NOT_CONNECTED_TEXT, { exact: false })).toBeTruthy();
   });
 });

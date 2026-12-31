@@ -22,7 +22,7 @@ import { Fragment, type JSX, useCallback, useEffect, useRef, useState } from "re
 import { App } from "../../App";
 import type { LinkState } from "../../bindings/LinkState";
 import { EVENTS } from "../../core/events";
-import { ActionsOffContext, LinkDownContext } from "../../features/actionsOff/actionsOff";
+import { ActionsOffContext } from "../../features/actionsOff/actionsOff";
 import { clearParseCache } from "../../features/markdown/runner";
 import { RoomInFrontContext } from "../../state/roomInFront";
 import { SheetAnnouncer } from "./announcer";
@@ -266,8 +266,6 @@ export function PhoneShell(props: PhoneShellProps): JSX.Element {
     view !== null && !view.locked ? view.link : null,
     appCanShow,
   );
-  // With no delay: a write that asks for a proof first checks it (P3-3).
-  const linkDown = appCanShow && view?.link?.kind !== "connected";
 
   const startedAgain = useCallback(() => {
     attempt.current += 1;
@@ -459,11 +457,9 @@ export function PhoneShell(props: PhoneShellProps): JSX.Element {
         />
         <div className="phone-shell-app">
           <ActionsOffContext.Provider value={actionsOff}>
-            <LinkDownContext.Provider value={linkDown}>
-              <RoomInFrontContext.Provider value={tellRoomInFront}>
-                {renderApp()}
-              </RoomInFrontContext.Provider>
-            </LinkDownContext.Provider>
+            <RoomInFrontContext.Provider value={tellRoomInFront}>
+              {renderApp()}
+            </RoomInFrontContext.Provider>
           </ActionsOffContext.Provider>
         </div>
       </>
