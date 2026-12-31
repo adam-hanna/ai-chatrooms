@@ -448,6 +448,16 @@ describe("the text", () => {
 describe("the data of the repository", () => {
   const data = join(root, "scripts", "notices");
   const allow = JSON.parse(readFileSync(join(data, "allow.json"), "utf8"));
+  // The licence IDs of each list of an allow file (allowed, allowedFor,
+  // waitForOwner) that are not on its list gpl3Compatible.
+  const notGpl3Compatible = (file) =>
+    [
+      ...file.allowed,
+      ...file.allowedFor.map((e) => e.expression),
+      ...(file.waitForOwner ?? []).map((e) => e.expression),
+    ]
+      .flatMap(licenceIds)
+      .filter((id) => !file.gpl3Compatible.includes(id));
 
   test("the allow list is sorted, has each expression once, and no copyleft licence in allowed", () => {
     const sorted = [...allow.allowed].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
@@ -472,9 +482,12 @@ describe("the data of the repository", () => {
       "crate option-ext: MPL-2.0",
     ]);
     // Each licence that the app may ship is compatible with the GPL 3 (#607).
-    for (const expression of [...allow.allowed, ...allow.allowedFor.map((e) => e.expression)]) {
-      for (const id of licenceIds(expression)) expect(allow.gpl3Compatible).toContain(id);
-    }
+    expect(notGpl3Compatible(allow)).toEqual([]);
+    // A licence that waits for the owner can ship after a word of the owner,
+    // so it counts too (#619).
+    expect(notGpl3Compatible({ ...allow, waitForOwner: [{ expression: "GPL-2.0-only" }] })).toEqual(
+      ["GPL-2.0-only"],
+    );
   });
 
   test("the Tauri overlay puts the file of the script in the resources", () => {
