@@ -27,7 +27,7 @@ mod remote_rig;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -89,6 +89,8 @@ const REVIEWED: &str = "The change looks right.";
 /// keep-alive after the last packet that came), plus 35 s for a slow CI
 /// runner. The loss comes 20 to 25 s after the cut.
 const LOST: Duration = Duration::from_secs(60);
+/// The text of a failed bind of `[::1]` (issue #639).
+const NEEDS_IPV6: &str = "this test needs the IPv6 loopback address [::1] (issue #639): the cut of step 7 must be the only route of its phone";
 /// The longest wait for the client to come back after the cut is mended.
 /// At worst a dial through the closed cut runs to its end
 /// (`wire::DIAL_WITH_LOOKUP`, 20 s), then the client waits
@@ -180,9 +182,18 @@ impl Gate {
 // The cut
 // ---------------------------------------------------------------------------
 
-/// A UDP relay of the test between one phone and the computer, on
-/// 127.0.0.1. While it is cut, it drops each packet in both directions: the
-/// connection is lost with no close, as on a network that goes away.
+/// A UDP relay of the test between one phone and the computer. While it is
+/// cut, it drops each packet in both directions: the connection is lost with
+/// no close, as on a network that goes away.
+///
+/// The cut must be the only route (issue #639). The computer gives the phone
+/// its own address (127.0.0.1 and its port) as a candidate of the NAT
+/// traversal of `iroh`, and `iroh` can open a second path to it on the same
+/// connection, also after the cut. The connection then moves to that path
+/// and never ends at its idle limit. So the phone side of the relay is on
+/// `[::1]`, and the phone of the cut binds only `[::1]` (`pair_at`): it
+/// cannot send to an IPv4 address, so the cut is its only route. The
+/// computer side stays on 127.0.0.1.
 struct Cut {
     addr: SocketAddr,
     open: Arc<AtomicBool>,
@@ -191,9 +202,16 @@ struct Cut {
 
 impl Cut {
     async fn start(computer: SocketAddr) -> Self {
-        let bind = || tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0));
-        let front = Arc::new(bind().await.unwrap());
-        let back = Arc::new(bind().await.unwrap());
+        let front = Arc::new(
+            tokio::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))
+                .await
+                .expect(NEEDS_IPV6),
+        );
+        let back = Arc::new(
+            tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap(),
+        );
         let addr = front.local_addr().unwrap();
         let open = Arc::new(AtomicBool::new(true));
         let phone: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
@@ -426,10 +444,21 @@ impl Scene {
         let public = *SecretKey::from_bytes(key.secret_bytes())
             .public()
             .as_bytes();
+        let mut plan = EndpointPlan::loopback(computer);
+        if computer.is_ipv6() {
+            // The phone of a cut (issue #639): only `[::1]`, so that the cut
+            // is its only route to the computer.
+            plan.bind_addr = Some(SocketAddr::from((Ipv6Addr::LOCALHOST, 0)));
+        }
         let net = Arc::new(
-            IrohNetwork::bind(&key, EndpointPlan::loopback(computer), Arc::new(|| true))
+            IrohNetwork::bind(&key, plan, Arc::new(|| true))
                 .await
-                .unwrap(),
+                .unwrap_or_else(|error| {
+                    if computer.is_ipv6() {
+                        panic!("{NEEDS_IPV6}: {error}")
+                    }
+                    panic!("the phone endpoint did not bind: {error}")
+                }),
         );
         let list_dir = tempfile::tempdir().unwrap();
         let list = PairedList::in_dir(list_dir.path());
@@ -1352,47 +1381,29 @@ async fn remote_scenario_the_whole_path_of_a_phone() {
         )
     })
     .await;
-    // A new try of the removed phone reaches the key check and is refused.
-    // The proof that it reached the key check: the loop of the computer
-    // accepts one more connection (with no relay, a removed phone is a
-    // stranger until the key check).
-    //
-    // A try can also fail before the loop accepts it. The endpoint of the
-    // phone learned the real address of the computer in earlier
-    // connections, so `iroh` also sends Initials there, not only through
-    // the cut. The computer answers each unvalidated Initial with a Retry,
-    // and its token holds the address that it went to. When the Initial
-    // with the token then comes by the other route, `noq` refuses the token
-    // (`INVALID_TOKEN`) before the loop sees it, and the connect fails in a
-    // few ms. Such a try proves nothing about the key check, so the phone
-    // tries again, at most 5 times.
-    let mut refused = None;
+    // A new try of the removed phone reaches the key check and is refused
+    // with `NotPaired`. Only the computer can cause `Stopped { NotPaired }`:
+    // the close comes in a protected packet, and the computer sends it only
+    // for a key that is not in the list. Since issue #638 the client reads
+    // that close also when it comes during its connect, and it dials again
+    // by itself after a refused Retry token (section 8.5). A try that still
+    // fails before the key check ends `Retrying`, and the phone tries again,
+    // at most 5 times. No try may connect.
+    let mut refused = false;
     for _ in 0..5 {
-        let accepted = scene.service.gate_counts().unwrap().accepted;
         let state = a.try_after_poke("the try of a removed phone ends").await;
         assert!(!connected(&state), "a removed phone connected: {state:?}");
-        if scene.service.gate_counts().unwrap().accepted > accepted {
-            refused = Some(state);
-            break;
-        }
-    }
-    let state = refused.expect("no try of the removed phone reached the key check");
-    // The computer closes with `NotPaired` right after its side of the
-    // handshake. When that close comes before the connect of the client
-    // ends, the client reads a failed connect: "no answer" (review of PR
-    // #621, P1-A). Both ends are a refusal.
-    assert!(
-        matches!(
+        if matches!(
             state,
             LinkState::Stopped {
                 reason: Reason::NotPaired
-            } | LinkState::Retrying {
-                reason: Reason::Unreachable,
-                ..
             }
-        ),
-        "{state:?}"
-    );
+        ) {
+            refused = true;
+            break;
+        }
+    }
+    assert!(refused, "no try of the removed phone got `NotPaired`");
     assert!(!scene.has_phone("Pixel"));
 
     a.stop().await;
