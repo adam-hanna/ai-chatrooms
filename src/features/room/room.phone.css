@@ -274,6 +274,26 @@
   }
 }
 
+/*
+ * Upright with the keyboard open: Android makes the page lower by the height
+ * of the keyboard (mobile/plugins/insets), so the rules of a low screen above
+ * apply, but the screen is narrow. The line that stays in view must keep its
+ * one line, or it covers the composer: the count of the requests goes away
+ * while the keyboard is open (it comes back when the keyboard closes), and a
+ * long name scrolls in its line.
+ */
+@media (max-height: 520px) and (max-width: 480px) {
+  [data-form="phone"] .room-phone-top .room-phone-requests {
+    display: none;
+  }
+
+  [data-form="phone"] .room-phone-top h1 {
+    overflow-x: auto;
+    overflow-y: hidden;
+    white-space: nowrap;
+  }
+}
+
 [data-form="phone"] .room-phone {
   /* The line that stays in view: a button of 44 px and its padding. */
   --room-phone-side-line: calc(44px + 2 * var(--space-1) + 1px);

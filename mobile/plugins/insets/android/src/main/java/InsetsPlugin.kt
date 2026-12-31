@@ -4,6 +4,7 @@ import android.app.Activity
 import android.util.Log
 import android.view.View
 import android.webkit.WebView
+import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import app.tauri.annotation.TauriPlugin
@@ -25,10 +26,20 @@ class InsetsPlugin(private val activity: Activity) : Plugin(activity) {
     private var last: List<Int>? = null
 
     override fun load(webView: WebView) {
-        activity.runOnUiThread { listen() }
+        val owner = webView.context as? Activity ?: activity
+        owner.runOnUiThread { listen(owner) }
     }
 
-    private fun listen() {
+    // Android can make the activity again (for example after a change of
+    // the navigation bar), and Tauri loads a plugin only one time. So each
+    // return to the front sets the listener on the content view of the
+    // activity of now. A second call on the same view only puts the
+    // listener there again.
+    override fun onResume(activity: AppCompatActivity) {
+        listen(activity)
+    }
+
+    private fun listen(activity: Activity) {
         val content = activity.findViewById<View>(android.R.id.content)
         if (content == null) {
             Log.w(TAG, "phone: the window has no content view: the padding of the system bars was not set")

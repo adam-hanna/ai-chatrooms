@@ -26,7 +26,8 @@ kotlin {
 }
 
 dependencies {
-    // The version of the Tauri library (WindowInsetsCompat).
+    // The versions of the Tauri library (WindowInsetsCompat, AppCompatActivity).
     implementation("androidx.core:core-ktx:1.7.0")
+    implementation("androidx.appcompat:appcompat:1.6.0")
     implementation(project(":tauri-android"))
 }

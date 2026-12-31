@@ -60,10 +60,15 @@ wait_for_text() {
   return 1
 }
 
-# Forwards the debugging port of the WebView of the app process now.
+# Forwards the debugging port of the WebView of the app process now (another
+# app on the image can have a WebView with a port too).
 forward() {
-  local socket
-  socket=$(adb shell cat /proc/net/unix | grep -oE 'webview_devtools_remote_[0-9]+' | head -n 1)
+  local pid socket
+  pid=$(adb shell pidof "$package" | tr -d '\r' | awk '{print $1}')
+  if [ -z "$pid" ]; then
+    return 1
+  fi
+  socket=$(adb shell cat /proc/net/unix | grep -oE "webview_devtools_remote_$pid\b" | head -n 1)
   if [ -z "$socket" ]; then
     return 1
   fi
