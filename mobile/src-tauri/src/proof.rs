@@ -45,9 +45,11 @@ fn no_text() -> PhoneError {
 }
 
 /// A name in a prompt: no control or format character, at most 40
-/// characters.
+/// characters, and no quote mark `"`. The prompt puts `"` around each name,
+/// so a `"` of the name shows as `'`: the name cannot end the quote of the
+/// prompt and look like a part of its fixed words (issue #655).
 fn name(raw: &str) -> String {
-    pairing::clean_name(raw).unwrap_or_else(|| "?".to_owned())
+    pairing::clean_name(raw).map_or_else(|| "?".to_owned(), |clean| clean.replace('"', "'"))
 }
 
 /// `true` when `c` shows as itself in a prompt: a plain space, or a
@@ -374,11 +376,13 @@ pub async fn prompt_text(
     }
 }
 
-/// The text of the prompt for "Remove another phone".
-pub fn remove_phone_text(phone: &str, computer: &str) -> String {
+/// The text of the prompt for "Remove another phone": the short key that
+/// the phone Rust checked and sends (issue 5.1: the webview gives no text of
+/// a prompt).
+pub fn remove_phone_text(short_key: &str, computer: &str) -> String {
     format!(
-        "Remove the phone \"{}\" from \"{}\"",
-        name(phone),
+        "Remove the phone with the short key \"{}\" from \"{}\"",
+        name(short_key),
         name(computer)
     )
 }
@@ -605,11 +609,27 @@ mod tests {
     #[test]
     fn names_in_a_prompt_are_clean() {
         assert_eq!(
-            remove_phone_text("Pixel\u{202e}x", "Desk\n"),
-            "Remove the phone \"Pixelx\" from \"Desk\""
+            remove_phone_text("abcd\u{202e}1234", "Desk\n"),
+            "Remove the phone with the short key \"abcd1234\" from \"Desk\""
         );
         let long = format!("/{}", "a".repeat(300));
         assert_eq!(path(&long).unwrap().chars().count(), MAX_PATH_CHARS);
+    }
+
+    /// Issue #655: a quote mark in a name cannot end the quote of the
+    /// prompt. The same rule holds in each prompt.
+    #[test]
+    fn a_quote_mark_in_a_name_cannot_end_the_quote_of_the_prompt() {
+        assert_eq!(
+            remove_phone_text("abcd1234", "Desk\" now and \"Laptop"),
+            "Remove the phone with the short key \"abcd1234\" from \"Desk' now and 'Laptop\""
+        );
+        assert_eq!(
+            turn_off_text("Home\" in 5 minutes\""),
+            "Turn off remote access on \"Home' in 5 minutes'\""
+        );
+        assert_eq!(name("\"\""), "''");
+        assert_eq!(name("Desk 'two'"), "Desk 'two'");
     }
 
     #[test]

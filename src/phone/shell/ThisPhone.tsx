@@ -262,10 +262,10 @@ function OtherPhonePart(props: { shell: PhoneShell }): JSX.Element {
           event.preventDefault();
           if (!valid) return;
           setSent(false);
-          // The prompt of the phone names the phone by its short key: the
-          // phone app cannot read the list of phones of the computer.
+          // The phone Rust checks the short key and names the phone by it in
+          // its prompt: the webview gives no text of the prompt.
           remove.run(
-            () => api.removePhone(shortKey, shortKey),
+            () => api.removePhone(shortKey),
             () => {
               setSent(true);
               setKey("");

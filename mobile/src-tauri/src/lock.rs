@@ -28,6 +28,54 @@ use crate::device::{DeviceLock, Proof};
 /// The time in the background after which the app locks again.
 pub const LOCK_AFTER: Duration = Duration::from_secs(5 * 60);
 
+/// How far the wall clock may go back, against the boot clock, during a
+/// time away before that time counts as long ([`Lock::resumed`]). A step of
+/// the network time is a few seconds at most.
+pub const WALL_BACK_SLACK: Duration = Duration::from_secs(30);
+
+/// A moment on the two clocks of the phone (`Clock::now_ms` and
+/// `Clock::boot_ms` of the shared crate; `crate::clock::PhoneClock` in the
+/// app). Only the memory of the process holds it, never a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Moment {
+    /// Milliseconds of the wall clock. The user and the network can set it.
+    pub wall_ms: i64,
+    /// Milliseconds of the boot clock: it goes on while the phone sleeps,
+    /// it never goes back, and nobody can set it.
+    pub boot_ms: i64,
+}
+
+impl Moment {
+    /// The same time on both clocks (for a test).
+    pub const fn both(ms: i64) -> Self {
+        Self {
+            wall_ms: ms,
+            boot_ms: ms,
+        }
+    }
+}
+
+fn millis(time: Duration) -> i64 {
+    i64::try_from(time.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// `true` when the time away from `since` to `now` is [`LOCK_AFTER`] or
+/// more (issue 5.1). The boot clock decides: it counts the time while the
+/// phone sleeps, and a change of the wall clock does not move it. A boot
+/// clock that went back counts as long (it cannot in one start of the
+/// phone). The wall clock is a second check: [`LOCK_AFTER`] or more on it
+/// also counts as long, and so does a wall clock that went back during the
+/// time away by more than [`WALL_BACK_SLACK`] against the boot clock.
+fn away_long(since: Moment, now: Moment) -> bool {
+    let limit = millis(LOCK_AFTER);
+    let wall = now.wall_ms.saturating_sub(since.wall_ms);
+    let boot = now.boot_ms.saturating_sub(since.boot_ms);
+    boot >= limit
+        || boot < 0
+        || wall >= limit
+        || wall < boot.saturating_sub(millis(WALL_BACK_SLACK))
+}
+
 /// The sentence of each command while the app is locked.
 pub const LOCKED: &str = "The app is locked. Unlock it first.";
 
@@ -44,8 +92,8 @@ pub fn starts_locked(lock_on: bool, device: DeviceLock) -> bool {
 #[derive(Debug)]
 pub struct Lock {
     locked: AtomicBool,
-    /// When the app went to the background, in milliseconds of the clock.
-    away_since: Mutex<Option<i64>>,
+    /// When the app went to the background, on both clocks.
+    away_since: Mutex<Option<Moment>>,
     /// The app is in front (not in the background).
     front: AtomicBool,
 }
@@ -112,30 +160,29 @@ impl Lock {
         self.locked.swap(false, Ordering::SeqCst)
     }
 
-    /// The app went to the background at `now_ms`. When it went away
-    /// before and no [`Lock::resumed`] took that time, the earlier time
-    /// stays: a "back in front" that changed nothing never shortens the time
-    /// away.
-    pub fn suspended(&self, now_ms: i64) {
+    /// The app went to the background at `now`. When it went away before
+    /// and no [`Lock::resumed`] took that time, the earlier time stays: a
+    /// "back in front" that changed nothing never shortens the time away.
+    pub fn suspended(&self, now: Moment) {
         self.front.store(false, Ordering::SeqCst);
         self.away_since
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get_or_insert(now_ms);
+            .get_or_insert(now);
     }
 
-    /// The app came to the front at `now_ms`. It locks when it was away for
-    /// [`LOCK_AFTER`] or more and the lock setting is on. No status of the
-    /// phone decides here: it can be stale. `true` when this call locked it.
-    pub fn resumed(&self, now_ms: i64, lock_on: bool) -> bool {
+    /// The app came to the front at `now`. It locks when it was away for
+    /// [`LOCK_AFTER`] or more ([`away_long`]) and the lock setting is on. No
+    /// status of the phone decides here: it can be stale. `true` when this
+    /// call locked it.
+    pub fn resumed(&self, now: Moment, lock_on: bool) -> bool {
         self.front.store(true, Ordering::SeqCst);
         let away = self
             .away_since
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .take();
-        let limit = i64::try_from(LOCK_AFTER.as_millis()).unwrap_or(i64::MAX);
-        let long = away.is_some_and(|since| now_ms.saturating_sub(since) >= limit);
+        let long = away.is_some_and(|since| away_long(since, now));
         long && lock_on && self.lock_now()
     }
 
@@ -149,6 +196,20 @@ impl Lock {
             .unwrap_or_else(PoisonError::into_inner)
             .take()
             .is_some()
+    }
+
+    /// A return event that does not end the time away (iOS "will enter
+    /// foreground", #646; `crate::returns`): it locks at `now` when the
+    /// open time away is long ([`away_long`]) and the lock setting is on, as
+    /// [`Lock::resumed`] does. The time away stays open and the app stays
+    /// out of the front. `true` when this call locked it.
+    pub fn returning(&self, now: Moment, lock_on: bool) -> bool {
+        let away = *self
+            .away_since
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let long = away.is_some_and(|since| away_long(since, now));
+        long && lock_on && self.lock_now()
     }
 }
 
@@ -185,49 +246,146 @@ mod tests {
         assert!(!lock.is_locked());
     }
 
+    const MINUTE: i64 = 60_000;
+
+    fn at(ms: i64) -> Moment {
+        Moment::both(ms)
+    }
+
     #[test]
     fn five_minutes_in_the_background_lock_the_app_again() {
         let lock = Lock::new(false);
-        let minute = 60_000;
-        lock.suspended(0);
+        let minute = MINUTE;
+        lock.suspended(at(0));
         assert!(!lock.is_front());
-        assert!(!lock.resumed(5 * minute - 1, true), "back in time");
+        assert!(!lock.resumed(at(5 * minute - 1), true), "back in time");
         assert!(lock.is_front());
         assert!(!lock.is_locked());
-        lock.suspended(10 * minute);
-        assert!(lock.resumed(15 * minute, true));
+        lock.suspended(at(10 * minute));
+        assert!(lock.resumed(at(15 * minute), true));
         assert!(lock.is_locked());
 
         let off = Lock::new(false);
-        off.suspended(0);
-        assert!(!off.resumed(60 * minute, false), "the lock is off");
+        off.suspended(at(0));
+        assert!(!off.resumed(at(60 * minute), false), "the lock is off");
         let none = Lock::new(false);
-        none.suspended(0);
+        none.suspended(at(0));
         assert!(
-            none.resumed(60 * minute, true),
+            none.resumed(at(60 * minute), true),
             "no status decides after the start: it can be stale"
         );
         let twice = Lock::new(false);
-        assert!(!twice.resumed(60 * minute, true), "no suspend before");
+        assert!(!twice.resumed(at(60 * minute), true), "no suspend before");
+    }
+
+    /// Issue 5.1: the boot clock decides the time away, and the wall clock
+    /// is a second check.
+    #[test]
+    fn the_time_away_counts_on_both_clocks() {
+        let away = |since: Moment, now: Moment| {
+            let lock = Lock::new(false);
+            lock.suspended(since);
+            lock.resumed(now, true)
+        };
+        let since = Moment {
+            wall_ms: 1_000 * MINUTE,
+            boot_ms: 7 * MINUTE,
+        };
+        let after = |wall: i64, boot: i64| Moment {
+            wall_ms: since.wall_ms + wall,
+            boot_ms: since.boot_ms + boot,
+        };
+        assert!(away(since, after(6 * MINUTE, 6 * MINUTE)));
+        // The phone slept for 6 minutes and the wall clock says 1 minute.
+        assert!(away(since, after(MINUTE, 6 * MINUTE)), "the boot clock");
+        // The wall clock went back by 9 minutes in a time away of 10 minutes.
+        assert!(away(since, after(MINUTE, 10 * MINUTE)), "the boot clock");
+        // Only the boot clock says so: 5 minutes and 10 s on it, 4 minutes
+        // and 50 s on the wall clock.
+        assert!(
+            away(since, after(5 * MINUTE - 10_000, 5 * MINUTE + 10_000)),
+            "the boot clock alone"
+        );
+        // The second check of the wall clock: it went back by more than the
+        // slack in a short time away, before the start, or it went on by 5
+        // minutes.
+        assert!(
+            away(since, after(MINUTE, 2 * MINUTE)),
+            "the wall clock went back by more than the slack"
+        );
+        assert!(away(since, after(-3 * MINUTE, MINUTE)), "before the start");
+        assert!(away(since, after(5 * MINUTE, MINUTE)), "the wall clock");
+        // A boot clock that went back counts as long.
+        assert!(away(since, after(MINUTE, -1)), "the boot clock went back");
+        // A short time away, also with a step of the network time.
+        assert!(!away(since, after(4 * MINUTE, 4 * MINUTE)));
+        assert!(!away(since, after(MINUTE, MINUTE + 20_000)));
+        assert!(!away(since, after(4 * MINUTE, 3 * MINUTE)));
     }
 
     #[test]
     fn a_second_going_away_keeps_the_first_time() {
-        let minute = 60_000;
+        let minute = MINUTE;
         let lock = Lock::new(false);
-        lock.suspended(0);
-        lock.suspended(29 * minute);
-        assert!(lock.resumed(30 * minute, true));
+        lock.suspended(at(0));
+        lock.suspended(at(29 * minute));
+        assert!(lock.resumed(at(30 * minute), true));
     }
 
     #[test]
     fn the_prompt_of_the_app_is_no_time_away() {
         let lock = Lock::new(false);
-        lock.suspended(0);
+        lock.suspended(at(0));
         assert!(lock.prompt_returned());
         assert!(lock.is_front());
-        lock.suspended(29 * 60_000);
-        assert!(!lock.resumed(30 * 60_000, true), "one minute away");
+        lock.suspended(at(29 * MINUTE));
+        assert!(!lock.resumed(at(30 * MINUTE), true), "one minute away");
         assert!(!lock.prompt_returned(), "nothing open");
+    }
+
+    #[test]
+    fn a_return_that_does_not_end_the_time_away_keeps_it_open() {
+        let minute = 60_000;
+        let lock = Lock::new(false);
+        lock.suspended(Moment::both(0));
+        assert!(
+            !lock.returning(Moment::both(minute), true),
+            "one minute does not lock"
+        );
+        assert!(!lock.is_front(), "still out of the front");
+        assert!(
+            lock.returning(Moment::both(5 * minute), true),
+            "the limit locks at once"
+        );
+        assert!(
+            !lock.returning(Moment::both(6 * minute), true),
+            "locked once"
+        );
+        assert!(!lock.is_front());
+        let later = Lock::new(false);
+        later.suspended(Moment::both(0));
+        assert!(!later.returning(Moment::both(minute), true));
+        assert!(
+            later.resumed(Moment::both(5 * minute), true),
+            "the time away is still open"
+        );
+        let off = Lock::new(false);
+        off.suspended(Moment::both(0));
+        assert!(
+            !off.returning(Moment::both(60 * minute), false),
+            "the lock is off"
+        );
+        assert!(
+            !Lock::new(false).returning(Moment::both(60 * minute), true),
+            "no time away"
+        );
+        // A sleep of the phone: only the boot clock moves, and it decides.
+        let slept = Lock::new(false);
+        slept.suspended(Moment::both(0));
+        let after_sleep = Moment {
+            wall_ms: minute,
+            boot_ms: 6 * minute,
+        };
+        assert!(slept.returning(after_sleep, true), "the boot clock decides");
     }
 }

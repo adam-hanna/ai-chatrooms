@@ -43,6 +43,7 @@ compile_error!(
 mod app;
 #[cfg(mobile)]
 mod camera;
+pub mod clock;
 pub mod device;
 pub mod keys;
 pub mod licences;
@@ -53,6 +54,7 @@ pub mod notices;
 pub mod phone;
 pub mod plog;
 pub mod proof;
+pub mod returns;
 pub mod scan;
 #[cfg(target_os = "android")]
 mod screen;

@@ -9,7 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use aichatrooms_remote::client::{BoxFuture, EndpointPlan, IrohNetwork, Network, SystemClock};
+use aichatrooms_remote::client::{BoxFuture, EndpointPlan, IrohNetwork, Network};
 use aichatrooms_remote::identity::DeviceKey;
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -23,6 +23,7 @@ use crate::phone::{
     ComputerView, NetworkMaker, PairingView, Parts, Phone, PhoneError, PhoneView, Removed,
 };
 use crate::plog::LogBuffer;
+use crate::returns::{self, Back};
 use crate::settings::{Patch, PhoneSettings};
 use crate::ui::Ui;
 
@@ -126,7 +127,22 @@ fn device(app: &AppHandle) -> Arc<dyn Device> {
     }
 }
 
+/// The variable of the simulator run of `mobile.yml`
+/// (`mobile/scripts/launch-ios.sh`): with `1`, a debug build with the mock
+/// computer asks no question about notifications. Nobody can answer the
+/// question on the simulator, and while it shows, iOS keeps the app not
+/// active, so the run cannot see the return of the app (#646).
+#[cfg(all(feature = "mock-computer", debug_assertions, mobile))]
+const NO_NOTICE_QUESTION: &str = "AICHATROOMS_NO_NOTICE_QUESTION";
+
 fn notifier(app: &AppHandle) -> Arc<dyn Notifier> {
+    #[cfg(all(feature = "mock-computer", debug_assertions, mobile))]
+    {
+        if std::env::var_os(NO_NOTICE_QUESTION).is_some_and(|value| value == "1") {
+            tracing::info!("phone: no question about notifications in this run");
+            return Arc::new(crate::notices::LogNotifier);
+        }
+    }
     #[cfg(mobile)]
     {
         Arc::new(crate::notices::MobileNotifier(app.clone()))
@@ -155,7 +171,7 @@ async fn start(app: AppHandle, log: LogBuffer) -> Result<Arc<Phone>, String> {
         notifier: notifier(&app),
         ui: Arc::new(TauriUi(app.clone())),
         networks,
-        clock: Arc::new(SystemClock),
+        clock: Arc::new(crate::clock::PhoneClock),
         app_version: app.package_info().version.to_string(),
         log,
         start_unlocked,
@@ -302,15 +318,8 @@ async fn phone_rename_computer(
 }
 
 #[tauri::command]
-async fn phone_remove_phone(
-    slot: State<'_, Slot>,
-    phone_key: String,
-    phone_name: String,
-) -> Result<(), PhoneError> {
-    phone(&slot)
-        .await?
-        .remove_phone(&phone_key, &phone_name)
-        .await
+async fn phone_remove_phone(slot: State<'_, Slot>, phone_key: String) -> Result<(), PhoneError> {
+    phone(&slot).await?.remove_phone(&phone_key).await
 }
 
 #[tauri::command]
@@ -423,6 +432,9 @@ pub fn run() {
                     crate::camera::going_away(window.app_handle());
                     tauri::async_runtime::spawn(async move { phone.tell_interest().await });
                 }
+                // Android: `onResume`. iOS: "will enter foreground"; the
+                // scene is not active yet. `crate::returns` decides which
+                // return event ends a time away on which system (#646).
                 #[cfg(mobile)]
                 tauri::WindowEvent::Resumed => {
                     tracing::info!("phone: window event: Resumed");
@@ -431,24 +443,37 @@ pub fn run() {
                     let mark = phone.coming_back();
                     let app = window.app_handle().clone();
                     tauri::async_runtime::spawn(async move {
-                        phone.resumed_from(mark).await;
+                        phone.back_from(mark, Back::Foreground).await;
                         end_scan_when_locked(&app, &phone);
                     });
                 }
                 // On iOS, `Suspended` is "will resign active" and also comes
-                // for a system sheet (the Face ID prompt of the app itself),
-                // after which no `Resumed` comes. The focus that comes back
-                // ends that state. Not verified on a phone (issue 4.2). The
-                // prompt of the app lock and the camera question of a scan
-                // do not wait for it (`Phone::sheet_answered`).
+                // for a system sheet (Control Center, the notification
+                // centre, the Face ID prompt of the app itself), after which
+                // no `Resumed` comes. The app has a scene manifest
+                // (`Info.ios.plist`, #646), so tao sends `Focused(true)` at
+                // "did become active": on iOS the only event that ends a time
+                // away. Not verified on a phone (#536). The prompt of the app
+                // lock does not wait for it (`Phone::ask`, #649).
                 tauri::WindowEvent::Focused(true) => {
                     tracing::info!("phone: window event: Focused(true)");
                     let mark = phone.coming_back();
                     let app = window.app_handle().clone();
                     tauri::async_runtime::spawn(async move {
-                        phone.resumed_from(mark).await;
+                        phone.back_from(mark, Back::Active).await;
                         end_scan_when_locked(&app, &phone);
                     });
+                }
+                // iOS ended the one scene of the app (or the app ends): tao
+                // gives the next scene no window, and it cannot stop the
+                // event loop on iOS. So the app stops here, and the next open
+                // is a new start, locked when the app lock is on (#646).
+                tauri::WindowEvent::Destroyed
+                    if returns::stops_when_the_window_ends(returns::THIS_SYSTEM) =>
+                {
+                    tracing::info!("phone: window event: Destroyed; the app stops");
+                    drop(phone);
+                    std::process::exit(0);
                 }
                 tauri::WindowEvent::Focused(false) => {
                     tracing::info!("phone: window event: Focused(false)");

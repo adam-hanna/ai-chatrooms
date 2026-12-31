@@ -1,9 +1,17 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- Merged into the Info.plist that `tauri ios` makes (docs/design-phone.md, sections 8.1, 16.1 and 20.2).
-     iOS stops a scan with no camera text, so mobile/scripts/check-ipa.sh checks that the .ipa holds it (#613). -->
+     iOS stops a scan with no camera text, so mobile/scripts/check-ipa.sh checks that the .ipa holds it (#613).
+     The scene manifest (#646): with it, tao gives the app an event at "did become active" (Focused(true)),
+     so the cover goes after Control Center or the notification centre. One scene only. tao gives the scene
+     its own delegate, so the manifest names no class. check-ipa.sh checks that the .ipa holds it. -->
 <plist version="1.0">
 <dict>
+  <key>UIApplicationSceneManifest</key>
+  <dict>
+    <key>UIApplicationSupportsMultipleScenes</key>
+    <false/>
+  </dict>
   <key>NSCameraUsageDescription</key>
   <string>AI Chatrooms uses the camera only to read the pairing code that your computer shows.</string>
   <key>NSFaceIDUsageDescription</key>

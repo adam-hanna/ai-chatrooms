@@ -633,6 +633,56 @@ pub mod test_phone {
         Ok(frames)
     }
 
+    /// What one pairing session gave the phone.
+    #[derive(Debug)]
+    pub struct PairOutcome {
+        /// Each frame of the computer.
+        pub frames: Vec<PairFromComputer>,
+        /// With no frame: the application close code of the computer, when
+        /// the computer closed the connection in `wait`. `None` with a
+        /// frame, and when the connection ended in another way.
+        pub close_code: Option<u64>,
+    }
+
+    /// [`pair`], with the close code of the computer when it sent no frame.
+    /// Section 7.4: a pairing connection has no close code, so a refused
+    /// pairing connection closes with the code 0 (issue 5.1).
+    ///
+    /// # Errors
+    ///
+    /// A text when the connection fails before the `Hello` in another way
+    /// than an application close.
+    pub async fn pair_outcome(
+        endpoint: &Endpoint,
+        addr: EndpointAddr,
+        hello: &PairFromPhone,
+        wait: Duration,
+    ) -> Result<PairOutcome, String> {
+        let mut link = match open(endpoint, addr, hello, wait).await {
+            Ok(link) => link,
+            Err((_, Some(ConnectionError::ApplicationClosed(close)))) => {
+                return Ok(PairOutcome {
+                    frames: Vec::new(),
+                    close_code: Some(close.error_code.into_inner()),
+                });
+            }
+            Err((text, _)) => return Err(text),
+        };
+        let frames = link.rest(wait).await;
+        let close_code = if frames.is_empty() {
+            match tokio::time::timeout(wait, link.connection.closed()).await {
+                Ok(ConnectionError::ApplicationClosed(close)) => {
+                    Some(close.error_code.into_inner())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        link.close();
+        Ok(PairOutcome { frames, close_code })
+    }
+
     /// A connection of a paired phone after its `Welcome`.
     pub struct PhoneLink {
         pub connection: Connection,

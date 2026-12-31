@@ -111,6 +111,29 @@ impl Rig {
         frames
     }
 
+    /// One pairing session with `hello` from an endpoint of `key` that the
+    /// computer must refuse with no frame. Section 7.4: a pairing
+    /// connection has no close code, so the computer closes it with the
+    /// code 0 (issue 5.1).
+    async fn refused_with_no_frame(
+        &self,
+        key: SecretKey,
+        hello: &aichatrooms_remote::pairing::PairFromPhone,
+    ) {
+        let phone = endpoint(key).await;
+        let outcome =
+            test_phone::pair_outcome(&phone, self.service.endpoint_addr().unwrap(), hello, WAIT)
+                .await
+                .unwrap();
+        phone.close().await;
+        assert!(outcome.frames.is_empty(), "{outcome:?}");
+        assert_eq!(
+            outcome.close_code,
+            Some(0),
+            "a refused pairing connection closes with the code 0: {outcome:?}"
+        );
+    }
+
     /// A whole pairing of a new phone: its device key.
     async fn pair_phone(&self, name: &str) -> SecretKey {
         let device = SecretKey::generate();
@@ -323,11 +346,12 @@ async fn the_pairing_key_works_only_in_its_pairing_window() {
     let hello = hello_for(&text, &SecretKey::generate(), "Pixel");
     // "Cancel" ends the window: the old pairing key gets no frame.
     rig.service.cancel_pairing();
-    assert!(rig.pair_with(&text, &hello).await.is_empty());
+    let old_key = || test_phone::pairing_key(&text).unwrap();
+    rig.refused_with_no_frame(old_key(), &hello).await;
     // A new code replaces the old one: the old key gets no frame either.
     let new_text = rig.code().await;
     assert_ne!(new_text, text);
-    assert!(rig.pair_with(&text, &hello).await.is_empty());
+    rig.refused_with_no_frame(old_key(), &hello).await;
     assert!(rig.service.view().phones.is_empty());
 }
 
@@ -347,10 +371,11 @@ async fn the_code_ends_after_its_life() {
         })
     );
     assert!(rig.service.pairing_public_key().is_none());
-    let frames = rig
-        .pair_with(&text, &hello_for(&text, &SecretKey::generate(), "Pixel"))
-        .await;
-    assert!(frames.is_empty(), "{frames:?}");
+    rig.refused_with_no_frame(
+        test_phone::pairing_key(&text).unwrap(),
+        &hello_for(&text, &SecretKey::generate(), "Pixel"),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -358,11 +383,8 @@ async fn a_pairing_session_whose_handshake_proves_another_key_is_refused() {
     let rig = rig().await;
     let text = rig.code().await;
     let hello = hello_for(&text, &SecretKey::generate(), "Pixel");
-    let other = endpoint(SecretKey::generate()).await;
-    let frames = test_phone::pair(&other, rig.service.endpoint_addr().unwrap(), &hello, WAIT)
-        .await
-        .unwrap_or_default();
-    assert!(frames.is_empty(), "{frames:?}");
+    rig.refused_with_no_frame(SecretKey::generate(), &hello)
+        .await;
     // The code is not used: the real phone still pairs.
     assert_eq!(rig.step(), Some(PairingStep::ShowCode));
     let frames = rig.pair_with(&text, &hello).await;
@@ -964,7 +986,7 @@ async fn a_phone_removes_another_phone_only_with_a_valid_confirmation() {
     );
     assert_eq!(rig.service.view().phones.len(), 1);
     // The same request ID again is refused in this boot.
-    assert!(!rig.service.claim_request_id(&id));
+    assert!(!rig.service.claim_request_id(first.public().as_bytes(), &id));
 }
 
 #[tokio::test]
