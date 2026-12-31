@@ -16,6 +16,10 @@ name: Mobile
 #   store of the OS): the unsigned arm64 .apk and the unsigned .ipa.
 #   `android_release` also runs mobile/scripts/sign-apk-test.sh on its .apk:
 #   sign-apk.sh passes with a new test key and fails for a wrong certificate.
+#   Before that it checks the Android libraries of the app (no Google Play
+#   services, no ML Kit) and runs the decode test of the scan plugin
+#   (mobile/scripts/scan-checks.mjs, #647), as the job `android` of
+#   release.yml does.
 #   The files of these jobs go into no release.
 #
 # The mock computer has recorded answers with invented data
@@ -316,6 +320,17 @@ jobs:
           tauri="$GITHUB_WORKSPACE/node_modules/.bin/tauri"
           "$tauri" android init --ci
           "$tauri" android build --apk --target aarch64 --ci
+
+      # #647: the .apk holds no library of Google Play services or ML Kit,
+      # and the decode test of the scan plugin passes. Both run Gradle in the
+      # project that the build made (mobile/scripts/scan-checks.mjs).
+      - name: Check the Android libraries (no Google Play services, no ML Kit)
+        shell: bash
+        run: node mobile/scripts/scan-checks.mjs libraries mobile/src-tauri/gen/android
+
+      - name: Test the decoder of the camera scan
+        shell: bash
+        run: node mobile/scripts/scan-checks.mjs decoder-test mobile/src-tauri/gen/android
 
       - name: Check the .apk
         shell: bash

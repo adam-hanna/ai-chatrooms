@@ -78,6 +78,7 @@ const DEPENDENCIES: &[&str] = &[
     "tauri",
     "tauri-build",
     "tauri-plugin-aichatrooms-insets",
+    "tauri-plugin-aichatrooms-scan",
     "tauri-plugin-barcode-scanner",
     "tauri-plugin-biometric",
     "tauri-plugin-notification",
@@ -290,12 +291,14 @@ fn the_two_macros_stay_in_their_places_and_nothing_else_brings_code_in() {
     let files = rust_files();
     assert!(files.len() > 10, "the walk found the files: {files:?}");
     assert!(files.iter().any(|(name, _)| name == "build/android.rs"));
-    assert!(
-        files
-            .iter()
-            .any(|(name, _)| name == "../plugins/insets/src/lib.rs"),
-        "the walk reads the local plugins"
-    );
+    for plugin in ["insets", "scan"] {
+        assert!(
+            files
+                .iter()
+                .any(|(name, _)| *name == format!("../plugins/{plugin}/src/lib.rs")),
+            "the walk reads the local plugin {plugin}"
+        );
+    }
     let found = problems(&files);
     assert!(
         found.is_empty(),
@@ -388,8 +391,8 @@ fn plugin_problems(text: &str) -> Vec<String> {
 fn the_local_plugins_forbid_unchecked_code_and_have_known_dependencies() {
     let folders = plugin_folders();
     assert!(
-        !folders.is_empty(),
-        "mobile/plugins/ holds the insets plugin"
+        folders.len() >= 2,
+        "mobile/plugins/ holds the insets plugin and the scan plugin"
     );
     for folder in folders {
         let text = std::fs::read_to_string(folder.join("Cargo.toml")).unwrap();
@@ -466,6 +469,13 @@ fn the_check_finds_each_way_in() {
             "the keyword in a local plugin",
             with(
                 "../plugins/insets/src/lib.rs",
+                &format!("fn _x() {{ {k} {{}} }}\n"),
+            ),
+        ),
+        (
+            "the keyword in the scan plugin",
+            with(
+                "../plugins/scan/build.rs",
                 &format!("fn _x() {{ {k} {{}} }}\n"),
             ),
         ),

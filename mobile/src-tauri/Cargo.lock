@@ -73,6 +73,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-aichatrooms-insets",
+ "tauri-plugin-aichatrooms-scan",
  "tauri-plugin-barcode-scanner",
  "tauri-plugin-biometric",
  "tauri-plugin-notification",
@@ -4879,6 +4880,14 @@ dependencies = [
 
 [[package]]
 name = "tauri-plugin-aichatrooms-insets"
+version = "0.1.0"
+dependencies = [
+ "tauri",
+ "tauri-plugin",
+]
+
+[[package]]
+name = "tauri-plugin-aichatrooms-scan"
 version = "0.1.0"
 dependencies = [
  "tauri",
