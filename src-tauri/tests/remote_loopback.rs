@@ -1547,7 +1547,7 @@ enum Phase {
 /// What the two routes saw, and when they force the refusal.
 struct RouteState {
     phase: Phase,
-    /// The port of the phone of each `Retry` that went to the phone.
+    /// The port of the phone of the `Retry` of each connect.
     retries: Vec<u16>,
     /// The refusals that went to the phone.
     refused: usize,
@@ -1583,19 +1583,19 @@ fn is_retry(packet: &[u8]) -> bool {
     packet.len() > 5 && packet[0] & 0xf0 == 0xf0 && packet[1..5] == [0, 0, 0, 1]
 }
 
-/// A QUIC version 1 `Initial` packet with no token: the first packets of a
-/// new connect. The type and the token length have no header protection.
-fn is_first_initial(packet: &[u8]) -> bool {
+/// The destination connection ID of a QUIC version 1 `Initial` packet with
+/// no token: the first packets of a connect, also when the phone sends them
+/// again. A new connect has a new ID. The type, the IDs and the token length
+/// have no header protection.
+fn first_initial(packet: &[u8]) -> Option<Vec<u8>> {
     if packet.len() < 7 || packet[0] & 0xb0 != 0x80 || packet[1..5] != [0, 0, 0, 1] {
-        return false;
+        return None;
     }
-    let dcid = 6 + usize::from(packet[5]);
-    let Some(&scid_len) = packet.get(dcid) else {
-        return false;
-    };
-    let token = dcid + 1 + usize::from(scid_len);
+    let dcid_end = 6 + usize::from(packet[5]);
+    let scid_len = *packet.get(dcid_end)?;
+    let token = dcid_end + 1 + usize::from(scid_len);
     // A token length of 0 is the one byte 0 (a QUIC varint).
-    packet.get(token) == Some(&0)
+    (packet.get(token) == Some(&0)).then(|| packet[6..dcid_end].to_vec())
 }
 
 impl TwoRoutes {
@@ -1627,6 +1627,8 @@ impl TwoRoutes {
                 // `Retry` of the connect.
                 let mut last = 0usize;
                 let mut retry_route = 0usize;
+                // The connection ID of the first packets of the connect.
+                let mut connect: Option<Vec<u8>> = None;
                 let mut bufs = [
                     vec![0u8; 65_536],
                     vec![0u8; 65_536],
@@ -1653,8 +1655,13 @@ impl TwoRoutes {
                         let mut st = state.lock().unwrap();
                         if up {
                             last = route;
-                            if is_first_initial(&packet) {
-                                st.phase = Phase::Fresh;
+                            if let Some(id) = first_initial(&packet) {
+                                // A packet that the phone sends again keeps
+                                // the phase of its connect.
+                                if connect.as_ref() != Some(&id) {
+                                    connect = Some(id);
+                                    st.phase = Phase::Fresh;
+                                }
                             }
                             match st.phase {
                                 Phase::Fresh => Some((route, false)),
