@@ -54,6 +54,7 @@ pub mod notices;
 pub mod phone;
 pub mod plog;
 pub mod proof;
+pub mod returns;
 pub mod scan;
 #[cfg(target_os = "android")]
 mod screen;

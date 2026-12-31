@@ -15,14 +15,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aichatrooms_phone::device::{Device, DeviceLock, NO_DEVICE_LOCK, Proof, ScriptedDevice};
-use aichatrooms_phone::lock::LOCKED;
+use aichatrooms_phone::lock::{LOCK_AFTER, LOCKED};
 use aichatrooms_phone::notices::{self, RecordingNotifier};
 use aichatrooms_phone::phone::{
     CAN_SCAN, COMPUTER_CHANGED, LOCKED_AFTER_CHANGE, NOT_CONFIRMED, NetworkMaker, PAIRING_STOPPED,
     PROMPT_FAILED, Parts, Phone, PhoneError, SENT_WHILE_LOCKED, STARTED_AGAIN,
 };
 use aichatrooms_phone::plog::LogBuffer;
-use aichatrooms_phone::scan::{Failed, LIMITS, ScanState, Scanner};
+use aichatrooms_phone::returns::{Back, System};
+use aichatrooms_phone::scan::{Failed, LIMITS, Limits, ScanState, Scanner};
 use aichatrooms_phone::settings::{self, Patch};
 use aichatrooms_phone::standin::{self, Answer, StandIn};
 use aichatrooms_phone::ui::{self, RecordingUi};
@@ -2307,6 +2308,8 @@ enum Step {
     GoAwayTwice(Duration),
     /// The app locks.
     Lock,
+    /// After this time, iOS sends "did become active" (in a task).
+    ActiveLater(Duration),
 }
 
 /// The permission of the test camera: the state before the request, the
@@ -2349,6 +2352,10 @@ struct TestCamera {
     clock: Arc<ManualClock>,
     access: Access,
     in_permission: Step,
+    /// Runs in the request, before it returns.
+    in_request: Step,
+    /// Runs after the request returned, in the second read.
+    after_request: Step,
     in_scan: Step,
     checks: std::sync::atomic::AtomicUsize,
     scans: std::sync::atomic::AtomicUsize,
@@ -2361,6 +2368,8 @@ impl TestCamera {
             clock: clock.clone(),
             access,
             in_permission: Step::Nothing,
+            in_request: Step::Nothing,
+            after_request: Step::Nothing,
             in_scan: Step::Nothing,
             checks: std::sync::atomic::AtomicUsize::new(0),
             scans: std::sync::atomic::AtomicUsize::new(0),
@@ -2380,6 +2389,14 @@ impl TestCamera {
                 self.clock.advance(time);
             }
             Step::Lock => self.phone.lock_now().await,
+            Step::ActiveLater(time) => {
+                let phone = self.phone.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(time).await;
+                    let mark = phone.coming_back();
+                    phone.back_on(System::Ios, mark, Back::Active).await;
+                });
+            }
         }
     }
 
@@ -2405,12 +2422,16 @@ impl Scanner for TestCamera {
                 self.run(self.in_permission).await;
                 return Ok(self.access.before.to_owned());
             }
+            self.run(self.after_request).await;
             self.access.after.map(str::to_owned).ok_or(Failed)
         })
     }
 
     fn request(&self) -> BoxFuture<'_, Result<String, Failed>> {
-        Box::pin(async move { self.access.answer.map(str::to_owned).ok_or(Failed) })
+        Box::pin(async move {
+            self.run(self.in_request).await;
+            self.access.answer.map(str::to_owned).ok_or(Failed)
+        })
     }
 
     fn scan(&self) -> BoxFuture<'_, Result<String, Failed>> {
@@ -2451,6 +2472,277 @@ async fn an_answer_with_no_question_keeps_the_time_away() {
         );
         clock.advance(Duration::from_secs(60 * 60));
         rig.phone.resumed().await;
+        assert!(rig.phone.is_locked(), "an hour away locks at the return");
+    }
+}
+
+/// #646: a "going away" after the request of the permission step returned
+/// is not the camera question, also when the question gave no "going away"
+/// of its own. The answer then changes nothing: the cover stays, no camera
+/// starts, and a return an hour later locks.
+#[tokio::test]
+async fn a_going_away_after_the_request_returned_is_not_the_question() {
+    for access in [ASKED_YES, ASKED_NO] {
+        let (rig, clock) = camera_rig().await;
+        let state = ScanState::default();
+        let mut camera = TestCamera::new(&rig, &clock, access);
+        camera.after_request = Step::GoAway(Duration::ZERO);
+        rig.phone
+            .scan_code(&state, &camera, LIMITS)
+            .await
+            .unwrap_err();
+        assert_eq!(camera.scans(), 0, "no camera while the app is away");
+        assert_eq!(
+            rig.ui.events().last().unwrap(),
+            &(ui::PHONE_COVER.to_owned(), json!({ "cover": true })),
+            "the cover stays"
+        );
+        clock.advance(Duration::from_secs(60 * 60));
+        rig.phone.resumed().await;
+        assert!(rig.phone.is_locked(), "an hour away locks at the return");
+    }
+
+    // The question gave its "going away" before the request returned, and
+    // one more came after that point: the answer changes nothing either.
+    let (rig, clock) = camera_rig().await;
+    let state = ScanState::default();
+    let mut camera = TestCamera::new(&rig, &clock, ASKED_YES);
+    camera.in_permission = Step::GoAway(Duration::from_secs(5));
+    camera.after_request = Step::GoAway(Duration::ZERO);
+    rig.phone
+        .scan_code(&state, &camera, LIMITS)
+        .await
+        .unwrap_err();
+    assert_eq!(camera.scans(), 0);
+    clock.advance(Duration::from_secs(60 * 60));
+    rig.phone.resumed().await;
+    assert!(rig.phone.is_locked());
+}
+
+/// #646: a system sheet that the app did not open (Control Center, the
+/// notification centre) gives a "going away", and on iOS the end of the
+/// sheet gives `Focused(true)` at "did become active". That return takes
+/// the return rule of the lock: a short sheet takes the cover off with no
+/// lock, a sheet of [`LOCK_AFTER`] or more locks first. A second return
+/// event of the same trip (`Resumed`, then `Focused(true)`) changes
+/// nothing more.
+#[tokio::test]
+async fn the_end_of_a_system_sheet_takes_the_return_rule() {
+    let (rig, clock) = camera_rig().await;
+    rig.phone.going_away();
+    assert_eq!(
+        rig.ui.events().last().unwrap(),
+        &(ui::PHONE_COVER.to_owned(), json!({ "cover": true }))
+    );
+    clock.advance(Duration::from_secs(20));
+    let mark = rig.phone.coming_back();
+    rig.phone.resumed_from(mark).await;
+    assert!(!rig.phone.is_locked(), "a short sheet does not lock");
+    assert_eq!(
+        rig.ui.events().last().unwrap(),
+        &(ui::PHONE_COVER.to_owned(), json!({ "cover": false })),
+        "the cover goes at the end of the sheet"
+    );
+
+    rig.phone.going_away();
+    clock.advance(LOCK_AFTER);
+    rig.ui.clear();
+    for _ in 0..2 {
+        let mark = rig.phone.coming_back();
+        rig.phone.resumed_from(mark).await;
+    }
+    assert!(rig.phone.is_locked(), "a sheet at the limit locks");
+    let names = rig.ui.names();
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| *name == ui::PHONE_LOCKED)
+            .count(),
+        1,
+        "one lock for the trip: {names:?}"
+    );
+    assert_eq!(
+        names[..2],
+        [ui::PHONE_LOCKED.to_owned(), ui::PHONE_COVER.to_owned()],
+        "the lock screen is there before the cover goes"
+    );
+}
+
+/// The last value of `phone://cover` in the events of the UI.
+fn cover_of(rig: &Rig) -> Option<Value> {
+    rig.ui
+        .events()
+        .into_iter()
+        .rev()
+        .find(|(name, _)| name == ui::PHONE_COVER)
+        .map(|(_, value)| value)
+}
+
+/// The count of `phone://locked` in the events of the UI.
+fn locks_of(rig: &Rig) -> usize {
+    rig.ui
+        .names()
+        .iter()
+        .filter(|name| *name == ui::PHONE_LOCKED)
+        .count()
+}
+
+/// Review of PR #653, P1-1: on iOS, "will enter foreground" (`Resumed`)
+/// does not end the time away. The scene can stay not active after it, and
+/// then a trip to the background sends no event. So the time away stays
+/// open and the cover stays on, and the next return after a long time
+/// locks. "Did become active" then applies the full rule once.
+#[tokio::test]
+async fn on_ios_a_return_that_is_not_active_keeps_the_time_away() {
+    let (rig, clock) = camera_rig().await;
+    rig.phone.going_away();
+    clock.advance(Duration::from_secs(60));
+    let mark = rig.phone.coming_back();
+    rig.phone.back_on(System::Ios, mark, Back::Foreground).await;
+    assert_eq!(
+        cover_of(&rig),
+        Some(json!({ "cover": true })),
+        "the cover stays"
+    );
+    assert!(!rig.phone.is_locked(), "one minute does not lock");
+    // No event: the scene goes back to the background from "not active".
+    clock.suspend(Duration::from_secs(60 * 60));
+    let mark = rig.phone.coming_back();
+    rig.phone.back_on(System::Ios, mark, Back::Foreground).await;
+    assert!(
+        rig.phone.is_locked(),
+        "the time away of the first trip locks"
+    );
+    assert_eq!(cover_of(&rig), Some(json!({ "cover": true })));
+    let mark = rig.phone.coming_back();
+    rig.phone.back_on(System::Ios, mark, Back::Active).await;
+    assert!(rig.phone.is_locked());
+    assert_eq!(cover_of(&rig), Some(json!({ "cover": false })));
+    assert_eq!(locks_of(&rig), 1, "one lock for the trip");
+}
+
+/// On iOS only "did become active" takes the cover off. A short trip does
+/// not lock, and a later trip counts from its own "going away".
+#[tokio::test]
+async fn on_ios_only_did_become_active_takes_the_cover_off() {
+    let (rig, clock) = camera_rig().await;
+    rig.phone.going_away();
+    clock.advance(Duration::from_secs(20));
+    let mark = rig.phone.coming_back();
+    rig.phone.back_on(System::Ios, mark, Back::Foreground).await;
+    assert_eq!(cover_of(&rig), Some(json!({ "cover": true })));
+    rig.phone.back_on(System::Ios, mark, Back::Active).await;
+    assert_eq!(cover_of(&rig), Some(json!({ "cover": false })));
+    assert!(!rig.phone.is_locked());
+
+    rig.phone.going_away();
+    clock.suspend(LOCK_AFTER);
+    let mark = rig.phone.coming_back();
+    rig.phone.back_on(System::Ios, mark, Back::Active).await;
+    assert!(rig.phone.is_locked(), "a trip at the limit locks");
+}
+
+/// On iOS, "will enter foreground" at the limit locks at once, before the
+/// scene is active: the lock screen is there under the cover. "Did become
+/// active" then takes the cover off with no second lock.
+#[tokio::test]
+async fn on_ios_will_enter_foreground_at_the_limit_locks_at_once() {
+    let (rig, clock) = camera_rig().await;
+    rig.phone.going_away();
+    clock.suspend(LOCK_AFTER);
+    rig.ui.clear();
+    let mark = rig.phone.coming_back();
+    rig.phone.back_on(System::Ios, mark, Back::Foreground).await;
+    assert!(rig.phone.is_locked());
+    assert_eq!(
+        rig.ui.names(),
+        [ui::PHONE_LOCKED.to_owned()],
+        "no cover off"
+    );
+    rig.phone.back_on(System::Ios, mark, Back::Active).await;
+    assert_eq!(cover_of(&rig), Some(json!({ "cover": false })));
+    assert_eq!(locks_of(&rig), 1);
+}
+
+/// Android does not change: `onResume` ends the time away, and the cover
+/// goes. A later "going away" makes an older return change nothing.
+#[tokio::test]
+async fn on_android_each_return_event_ends_the_time_away() {
+    for back in [Back::Foreground, Back::Active] {
+        let (rig, clock) = camera_rig().await;
+        rig.phone.going_away();
+        clock.advance(Duration::from_secs(20));
+        let mark = rig.phone.coming_back();
+        rig.phone.back_on(System::Android, mark, back).await;
+        assert_eq!(cover_of(&rig), Some(json!({ "cover": false })));
+        assert!(!rig.phone.is_locked());
+        rig.phone.going_away();
+        rig.phone.back_on(System::Android, mark, back).await;
+        assert_eq!(
+            cover_of(&rig),
+            Some(json!({ "cover": true })),
+            "a late return"
+        );
+    }
+}
+
+/// Short limits for the scans of the iOS rules (the wait for the return).
+const IOS_LIMITS: Limits = Limits {
+    back: Duration::from_millis(300),
+    ..LIMITS
+};
+
+/// On iOS the answer to the camera question ends no time away. The scan
+/// waits for "did become active", and the camera starts after it.
+#[tokio::test]
+async fn on_ios_the_answer_waits_for_did_become_active() {
+    let (rig, clock) = camera_rig().await;
+    let state = ScanState::default();
+    let mut camera = TestCamera::new(&rig, &clock, ASKED_YES);
+    camera.in_permission = Step::GoAway(Duration::from_secs(5));
+    camera.after_request = Step::ActiveLater(Duration::from_millis(50));
+    let code = rig
+        .phone
+        .scan_code_on(System::Ios, &state, &camera, IOS_LIMITS)
+        .await
+        .unwrap();
+    assert_eq!(
+        (code.as_str(), camera.scans()),
+        ("aichatrooms-pair:test", 1)
+    );
+    assert_eq!(cover_of(&rig), Some(json!({ "cover": false })));
+    assert!(!rig.phone.is_locked());
+}
+
+/// On iOS, with no "did become active" after the answer, no camera starts
+/// and the time away stays open: the question with its own "going away",
+/// and a "going away" inside the request. A return an hour later locks.
+#[tokio::test]
+async fn on_ios_the_answer_alone_ends_no_time_away() {
+    for (in_permission, in_request) in [
+        (Step::GoAway(Duration::ZERO), Step::Nothing),
+        (Step::Nothing, Step::GoAway(Duration::ZERO)),
+    ] {
+        let (rig, clock) = camera_rig().await;
+        let state = ScanState::default();
+        let mut camera = TestCamera::new(&rig, &clock, ASKED_YES);
+        camera.in_permission = in_permission;
+        camera.in_request = in_request;
+        let ended = rig
+            .phone
+            .scan_code_on(System::Ios, &state, &camera, IOS_LIMITS)
+            .await
+            .unwrap_err();
+        assert_ne!(ended.message, LOCKED);
+        assert_eq!(camera.scans(), 0, "no camera while the app is not active");
+        assert_eq!(
+            cover_of(&rig),
+            Some(json!({ "cover": true })),
+            "the cover stays"
+        );
+        clock.suspend(Duration::from_secs(60 * 60));
+        let mark = rig.phone.coming_back();
+        rig.phone.back_on(System::Ios, mark, Back::Active).await;
         assert!(rig.phone.is_locked(), "an hour away locks at the return");
     }
 }

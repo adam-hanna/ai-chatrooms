@@ -41,7 +41,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use aichatrooms_remote::client::{
     self, BoxFuture, CallError, CallRequest, Challenged, Clock, Link, LinkConfig, LinkEvent,
@@ -61,6 +61,7 @@ use crate::lock::{self, Lock};
 use crate::notices::{self, Notice, Notifier};
 use crate::plog::LogBuffer;
 use crate::proof::{self, Reads};
+use crate::returns::{self, Back, System};
 use crate::scan::{Limits, ScanHost, ScanState, Scanner};
 use crate::settings::{Patch, PhoneSettings, SettingsFile};
 use crate::ui::{self, Ui};
@@ -586,10 +587,29 @@ impl Phone {
         scanner: &dyn Scanner,
         limits: Limits,
     ) -> Result<String, PhoneError> {
+        self.scan_code_on(returns::THIS_SYSTEM, state, scanner, limits)
+            .await
+    }
+
+    /// [`Phone::scan_code`] with the rules of `system` for the answer to the
+    /// camera question ([`returns::answer_ends_time_away`]).
+    ///
+    /// # Errors
+    ///
+    /// Locked, or the error of the scan.
+    pub async fn scan_code_on(
+        self: &Arc<Self>,
+        system: System,
+        state: &ScanState,
+        scanner: &dyn Scanner,
+        limits: Limits,
+    ) -> Result<String, PhoneError> {
         let since = self.ticket()?;
         let host = ScanAt {
+            system,
             phone: self,
             mark: self.coming_back(),
+            at_request: OnceLock::new(),
         };
         let result = state.scan(scanner, limits, &host).await;
         self.release(since, result, PhoneError::locked())
@@ -599,8 +619,10 @@ impl Phone {
     /// question of a scan (#613), with the mark `mark` taken before the
     /// question. Call it only when the OS showed the question: the user can
     /// answer a question only while the app is in front (iOS: a tap;
-    /// Android: the answer comes at the return to the app). iOS may send no
-    /// return event after a system sheet. So when exactly one "going away"
+    /// Android: the answer comes at the return to the app). The answer of
+    /// the plugin can come before the return event (Android: `Resumed`;
+    /// iOS: `Focused(true)` at "did become active", #646), and the camera
+    /// starts at the answer. So when exactly one "going away"
     /// came since `mark` and no return took it, the answer applies the
     /// return rule of the lock ([`Phone::resumed_from`]): a time away of
     /// [`crate::lock::LOCK_AFTER`] or more locks, then the cover goes. The
@@ -742,6 +764,44 @@ impl Phone {
         self.say_interest().await;
         if let Some(link) = self.link().await {
             link.poke();
+        }
+    }
+
+    /// The window event `back` came at the mark `mark` (`app.rs`). On this
+    /// system, see [`Phone::back_on`].
+    pub async fn back_from(&self, mark: u64, back: Back) {
+        self.back_on(returns::THIS_SYSTEM, mark, back).await;
+    }
+
+    /// The window event `back` came at the mark `mark` on `system`. When
+    /// the event ends a time away there ([`returns::ends_time_away`]), this
+    /// is [`Phone::resumed_from`]. Else it only locks when the open time away
+    /// is at the limit: the time away stays open and the cover stays on
+    /// (#646).
+    pub async fn back_on(&self, system: System, mark: u64, back: Back) {
+        if returns::ends_time_away(system, back) {
+            self.resumed_from(mark).await;
+        } else {
+            self.not_active_yet();
+        }
+    }
+
+    /// A return event that does not end the time away. It needs no mark: it
+    /// ends nothing, and a lock at the limit is right also after a newer
+    /// "going away", which keeps the earlier time.
+    fn not_active_yet(&self) {
+        let lock_on = self.settings.load().settings.lock;
+        let locked = {
+            let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            let locked = self.lock.returning(self.moment(), lock_on);
+            if locked {
+                self.ui.emit(ui::PHONE_LOCKED, &Value::Null);
+            }
+            locked
+        };
+        if locked {
+            tracing::info!("phone: locked after the time in the background");
+            self.forget_room();
         }
     }
 
@@ -1629,20 +1689,37 @@ impl Phone {
 /// The app around the permission step of a scan that started at the mark
 /// `mark` ([`Phone::scan_code`]).
 struct ScanAt<'a> {
+    system: System,
     phone: &'a Arc<Phone>,
     mark: u64,
+    /// The mark when the request of the permission step returned.
+    at_request: OnceLock<u64>,
 }
 
 impl ScanHost for ScanAt<'_> {
     /// Only when the OS showed the camera question (`asked`) does the
     /// answer apply the return rule of the lock ([`Phone::sheet_answered`]).
     /// With no question, a "going away" since `mark` is a real one: the
-    /// answer changes nothing.
+    /// answer changes nothing. The one "going away" must also have come
+    /// before the request returned (#646): a "going away" after that point
+    /// is not the question, so the answer then changes nothing either. On
+    /// iOS the answer never ends a time away: only "did become active" does
+    /// ([`returns::answer_ends_time_away`]), and the scan waits for it.
     fn answered(&self, asked: bool) {
-        if asked && self.phone.sheet_answered(self.mark) {
+        let alone = self.at_request.get() == Some(&(self.mark + 1));
+        let ends = returns::answer_ends_time_away(self.system);
+        if asked && ends && alone && self.phone.sheet_answered(self.mark) {
             let phone = self.phone.clone();
             tokio::spawn(async move { phone.tell_interest().await });
         }
+    }
+
+    fn request_returned(&self) {
+        let _ = self.at_request.set(self.phone.coming_back());
+    }
+
+    fn waits_for_return(&self) -> bool {
+        !returns::answer_ends_time_away(self.system)
     }
 
     /// The app is unlocked and in front.

@@ -70,6 +70,15 @@ if [ -z "$camera_text" ] || [ "$camera" != "$camera_text" ]; then
   echo "check-ipa: the app does not hold the camera text of Info.ios.plist (NSCameraUsageDescription: \"$camera\")" >&2
   exit 1
 fi
+# The scene manifest of Info.ios.plist, with one scene (#646). With no
+# manifest, iOS gives the app no event when it is active again after Control
+# Center, and the cover of the app lock stays.
+scenes=$(/usr/libexec/PlistBuddy -c 'Print :UIApplicationSceneManifest:UIApplicationSupportsMultipleScenes' "$app/Info.plist" 2> /dev/null || true)
+if [ "$scenes" != "false" ]; then
+  echo "check-ipa: the app does not hold the scene manifest of Info.ios.plist with one scene (UIApplicationSupportsMultipleScenes: \"$scenes\")" >&2
+  exit 1
+fi
+echo "check-ipa: the app holds the scene manifest with one scene"
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")
 if [ -n "$expected" ] && [ "$version" != "${expected%%-*}" ]; then
   echo "check-ipa: the app has the version $version, not ${expected%%-*}" >&2

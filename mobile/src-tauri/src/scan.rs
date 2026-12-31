@@ -8,14 +8,12 @@
 //!   scan would replace it with no answer.
 //! - The camera starts right after the answer to the permission question,
 //!   when the app says that it may ([`ScanHost::may_start`]: the app is
-//!   unlocked and in front). No return event is needed: iOS gives no event
-//!   at the end of a system sheet (the camera question, Face ID, Control
-//!   Center). With no scene manifest, tao 0.38.1 sends `Suspended` at "will
-//!   resign active", `Resumed` only at "will enter foreground", and
-//!   `Focused(true)` only when the window becomes key again. So a "going
-//!   away" during the permission step does not end the scan; the app
-//!   decides at the answer, and [`Permission::asked`] tells it if the OS
-//!   showed a question.
+//!   unlocked and in front). On Android the answer comes before `Resumed`,
+//!   and the app decides at the answer ([`Permission::asked`] tells it if
+//!   the OS showed a question). On iOS only "did become active" ends a time
+//!   away (`crate::returns`, #646), so the scan waits up to [`Limits::back`]
+//!   for it ([`ScanHost::waits_for_return`]). A "going away" during the
+//!   permission step does not end the scan.
 //! - A "going away" or a "leave" (Back) while the camera runs ends the scan
 //!   with the plugin command `cancel`, but not in the first
 //!   [`Limits::setup`] of the scan. The plugin gives no "started" event, and
@@ -84,7 +82,8 @@ pub trait Scanner: Send + Sync {
 }
 
 /// The permission step. A decided permission ([`GRANTED`] or [`DENIED`])
-/// sends no request. Else the request goes out, and the state is read
+/// sends no request. Else the request goes out, `host` hears that it
+/// returned ([`ScanHost::request_returned`]), and the state is read
 /// again: the answer counts as a question ([`Permission::asked`]) only when
 /// the state changed. An answer that changes nothing (iOS gives "prompt"
 /// also for a camera that the phone does not allow to change, so no
@@ -94,7 +93,7 @@ pub trait Scanner: Send + Sync {
 /// # Errors
 ///
 /// An error of the plugin in the first read or in the request.
-pub async fn permission(scanner: &dyn Scanner) -> Result<Permission, Failed> {
+pub async fn permission(scanner: &dyn Scanner, host: &dyn ScanHost) -> Result<Permission, Failed> {
     let before = scanner.check().await?;
     if before == GRANTED || before == DENIED {
         return Ok(Permission {
@@ -103,6 +102,7 @@ pub async fn permission(scanner: &dyn Scanner) -> Result<Permission, Failed> {
         });
     }
     let answer = scanner.request().await?;
+    host.request_returned();
     let asked = match scanner.check().await {
         Ok(after) => after != before,
         Err(Failed) => false,
@@ -118,6 +118,18 @@ pub trait ScanHost: Sync {
     /// The permission step got its answer. `asked`: the OS showed the
     /// camera question ([`Permission::asked`]).
     fn answered(&self, asked: bool);
+    /// The request of the permission step returned, before the second read
+    /// of the state. [`ScanHost::answered`] can then refuse a "going away"
+    /// that came after this point: it is not the question. A host that does
+    /// not keep this point ends no time away at the answer.
+    fn request_returned(&self) {}
+    /// After the answer, the scan waits up to [`Limits::back`] until the
+    /// camera may start ([`ScanHost::may_start`]): the answer does not end
+    /// a time away, and the return event of the OS comes right after it
+    /// (iOS: "did become active", #646). The default: no wait.
+    fn waits_for_return(&self) -> bool {
+        false
+    }
     /// The camera may start now: the app is unlocked and in front.
     fn may_start(&self) -> bool;
 }
@@ -129,12 +141,20 @@ pub struct Limits {
     pub scan: Duration,
     /// No `cancel` before the scan has run this long.
     pub setup: Duration,
+    /// The longest wait for the return event after the answer
+    /// ([`ScanHost::waits_for_return`]).
+    pub back: Duration,
 }
+
+/// How often the scan reads [`ScanHost::may_start`] while it waits for the
+/// return event.
+const BACK_POLL: Duration = Duration::from_millis(50);
 
 /// The times of the app.
 pub const LIMITS: Limits = Limits {
     scan: Duration::from_secs(120),
     setup: Duration::from_secs(2),
+    back: Duration::from_secs(3),
 };
 
 #[derive(Default)]
@@ -213,13 +233,19 @@ impl ScanState {
             id
         };
         let _end = EndRun { state: self, id };
-        let permission = match tokio::time::timeout_at(deadline, permission(scanner)).await {
+        let permission = match tokio::time::timeout_at(deadline, permission(scanner, host)).await {
             Ok(Ok(permission)) => permission,
             Ok(Err(Failed)) | Err(_) => return Err(PhoneError::unavailable(NO_ANSWER)),
         };
         host.answered(permission.asked);
         if !permission.granted {
             return Err(PhoneError::invalid(NO_PERMISSION));
+        }
+        if host.waits_for_return() {
+            let until = deadline.min(Instant::now() + limits.back);
+            while !host.may_start() && !self.left(id) && Instant::now() < until {
+                tokio::time::sleep(BACK_POLL).await;
+            }
         }
         // The check and the start in one hold: a "leave" sees the start, or
         // the start sees the "leave". The app can lock or go away in the
@@ -245,6 +271,15 @@ impl ScanState {
                 Err(PhoneError::unavailable(NO_CODE))
             }
         }
+    }
+
+    /// The user left the scan `id` in the permission step ([`Self::leave`]),
+    /// or the scan is no longer the one that runs.
+    fn left(&self, id: u64) -> bool {
+        self.lock()
+            .run
+            .as_ref()
+            .is_none_or(|run| run.id != id || matches!(run.phase, Phase::Asking { left: true }))
     }
 
     /// The app goes away (`Suspended`). Gives the scan to end with
@@ -312,6 +347,7 @@ mod tests {
     const TEST_LIMITS: Limits = Limits {
         scan: Duration::from_secs(120),
         setup: Duration::from_secs(2),
+        back: Duration::from_secs(3),
     };
 
     /// The app: it counts the answers and says if the camera may start.
@@ -684,14 +720,131 @@ mod tests {
         ];
         for (states, answer, expected, requests) in cases {
             let script = Script::new(states, answer);
-            let got = permission(&script).await.unwrap();
+            let host = TestHost::open();
+            let got = permission(&script, &host).await.unwrap();
             assert_eq!(got, expected, "{states:?} {answer:?}");
             assert_eq!(script.requests.load(Ordering::SeqCst), requests);
         }
         // An error of the first read or of the request: no answer.
-        assert!(permission(&Script::new(&[None], None)).await.is_err());
+        let host = TestHost::open();
+        assert!(
+            permission(&Script::new(&[None], None), &host)
+                .await
+                .is_err()
+        );
         let failed = Script::new(&[Some("prompt")], None);
-        assert!(permission(&failed).await.is_err());
+        assert!(permission(&failed, &host).await.is_err());
+    }
+
+    /// #646: the host hears the return of the request after the request and
+    /// before the second read of the state, once. A decided permission and
+    /// a failed request give no such point.
+    #[tokio::test]
+    async fn the_host_hears_the_return_of_the_request_before_the_second_read() {
+        /// Keeps the count of reads still to come at each return.
+        struct Order<'a> {
+            script: &'a Script,
+            seen: Mutex<Vec<(usize, usize)>>,
+        }
+        impl ScanHost for Order<'_> {
+            fn answered(&self, _asked: bool) {}
+            fn request_returned(&self) {
+                let reads = self.script.states.lock().unwrap().len();
+                let requests = self.script.requests.load(Ordering::SeqCst);
+                self.seen.lock().unwrap().push((reads, requests));
+            }
+            fn may_start(&self) -> bool {
+                true
+            }
+        }
+        type Case = (&'static [Option<&'static str>], Option<&'static str>, bool);
+        let cases: [Case; 4] = [
+            (&[Some("prompt"), Some(GRANTED)], Some(GRANTED), true),
+            (&[Some("prompt"), None], Some(GRANTED), true),
+            (&[Some(GRANTED)], None, false),
+            (&[Some("prompt")], None, false),
+        ];
+        for (states, answer, returned) in cases {
+            let script = Script::new(states, answer);
+            let order = Order {
+                script: &script,
+                seen: Mutex::new(Vec::new()),
+            };
+            let _ = permission(&script, &order).await;
+            let expected = if returned { vec![(1, 1)] } else { Vec::new() };
+            assert_eq!(*order.seen.lock().unwrap(), expected, "{states:?}");
+        }
+    }
+
+    /// #646: a host that waits for the return event starts the camera when
+    /// the app may start within [`Limits::back`], and else ends the scan at
+    /// that limit with no camera. A host with no wait decides at once. A
+    /// "leave" ends the wait.
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_for_the_return_has_a_limit() {
+        struct Returns {
+            waits: bool,
+            front_at: Option<Instant>,
+        }
+        impl ScanHost for Returns {
+            fn answered(&self, _asked: bool) {}
+            fn waits_for_return(&self) -> bool {
+                self.waits
+            }
+            fn may_start(&self) -> bool {
+                self.front_at.is_some_and(|at| Instant::now() >= at)
+            }
+        }
+        let limits = Limits {
+            scan: Duration::from_secs(10),
+            setup: Duration::from_secs(2),
+            back: Duration::from_secs(3),
+        };
+        let second = Duration::from_secs(1);
+        // (waits, in front after, camera starts, the wait ends after)
+        let cases = [
+            (true, Some(second), 1, second),
+            (true, None, 0, limits.back),
+            (false, Some(second), 0, Duration::ZERO),
+        ];
+        for (waits, front_after, scans, ends_after) in cases {
+            let state = ScanState::default();
+            let scanner = FakeScanner::default();
+            let start = Instant::now();
+            let host = Returns {
+                waits,
+                front_at: front_after.map(|after| start + after),
+            };
+            let ended = state.scan(&scanner, limits, &host).await.unwrap_err();
+            assert_eq!(ended.message, NO_CODE);
+            assert_eq!(scanner.scans(), scans, "{waits} {front_after:?}");
+            if scans == 0 {
+                let waited = Instant::now() - start;
+                assert!(
+                    waited >= ends_after && waited < ends_after + second,
+                    "{waited:?}"
+                );
+            }
+        }
+
+        // A "leave" in the wait ends it at once, with no camera.
+        let state = Arc::new(ScanState::default());
+        let scanner = Arc::new(FakeScanner::default());
+        let (task_state, task_scanner) = (state.clone(), scanner.clone());
+        let start = Instant::now();
+        let scan = tokio::spawn(async move {
+            let host = Returns {
+                waits: true,
+                front_at: None,
+            };
+            task_state.scan(&*task_scanner, limits, &host).await
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(state.leave(), None);
+        let ended = scan.await.unwrap().unwrap_err();
+        assert_eq!(ended.message, NO_CODE);
+        assert_eq!(scanner.scans(), 0);
+        assert!(Instant::now() - start < second);
     }
 
     /// Verify round 5, P3-1: the app goes away after the answer and before
@@ -747,6 +900,7 @@ mod tests {
         let limits = Limits {
             scan: Duration::from_secs(3),
             setup: Duration::from_secs(2),
+            back: Duration::from_secs(3),
         };
         let state = Arc::new(ScanState::default());
         let scanner = Arc::new(FakeScanner::default());

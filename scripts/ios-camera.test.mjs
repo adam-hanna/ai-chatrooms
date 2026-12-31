@@ -43,7 +43,13 @@ describe("the scan probe of the simulator run", () => {
     expect(noCode).toContain("Type the code");
     expect(launch).toContain('xcrun simctl privacy "$device" grant camera "$bundle"\n');
     expect(launch).toContain(`SIMCTL_CHILD_${variable}=1 xcrun simctl launch`);
-    expect(launch).toContain(`grep -qF "phone: scan probe: unavailable: ${noCode}" "$log"`);
+    expect(launch).toContain(`probe_end="phone: scan probe: unavailable: ${noCode}"\n`);
+    // The whole line: from the file of the app, else from the system log.
+    const file = rustConstant("PROBE_FILE");
+    expect(launch).toContain(`-name ${file} -type f`);
+    expect(launch).toContain('grep -qxF -- "$probe_end" "$probe_file"; then');
+    expect(launch).toContain('elif ! grep -qF -- "$probe_end" "$log"; then');
+    expect(rust).toContain('std::fs::write(&file, format!("{line}\\n"))');
     expect(launch.indexOf("grant camera")).toBeLessThan(launch.indexOf("xcrun simctl launch"));
   });
 
@@ -96,6 +102,11 @@ function appPlist(camera) {
   <string>0.2.0</string>
   <key>CFBundleSupportedPlatforms</key>
   <array><string>iPhoneOS</string></array>
+  <key>UIApplicationSceneManifest</key>
+  <dict>
+    <key>UIApplicationSupportsMultipleScenes</key>
+    <false/>
+  </dict>
 ${entry}</dict>
 </plist>
 `;

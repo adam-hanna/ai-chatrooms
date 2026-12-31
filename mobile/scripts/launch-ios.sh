@@ -28,6 +28,20 @@
 # At the end, one more start with no camera permission records the camera
 # question of iOS (it fails nothing).
 #
+# A fourth proof, for the return of the app (#646): a trip to the Settings app
+# of the simulator and back. With the scene manifest of Info.ios.plist, tao
+# sends `Focused(true)` at "did become active". So the log must show
+# `Suspended`, then `Resumed`, then `Focused(true)`, and the screen must show
+# <room name> again: on iOS only `Focused(true)` takes the cover of the app
+# lock off (mobile/src-tauri/src/returns.rs). The simulator cannot
+# open Control Center, so only a real iPhone shows the event after a system
+# sheet (docs/design-phone.md, section 24).
+#
+# Each start sets AICHATROOMS_NO_NOTICE_QUESTION=1: the mock build then asks
+# no question about notifications. Nobody answers it on the simulator, and
+# while it shows, iOS keeps the app not active (the fourth proof needs an
+# active app) and the cover can hide the screen of the first proof.
+#
 # The out folder gets the screenshot, the text that OCR read and the log of the
 # app. On a failure it also gets the system log of the simulator for the app
 # and the crash reports of the app. The data is the invented data of the
@@ -100,7 +114,7 @@ xcrun simctl privacy "$device" grant camera "$bundle"
 launched=no
 for attempt in 1 2 3; do
   sleep 10
-  if started=$(SIMCTL_CHILD_AICHATROOMS_SCAN_PROBE=1 xcrun simctl launch --terminate-running-process "$device" "$bundle"); then
+  if started=$(SIMCTL_CHILD_AICHATROOMS_NO_NOTICE_QUESTION=1 SIMCTL_CHILD_AICHATROOMS_SCAN_PROBE=1 xcrun simctl launch --terminate-running-process "$device" "$bundle"); then
     echo "$started"
     launched=yes
     break
@@ -163,8 +177,20 @@ if ! grep -qF -- "$room" "$out/ocr.txt"; then
 fi
 echo "launch-ios: the screen shows \"$room\""
 
+# The end of the probe: from its file in the temporary folder of the app
+# (`camera::PROBE_FILE`), else from the system log. The system log can cut a
+# line of the app, when several lines come in one read of the stdout pipe of
+# Tauri; the file has the whole line.
+probe_end="phone: scan probe: unavailable: No code was read. Type the code that the computer shows."
+probe_file=""
+if data=$(xcrun simctl get_app_container "$device" "$bundle" data 2> /dev/null); then
+  probe_file=$(find "$data" -name aichatrooms-scan-probe.txt -type f 2> /dev/null | head -n 1)
+fi
 read_log
-if ! grep -qF "phone: scan probe: unavailable: No code was read. Type the code that the computer shows." "$log"; then
+if [ -n "$probe_file" ] && grep -qxF -- "$probe_end" "$probe_file"; then
+  cp "$probe_file" "$out/scan-probe.txt"
+  echo "launch-ios: the file of the app has the end of the scan probe"
+elif ! grep -qF -- "$probe_end" "$log"; then
   echo "launch-ios: the log has no end of the scan probe with the way to the typed code. The lines of the probe:" >&2
   grep -F "phone: scan probe" "$log" >&2 || true
   diagnose
@@ -172,6 +198,58 @@ if ! grep -qF "phone: scan probe: unavailable: No code was read. Type the code t
 fi
 echo "launch-ios: the scan probe ended with no code and the way to the typed code, and the app runs"
 echo "launch-ios: the app runs with the mock computer and the list of rooms drew"
+
+# The fourth proof: the trip to the Settings app and back (#646). simctl
+# launch of a running app brings it to the front with the same process.
+if ! xcrun simctl launch "$device" com.apple.Preferences; then
+  echo "launch-ios: the simulator did not start its Settings app" >&2
+  diagnose
+  exit 1
+fi
+sleep 5
+back=$(xcrun simctl launch "$device" "$bundle")
+echo "$back"
+if [ "$(sed -n "s/^$bundle: \([0-9][0-9]*\)\$/\1/p" <<< "$back" | tail -n 1)" != "$pid" ]; then
+  echo "launch-ios: the app did not come back with the same process" >&2
+  diagnose
+  exit 1
+fi
+# The line number of the last match of $1 in "$log", or 0.
+last_line() {
+  grep -nF -- "$1" "$log" | tail -n 1 | cut -d: -f1 | grep . || echo 0
+}
+waited=0
+while :; do
+  read_log
+  away=$(last_line "phone: window event: Suspended")
+  resumed=$(last_line "phone: window event: Resumed")
+  active=$(last_line "phone: window event: Focused(true)")
+  if [ "$away" -gt 0 ] && [ "$resumed" -gt "$away" ] && [ "$active" -gt "$resumed" ]; then
+    break
+  fi
+  if [ "$waited" -ge 30 ]; then
+    echo "launch-ios: after the trip, the log has no Suspended, then Resumed, then Focused(true). The window events:" >&2
+    grep -F "phone: window event" "$log" >&2 || true
+    diagnose
+    exit 1
+  fi
+  sleep 5
+  waited=$((waited + 5))
+done
+echo "launch-ios: after the trip, the log has Suspended, then Resumed, then Focused(true)"
+sleep 5
+xcrun simctl io "$device" screenshot "$out/ios-back.png"
+if ! swift "$here/ocr.swift" "$out/ios-back.png" > "$out/ocr-back.txt" 2> "$out/ocr-error.txt"; then
+  cat "$out/ocr-error.txt" >&2
+  echo "launch-ios: OCR of the screenshot after the trip failed" >&2
+  exit 1
+fi
+if ! grep -qF -- "$room" "$out/ocr-back.txt"; then
+  echo "launch-ios: after the trip, the screenshot does not show \"$room\". OCR read:" >&2
+  cat "$out/ocr-back.txt" >&2
+  exit 1
+fi
+echo "launch-ios: after the trip, the screen shows \"$room\" again"
 
 # One more scan, only for the record (#613): it fails nothing. The camera
 # permission is reset, so the scan probe asks the camera question of iOS,
@@ -181,7 +259,7 @@ echo "launch-ios: the app runs with the mock computer and the list of rooms drew
 record_question() {
   xcrun simctl privacy "$device" reset camera "$bundle" || return 0
   local again
-  again=$(SIMCTL_CHILD_AICHATROOMS_SCAN_PROBE=1 xcrun simctl launch --terminate-running-process "$device" "$bundle") || return 0
+  again=$(SIMCTL_CHILD_AICHATROOMS_NO_NOTICE_QUESTION=1 SIMCTL_CHILD_AICHATROOMS_SCAN_PROBE=1 xcrun simctl launch --terminate-running-process "$device" "$bundle") || return 0
   pid=$(sed -n "s/^$bundle: \([0-9][0-9]*\)\$/\1/p" <<< "$again" | tail -n 1)
   if [ -z "$pid" ]; then
     return 0
