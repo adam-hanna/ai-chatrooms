@@ -26,6 +26,7 @@ export const PHONE_COMMANDS = [
   "phone_settings_set",
   "phone_start_again",
   "phone_state",
+  "phone_third_party_notices",
   "phone_turn_off",
   "phone_unlock",
 ] as const;

@@ -315,7 +315,23 @@ jobs:
           export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           tauri="$GITHUB_WORKSPACE/node_modules/.bin/tauri"
           "$tauri" android init --ci
-          "$tauri" android build --apk --target aarch64 --ci
+          # The licence notices (#611): the file of the target, then the
+          # overlay that puts it in the .apk. The init script compares the
+          # Android libraries of the build with the reviewed list before the
+          # first task of the app module.
+          node "$GITHUB_WORKSPACE/scripts/third-party-notices.mjs" --target aarch64-linux-android
+          mkdir -p "$HOME/.gradle/init.d"
+          cp "$GITHUB_WORKSPACE/mobile/scripts/android-libraries.init.gradle" "$HOME/.gradle/init.d/"
+          "$tauri" android build --apk --target aarch64 --ci --config src-tauri/tauri.notices.conf.json
+
+      - name: Upload the list of the Android libraries
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-libraries
+          path: mobile/src-tauri/target/android-libraries.txt
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Check the .apk
         shell: bash
@@ -374,7 +390,10 @@ jobs:
           set -euo pipefail
           tauri="$GITHUB_WORKSPACE/node_modules/.bin/tauri"
           scripts/ios-init.sh "$tauri"
-          "$tauri" ios build --target aarch64 --no-sign --ci
+          # The licence notices (#611): the file of the target, then the
+          # overlay that puts it in the .ipa.
+          node "$GITHUB_WORKSPACE/scripts/third-party-notices.mjs" --target aarch64-apple-ios
+          "$tauri" ios build --target aarch64 --no-sign --ci --config src-tauri/tauri.notices.conf.json
 
       # The version of tauri.conf.json, which scripts/release-version.mjs
       # checks against the version of the desktop app.

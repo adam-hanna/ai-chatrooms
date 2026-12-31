@@ -2,7 +2,9 @@
 // (#605). The core reads the notices file in the package of the app
 // (`third_party_notices`); the dialog shows its text. The command takes no
 // argument, and the webview gets no file permission. A build that cannot run
-// the command (the phone) shows no button.
+// the command (the phone) shows no button here. The phone app shows the
+// same button and dialog (`NoticesButton`) in the screen "This phone", with
+// the text of the phone Rust (#611).
 
 import { type JSX, useId, useRef, useState } from "react";
 import { thirdPartyNotices } from "../../core/commands";
@@ -25,19 +27,28 @@ type Shown =
   | { kind: "error"; error: CoreError };
 
 export function ThirdPartyNotices(props: ThirdPartyNoticesProps): JSX.Element | null {
+  if (!platform.canRun("third_party_notices")) {
+    return null;
+  }
+  return <NoticesButton load={props.load ?? thirdPartyNotices} />;
+}
+
+export type NoticesButtonProps = {
+  /** Reads the whole text of the notices. Rejects with a `CoreError` or its fields. */
+  load: () => Promise<string>;
+};
+
+/** The button "Third-party notices" and its dialog with the whole text. */
+export function NoticesButton(props: NoticesButtonProps): JSX.Element {
   const id = useId();
   const opener = useRef<HTMLButtonElement>(null);
   const close = useRef<HTMLButtonElement>(null);
   const [shown, setShown] = useState<Shown>({ kind: "closed" });
 
-  if (!platform.canRun("third_party_notices")) {
-    return null;
-  }
-
   async function open(): Promise<void> {
     setShown({ kind: "loading" });
     try {
-      const text = await (props.load ?? thirdPartyNotices)();
+      const text = await props.load();
       setShown((now) => (now.kind === "loading" ? { kind: "text", text } : now));
     } catch (reason: unknown) {
       const error = toCoreError(reason);
@@ -64,7 +75,7 @@ export function ThirdPartyNotices(props: ThirdPartyNoticesProps): JSX.Element | 
           <h2 id={`${id}-title`}>Third-party notices</h2>
           <p>
             The app contains code of other projects. These are their names, versions, licences and
-            licence texts.
+            licence texts. Where the notices do not copy the text of some terms, they give its link.
           </p>
           {shown.kind === "loading" && <p aria-live="polite">Reading the notices…</p>}
           {shown.kind === "error" && (
