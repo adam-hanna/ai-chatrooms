@@ -18,8 +18,11 @@ import {
   checkSystemPackages,
   checkTools,
   commonLicenceNames,
+  copyleftSourcesOfNotices,
+  copyleftWithoutText,
   copyrightPath,
   filesByKind,
+  fileVersion,
   followLinks,
   kindOfFile,
   licenceTextsFor,
@@ -32,7 +35,11 @@ import {
   parseDpkgSearch,
   REQUIRED_LIBRARIES,
   renderSystemSection,
+  SOURCE_CLASSES,
   SYSTEM_TITLE,
+  sourceArchiveName,
+  sourceArchiveTop,
+  sourceFolder,
   sourceUrl,
   toolTexts,
 } from "./appimage-notices.mjs";
@@ -419,6 +426,64 @@ describe("the files of the AppDir", () => {
   });
 });
 
+describe("the licence texts of a copyright file (#619)", () => {
+  test("a copyleft licence with no path in common-licenses and no full text fails by name", () => {
+    expect(
+      copyleftWithoutText(
+        "Files: *\nLicense: LGPL-2.1\n This library is under the GNU Lesser General Public License.\n",
+      ),
+    ).toEqual(["GNU Lesser General Public License", "LGPL"]);
+    expect(copyleftWithoutText("License: MPL-2.0\n See the Mozilla Public License.\n")).toEqual([
+      "MPL",
+      "Mozilla Public License",
+    ]);
+  });
+
+  test("a path in common-licenses, a full text, or no copyleft licence passes", () => {
+    expect(
+      copyleftWithoutText("License: GPL-2+\n See /usr/share/common-licenses/GPL-2.\n"),
+    ).toEqual([]);
+    expect(
+      copyleftWithoutText(
+        "License: GPL-2\n GNU GENERAL PUBLIC LICENSE\n TERMS AND CONDITIONS FOR COPYING, DISTRIBUTION AND MODIFICATION\n",
+      ),
+    ).toEqual([]);
+    expect(
+      copyleftWithoutText("License: GPL-3\n GNU GENERAL PUBLIC LICENSE\n\n TERMS AND CONDITIONS\n"),
+    ).toEqual([]);
+    expect(copyleftWithoutText("Mozilla Public License Version 2.0\n\n1. Definitions\n")).toEqual(
+      [],
+    );
+    expect(copyleftWithoutText("License: MIT\n Permission is hereby granted.\n")).toEqual([]);
+    // A word that holds the letters only does not count.
+    expect(copyleftWithoutText("License: Expat\n The GPLv-free EMPLOYEE text.\n")).toEqual([]);
+  });
+
+  test("the full texts of common-licenses count as full texts", () => {
+    const dir = join(root, "scripts", "notices", "system-texts", "common-licenses");
+    for (const name of ["GPL-2", "GPL-3", "LGPL-2", "LGPL-2.1", "LGPL-3", "MPL-2.0"]) {
+      expect(copyleftWithoutText(readFileSync(join(dir, name), "utf8")), name).toEqual([]);
+    }
+  });
+});
+
+describe("the names of the source archive (#619)", () => {
+  test("the file, its top folder and the folder of each source package", () => {
+    expect(SOURCE_CLASSES).toEqual(["gpl-library", "lgpl"]);
+    expect(sourceArchiveName("AI Chatrooms", "0.2.0")).toBe(
+      "AI-Chatrooms_0.2.0_AppImage-sources.tar",
+    );
+    expect(sourceArchiveTop("AI-Chatrooms_0.2.0_AppImage-sources.tar")).toBe(
+      "AI-Chatrooms_0.2.0_AppImage-sources",
+    );
+    // A Debian file name has no epoch.
+    expect(fileVersion("1:237-2build1")).toBe("237-2build1");
+    expect(fileVersion("12.3.0-1ubuntu1~22.04.4")).toBe("12.3.0-1ubuntu1~22.04.4");
+    expect(sourceFolder("gtk+3.0", "3.24.33-1ubuntu2.2")).toBe("ubuntu/gtk+3.0_3.24.33-1ubuntu2.2");
+    expect(sourceFolder("libgudev", "1:237-2build1")).toBe("ubuntu/libgudev_237-2build1");
+  });
+});
+
 describe("the text of the AppImage", () => {
   const base = `${FIRST_LINE}AI Chatrooms 1.0.0 (Rust target x)\n\nIntro.\n\nRust crates in the program: 1\nnpm packages in the user interface: 1\n\n== Rust crates in the program ==\n\na 1.0\n  Texts: 1\n`;
   const data = {
@@ -449,6 +514,14 @@ describe("the text of the AppImage", () => {
         licence: "MIT",
         texts: ["a.txt", "b.txt"],
         source: ["https://example.com/q", "https://example.com/r"],
+        sourceArchive: [
+          {
+            file: "q-1.0.tar.xz",
+            url: "https://github.com/q/q-1.0.tar.xz",
+            sha256: "a".repeat(64),
+            part: "Q 1.0 (LGPL 2.1)",
+          },
+        ],
       },
     ],
   };
@@ -493,7 +566,19 @@ describe("the text of the AppImage", () => {
       "npm packages in the user interface: 1\nSystem packages in the AppImage: 3\n\n== Rust crates in the program ==",
     );
     expect(text).toContain(
-      "\nlibgtk-3-0 1.0-1\n  Class: lgpl (LGPL-2+)\n  Files: usr/lib/libgtk-3.so.0, usr/lib/libgdk-3.so.0\n  Source: libgtk-3-0-src 1.0-1, https://launchpad.net/ubuntu/+source/libgtk-3-0-src/1.0-1\n  Copyright file in the AppImage: usr/share/doc/libgtk-3-0/copyright\n",
+      "\nlibgtk-3-0 1.0-1\n  Class: lgpl (LGPL-2+)\n  Files: usr/lib/libgtk-3.so.0, usr/lib/libgdk-3.so.0\n  Source: libgtk-3-0-src 1.0-1, https://launchpad.net/ubuntu/+source/libgtk-3-0-src/1.0-1\n  Source in the release: AI-Chatrooms_1.0.0_AppImage-sources/ubuntu/libgtk-3-0-src_1.0-1 in AI-Chatrooms_1.0.0_AppImage-sources.tar\n  Copyright file in the AppImage: usr/share/doc/libgtk-3-0/copyright\n",
+    );
+    // A package of another class has no source in the archive (#619).
+    expect(text).toContain(
+      "\n  Source: libglib2.0-0-src 1.0-1, https://launchpad.net/ubuntu/+source/libglib2.0-0-src/1.0-1\n  Copyright file in the AppImage: usr/share/doc/libglib2.0-0/copyright\n",
+    );
+    // Where the source is: the file next to the AppImage in the same release,
+    // and Launchpad as the second way (#619).
+    expect(text.replace(/\s+/g, " ")).toContain(
+      "The source of the GPL and LGPL code: the release of AI Chatrooms 1.0.0 on GitHub (https://example.com/app/releases/tag/v1.0.0) holds the file AI-Chatrooms_1.0.0_AppImage-sources.tar next to this AppImage, so the source is at the same place as the AppImage.",
+    );
+    expect(text.replace(/\s+/g, " ")).toContain(
+      "The Launchpad page of each entry is a second place to get the source.",
     );
     expect(text).toContain("\nusr/lib/gio/modules/giomodule.cache\n  Made by: gio-querymodules\n");
     expect(text).toContain(
@@ -501,7 +586,7 @@ describe("the text of the AppImage", () => {
     );
     expect(text).toContain("/copyright\n  Note: A note.\n");
     expect(text).toContain(
-      "\nRuntime\n  File: the start of the AppImage file\n  Project: Q\n  Pinned: pin2\n  Licence: MIT\n  Source: https://example.com/q\n          https://example.com/r\n  Texts: T1, T2\n",
+      "\nRuntime\n  File: the start of the AppImage file\n  Project: Q\n  Pinned: pin2\n  Licence: MIT\n  Source: https://example.com/q\n          https://example.com/r\n  Source in the release: AI-Chatrooms_1.0.0_AppImage-sources/runtime in AI-Chatrooms_1.0.0_AppImage-sources.tar\n    (q-1.0.tar.xz: Q 1.0 (LGPL 2.1))\n  Texts: T1, T2\n",
     );
     // The licence texts that the copyright files name, each one time.
     expect(text).toContain(
@@ -532,6 +617,53 @@ describe("the text of the AppImage", () => {
     expect(
       checkSystemNotices(text.replace(/^Licence texts in the AppImage:.*$/m, "No list.")),
     ).toBe("the notices file of the AppImage names no licence text of usr/share/common-licenses");
+    // The place of the source of each GPL and LGPL part (#619).
+    expect(
+      checkSystemNotices(
+        text.replace(/^ {2}Source in the release: \S+\/ubuntu\/libgtk-3-0-src_1\.0-1 .*\n/m, ""),
+      ),
+    ).toBe("the notices file of the AppImage gives no place in the source archive for libgtk-3-0");
+    expect(
+      checkSystemNotices(text.replace(/^ {2}Source in the release: \S+\/runtime .*\n/m, "")),
+    ).toBe(
+      "the notices file of the AppImage gives no place in the source archive for the source of the runtime",
+    );
+    expect(
+      checkSystemNotices(
+        text.replace(
+          / in AI-Chatrooms_1\.0\.0_AppImage-sources\.tar\n {4}\(/,
+          " in other.tar\n    (",
+        ),
+      ),
+    ).toBe(
+      "the notices file of the AppImage names more than one source archive: AI-Chatrooms_1.0.0_AppImage-sources.tar, other.tar",
+    );
+    expect(copyleftSourcesOfNotices(text)).toEqual({
+      packages: [
+        {
+          package: "libgtk-3-0",
+          version: "1.0-1",
+          class: "lgpl",
+          source: "libgtk-3-0-src",
+          sourceVersion: "1.0-1",
+          folder: "AI-Chatrooms_1.0.0_AppImage-sources/ubuntu/libgtk-3-0-src_1.0-1",
+          archive: "AI-Chatrooms_1.0.0_AppImage-sources.tar",
+        },
+        {
+          package: "libwebkit2gtk-4.1-0",
+          version: "1.0-1",
+          class: "gpl-library",
+          source: "libwebkit2gtk-4.1-0-src",
+          sourceVersion: "1.0-1",
+          folder: "AI-Chatrooms_1.0.0_AppImage-sources/ubuntu/libwebkit2gtk-4.1-0-src_1.0-1",
+          archive: "AI-Chatrooms_1.0.0_AppImage-sources.tar",
+        },
+      ],
+      runtime: {
+        folder: "AI-Chatrooms_1.0.0_AppImage-sources/runtime",
+        archive: "AI-Chatrooms_1.0.0_AppImage-sources.tar",
+      },
+    });
     expect(checkNoSystemNotices(text)).toMatch(/has the section/);
     expect(checkNoSystemNotices(base)).toBeUndefined();
     expect(checkSystemNotices(base)).toBe(
