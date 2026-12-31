@@ -78,6 +78,9 @@ check_log() {
 # Android about notifications (the app asks after the start) covers the
 # app, and the screen tree holds only that question.
 adb install -r -g "$apk"
+# A large log buffer: android-screen-checks.sh counts the starts of the app
+# process in the whole log at the end (run 52965005346 wrote about 1 MB).
+adb logcat -G 16M || true
 adb logcat -c
 adb shell am start -W -n "$package/.MainActivity"
 
@@ -110,6 +113,11 @@ else
   adb exec-out screencap -p > "$out/android-rooms.png" || true
 fi
 check_log || status=1
+# The checks of the screen (insets, keyboard, Home, turns, dark mode, cutout;
+# android-screen-checks.sh), only after the room drew.
+if [ "$status" -eq 0 ]; then
+  "$(dirname "$0")/android-screen-checks.sh" "$out" "$package" "$room" "$message" || status=1
+fi
 if [ "$status" -ne 0 ]; then
   echo "launch-android: FAIL" >&2
   exit 1

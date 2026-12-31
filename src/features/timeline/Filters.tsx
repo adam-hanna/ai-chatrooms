@@ -90,7 +90,7 @@ export function PhoneFilters(props: {
   const titleId = useId();
   const on = isFiltered(props.filter);
   return (
-    <div className="timeline-filter-bar">
+    <div className={on ? "timeline-filter-bar timeline-filter-bar-on" : "timeline-filter-bar"}>
       <button ref={button} type="button" aria-haspopup="dialog" onClick={() => setOpen(true)}>
         {on ? "Filters: on" : "Filters"}
       </button>

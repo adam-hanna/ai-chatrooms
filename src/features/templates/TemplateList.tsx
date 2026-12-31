@@ -16,6 +16,7 @@ import { Modal } from "../roomSettings/Modal";
 import { PAGE_WRITE_LATE_TEXT, pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
 import "./templates.css";
 import "./templates.phone.css";
+import { ActionsOffNote, useActionsOff } from "../actionsOff/actionsOff";
 
 /** The phone: why Back waits while a template is deleted. Use is a read: it keeps nothing. */
 export const TEMPLATE_DELETE_REASON = pageWriteReason("Deleting the template.");
@@ -58,6 +59,8 @@ function TemplateRow(props: {
   const [error, setError] = useState<{ action: "use" | "delete"; error: CoreError } | null>(null);
   const confirmButton = useRef<HTMLButtonElement>(null);
   const deleteButton = useRef<HTMLButtonElement>(null);
+  // Design 12 (issue #632): the delete is off while the phone has no connection.
+  const actionsOff = useActionsOff();
   const opened = useRef(false);
   const phone = platform.form === "phone";
   const [menuOpen, setMenuOpen] = useState(false);
@@ -163,7 +166,8 @@ function TemplateRow(props: {
                 <button
                   type="button"
                   ref={confirmButton}
-                  disabled={busy !== null}
+                  disabled={busy !== null || actionsOff.off}
+                  aria-describedby={actionsOff.noteId}
                   onClick={() => void run("delete")}
                 >
                   {busy === "delete" ? "Deleting…" : "Delete the template"}
@@ -177,6 +181,7 @@ function TemplateRow(props: {
                 >
                   Cancel
                 </button>
+                <ActionsOffNote state={actionsOff} />
               </fieldset>
             ) : (
               <div className="templates-menu-actions">

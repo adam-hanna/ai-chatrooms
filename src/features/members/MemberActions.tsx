@@ -14,6 +14,7 @@ import {
 import type { MemberView } from "../../bindings/MemberView";
 import { errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
+import { ActionsOffNote, useActionsOff } from "../actionsOff/actionsOff";
 import { LateLine } from "../roomSettings/LateLine";
 import { pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
 import { ERROR_TEXT_LIMIT, firstChars } from "./memberText";
@@ -134,6 +135,8 @@ export function Confirm(props: {
 }): JSX.Element {
   const button = useRef<HTMLButtonElement>(null);
   const off = props.busy || props.late === true;
+  // Design 12 (issue #632): the confirm button is off with no connection.
+  const actionsOff = useActionsOff();
   const cancel = useRef<HTMLButtonElement>(null);
   const focusCancel = props.focusCancel === true;
   useEffect(() => {
@@ -146,9 +149,10 @@ export function Confirm(props: {
         type="button"
         ref={button}
         className="member-confirm-yes"
-        aria-disabled={off}
+        aria-disabled={off || actionsOff.off}
+        aria-describedby={actionsOff.noteId}
         onClick={() => {
-          if (!off) props.onConfirm();
+          if (!off && !actionsOff.off) props.onConfirm();
         }}
       >
         {off ? "Working…" : props.confirmLabel}
@@ -156,6 +160,7 @@ export function Confirm(props: {
       <button type="button" ref={cancel} disabled={props.busy} onClick={props.onCancel}>
         Cancel
       </button>
+      <ActionsOffNote state={actionsOff} />
     </fieldset>
   );
 }

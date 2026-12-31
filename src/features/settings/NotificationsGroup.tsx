@@ -12,6 +12,7 @@ import { platform } from "../../core/platform";
 import { LateLine } from "../roomSettings/LateLine";
 import { pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
 import "./settings.css";
+import { ActionsOffNote, describedBy as joinIds, useActionsOff } from "../actionsOff/actionsOff";
 
 /** The phone: why Back waits while a switch saves. */
 export const NOTIFICATIONS_REASON = pageWriteReason("Saving the setting.");
@@ -85,8 +86,10 @@ export function NotificationsGroup(props: NotificationsGroupProps): JSX.Element 
     { kind: "sent" } | { kind: "failed"; error: CoreError } | null
   >(null);
 
+  // Design 12 (issue #632): each switch is off while the phone has no connection.
+  const actionsOff = useActionsOff();
   async function change(key: Toggle, on: boolean): Promise<void> {
-    if (saving !== null) return;
+    if (saving !== null || actionsOff.off) return;
     setSaving(key);
     setSaveError(null);
     try {
@@ -128,8 +131,8 @@ export function NotificationsGroup(props: NotificationsGroupProps): JSX.Element 
             <input
               type="checkbox"
               checked={props.settings[toggle.key]}
-              aria-disabled={saving !== null}
-              aria-describedby={`${id}-${toggle.key}-hint`}
+              aria-disabled={saving !== null || actionsOff.off}
+              aria-describedby={joinIds(`${id}-${toggle.key}-hint`, actionsOff.noteId)}
               onChange={(event) => void change(toggle.key, event.target.checked)}
             />
             {toggle.label}
@@ -139,6 +142,7 @@ export function NotificationsGroup(props: NotificationsGroupProps): JSX.Element 
           </p>
         </div>
       ))}
+      <ActionsOffNote state={actionsOff} />
       <div aria-live="polite">{saving !== null && <p className="hint">Saving…</p>}</div>
       <LateLine late={write.late} />
       {saveError !== null && (

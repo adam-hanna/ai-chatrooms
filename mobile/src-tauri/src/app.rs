@@ -365,6 +365,10 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_biometric::init());
     #[cfg(mobile)]
     let builder = builder.plugin(crate::camera::init());
+    // Android: the webview stays clear of the system bars, the display
+    // cutout and the keyboard (mobile/plugins/insets).
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(tauri_plugin_aichatrooms_insets::init());
     let result = builder
         .manage(Slot(slot))
         .invoke_handler(include!("command_list.rs"))

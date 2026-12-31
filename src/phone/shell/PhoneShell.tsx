@@ -22,9 +22,12 @@ import { Fragment, type JSX, useCallback, useEffect, useRef, useState } from "re
 import { App } from "../../App";
 import type { LinkState } from "../../bindings/LinkState";
 import { EVENTS } from "../../core/events";
+import { ActionsOffContext } from "../../features/actionsOff/actionsOff";
 import { clearParseCache } from "../../features/markdown/runner";
 import { RoomInFrontContext } from "../../state/roomInFront";
+import { SheetAnnouncer } from "./announcer";
 import { errorKind, errorMessage, PhoneShellContext } from "./context";
+import { useActionsOffState } from "./noConnection";
 import { type PhoneApi, phoneApi } from "./phoneApi";
 import {
   ComputersScreen,
@@ -114,6 +117,8 @@ export function PhoneShell(props: PhoneShellProps): JSX.Element {
   const [pairing, setPairing] = useState<PairingStep | null>(null);
   const [connectedOnce, setConnectedOnce] = useState<string | null>(null);
   const [flash, setFlash] = useState<string | null>(null);
+  // The part that holds each notice: the live region reads it (issue #616).
+  const shellRoot = useRef<HTMLDivElement>(null);
   // The number of the lock state: a lock and an unlock change it. A read
   // that started at another number gives nothing.
   const generation = useRef(0);
@@ -248,6 +253,19 @@ export function PhoneShell(props: PhoneShellProps): JSX.Element {
   useEffect(() => {
     if (connectedNow && open !== null) setConnectedOnce(open);
   }, [connectedNow, open]);
+  // Design 12 (issue #632): each action of the app is off with no connection.
+  const appCanShow =
+    view !== null &&
+    !view.locked &&
+    view.keyProblem === null &&
+    pairing === null &&
+    !choosing &&
+    view.open !== null &&
+    (connectedOnce === view.open || view.link?.kind === "connected");
+  const actionsOff = useActionsOffState(
+    view !== null && !view.locked ? view.link : null,
+    appCanShow,
+  );
 
   const startedAgain = useCallback(() => {
     attempt.current += 1;
@@ -440,9 +458,11 @@ export function PhoneShell(props: PhoneShellProps): JSX.Element {
           onChoose={() => setChoosing(true)}
         />
         <div className="phone-shell-app">
-          <RoomInFrontContext.Provider value={tellRoomInFront}>
-            {renderApp()}
-          </RoomInFrontContext.Provider>
+          <ActionsOffContext.Provider value={actionsOff}>
+            <RoomInFrontContext.Provider value={tellRoomInFront}>
+              {renderApp()}
+            </RoomInFrontContext.Provider>
+          </ActionsOffContext.Provider>
         </div>
       </>
     );
@@ -470,6 +490,7 @@ export function PhoneShell(props: PhoneShellProps): JSX.Element {
   return (
     <PhoneShellContext.Provider value={shell}>
       <div
+        ref={shellRoot}
         className={appShown ? "phone-shell phone-shell-with-app" : "phone-shell"}
         inert={cover}
         aria-hidden={cover ? true : undefined}
@@ -511,6 +532,7 @@ export function PhoneShell(props: PhoneShellProps): JSX.Element {
         {screen}
       </div>
       {cover && <Cover />}
+      <SheetAnnouncer root={shellRoot} cover={cover || view?.locked === true} />
     </PhoneShellContext.Provider>
   );
 }
