@@ -11,6 +11,7 @@
 //! literal block when a block can hold it, each other text double-quoted.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use saphyr_parser::{Event, Marker, ParseOptions, Parser, ScalarStyle};
 use serde_json::Number;
@@ -25,17 +26,33 @@ pub const MAX_BLOCK_DEPTH: usize = 16;
 pub const MAX_EVENTS: usize = 20_000;
 
 /// An open collection of the reader.
+///
+/// `path` is the path of the collection for the positions of its children,
+/// or `None` under a long path ([`super::recorded_parent`]).
 enum Frame {
     Seq {
-        path: String,
+        path: Option<String>,
         items: Vec<Node>,
     },
     Map {
-        path: String,
+        path: Option<String>,
         entries: Vec<(String, Node)>,
+        /// The keys of `entries`, for the duplicate check.
+        names: HashSet<String>,
         /// The key that waits for its value.
         key: Option<String>,
     },
+}
+
+/// The path of the item `index` of a list at `path`, when `path` is
+/// recorded.
+fn item_path(path: Option<&str>, index: usize) -> Option<String> {
+    path.map(|path| format!("{path}[{index}]"))
+}
+
+/// The path of the key `key` of a table at `path`, when `path` is recorded.
+fn key_path(path: Option<&str>, key: &str) -> Option<String> {
+    path.map(|path| super::child_path(path, key))
 }
 
 /// The position of a marker of the parser (its line is 1-based, its column
@@ -126,10 +143,12 @@ pub fn read(text: &str) -> Result<(Node, Lines), FileError> {
             }
             Event::SequenceStart(..) | Event::MappingStart(..) => {
                 let path = match stack.last_mut() {
-                    None => String::new(),
+                    None => Some(String::new()),
                     Some(Frame::Seq { path, items }) => {
-                        let child = format!("{path}[{}]", items.len());
-                        lines.insert(child.clone(), position(&mark));
+                        let child = item_path(path.as_deref(), items.len());
+                        if let Some(child) = &child {
+                            lines.insert(child.clone(), position(&mark));
+                        }
                         child
                     }
                     Some(Frame::Map { key: None, .. }) => {
@@ -139,8 +158,9 @@ pub fn read(text: &str) -> Result<(Node, Lines), FileError> {
                         path,
                         key: Some(key),
                         ..
-                    }) => super::child_path(path, key),
+                    }) => key_path(path.as_deref(), key),
                 };
+                let path = path.filter(|path| super::recorded_parent(path).is_some());
                 stack.push(if matches!(event, Event::SequenceStart(..)) {
                     Frame::Seq {
                         path,
@@ -150,6 +170,7 @@ pub fn read(text: &str) -> Result<(Node, Lines), FileError> {
                     Frame::Map {
                         path,
                         entries: Vec::new(),
+                        names: HashSet::new(),
                         key: None,
                     }
                 });
@@ -168,20 +189,25 @@ pub fn read(text: &str) -> Result<(Node, Lines), FileError> {
             Event::Scalar(text, style, ..) => {
                 if let Some(Frame::Map {
                     path,
-                    entries,
+                    names,
                     key: key @ None,
+                    ..
                 }) = stack.last_mut()
                 {
                     let name = text.into_owned();
-                    if entries.iter().any(|(other, _)| *other == name) {
+                    if !names.insert(name.clone()) {
                         return Err(refused(&mark, super::node::DUPLICATE_KEY));
                     }
-                    lines.insert(super::child_path(path, &name), position(&mark));
+                    if let Some(child) = key_path(path.as_deref(), &name) {
+                        lines.insert(child, position(&mark));
+                    }
                     *key = Some(name);
                     continue;
                 }
-                if let Some(Frame::Seq { path, items }) = stack.last() {
-                    lines.insert(format!("{path}[{}]", items.len()), position(&mark));
+                if let Some(Frame::Seq { path, items }) = stack.last()
+                    && let Some(child) = item_path(path.as_deref(), items.len())
+                {
+                    lines.insert(child, position(&mark));
                 }
                 scalar(text, style).map_err(|reason| refused(&mark, reason))?
             }

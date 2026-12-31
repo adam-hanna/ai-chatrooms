@@ -9,7 +9,9 @@
 //
 // The fill copies each given key of a table over the value of a new room. It
 // names no field of an agent or of the moderator, so a new field of `NewRoom`
-// comes through with no change here.
+// comes through with no change here. Two steps of the forms also apply, with
+// the functions of the forms: the role preset of an agent (its description,
+// its prompt and its role default) and the start values of the moderator.
 
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { NewAgent } from "../../bindings/NewAgent";
@@ -17,6 +19,7 @@ import type { NewModerator } from "../../bindings/NewModerator";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RoomSettings } from "../../bindings/RoomSettings";
 import type { TemplateFile } from "../../bindings/TemplateFile";
+import { aboutForRole, agentRolePreset, promptForRole } from "../agentForm/rolePresets";
 import { BUILT_IN_DEFAULTS } from "../members/agentSettings";
 import { DEFAULT_ROOM_SETTINGS } from "../roomSettings/limits";
 import {
@@ -47,13 +50,58 @@ export type FileDraft = {
   /** The file has `settings`: the guardrails do not follow a later change of the room defaults. */
   guardrailsChosen: boolean;
   /** The note at the top of the form: it names the file. */
-  note: string;
+  note: NotePart[];
 };
 
 /**
+ * One part of a note of the wizard. A text of the file (the template name,
+ * the file name, a path) is `untrusted`: the wizard shows it isolated, as
+ * the template list does.
+ */
+export type NotePart = string | { untrusted: string };
+
+/**
+ * The role preset of an agent of the file, as the role field of the agent
+ * form applies it (AgentForm.tsx, the role `onChange`): for a role that is a
+ * preset (in any case), the preset description and prompt, and the role
+ * default of the settings (the provider, the model and the effort). Only
+ * the fields that the file does not give change. As in the form, a provider
+ * or a model of the file keeps the provider, and a role default with a
+ * provider that is not usable does not apply. The form checks the model of
+ * a role default against the model list; here no list is read, so the
+ * model is not checked, as a model that the file gives.
+ */
+function withRolePreset(
+  agent: NewAgent,
+  values: Table,
+  providers: readonly ProviderStatus[],
+  defaults: AgentDefaults,
+): NewAgent {
+  const preset = agentRolePreset(agent.role)?.role;
+  if (preset === undefined) return agent;
+  const next: NewAgent = {
+    ...agent,
+    about: "about" in values ? agent.about : aboutForRole(agent.role, ""),
+    prompt: "prompt" in values ? agent.prompt : promptForRole(agent.role, ""),
+  };
+  const role = Object.hasOwn(defaults.roles, preset) ? defaults.roles[preset] : undefined;
+  if (role === undefined) return next;
+  if (role.provider !== null && role.provider !== next.provider) {
+    if ("provider" in values || "model" in values) return next;
+    const status = providers.find((item) => item.id === role.provider);
+    if (status === undefined || !status.usable) return next;
+    next.provider = role.provider;
+  }
+  if (!("model" in values) && role.model !== null) next.model = role.model;
+  if (!("effort" in values) && role.effort !== null) next.effort = role.effort;
+  return next;
+}
+
+/**
  * One agent of the file: the agent of Add agent (the provider of its row and
- * the defaults for new agents), with the given fields over it. A given field
- * among the preset, the policy, the threshold and the worktree is chosen.
+ * the defaults for new agents), with the given fields over it, and its role
+ * preset ({@link withRolePreset}). A given field among the preset, the
+ * policy, the threshold and the worktree is chosen.
  */
 function fileAgent(
   source: Table,
@@ -62,11 +110,16 @@ function fileAgent(
   defaults: AgentDefaults,
 ): { agent: NewAgent; chosen: ChosenFields } {
   const values = given(source);
-  const agent: NewAgent = {
-    ...emptyAgent(defaultProvider(providers, index), defaults),
-    ...(values as Partial<NewAgent>),
-    isModerator: false,
-  };
+  const agent = withRolePreset(
+    {
+      ...emptyAgent(defaultProvider(providers, index), defaults),
+      ...(values as Partial<NewAgent>),
+      isModerator: false,
+    },
+    values,
+    providers,
+    defaults,
+  );
   return {
     agent,
     chosen: {
@@ -80,8 +133,11 @@ function fileAgent(
 
 /**
  * The moderator of the file: the start moderator, with the given fields over
- * it. A moderator whose provider, model or effort the file gives is fixed, as
- * the moderator of a template: the start values do not change it.
+ * it. A moderator whose model or effort the file gives is fixed, as the
+ * moderator of a template: the start values do not change it. A provider
+ * with no model and no effort is chosen: the wizard gives the start values
+ * of that provider (its moderator model and effort), as the dialog does
+ * after a change of the provider.
  */
 function fileModerator(
   source: unknown,
@@ -101,7 +157,14 @@ function fileModerator(
       ...(settings as Partial<NewModerator["settings"]>),
     },
   };
-  const fixed = "provider" in settings || "model" in settings || "effort" in settings;
+  const fixed = "model" in settings || "effort" in settings;
+  if (!fixed && "provider" in settings) {
+    return {
+      value: { ...value, settings: { ...value.settings, model: null, effort: null } },
+      fixed,
+      providerChosen: true,
+    };
+  }
   return { value, fixed };
 }
 
@@ -154,18 +217,38 @@ export function fileDraft(
   return { draft, guardrailsChosen: givenSettings !== null, note: fileNote(file, draft) };
 }
 
-/** The note of the wizard after an import: the file name, the template name and Full auto. */
-export function fileNote(file: TemplateFile, draft: WizardDraft): string {
-  const template = file.templateName != null ? ` (template "${file.templateName}")` : "";
-  const parts = [
-    `The form has the values of the file "${file.fileName}"${template}.`,
-    "Each field that the file does not give has the value of a new room.",
-    "Check each value before you start.",
+/**
+ * The note of the wizard after an import: the file name, the template name,
+ * a repository path outside the folder of the file, and Full auto.
+ */
+export function fileNote(file: TemplateFile, draft: WizardDraft): NotePart[] {
+  const parts: NotePart[] = [
+    'The form has the values of the file "',
+    { untrusted: file.fileName },
+    '"',
   ];
-  if (draft.fullAuto) {
-    parts.push("The file turns on Full auto for every agent: Start asks you to confirm it.");
-  } else if (draft.agents.some((item) => item.agent.permissionPreset === "full_auto")) {
-    parts.push("The file puts one or more agents on Full auto.");
+  if (file.templateName != null) {
+    parts.push(' (template "', { untrusted: file.templateName }, '")');
   }
-  return parts.join(" ");
+  parts.push(
+    ". Each field that the file does not give has the value of a new room. Check each value before you start.",
+  );
+  if (file.repoPathOutside) {
+    parts.push(
+      " The repository path ",
+      { untrusted: draft.repoPath },
+      " is outside the folder of the file. The app does not open it until you click Check or Start.",
+    );
+  }
+  if (draft.fullAuto) {
+    parts.push(" The file turns on Full auto for every agent: Start asks you to confirm it.");
+  } else if (draft.agents.some((item) => item.agent.permissionPreset === "full_auto")) {
+    parts.push(" The file puts one or more agents on Full auto.");
+  }
+  return parts;
+}
+
+/** The text of a note, for a test or a label. */
+export function noteText(parts: readonly NotePart[]): string {
+  return parts.map((part) => (typeof part === "string" ? part : part.untrusted)).join("");
 }

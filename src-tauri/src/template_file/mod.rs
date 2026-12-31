@@ -22,6 +22,7 @@ pub mod schema;
 mod toml_format;
 pub mod yaml;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use tokio::io::AsyncWriteExt;
 
+use crate::export::PrivateTarget;
 use crate::model::{NewRoom, TemplateFile};
 use crate::process::platform;
 use node::Node;
@@ -122,6 +124,19 @@ pub struct Position {
 /// The position of each key of a file, by its path (for example
 /// `agents[1].effort`). JSON gives none.
 pub type Lines = HashMap<String, Position>;
+
+/// The most bytes of a path under which a reader records positions
+/// (section 8). Each path of the schema is shorter (`tests.rs`). Under a
+/// longer path a key is never a key of the schema, and `check_keys` stops at
+/// the first unknown key, which has its own position. So the cost of the
+/// positions grows with the size of the file, also under a long key.
+pub const MAX_PARENT_PATH_BYTES: usize = 64;
+
+/// `path` as the parent of more positions of a reader, or `None` when it is
+/// longer than [`MAX_PARENT_PATH_BYTES`].
+pub fn recorded_parent(path: &str) -> Option<&str> {
+    (path.len() <= MAX_PARENT_PATH_BYTES).then_some(path)
+}
 
 /// The path of the child `key` of `path`: `key` at the root, else
 /// `path.key`.
@@ -310,6 +325,9 @@ pub struct ReadFile {
     /// of the wizard). It equals the file only for a file that gives each
     /// field, such as the full example (the tests).
     pub room: NewRoom,
+    /// The `repoPath` of the file is outside the folder of the file
+    /// (section 7.1).
+    pub repo_path_outside: bool,
 }
 
 impl ReadFile {
@@ -319,6 +337,7 @@ impl ReadFile {
             file_name,
             template_name: self.template_name,
             room: self.given,
+            repo_path_outside: self.repo_path_outside,
         }
     }
 }
@@ -338,10 +357,17 @@ pub fn read(bytes: &[u8], format: Format, folder: &Path) -> Result<ReadFile, Fil
     if text.trim().is_empty() {
         return Err(FileError::Empty);
     }
+    // Section 4: a file with CRLF line ends reads as the same text with LF,
+    // in each encoding (a TOML multi-line string keeps a raw CR).
+    let text = if text.contains("\r\n") {
+        Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(text)
+    };
     let (node, lines) = match format {
-        Format::Json => (json::read(text)?, Lines::new()),
-        Format::Toml => toml_format::read(text)?,
-        Format::Yaml => yaml::read(text)?,
+        Format::Json => (json::read(&text)?, Lines::new()),
+        Format::Toml => toml_format::read(&text)?,
+        Format::Yaml => yaml::read(&text)?,
     };
     let Node::Object(_) = node else {
         return Err(FileError::Form {
@@ -387,14 +413,16 @@ pub fn read(bytes: &[u8], format: Format, folder: &Path) -> Result<ReadFile, Fil
             ));
         }
     };
+    schema::check_counts(&given, &lines)?;
     schema::check_keys(&given, &lines)?;
     let mut room = schema::to_room(&mut given, &lines)?;
-    schema::resolve_repo_path(&mut given, &mut room, folder, &lines)?;
+    let repo_path_outside = schema::resolve_repo_path(&mut given, &mut room, folder, &lines)?;
     schema::check_room(&given, &room).map_err(|error| FileError::Check(error.to_string()))?;
     Ok(ReadFile {
         template_name,
         given,
         room,
+        repo_path_outside,
     })
 }
 
@@ -427,8 +455,22 @@ pub fn write(
             }
         }
     }
-    if let Some(Node::String(path)) = node.get_mut("repoPath") {
-        *path = schema::exported_repo_path(path, folder);
+    // Section 7: a relative path when the file goes into the repository,
+    // else no path.
+    let exported = match node.get("repoPath") {
+        Some(Node::String(path)) => Some(schema::exported_repo_path(path, folder)),
+        _ => None,
+    };
+    match exported {
+        Some(Some(relative)) => {
+            if let Some(slot) = node.get_mut("repoPath") {
+                *slot = Node::String(relative);
+            }
+        }
+        Some(None) => {
+            node.remove("repoPath");
+        }
+        None => {}
     }
     let Node::Object(entries) = node else {
         return Err(fault("the room is not a table".to_owned()));
@@ -450,19 +492,14 @@ pub fn write(
             })
             .map_err(|error| fault(error.to_string())),
         Format::Yaml => Ok(yaml::write(&node, COMMENT)),
-        Format::Toml => {
-            let spec_value =
-                serde_json::to_value(spec).map_err(|error| fault(error.to_string()))?;
-            let node = toml_nulls(&node, &spec_value, "");
-            toml_format::write(&node, COMMENT).map_err(fault)
-        }
+        Format::Toml => toml_format::write(&toml_nulls(&node, ""), COMMENT).map_err(fault),
     }
 }
 
 /// `node` with each `null` replaced for TOML (section 3.3): the text
 /// `"none"` in a field that takes no text, and no entry in a field that
 /// takes text.
-fn toml_nulls(node: &Node, spec: &Value, path: &str) -> Node {
+fn toml_nulls(node: &Node, path: &str) -> Node {
     match node {
         Node::Object(entries) => Node::Object(
             entries
@@ -470,9 +507,9 @@ fn toml_nulls(node: &Node, spec: &Value, path: &str) -> Node {
                 .filter_map(|(key, value)| {
                     let child = child_path(path, key);
                     match value {
-                        Node::Null if schema::takes_text(spec, &child) => None,
+                        Node::Null if schema::takes_text(&child) => None,
                         Node::Null => Some((key.clone(), Node::String(schema::NONE_TEXT.into()))),
-                        other => Some((key.clone(), toml_nulls(other, spec, &child))),
+                        other => Some((key.clone(), toml_nulls(other, &child))),
                     }
                 })
                 .collect(),
@@ -481,7 +518,7 @@ fn toml_nulls(node: &Node, spec: &Value, path: &str) -> Node {
             items
                 .iter()
                 .enumerate()
-                .map(|(index, item)| toml_nulls(item, spec, &format!("{path}[{index}]")))
+                .map(|(index, item)| toml_nulls(item, &format!("{path}[{index}]")))
                 .collect(),
         ),
         other => other.clone(),
@@ -519,8 +556,9 @@ pub trait SavePanel: Send + Sync {
     async fn choose(&self, suggested: &str) -> Result<Option<PathBuf>, FileError>;
 }
 
-/// Reads the template file at `path` (at most [`MAX_FILE_BYTES`]; a
-/// symbolic link, a FIFO and a device are refused), off the async runtime.
+/// Reads and checks the template file at `path` (at most
+/// [`MAX_FILE_BYTES`]; a symbolic link, a FIFO and a device are refused).
+/// The read and the check run off the async runtime (section 8).
 ///
 /// # Errors
 ///
@@ -529,20 +567,20 @@ pub async fn read_path(path: &Path) -> Result<ReadFile, FileError> {
     let format = Format::of_path(path)?;
     let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let owned = path.to_path_buf();
-    let bytes =
-        tokio::task::spawn_blocking(move || platform::read_regular_file(&owned, MAX_FILE_BYTES))
-            .await
-            .map_err(|error| FileError::Io(error.to_string()))?
-            .map_err(|error| {
-                tracing::debug!(%error, "a template file could not be read");
-                // `read_regular_file` gives `InvalidData` only for a file over `max`.
-                if error.kind() == std::io::ErrorKind::InvalidData {
-                    FileError::TooLarge
-                } else {
-                    FileError::Io(io_kind(&error))
-                }
-            })?;
-    read(&bytes, format, &folder)
+    tokio::task::spawn_blocking(move || {
+        let bytes = platform::read_regular_file(&owned, MAX_FILE_BYTES).map_err(|error| {
+            tracing::debug!(%error, "a template file could not be read");
+            // `read_regular_file` gives `InvalidData` only for a file over `max`.
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                FileError::TooLarge
+            } else {
+                FileError::Io(io_kind(&error))
+            }
+        })?;
+        read(&bytes, format, &folder)
+    })
+    .await
+    .map_err(|error| FileError::Io(error.to_string()))?
 }
 
 /// The kind of an I/O error as text, with no path.
@@ -555,73 +593,43 @@ fn io_kind(error: &std::io::Error) -> String {
     }
 }
 
-/// Writes `text` to `path` (section 11): a new file with mode 0600 and a
-/// short random name in the same folder, then a rename. A failed write
-/// removes the temporary file, so no partial file stays. Returns the count
-/// of bytes.
+/// Writes `text` to `path` (section 11) through the private temporary
+/// file of the room export ([`PrivateTarget`]): a new file with mode 0600
+/// and a short random name in the same folder, then a rename. A failed
+/// write removes the temporary file, so no partial file stays. Returns the
+/// count of bytes.
 ///
 /// # Errors
 ///
 /// [`FileError::Io`] with the kind of the error, and no path.
 pub async fn write_path(path: &Path, text: &str) -> Result<u64, FileError> {
-    let folder = match (path.parent(), path.file_name()) {
-        (Some(folder), Some(_)) if !folder.as_os_str().is_empty() => folder,
+    match (path.parent(), path.file_name()) {
+        (Some(folder), Some(_)) if !folder.as_os_str().is_empty() => {}
         _ => {
             return Err(FileError::Io(
                 "the path has no folder or no file name".to_owned(),
             ));
         }
-    };
-    let mut random = [0_u8; 8];
-    getrandom::fill(&mut random).map_err(|error| FileError::Io(error.to_string()))?;
-    let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-    let temp = folder.join(format!("{TEMP_PREFIX}{suffix}.part"));
+    }
     let io = |error: std::io::Error| {
         tracing::warn!(%error, "a template file could not be written");
         FileError::Io(io_kind(&error))
     };
-    // One `open` with no wait, so that the guard exists before the next
-    // `.await`: a drop of this future at any point removes the file.
-    let file = platform::create_private_file(&temp).map_err(io)?;
-    let mut partial = Partial(Some(temp.clone()));
-    let mut file = tokio::fs::File::from_std(file);
+    let (target, mut file) = PrivateTarget::create(path, TEMP_PREFIX).map_err(io)?;
     let written = async {
         file.write_all(text.as_bytes()).await?;
         file.flush().await?;
         file.sync_all().await
     }
     .await;
-    drop(file);
-    let result = match written {
-        Ok(()) => tokio::fs::rename(&temp, path).await,
-        Err(error) => Err(error),
-    };
-    match result {
-        Ok(()) => {
-            partial.0 = None;
-            Ok(text.len() as u64)
-        }
+    match written {
+        Ok(()) => target.commit(file).await.map_err(io)?,
         Err(error) => {
-            if let Err(remove) = tokio::fs::remove_file(&temp).await
-                && remove.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::warn!(error = %remove, "the temporary file of a failed template export stays");
-            }
-            partial.0 = None;
-            Err(io(error))
+            target.discard(file).await;
+            return Err(io(error));
         }
     }
-}
-
-/// The temporary file of a write that is not done. A drop removes it.
-struct Partial(Option<PathBuf>);
-
-impl Drop for Partial {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
+    Ok(text.len() as u64)
 }
 
 #[cfg(test)]

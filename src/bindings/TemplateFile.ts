@@ -15,4 +15,10 @@ fileName: string,
 /**
  * The key `templateName` of the file.
  */
-templateName: string | null, room: Record<string, unknown>, };
+templateName: string | null, room: Record<string, unknown>, 
+/**
+ * The `repoPath` of the file is outside the folder of the file
+ * (section 7.1): the note of the wizard names it, and the wizard does
+ * not check it before an action of the user.
+ */
+repoPathOutside: boolean, };

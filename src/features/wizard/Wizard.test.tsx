@@ -1244,19 +1244,22 @@ describe("templates", () => {
         repoPath: "/repo",
         agents: [{ name: "writer", role: "Technical writer" }],
       },
+      repoPathOutside: false,
     };
     const api = makeApi({ importTemplateFile: () => Promise.resolve(file) });
     const { onCreate } = renderWizard({ api });
     await settle();
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Import template…" })));
     expect(api.importTemplateFile).toHaveBeenCalledTimes(1);
-    expect(api.inspectRepo).toHaveBeenCalledWith("/repo");
+    // Section 7.1: no check of the path of a file before an action of the user.
+    expect(api.inspectRepo).not.toHaveBeenCalled();
     expect(text("Room name").value).toBe("docs-pass");
     expect(row("writer")).toBeTruthy();
-    expect(
-      screen.getByText(/The form has the values of the file "team.toml" \(template "Docs team"\)/),
-    ).toBeTruthy();
+    expect(screen.getByText(/The form has the values of the file/).textContent).toMatch(
+      /The form has the values of the file "team.toml" \(template "Docs team"\)/,
+    );
     await start();
+    expect(api.inspectRepo).toHaveBeenCalledWith("/repo");
     const spec = lastSpec(onCreate);
     expect(spec.name).toBe("docs-pass");
     expect(spec.agents).toHaveLength(1);
@@ -1269,6 +1272,53 @@ describe("templates", () => {
     });
     expect(spec.moderator).toEqual(START_MODERATOR);
     expect(spec.fullAuto).toBe(false);
+  });
+
+  test("a path outside the folder of the file is named, isolated, and checked only on Check", async () => {
+    const file: TemplateFile = {
+      fileName: "team.toml",
+      templateName: "\u202eDocs",
+      room: { repoPath: "/elsewhere/repo", agents: [{ name: "writer" }] },
+      repoPathOutside: true,
+    };
+    const api = makeApi({ importTemplateFile: () => Promise.resolve(file) });
+    renderWizard({ api });
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Import template…" })));
+    const note = screen.getByText(/is outside the folder of the file/);
+    expect(note.textContent).toContain("The repository path /elsewhere/repo is outside");
+    const isolated = [...note.querySelectorAll("bdi")].map((part) => part.textContent);
+    expect(isolated).toEqual(["team.toml", "\u202eDocs", "/elsewhere/repo"]);
+    expect(api.inspectRepo).not.toHaveBeenCalled();
+    expect(screen.queryByText(/Repository trust/)).toBeNull();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Check" })));
+    expect(api.inspectRepo).toHaveBeenCalledWith("/elsewhere/repo");
+  });
+
+  test("a moderator with only a provider in the file gets the start values of that provider", async () => {
+    const suggestB = provider("b", {
+      displayName: "Beta CLI",
+      moderatorDefault: { model: "fast", effort: "medium" },
+    });
+    const file: TemplateFile = {
+      fileName: "team.toml",
+      templateName: null,
+      room: { agents: [{ name: "writer" }], moderator: { settings: { provider: "b" } } },
+      repoPathOutside: false,
+    };
+    const api = makeApi({ importTemplateFile: () => Promise.resolve(file) });
+    renderWizard({ api, providers: [READY_A, suggestB] });
+    await settle();
+    expect(moderatorRow().textContent).toContain("Alpha CLI");
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Import template…" })));
+    expect(moderatorRow().textContent).toContain("Beta CLI · fast · Medium");
+    // The dialog keeps the provider of the file.
+    await settle(() =>
+      fireEvent.click(within(moderatorRow()).getByRole("button", { name: "Edit moderator" })),
+    );
+    const box = dialog("Edit moderator");
+    expect(within(box).getByLabelText<HTMLSelectElement>("Provider").value).toBe("b");
+    expect(within(box).getByLabelText<HTMLSelectElement>("Model").value).toBe("fast");
   });
 
   test("a cancelled import changes nothing, and a failed import shows the error", async () => {

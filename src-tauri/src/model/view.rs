@@ -972,6 +972,10 @@ pub struct TemplateFile {
     pub template_name: Option<String>,
     #[cfg_attr(test, ts(type = "Record<string, unknown>"))]
     pub room: serde_json::Value,
+    /// The `repoPath` of the file is outside the folder of the file
+    /// (section 7.1): the note of the wizard names it, and the wizard does
+    /// not check it before an action of the user.
+    pub repo_path_outside: bool,
 }
 
 /// The payload of `room://deleted` (`docs/design-m4.md`, section 3.4).

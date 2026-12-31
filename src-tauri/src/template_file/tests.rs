@@ -2,7 +2,11 @@
 //! whole format, with the catalog and the create path, are in
 //! `tests/template_file.rs`.
 
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Component, Path, Prefix};
+
+use serde_json::Value;
+use ts_rs::{Config, TS, TypeVisitor};
 
 use super::node::Node;
 use super::*;
@@ -163,21 +167,22 @@ fn a_relative_path_is_relative_to_the_folder_of_the_file() {
 }
 
 #[test]
-fn the_export_writes_a_path_in_the_repository_as_relative() {
+fn the_export_writes_a_path_in_the_repository_as_relative_and_no_other_path() {
     let repo = std::env::temp_dir().join("repo");
     let repo_text = repo.to_string_lossy().into_owned();
-    assert_eq!(schema::exported_repo_path(&repo_text, &repo), ".");
+    let some = |text: &str| Some(text.to_owned());
+    assert_eq!(schema::exported_repo_path(&repo_text, &repo), some("."));
     assert_eq!(
         schema::exported_repo_path(&repo_text, &repo.join("a")),
-        ".."
+        some("..")
     );
     assert_eq!(
         schema::exported_repo_path(&repo_text, &repo.join("a").join("b")),
-        "../.."
+        some("../..")
     );
     let other = std::env::temp_dir().join("other");
-    assert_eq!(schema::exported_repo_path(&repo_text, &other), repo_text);
-    assert_eq!(schema::exported_repo_path("", &other), "");
+    assert_eq!(schema::exported_repo_path(&repo_text, &other), None);
+    assert_eq!(schema::exported_repo_path("", &other), some(""));
 }
 
 #[test]
@@ -212,4 +217,431 @@ fn the_extension_selects_the_format() {
 fn the_suggested_name_is_a_slug() {
     assert_eq!(suggested_file_name("Billing team"), "billing-team.toml");
     assert_eq!(suggested_file_name("???"), "template.toml");
+}
+
+/// Path texts of each system (section 7.1). The rule reads the text only, so
+/// each case runs on each system.
+#[test]
+fn a_network_path_and_a_device_path_are_refused_on_each_system() {
+    for text in [
+        r"\\server\share\repo",
+        "//server/share/repo",
+        r"\/server/share",
+        r"/\server\share",
+        r"\\?\C:\repo",
+        r"\\?\UNC\server\share",
+        r"\\.\pipe\name",
+        r"\\.\C:\repo",
+        r"\\server@SSL\share",
+        "//?/C:/repo",
+        r"\??\C:\repo",
+        r"\??\UNC\server\share",
+        "/??/C:/repo",
+        "C:repo",
+        "c:",
+        r"C:\repos\NUL",
+        r"C:\repos\con.txt",
+        "/home/me/aux",
+        "repos/COM1/x",
+        "LPT\u{b9}",
+        "nul ",
+        "CONOUT$",
+    ] {
+        assert!(
+            schema::is_network_or_device(text),
+            "{text:?} is not refused"
+        );
+    }
+    for text in [
+        r"C:\repos\billing",
+        "C:/repos/billing",
+        "/Users/me/repos/billing",
+        "..",
+        "../repo",
+        r"..\repo",
+        "repo",
+        "/consoles/control",
+        "/home/me/auxiliary",
+        "/srv/com10",
+        r"\repo",
+        "/repo",
+    ] {
+        assert!(!schema::is_network_or_device(text), "{text:?} is refused");
+    }
+}
+
+/// On Windows, `std::path` gives a prefix other than a drive letter only for
+/// a text that the rule refuses. On another system `std::path` gives no
+/// prefix, so the loop checks nothing there.
+#[test]
+fn each_prefix_of_std_path_but_a_drive_letter_is_refused() {
+    for text in [
+        r"\\server\share",
+        r"\\?\C:\x",
+        r"\\?\UNC\server\share",
+        r"\\?\pictures",
+        r"\\.\COM1",
+        "//server/share",
+        r"C:\x",
+        "C:x",
+    ] {
+        if let Some(Component::Prefix(prefix)) = Path::new(text).components().next()
+            && !matches!(prefix.kind(), Prefix::Disk(_))
+        {
+            assert!(schema::is_network_or_device(text), "{text:?}");
+        }
+    }
+}
+
+#[test]
+fn a_file_with_a_network_path_is_refused() {
+    let error = read(
+        br#"{"repoPath": "\\\\server\\share"}"#,
+        Format::Json,
+        folder(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(&error, FileError::Field { field, .. } if field == "repoPath"),
+        "{error:?}"
+    );
+    assert!(!error.to_string().contains("server"), "{error}");
+}
+
+#[test]
+fn the_read_tells_when_the_path_is_outside_the_folder_of_the_file() {
+    let base = std::env::temp_dir().join("work");
+    let folder = base.join("repo").join("templates");
+    let outside = |path: &str| {
+        let text = serde_json::json!({ "repoPath": path }).to_string();
+        read(text.as_bytes(), Format::Json, &folder)
+            .unwrap()
+            .repo_path_outside
+    };
+    assert!(!outside("."));
+    assert!(!outside("./sub"));
+    assert!(outside(".."));
+    assert!(outside("../../other"));
+    assert!(!outside(&folder.join("x").to_string_lossy()));
+    assert!(outside(&base.to_string_lossy()));
+}
+
+/// Each path of the schema, with the highest index, is short enough to have
+/// its positions (`MAX_PARENT_PATH_BYTES`).
+#[test]
+fn each_path_of_the_schema_has_its_positions() {
+    let index = crate::hub::validate::MAX_AGENTS - 1;
+    for leaf in schema::leaves() {
+        let path = leaf.replace("[]", &format!("[{index}]"));
+        assert!(
+            recorded_parent(&path).is_some(),
+            "{path} is longer than MAX_PARENT_PATH_BYTES"
+        );
+    }
+}
+
+#[test]
+fn an_expected_text_in_a_value_is_not_shown() {
+    for text in [
+        r#"{"agents": [{"name": "a", "effort": "x expected SECRET-1"}]}"#,
+        r#"{"agents": [{"name": "a", "permissionPreset": "x expected SECRET-1"}]}"#,
+        r#"{"settings": {"depthCap": "x expected SECRET-1"}}"#,
+    ] {
+        let error = read(text.as_bytes(), Format::Json, folder()).unwrap_err();
+        assert!(!error.to_string().contains("SECRET"), "{error}");
+    }
+}
+
+#[test]
+fn a_toml_date_or_infinite_number_names_the_field_cut_and_escaped() {
+    let key = format!("k\u{1b}{}", "k".repeat(300));
+    for value in ["2026-12-31", "inf"] {
+        let text = format!("[\"{}\"]\nx = {value}\n", key.replace('\u{1b}', "\\u001b"));
+        let error = toml_format::read(&text).map(|_| ()).unwrap_err();
+        let shown = error.to_string();
+        assert!(!shown.contains('\u{1b}'), "{shown:?}");
+        assert!(!shown.contains(&"k".repeat(65)), "{shown:?}");
+    }
+}
+
+/// Section 4: CRLF line ends read as LF, in each encoding.
+#[test]
+fn a_file_with_crlf_line_ends_reads_as_the_same_text_with_lf() {
+    let files = [
+        (
+            Format::Json,
+            "{\r\n  \"brief\": \"one\\ntwo\\n\"\r\n}\r\n".to_owned(),
+        ),
+        (
+            Format::Toml,
+            "brief = \"\"\"\r\none\r\ntwo\r\n\"\"\"\r\n".to_owned(),
+        ),
+        (
+            Format::Toml,
+            "brief = \'\'\'\r\none\r\ntwo\r\n\'\'\'\r\n".to_owned(),
+        ),
+        (Format::Yaml, "brief: |\r\n  one\r\n  two\r\n".to_owned()),
+    ];
+    for (format, text) in files {
+        let file = read(text.as_bytes(), format, folder()).unwrap();
+        assert_eq!(file.given["brief"], "one\ntwo\n", "{format:?}: {text:?}");
+        let lf = text.replace("\r\n", "\n");
+        assert_eq!(read(lf.as_bytes(), format, folder()).unwrap(), file);
+    }
+}
+
+/// A text with CR or CRLF that the app writes reads back the same in each
+/// encoding: the writers escape a CR, so the change of CRLF does not touch
+/// it.
+#[test]
+fn a_written_cr_reads_back_in_each_encoding() {
+    let mut spec = read(
+        br#"{"name": "r", "agents": [{"name": "a", "provider": "p"}]}"#,
+        Format::Json,
+        folder(),
+    )
+    .unwrap()
+    .room;
+    spec.brief = "one\r\ntwo\rthree\n".to_owned();
+    for format in Format::ALL {
+        let text = write("t", &spec, *format, folder()).unwrap();
+        let file = read(text.as_bytes(), *format, folder()).unwrap();
+        assert_eq!(file.room.brief, spec.brief, "{format:?}\n{text}");
+    }
+}
+
+#[test]
+fn an_empty_yaml_text_field_is_absent() {
+    let file = read(b"brief:\nname: ~\n", Format::Yaml, folder()).unwrap();
+    assert_eq!(file.given, serde_json::json!({}));
+    let file = read(br#"{"brief": null}"#, Format::Json, folder()).unwrap();
+    assert_eq!(file.given, serde_json::json!({}));
+}
+
+// The completeness of the schema (section 13, test 1): the keys of each
+// table of the skeleton against the fields of its type. The JSON of the
+// skeleton does not show a field with `skip_serializing_if`, the fields in
+// an `Option` of a table with `None`, or the keys of a map; the TypeScript
+// declaration of `ts-rs` names each field.
+
+/// The fields of a TypeScript declaration `type X = { a: T, b?: U, };`: the
+/// name and the type text of each.
+fn ts_fields(decl: &str) -> Vec<(String, String)> {
+    let mut text = String::new();
+    let mut rest = decl;
+    while let Some(start) = rest.find("/*") {
+        text.push_str(&rest[..start]);
+        rest = rest[start..]
+            .find("*/")
+            .map_or("", |end| &rest[start + end + 2..]);
+    }
+    text.push_str(rest);
+    let body = &text[text.find('{').unwrap() + 1..text.rfind('}').unwrap()];
+    let mut fields = Vec::new();
+    let mut depth = 0_i32;
+    let mut piece = String::new();
+    for c in body.chars().chain([',']) {
+        match c {
+            '{' | '<' | '(' | '[' => depth += 1,
+            '}' | '>' | ')' | ']' => depth -= 1,
+            _ => {}
+        }
+        if c == ',' && depth == 0 {
+            if let Some((name, kind)) = piece.split_once(':') {
+                let name = name.trim().trim_end_matches('?').trim_matches('"');
+                fields.push((name.to_owned(), kind.trim().to_owned()));
+            }
+            piece.clear();
+        } else {
+            piece.push(c);
+        }
+    }
+    fields
+}
+
+/// The declaration of each exported type that `T` names.
+struct Declarations(HashMap<String, String>);
+
+impl TypeVisitor for Declarations {
+    fn visit<T: TS + 'static + ?Sized>(&mut self) {
+        if T::output_path().is_some() {
+            let config = Config::new();
+            self.0.insert(T::ident(&config), T::decl(&config));
+        }
+    }
+}
+
+/// One table of the schema: its pattern, its type name, its fields and the
+/// declarations of the types that it names.
+struct Table {
+    pattern: &'static str,
+    name: String,
+    fields: Vec<(String, String)>,
+    declarations: HashMap<String, String>,
+}
+
+fn table<T: TS + 'static>(pattern: &'static str) -> Table {
+    let config = Config::new();
+    let mut declarations = Declarations(HashMap::new());
+    T::visit_dependencies(&mut declarations);
+    Table {
+        pattern,
+        name: T::ident(&config),
+        fields: ts_fields(&T::decl(&config)),
+        declarations: declarations.0,
+    }
+}
+
+/// The tables of the schema. A new table type (a field that holds a struct)
+/// goes here, with a value in the skeleton (`schema::shape`).
+fn tables() -> Vec<Table> {
+    use crate::model::{ModeratorSettings, NewAgent, NewModerator, NewRoom, RoomSettings};
+    vec![
+        table::<NewRoom>(""),
+        table::<RoomSettings>("settings"),
+        table::<NewAgent>("agents[]"),
+        table::<NewModerator>("moderator"),
+        table::<ModeratorSettings>("moderator.settings"),
+    ]
+}
+
+/// The identifiers in a TypeScript type text.
+fn identifiers(kind: &str) -> Vec<&str> {
+    kind.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// The right side of a declaration `type X = ...;`.
+fn declared(decl: &str) -> &str {
+    decl.split_once('=').map_or(decl, |(_, right)| right).trim()
+}
+
+#[test]
+fn each_table_of_the_skeleton_has_each_field_of_its_type() {
+    let shape = schema::shape();
+    let tables = tables();
+    for table in &tables {
+        let path = table.pattern.replace("[]", "[0]");
+        let at = if path.is_empty() {
+            Some(&shape)
+        } else {
+            schema::value_at(&shape, &path)
+        };
+        let keys: BTreeSet<&str> = at
+            .and_then(Value::as_object)
+            .map(|map| map.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        for (field, kind) in &table.fields {
+            let field_path = child_path(table.pattern, field);
+            assert!(
+                keys.contains(field.as_str()),
+                "the field `{field_path}` of `{}` is not in the JSON of the skeleton \
+                 (`schema::shape`): a field with `skip_serializing_if` needs a value in the \
+                 skeleton that it writes, or the file layer does not know it \
+                 (docs/design-template-files.md, section 3.1)",
+                table.name
+            );
+            assert!(
+                !kind.contains("Record<") && !kind.contains("[key"),
+                "the field `{field_path}` of `{}` is a map: a template file has no rule for the \
+                 keys of a map; give it a struct with named fields \
+                 (docs/design-template-files.md, section 3.1)",
+                table.name
+            );
+            for word in identifiers(kind) {
+                let Some(decl) = table.declarations.get(word) else {
+                    continue;
+                };
+                if !declared(decl).starts_with('{') {
+                    continue;
+                }
+                let wanted = if kind.starts_with("Array<") {
+                    format!("{field_path}[]")
+                } else {
+                    field_path.clone()
+                };
+                assert!(
+                    tables
+                        .iter()
+                        .any(|other| other.pattern == wanted && other.name == word),
+                    "the field `{field_path}` holds the table type `{word}`: add `{word}` at \
+                     `{wanted}` to `tables` in template_file/tests.rs, and give it a value \
+                     (`Some`) in the skeleton, so that each of its fields is a key of the file \
+                     (docs/design-template-files.md, section 3.1)"
+                );
+            }
+        }
+        let fields: BTreeSet<&str> = table.fields.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            keys, fields,
+            "the keys of `{}` in the skeleton differ from the fields of `{}`",
+            table.pattern, table.name
+        );
+    }
+}
+
+/// AGENTS.md, "Rules the code must keep": each new setting of a room or of a
+/// member goes into `NewRoom`. The settings of a running agent (`edit_member`)
+/// are stored outside `NewRoom`, so a new one could miss the file.
+#[test]
+fn each_stored_setting_is_a_key_of_the_file() {
+    use crate::model::{AgentSettings, ModeratorSettings, NewAgent, RoomSettings};
+    let config = Config::new();
+    let names = |decl: String| -> BTreeSet<String> {
+        ts_fields(&decl).into_iter().map(|(name, _)| name).collect()
+    };
+    let agent = names(NewAgent::decl(&config));
+    let checks = [
+        ("AgentSettings", names(AgentSettings::decl(&config)), agent),
+        (
+            "RoomSettings",
+            names(RoomSettings::decl(&config)),
+            names(RoomSettings::decl(&config)),
+        ),
+        (
+            "ModeratorSettings",
+            names(ModeratorSettings::decl(&config)),
+            names(ModeratorSettings::decl(&config)),
+        ),
+    ];
+    let shape = schema::shape();
+    let leaves: BTreeSet<String> = schema::leaves().into_iter().collect();
+    for (stored, keys, file) in checks {
+        for key in keys {
+            assert!(
+                file.contains(&key),
+                "the stored setting `{stored}.{key}` is not a key of a template file: AGENTS.md, \
+                 \"Each new setting of a room or of a member goes into `NewRoom`\""
+            );
+        }
+    }
+    assert!(leaves.iter().any(|leaf| leaf.starts_with("agents[].")));
+    assert!(shape.get("settings").is_some());
+}
+
+/// Section 3.3: `"none"` is "no value" only where the field takes no text.
+/// No text value of an enum of the schema may be `none`: it would read as
+/// "no value".
+#[test]
+fn no_enum_value_of_the_schema_is_none() {
+    for table in tables() {
+        for (field, kind) in &table.fields {
+            for word in identifiers(kind) {
+                let Some(decl) = table.declarations.get(word) else {
+                    continue;
+                };
+                for value in declared(decl).trim_end_matches(';').split('|') {
+                    assert_ne!(
+                        value.trim(),
+                        format!("\"{}\"", schema::NONE_TEXT),
+                        "the type `{word}` of `{}` has the value \"none\": a file reads \
+                         \"none\" there as no value (docs/design-template-files.md, section \
+                         3.3, \"A value none\")",
+                        child_path(table.pattern, field)
+                    );
+                }
+            }
+        }
+    }
 }

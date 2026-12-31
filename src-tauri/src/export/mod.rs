@@ -492,22 +492,13 @@ pub async fn write_room(
     path: &Path,
     header: &Header,
 ) -> Result<ExportReceipt, ExportError> {
-    let folder = match (path.parent(), path.file_name()) {
-        (Some(folder), Some(_)) if !folder.as_os_str().is_empty() => folder,
+    match (path.parent(), path.file_name()) {
+        (Some(folder), Some(_)) if !folder.as_os_str().is_empty() => {}
         _ => return Err(ExportError::InvalidPath),
-    };
+    }
     let export = store.room_export(room).await?;
-    let mut random = [0_u8; 8];
-    getrandom::fill(&mut random).map_err(|error| std::io::Error::other(error.to_string()))?;
-    let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-    // A short fixed name, so that a long target name still fits.
-    let temp = folder.join(format!("{TEMP_PREFIX}{suffix}.part"));
-    // One `open` with no wait, so that the guard exists before the next
-    // `.await`: a drop of this future at any point removes the file.
-    let file = platform::create_private_file(&temp)?;
-    let mut partial = Partial(Some(temp.clone()));
-    let mut file = tokio::fs::File::from_std(file);
-    let result = fill(
+    let (target, mut file) = PrivateTarget::create(path, TEMP_PREFIX)?;
+    match fill(
         &mut file,
         store,
         room,
@@ -515,37 +506,111 @@ pub async fn write_room(
         &export,
         header,
     )
-    .await;
-    let result = match result {
+    .await
+    {
         Ok(bytes) => {
-            drop(file);
-            match tokio::fs::rename(&temp, path).await {
-                Ok(()) => Ok(bytes),
-                Err(error) => Err(ExportError::Io(error)),
-            }
-        }
-        Err(error) => {
-            drop(file);
-            Err(error)
-        }
-    };
-    match result {
-        Ok(bytes) => {
-            partial.0 = None;
+            target.commit(file).await?;
             Ok(ExportReceipt {
                 path: path.to_string_lossy().into_owned(),
                 bytes,
             })
         }
         Err(error) => {
-            if let Err(remove) = tokio::fs::remove_file(&temp).await
-                && remove.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::warn!(error = %remove, "the temporary file of a failed export stays");
-            }
-            partial.0 = None;
+            target.discard(file).await;
             Err(error)
         }
+    }
+}
+
+/// A new private file next to a target (section 8.1): a short fixed name
+/// with a random part, made with mode 0600 and no follow of a link
+/// (`platform::create_private_file`). [`PrivateTarget::commit`] renames it
+/// onto the target. A drop before the commit (for example of a cancelled
+/// command future) removes it, so no partial file stays. The template
+/// files (`template_file::write_path`) use it too.
+pub struct PrivateTarget {
+    temp: Option<PathBuf>,
+    target: PathBuf,
+}
+
+impl PrivateTarget {
+    /// Makes the temporary file `<prefix><16 hex digits>.part` in the folder
+    /// of `target`, with one `open` and no wait, so that the guard exists
+    /// before the next `.await`.
+    ///
+    /// # Errors
+    ///
+    /// The error of the random source or of the `open`, and
+    /// `InvalidInput` for a path with no folder or no file name.
+    pub fn create(target: &Path, prefix: &str) -> std::io::Result<(Self, tokio::fs::File)> {
+        let folder = match (target.parent(), target.file_name()) {
+            (Some(folder), Some(_)) if !folder.as_os_str().is_empty() => folder,
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "the path has no folder or no file name",
+                ));
+            }
+        };
+        let mut random = [0_u8; 8];
+        getrandom::fill(&mut random).map_err(|error| std::io::Error::other(error.to_string()))?;
+        let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        // A short fixed name, so that a long target name still fits.
+        let temp = folder.join(format!("{prefix}{suffix}.part"));
+        let file = platform::create_private_file(&temp)?;
+        Ok((
+            Self {
+                temp: Some(temp),
+                target: target.to_path_buf(),
+            },
+            tokio::fs::File::from_std(file),
+        ))
+    }
+
+    /// Closes `file` and renames the temporary file onto the target. A failed
+    /// rename removes the temporary file.
+    ///
+    /// # Errors
+    ///
+    /// The error of the rename.
+    pub async fn commit(mut self, file: tokio::fs::File) -> std::io::Result<()> {
+        drop(file);
+        let Some(temp) = self.temp.take() else {
+            return Ok(());
+        };
+        match tokio::fs::rename(&temp, &self.target).await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                remove_temp(&temp).await;
+                Err(error)
+            }
+        }
+    }
+
+    /// Closes `file` and removes the temporary file.
+    pub async fn discard(mut self, file: tokio::fs::File) {
+        drop(file);
+        if let Some(temp) = self.temp.take() {
+            remove_temp(&temp).await;
+        }
+    }
+}
+
+impl Drop for PrivateTarget {
+    fn drop(&mut self) {
+        if let Some(path) = self.temp.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Removes the temporary file of a failed write. A file that stays gets a
+/// warning with no path.
+async fn remove_temp(temp: &Path) {
+    if let Err(remove) = tokio::fs::remove_file(temp).await
+        && remove.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(error = %remove, "the temporary file of a failed export stays");
     }
 }
 
@@ -583,18 +648,6 @@ async fn put(file: &mut tokio::fs::File, text: &str, bytes: &mut u64) -> std::io
     file.write_all(text.as_bytes()).await?;
     *bytes = bytes.saturating_add(text.len() as u64);
     Ok(())
-}
-
-/// The temporary file of an export that is not done. A drop (for example of
-/// a cancelled command future) removes it.
-struct Partial(Option<PathBuf>);
-
-impl Drop for Partial {
-    fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
 }
 
 #[cfg(test)]

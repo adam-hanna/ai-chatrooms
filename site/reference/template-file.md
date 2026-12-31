@@ -55,7 +55,7 @@ The full example turns on `fullAuto` to show the field. Full auto runs each agen
 | --- | --- |
 | `name` | The room name. |
 | `brief` | The brief of the room: what the agents must do. |
-| `repoPath` | The repository folder. Not in the file: the wizard asks for it. A relative path is relative to the folder of the file, so `"."` is the folder of the file. A path that starts with `~` is an error. |
+| `repoPath` | The repository folder. Not in the file: the wizard asks for it. A relative path is relative to the folder of the file, so `"."` is the folder of the file. A path that starts with `~`, a network path (`\\server\share`, `//server/share`) and a device path are errors ([The repository path](#repo-path)). |
 | `baseBranch` | The branch that each new worktree starts from. Not in the file: the current branch. |
 | `fullAuto` | `true`: the room switch [Full auto for every agent](../guide/permissions#room-full-auto) is on. |
 
@@ -79,7 +79,7 @@ The guardrails of the room, in the table `settings`. [Guardrails](../guide/rooms
 | Field | Value |
 | --- | --- |
 | `agents[].name` | The agent name: 1 to 24 characters, lowercase letters a to z, digits 0 to 9 and `-`. |
-| `agents[].role` | The role, as text (at most 200 characters). A role of a file gets no role preset default. |
+| `agents[].role` | The role, as text (at most 200 characters). A role preset (such as `reviewer`, in any case) fills the description, the prompt and the default of the role in the settings for each of these fields that the file does not give, as the agent form does. |
 | `agents[].about` | The description that the other agents see (at most 300 characters). |
 | `agents[].provider` | The CLI: `claude` (Claude Code) or `codex` (Codex). |
 | `agents[].model` | The model ID. Not in the file: the default of the wizard. |
@@ -92,7 +92,7 @@ The guardrails of the room, in the table `settings`. [Guardrails](../guide/rooms
 
 ### The moderator {#moderator-fields}
 
-The table `moderator`. Not in the file: the wizard fills the moderator step as for a new room. The moderator always runs on the preset Ask, with each request denied, and with no worktree, so the file has no field for them.
+The table `moderator`. Not in the file: the wizard fills the moderator step as for a new room. With a provider and no model and no effort, the moderator gets the moderator model of that provider, as when you change the provider in the dialog. The moderator always runs on the preset Ask, with each request denied, and with no worktree, so the file has no field for them.
 
 | Field | Value |
 | --- | --- |
@@ -109,7 +109,7 @@ The table `moderator`. Not in the file: the wizard fills the moderator step as f
 
 JSON and YAML write "no value" as `null`. TOML has no `null`, so a file writes `"none"`: for example `turnBudget = "none"` in the table `settings` is "No limit". The text `"none"` means no value only in a field that takes no text (a number, an effort, a policy). In a text field, such as a role or a model, it stays the text.
 
-In a field of an agent or of the moderator, no value is the same as a field that is not in the file: the wizard fills its value. In `settings`, no value is "No limit".
+In a field of an agent or of the moderator, no value is the same as a field that is not in the file: the wizard fills its value. In `settings`, no value is "No limit". In a text field, `null` (also YAML `brief:` with no value) is the same as a field that is not in the file.
 
 ## What a file never holds {#never}
 
@@ -126,14 +126,27 @@ A file also has no `isModerator` field: name the moderator in the table `moderat
 
 ## The checks and the limits {#checks}
 
-- A file has at most 1 MiB.
+- A file has at most 1 MiB, and at most 12 agents.
+- A file with CRLF line ends reads as the same file with LF line ends.
 - A YAML file has no anchor (`&`), no alias (`*`) and no tag (`!`), at most 16 nested lists and tables, and at most 20000 values. It has one document.
 - A field that the format does not have is an error. The error names the field.
 - A value of the wrong type is an error. The error names the field and, in TOML and YAML, the line.
 - The import also checks the names, the text limits, the count of agents and the size of the prompts, with the checks of a saved template. **Start** checks the room again.
 
-An error never shows a value of the file, only the name of the field.
+An error shows the name of the field and no value of the file. A check of the names and limits can name an agent or the repository path of the file, shortened.
+
+## The repository path {#repo-path}
+
+A file can name a folder outside its own folder. The import refuses:
+
+- a network path: a path that starts with two slashes or backslashes, such as `\\server\share`, `//server/share` or `\\?\UNC\server\share`, and a path that starts with `\??\`,
+- a path relative to a drive, such as `C:repo`,
+- a path with the name of a Windows device in it, such as `NUL`, `CON`, `AUX`, `COM1` or `LPT1`, in any case and with or without an extension.
+
+The rule is the same on each system.
+
+The app does not open the path of a file before you act: after an import, it checks the folder only when you click **Check** or **Start**, or leave the path field. When the path is outside the folder of the file, the note at the top of the form names it.
 
 ## The repository path in an export {#export-path}
 
-When you export a template into the repository folder of the template, or into a folder in it, the file gets a relative path (`"."`, `".."`). Then the file works in each clone of the repository. Else the file gets the absolute path, which names a folder of your computer (with your user name). Check the path before you share such a file.
+When you export a template into the repository folder of the template, or into a folder in it, the file gets a relative path (`"."`, `".."`). Then the file works in each clone of the repository. Else the file has no `repoPath`, so that it names no folder of your computer: the wizard asks for the path when you import the file.

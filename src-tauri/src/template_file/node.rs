@@ -3,6 +3,7 @@
 //! writes the fields in the order of `NewRoom`, and that refuses a key that
 //! occurs two times in a JSON file.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use serde::de::{self, MapAccess, SeqAccess, Visitor};
@@ -167,8 +168,11 @@ impl<'de> Visitor<'de> for NodeVisitor {
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Node, A::Error> {
         let mut entries: Vec<(String, Node)> = Vec::new();
+        // A set, so that the check of a table with many keys does not grow
+        // with the square of the count (section 8).
+        let mut names: HashSet<String> = HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
-            if entries.iter().any(|(name, _)| *name == key) {
+            if !names.insert(key.clone()) {
                 return Err(de::Error::custom(DUPLICATE_KEY));
             }
             let value = map.next_value::<Node>()?;

@@ -5,9 +5,10 @@
 use toml::de::{DeTable, DeValue};
 
 use super::node::Node;
-use super::{FileError, Format, Lines, Position, child_path};
+use super::{FileError, Format, Lines, Position, child_path, echo_path, recorded_parent};
 
-/// The line and the column of the byte `offset` of `text`.
+/// The line and the column of the byte `offset` of `text`. For one place
+/// only (an error): [`record_positions`] finds many in one pass.
 pub fn position_of(text: &str, offset: usize) -> Position {
     let before = text.get(..offset).unwrap_or(text);
     let line = before.matches('\n').count() + 1;
@@ -23,7 +24,8 @@ pub fn position_of(text: &str, offset: usize) -> Position {
 /// # Errors
 ///
 /// Returns [`FileError::Syntax`] when the text is not valid TOML, and
-/// [`FileError::Form`] for a date (a template file has none).
+/// [`FileError::Form`] for a date or a number that is not finite (a
+/// template file has none).
 pub fn read(text: &str) -> Result<(Node, Lines), FileError> {
     let syntax = |error: toml::de::Error| {
         tracing::debug!(
@@ -37,71 +39,142 @@ pub fn read(text: &str) -> Result<(Node, Lines), FileError> {
     };
     let table: toml::Table = toml::from_str(text).map_err(syntax)?;
     let spanned = DeTable::parse(text).map_err(syntax)?;
-    let mut lines = Lines::new();
-    record_table(text, spanned.get_ref(), "", &mut lines);
-    let node = from_table(&table, "", &lines)?;
+    let mut offsets = Vec::new();
+    record_table(spanned.get_ref(), Some(""), &mut offsets);
+    let lines = record_positions(text, offsets);
+    let mut path = Vec::new();
+    let node = from_table(&table, &mut path, &lines)?;
     Ok((node, lines))
 }
 
-/// Records the position of each key of `table` and of its children.
-fn record_table(text: &str, table: &DeTable<'_>, path: &str, lines: &mut Lines) {
+/// The position of each `(path, byte offset)`, in one pass over `text`
+/// (section 8: the cost grows with the size of the file).
+fn record_positions(text: &str, mut offsets: Vec<(String, usize)>) -> Lines {
+    offsets.sort_by_key(|(_, offset)| *offset);
+    let mut lines = Lines::with_capacity(offsets.len());
+    let mut wanted = offsets.into_iter().peekable();
+    let mut position = Position { line: 1, column: 1 };
+    for (index, c) in text.char_indices() {
+        while let Some((path, _)) = wanted.next_if(|(_, offset)| *offset <= index) {
+            lines.insert(path, position);
+        }
+        if wanted.peek().is_none() {
+            return lines;
+        }
+        if c == '\n' {
+            position = Position {
+                line: position.line + 1,
+                column: 1,
+            };
+        } else {
+            position.column += 1;
+        }
+    }
+    for (path, _) in wanted {
+        lines.insert(path, position);
+    }
+    lines
+}
+
+/// Records the byte offset of each key of `table` and of its children. A
+/// path that [`recorded_parent`] refuses gets no positions below it.
+fn record_table(table: &DeTable<'_>, path: Option<&str>, offsets: &mut Vec<(String, usize)>) {
+    let Some(path) = path else {
+        return;
+    };
     for (key, value) in table {
         let child = child_path(path, key.get_ref());
-        lines.insert(child.clone(), position_of(text, key.span().start));
-        record_value(text, value.get_ref(), &child, lines);
+        offsets.push((child.clone(), key.span().start));
+        record_value(value.get_ref(), recorded_parent(&child), offsets);
     }
 }
 
-fn record_value(text: &str, value: &DeValue<'_>, path: &str, lines: &mut Lines) {
+fn record_value(value: &DeValue<'_>, path: Option<&str>, offsets: &mut Vec<(String, usize)>) {
+    let Some(path) = path else {
+        return;
+    };
     match value {
-        DeValue::Table(table) => record_table(text, table, path, lines),
+        DeValue::Table(table) => record_table(table, Some(path), offsets),
         DeValue::Array(items) => {
             for (index, item) in items.iter().enumerate() {
                 let child = format!("{path}[{index}]");
-                lines.insert(child.clone(), position_of(text, item.span().start));
-                record_value(text, item.get_ref(), &child, lines);
+                offsets.push((child.clone(), item.span().start));
+                record_value(item.get_ref(), recorded_parent(&child), offsets);
             }
         }
         _ => {}
     }
 }
 
-fn from_table(table: &toml::Table, path: &str, lines: &Lines) -> Result<Node, FileError> {
-    table
-        .iter()
-        .map(|(key, value)| {
-            let child = child_path(path, key);
-            from_value(value, &child, lines).map(|node| (key.clone(), node))
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(Node::Object)
+/// One part of the path of a value: the path is written only for an error,
+/// so that its cost does not grow with the count of keys under a long key.
+enum Part<'a> {
+    Key(&'a str),
+    Index(usize),
 }
 
-fn from_value(value: &toml::Value, path: &str, lines: &Lines) -> Result<Node, FileError> {
+fn path_text(parts: &[Part<'_>]) -> String {
+    let mut out = String::new();
+    for part in parts {
+        match part {
+            Part::Key(key) => out = child_path(&out, key),
+            Part::Index(index) => out.push_str(&format!("[{index}]")),
+        }
+    }
+    out
+}
+
+/// A refused value at `parts`: the text names the field, cut and escaped
+/// ([`echo_path`]), never the value.
+fn refused(parts: &[Part<'_>], lines: &Lines, what: &str) -> FileError {
+    let path = path_text(parts);
+    FileError::Form {
+        position: lines.get(&path).copied(),
+        reason: format!("the field \"{}\" has {what}", echo_path(&path)),
+    }
+}
+
+fn from_table<'a>(
+    table: &'a toml::Table,
+    parts: &mut Vec<Part<'a>>,
+    lines: &Lines,
+) -> Result<Node, FileError> {
+    let mut entries = Vec::with_capacity(table.len());
+    for (key, value) in table {
+        parts.push(Part::Key(key));
+        let node = from_value(value, parts, lines);
+        parts.pop();
+        entries.push((key.clone(), node?));
+    }
+    Ok(Node::Object(entries))
+}
+
+fn from_value<'a>(
+    value: &'a toml::Value,
+    parts: &mut Vec<Part<'a>>,
+    lines: &Lines,
+) -> Result<Node, FileError> {
     Ok(match value {
         toml::Value::String(text) => Node::String(text.clone()),
         toml::Value::Integer(number) => Node::Number((*number).into()),
         toml::Value::Float(number) => serde_json::Number::from_f64(*number)
             .map(Node::Number)
-            .ok_or_else(|| FileError::Form {
-                position: lines.get(path).copied(),
-                reason: format!("the field \"{path}\" has a number that is not finite"),
-            })?,
+            .ok_or_else(|| refused(parts, lines, "a number that is not finite"))?,
         toml::Value::Boolean(flag) => Node::Bool(*flag),
         toml::Value::Datetime(_) => {
-            return Err(FileError::Form {
-                position: lines.get(path).copied(),
-                reason: format!("the field \"{path}\" has a date; a template file has no date"),
-            });
+            return Err(refused(parts, lines, "a date; a template file has no date"));
         }
-        toml::Value::Array(items) => Node::Array(
-            items
-                .iter()
-                .enumerate()
-                .map(|(index, item)| from_value(item, &format!("{path}[{index}]"), lines))
-                .collect::<Result<_, _>>()?,
-        ),
-        toml::Value::Table(table) => from_table(table, path, lines)?,
+        toml::Value::Array(items) => {
+            let mut nodes = Vec::with_capacity(items.len());
+            for (index, item) in items.iter().enumerate() {
+                parts.push(Part::Index(index));
+                let node = from_value(item, parts, lines);
+                parts.pop();
+                nodes.push(node?);
+            }
+            Node::Array(nodes)
+        }
+        toml::Value::Table(table) => from_table(table, parts, lines)?,
     })
 }
 

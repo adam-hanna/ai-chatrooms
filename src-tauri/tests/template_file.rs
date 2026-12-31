@@ -269,19 +269,58 @@ async fn the_full_example_comes_back_from_a_real_room() {
     let back = room_template_with(&rig.core, snapshot.room.id.clone())
         .await
         .unwrap();
-    assert_eq!(
-        serde_json::to_value(&back).unwrap(),
-        serde_json::to_value(&file.room).unwrap(),
-        "a field of the full example did not survive create_room and room_template"
-    );
+    if let Some(field) = first_difference(&back, &file.room) {
+        panic!(
+            "the field `{field}` of the full example did not survive create_room and \
+             room_template: the create path or the template of a room drops it"
+        );
+    }
     // The export of that room, in each encoding, reads back the same.
     for format in Format::ALL {
         let text = template_file::write("Billing team", &back, *format, &rig.repo).unwrap();
         let again = template_file::read(text.as_bytes(), *format, &rig.repo).unwrap();
-        assert_eq!(again.room, file.room, "{format:?}");
+        if let Some(field) = first_difference(&again.room, &file.room) {
+            panic!("{format:?}: the field `{field}` did not survive the export and the read");
+        }
         assert_eq!(again.template_name.as_deref(), Some("Billing team"));
     }
     rig.shut_down().await;
+}
+
+/// The path of the first leaf where `a` and `b` differ, in their JSON.
+fn first_difference(a: &NewRoom, b: &NewRoom) -> Option<String> {
+    fn walk(a: &Value, b: &Value, path: &str) -> Option<String> {
+        match (a, b) {
+            (Value::Object(left), Value::Object(right)) => {
+                let mut keys: Vec<&String> = left.keys().chain(right.keys()).collect();
+                keys.sort();
+                keys.dedup();
+                keys.into_iter().find_map(|key| {
+                    let child = if path.is_empty() {
+                        key.clone()
+                    } else {
+                        format!("{path}.{key}")
+                    };
+                    walk(
+                        left.get(key).unwrap_or(&Value::Null),
+                        right.get(key).unwrap_or(&Value::Null),
+                        &child,
+                    )
+                })
+            }
+            (Value::Array(left), Value::Array(right)) if left.len() == right.len() => left
+                .iter()
+                .zip(right)
+                .enumerate()
+                .find_map(|(index, (x, y))| walk(x, y, &format!("{path}[{index}]"))),
+            _ => (a != b).then(|| path.to_owned()),
+        }
+    }
+    walk(
+        &serde_json::to_value(a).unwrap(),
+        &serde_json::to_value(b).unwrap(),
+        "",
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -375,6 +414,50 @@ fn none_in_a_text_field_stays_text() {
     assert_eq!(file.room.agents[0].model.as_deref(), Some("none"));
     assert_eq!(file.room.settings.turn_budget, None);
     assert_eq!(file.given["settings"]["turnBudget"], Value::Null);
+}
+
+/// Section 3.3, "A value none": `"none"` means no value in a field that
+/// takes no text. No effort and no model of the catalog may be `none`, or
+/// the export of that value reads back as no value or as another value.
+/// The values of the enums of the schema have their own test
+/// (`template_file::tests::no_enum_value_of_the_schema_is_none`).
+#[test]
+fn no_effort_and_no_model_of_the_catalog_is_none() {
+    let none = schema::NONE_TEXT;
+    let text_of = |effort: &Effort| serde_json::to_value(effort).unwrap();
+    for effort in Effort::ALL {
+        assert_ne!(
+            text_of(effort),
+            none,
+            "the effort {effort:?} is written as \"none\": a template file reads it as no \
+             effort (docs/design-template-files.md, section 3.3, \"A value none\")"
+        );
+    }
+    let catalog = catalog::builtin().unwrap();
+    for id in catalog.ids() {
+        let entry = catalog.entry(id).unwrap();
+        let models = entry
+            .fallback_models
+            .iter()
+            .map(|model| (model.id.as_str(), model.effort_levels.as_slice()))
+            .chain(
+                entry
+                    .moderator_default
+                    .iter()
+                    .map(|default| (default.model.as_str(), default.effort.as_slice())),
+            );
+        for (model, efforts) in models {
+            assert!(
+                !model.eq_ignore_ascii_case(none),
+                "the catalog of {id} has the model \"{model}\": a template file reads \
+                 \"none\" as no value in other fields; give the model another ID \
+                 (docs/design-template-files.md, section 3.3, \"A value none\")"
+            );
+            for effort in efforts {
+                assert_ne!(text_of(effort), none, "{id}: {model}");
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -544,6 +627,189 @@ fn a_file_over_the_limit_is_refused() {
         template_file::read(text.as_bytes(), Format::Toml, &some_folder()),
         Err(FileError::TooLarge)
     );
+}
+
+#[test]
+fn a_list_of_agents_over_the_limit_is_refused_before_the_other_checks() {
+    let agents = vec![serde_json::json!({ "effort": "none", "unknown": 1 }); 13];
+    let text = serde_json::json!({ "agents": agents }).to_string();
+    let error = error_of(&text, Format::Json);
+    assert!(
+        matches!(&error, FileError::Field { field, .. } if field == "agents"),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("at most 12 agents"), "{error}");
+}
+
+/// The time limit of one read of a large file (section 8). A read of each
+/// case takes much less on a debug build; the limit is wide for a slow
+/// runner. The cost of the read must grow with the size of the file, not
+/// with its square.
+const LARGE_FILE_LIMIT: Duration = Duration::from_secs(10);
+
+/// Text near the size limit: `head`, `item(0)`, `item(1)` and so on, and
+/// `tail`. An empty item ends the text before the limit.
+fn near_the_limit(head: &str, item: impl Fn(usize) -> String, tail: &str) -> String {
+    let mut text = head.to_owned();
+    let mut index = 0;
+    loop {
+        let next = item(index);
+        if next.is_empty() || text.len() + next.len() + tail.len() > MAX_FILE_BYTES {
+            break;
+        }
+        text.push_str(&next);
+        index += 1;
+    }
+    text.push_str(tail);
+    text
+}
+
+#[test]
+fn a_large_file_is_read_in_a_short_time() {
+    let long_key = "k".repeat(MAX_FILE_BYTES / 2);
+    let cases: Vec<(&str, Format, String)> = vec![
+        (
+            "JSON agents with \"none\"",
+            Format::Json,
+            near_the_limit(
+                "{\"agents\": [",
+                |index| {
+                    format!(
+                        "{}{{\"effort\": \"none\", \"contextPolicy\": \"none\"}}",
+                        if index == 0 { "" } else { "," }
+                    )
+                },
+                "]}",
+            ),
+        ),
+        (
+            "JSON table with many keys",
+            Format::Json,
+            near_the_limit(
+                "{\"settings\": {",
+                |index| format!("{}\"k{index}\": 1", if index == 0 { "" } else { "," }),
+                "}}",
+            ),
+        ),
+        (
+            "JSON table with a key two times at the end",
+            Format::Json,
+            near_the_limit(
+                "{\"x\": {",
+                |index| format!("\"k{index}\": 1,"),
+                "\"k0\": 1}}",
+            ),
+        ),
+        (
+            "TOML table with many keys",
+            Format::Toml,
+            near_the_limit("[settings]\n", |index| format!("k{index} = 1\n"), ""),
+        ),
+        (
+            "TOML keys under a long key",
+            Format::Toml,
+            near_the_limit(
+                &format!("[\"{long_key}\"]\n"),
+                |index| format!("k{index} = 1\n"),
+                "",
+            ),
+        ),
+        (
+            "TOML inline table on one line",
+            Format::Toml,
+            near_the_limit(
+                "x = {",
+                |index| format!("{}k{index} = 1", if index == 0 { "" } else { ", " }),
+                "}\n",
+            ),
+        ),
+        (
+            "TOML agents with \"none\"",
+            Format::Toml,
+            near_the_limit(
+                "",
+                |_| "[[agents]]\neffort = \"none\"\ncontextPolicy = \"none\"\n".to_owned(),
+                "",
+            ),
+        ),
+        (
+            "YAML keys under a long key",
+            Format::Yaml,
+            near_the_limit(
+                // An explicit key: a plain key has at most 1024 characters.
+                &format!("? {long_key}\n:\n"),
+                |index| {
+                    if index < 9_000 {
+                        format!("  k{index}: 1\n")
+                    } else {
+                        String::new()
+                    }
+                },
+                "",
+            ),
+        ),
+        (
+            "YAML agents with \"none\"",
+            Format::Yaml,
+            near_the_limit(
+                "agents:\n",
+                |index| {
+                    if index < 3_000 {
+                        format!("  - effort: none\n    name: a{index}\n")
+                    } else {
+                        String::new()
+                    }
+                },
+                "",
+            ),
+        ),
+    ];
+    for (name, format, text) in cases {
+        assert!(text.len() <= MAX_FILE_BYTES, "{name}");
+        let start = std::time::Instant::now();
+        let result = template_file::read(text.as_bytes(), format, &some_folder());
+        let took = start.elapsed();
+        println!(
+            "{name}: {} bytes, {took:?}, {}",
+            text.len(),
+            result
+                .as_ref()
+                .map_or_else(ToString::to_string, |_| "read".to_owned())
+        );
+        assert!(
+            took < LARGE_FILE_LIMIT,
+            "{name}: the read of {} bytes took {took:?}",
+            text.len()
+        );
+    }
+}
+
+/// A large valid file (many agents, prompts near the prompt limit of the
+/// room, each value of section 3.3) is read in a short time too.
+#[test]
+fn a_large_valid_file_is_read_in_a_short_time() {
+    let mut room = read_example("full.json", &some_folder()).room;
+    let agent = room.agents[0].clone();
+    room.agents = (0..10)
+        .map(|index| {
+            let mut copy = agent.clone();
+            copy.name = format!("agent-{index}");
+            copy.effort = None;
+            copy.context_policy = None;
+            copy.prompt = "Read the code and write a test.\n".repeat(150);
+            copy
+        })
+        .collect();
+    for format in Format::ALL {
+        let text = template_file::write("t", &room, *format, &some_folder()).unwrap();
+        assert!(text.len() <= MAX_FILE_BYTES);
+        let start = std::time::Instant::now();
+        let result = template_file::read(text.as_bytes(), *format, &some_folder());
+        let took = start.elapsed();
+        println!("valid {format:?}: {} bytes, {took:?}", text.len());
+        assert!(took < LARGE_FILE_LIMIT, "{format:?}: {took:?}");
+        assert_eq!(result.unwrap().room, room, "{format:?}");
+    }
 }
 
 #[tokio::test]
@@ -749,19 +1015,36 @@ async fn the_export_command_writes_a_private_file_and_no_partial_file() {
             assert_eq!(mode, 0o600, "{format:?}");
         }
     }
-    // Outside the repository: the absolute path.
+    // Outside the repository: no path, in each encoding (section 7).
     let outside = rig.root.join("outside");
     std::fs::create_dir_all(&outside).unwrap();
-    let panel = StandInSave {
-        path: Some(outside.join("team.json")),
-        asked: Mutex::new(Vec::new()),
-    };
-    export_template_file_with(&rig.core, &panel, summary.id.clone())
-        .await
-        .unwrap();
-    let back: Value =
-        serde_json::from_slice(&std::fs::read(outside.join("team.json")).unwrap()).unwrap();
-    assert_eq!(back["repoPath"], rig.repo.to_string_lossy().as_ref());
+    for format in Format::ALL {
+        let path = outside.join(format!("team.{}", format.extension()));
+        let panel = StandInSave {
+            path: Some(path.clone()),
+            asked: Mutex::new(Vec::new()),
+        };
+        export_template_file_with(&rig.core, &panel, summary.id.clone())
+            .await
+            .unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let text = String::from_utf8(bytes.clone()).unwrap();
+        assert!(!text.contains("repoPath"), "{format:?}:\n{text}");
+        assert!(
+            !text.contains(&*rig.root.to_string_lossy()),
+            "{format:?}:\n{text}"
+        );
+        let back = template_file::read(&bytes, *format, &outside).unwrap();
+        assert_eq!(back.given.get("repoPath"), None, "{format:?}");
+        assert_eq!(
+            back.room,
+            NewRoom {
+                repo_path: String::new(),
+                ..spec.clone()
+            },
+            "{format:?}"
+        );
+    }
     // A cancel writes nothing.
     let panel = StandInSave {
         path: None,

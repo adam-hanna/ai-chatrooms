@@ -249,6 +249,13 @@ export type ModeratorDraft = {
    * providers, the defaults, the model list).
    */
   fixed: boolean;
+  /**
+   * #665: the provider came from a template file with no model and no
+   * effort. The start values (the model and the effort) follow this
+   * provider, not the start provider of the settings, as after a change of
+   * the provider in the dialog (docs/design-template-files.md, section 5).
+   */
+  providerChosen?: true;
 };
 
 export type WizardDraft = {
@@ -358,6 +365,12 @@ export type DraftErrors = {
   agent: Record<number, AgentErrors>;
 };
 
+/** The provider of a new agent: a usable provider, a different one for each row where possible. */
+export function defaultProvider(providers: readonly ProviderStatus[], index: number): string {
+  const usable = providers.filter((status) => status.usable);
+  return usable[index % Math.max(usable.length, 1)]?.id ?? "";
+}
+
 /**
  * A new agent with the defaults for new agents (docs/design-m3.md, section
  * 12): the preset, the threshold, and the worktree toggle. The policy stays
@@ -366,12 +379,6 @@ export type DraftErrors = {
  * when the default is on and `hasGit` is `true` (the room has a git
  * repository). Add agent of the members panel gives `repo?.isGit === true`.
  */
-/** The provider of a new agent: a usable provider, a different one for each row where possible. */
-export function defaultProvider(providers: readonly ProviderStatus[], index: number): string {
-  const usable = providers.filter((status) => status.usable);
-  return usable[index % Math.max(usable.length, 1)]?.id ?? "";
-}
-
 export function emptyAgent(
   provider = "",
   defaults: AgentDefaults = BUILT_IN_DEFAULTS,

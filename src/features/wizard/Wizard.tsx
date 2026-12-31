@@ -98,7 +98,7 @@ import {
   worktreeInUse,
 } from "./draft";
 import { FolderBrowser } from "./FolderBrowser";
-import { fileDraft } from "./fileDraft";
+import { fileDraft, type NotePart } from "./fileDraft";
 import { type FolderApi, folderApi } from "./folderApi";
 import "./wizard.css";
 import "./wizard.phone.css";
@@ -328,7 +328,7 @@ export function Wizard(props: WizardProps): JSX.Element {
     busy === "save" ? WIZARD_SAVE_REASON : WIZARD_START_REASON,
   );
   const [submitError, setSubmitError] = useState<CoreError | null>(null);
-  const [templateNote, setTemplateNote] = useState<string | null>(null);
+  const [templateNote, setTemplateNote] = useState<readonly NotePart[] | null>(null);
   // #665: the import of a template file runs, or failed.
   const [importing, setImporting] = useState(false);
   const [importError, setImportError] = useState<CoreError | null>(null);
@@ -382,7 +382,11 @@ export function Wizard(props: WizardProps): JSX.Element {
   // provider. `startRun` starts them again after a template with no moderator.
   const [startRun, setStartRun] = useState(0);
   const role = moderatorRole(props.defaults);
-  const startProvider = moderatorStartProvider(providers, role);
+  // #665: a provider from a template file keeps its start values.
+  const startProvider =
+    draft.moderator.providerChosen === true
+      ? draft.moderator.value.settings.provider
+      : moderatorStartProvider(providers, role);
   const startKey = JSON.stringify([
     startProvider,
     role ?? null,
@@ -684,6 +688,7 @@ export function Wizard(props: WizardProps): JSX.Element {
             ? value
             : { ...value, settings: { ...value.settings, provider, model, effort } },
           fixed: current.moderator.fixed || chosen,
+          ...(current.moderator.providerChosen === true ? { providerChosen: true as const } : {}),
         },
       };
     });
@@ -776,9 +781,9 @@ export function Wizard(props: WizardProps): JSX.Element {
     setStartRun((count) => count + 1);
     setChecked(false);
     setSubmitError(null);
-    setTemplateNote(
+    setTemplateNote([
       `The form has the values of the template "${template.name}". Change them as you need.`,
-    );
+    ]);
     setRepoCheck(null);
     inspect(spec.repoPath);
     if (phone) goToStep("room");
@@ -790,9 +795,12 @@ export function Wizard(props: WizardProps): JSX.Element {
   }
 
   /**
-   * #665 (docs/design-template-files.md, sections 5 and 11): the core opens
-   * the open panel and checks the file. The form gets the fields of the file
-   * and, for each other field, the value of a new room. Nothing starts.
+   * #665 (docs/design-template-files.md, sections 5, 7.1 and 11): the core
+   * opens the open panel and checks the file. The form gets the fields of the
+   * file and, for each other field, the value of a new room. Nothing starts,
+   * and nothing opens the repository path of the file (no folder check, no
+   * git, no trust read) before an action of the user: Check, Start, or
+   * leaving the path field.
    */
   async function importFile(): Promise<void> {
     setImporting(true);
@@ -807,8 +815,9 @@ export function Wizard(props: WizardProps): JSX.Element {
       setChecked(false);
       setSubmitError(null);
       setTemplateNote(result.note);
+      repoRequest.current += 1;
+      running.current = null;
       setRepoCheck(null);
-      inspect(result.draft.repoPath);
     } catch (reason: unknown) {
       setImportError(toCoreError(reason));
     } finally {
@@ -1111,7 +1120,16 @@ export function Wizard(props: WizardProps): JSX.Element {
             />
             {templateNote !== null && (
               <p className="hint" role="status">
-                {templateNote}
+                {templateNote.map((part, index) =>
+                  typeof part === "string" ? (
+                    part
+                  ) : (
+                    // biome-ignore lint/suspicious/noArrayIndexKey: the parts of one note do not move.
+                    <bdi key={index} className="templates-untrusted" dir="ltr">
+                      {part.untrusted}
+                    </bdi>
+                  ),
+                )}
               </p>
             )}
           </section>
@@ -1555,7 +1573,9 @@ export function Wizard(props: WizardProps): JSX.Element {
           // start values, the dialog applies the same chain when the model
           // list comes, with the role default as step 1.
           fillOnOpen={role}
-          startValues={draft.moderator.fixed ? "change" : "open"}
+          startValues={
+            draft.moderator.fixed || draft.moderator.providerChosen === true ? "change" : "open"
+          }
           onChange={(value) => setDialog({ ...dialog, value })}
           onSubmit={submitModerator}
           onClose={closeDialog}

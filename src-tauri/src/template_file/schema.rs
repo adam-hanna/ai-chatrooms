@@ -7,15 +7,21 @@
 //! `templateName`). Each table of the file gets its keys from the JSON of
 //! [`shape`]. The skeleton is a struct literal with no `..`: a new field of
 //! `NewRoom`, `NewAgent`, `NewModerator` or `ModeratorSettings` does not
-//! compile until the skeleton has it, and it is then a key of the file.
+//! compile until the skeleton has it. A new field of `RoomSettings` compiles
+//! (the skeleton takes `RoomSettings::default()`), and `tests/template_file.rs`
+//! then fails until the examples have it. A unit test (`tests.rs`) compares
+//! the keys of each table of the skeleton with the fields of its type, so a
+//! field that the JSON of the skeleton does not show (`skip_serializing_if`,
+//! an `Option` of a table with `None`, a map) also fails.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde_json::{Map, Value};
 
 use super::{FileError, Lines, child_path};
-use crate::hub::validate::validate_template;
+use crate::hub::validate::{MAX_AGENTS, validate_template};
 use crate::model::{
     ModeratorSettings, NewAgent, NewModerator, NewRoom, PermissionPreset, ProviderId, RoomSettings,
 };
@@ -28,6 +34,10 @@ pub const REFUSED_FIELDS: &[&str] = &["agents[].isModerator"];
 /// The text that means "no value" in a field that takes no text (section
 /// 3.3).
 pub const NONE_TEXT: &str = "none";
+
+/// The key of the list of agents: the only list of the schema. The read
+/// checks its length before the other steps (section 8).
+pub const AGENTS_KEY: &str = "agents";
 
 /// An agent with an empty value in each field: the value of an absent field
 /// for the checks of the file layer (not the value of the wizard).
@@ -279,7 +289,9 @@ fn error_path(path: &serde_path_to_error::Path) -> String {
 /// after "expected", in words for a user.
 fn expected(error: &serde_json::Error) -> String {
     let text = error.to_string();
-    let Some((_, after)) = text.split_once("expected ") else {
+    // The last "expected": the value of the file comes before it in the text
+    // of serde, and can hold the word too.
+    let Some((_, after)) = text.rsplit_once("expected ") else {
         return "a value of another type".to_owned();
     };
     let after = after.trim();
@@ -297,75 +309,266 @@ fn expected(error: &serde_json::Error) -> String {
     }
 }
 
-/// Deserializes `given` over the skeleton into a `NewRoom`. A field whose
-/// value is the text `"none"` and that takes no text gets `null` in
-/// `given` (section 3.3).
+/// Checks the length of each list of the file (section 8), before the
+/// steps whose cost grows with the count of values.
+///
+/// # Errors
+///
+/// [`FileError::Field`] for a list of agents over the limit of the hub.
+pub fn check_counts(given: &Value, lines: &Lines) -> Result<(), FileError> {
+    match given.get(AGENTS_KEY).and_then(Value::as_array) {
+        Some(agents) if agents.len() > MAX_AGENTS => Err(FileError::field(
+            AGENTS_KEY,
+            lines,
+            format!("a list of at most {MAX_AGENTS} agents"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// What a field of the schema does with the text `"none"` and with `null`
+/// (section 3.3): `text` when it takes the text, `null` when it takes
+/// `null`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoneRule {
+    pub text: bool,
+    pub null: bool,
+}
+
+/// The [`NoneRule`] of each table, list and leaf of the schema, by its
+/// pattern (`agents[].effort`). It is found one time, from the skeleton: the
+/// rule of a field depends only on its type.
+pub fn none_rules() -> &'static HashMap<String, NoneRule> {
+    static RULES: OnceLock<HashMap<String, NoneRule>> = OnceLock::new();
+    RULES.get_or_init(|| {
+        let skeleton = shape();
+        let mut patterns = Vec::new();
+        collect_patterns(&skeleton, "", &mut patterns);
+        patterns
+            .into_iter()
+            .map(|pattern| {
+                let path = pattern.replace("[]", "[0]");
+                let takes = |value: Value| {
+                    let mut probe = skeleton.clone();
+                    match value_at_mut(&mut probe, &path) {
+                        Some(slot) => {
+                            *slot = value;
+                            serde_json::from_value::<NewRoom>(probe).is_ok()
+                        }
+                        None => false,
+                    }
+                };
+                let rule = NoneRule {
+                    text: takes(Value::String(NONE_TEXT.to_owned())),
+                    null: takes(Value::Null),
+                };
+                (pattern, rule)
+            })
+            .collect()
+    })
+}
+
+/// The pattern of each table, list and leaf of `value` under `path`.
+fn collect_patterns(value: &Value, path: &str, found: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                let child_pattern = child_path(path, key);
+                found.push(child_pattern.clone());
+                collect_patterns(child, &child_pattern, found);
+            }
+        }
+        Value::Array(items) => {
+            if let Some(item) = items.first() {
+                let item_pattern = format!("{path}[]");
+                found.push(item_pattern.clone());
+                collect_patterns(item, &item_pattern, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// One pass over `given` (section 3.3): `"none"` becomes `null` in a field
+/// that takes no text and takes `null`, and a `null` in a field that takes
+/// text and no `null` is removed (the field is absent, as YAML `brief:`).
+/// It follows the tables and lists of the skeleton only. Returns `true` when
+/// the caller removes `value`.
+fn settle(value: &mut Value, shape: &Value, pattern: &str) -> bool {
+    let rule = none_rules().get(pattern).copied().unwrap_or(NoneRule {
+        text: true,
+        null: true,
+    });
+    match value {
+        Value::String(text) if text == NONE_TEXT => {
+            if !rule.text && rule.null {
+                *value = Value::Null;
+            }
+            false
+        }
+        Value::Null => rule.text && !rule.null,
+        Value::Object(map) => {
+            if let Value::Object(keys) = shape {
+                map.retain(|key, child| {
+                    keys.get(key).is_none_or(|child_shape| {
+                        !settle(child, child_shape, &child_path(pattern, key))
+                    })
+                });
+            }
+            false
+        }
+        Value::Array(items) => {
+            if let Some(item_shape) = shape.as_array().and_then(|shapes| shapes.first()) {
+                let item_pattern = format!("{pattern}[]");
+                for item in items {
+                    settle(item, item_shape, &item_pattern);
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// Deserializes `given` over the skeleton into a `NewRoom`, after one pass
+/// of [`settle`] (section 3.3). The cost grows with the size of the file.
 ///
 /// # Errors
 ///
 /// [`FileError::Field`] for the first field with a wrong value.
 pub fn to_room(given: &mut Value, lines: &Lines) -> Result<NewRoom, FileError> {
-    // Each round changes one "none" to `null`, so the rounds end.
-    let mut rounds = count_none(given) + 1;
-    loop {
-        match serde_path_to_error::deserialize::<_, NewRoom>(merged(given)) {
-            Ok(room) => return Ok(room),
-            Err(error) => {
-                let path = error_path(error.path());
-                rounds = rounds.saturating_sub(1);
-                if rounds > 0
-                    && let Some(slot) = value_at_mut(given, &path)
-                    && slot.as_str() == Some(NONE_TEXT)
-                {
-                    *slot = Value::Null;
-                    continue;
-                }
-                return Err(FileError::field(&path, lines, expected(error.inner())));
-            }
-        }
-    }
+    settle(given, &shape(), "");
+    serde_path_to_error::deserialize::<_, NewRoom>(merged(given)).map_err(|error| {
+        FileError::field(&error_path(error.path()), lines, expected(error.inner()))
+    })
 }
 
-fn count_none(value: &Value) -> usize {
-    match value {
-        Value::String(text) => usize::from(text == NONE_TEXT),
-        Value::Array(items) => items.iter().map(count_none).sum(),
-        Value::Object(map) => map.values().map(count_none).sum(),
-        _ => 0,
-    }
+/// True when the field at `path` takes the text `"none"`: the export of TOML
+/// leaves out a `null` there, and writes `"none"` in each other field
+/// (section 3.3).
+pub fn takes_text(path: &str) -> bool {
+    none_rules()
+        .get(&pattern(path))
+        .is_some_and(|rule| rule.text)
 }
 
-/// True when the field at `path` of `spec` takes the text `"none"`: the
-/// export of TOML leaves out a `null` there, and writes `"none"` in each
-/// other field (section 3.3).
-pub fn takes_text(spec: &Value, path: &str) -> bool {
-    let mut probe = spec.clone();
-    let Some(slot) = value_at_mut(&mut probe, path) else {
-        return false;
-    };
-    *slot = Value::String(NONE_TEXT.to_owned());
-    serde_json::from_value::<NewRoom>(probe).is_ok()
+/// The names of the devices of Windows (section 7.1). A part of a path
+/// with one of these names, in any case and with or without an extension,
+/// opens the device on Windows.
+const DEVICE_NAMES: &[&str] = &[
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    "CONIN$",
+    "CONOUT$",
+    "COM0",
+    "COM1",
+    "COM2",
+    "COM3",
+    "COM4",
+    "COM5",
+    "COM6",
+    "COM7",
+    "COM8",
+    "COM9",
+    "COM\u{b9}",
+    "COM\u{b2}",
+    "COM\u{b3}",
+    "LPT0",
+    "LPT1",
+    "LPT2",
+    "LPT3",
+    "LPT4",
+    "LPT5",
+    "LPT6",
+    "LPT7",
+    "LPT8",
+    "LPT9",
+    "LPT\u{b9}",
+    "LPT\u{b2}",
+    "LPT\u{b3}",
+];
+
+/// True when `text` names a network place or a device (section 7.1), on
+/// each system, by its text only. The rules:
+///
+/// - It starts with two separators (`/` or `\`, in any mix): a UNC path
+///   (`\\server\share`, `//server/share`), and the forms `\\?\` and
+///   `\\.\` (with `\\?\UNC\`). These are all the prefixes of
+///   `std::path::Prefix` on Windows, except a drive letter.
+/// - It starts with `\??\` (or `/??/`): a path of the object manager of
+///   Windows.
+/// - It starts with a drive letter and a colon with no separator after them
+///   (`C:folder`): a path relative to the current folder of a drive.
+/// - A part of it is the name of a device of Windows ([`DEVICE_NAMES`]).
+pub fn is_network_or_device(text: &str) -> bool {
+    let separator = |c: char| c == '/' || c == '\\';
+    let mut chars = text.chars();
+    let first = chars.next();
+    let second = chars.next();
+    let third = chars.next();
+    if first.is_some_and(separator) && second.is_some_and(separator) {
+        return true;
+    }
+    if first.is_some_and(separator)
+        && second == Some('?')
+        && third == Some('?')
+        && chars.next().is_some_and(separator)
+    {
+        return true;
+    }
+    if first.is_some_and(|c| c.is_ascii_alphabetic())
+        && second == Some(':')
+        && !third.is_some_and(separator)
+    {
+        return true;
+    }
+    text.split(separator).any(|part| {
+        let stem = part
+            .split(['.', ':'])
+            .next()
+            .unwrap_or(part)
+            .trim_end_matches(' ')
+            .to_uppercase();
+        DEVICE_NAMES.contains(&stem.as_str())
+    })
 }
 
 /// The repository path of the file (section 7): an absent or empty path
 /// stays; a relative path is joined to `folder`, with `.` and `..` removed
-/// by their text. A path with `~` at the start is refused.
+/// by their text. A path with `~` at the start, a network path and a device
+/// path are refused ([`is_network_or_device`]). Returns `true` when the path
+/// is outside `folder`: the note of the wizard names it.
 ///
 /// # Errors
 ///
-/// [`FileError::Field`] for a path with `~`.
+/// [`FileError::Field`] for a path with `~`, a network path or a device path.
 pub fn resolve_repo_path(
     given: &mut Value,
     room: &mut NewRoom,
     folder: &Path,
     lines: &Lines,
-) -> Result<(), FileError> {
+) -> Result<bool, FileError> {
     const FIELD: &str = "repoPath";
     let Some(Value::String(text)) = given.get(FIELD) else {
-        return Ok(());
+        return Ok(false);
     };
-    if text.is_empty() || Path::new(text).is_absolute() {
-        return Ok(());
+    if text.is_empty() {
+        return Ok(false);
+    }
+    if is_network_or_device(text) {
+        return Err(FileError::field(
+            FIELD,
+            lines,
+            "a folder on a disk of this computer; a template file may not name a network path \
+             or a device"
+                .to_owned(),
+        ));
+    }
+    let outside = !lexical_join(folder, text).starts_with(lexical_join(folder, "."));
+    if Path::new(text).is_absolute() {
+        return Ok(outside);
     }
     if text.starts_with('~') {
         return Err(FileError::field(
@@ -381,10 +584,11 @@ pub fn resolve_repo_path(
     if let Some(slot) = given.get_mut(FIELD) {
         *slot = Value::String(resolved);
     }
-    Ok(())
+    Ok(outside)
 }
 
 /// `folder` joined with `relative`, with `.` and `..` removed by their text.
+/// An absolute `relative` replaces `folder`.
 pub fn lexical_join(folder: &Path, relative: &str) -> PathBuf {
     let mut out = PathBuf::new();
     for component in folder.join(relative).components() {
@@ -400,28 +604,25 @@ pub fn lexical_join(folder: &Path, relative: &str) -> PathBuf {
 }
 
 /// The repository path as the export writes it (section 7): relative to
-/// `folder` when `folder` is the repository or a folder in it, else as it
-/// is.
-pub fn exported_repo_path(repo_path: &str, folder: &Path) -> String {
+/// `folder` when `folder` is the repository or a folder in it. `None` when
+/// `folder` is outside the repository: the file then has no `repoPath`, so
+/// that it holds no path of this computer, and the wizard asks for it.
+pub fn exported_repo_path(repo_path: &str, folder: &Path) -> Option<String> {
     let repo = Path::new(repo_path);
     if repo_path.is_empty() || !repo.is_absolute() {
-        return repo_path.to_owned();
+        return Some(repo_path.to_owned());
     }
     let folder = lexical_join(folder, ".");
-    match folder.strip_prefix(repo) {
-        Ok(rest) => {
-            let depth = rest
-                .components()
-                .filter(|part| matches!(part, Component::Normal(_)))
-                .count();
-            if depth == 0 {
-                ".".to_owned()
-            } else {
-                vec![".."; depth].join("/")
-            }
-        }
-        Err(_) => repo_path.to_owned(),
-    }
+    let rest = folder.strip_prefix(repo).ok()?;
+    let depth = rest
+        .components()
+        .filter(|part| matches!(part, Component::Normal(_)))
+        .count();
+    Some(if depth == 0 {
+        ".".to_owned()
+    } else {
+        vec![".."; depth].join("/")
+    })
 }
 
 /// The check of `save_template` (`hub/validate.rs`) on the room of a file,

@@ -9,6 +9,7 @@ import type { NewModerator } from "../../bindings/NewModerator";
 import type { RoomSettings } from "../../bindings/RoomSettings";
 import type { TemplateFile } from "../../bindings/TemplateFile";
 import { provider } from "../../state/testing";
+import { aboutForRole, agentRolePreset, promptForRole } from "../agentForm/rolePresets";
 import { DEFAULT_ROOM_SETTINGS } from "../roomSettings/limits";
 import {
   ALL_CHOSEN,
@@ -19,7 +20,7 @@ import {
   settingsDraft,
   startModerator,
 } from "./draft";
-import { fileDraft } from "./fileDraft";
+import { fileDraft, noteText } from "./fileDraft";
 
 const PROVIDERS = [provider("a"), provider("b"), provider("off", { usable: false })];
 
@@ -66,6 +67,7 @@ const SHORT: TemplateFile = {
     brief: "Read the README and fix each wrong command.",
     agents: [{ name: "writer", role: "Technical writer" }],
   },
+  repoPathOutside: false,
 };
 
 describe("fileDraft", () => {
@@ -93,7 +95,7 @@ describe("fileDraft", () => {
     });
     // The guardrails follow a later change of the room defaults, as a new room.
     expect(result.guardrailsChosen).toBe(false);
-    expect(result.note).toContain('the file "short.toml"');
+    expect(noteText(result.note)).toContain('the file "short.toml"');
   });
 
   test("with no defaults of the settings, the built-in values fill the form", () => {
@@ -125,6 +127,7 @@ describe("fileDraft", () => {
       fileName: "full.json",
       templateName: typeof templateName === "string" ? templateName : null,
       room,
+      repoPathOutside: false,
     };
     const result = fileDraft(file, PROVIDERS, DEFAULTS, ROOM_DEFAULTS, keys());
     const agents = room.agents as NewAgent[];
@@ -141,7 +144,7 @@ describe("fileDraft", () => {
       path: room.repoPath,
       bound: false,
     });
-    expect(result.note).toBe(
+    expect(noteText(result.note)).toBe(
       'The form has the values of the file "full.json" (template "Billing team"). Each field ' +
         "that the file does not give has the value of a new room. Check each value before you " +
         "start. The file turns on Full auto for every agent: Start asks you to confirm it.",
@@ -162,7 +165,7 @@ describe("fileDraft", () => {
     expect(item?.chosen).toEqual({ ...NOTHING_CHOSEN, preset: true });
     expect(result.draft.settings).toEqual(settingsDraft({ ...ROOM_DEFAULTS, depthCap: null }));
     expect(result.draft.settings.noLimit.depthCap).toBe(true);
-    expect(result.note).toContain("one or more agents on Full auto");
+    expect(noteText(result.note)).toContain("one or more agents on Full auto");
   });
 
   test("a moderator with only a prompt keeps the start values and is not fixed", () => {
@@ -176,5 +179,115 @@ describe("fileDraft", () => {
       value: { ...start.value, settings: { ...start.value.settings, prompt: "Decide." } },
       fixed: false,
     });
+  });
+
+  test("a moderator with only a provider is not fixed and follows that provider", () => {
+    const file: TemplateFile = {
+      ...SHORT,
+      room: { moderator: { settings: { provider: "b" } } },
+    };
+    const result = fileDraft(file, PROVIDERS, DEFAULTS, null, keys());
+    expect(result.draft.moderator.fixed).toBe(false);
+    expect(result.draft.moderator.providerChosen).toBe(true);
+    expect(result.draft.moderator.value.settings).toMatchObject({
+      provider: "b",
+      model: null,
+      effort: null,
+    });
+    // A model or an effort fixes the moderator.
+    for (const settings of [{ provider: "b", model: "m" }, { effort: "low" }]) {
+      const fixed = fileDraft(
+        { ...SHORT, room: { moderator: { settings } } },
+        PROVIDERS,
+        DEFAULTS,
+        null,
+        keys(),
+      );
+      expect(fixed.draft.moderator.fixed).toBe(true);
+      expect(fixed.draft.moderator.providerChosen).toBeUndefined();
+    }
+  });
+
+  test("a role preset fills the description, the prompt and the role default of each field the file does not give", () => {
+    const reviewer = agentRolePreset("reviewer");
+    if (reviewer === undefined) throw new Error("no reviewer preset");
+    const defaults: AgentDefaults = {
+      ...DEFAULTS,
+      roles: { reviewer: { provider: "b", model: "big", effort: "high" } },
+    };
+    const file: TemplateFile = {
+      ...SHORT,
+      room: {
+        agents: [
+          { name: "x", role: "Reviewer" },
+          { name: "y", role: "reviewer", prompt: "", provider: "a" },
+          { name: "z", role: "reviewer", about: "Mine.", effort: "low" },
+          { name: "w", role: "Technical writer" },
+        ],
+      },
+    };
+    const [x, y, z, w] = fileDraft(file, PROVIDERS, defaults, null, keys()).draft.agents.map(
+      (item) => item.agent,
+    );
+    // As the role field of the agent form: the preset texts and the role default.
+    expect(x).toMatchObject({
+      about: aboutForRole("reviewer", ""),
+      prompt: promptForRole("reviewer", ""),
+      provider: "b",
+      model: "big",
+      effort: "high",
+    });
+    expect(x?.prompt).toBe(reviewer.prompt);
+    // A given empty prompt stays; a given provider keeps the provider, and the
+    // model and the effort of a default of another provider do not apply.
+    expect(y).toMatchObject({
+      prompt: "",
+      about: reviewer.about,
+      provider: "a",
+      model: null,
+      effort: null,
+    });
+    expect(z).toMatchObject({
+      about: "Mine.",
+      prompt: reviewer.prompt,
+      provider: "b",
+      model: "big",
+      effort: "low",
+    });
+    // A free-text role gets nothing.
+    expect(w).toMatchObject({ about: "", prompt: "" });
+  });
+
+  test("a role default with a provider that is not usable does not apply", () => {
+    const defaults: AgentDefaults = {
+      ...DEFAULTS,
+      roles: { reviewer: { provider: "off", model: "big", effort: "high" } },
+    };
+    const file: TemplateFile = { ...SHORT, room: { agents: [{ name: "x", role: "reviewer" }] } };
+    const agent = fileDraft(file, PROVIDERS, defaults, null, keys()).draft.agents[0]?.agent;
+    expect(agent).toMatchObject({
+      provider: defaultProvider(PROVIDERS, 0),
+      model: null,
+      effort: null,
+    });
+  });
+
+  test("the note names a path outside the folder of the file, as an untrusted part", () => {
+    const file: TemplateFile = {
+      ...SHORT,
+      room: { repoPath: "/other/repo" },
+      repoPathOutside: true,
+    };
+    const note = fileDraft(file, PROVIDERS, DEFAULTS, null, keys()).note;
+    expect(note).toContainEqual({ untrusted: "/other/repo" });
+    expect(note).toContainEqual({ untrusted: "short.toml" });
+    expect(noteText(note)).toContain(
+      "The repository path /other/repo is outside the folder of the file.",
+    );
+    expect(
+      noteText(
+        fileDraft({ ...file, repoPathOutside: false }, PROVIDERS, DEFAULTS, null, keys()).note,
+      ),
+    ).not.toContain("outside");
   });
 });
