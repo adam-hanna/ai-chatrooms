@@ -202,7 +202,8 @@ impl UpdateSource for FakeSource {
 }
 
 /// A life that records the stop and the restart. The stop also records the
-/// step of `update.json` and the hold at that time.
+/// step of `update.json` and the hold at that time, and the restart records
+/// the step of `update.json` at that time.
 struct FakeLife {
     log: Log,
     dir: PathBuf,
@@ -223,8 +224,11 @@ impl AppLife for FakeLife {
     }
 
     fn restart(&self) {
+        let step = record::read(&self.dir).map(|record| record.step);
+        push(&self.log, format!("restart record={step:?}"));
+        // Issue #640: count last. Tests wait for this count and then read
+        // the log, so the log must already hold the restart.
         self.restarts.fetch_add(1, Ordering::SeqCst);
-        push(&self.log, "restart");
     }
 }
 
@@ -578,10 +582,15 @@ async fn the_switch_is_read_before_each_request() {
         .clone_from(&Ok(None));
     rig.start().await;
     rig.clock.advance(10_000);
-    until("the first check", || {
-        rig.source.checks.load(Ordering::SeqCst) == 1
+    // Issue #640: wait for the result in the status, not for the call of
+    // the source. Else the clock can move before the service reads it, and
+    // the next check is then not due 7 hours later.
+    until("the result of the first check", || {
+        rig.service.status().last_check.is_some()
     })
     .await;
+    assert_eq!(rig.source.checks.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.service.status().last_check.unwrap().at, START + 10_000);
     rig.core.set_switch(false);
     rig.clock.advance(7 * HOUR);
     pause().await;
@@ -663,10 +672,14 @@ async fn the_schedule_checks_ten_seconds_after_the_start_then_each_six_hours() {
     pause().await;
     assert_eq!(rig.source.checks.load(Ordering::SeqCst), 0);
     rig.clock.advance(1_000);
-    until("the first check", || {
-        rig.source.checks.load(Ordering::SeqCst) == 1
+    // Issue #640: wait for the result in the status, not for the call of
+    // the source. The fake counts a check when the call starts, and the
+    // service writes `last_check` only after the call returns.
+    until("the result of the first check", || {
+        rig.service.status().last_check.is_some()
     })
     .await;
+    assert_eq!(rig.source.checks.load(Ordering::SeqCst), 1);
     let check = rig.service.status().last_check.unwrap();
     assert_eq!(check.at, START + 10_000);
     assert!(check.ok);
@@ -676,10 +689,16 @@ async fn the_schedule_checks_ten_seconds_after_the_start_then_each_six_hours() {
     pause().await;
     assert_eq!(rig.source.checks.load(Ordering::SeqCst), 1);
     rig.clock.advance(HOUR);
-    until("the second check", || {
-        rig.source.checks.load(Ordering::SeqCst) == 2
+    let second = START + 10_000 + 6 * HOUR;
+    until("the result of the second check", || {
+        rig.service
+            .status()
+            .last_check
+            .is_some_and(|check| check.at == second)
     })
     .await;
+    assert_eq!(rig.source.checks.load(Ordering::SeqCst), 2);
+    assert!(rig.service.status().last_check.unwrap().ok);
 }
 
 /// Review of PR #579, P2-3: a check that panics is a failed check, and the
@@ -690,8 +709,10 @@ async fn a_check_that_panics_waits_before_the_next_check() {
     rig.source.check_panics.store(true, Ordering::SeqCst);
     rig.start().await;
     rig.clock.advance(10_000);
-    until("the first check", || {
-        rig.source.checks.load(Ordering::SeqCst) >= 1
+    // Issue #640: wait for the failed check in the status, not for the call
+    // of the source (the fake counts a check when the call starts).
+    until("the result of the first check", || {
+        rig.service.status().last_check.is_some()
     })
     .await;
     pause().await;
@@ -779,6 +800,11 @@ async fn the_install_runs_in_order_and_restarts() {
     );
     assert!(position("stop_core") < position("install"), "{log:?}");
     assert!(position("install") < position("restart"), "{log:?}");
+    // `Installed` is in the record at the time of the restart, not later.
+    assert!(
+        log.contains(&"restart record=Some(Installed)".to_owned()),
+        "{log:?}"
+    );
     let written = record::read(rig.dir()).unwrap();
     assert_eq!(
         (written.from.as_str(), written.to.as_str(), written.step),
