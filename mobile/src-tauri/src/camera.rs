@@ -28,7 +28,7 @@ use aichatrooms_remote::client::BoxFuture;
 
 use crate::phone::Phone;
 use crate::phone::PhoneError;
-use crate::scan::{Failed, LIMITS, Permission, ScanState, Scanner};
+use crate::scan::{Failed, LIMITS, ScanState, Scanner};
 
 // The binding of the Swift class: one of the two places of the phone crate
 // where a macro of Tauri makes unchecked code (`src/ios_binding.rs`).
@@ -49,47 +49,23 @@ struct Scanned {
 }
 
 impl Scanner for Plugin {
-    /// `checkPermissions` first: a decided permission ("granted" or
-    /// "denied") shows no question, so no request goes out and `asked` is
-    /// `false`. Else ("prompt", and on Android "prompt-with-rationale")
-    /// `requestPermissions` shows the camera question of the OS.
-    fn permission(&self) -> BoxFuture<'_, Result<Permission, Failed>> {
+    fn check(&self) -> BoxFuture<'_, Result<String, Failed>> {
         Box::pin(async move {
-            let camera = |answer: &Value| {
-                answer
-                    .get("camera")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            };
-            let state: Value = self
-                .0
-                .run_mobile_plugin_async("checkPermissions", json!({}))
-                .await
-                .map_err(|_| Failed)?;
-            match camera(&state).as_deref() {
-                Some("granted") => {
-                    return Ok(Permission {
-                        granted: true,
-                        asked: false,
-                    });
-                }
-                Some("denied") => {
-                    return Ok(Permission {
-                        granted: false,
-                        asked: false,
-                    });
-                }
-                _ => {}
-            }
-            let answer: Value = self
-                .0
-                .run_mobile_plugin_async("requestPermissions", json!({}))
-                .await
-                .map_err(|_| Failed)?;
-            Ok(Permission {
-                granted: camera(&answer).as_deref() == Some("granted"),
-                asked: true,
-            })
+            camera_state(
+                self.0
+                    .run_mobile_plugin_async("checkPermissions", json!({}))
+                    .await,
+            )
+        })
+    }
+
+    fn request(&self) -> BoxFuture<'_, Result<String, Failed>> {
+        Box::pin(async move {
+            camera_state(
+                self.0
+                    .run_mobile_plugin_async("requestPermissions", json!({}))
+                    .await,
+            )
         })
     }
 
@@ -116,6 +92,20 @@ impl Scanner for Plugin {
             }
         })
     }
+}
+
+/// The state of the camera permission in an answer of the plugin
+/// (`{"camera": "<state>"}`; the decision is in `scan::permission`).
+fn camera_state<E>(answer: Result<Value, E>) -> Result<String, Failed> {
+    answer
+        .ok()
+        .and_then(|answer| {
+            answer
+                .get("camera")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .ok_or(Failed)
 }
 
 /// The plugin that holds the handle of the native class.
@@ -187,6 +177,22 @@ pub fn leave(app: &AppHandle) {
 #[cfg(all(feature = "mock-computer", debug_assertions))]
 pub const PROBE_VARIABLE: &str = "AICHATROOMS_SCAN_PROBE";
 
+/// The app for the scan probe: it logs the answer. The probe logs no code,
+/// so it needs no check of the lock.
+#[cfg(all(feature = "mock-computer", debug_assertions))]
+struct Probe;
+
+#[cfg(all(feature = "mock-computer", debug_assertions))]
+impl crate::scan::ScanHost for Probe {
+    fn answered(&self, asked: bool) {
+        tracing::info!(asked, "phone: scan probe: the permission step answered");
+    }
+
+    fn may_start(&self) -> bool {
+        true
+    }
+}
+
 /// The scan probe of `mobile.yml` (`mobile/scripts/launch-ios.sh`, #613).
 /// With [`PROBE_VARIABLE`] set to `1`, a debug build with the mock computer
 /// runs one scan at its start and logs the kind and the sentence of the
@@ -203,12 +209,7 @@ pub async fn probe(app: &AppHandle) {
         tracing::info!("phone: scan probe: the camera is not ready");
         return;
     };
-    // The probe logs no code, so it needs no check of the lock.
-    let answered = |asked: bool| {
-        tracing::info!(asked, "phone: scan probe: the permission step answered");
-        true
-    };
-    match camera.state.scan(&camera.plugin, LIMITS, &answered).await {
+    match camera.state.scan(&camera.plugin, LIMITS, &Probe).await {
         Ok(_) => tracing::info!("phone: scan probe: a code was read"),
         Err(error) => tracing::info!("phone: scan probe: {}: {}", error.kind, error.message),
     }
