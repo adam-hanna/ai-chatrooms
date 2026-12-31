@@ -37,7 +37,8 @@
 //    /usr/share/common-licenses, and puts it at the same path in the
 //    AppImage, from the texts of base-files in scripts/notices/system-texts/
 //    common-licenses (pinned by SHA-256 in system.json). A name with no such
-//    text fails the run.
+//    text fails the run, and so does a copyright file that names a copyleft
+//    licence with no such path and no full licence text (#619).
 // 6. Checks the files of the tools against their pinned SHA-256.
 // 7. Prints the full state, and collects each failure: the run reports all of
 //    them, then fails. With no failure, it adds a section to
@@ -45,7 +46,10 @@
 //    class, its files, the URL of the source of the exact version and the
 //    path of its copyright file in the AppImage), the files that the build
 //    makes, the tools with their licence texts, and the licence texts of
-//    usr/share/common-licenses. The copyright files stay in usr/share/doc of
+//    usr/share/common-licenses. The section also names the source archive
+//    that the release holds next to the AppImage, and the folder of each
+//    package of SOURCE_CLASSES and of the runtime in it (#619;
+//    scripts/appimage-sources.mjs makes the archive). The copyright files stay in usr/share/doc of
 //    the AppImage; the section does not copy them. The Debian package keeps
 //    the notices file with no such section.
 
@@ -97,6 +101,35 @@ export const CLASSES = {
 
 /** The classes that need the word of the owner (`ownerAccepted: true`). */
 export const OWNER_CLASSES = ["gpl-library", "needs-owner"];
+
+/**
+ * The classes whose source packages the release holds in the source archive
+ * next to the AppImage (#619; scripts/appimage-sources.mjs).
+ */
+export const SOURCE_CLASSES = ["gpl-library", "lgpl"];
+
+/** The file name of the source archive of the AppImage of a version (#619). */
+export function sourceArchiveName(productName, version) {
+  return `${productName.replaceAll(" ", "-")}_${version}_AppImage-sources.tar`;
+}
+
+/** The top folder in the source archive: its file name with no `.tar`. */
+export function sourceArchiveTop(name) {
+  return name.replace(/\.tar$/, "");
+}
+
+/** A version as the file names of a Debian source package have it: with no epoch. */
+export function fileVersion(version) {
+  return version.replace(/^\d+:/, "");
+}
+
+/** The folder of an Ubuntu source package in the source archive (below the top folder). */
+export function sourceFolder(source, version) {
+  return `ubuntu/${source}_${fileVersion(version)}`;
+}
+
+/** The folder of the sources of the AppImage runtime in the source archive. */
+export const RUNTIME_SOURCE_FOLDER = "runtime";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const DATA = join(root, "scripts", "notices", "system.json");
@@ -261,6 +294,28 @@ export function commonLicenceNames(text) {
     names.add(match[1].replace(/\.+$/, ""));
   }
   return [...names].sort(compareText);
+}
+
+// The names of copyleft licences in a copyright file.
+const COPYLEFT_NAME =
+  /\b(?:A?GPL|LGPL|MPL|EPL|CDDL)\b|\bGNU (?:Affero |Lesser |Library )?General Public Licen[cs]e|\bMozilla Public Licen[cs]e|\bEclipse Public Licen[cs]e/gi;
+// The parts of a full licence text of the GPL family and of the MPL.
+const FULL_TEXT = [
+  /TERMS\s+AND\s+CONDITIONS\s+FOR\s+COPYING,\s+DISTRIBUTION\s+AND\s+MODIFICATION/i,
+  /^\s*TERMS AND CONDITIONS\s*$/m,
+  /incorporates\s+the\s+terms\s+and\s+conditions\s+of\s+version\s+3\s+of\s+the\s+GNU\s+General\s+Public\s+License/i,
+  /^\s*1\. Definitions\.?\s*$/m,
+];
+
+/**
+ * The copyleft licences that a copyright file names when it gives neither a
+ * path in /usr/share/common-licenses nor a full licence text (#619): the
+ * AppImage would then hold no text of the licence. Empty when the file passes.
+ */
+export function copyleftWithoutText(text) {
+  if (/\/usr\/share\/common-licenses\//.test(text)) return [];
+  if (FULL_TEXT.some((pattern) => pattern.test(text))) return [];
+  return [...new Set([...text.matchAll(COPYLEFT_NAME)].map((match) => match[0]))].sort(compareText);
 }
 
 /**
@@ -490,6 +545,8 @@ export function renderSystemSection(
   app,
   licences = { texts: [], aliases: new Map() },
 ) {
+  const archive = sourceArchiveName(app.product, app.version);
+  const top = sourceArchiveTop(archive);
   const out = [
     "",
     `== ${SYSTEM_TITLE} ==`,
@@ -501,6 +558,14 @@ export function renderSystemSection(
       )
         .map(([name, text]) => `${name}: ${text}`)
         .join("; ")}.`.split(" "),
+      "",
+    ).trimStart(),
+    "",
+    wrap(
+      "",
+      `The source of the GPL and LGPL code: the release of ${app.product} ${app.version} on GitHub (${app.repository}/releases/tag/v${app.version}) holds the file ${archive} next to this AppImage, so the source is at the same place as the AppImage. The file is a tar archive. It holds the source packages of the exact versions of each package of the classes ${SOURCE_CLASSES.join(" and ")} below (the .dsc file and the files that it names; "dpkg-source -x" unpacks one), and the source of the LGPL code of the AppImage runtime (libfuse, and the source of type2-runtime with its libfuse patch and its build scripts). Each entry of these classes names its folder in the archive. The Launchpad page of each entry is a second place to get the source.`.split(
+        " ",
+      ),
       "",
     ).trimStart(),
   ];
@@ -521,8 +586,13 @@ export function renderSystemSection(
       ),
       wrap("  Files:", list(entry.files), "         "),
       `  Source: ${entry.source} ${entry.sourceVersion}, ${sourceUrl(entry.source, entry.sourceVersion)}`,
-      `  Copyright file in the AppImage: ${copyrightPath(entry.package)}`,
     );
+    if (SOURCE_CLASSES.includes(entry.class)) {
+      out.push(
+        `  Source in the release: ${top}/${sourceFolder(entry.source, entry.sourceVersion)} in ${archive}`,
+      );
+    }
+    out.push(`  Copyright file in the AppImage: ${copyrightPath(entry.package)}`);
     if (entry.note !== undefined) out.push(wrap("  Note:", entry.note.split(" "), "        "));
   }
   out.push(
@@ -561,6 +631,18 @@ export function renderSystemSection(
     );
     for (const [index, line] of (tool.source ?? []).entries()) {
       out.push(wrap(index === 0 ? "  Source:" : "         ", line.split(" "), "           "));
+    }
+    if (tool.sourceArchive !== undefined) {
+      out.push(
+        `  Source in the release: ${top}/${RUNTIME_SOURCE_FOLDER} in ${archive}`,
+        wrap(
+          "   ",
+          `(${tool.sourceArchive.map((file) => `${file.file}: ${file.part}`).join("; ")})`.split(
+            " ",
+          ),
+          "    ",
+        ),
+      );
     }
     out.push(`  Texts: ${tool.texts.map((name) => `T${ids.get(name)}`).join(", ")}`);
   }
@@ -653,6 +735,25 @@ export function checkSystemNotices(text, exists) {
   if (licenceTexts.length === 0) {
     return "the notices file of the AppImage names no licence text of usr/share/common-licenses";
   }
+  // The place of the source of each GPL and LGPL part (#619).
+  const copyleft = copyleftSourcesOfNotices(text);
+  if (copyleft.packages.length === 0) {
+    return `the notices file of the AppImage names no package of the classes ${SOURCE_CLASSES.join(" and ")}`;
+  }
+  const noPlace = copyleft.packages.filter((entry) => entry.archive === undefined);
+  if (noPlace.length > 0) {
+    return `the notices file of the AppImage gives no place in the source archive for ${noPlace.map((entry) => entry.package).join(", ")}`;
+  }
+  if (copyleft.runtime === undefined) {
+    return "the notices file of the AppImage gives no place in the source archive for the source of the runtime";
+  }
+  const archives = new Set([
+    ...copyleft.packages.map((entry) => entry.archive),
+    copyleft.runtime.archive,
+  ]);
+  if (archives.size !== 1) {
+    return `the notices file of the AppImage names more than one source archive: ${[...archives].join(", ")}`;
+  }
   if (exists !== undefined) {
     const missing = copyrights.filter((path) => !exists(path));
     if (missing.length > 0) {
@@ -664,6 +765,45 @@ export function checkSystemNotices(text, exists) {
     }
   }
   return undefined;
+}
+
+/**
+ * The entries of the classes of SOURCE_CLASSES in the notices file of an
+ * AppImage, with the place of their source in the source archive (#619):
+ * `[{ package, version, class, source, sourceVersion, folder, archive }]`.
+ * `folder` and `archive` are undefined for an entry with no line "Source in
+ * the release". The runtime gives `{ runtime: { folder, archive } }` when its
+ * entry has that line.
+ */
+export function copyleftSourcesOfNotices(text) {
+  const start = text.indexOf(`\n== ${SYSTEM_TITLE} ==\n`);
+  const end = text.indexOf("\n== Files that the build of the AppImage makes ==\n");
+  const packages = [];
+  if (start < 0 || end < start) return { packages, runtime: undefined };
+  for (const block of text.slice(start, end).split("\n\n")) {
+    const head = /^(\S+) (\S+)\n {2}Class: (\S+)/.exec(block);
+    if (head === null || !SOURCE_CLASSES.includes(head[3])) continue;
+    const source = /^ {2}Source: (\S+) (\S+), /m.exec(block);
+    const place = /^ {2}Source in the release: (\S+) in (\S+)$/m.exec(block);
+    packages.push({
+      package: head[1],
+      version: head[2],
+      class: head[3],
+      source: source?.[1],
+      sourceVersion: source?.[2],
+      folder: place?.[1],
+      archive: place?.[2],
+    });
+  }
+  const tools = text.slice(end);
+  const runtime = new RegExp(
+    `^ {2}Source in the release: (\\S+/${RUNTIME_SOURCE_FOLDER}) in (\\S+)$`,
+    "m",
+  ).exec(tools);
+  return {
+    packages,
+    runtime: runtime === null ? undefined : { folder: runtime[1], archive: runtime[2] },
+  };
 }
 
 /** An error text when the notices file of the Debian package has the system section, else undefined. */
@@ -743,7 +883,9 @@ function fileSha256(path) {
  * AppDir, and the missing copyright files to the AppDir. Linux only, on the
  * build machine of the release. `log` prints a line; `warn` prints a warning.
  * It prints the full state first, then throws a NoticesError with each
- * failure.
+ * failure. Returns `{ entries, version, sourceArchive }`: the entries of the
+ * section, the version of the app and the file name of the source archive,
+ * for scripts/appimage-sources.mjs.
  */
 export function writeAppImageNotices({ appDir, productName, log, warn = log }) {
   const texts = toolTexts(JSON.parse(readFileSync(DATA, "utf8")));
@@ -802,6 +944,12 @@ export function writeAppImageNotices({ appDir, productName, log, warn = log }) {
       } else {
         text = readFileSync(source, "utf8");
         copyrightTexts.set(pkg, text);
+        const named = copyleftWithoutText(text);
+        if (named.length > 0) {
+          failures.push(
+            `the copyright file of ${pkg} names ${named.join(", ")}, but gives no path in /usr/share/common-licenses and no full licence text: the AppImage would hold no text of the licence. A person must find the licence text and ship it in the AppImage (see copyleftWithoutText in scripts/appimage-notices.mjs)`,
+          );
+        }
       }
     }
     const parsed = text === undefined ? undefined : parseCopyright(text);
@@ -905,4 +1053,9 @@ export function writeAppImageNotices({ appDir, productName, log, warn = log }) {
   log(
     `wrote the notices of ${result.entries.length} system packages into ${NOTICES_FILE} of the AppDir`,
   );
+  return {
+    entries: result.entries,
+    version,
+    sourceArchive: sourceArchiveName(productName, version),
+  };
 }

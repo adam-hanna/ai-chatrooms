@@ -20,6 +20,9 @@
 //    files of other projects in the AppDir to its notices file
 //    (scripts/appimage-notices.mjs, #607), and packs the AppImage again with
 //    the checked tool and the checked runtime.
+// 4. Makes the source archive of the GPL and LGPL code in the AppImage
+//    (scripts/appimage-sources.mjs, #619) in SOURCES_FOLDER, with the name
+//    that the notices give. The release holds it next to the AppImage.
 //
 // The tray of remote access (docs/design-phone.md, section 13.1; phone issue
 // 2.3) loads `libayatana-appindicator3` at run time. Because the app crate
@@ -63,6 +66,7 @@ import { homedir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeAppImageNotices } from "./appimage-notices.mjs";
+import { writeSourceArchive } from "./appimage-sources.mjs";
 
 const TARGET = "x86_64-unknown-linux-gnu";
 const DOWNLOAD_LIMIT_MS = 120_000;
@@ -83,6 +87,10 @@ const UNUSED_FOLDERS = ["usr/lib/girepository-1.0"];
 // can hold a file that gdk-pixbuf cannot load (io-wmf.a, a static archive of
 // libwmf-dev): gdk-pixbuf loads only a shared object (*.so).
 const LOADERS = "usr/lib/gdk-pixbuf-2.0/2.10.0/loaders";
+
+// The folder of the source archive (step 4), next to the folder of the
+// AppImage. The release workflow takes the one file of this folder.
+const SOURCES_FOLDER = join("src-tauri", "target", TARGET, "release", "bundle", "appimage-sources");
 
 // The library of the tray that the AppImage must hold (see the header).
 const TRAY_LIBRARY = "libayatana-appindicator3.so.1";
@@ -286,8 +294,9 @@ async function main() {
   // The notices of the system libraries in the AppImage (#607). The Debian
   // package keeps the notices file with no such section.
   const config = JSON.parse(readFileSync(join(root, "src-tauri", "tauri.conf.json"), "utf8"));
+  let notices;
   try {
-    writeAppImageNotices({
+    notices = writeAppImageNotices({
       appDir,
       productName: config.productName,
       log: (line) => console.log(`release-linux: ${line}`),
@@ -311,6 +320,21 @@ async function main() {
   chmodSync(packed, 0o755);
   renameSync(packed, appImage);
   console.log(`release-linux: packed ${appImage}`);
+
+  // The source archive that the notices name (#619).
+  const sources = join(root, SOURCES_FOLDER);
+  rmSync(sources, { recursive: true, force: true });
+  try {
+    await writeSourceArchive({
+      entries: notices.entries,
+      product: config.productName,
+      version: notices.version,
+      out: join(sources, notices.sourceArchive),
+      log: (line) => console.log(`release-linux: ${line}`),
+    });
+  } catch (error) {
+    fail(error.message);
+  }
 }
 
 await main();

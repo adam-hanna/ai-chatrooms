@@ -11,6 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
+import { sourceArchiveName } from "./appimage-notices.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const workflow = readFileSync(join(root, ".github", "workflows", "release.yml"), "utf8").replace(
@@ -596,6 +597,106 @@ describe("the notices file in each package", () => {
         name,
       ).toBe(true);
     }
+  });
+});
+
+describe("the source archive of the AppImage (#619)", () => {
+  // The name in the bash of the workflow: the name that the notices in the
+  // AppImage give (sourceArchiveName), for the version of the run.
+  const name = sourceArchiveName(
+    JSON.parse(readFileSync(join(root, "src-tauri", "tauri.conf.json"), "utf8")).productName,
+    "${VERSION}",
+  );
+  const stepOf = (jobName, stepName) => {
+    const step = stepsOf(job(jobName)).find((one) => nameOf(one) === stepName);
+    expect(step, `${jobName}: ${stepName}`).toBeDefined();
+    return step;
+  };
+
+  test("the Linux job makes it with the name of the notices, in an artifact of its own, and the smoke test checks it", () => {
+    expect(name).toBe("AI-Chatrooms_${VERSION}_AppImage-sources.tar");
+    const files = stepOf("linux", "Make the release files");
+    expect(files).toContain(`source_archive="${name}"`);
+    expect(files).toContain(
+      'if [ "${sources[0]}" != "$base/appimage-sources/$source_archive" ]; then',
+    );
+    expect(files).toContain('cp "${sources[0]}" "release-sources/$source_archive"');
+    expect(files).toContain('echo "sources_name=$source_archive"');
+    expect(files).toContain('echo "sources_sha256=$sources_sha256"');
+    // The artifact of the release files holds only the package and the AppImage.
+    expect(files).not.toMatch(/release-files\/\$source_archive/);
+    const outputs = job("linux").join("\n");
+    expect(outputs).toContain("      sources_name: ${{ steps.files.outputs.sources_name }}");
+    expect(outputs).toContain("      sources_sha256: ${{ steps.files.outputs.sources_sha256 }}");
+    const upload = stepOf("linux", "Upload the source archive");
+    expect(upload).toContain(
+      "          name: release-linux-sources\n          path: release-sources/\n          if-no-files-found: error",
+    );
+    const smoke = stepOf("linux", "Run the smoke test on the mounted AppImage");
+    expect(smoke).toContain(
+      "          SOURCES: release-sources/${{ steps.files.outputs.sources_name }}",
+    );
+    expect(smoke).toContain('--fuse --sources "$SOURCES" "$APPIMAGE"');
+    // scripts/release-linux.mjs writes the one file of that folder.
+    const linux = readFileSync(join(root, "scripts", "release-linux.mjs"), "utf8");
+    expect(linux).toContain(
+      'const SOURCES_FOLDER = join("src-tauri", "target", TARGET, "release", "bundle", "appimage-sources");',
+    );
+    expect(linux).toContain("out: join(sources, notices.sourceArchive),");
+    // The smoke test unpacks the archive and checks it against the notices in the image.
+    const smokeScript = readFileSync(join(root, "scripts", "release-smoke-linux.mjs"), "utf8");
+    expect(smokeScript).toContain(
+      "unpackSourceArchive(options.sources, unpacked) ??\n        checkSourceArchive({\n          noticesText: text,",
+    );
+    expect(smokeScript).toContain('const text = readFileSync(notices, "utf8");');
+  });
+
+  test("only attest and release download it: the jobs of the update key and latest.json never name it", () => {
+    for (const [jobName, lines] of jobs) {
+      const downloads = stepsOf(lines).filter(
+        (step) =>
+          step.includes("actions/download-artifact@") &&
+          step.includes("          name: release-linux-sources\n"),
+      );
+      expect(downloads.length, jobName).toBe(["attest", "release"].includes(jobName) ? 1 : 0);
+      if (downloads.length > 0) expect(downloads[0]).toContain("          path: linux-sources");
+    }
+    for (const jobName of ["sign", "sign_proof", "verify"]) {
+      expect(job(jobName).join("\n"), jobName).not.toMatch(/sources/i);
+    }
+    for (const script of ["write-latest-json.mjs", "verify-update-files.mjs"]) {
+      expect(readFileSync(join(root, "scripts", script), "utf8"), script).not.toMatch(
+        /AppImage-sources|sources_name|\.tar"/,
+      );
+    }
+  });
+
+  test("attest attests it, and release checks it, lists it in SHA256SUMS and puts it in the draft", () => {
+    for (const jobName of ["attest", "release"]) {
+      const check = stepOf(jobName, "Check the files against the jobs that made them");
+      expect(check).toContain("          SOURCES_NAME: ${{ needs.linux.outputs.sources_name }}");
+      expect(check).toContain(
+        "          SOURCES_SHA256: ${{ needs.linux.outputs.sources_sha256 }}",
+      );
+      expect(check).toContain(`source_archive="${name}"`);
+      expect(check).toContain('check_folder linux-sources "$source_archive"');
+      expect(check).toContain(
+        'check linux-sources "$SOURCES_NAME" "$SOURCES_SHA256" "$source_archive"',
+      );
+    }
+    expect(stepOf("attest", "Attest the six files")).toContain(
+      "            linux-sources/${{ needs.linux.outputs.sources_name }}",
+    );
+    const sums = stepOf("release", "Make SHA256SUMS");
+    expect(sums).toContain('"$SOURCES_SHA256" "$SOURCES_NAME" > SHA256SUMS');
+    expect(sums).toContain('linux-sources/"$SOURCES_NAME" .');
+    const draft = stepOf("release", "Make the draft release");
+    expect(draft).toContain(
+      'assets=("$DMG_NAME" "$UPDATE_NAME" "$INSTALLER_NAME" "$DEB_NAME" "$APPIMAGE_NAME" "$SOURCES_NAME")',
+    );
+    expect(draft).toContain(
+      "\\`$SOURCES_NAME\\` holds the source of the GPL and LGPL libraries in the AppImage",
+    );
   });
 });
 
