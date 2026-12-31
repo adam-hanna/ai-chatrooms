@@ -28,6 +28,8 @@ use iroh::{Endpoint, SecretKey};
 
 const APP: &str = env!("CARGO_PKG_VERSION");
 const WAIT: Duration = Duration::from_secs(10);
+/// The time in which a connection that must stay open must not close.
+const LIVES_ON: Duration = Duration::from_millis(500);
 
 struct Rig {
     dir: tempfile::TempDir,
@@ -720,7 +722,9 @@ async fn a_new_connection_of_a_phone_replaces_the_old_one() {
     let (_b, _second) = rig.connect(&device).await;
     assert_eq!(
         first.closed_code(WAIT).await,
-        Some(u64::from(CloseCode::Replaced.code()))
+        Some(u64::from(CloseCode::Replaced.code())),
+        "close reason: {:?}",
+        first.connection.close_reason()
     );
     assert_eq!(rig.service.live_sessions(), 1);
 }
@@ -767,7 +771,7 @@ async fn a_phone_with_no_free_slot_takes_over_its_old_session() {
     assert_eq!(
         first.closed_code(WAIT).await,
         Some(u64::from(CloseCode::Replaced.code())),
-        "{:?}",
+        "close reason: {:?}",
         first.connection.close_reason()
     );
     assert!(held[0].is_taken_over());
@@ -797,7 +801,9 @@ async fn the_take_over_closes_the_old_session_before_the_hello() {
     .unwrap();
     assert_eq!(
         first.closed_code(WAIT).await,
-        Some(u64::from(CloseCode::Replaced.code()))
+        Some(u64::from(CloseCode::Replaced.code())),
+        "close reason: {:?}",
+        first.connection.close_reason()
     );
     assert!(held[0].is_taken_over());
 }
@@ -829,11 +835,12 @@ async fn a_session_that_was_taken_over_after_its_hello_does_not_replace_the_newe
     wait_until(|| rig.service.hellos_passed() == 2).await;
     let (_old_phone, refused) = tokio::time::timeout(WAIT, old).await.unwrap().unwrap();
     assert!(refused.is_some(), "the old session gets no Welcome");
-    assert_eq!(
-        newer.connection.close_reason(),
-        None,
-        "the newer session lives on"
-    );
+    // Issue #650: a wrong close of the newer connection comes from the
+    // computer at about the same time as the refusal of the old session.
+    // Under load it can reach the phone a little later, so wait for it a
+    // short, bounded time: the time must end with no close.
+    let late = tokio::time::timeout(LIVES_ON, newer.connection.closed()).await;
+    assert!(late.is_err(), "the newer session lives on: {late:?}");
     assert_eq!(rig.service.live_sessions(), 1);
 }
 
@@ -854,7 +861,12 @@ async fn a_removed_phone_takes_over_no_slot() {
     );
     assert!(held.iter().all(|slot| !slot.is_taken_over()));
     assert_eq!(rig.service.live_sessions(), 1);
-    assert_eq!(first.closed_code(Duration::from_millis(200)).await, None);
+    assert_eq!(
+        first.closed_code(Duration::from_millis(200)).await,
+        None,
+        "close reason: {:?}",
+        first.connection.close_reason()
+    );
 }
 
 #[tokio::test]
@@ -873,7 +885,9 @@ async fn turn_off_closes_each_phone_connection_with_remote_off() {
     for link in [&link_a, &link_b] {
         assert_eq!(
             link.closed_code(WAIT).await,
-            Some(u64::from(CloseCode::RemoteOff.code()))
+            Some(u64::from(CloseCode::RemoteOff.code())),
+            "close reason: {:?}",
+            link.connection.close_reason()
         );
     }
 }
@@ -890,7 +904,9 @@ async fn revoke_writes_the_file_then_closes_the_connection_with_not_paired() {
     assert!(rig.service.view().phones.is_empty());
     assert_eq!(
         link.closed_code(WAIT).await,
-        Some(u64::from(CloseCode::NotPaired.code()))
+        Some(u64::from(CloseCode::NotPaired.code())),
+        "close reason: {:?}",
+        link.connection.close_reason()
     );
     // The file holds no phone.
     let text = std::fs::read_to_string(rig.dir.path().join("remote.json")).unwrap();
@@ -942,7 +958,9 @@ async fn a_phone_removes_another_phone_only_with_a_valid_confirmation() {
     .unwrap();
     assert_eq!(
         lost_link.closed_code(WAIT).await,
-        Some(u64::from(CloseCode::NotPaired.code()))
+        Some(u64::from(CloseCode::NotPaired.code())),
+        "close reason: {:?}",
+        lost_link.connection.close_reason()
     );
     assert_eq!(rig.service.view().phones.len(), 1);
     // The same request ID again is refused in this boot.
