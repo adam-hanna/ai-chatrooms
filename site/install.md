@@ -8,6 +8,8 @@ The release is on the [Releases page](https://github.com/adam-hanna/ai-chatrooms
 | Windows on x64 | `AI-Chatrooms_<version>_x64-setup.exe` | [Preview](#windows) |
 | Linux on x64 (Debian, Ubuntu) | `AI-Chatrooms_<version>_amd64.deb` | [Preview](#linux) |
 | Linux on x64 (other distributions) | `AI-Chatrooms_<version>_x86_64.AppImage` | [Preview](#linux) |
+| The phone app: Android 7.0 or later, arm64 (from 0.2.0) | `AI-Chatrooms_<version>_android-arm64.apk` | [Preview](./guide/phone#android) |
+| The phone app: iPhone, iOS 15 or later (from 0.2.0) | `AI-Chatrooms_<version>_ios-unsigned.ipa`, with no signature | [Experimental](./guide/phone#iphone) |
 
 Each release also has `SHA256SUMS`, with the SHA-256 checksum of each file, and `AI-Chatrooms_<version>_AppImage-sources.tar`, with the source of the GPL and LGPL libraries in the AppImage ([Third-party notices](./reference/settings#third-party-notices)). You do not need this file to install the app.
 

@@ -104,7 +104,7 @@ pub struct AgentHeader {
 | `read_turn` | `memberId`, `turnId`, `afterIdx: number \| null` | `TranscriptTurn` with only the rows with `idx > afterIdx` (each row when `null`). `NotFound` gives `invalid` when the turn row is not written yet |
 | `read_transcript` | `memberId`, `before`, `limit` | The turns before a turn, newest last, at most 50, with `sessionStart` |
 | `read_turn_row` | `memberId`, `turnId`, `idx` | #490: one whole row (`TranscriptEvent`), for a row with `cutBytes` (section 4.6). `invalid` when the agent has no such row |
-| `send_open_part` | `memberId` | #493: nothing. The actor sends the open part of the running turn (the text or the thinking that has no row yet) from its start, as one `member://activity` with `whole: true` (at most its last 256 KiB, with `skipped`). An agent with no turn or with no open part gives no activity and no error |
+| `send_open_part` | `memberId` | #493: nothing. The actor sends the open part of the running turn (the text or the thinking that has no row yet) from its start, as one `member://activity` with `whole: true` (at most its last 256 KiB, with `skipped`). An agent with no turn or with no open part gives no activity and no error. When all of the open part still waits in the join buffer of the actor (50 ms, section 4.2), nothing of it went out yet and the view missed nothing: `send_open_part` then sends no activity, and the text comes later as a normal activity with `whole: false` |
 | `read_room_events` | `roomId`, `beforeId`, `afterId`, `limit` | The room events, for the marks of section 4.2 |
 | `stop_turn` | `memberId` | `()` |
 

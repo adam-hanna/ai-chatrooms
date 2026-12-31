@@ -49,6 +49,8 @@ export default defineConfig({
           { text: 'Moderated rooms', link: '/guide/moderated-rooms' },
           { text: 'Permissions and approvals', link: '/guide/permissions' },
           { text: 'Templates, export and delete', link: '/guide/templates-export-delete' },
+          { text: 'The phone app', link: '/guide/phone' },
+          { text: 'Remote access', link: '/guide/remote-access' },
         ],
       },
       {
