@@ -110,6 +110,23 @@ bounds_of() {
     head -n 1 | grep -oE '\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]' | tr -c '0-9' ' '
 }
 
+# Brings the app to the front and opens the room: after a new start the app
+# shows the list of rooms. The screen tree goes into "$out/$1.xml".
+open_room() {
+  local name=$1 bounds x1 y1 x2 y2
+  adb shell am start -n "$package/.MainActivity" > /dev/null
+  if wait_for_text "$name" "$message" 20; then
+    return 0
+  fi
+  wait_for_text "$name" "$room" 120 || return 1
+  bounds=$(grep -oE "(text|content-desc)=\"$room[^\"]*\"[^>]*bounds=\"\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]\"" "$out/$name.xml" |
+    head -n 1 | grep -oE '\[[0-9]+,[0-9]+\]\[[0-9]+,[0-9]+\]' | tr -c '0-9' ' ')
+  [ -n "$bounds" ] || return 1
+  read -r x1 y1 x2 y2 <<< "$bounds"
+  adb shell input tap $(((x1 + x2) / 2)) $(((y1 + y2) / 2))
+  wait_for_text "$name" "$message" 60 && sleep 3
+}
+
 # One field of a JSON object of the page values, or the empty text.
 field_of() {
   node -e 'try { const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); const x = v === null ? null : v[process.argv[2]]; if (x !== null && x !== undefined) console.log(x); } catch {}' "$out/page-$1.json" "$2"
@@ -118,20 +135,32 @@ field_of() {
 # The keyboard: tap the text field of the composer, type, take a screenshot
 # and read the page. The field is above the keyboard when the viewport of
 # the page got smaller by at least 100 CSS pixels and the bottom of the field
-# is in it. $1 names the step; $2 is the mark of the check (PASS for a check,
+# is in it (2 px for the border: the WebView scrolls the field just into
+# view). $1 names the step; $2 is the mark of the check (PASS for a check,
 # INFO for values only). Then the field loses the focus, so the keyboard
 # goes away.
+# A missing result of the keyboard step: a failure for a check, else a value.
+miss() {
+  if [ "$mark" = PASS ]; then note FAIL "$1"; else note INFO "$1"; fi
+}
+
 keyboard() {
   local name=$1 mark=$2 bounds before after bottom
-  values "before-keyboard-$name" > /dev/null
   bounds=""
   if dump "keyboard-$name-before"; then
     bounds=$(bounds_of "keyboard-$name-before" android.widget.EditText)
   fi
+  if [ -z "$bounds" ] && open_room "keyboard-$name-again"; then
+    # Android can stop the app on an emulator (run 52899874145: the process
+    # of Google Play services ended and took the app with it).
+    note INFO "keyboard $name: the room was not on the screen; it shows again"
+    bounds=$(bounds_of "keyboard-$name-again" android.widget.EditText)
+  fi
   if [ -z "$bounds" ]; then
-    note INFO "keyboard $name: no text field of the composer in the screen tree"
+    miss "keyboard $name: no text field of the composer in the screen tree"
     return
   fi
+  values "before-keyboard-$name" > /dev/null
   read -r fx1 fy1 fx2 fy2 <<< "$bounds"
   adb shell input tap $(((fx1 + fx2) / 2)) $(((fy1 + fy2) / 2))
   sleep 2
@@ -141,19 +170,18 @@ keyboard() {
   shot "keyboard-$name" 1
   values "keyboard-$name"
   if ! grep -q 'mInputShown=true' "$out/dumpsys-input-method-$name.txt"; then
-    note INFO "keyboard $name: the keyboard did not show; see android-keyboard-$name.png"
+    miss "keyboard $name: the keyboard did not show; see android-keyboard-$name.png"
     return
   fi
   before=$(field_of "before-keyboard-$name" innerHeight)
   after=$(field_of "keyboard-$name" innerHeight)
   bottom=$(field_of "keyboard-$name" composerBottom)
   if [ -z "$before" ] || [ -z "$after" ] || [ -z "$bottom" ]; then
-    note INFO "keyboard $name: no value of the page; see android-keyboard-$name.png"
-  elif node -e 'const [b, a, f] = process.argv.slice(1).map(Number); process.exit(a <= b - 100 && f <= a ? 0 : 1)' "$before" "$after" "$bottom"; then
+    miss "keyboard $name: no value of the page; see android-keyboard-$name.png"
+  elif node -e 'const [b, a, f] = process.argv.slice(1).map(Number); process.exit(a <= b - 100 && f <= a + 2 ? 0 : 1)' "$before" "$after" "$bottom"; then
     note "$mark" "keyboard $name: the text field (bottom $bottom) is above the keyboard (viewport $before -> $after CSS px)"
   else
-    local why="keyboard $name: the text field (bottom $bottom) is not above the keyboard (viewport $before -> $after CSS px)"
-    if [ "$mark" = PASS ]; then note FAIL "$why"; else note INFO "$why"; fi
+    miss "keyboard $name: the text field (bottom $bottom) is not above the keyboard (viewport $before -> $after CSS px)"
   fi
   page 'document.activeElement instanceof HTMLElement && document.activeElement.blur(), true' > /dev/null || true
   sleep 2
