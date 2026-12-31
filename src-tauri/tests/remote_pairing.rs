@@ -770,6 +770,34 @@ async fn a_phone_with_no_free_slot_takes_over_its_old_session() {
 }
 
 #[tokio::test]
+async fn the_take_over_closes_the_old_session_before_the_hello() {
+    // The new connection sends no Hello: the replace of section 10 never
+    // runs, and the old session must still end, so that the key never has
+    // more connections than slots.
+    let rig = rig().await;
+    let device = rig.pair_phone("Pixel").await;
+    let (_a, first) = rig.connect(&device).await;
+    let held = rig.service.hold_key_slots(&device.public(), 2).unwrap();
+    assert_eq!(held.len(), 1);
+    let phone = endpoint(device.clone()).await;
+    let _silent = tokio::time::timeout(
+        WAIT,
+        phone.connect(
+            rig.service.endpoint_addr().unwrap(),
+            aichatrooms_remote::wire::REMOTE_ALPN,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        first.closed_code(WAIT).await,
+        Some(u64::from(CloseCode::Replaced.code()))
+    );
+    assert!(held[0].is_taken_over());
+}
+
+#[tokio::test]
 async fn a_removed_phone_takes_over_no_slot() {
     // The key check refuses a key that is not in the list before any
     // take-over: the slots of the paired phone stay.
