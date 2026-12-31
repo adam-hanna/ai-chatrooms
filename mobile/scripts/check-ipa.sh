@@ -9,7 +9,10 @@
 # Payload/<app>.app with its Info.plist, with the identifier of the phone app
 # and the iPhone platform, and with no provisioning profile: the user signs
 # the app with their own Apple ID, and a profile in the file would hold
-# account data. With <version> (an empty <copy to> copies nothing), the app
+# account data. The Info.plist must hold the camera text of
+# mobile/src-tauri/Info.ios.plist (NSCameraUsageDescription): iOS stops the
+# app at the camera scan when the text is missing (#613). With <version> (an
+# empty <copy to> copies nothing), the app
 # must have that version, with no pre-release part: iOS allows only
 # MAJOR.MINOR.PATCH in CFBundleShortVersionString, so the Tauri CLI drops
 # the "-rc.1" of 0.2.0-rc.1.
@@ -20,6 +23,7 @@ build=${1:?usage: check-ipa.sh <build folder> [<copy to>] [<version>]}
 copy=${2:-}
 expected=${3:-}
 bundle=dev.aichatrooms.phone
+here=$(cd "$(dirname "$0")" && pwd)
 
 # find, not a ** glob: the bash of macOS is 3.2, with no globstar.
 ipas=()
@@ -58,12 +62,18 @@ if [ -e "$app/embedded.mobileprovision" ]; then
   echo "check-ipa: the app holds a provisioning profile" >&2
   exit 1
 fi
+camera_text=$(/usr/libexec/PlistBuddy -c 'Print :NSCameraUsageDescription' "$here/../src-tauri/Info.ios.plist")
+camera=$(/usr/libexec/PlistBuddy -c 'Print :NSCameraUsageDescription' "$app/Info.plist" 2> /dev/null || true)
+if [ -z "$camera_text" ] || [ "$camera" != "$camera_text" ]; then
+  echo "check-ipa: the app does not hold the camera text of Info.ios.plist (NSCameraUsageDescription: \"$camera\")" >&2
+  exit 1
+fi
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")
 if [ -n "$expected" ] && [ "$version" != "${expected%%-*}" ]; then
   echo "check-ipa: the app has the version $version, not ${expected%%-*}" >&2
   exit 1
 fi
-echo "check-ipa: $(basename "$app"), $identifier, version $version, for the iPhone, no provisioning profile"
+echo "check-ipa: $(basename "$app"), $identifier, version $version, for the iPhone, no provisioning profile, with the camera text"
 # Information only: the signature state of the app.
 codesign -dv "$app" 2>&1 | sed 's/^/check-ipa: codesign: /' || true
 
