@@ -723,36 +723,70 @@ async fn a_new_connection_of_a_phone_replaces_the_old_one() {
 }
 
 #[tokio::test]
-async fn a_phone_with_no_free_slot_gets_a_close_after_which_it_tries_again() {
+async fn a_phone_with_no_free_slot_takes_over_the_slots_of_its_key() {
+    // Issue #638: both slots of the key are in use, by handshakes through
+    // the relay that did not end (section 8.5: at most 2 for each key).
     let rig = rig().await;
     let device = rig.pair_phone("Pixel").await;
-    // Both slots of the key are in use (section 8.5: at most 2 for each key).
-    let _held = rig.service.hold_key_slots(&device.public(), 2).unwrap();
-    assert_eq!(_held.len(), 2);
-    let phone = endpoint(device.clone()).await;
-    let connection = tokio::time::timeout(
-        WAIT,
-        phone.connect(
-            rig.service.endpoint_addr().unwrap(),
-            aichatrooms_remote::wire::REMOTE_ALPN,
-        ),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let code = match tokio::time::timeout(WAIT, connection.closed())
-        .await
-        .unwrap()
-    {
-        iroh::endpoint::ConnectionError::ApplicationClosed(close) => close.error_code.into_inner(),
-        other => panic!("not an application close: {other:?}"),
-    };
-    assert_eq!(code, ai_chatrooms::remote::NO_FREE_SLOT.into_inner());
-    // Not a code of section 7.3: the phone tries again by its usual rule, and
-    // does not stop as on `Replaced`.
-    assert!(CloseCode::from_code(code).is_none());
-    assert_ne!(code, u64::from(CloseCode::Replaced.code()));
-    assert_eq!(rig.service.live_sessions(), 0);
+    let held = rig.service.hold_key_slots(&device.public(), 2).unwrap();
+    assert_eq!(held.len(), 2);
+    // The key check proves the key: the new connection takes over both
+    // slots and gets its Welcome, where it got the code 0 before.
+    let (_phone, _link) = rig.connect(&device).await;
+    assert!(held.iter().all(|slot| slot.is_taken_over()));
+    assert_eq!(rig.service.live_sessions(), 1);
+    let short = aichatrooms_remote::pairing::short_key(device.public().as_bytes());
+    assert_eq!(
+        rig.service.gate_counts().unwrap().key_slots,
+        vec![(short.clone(), 1)],
+        "the take-over adds no slot"
+    );
+    // A slot that was taken over frees nothing when it ends.
+    drop(held);
+    assert_eq!(
+        rig.service.gate_counts().unwrap().key_slots,
+        vec![(short, 1)]
+    );
+}
+
+#[tokio::test]
+async fn a_phone_with_no_free_slot_takes_over_its_old_session() {
+    // The old session holds one slot, which the computer does not see as
+    // lost yet; a dropped handshake holds the other one.
+    let rig = rig().await;
+    let device = rig.pair_phone("Pixel").await;
+    let (_a, first) = rig.connect(&device).await;
+    let held = rig.service.hold_key_slots(&device.public(), 2).unwrap();
+    assert_eq!(held.len(), 1);
+    let (_b, _second) = rig.connect(&device).await;
+    // The old session closes with `Replaced`: a second device with the same
+    // key stops there and does not push the new one out in a loop.
+    assert_eq!(
+        first.closed_code(WAIT).await,
+        Some(u64::from(CloseCode::Replaced.code()))
+    );
+    assert!(held[0].is_taken_over());
+    assert_eq!(rig.service.live_sessions(), 1);
+}
+
+#[tokio::test]
+async fn a_removed_phone_takes_over_no_slot() {
+    // The key check refuses a key that is not in the list before any
+    // take-over: the slots of the paired phone stay.
+    let rig = rig().await;
+    let device = rig.pair_phone("Pixel").await;
+    let (_a, first) = rig.connect(&device).await;
+    let stranger = endpoint(SecretKey::generate()).await;
+    let held = rig.service.hold_key_slots(&stranger.id(), 2).unwrap();
+    assert_eq!(held.len(), 2, "the test gate lists each key");
+    assert!(
+        test_phone::connect(&stranger, rig.service.endpoint_addr().unwrap(), APP, WAIT)
+            .await
+            .is_err()
+    );
+    assert!(held.iter().all(|slot| !slot.is_taken_over()));
+    assert_eq!(rig.service.live_sessions(), 1);
+    assert_eq!(first.closed_code(Duration::from_millis(200)).await, None);
 }
 
 #[tokio::test]

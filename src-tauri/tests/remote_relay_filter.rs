@@ -280,10 +280,13 @@ async fn handshake_then_close(device: &Endpoint, addr: EndpointAddr, alpn: &[u8]
 }
 
 /// The close code of the computer in a failed connect, if it has one.
+/// `iroh` 1.7 `Endpoint::connect` gives a close during the handshake as
+/// `ConnectError::Connecting` with a `ConnectingError::ConnectionError`; it
+/// never gives `ConnectError::Connection`. The client reads it the same way
+/// (`client.rs`, `ending_of_connect`, issue #638).
 fn close_code_of_connect(error: &ConnectError) -> Option<u64> {
     let source = match error {
-        ConnectError::Connection { source, .. }
-        | ConnectError::Connecting {
+        ConnectError::Connecting {
             source: ConnectingError::ConnectionError { source, .. },
             ..
         } => source,
@@ -554,12 +557,12 @@ async fn four_paired_phones_with_no_relay_leave_the_slots_of_strangers_free() {
 /// One session of a paired phone: it gets the Welcome, then it closes, and
 /// the computer ends the session and frees each slot of the key.
 ///
-/// The wait for the slots matters: a key has 2 slots (section 8.5), and a
-/// slot can end a little after the session. A dial by the relay of an
-/// endpoint that knows the direct address can also start a second
-/// handshake by the other route, which holds a slot until it ends. A new
-/// session with no free slot gets `NO_FREE_SLOT`, and this test is about
-/// the tries, not the slots.
+/// The wait for the slots keeps the tries of each connect apart: a slot can
+/// end a little after the session, and a dial by the relay of an endpoint
+/// that knows the direct address can also start a second handshake by the
+/// other route, which holds a slot until it ends. Since issue #638 a new
+/// session with no free slot takes over those slots, but a take-over is not
+/// the subject of this test: it is about the tries.
 async fn one_session(rig: &Rig, phone: &Endpoint, addr: EndpointAddr, what: &str) {
     let link = test_phone::connect(phone, addr, APP, WAIT)
         .await

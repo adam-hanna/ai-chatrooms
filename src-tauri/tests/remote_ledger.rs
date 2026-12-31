@@ -83,7 +83,21 @@ async fn send_only(raw: &Raw, call: &Call) {
     send.finish().unwrap();
 }
 
+/// How the first connection of the phone ends while its change runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Break {
+    /// The phone closes it: a lost connection.
+    Close,
+    /// Issue #638: the other slot of the key is in use (a handshake that did
+    /// not end), and a new connection of the phone takes over both slots.
+    TakeOver,
+}
+
 async fn lost_at(step: Step) {
+    lost_by(step, Break::Close).await;
+}
+
+async fn lost_by(step: Step, how: Break) {
     let (hook, permits, waiting) = gate(step);
     let rig = Rig::start(Options {
         hook: Some(hook),
@@ -110,11 +124,31 @@ async fn lost_at(step: Step) {
         }
     });
     until("the change waits", || waiting.load(Ordering::SeqCst) == 1).await;
-    // The connection breaks while the change runs.
-    raw.close().await;
-    assert!(guard("the lost call", open).await.unwrap().is_err());
-    // The phone connects again and sends the same call.
-    let again = rig.raw(&phone).await;
+    let again = match how {
+        Break::Close => {
+            // The connection breaks while the change runs.
+            raw.close().await;
+            assert!(guard("the lost call", open).await.unwrap().is_err());
+            // The phone connects again and sends the same call.
+            rig.raw(&phone).await
+        }
+        Break::TakeOver => {
+            let key = iroh::PublicKey::from_bytes(&phone.public).unwrap();
+            let held = rig.service.hold_key_slots(&key, 2).unwrap();
+            assert_eq!(held.len(), 1, "the old session holds the other slot");
+            // Without the take-over the new connection gets no Welcome.
+            let again = rig.raw(&phone).await;
+            assert_eq!(
+                raw.link.closed_code(remote_rig::WAIT).await,
+                Some(u64::from(wire::CloseCode::Replaced.code())),
+                "the old session closes as on a replace"
+            );
+            assert!(held[0].is_taken_over());
+            assert!(guard("the lost call", open).await.unwrap().is_err());
+            raw.close().await;
+            again
+        }
+    };
     let answer = tokio::spawn({
         let connection = again.connection().clone();
         let call = call.clone();
@@ -134,8 +168,27 @@ async fn lost_at(step: Step) {
     assert_eq!(first, second);
     assert_eq!(waiting.load(Ordering::SeqCst), 1, "the body ran once");
     assert_eq!(count(&again, &room, &body).await, 1, "one message");
+    if how == Break::TakeOver {
+        // One budget of call bytes for the phone, not one for each session:
+        // the reserve is whole again when the calls ended.
+        until("the reserve is whole", || {
+            rig.service.free_reserve_bytes(&phone.public) == Some(bridge::CALL_RESERVE_BYTES)
+        })
+        .await;
+        assert_eq!(rig.service.live_sessions(), 1);
+    }
     again.close().await;
     rig.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_of_a_session_that_a_new_connection_took_over_runs_once() {
+    lost_by(Step::BeforeBody, Break::TakeOver).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_done_in_a_session_that_a_new_connection_took_over_runs_once() {
+    lost_by(Step::AfterBody, Break::TakeOver).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

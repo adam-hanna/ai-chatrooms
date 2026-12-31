@@ -77,10 +77,6 @@ use crate::error::{CommandError, ErrorKind};
 use crate::events::{EventSink, UiEvent};
 use crate::state::{Core, UpdateHold};
 
-/// The close of a connection of a phone that has no free slot (section 8.5).
-/// It is not a code of [`CloseCode`] (section 7.3): the phone tries again.
-pub const NO_FREE_SLOT: VarInt = VarInt::from_u32(0);
-
 /// The most time that the shutdown of the core gives to the stop of remote
 /// access, inside the 5 s of the shutdown (`docs/design-phone.md`, section
 /// 13.1).
@@ -2433,13 +2429,17 @@ impl Service {
                 close(&connection, CloseCode::NotPaired, b"");
                 return;
             }
-            let Some(slot) = slot.into_key(&key) else {
-                tracing::debug!(key = %key.fmt_short(), "a phone has no free slot");
-                // Section 7.3 has no code for "no free slot", and the phone
-                // stops on each code of `CloseCode` but `Stopping`, whose
-                // text is wrong here. A code that the phone does not know is
-                // a normal close: the phone tries again by its usual rule.
-                connection.close(NO_FREE_SLOT, b"");
+            // Issue #638: with no free slot, this connection takes over each
+            // slot of its key. A later take-over closes this connection with
+            // `Replaced`, as the replace after the Hello does (section 10).
+            // The session then ends as a lost connection does.
+            let on_take_over = {
+                let connection = connection.clone();
+                Box::new(move || close(&connection, CloseCode::Replaced, b""))
+            };
+            let Some(slot) = slot.into_key(&key, on_take_over) else {
+                tracing::debug!(key = %key.fmt_short(), "a newer connection of a phone took over the slot of this one");
+                close(&connection, CloseCode::Replaced, b"");
                 return;
             };
             self.phone_session(connection, key, slot).await;

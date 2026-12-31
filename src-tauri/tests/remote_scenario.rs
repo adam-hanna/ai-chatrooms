@@ -1352,47 +1352,29 @@ async fn remote_scenario_the_whole_path_of_a_phone() {
         )
     })
     .await;
-    // A new try of the removed phone reaches the key check and is refused.
-    // The proof that it reached the key check: the loop of the computer
-    // accepts one more connection (with no relay, a removed phone is a
-    // stranger until the key check).
-    //
-    // A try can also fail before the loop accepts it. The endpoint of the
-    // phone learned the real address of the computer in earlier
-    // connections, so `iroh` also sends Initials there, not only through
-    // the cut. The computer answers each unvalidated Initial with a Retry,
-    // and its token holds the address that it went to. When the Initial
-    // with the token then comes by the other route, `noq` refuses the token
-    // (`INVALID_TOKEN`) before the loop sees it, and the connect fails in a
-    // few ms. Such a try proves nothing about the key check, so the phone
-    // tries again, at most 5 times.
-    let mut refused = None;
+    // A new try of the removed phone reaches the key check and is refused
+    // with `NotPaired`. Only the computer can cause `Stopped { NotPaired }`:
+    // the close comes in a protected packet, and the computer sends it only
+    // for a key that is not in the list. Since issue #638 the client reads
+    // that close also when it comes during its connect, and it dials again
+    // by itself after a refused Retry token (section 8.5). A try that still
+    // fails before the key check ends `Retrying`, and the phone tries again,
+    // at most 5 times. No try may connect.
+    let mut refused = false;
     for _ in 0..5 {
-        let accepted = scene.service.gate_counts().unwrap().accepted;
         let state = a.try_after_poke("the try of a removed phone ends").await;
         assert!(!connected(&state), "a removed phone connected: {state:?}");
-        if scene.service.gate_counts().unwrap().accepted > accepted {
-            refused = Some(state);
-            break;
-        }
-    }
-    let state = refused.expect("no try of the removed phone reached the key check");
-    // The computer closes with `NotPaired` right after its side of the
-    // handshake. When that close comes before the connect of the client
-    // ends, the client reads a failed connect: "no answer" (review of PR
-    // #621, P1-A). Both ends are a refusal.
-    assert!(
-        matches!(
+        if matches!(
             state,
             LinkState::Stopped {
                 reason: Reason::NotPaired
-            } | LinkState::Retrying {
-                reason: Reason::Unreachable,
-                ..
             }
-        ),
-        "{state:?}"
-    );
+        ) {
+            refused = true;
+            break;
+        }
+    }
+    assert!(refused, "no try of the removed phone got `NotPaired`");
     assert!(!scene.has_phone("Pixel"));
 
     a.stop().await;
