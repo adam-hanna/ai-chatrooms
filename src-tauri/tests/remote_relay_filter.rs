@@ -11,7 +11,12 @@
 //!   refused;
 //! - a stalled handshake frees its slot;
 //! - four paired phones in sessions with no relay leave the slots of
-//!   strangers free, so a pairing still works.
+//!   strangers free, so a pairing still works;
+//! - a paired phone connects 7 times in a minute, with no relay and through
+//!   the relay, because the key check gives back the tries of a paired key
+//!   (issue #628); a stranger still gets no answer after 5 tries from one
+//!   address, also while a paired phone connects from that address; a
+//!   removed phone counts as a stranger.
 //!
 //! This is the one test of the app with a relay (the exception of the common
 //! rules of `docs/design-phone-issues.md`). Each socket binds to 127.0.0.1.
@@ -43,9 +48,10 @@ use aichatrooms_remote::hex;
 use aichatrooms_remote::identity::MemoryStore;
 use aichatrooms_remote::pairing::{PairFromComputer, PairFromPhone, PairRefusal};
 use aichatrooms_remote::view::{PairingStep, RemoteAccessChange, RemoteState};
+use aichatrooms_remote::wire::{CloseCode, REMOTE_ALPN};
 use futures::{SinkExt as _, StreamExt as _};
 use iroh::dns::DnsResolver;
-use iroh::endpoint::{Builder, presets};
+use iroh::endpoint::{Builder, ConnectError, ConnectingError, ConnectionError, presets};
 use iroh::tls::CaTlsConfig;
 use iroh::{
     Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
@@ -138,6 +144,10 @@ fn limits() -> Limits {
 }
 
 async fn rig() -> Rig {
+    rig_with(limits()).await
+}
+
+async fn rig_with(limits: Limits) -> Rig {
     let relay = start_relay().await;
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(MemoryStore::new());
@@ -148,7 +158,7 @@ async fn rig() -> Rig {
         Parts {
             events: Arc::new(RecordingSink::new()),
             net: NetConfig::custom(Arc::new(move |_| local_builder(&map, &ca))),
-            limits: limits(),
+            limits,
             app_version: APP.to_owned(),
             computer_name: "Desk".to_owned(),
             os: Some(os.clone()),
@@ -248,17 +258,47 @@ async fn no_answer(endpoint: &Endpoint, addr: EndpointAddr, alpn: &[u8]) {
 /// The handshake of `device` with the computer completes (the control: the
 /// packets went through), and then the computer closes the connection. The
 /// close code.
+///
+/// The computer closes right after its side of the handshake. On 127.0.0.1
+/// that close can come before the connect of the device ends; the connect
+/// then fails with the close code of the computer (review of PR #621,
+/// P1-A). Both are the same refusal.
 async fn handshake_then_close(device: &Endpoint, addr: EndpointAddr, alpn: &[u8]) -> u64 {
-    let connection = tokio::time::timeout(WAIT, device.connect(addr, alpn))
+    let connection = match tokio::time::timeout(WAIT, device.connect(addr, alpn))
         .await
-        .expect("no handshake through the liar in time")
-        .expect("the handshake through the liar failed");
+        .expect("no handshake in time")
+    {
+        Ok(connection) => connection,
+        Err(error) => {
+            return close_code_of_connect(&error)
+                .unwrap_or_else(|| panic!("the handshake failed with no close: {error}"));
+        }
+    };
     match tokio::time::timeout(WAIT, connection.closed())
         .await
         .expect("the computer did not close the connection")
     {
         iroh::endpoint::ConnectionError::ApplicationClosed(close) => close.error_code.into_inner(),
         other => panic!("not a close of the computer: {other:?}"),
+    }
+}
+
+/// The close code of the computer in a failed connect, if it has one.
+/// `iroh` 1.7 `Endpoint::connect` gives a close during the handshake as
+/// `ConnectError::Connecting` with a `ConnectingError::ConnectionError`; it
+/// never gives `ConnectError::Connection`. The client reads it the same way
+/// (`client.rs`, `ending_of_connect`, issue #638).
+fn close_code_of_connect(error: &ConnectError) -> Option<u64> {
+    let source = match error {
+        ConnectError::Connecting {
+            source: ConnectingError::ConnectionError { source, .. },
+            ..
+        } => source,
+        _ => return None,
+    };
+    match source {
+        ConnectionError::ApplicationClosed(close) => Some(close.error_code.into_inner()),
+        _ => None,
     }
 }
 
@@ -490,6 +530,54 @@ async fn a_stalled_handshake_frees_its_slot() {
 }
 
 #[tokio::test]
+async fn a_take_over_ends_a_stalled_handshake_of_the_key_before_its_time_limit() {
+    // Issue #638 (review of PR #642): the accept loop drops a handshake whose
+    // slot a newer connection of the same key took over. The time limit of
+    // a handshake is longer than each wait of this test, so only the
+    // take-over can end it.
+    let rig = rig_with(Limits {
+        handshake: Duration::from_secs(120),
+        ..Limits::default()
+    })
+    .await;
+    let phone_p = rig.pair_phone("P").await;
+    let short = aichatrooms_remote::pairing::short_key(phone_p.public().as_bytes());
+    // The liar labels the packets of B with the key of P: B takes a slot of
+    // that key. No answer reaches B, and after the first packets no packet
+    // of B reaches the computer: the handshake stalls.
+    let liar = Liar::start(&rig, phone_p.clone()).await;
+    liar.drop_answers();
+    let b = loopback_device(SecretKey::generate()).await;
+    let dial = {
+        let addr = liar.as_computer(&rig);
+        let b = b.clone();
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(WAIT, b.connect(addr, REMOTE_ALPN)).await;
+        })
+    };
+    wait_until(|| rig.counts().handshakes == 1).await;
+    liar.drop_requests();
+    assert_eq!(rig.counts().key_slots, vec![(short.clone(), 1)]);
+    // The test holds the other slot of the key.
+    let held = rig.service.hold_key_slots(&phone_p.public(), 2).unwrap();
+    assert_eq!(held.len(), 1);
+    // P connects with no relay. Its key check finds no free slot of its key
+    // and takes over both: the stalled handshake ends.
+    let p = loopback_device(phone_p).await;
+    let link = test_phone::connect(&p, rig.service.endpoint_addr().unwrap(), APP, WAIT)
+        .await
+        .unwrap();
+    assert!(matches!(
+        link.welcome,
+        aichatrooms_remote::wire::FromComputer::Welcome { .. }
+    ));
+    assert!(held[0].is_taken_over());
+    wait_until(|| rig.counts().handshakes == 0).await;
+    assert_eq!(rig.counts().key_slots, vec![(short, 1)]);
+    dial.abort();
+}
+
+#[tokio::test]
 async fn four_paired_phones_with_no_relay_leave_the_slots_of_strangers_free() {
     let rig = rig().await;
     let mut links = Vec::new();
@@ -518,6 +606,99 @@ async fn four_paired_phones_with_no_relay_leave_the_slots_of_strangers_free() {
     }
 }
 
+/// One session of a paired phone: it gets the Welcome, then it closes, and
+/// the computer ends the session and frees each slot of the key.
+///
+/// The wait for the slots keeps the tries of each connect apart: a slot can
+/// end a little after the session, and a dial by the relay of an endpoint
+/// that knows the direct address can also start a second handshake by the
+/// other route, which holds a slot until it ends. Since issue #638 a new
+/// session with no free slot takes over those slots, but a take-over is not
+/// the subject of this test: it is about the tries.
+async fn one_session(rig: &Rig, phone: &Endpoint, addr: EndpointAddr, what: &str) {
+    let link = test_phone::connect(phone, addr, APP, WAIT)
+        .await
+        .unwrap_or_else(|error| panic!("{what}: {error}"));
+    link.connection.close(0u32.into(), b"");
+    wait_until(|| rig.service.live_sessions() == 0 && rig.counts().key_slots.is_empty()).await;
+}
+
+#[tokio::test]
+async fn a_paired_phone_connects_seven_times_in_a_minute() {
+    // Issue #628: each connection with no relay is a try of a stranger and
+    // of its address until the key check; the key check gives them back.
+    let rig = rig().await;
+    let device = rig.pair_phone("Pixel").await;
+    let paired = rig.counts().stranger_tries;
+    let direct = loopback_device(device.clone()).await;
+    for n in 0..7 {
+        one_session(
+            &rig,
+            &direct,
+            rig.service.endpoint_addr().unwrap(),
+            &format!("session {n} with no relay"),
+        )
+        .await;
+    }
+    // The relay path: after the first session, `iroh` sends the first
+    // packet of a new connection to the direct address that it learned, so
+    // such a session can count as a try of the address (review of PR #621).
+    // The key check gives it back too.
+    let relayed = rig.device(device).await;
+    for n in 0..7 {
+        one_session(
+            &rig,
+            &relayed,
+            rig.by_relay(),
+            &format!("session {n} by the relay"),
+        )
+        .await;
+    }
+    let counts = rig.counts();
+    assert_eq!(counts.stranger_tries, paired, "{counts:?}");
+    assert_eq!(counts.sources, 0, "{counts:?}");
+}
+
+#[tokio::test]
+async fn a_stranger_gets_no_answer_after_five_tries_while_a_paired_phone_connects() {
+    let rig = rig().await;
+    let device = rig.pair_phone("Pixel").await;
+    let phone = loopback_device(device).await;
+    let stranger = loopback_device(SecretKey::generate()).await;
+    let addr = rig.service.endpoint_addr().unwrap();
+    // Both on 127.0.0.1: one source address.
+    for n in 0..5 {
+        let code = handshake_then_close(&stranger, addr.clone(), REMOTE_ALPN).await;
+        assert_eq!(code, u64::from(CloseCode::NotPaired.code()), "try {n}");
+        if n < 4 {
+            one_session(&rig, &phone, addr.clone(), &format!("session {n}")).await;
+        }
+    }
+    // 9 connections from the address in this minute, 5 of the stranger.
+    no_answer(&stranger, addr.clone(), REMOTE_ALPN).await;
+    // The phone is behind the same address, and the loop cannot see its key
+    // before the handshake: it waits for the minute too, or uses the relay.
+    no_answer(&phone, addr, REMOTE_ALPN).await;
+}
+
+#[tokio::test]
+async fn a_removed_phone_counts_as_a_stranger() {
+    let rig = rig().await;
+    let device = rig.pair_phone("Pixel").await;
+    let phone = loopback_device(device.clone()).await;
+    let addr = rig.service.endpoint_addr().unwrap();
+    one_session(&rig, &phone, addr.clone(), "the paired phone").await;
+    rig.service
+        .revoke_phone(&hex::encode(device.public().as_bytes()))
+        .await
+        .unwrap();
+    for n in 0..5 {
+        let code = handshake_then_close(&phone, addr.clone(), REMOTE_ALPN).await;
+        assert_eq!(code, u64::from(CloseCode::NotPaired.code()), "try {n}");
+    }
+    no_answer(&phone, addr, REMOTE_ALPN).await;
+}
+
 // ---------------------------------------------------------------------------
 // The relay that lies
 
@@ -535,6 +716,7 @@ async fn loopback_device(key: SecretKey) -> Endpoint {
 struct Liar {
     addr: SocketAddr,
     answers: Arc<AtomicBool>,
+    requests: Arc<AtomicBool>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -564,14 +746,19 @@ impl Liar {
         let addr = socket.local_addr().unwrap();
         let peer: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
         let answers = Arc::new(AtomicBool::new(true));
+        let requests = Arc::new(AtomicBool::new(true));
 
         let up = {
             let socket = Arc::clone(&socket);
             let peer = Arc::clone(&peer);
+            let requests = Arc::clone(&requests);
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65536];
                 while let Ok((len, from)) = socket.recv_from(&mut buf).await {
                     *peer.lock().unwrap() = Some(from);
+                    if !requests.load(Ordering::SeqCst) {
+                        continue;
+                    }
                     let msg = ClientToRelayMsg::Datagrams {
                         dst_endpoint_id: computer,
                         datagrams: Datagrams::from(&buf[..len]),
@@ -612,6 +799,7 @@ impl Liar {
         Self {
             addr,
             answers,
+            requests,
             tasks: vec![up, down],
         }
     }
@@ -626,6 +814,11 @@ impl Liar {
 
     fn drop_answers(&self) {
         self.answers.store(false, Ordering::SeqCst);
+    }
+
+    /// No packet of B reaches the computer any more.
+    fn drop_requests(&self) {
+        self.requests.store(false, Ordering::SeqCst);
     }
 }
 

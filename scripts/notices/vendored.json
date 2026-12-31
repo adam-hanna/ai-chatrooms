@@ -1,6 +1,16 @@
 {
   "files": [
     {
+      "name": "Camera code of the barcode scanner plugin of Tauri",
+      "license": "Apache-2.0 OR MIT",
+      "version": "2.5.3",
+      "targets": ["aarch64-linux-android"],
+      "source": "mobile/plugins/scan/android/src/main/java/ScanPlugin.kt",
+      "origin": "https://github.com/tauri-apps/plugins-workspace (plugins/barcode-scanner/android/src/main/java/BarcodeScannerPlugin.kt)",
+      "notice": "scripts/notices/vendored/tauri-plugin-barcode-scanner.txt",
+      "use": "The camera scan of the pairing code in the phone app on Android (#647) keeps the CameraX code and the permission flow of this file, and decodes with ZXing core."
+    },
+    {
       "name": "Module preload polyfill of Vite",
       "license": "MIT",
       "source": "vite.config.ts",

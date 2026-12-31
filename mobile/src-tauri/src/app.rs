@@ -189,9 +189,24 @@ async fn phone_unlock(slot: State<'_, Slot>) -> Result<bool, PhoneError> {
 }
 
 #[tauri::command]
-async fn phone_lock(slot: State<'_, Slot>) -> Result<(), PhoneError> {
-    phone(&slot).await?.lock_now().await;
+async fn phone_lock(app: AppHandle, slot: State<'_, Slot>) -> Result<(), PhoneError> {
+    let phone = phone(&slot).await?;
+    phone.lock_now().await;
+    end_scan_when_locked(&app, &phone);
     Ok(())
+}
+
+/// A lock ends a scan of the pairing code: no camera and no code while the
+/// app is locked (`src/scan.rs`).
+fn end_scan_when_locked(app: &AppHandle, phone: &Phone) {
+    #[cfg(mobile)]
+    {
+        if phone.is_locked() {
+            crate::camera::leave(app);
+        }
+    }
+    #[cfg(not(mobile))]
+    let _ = (app, phone);
 }
 
 #[tauri::command]
@@ -210,6 +225,15 @@ async fn phone_settings_set(
 #[tauri::command]
 async fn phone_log(slot: State<'_, Slot>) -> Result<Vec<String>, PhoneError> {
     phone(&slot).await?.log_lines()
+}
+
+/// The licence notices of third-party code in this build (#611): the text
+/// that `build.rs` put in the program (`crate::licences`). It takes no
+/// argument and needs no started phone, so the webview gets no file or asset
+/// permission. A build with no notices file answers `not_found`.
+#[tauri::command]
+async fn phone_third_party_notices() -> Result<String, PhoneError> {
+    crate::licences::text_of(crate::licences::TEXT)
 }
 
 #[tauri::command]
@@ -248,7 +272,12 @@ async fn phone_pair_finish(slot: State<'_, Slot>) -> Result<ComputerView, PhoneE
 }
 
 #[tauri::command]
-async fn phone_pair_cancel(slot: State<'_, Slot>) -> Result<(), PhoneError> {
+async fn phone_pair_cancel(app: AppHandle, slot: State<'_, Slot>) -> Result<(), PhoneError> {
+    // Back also ends a scan of the pairing code (`src/scan.rs`).
+    #[cfg(mobile)]
+    crate::camera::leave(&app);
+    #[cfg(not(mobile))]
+    let _ = app;
     phone(&slot).await?.pair_cancel().await;
     Ok(())
 }
@@ -294,20 +323,20 @@ async fn phone_start_again(slot: State<'_, Slot>) -> Result<(), PhoneError> {
     phone(&slot).await?.start_again().await
 }
 
-/// Reads a pairing QR code with the camera. Only Android has it in this
-/// version; on iOS the user types the code (the plugin of iOS needs `unsafe`
-/// code to load, see the PR of issue 3.1).
+/// Reads a pairing QR code with the camera, on Android and iOS
+/// (`src/camera.rs`). When the scan gives no code, the user types the code.
 #[tauri::command]
 async fn phone_scan(app: AppHandle, slot: State<'_, Slot>) -> Result<String, PhoneError> {
     let phone = phone(&slot).await?;
     if phone.is_locked() {
         return Err(PhoneError::locked());
     }
-    #[cfg(target_os = "android")]
+    #[cfg(mobile)]
     {
-        crate::camera::scan(&app).await
+        // The lock rules of the scan are in `Phone::scan_code`.
+        crate::camera::scan(&app, &phone).await
     }
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(mobile))]
     {
         let _ = app;
         Err(PhoneError::unavailable(
@@ -338,7 +367,9 @@ macro_rules! command_list {
     };
 }
 
-/// Runs the phone app.
+/// Runs the phone app. Its entry point macro is one of the two places of the
+/// phone crate where a macro of Tauri makes unchecked code
+/// (`tests/one_binding.rs`, design 19.4).
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let log = LogBuffer::default();
@@ -347,17 +378,25 @@ pub fn run() {
     let builder = tauri::Builder::default().plugin(tauri_plugin_notification::init());
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_biometric::init());
-    #[cfg(target_os = "android")]
+    #[cfg(mobile)]
     let builder = builder.plugin(crate::camera::init());
+    // Android: the webview stays clear of the system bars, the display
+    // cutout and the keyboard (mobile/plugins/insets).
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(tauri_plugin_aichatrooms_insets::init());
     let result = builder
         .manage(Slot(slot))
         .invoke_handler(include!("command_list.rs"))
         .setup(move |app| {
             let handle = app.handle().clone();
+            #[cfg(all(feature = "mock-computer", debug_assertions, mobile))]
+            let probe = handle.clone();
             tauri::async_runtime::spawn(async move {
                 match start(handle, log).await {
                     Ok(phone) => {
                         let _ = ready.send(Some(phone));
+                        #[cfg(all(feature = "mock-computer", debug_assertions, mobile))]
+                        crate::camera::probe(&probe).await;
                     }
                     Err(why) => tracing::error!("phone: the app did not start: {why}"),
                 }
@@ -369,27 +408,51 @@ pub fn run() {
             let Some(phone) = slot.0.borrow().clone() else {
                 return;
             };
+            // The window events of the life cycle go to the log: which events
+            // come after a system sheet of iOS is not verified on a phone
+            // (#536; design-phone 24).
             match event {
                 #[cfg(mobile)]
                 tauri::WindowEvent::Suspended => {
+                    tracing::info!("phone: window event: Suspended");
                     // The cover goes before the app is away (design 12).
                     phone.going_away();
+                    // The scan covers the whole screen: it ends when the app
+                    // goes away, so that the user can type the code
+                    // (`src/scan.rs`).
+                    crate::camera::going_away(window.app_handle());
                     tauri::async_runtime::spawn(async move { phone.tell_interest().await });
                 }
                 #[cfg(mobile)]
                 tauri::WindowEvent::Resumed => {
+                    tracing::info!("phone: window event: Resumed");
                     // The mark now, on this thread: a later `Suspended` makes
                     // the task change nothing.
                     let mark = phone.coming_back();
-                    tauri::async_runtime::spawn(async move { phone.resumed_from(mark).await });
+                    let app = window.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        phone.resumed_from(mark).await;
+                        end_scan_when_locked(&app, &phone);
+                    });
                 }
                 // On iOS, `Suspended` is "will resign active" and also comes
                 // for a system sheet (the Face ID prompt of the app itself),
                 // after which no `Resumed` comes. The focus that comes back
-                // ends that state. Not verified on a phone (issue 4.2).
+                // ends that state. Not verified on a phone (issue 4.2). The
+                // prompt of the app lock and the camera question of a scan
+                // do not wait for it (`Phone::sheet_answered`).
                 tauri::WindowEvent::Focused(true) => {
+                    tracing::info!("phone: window event: Focused(true)");
                     let mark = phone.coming_back();
-                    tauri::async_runtime::spawn(async move { phone.resumed_from(mark).await });
+                    let app = window.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        phone.resumed_from(mark).await;
+                        end_scan_when_locked(&app, &phone);
+                    });
+                }
+                tauri::WindowEvent::Focused(false) => {
+                    tracing::info!("phone: window event: Focused(false)");
+                    drop(phone);
                 }
                 _ => drop(phone),
             }

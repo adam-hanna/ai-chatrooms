@@ -4,12 +4,11 @@ This file is for developers and for the owner. The text for users is on the docu
 
 Nothing of the phone app ran on a real phone yet, and no run contacted a public relay or the lookup service. The section "Not verified" below lists what that means.
 
-## State (30 December 2026)
+## State (31 December 2026)
 
-- Merged: the issues 0.1 to 4.1 of `docs/design-phone-issues.md` and the spike S0: the shared crate, the desktop side (endpoint, key store, settings file, pairing, bridge, tray and the life of the app), the client of the phone, the phone app in Rust, the narrow layout and the screens that only the phone has. Also merged: #598 (the warning of design 19.3 as a catalog text), #599 and #604 (the updater reads the real state of remote access, `docs/design-updater.md`, section 7.6).
-- Open: 4.2 (#531, PR #612: the builds, the signing and CI), 4.3 (#532, PR #621: the scenario test), 5.1 (#533: the security review), 5.2 (#534: this guide), and the owner steps P0 (#535) and P1 (#536). PR #630 ("Start at login" from the OS, `src-tauri/src/remote/login.rs`) closed #624. Also open: #613 (the camera scan of the pairing code on an iPhone), #628 (the tries of a paired phone on a direct path; PR #621 fixes it), #631 ("Start at login" on macOS after a change in System Settings) and #632 (actions while the phone has no connection).
-- The iPhone app is experimental (owner decision of 29 December 2026): an `.ipa` with no signature.
-- A known fault on Android: the banner at the top of the app draws under the status bar of the phone. The work of issue #632 fixes it. Do not use a screenshot of it in the documents.
+- Merged: the issues 0.1 to 4.3 of `docs/design-phone-issues.md` and the spike S0: the shared crate, the desktop side (endpoint, key store, settings file, pairing, bridge, tray and the life of the app), the client of the phone, the phone app in Rust, the narrow layout, the screens that only the phone has, the builds, the signing and CI (#531, PR #612), and the scenario test (#532, PR #621). Also merged: #598, #599 and #604; "Start at login" from the OS (#624, PR #630); the tries of a paired phone on a direct path (#628, PR #621); each action off with no connection, a notice under a sheet and the Android system bars and keyboard (#632, #616, PR #635); the redial and the take-over at the key check (#638, #639, PR #642); the camera scan on the iPhone (#613, PR #643); the licence notices in the `.apk` and the `.ipa` (#611, PR #644); the Android scan with the open-source decoder ZXing (#647, PR #651).
+- Open: 5.1 (#533, the security review, PR #654), 5.2 (#534, this guide), and the owner steps P0 (#535) and P1 (#536). Also open: #631 ("Start at login" on macOS after a change in System Settings), #645 (a reload of the page on Android), #646 (the cover on iOS after Control Center; PR #653) and #648 (a close code that reaches the phone as a lost connection).
+- The iPhone app is experimental (owner decision of 29 December 2026): an `.ipa` with no signature. No store and no registration (owner decision 3), and no Apple Developer account.
 
 ## How it works
 
@@ -24,7 +23,8 @@ The phone app is a second screen of the human, not a member and not an external 
 | The life of the desktop app | `src-tauri/src/background/`, `src-tauri/src/remote/login.rs` | The tray, the close of the window, "Keep the computer awake", and the login item of "Start at login": `background/autostart.rs` calls the OS, and `remote/login.rs` decides when to read and write it (design 13, #624) |
 | The settings group of the desktop | `src/features/remote/` | The group "Remote access": the switch, the texts of design 19.3, "Pair a phone" with the QR code, the list of phones, start at login, stay awake, the own relay and "Reset remote access" |
 | The phone UI | `src/phone/` | The four modules that the phone build exchanges (`src/phone/modules.ts`, design 4.3), the back stack, and the screens that only the phone has: the list of computers, pairing, "Connecting", the lock and the group "This phone" (`src/phone/shell/`) |
-| The phone app in Rust | `mobile/src-tauri/` | A Tauri mobile app with its own `Cargo.lock`, not in the workspace. The app lock (`lock.rs`), the proof of the user (`device.rs`, `proof.rs`), the notifications (`notices.rs`), the key and the list of computers (`keys.rs`), the cover of the screen and `FLAG_SECURE` (`screen.rs`), and the mock computer of a debug build (`mock.rs`, `standin.rs`) |
+| The phone app in Rust | `mobile/src-tauri/` | A Tauri mobile app with its own `Cargo.lock`, not in the workspace. The app lock (`lock.rs`), the proof of the user (`device.rs`, `proof.rs`), the notifications (`notices.rs`), the key and the list of computers (`keys.rs`), the cover of the screen and `FLAG_SECURE` (`screen.rs`), the camera scan (`camera.rs`, `scan.rs`), the licence notices in the program (`licences.rs`, `build.rs`), and the mock computer of a debug build (`mock.rs`, `standin.rs`) |
+| The local plugins of the phone | `mobile/plugins/` | `insets`: the system bars and the keyboard of Android (design 14.1). `scan`: the camera scan of Android with CameraX and ZXing core 3.5.3, QR codes only (design 19.5, #647). Neither gives the webview a command or a permission |
 
 The phone runs the same React UI as the desktop, in the form `phone` (`<html data-form="phone">`). Each rule of the narrow layout is in a `*.phone.css` file and starts with `[data-form="phone"]` (design 14.1). A button of a command that a phone cannot call does not show: `src/core/platform.ts` reads the surface from `src/bindings/RemoteSurface.json` (design 4.3).
 
@@ -34,13 +34,17 @@ The phone runs the same React UI as the desktop, in the form `phone` (`<html dat
 - The computer publishes its relay URL, not its IP addresses, in the lookup service of `iroh`, under its public key. The phone looks up that record when its stored relay does not work. The phone publishes nothing (design 10).
 - With no own relay, the computer uses the public relays of the `iroh` preset. With an own relay, only the relay map changes: the computer still publishes its record (the relay URL only) to the lookup service of the company behind `iroh` (design 19.3, `remote/endpoint.rs`, `NetConfig::public`).
 - Off means off: no endpoint, no socket, no lookup and no relay (`tests/remote_off.rs`).
-- The accept loop ignores each connection through a relay from a key that is not in the list, with no answer. Only the key that the TLS handshake proved allows a connection (design 8.5). The loop also limits the tries of devices that it does not know yet. Issue #628: today a paired phone on a direct path counts against that limit too; PR #621 fixes it.
+- The accept loop ignores each connection through a relay from a key that is not in the list, with no answer. Only the key that the TLS handshake proved allows a connection (design 8.5). The loop also limits the tries of devices that it does not know yet. A connection gives back its tries of a stranger at the key check, so a paired phone on a direct path does not use them up (#628, PR #621).
+- One key holds at most two slots. When a paired key has no free slot, the new connection takes over each slot of that key at the key check, and each older connection of the key closes with `Replaced` (#638, PR #642; design 8.5, "The take-over at the key check"). The phone shows "A newer connection of this phone to the computer is open." and stops trying until the user selects "Try again now" (`wire::CloseCode::tries_again`). A removed phone takes over no slot.
+- When a connect is refused because the `Retry` token came back by another route, the phone dials again at once, then once more with a new endpoint with the same key (#638, `client.rs`, `dial_with_redials`).
+- With no connection, each control of a change is off with "Off while the phone has no connection to the computer." (`src/features/actionsOff/actionsOff.tsx`; design 12). A message that was open when the link broke is sent again after the reconnect with the same request ID, for up to 5 minutes, and the computer posts it at most once (#632, `OPEN_CHANGE_LIFE`).
+- Known limit #648: in a rare order of packets, a close code of the computer reaches the phone as a lost connection, and the phone connects again.
 
 ### Pairing
 
 1. At the computer, Settings, "Remote access": the user turns on the switch and answers the question of the OS "Turn on remote access?" (`remote/notices.rs`, `turn_on_question`).
 2. "Pair a phone" makes a code: a QR code and, with "Show as text", the same text. It is good for 5 minutes and for one try. The app has no Copy button (design 8.1).
-3. The phone scans the code (Android only in `v0.2.0`: `phone::CAN_SCAN`), or the user types or pastes the text. The phone derives the pairing key from the secret, connects with it, sends its name and its device key, and shows six digits.
+3. The phone scans the code (`phone::CAN_SCAN` is true on Android and iOS), or the user types or pastes the text. The typed code always works. On Android the scan uses the local plugin `mobile/plugins/scan` (CameraX and ZXing core; no Google Play services and no data to Google; design 19.5, #647). On iOS it uses `tauri-plugin-barcode-scanner` (AVFoundation) through the one binding file `mobile/src-tauri/src/ios_binding.rs` (#613). A scan ends after 2 minutes (`scan::LIMITS`) and when the app goes to the background, on both systems. A QR code that is not a pairing code gives "This is not a pairing code of AI Chatrooms." The phone derives the pairing key from the secret, connects with it, sends its name and its device key, and shows six digits.
 4. The computer shows a panel of the OS with the name of the phone and the same six digits. The buttons are "Allow" and "Do not allow". A close of the panel and Escape answer "Do not allow" (design 8.2).
 5. The entry stays "Not confirmed" until the first connection of the phone proves its device key, and ends after 10 minutes with no connection (design 8.3). The computer holds at most 8 phones.
 
@@ -82,21 +86,26 @@ Run each one from any folder with `pnpm --dir <worktree> <script>`.
 
 The shared crate and the remote tests of the desktop (`src-tauri/tests/remote_*.rs`) run in `test:rust`, `lint:rust` and `fmt:rust`.
 
-The scripts in `mobile/scripts/` come with PR #612 (issue 4.2). Each one has its usage in its header:
+The scripts in `mobile/scripts/` (PR #612 and later). Each one has its usage in its header:
 
 | Script | What it does |
 | --- | --- |
 | `ios-init.sh <Tauri CLI>` | Makes the Xcode project (`tauri ios init --ci`) and links `libresolv` into the app. Without it, each iOS link fails. Run it again after each `tauri ios init` |
-| `check-apk.sh <app.apk> <version>` | Checks the package name, the version name and the arm64 library of the unsigned release `.apk` |
-| `check-ipa.sh <build folder> [<copy to>] [<version>]` | Checks the `.ipa`: one app, the identifier, the iPhone platform, no provisioning profile |
+| `check-apk.sh <app.apk> <version>` | Checks the package name, the version name, no `debuggable` flag, the arm64 library, and one notices file of the target whose whole text is in the library, of the unsigned release `.apk` |
+| `check-ipa.sh <build folder> [<copy to>] [<version>]` | Checks the `.ipa`: one app, the identifier, the iPhone platform, no provisioning profile, the camera text of `Info.ios.plist`, and the notices file; then copies it to its release name |
 | `sign-apk.sh <unsigned.apk> <signed.apk> <certificate SHA-256>` | Aligns and signs the `.apk` with the release key from the environment, and fails (with no output file) when the signer certificate is not the expected one. Its header has the commands of owner step P0 |
 | `sign-apk-test.sh <unsigned.apk>` | Tests `sign-apk.sh` with two throwaway keys |
 | `launch-android.sh`, `launch-ios.sh` | Start a debug build with the mock computer on an emulator or a simulator, and fail unless the app connects and a room draws (`mobile.yml`) |
+| `ocr.swift <image.png>` | Prints the text of a screenshot with the Vision framework of macOS; `launch-ios.sh` runs it on the screenshot of the simulator |
+| `android-screen-checks.sh`, `page-eval.mjs`, `screen-values.js`, `screen-verdict.mjs` | The screen checks of the Android emulator after `launch-android.sh`: the system bars, the keyboard, the turns, the dark mode and the cutout (#635; `scripts/screen-verdict.test.mjs` tests the verdicts) |
+| `scan-checks.mjs libraries\|decoder-test <gen/android folder>` | After an Android release build: fails when the app holds a library of Google Play services, ML Kit, Firebase or the data transport of Google, or no ZXing core; runs the decode test of the scan plugin (#647) |
+| `android-libraries.init.gradle` | A Gradle init script of the Android release builds: it writes the resolved Maven libraries and fails the build on each difference with `scripts/notices/android-libraries.json` (#611) |
 
 ## Build and install from source
 
-The app is for developers: no store and no registration (owner decision 3). Each release has an `.apk` for Android and an `.ipa` with no signature for the iPhone. You can also build them yourself. You need the root install (`pnpm install`), the Tauri prerequisites for Android or iOS, and the target of the phone in the toolchain of `rust-toolchain.toml` (`rustup target add aarch64-linux-android` or `aarch64-apple-ios`). The commands below are those of `mobile.yml` and `release.yml` (PR #612). Run them in the folder `mobile/`, with the Tauri CLI of the root install (`../node_modules/.bin/tauri`):
+The app is for developers: no store and no registration (owner decision 3). Each release has an `.apk` for Android and an `.ipa` with no signature for the iPhone. You can also build them yourself. You need the root install (`pnpm install`), the Tauri prerequisites for Android or iOS, and the target of the phone in the toolchain of `rust-toolchain.toml` (`rustup target add aarch64-linux-android` or `aarch64-apple-ios`). The commands below are those of `mobile.yml` and `release.yml`. Run them in the folder `mobile/`, with the Tauri CLI of the root install (`../node_modules/.bin/tauri`):
 
+- **The notices (optional).** To get the licence notices in the app, write the file of the target first with `pnpm notices -- --target aarch64-linux-android` (or `aarch64-apple-ios`) in the root of the tree, and add `--config src-tauri/tauri.notices.conf.json` to the build command. With no notices file, the build works, and "Third-party notices" in "This phone" shows an error.
 - **Android** (JDK 21, the Android SDK and NDK, `NDK_HOME` set): `tauri android init --ci`, then `tauri android build --apk --target aarch64 --ci`. The unsigned file is `src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk`. Sign it with your own key (Android installs no unsigned `.apk`), then install it with `adb install <file>`. An `.apk` with another signature than the one on the phone does not install over it: remove the app first, and pair again.
 - **iPhone** (a Mac with Xcode): `scripts/ios-init.sh ../node_modules/.bin/tauri`, then `tauri ios build --target aarch64 --no-sign --ci`. Sign the `.ipa` with your Apple ID (the site page "The phone app" gives the steps), or open the Xcode project in `src-tauri/gen/apple/` and run the app on your phone with your own team. A run from Xcode is not verified.
 - **A debug build with the mock computer** (`--debug --features mock-computer`): the app starts with one computer in memory that answers from `mobile/src-tauri/fixtures/computer.json`. It contacts no relay and no computer. A release build with this feature does not compile (`mobile/src-tauri/src/lib.rs`).
@@ -105,18 +114,22 @@ The phone app needs Android 7.0 (API 24) or iOS 15.0 (`mobile/src-tauri/tauri.co
 
 ## Release
 
-The release steps are in `AGENTS.md`, "Current state", and in `docs/design-updater.md`, sections 10.1 and 10.2. What the phone adds (PR #612):
+The release steps are in `AGENTS.md`, "Current state", and in `docs/design-updater.md`, sections 10.1 and 10.2. What the phone adds:
 
 - **The version.** Raise the version in `src-tauri/Cargo.toml` and also in `mobile/src-tauri/Cargo.toml` and `mobile/src-tauri/tauri.conf.json`. On a phone, the Tauri CLI takes the version of the app only from `tauri.conf.json`. The job `version` runs `scripts/release-version.mjs --fetch`, which fails when the three versions differ, and when a patch release changes the protocol snapshot of its minor version.
-- **The jobs.** `android` builds the unsigned arm64 `.apk`, `ios` builds the `.ipa` with no signature, and `sign_apk` (environment `release-signing`, only for a draft from a tag `v*`) signs the `.apk` with `mobile/scripts/sign-apk.sh` and the expected certificate SHA-256 of `mobile/scripts/android-cert.sha256`. With no key, the release has no `.apk`, and its notes say so. The release files are `AI-Chatrooms_<version>_android-arm64.apk` and `AI-Chatrooms_<version>_ios-unsigned.ipa`.
+- **The jobs.** `android` builds the unsigned arm64 `.apk` (with the notices, the library check of `android-libraries.init.gradle` and `scan-checks.mjs`), `ios` runs `phone:test` on the macOS host and builds the `.ipa` with no signature (with the notices), and `sign_apk` (environment `release-signing`, only for a draft from a tag `v*`) signs the `.apk` with `mobile/scripts/sign-apk.sh` and the expected certificate SHA-256 of `mobile/scripts/android-cert.sha256`. With no key, the release has no `.apk`, and its notes say so. The release files are `AI-Chatrooms_<version>_android-arm64.apk` and `AI-Chatrooms_<version>_ios-unsigned.ipa`. The jobs `attest` and `release` put both into `SHA256SUMS` and the attestation, and take only a signed `.apk`.
+- **The proof run** (`signing_proof`, not from a tag): the job `sign_apk_proof` runs the steps of `sign_apk` with a throwaway key that it makes, as `sign_proof` does for the update files. No release takes its `.apk`.
+- **The notices.** The `.apk` has `assets/THIRD-PARTY-NOTICES.txt`, and the `.ipa` has `Payload/AI Chatrooms.app/assets/THIRD-PARTY-NOTICES.txt`; `mobile/src-tauri/build.rs` puts the same text in the program, for "Third-party notices" in "This phone" (design 20.1, #611). The Android app holds 92 Maven libraries, each under an open-source licence, and three MPL-2.0 crates that only the Android program has (`selectors`, `cssparser` and `dtoa-short`, through `wry`), with no change of their code. `scripts/notices/allow.json` allows them by name, only for `aarch64-linux-android`, by the owner decision of 31 December 2026 (`option-ext`, MPL-2.0 too, has its own entry for each target).
 - **The approval.** The job `sign_apk` waits for the same approval as the job `sign`. Before the approval, also compare `mobile/scripts/sign-apk.sh` and `mobile/scripts/android-cert.sha256` with the last signed release (`docs/design-updater.md`, section 10.2).
-- **`mobile.yml`** builds both apps and starts each one on an emulator or a simulator with the mock computer: on PRs into `main` that change a phone file, on tags `v*`, by hand, and each week on `develop`. Run it by hand on `develop` after a change of the phone app: `gh workflow run mobile.yml --ref develop`.
+- **`mobile.yml`** builds both apps and starts each one on an emulator (API 34 and 35, with the screen checks) or a simulator with the mock computer, and makes the release builds with their checks: on PRs into `main` that change a phone file, on tags `v*`, by hand, and each week on `develop`. Run it by hand on `develop` after a change of the phone app: `gh workflow run mobile.yml --ref develop`.
 
 ## Owner steps
 
+The owner steps that are still open for the phone and the release: P0 (#535, the Android signing key) and P1 (#536, the session with real phones) below, and from the updater S3 (the update signing key and the commit of its public key), S4 (the proof with two pre-releases) and S5 with U10 (#513, the fixed macOS certificate, only with D10): `AGENTS.md`, "Current state", and `docs/design-updater.md`, section 13. The app needs no store, no registration and no Apple Developer account.
+
 ### P0: the Android signing key (#535)
 
-About 15 minutes. Make a new key on your own machine. Do not use the key of `vibe-code`. The commands are in the header of `mobile/scripts/sign-apk.sh` (PR #612):
+About 15 minutes. Make a new key on your own machine. Do not use the key of `vibe-code`. The commands are in the header of `mobile/scripts/sign-apk.sh`:
 
 ```sh
 keytool -genkeypair -v -keystore aichatrooms-release.jks -storetype PKCS12 \
@@ -150,7 +163,7 @@ Design 21.4: about two hours, with an Android phone, an iPhone and the release b
 | 5 | Restart the computer with start at login. Give it a new IP address | | | |
 | 6 | Close the window at the computer: the phone goes on. Let the computer sleep: the phone says so | | | |
 | 7 | The face, the fingerprint and the code for a risky action: "Always allow" for each `git commit`, and the switch "Full auto for every agent" on and off. Compare the words with those on the computer. The app lock | | | |
-| 8 | The camera (Android only in `v0.2.0`), the keyboard, the back gesture, the safe areas, the phone on its side | | | |
+| 8 | The camera (the scan of a real code, a refusal, the end at 2 minutes and in the background), the keyboard, the back gesture, the safe areas, the phone on its side | | | |
 | 9 | A notification with the app behind another app. See when it stops | | | |
 | 10 | Remove the phone at the computer while it is connected | | | |
 | 11 | Update the desktop app on macOS: see which questions macOS asks. Also with the phone connected (with remote access on, the update dialog has no "Restart when they finish": `docs/design-updater.md`, section 7.6) | | | |
@@ -179,7 +192,7 @@ Each result is "passed", "failed" or "not done".
 
 The full list is in `docs/design-phone.md`, section 24. The points that matter most for a user:
 
-- Each behaviour on a real phone, on mobile data and through a relay. No test contacted a public relay or the lookup service. The phone UI ran only in Vitest and in headless Chrome with the fake core, and the phone crate only on the host with the mock computer (design 24). No emulator or simulator run is on `develop` yet.
+- Each behaviour on a real phone, on mobile data and through a relay. No test contacted a public relay or the lookup service. The phone UI ran in Vitest and in headless Chrome with the fake core, the phone crate on the host with the mock computer, and the debug builds with the mock computer in `mobile.yml` on an Android emulator (API 34 and 35) and an iPhone simulator (design 24). No run showed a code to the camera of the emulator, and the simulator has no camera.
 - The build of `iroh` 1.7 for Android and iOS on a real phone, and the web worker of the Markdown renderer in the Android webview.
 - The early filter of section 8.5 on a real network, on Windows and on Linux. A relay that does not follow its protocol can let a device learn the IP addresses of the computer (design 8.5, point 6).
 - The key store of the OS: no test and no dev run touched it. The map of its faults was read in the source.
@@ -190,4 +203,6 @@ The full list is in `docs/design-phone.md`, section 24. The points that matter m
 - The speed limit of the public relays: the vendor gives no number.
 - Whether a direct install of the `.apk` works in the countries where Google already asks for a registered developer (design 20.2).
 - The login item, the tray, the panels and the sleep lock on each system: the tests use a fake of each call of the OS.
-- iOS: no camera scan of the pairing code (#613), and the files of the phone are not excluded from the iCloud backup (design 24).
+- iOS: the files of the phone are not excluded from the iCloud backup, and the cover in the app switcher and after Control Center (#646) is not checked on an iPhone (design 24).
+- The camera scan on a real phone: a code on a laptop screen with ZXing core, the camera question and a refusal, and the end of a scan at 2 minutes and in the background (design 24; P1, step 8).
+- Android: Android 7 to 10 and Android 16, the keyboard with the phone on its side (the text field can be partly under the keyboard), and the reload of the page after a system change or a stop in the background (#645).

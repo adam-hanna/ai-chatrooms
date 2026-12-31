@@ -41,10 +41,11 @@ compile_error!(
 );
 
 mod app;
-#[cfg(target_os = "android")]
+#[cfg(mobile)]
 mod camera;
 pub mod device;
 pub mod keys;
+pub mod licences;
 pub mod lock;
 #[cfg(all(feature = "mock-computer", debug_assertions))]
 pub mod mock;
@@ -52,6 +53,7 @@ pub mod notices;
 pub mod phone;
 pub mod plog;
 pub mod proof;
+pub mod scan;
 #[cfg(target_os = "android")]
 mod screen;
 pub mod settings;
@@ -69,6 +71,10 @@ pub const MOCK_COMPUTER: bool = cfg!(all(feature = "mock-computer", debug_assert
 #[cfg(test)]
 #[path = "../build/android.rs"]
 mod android_build;
+
+#[cfg(test)]
+#[path = "../build/notices.rs"]
+mod notices_build;
 
 #[cfg(test)]
 mod tests {
@@ -123,7 +129,13 @@ mod tests {
         );
         // Each `cfg` that names the feature also needs a debug build, but the
         // guard itself, which is the opposite.
-        for file in ["src/lib.rs", "src/app.rs", "src/phone.rs", "src/mock.rs"] {
+        for file in [
+            "src/lib.rs",
+            "src/app.rs",
+            "src/phone.rs",
+            "src/mock.rs",
+            "src/camera.rs",
+        ] {
             let text = read(file);
             for (index, line) in text.lines().enumerate() {
                 if line.contains("feature = \"mock-computer\"")
@@ -229,6 +241,39 @@ mod tests {
         assert!(!rules.contains("<include"));
     }
 
+    /// The notices in the program (#611): only the file of the target of the
+    /// build, only in a phone build.
+    #[test]
+    fn the_notices_of_the_program_are_the_file_of_the_target() {
+        use super::notices_build::{FILE, FIRST_LINE, OUT_NAME, check, is_phone_os};
+        let android = format!(
+            "{FIRST_LINE}AI Chatrooms phone app 1.0.0 (Rust target aarch64-linux-android)\n\nRust crates in the program: 1\n"
+        );
+        assert_eq!(check(&android, "aarch64-linux-android"), Ok(()));
+        let other = check(&android, "x86_64-linux-android").unwrap_err();
+        assert!(
+            other.contains("pnpm notices -- --target x86_64-linux-android"),
+            "{other}"
+        );
+        assert!(check(&android, "aarch64-apple-ios").is_err());
+        let no_first_line = check("Rust crates in the program: 1\n", "aarch64-linux-android");
+        assert!(no_first_line.unwrap_err().contains("does not start with"));
+        assert!(check("", "aarch64-linux-android").is_err());
+        assert!(is_phone_os("android") && is_phone_os("ios"));
+        assert!(!is_phone_os("macos") && !is_phone_os("linux") && !is_phone_os("windows"));
+        // The path that scripts/third-party-notices.mjs writes (PHONE_OUT)
+        // and that the overlay gives to Tauri.
+        let overlay = read("tauri.notices.conf.json");
+        assert!(
+            overlay.contains(&format!("\"{FILE}\": \"THIRD-PARTY-NOTICES.txt\"")),
+            "{overlay}"
+        );
+        // The program reads the copy that build.rs writes.
+        assert!(read("src/licences.rs").contains(&format!("\"/{OUT_NAME}\"")));
+        let script = read("../../scripts/third-party-notices.mjs");
+        assert!(script.contains(&format!("export const FIRST_LINE = \"{FIRST_LINE}\";")));
+    }
+
     /// The content security policy of the phone is the strict policy of the
     /// desktop bundle (design 4.1): `tests/tauri_hardening.rs` of the desktop
     /// crate checks it too.
@@ -238,7 +283,14 @@ mod tests {
         let csp = &config["app"]["security"]["csp"];
         for (directive, value) in csp.as_object().unwrap() {
             let value = value.as_str().unwrap();
-            assert!(!value.contains("unsafe"), "{directive}: {value}");
+            // Each keyword source is 'self' or 'none': no keyword that
+            // permits inline code, `eval` or a hash.
+            for source in value.split_whitespace().filter(|s| s.starts_with('\'')) {
+                assert!(
+                    source == "'self'" || source == "'none'",
+                    "{directive}: {value}"
+                );
+            }
             assert!(
                 !value.contains("http:") || value == "ipc: http://ipc.localhost",
                 "{directive}"

@@ -28,6 +28,7 @@ import {
 import { GuardrailField } from "./GuardrailField";
 import "./roomSettings.css";
 import "./roomSettings.phone.css";
+import { ActionsOffNote, useActionsOff } from "../actionsOff/actionsOff";
 import { LateLine } from "./LateLine";
 import { pageWriteReason, usePageWrite } from "./pageWrite";
 
@@ -115,9 +116,11 @@ export function RoomSettings(props: RoomSettingsProps): JSX.Element {
   const errors = checked ? found.errors : {};
   const briefChanged = brief.trim() !== base.brief.trim();
 
+  // Design 12 (issue #632): the write is off while the phone has no connection.
+  const actionsOff = useActionsOff();
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (saving) return;
+    if (saving || actionsOff.off) return;
     setChecked(true);
     setError(null);
     if (found.settings === null) {
@@ -197,13 +200,19 @@ export function RoomSettings(props: RoomSettingsProps): JSX.Element {
         </div>
         {changedElsewhere && <ChangedLine onUse={takeNewValues} />}
         <div className="room-settings-actions">
-          <button type="submit" className="primary">
+          <button
+            type="submit"
+            className="primary"
+            disabled={actionsOff.off}
+            aria-describedby={actionsOff.noteId}
+          >
             {saving ? "Saving…" : "Save"}
           </button>
           <button type="button" onClick={props.onClose}>
             Cancel
           </button>
         </div>
+        <ActionsOffNote state={actionsOff} />
       </fieldset>
       {error !== null && (
         <p className="field-error" role="alert">

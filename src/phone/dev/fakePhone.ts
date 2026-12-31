@@ -159,6 +159,8 @@ export function createFakePhone(scene: string, emit: FakeEmit) {
       return settings;
     },
     phone_log: () => ["phone: start", "phone: the device key is ready"],
+    phone_third_party_notices: () =>
+      "Third-party notices of AI Chatrooms phone app 0.0.0 (Rust target fake)\n\nThe fake core has no notices file.",
     phone_open: (args) => {
       open = String(args.computer);
       link = { kind: "connected", relayed: true };

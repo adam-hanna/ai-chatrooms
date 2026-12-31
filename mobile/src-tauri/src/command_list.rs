@@ -21,6 +21,7 @@ command_list! {
     phone_settings_set,
     phone_start_again,
     phone_state,
+    phone_third_party_notices,
     phone_turn_off,
     phone_unlock,
     remote_call,

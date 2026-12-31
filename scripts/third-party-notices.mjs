@@ -1,20 +1,28 @@
 // The licence notices of the third-party code that ships in the app (#605).
 //
-// Usage: `pnpm notices [--target <Rust target>] [--out <file>]`.
+// Usage: `pnpm notices [--target <Rust target>] [--out <file>]`, or
+// `pnpm notices --check <desktop|phone|all>` (checks, writes no file).
 //
 // The script writes one text file, THIRD-PARTY-NOTICES.txt, with the name, the
 // version, the licence and the licence texts of each third-party package that
-// ships in the app:
+// ships in the app. It writes the file of the desktop app
+// (src-tauri/Cargo.toml), or the file of the phone app (mobile/src-tauri,
+// #611) for an Android or iOS target. The phone crate has its own lock file,
+// so the script reads it with its own `cargo metadata`.
 //
 // - The Rust crates in the program of the target (the host of `rustc` when no
 //   target is given): `cargo tree --target <target> -e normal,no-proc-macro`
 //   from the app crate, with the features that the release build uses. A build
 //   dependency and a procedural macro run only at build time, and their code is
 //   not in the program, so the list does not have them. `cargo metadata` gives
-//   the folder, the licence expression and the authors of each crate.
+//   the folder, the licence expression and the authors of each crate. The
+//   crates of the two workspaces (the desktop app, the shared crate
+//   src-tauri/remote and the phone app) are the app itself, and are not in
+//   the list.
 // - The npm packages in the user interface: the production dependencies of
 //   package.json, and each package that they need, from node_modules. Not the
-//   dev dependencies.
+//   dev dependencies. The phone UI is the same UI with the phone files of
+//   src/phone/ (vite.config.ts), so the phone file has the same list.
 // - The code of other projects that the app copies into its source, or that
 //   the build adds: the list scripts/notices/vendored.json, each one with its
 //   notice file.
@@ -62,11 +70,23 @@
 // expression, when a package has no licence text and no standard text exists
 // for a licence of its expression, when its expression is not on the allow
 // list scripts/notices/allow.json, or when a text of a subfolder has a licence
-// that is not allowed. It checks the three release targets each time, also
-// when it writes the file of one target, so that the bundle of the CI of a
-// pull request also finds a new licence of Windows or Linux. cargo thus needs
-// the source of each crate of the three targets: a machine that built only for
-// its own target needs the network one time.
+// that is not allowed. The file of a desktop target checks the three desktop
+// targets, also when it writes the file of one target, so that the bundle of
+// the CI of a pull request also finds a new licence of Windows or Linux. The
+// file of a phone target checks only that target (#611). So a licence of one
+// app never stops the build of the other app. `--check <desktop|phone|all>`
+// checks each release target of the app (or of both) and writes no file:
+// the job `phone` of ci.yml runs `--check phone`, so that a pull request
+// that changes the phone sees a licence fault of the phone early. cargo thus
+// needs the source of each crate of these targets: a machine that built only
+// for its own target needs the network one time.
+//
+// A run that checks each release target of an app also warns about each
+// entry of the data files that no package of those targets uses, when the
+// entry is only for that app (a crate of the lock file of that app only, by
+// scripts/notices/*.json). An entry for both apps (an npm package, a licence
+// expression of allowed, a crate of both lock files) gets the warning only
+// from `--check all`.
 //
 // The file is the same for the same tree: it has no time, no path of the build
 // machine and no data of the person who builds it. The packages are sorted by
@@ -75,9 +95,15 @@
 // The release scripts and `pnpm bundle` run this script first, and then
 // `tauri build --config src-tauri/tauri.notices.conf.json`, which puts the file
 // in the resources of each package. The release smoke tests check the file
-// with `checkNoticesFile`.
+// with `checkNoticesFile`. The phone builds run it with the target of the
+// build, and then `tauri android build` or `tauri ios build` with
+// `--config src-tauri/tauri.notices.conf.json` of mobile/: the file goes into
+// the .apk and the .ipa, and the build script of the phone crate puts its
+// text in the program for the screen "This phone". mobile/scripts/check-apk.sh
+// and check-ipa.sh check both.
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -88,9 +114,10 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { readLibraries } from "./android-libraries.mjs";
 
 /** The name of the file in each package. */
 export const NOTICES_FILE = "THIRD-PARTY-NOTICES.txt";
@@ -105,8 +132,46 @@ export const RELEASE_TARGETS = [
   "x86_64-unknown-linux-gnu",
 ];
 
+/** The release targets of the phone app (the jobs `android` and `ios` of release.yml). */
+export const PHONE_TARGETS = ["aarch64-linux-android", "aarch64-apple-ios"];
+
 /** The file that the release scripts and `pnpm bundle` give to Tauri. */
 export const DEFAULT_OUT = join("src-tauri", "target", "third-party-notices", NOTICES_FILE);
+
+/**
+ * The file of the phone builds. `mobile/src-tauri/tauri.notices.conf.json`
+ * gives it to Tauri, and `mobile/src-tauri/build.rs` reads it.
+ */
+export const PHONE_OUT = join("mobile", "src-tauri", "target", "third-party-notices", NOTICES_FILE);
+
+/**
+ * The two apps: the Cargo manifest of the app crate, the Tauri configuration
+ * (the product name), the default file, the release targets, and the words
+ * after the product name in the file.
+ */
+export const APPS = {
+  desktop: {
+    name: "desktop",
+    manifest: join("src-tauri", "Cargo.toml"),
+    config: join("src-tauri", "tauri.conf.json"),
+    out: DEFAULT_OUT,
+    targets: RELEASE_TARGETS,
+    suffix: "",
+  },
+  phone: {
+    name: "phone",
+    manifest: join("mobile", "src-tauri", "Cargo.toml"),
+    config: join("mobile", "src-tauri", "tauri.conf.json"),
+    out: PHONE_OUT,
+    targets: PHONE_TARGETS,
+    suffix: " phone app",
+  },
+};
+
+/** True for a Rust target of Android or iOS: its file is the file of the phone app. */
+export function isPhoneTarget(target) {
+  return /-(linux-android(eabi)?|apple-ios(-sim|-macabi)?)$/.test(target);
+}
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const DATA = join(root, "scripts", "notices");
@@ -125,7 +190,7 @@ const NOT_IN_PACKAGE = new Set([".git", "node_modules"]);
 
 /** The text that tells what to do when cargo cannot read a crate source. */
 export const FETCH_HINT =
-  "The script needs the source of each crate of the three release targets, also of the targets that this machine does not build. When a source is missing, run `pnpm notices` one time with the network: cargo then downloads the sources.";
+  "The script needs the source of each crate of the release targets of the desktop app and of the phone app, also of the targets that this machine does not build. When a source is missing, run `pnpm notices` one time with the network: cargo then downloads the sources.";
 
 /**
  * The bounds of one run. Over a bound the script fails, so that a large text
@@ -411,10 +476,12 @@ function comparePackages(a, b) {
 /**
  * The crates of the program from the output of `cargo tree --prefix none
  * --format {p}` and the JSON of `cargo metadata`. The members of the
- * workspace are the app itself and are not in the list.
+ * workspace are the app itself and are not in the list. `own` (the package
+ * IDs of each workspace of the repository) adds the crates of the other
+ * workspace: the phone app uses the shared crate of the desktop workspace.
  */
-export function cratesOf(treeOutput, metadata) {
-  const members = new Set(metadata.workspace_members);
+export function cratesOf(treeOutput, metadata, own = []) {
+  const members = new Set([...metadata.workspace_members, ...own]);
   const seen = new Set();
   const crates = [];
   for (const line of treeOutput.split(/\r?\n/)) {
@@ -525,7 +592,9 @@ export function npmPackagesOf(projectRoot) {
  * `source` (the file of the repository with the code, or that makes the build
  * add it), `origin` (where the code comes from), `notice` (the file of the
  * repository with the licence notice) and `use` (how the app uses the code),
- * and can have a `version`.
+ * and can have a `version` and `targets` (the Rust targets whose program holds
+ * the code, such as the Kotlin of the .apk: #647; with no `targets`, each
+ * target).
  */
 export function vendoredOf(projectRoot, entries) {
   return entries
@@ -534,6 +603,18 @@ export function vendoredOf(projectRoot, entries) {
         if (typeof entry[key] !== "string" || entry[key] === "") {
           throw new NoticesError(`an entry of vendored.json has no ${key}`);
         }
+      }
+      if (
+        entry.targets !== undefined &&
+        !(
+          Array.isArray(entry.targets) &&
+          entry.targets.length > 0 &&
+          entry.targets.every((target) => typeof target === "string" && target !== "")
+        )
+      ) {
+        throw new NoticesError(
+          `the entry ${entry.name} of vendored.json has targets that are not a list of Rust targets`,
+        );
       }
       if (!existsSync(join(projectRoot, entry.source))) {
         throw new NoticesError(
@@ -556,9 +637,18 @@ export function vendoredOf(projectRoot, entries) {
           { name: entry.notice, text: cleanText(readFileSync(noticePath, "utf8")), nested: false },
         ],
         authors: [],
+        targets: entry.targets,
       };
     })
     .sort(comparePackages);
+}
+
+/** The shared entries for the program of `target`: a vendored entry only for its targets. */
+export function sharedFor(shared, target) {
+  return shared.filter(
+    (entry) =>
+      entry.kind !== "vendored" || entry.targets === undefined || entry.targets.includes(target),
+  );
 }
 
 /**
@@ -624,8 +714,155 @@ function acceptedText(pkg, path, accept) {
 }
 
 /**
+ * The entries of `allowedFor` for the package (kind and name) and the
+ * expression: a licence that the owner allowed for one package by name.
+ * Another package with the same licence is still not on the list.
+ */
+function byName(allow, pkg, expression) {
+  return (allow.allowedFor ?? []).filter(
+    (each) => each.kind === pkg.kind && each.name === pkg.name && each.expression === expression,
+  );
+}
+
+/**
+ * True when an entry of `allowedFor` allows the licence for the package in
+ * the program of `target`. An entry with `targets` allows it only in the
+ * program of those Rust targets.
+ */
+export function allowedByName(allow, pkg, expression, target) {
+  return byName(allow, pkg, expression).some(
+    (each) => each.targets === undefined || (target !== undefined && each.targets.includes(target)),
+  );
+}
+
+/** The words of a problem for a licence that an entry allows by name only for other targets. */
+function otherTargetsText(allow, pkg, expression, target) {
+  const targets = byName(allow, pkg, expression).flatMap((each) => each.targets ?? []);
+  return targets.length === 0
+    ? ""
+    : ` (allowedFor allows it by name only for ${targets.join(", ")}, not for ${target ?? "this build"})`;
+}
+
+/**
+ * The line of the phone file with the SHA-256 of its inputs (#611): the lock
+ * files, package.json, the manifest of the phone crate, rust-toolchain.toml
+ * (the version of the Rust standard library), the data of scripts/notices/
+ * and the two scripts. The
+ * package check (scripts/check-phone-notices.mjs) compares it with the
+ * inputs of the tree, so an old file of the same target fails.
+ */
+export const INPUTS_LINE = "Inputs: sha256:";
+
+/** The inputs of the phone file, relative to `base`, with `/`, sorted. */
+export function phoneInputFiles(base = root) {
+  const files = ["mobile/src-tauri/Cargo.lock", "mobile/src-tauri/Cargo.toml", "package.json"];
+  files.push("pnpm-lock.yaml", "rust-toolchain.toml");
+  files.push("scripts/android-libraries.mjs", "scripts/third-party-notices.mjs");
+  const walk = (folder) => {
+    for (const name of readdirSync(join(base, folder), { withFileTypes: true })) {
+      const path = `${folder}/${name.name}`;
+      if (name.isDirectory()) walk(path);
+      else if (name.isFile()) files.push(path);
+    }
+  };
+  walk("scripts/notices");
+  return files.sort();
+}
+
+/** The SHA-256 of the inputs of the phone file (each path, its size and its bytes). */
+export function inputsHash(base = root) {
+  const hash = createHash("sha256");
+  for (const file of phoneInputFiles(base)) {
+    const bytes = readFileSync(join(base, file));
+    hash.update(`${file}\0${bytes.length}\0`);
+    hash.update(bytes);
+  }
+  return hash.digest("hex");
+}
+
+/** True for an Android target: its program holds the Android libraries (#611). */
+export function isAndroidTarget(target) {
+  return /-linux-android(eabi)?$/.test(target);
+}
+
+/**
+ * The entries of the Android libraries of the reviewed file
+ * scripts/notices/android-libraries.json for the program of `target`
+ * (#611). Each licence must be on the allow list, or be allowed by name
+ * (kind `maven`, name `group:name`). The texts: the standard texts
+ * (`standardTexts` of the entry, by default each licence of the expression;
+ * from scripts/notices/texts/ or `licenceTexts` of the file), then each file
+ * of `files` (a path under scripts/notices/: the NOTICE and licence files of
+ * the jar or aar). `readFile` reads such a path.
+ */
+export function androidEntries(
+  reviewed,
+  allow,
+  standardTexts,
+  target,
+  readFile = (path) => readFileSync(join(DATA, path), "utf8"),
+) {
+  const allowed = new Set(allow.allowed);
+  const waitFor = new Set((allow.waitForOwner ?? []).map((entry) => entry.expression));
+  const texts = { ...standardTexts, ...(reviewed.licenceTexts ?? {}) };
+  const problems = [];
+  const waiting = [];
+  const used = new Set();
+  const entries = reviewed.libraries.map((library) => {
+    const pkg = { kind: "maven", name: `${library.group}:${library.name}` };
+    const label = `Android library ${pkg.name} ${library.version}`;
+    const expression = normalizeExpression(library.licence);
+    if (expression === "") {
+      problems.push(`${label} has no licence`);
+    } else if (allowedByName(allow, pkg, expression, target)) {
+      used.add(`${pkg.kind} ${pkg.name}: ${expression}`);
+    } else if (waitFor.has(expression)) {
+      used.add(expression);
+      waiting.push(`${label}: ${expression}`);
+    } else if (allowed.has(expression)) {
+      used.add(expression);
+    } else {
+      problems.push(
+        `${label} has the licence "${expression}", which is not on the allow list scripts/notices/allow.json${otherTargetsText(allow, pkg, expression, target)}`,
+      );
+    }
+    const entryTexts = [];
+    for (const id of library.standardTexts ?? licenceIds(expression)) {
+      if (texts[id] === undefined) {
+        problems.push(
+          `${label}: no text of ${id} in scripts/notices/texts/ or in licenceTexts of scripts/notices/android-libraries.json`,
+        );
+      } else {
+        entryTexts.push(cleanText(texts[id]));
+      }
+    }
+    for (const path of library.files ?? []) {
+      let text;
+      try {
+        text = cleanText(readFile(path));
+      } catch (error) {
+        problems.push(`${label}: cannot read scripts/notices/${path}: ${error.message}`);
+        continue;
+      }
+      if (!entryTexts.includes(text)) entryTexts.push(text);
+    }
+    if (entryTexts.length === 0) problems.push(`${label} has no licence text`);
+    return {
+      kind: "maven",
+      name: pkg.name,
+      version: library.version,
+      expression,
+      texts: entryTexts,
+      note: library.note,
+    };
+  });
+  return { entries, problems, waiting, used };
+}
+
+/**
  * Finds the licence texts of each package and checks each one against the
- * allow list. The options: `skip` (the rules of scripts/notices/skip.json),
+ * allow list. The options: `target` (the Rust target of the program, for an
+ * entry of `allowedFor` with `targets`), `skip` (the rules of scripts/notices/skip.json),
  * `accept` (the entries of scripts/notices/accept.json), `cache` (a Map that
  * keeps the files of each folder between two calls) and `limits`. Returns
  * `{ entries, problems, waiting, used, notes, usedRules, usedAccepts }`:
@@ -640,15 +877,11 @@ function acceptedText(pkg, path, accept) {
  * of accept.json names it. The licence of that entry then counts too.
  */
 export function checkPackages(packages, allow, standardTexts, options = {}) {
-  const { skip = [], accept = [], cache = new Map(), limits = LIMITS } = options;
+  const { skip = [], accept = [], cache = new Map(), limits = LIMITS, target } = options;
   const allowed = new Set(allow.allowed);
   const waitFor = new Set((allow.waitForOwner ?? []).map((entry) => entry.expression));
-  // A licence that the owner allowed for one package by name: another
-  // package with the same licence is still not on the list.
-  const allowedFor = (pkg, expression) =>
-    (allow.allowedFor ?? []).some(
-      (each) => each.kind === pkg.kind && each.name === pkg.name && each.expression === expression,
-    );
+  const allowedFor = (pkg, expression) => allowedByName(allow, pkg, expression, target);
+  const otherTargets = (pkg, expression) => otherTargetsText(allow, pkg, expression, target);
   const problems = [];
   const waiting = [];
   const used = new Set();
@@ -670,7 +903,7 @@ export function checkPackages(packages, allow, standardTexts, options = {}) {
       waiting.push(`${label}: ${expression}`);
     } else if (!allowed.has(expression)) {
       problems.push(
-        `${label} has the licence "${expression}", which is not on the allow list scripts/notices/allow.json`,
+        `${label} has the licence "${expression}", which is not on the allow list scripts/notices/allow.json${otherTargets(pkg, expression)}`,
       );
     }
     let files = pkg.files;
@@ -694,6 +927,9 @@ export function checkPackages(packages, allow, standardTexts, options = {}) {
     // texts) have their review in the repository; the texts of a package are
     // checked here.
     const checked = pkg.files === undefined ? files : [];
+    // `standardTexts` of a reviewed entry: the standard texts that the file
+    // refers to, but that the package does not hold.
+    const extraTexts = [];
     for (const file of checked) {
       if (file.nested) entry.nestedFiles.push({ path: file.name, text: file.text });
       const accepted = acceptedText(pkg, file.name, accept);
@@ -705,6 +941,7 @@ export function checkPackages(packages, allow, standardTexts, options = {}) {
       let ids = [...found];
       if (accepted !== undefined) {
         usedAccepts.add(accepted);
+        extraTexts.push(...(accepted.standardTexts ?? []));
         const reviewed = licenceIds(normalizeExpression(accepted.licence));
         // The entry must name each licence that the script finds in the text.
         // A family ID (for example APSL) counts as named by a licence of the
@@ -754,7 +991,7 @@ export function checkPackages(packages, allow, standardTexts, options = {}) {
           waiting.push(`${label}: ${id} in ${file.name}`);
         } else if (!allowed.has(id)) {
           problems.push(
-            `${label} has the licence ${id} in ${file.name}; its package data does not name it, and the allow list scripts/notices/allow.json does not have it by itself`,
+            `${label} has the licence ${id} in ${file.name}; its package data does not name it, and the allow list scripts/notices/allow.json does not have it by itself${otherTargets(pkg, id)}`,
           );
         }
       }
@@ -762,6 +999,15 @@ export function checkPackages(packages, allow, standardTexts, options = {}) {
     const own = files.filter((each) => !each.nested);
     if (own.length > 0) {
       entry.texts = own.map((file) => file.text);
+      for (const id of new Set(extraTexts)) {
+        if (standardTexts[id] === undefined) {
+          problems.push(
+            `${label}: its entry of scripts/notices/accept.json names the standard text ${id}, which scripts/notices/texts/ does not have`,
+          );
+        } else if (!entry.texts.includes(standardTexts[id])) {
+          entry.texts.push(standardTexts[id]);
+        }
+      }
       return entry;
     }
     for (const id of licenceIds(expression)) {
@@ -812,6 +1058,8 @@ const SECTIONS = [
   { kind: "crate", title: "Rust crates in the program", what: "crate" },
   { kind: "toolchain", title: "The Rust standard library in the program", what: "toolchain" },
   { kind: "npm", title: "npm packages in the user interface", what: "npm" },
+  // Only in the file of an Android target (#611).
+  { kind: "maven", title: "Android libraries in the program", what: "library", optional: true },
   {
     kind: "vendored",
     title: "Code of other projects in the source or the build of the app",
@@ -827,13 +1075,13 @@ function registryPage(entry) {
 }
 
 /** The text of the file. */
-export function renderNotices({ product, version, target, entries }) {
+export function renderNotices({ product, version, target, entries, inputs }) {
   const ids = new Map();
   const users = [];
   const sections = SECTIONS.map((section) => ({
     ...section,
     entries: entries.filter((entry) => entry.kind === section.kind),
-  }));
+  })).filter((section) => !section.optional || section.entries.length > 0);
   for (const section of sections) {
     for (const entry of section.entries) {
       const user = `${section.what} ${entry.name} ${entry.version}`.trim();
@@ -861,14 +1109,17 @@ export function renderNotices({ product, version, target, entries }) {
   const out = [
     `${FIRST_LINE}${product} ${version} (Rust target ${target})`,
     "",
-    `${product} contains code of the projects below. Each project keeps its own`,
-    "licence. The first part gives the name, the version and the licence of each",
-    "project. The second part gives the licence texts and the notices of the",
-    "projects. A project with no licence file in its package names its authors,",
-    "and has the standard text of its licence. A licence file in a subfolder of a",
-    "package is under its path in the package.",
+    // Wrapped here: the product name of the phone app is longer.
+    wrap(
+      "",
+      `${product} contains code of the projects below. Each project keeps its own licence. The first part gives the name, the version and the licence of each project. The second part gives the licence texts and the notices of the projects. A project with no licence file in its package names its authors, and has the standard text of its licence. A licence file in a subfolder of a package is under its path in the package.`.split(
+        " ",
+      ),
+      "",
+    ).trimStart(),
     "",
   ];
+  if (inputs !== undefined) out.push(`${INPUTS_LINE}${inputs}`, "");
   for (const section of sections) {
     out.push(`${section.title}: ${section.entries.length}`);
   }
@@ -962,11 +1213,76 @@ export function rustcInfo(text) {
 }
 
 /**
- * The targets that one run checks: the target of the file first, then each
- * other release target. Each run checks each release target.
+ * The builds that the run for the file of `target` checks, as
+ * `{ app, target }`, the target of the file first. A desktop target also
+ * checks the other desktop release targets. A phone target checks only
+ * itself (#611): a licence of one app never stops the build of the other.
  */
 export function targetsToCheck(target) {
-  return [target, ...RELEASE_TARGETS.filter((other) => other !== target)];
+  if (isPhoneTarget(target)) return [{ app: "phone", target }];
+  return [
+    { app: "desktop", target },
+    ...RELEASE_TARGETS.filter((other) => other !== target).map((other) => ({
+      app: "desktop",
+      target: other,
+    })),
+  ];
+}
+
+/** The builds of `--check <desktop|phone|all>`: each release target of the app, or of both. */
+export function checkTargets(which) {
+  const apps = which === "all" ? Object.values(APPS) : [APPS[which]];
+  if (apps.some((app) => app === undefined)) {
+    throw new NoticesError(`--check takes desktop, phone or all, not "${which}"`);
+  }
+  return apps.flatMap((app) => app.targets.map((target) => ({ app: app.name, target })));
+}
+
+/** The apps whose release targets are each in `builds`. */
+export function coveredApps(builds) {
+  return Object.values(APPS)
+    .filter((app) =>
+      app.targets.every((target) =>
+        builds.some((each) => each.app === app.name && each.target === target),
+      ),
+    )
+    .map((app) => app.name);
+}
+
+/** The packages of the text of a Cargo.lock: a Set of `name` and of `name@version`. */
+export function lockPackages(text) {
+  const found = new Set();
+  for (const block of text.split(/^\[\[package\]\]$/m).slice(1)) {
+    const name = /^name = "([^"]+)"$/m.exec(block)?.[1];
+    const version = /^version = "([^"]+)"$/m.exec(block)?.[1];
+    if (name !== undefined) {
+      found.add(name);
+      if (version !== undefined) found.add(`${name}@${version}`);
+    }
+  }
+  return found;
+}
+
+/**
+ * The apps that an entry of the data files is for: an npm package and a
+ * licence expression are for both, a crate for each app whose lock file has
+ * it (`locks`: app name -> `lockPackages`). `key` is `name@version`, or the
+ * name for an entry of each version.
+ */
+export function entryApps(kind, key, locks) {
+  // The Android libraries are only in the phone app (#611).
+  if (kind === "maven") return ["phone"];
+  if (kind !== "crate") return Object.keys(APPS);
+  return Object.keys(APPS).filter((app) => locks[app]?.has(key));
+}
+
+/**
+ * True when the run warns about an unused entry for `apps`: the run checked
+ * each release target of each such app. An entry for no app (a crate of no
+ * lock file) gets the warning from each run that checked one whole app.
+ */
+export function warnsFor(apps, covered) {
+  return apps.length === 0 ? covered.length > 0 : apps.every((app) => covered.includes(app));
 }
 
 /**
@@ -1050,23 +1366,52 @@ export function main(argv, env = process.env) {
   try {
     const { values } = parseArgs({
       args: argv.filter((arg) => arg !== "--"),
-      options: { target: { type: "string" }, out: { type: "string" } },
+      options: { target: { type: "string" }, out: { type: "string" }, check: { type: "string" } },
       strict: true,
     });
+    if (values.check !== undefined && (values.target !== undefined || values.out !== undefined)) {
+      throw new NoticesError("--check writes no file: give no --target and no --out with it");
+    }
     const rustc = rustcInfo(run("rustc", ["-vV"]));
     const target = values.target ?? rustc.host;
-    const out = resolve(root, values.out ?? DEFAULT_OUT);
-    const manifest = join("src-tauri", "Cargo.toml");
-    const metadata = JSON.parse(
-      run(
-        "cargo",
-        ["metadata", "--format-version", "1", "--locked", "--manifest-path", manifest],
-        FETCH_HINT,
-      ),
+    const targets =
+      values.check === undefined ? targetsToCheck(target) : checkTargets(values.check);
+    const written = values.check === undefined ? APPS[targets[0].app] : undefined;
+    // The metadata of each app that the run checks: the phone crate has its
+    // own lock file.
+    const apps = {};
+    for (const each of Object.values(APPS).filter((app) =>
+      targets.some((build) => build.app === app.name),
+    )) {
+      const metadata = JSON.parse(
+        run(
+          "cargo",
+          ["metadata", "--format-version", "1", "--locked", "--manifest-path", each.manifest],
+          FETCH_HINT,
+        ),
+      );
+      const pkg = metadata.packages.find((p) => p.id === metadata.resolve?.root);
+      if (pkg === undefined) {
+        throw new NoticesError(`cargo metadata of ${each.manifest} names no root package`);
+      }
+      apps[each.name] = { ...each, metadata, pkg };
+    }
+    // The crates of the repository itself (the members of each workspace and
+    // the path crates in the repository, such as the shared crate of the
+    // phone app) are not listed.
+    const own = Object.values(apps).flatMap((each) =>
+      each.metadata.packages
+        .filter((p) => p.source == null && !relative(root, p.manifest_path).startsWith(".."))
+        .map((p) => p.id),
     );
-    const app = metadata.packages.find((p) => p.id === metadata.resolve?.root);
-    if (app === undefined) throw new NoticesError("cargo metadata names no root package");
-    const tauri = JSON.parse(readFileSync(join(root, "src-tauri", "tauri.conf.json"), "utf8"));
+    // The lock files say which app an entry of the data files is for.
+    const locks = Object.fromEntries(
+      Object.values(APPS).map((app) => [
+        app.name,
+        lockPackages(readFileSync(join(root, dirname(app.manifest), "Cargo.lock"), "utf8")),
+      ]),
+    );
+    const covered = coveredApps(targets);
     const allow = JSON.parse(readFileSync(join(DATA, "allow.json"), "utf8"));
     const vendored = JSON.parse(readFileSync(join(DATA, "vendored.json"), "utf8"));
     const skip = JSON.parse(readFileSync(join(DATA, "skip.json"), "utf8")).folders;
@@ -1079,55 +1424,79 @@ export function main(argv, env = process.env) {
       vendored: vendored.files,
     });
 
-    const targets = targetsToCheck(target);
-    const problems = new Set();
+    // Each problem with the targets that have it: a crate of one system names
+    // its system.
+    const problems = new Map();
     const waiting = new Set();
     const used = new Set();
     const notes = new Set();
     const usedRules = new Set();
     const usedAccepts = new Set();
     const cache = new Map();
-    let written;
-    for (const each of targets) {
+    let result0;
+    for (const [index, each] of targets.entries()) {
+      const app = apps[each.app];
       const tree = run(
         "cargo",
-        cargoTreeArgs(manifest, `${app.name}@${app.version}`, each),
+        cargoTreeArgs(app.manifest, `${app.pkg.name}@${app.pkg.version}`, each.target),
         FETCH_HINT,
       );
-      const crates = cratesOf(tree, metadata);
-      const result = checkPackages([...crates, ...shared], allow, standardTexts, {
-        skip,
-        accept,
-        cache,
-      });
-      for (const problem of result.problems) problems.add(problem);
+      const crates = cratesOf(tree, app.metadata, own);
+      const result = checkPackages(
+        [...crates, ...sharedFor(shared, each.target)],
+        allow,
+        standardTexts,
+        {
+          skip,
+          accept,
+          cache,
+          target: each.target,
+        },
+      );
+      // The Java and Kotlin libraries of the .apk (#611).
+      if (isAndroidTarget(each.target)) {
+        const android = androidEntries(readLibraries(), allow, standardTexts, each.target);
+        result.entries.push(...android.entries);
+        result.problems.push(...android.problems);
+        result.waiting.push(...android.waiting);
+        for (const key of android.used) result.used.add(key);
+      }
+      for (const problem of result.problems) {
+        problems.set(problem, [...(problems.get(problem) ?? []), each.target]);
+      }
       for (const line of result.waiting) waiting.add(line);
       for (const expression of result.used) used.add(expression);
       for (const line of result.notes) notes.add(line);
       for (const rule of result.usedRules) usedRules.add(rule);
       for (const entry of result.usedAccepts) usedAccepts.add(entry);
-      if (each === target) {
-        written = { entries: result.entries, crates: crates.length };
-      }
+      if (index === 0) result0 = result;
     }
     const warnings = [...notes];
     const listed = [...allow.allowed, ...(allow.waitForOwner ?? []).map((e) => e.expression)];
-    for (const expression of listed.filter((e) => !used.has(e))) {
+    const warns = (kind, key) => warnsFor(entryApps(kind, key, locks), covered);
+    for (const expression of listed.filter((e) => !used.has(e) && warns("licence", e))) {
       warnings.push(`no package has the listed licence "${expression}": remove it from allow.json`);
     }
     for (const each of allow.allowedFor ?? []) {
-      if (!used.has(`${each.kind} ${each.name}: ${each.expression}`)) {
+      if (
+        !used.has(`${each.kind} ${each.name}: ${each.expression}`) &&
+        warns(each.kind, each.name)
+      ) {
         warnings.push(
           `no ${each.kind} ${each.name} has the licence "${each.expression}": remove its allowedFor entry from allow.json`,
         );
       }
     }
-    for (const rule of skip.filter((r) => !usedRules.has(r))) {
+    for (const rule of skip.filter(
+      (r) => !usedRules.has(r) && warns(r.kind, `${r.name}@${r.version}`),
+    )) {
       warnings.push(
         `no package is ${rule.kind} ${rule.name} ${rule.version}: remove its rule from skip.json`,
       );
     }
-    for (const entry of accept.filter((e) => !usedAccepts.has(e))) {
+    for (const entry of accept.filter(
+      (e) => !usedAccepts.has(e) && warns(e.kind, `${e.name}@${e.version}`),
+    )) {
       warnings.push(
         `no package has the text ${entry.path} of ${entry.kind} ${entry.name} ${entry.version}: remove its entry from accept.json`,
       );
@@ -1136,15 +1505,23 @@ export function main(argv, env = process.env) {
       console.log(line);
     }
     if (problems.size > 0) {
-      for (const problem of problems) log(`FAIL: ${problem}`);
+      for (const [problem, where] of problems) log(`FAIL: ${problem} (${where.join(", ")})`);
       return 1;
     }
+    const checked = targets.map((each) => `${each.target} (${each.app})`).join(", ");
+    if (written === undefined) {
+      log(`checked ${checked}; wrote no file (--check)`);
+      return 0;
+    }
+    const tauri = JSON.parse(readFileSync(join(root, written.config), "utf8"));
+    const out = resolve(root, values.out ?? written.out);
 
     const text = renderNotices({
-      product: tauri.productName,
-      version: app.version,
+      product: `${tauri.productName}${written.suffix}`,
+      version: apps[written.name].pkg.version,
       target,
-      entries: written.entries,
+      entries: result0.entries,
+      inputs: written.name === "phone" ? inputsHash() : undefined,
     });
     const tooLarge = sizeProblem(text);
     if (tooLarge !== undefined) throw new NoticesError(tooLarge);
@@ -1154,9 +1531,11 @@ export function main(argv, env = process.env) {
     mkdirSync(dirname(out), { recursive: true });
     writeFileSync(out, text);
     const counts = SECTIONS.map(
-      (s) => `${written.entries.filter((e) => e.kind === s.kind).length} ${s.what}`,
+      (s) => `${result0.entries.filter((e) => e.kind === s.kind).length} ${s.what}`,
     );
-    log(`wrote ${NOTICES_FILE} for ${target}: ${counts.join(", ")}; checked ${targets.join(", ")}`);
+    log(
+      `wrote ${NOTICES_FILE} of the ${written.name} app for ${target}: ${counts.join(", ")}; checked ${checked}`,
+    );
     return 0;
   } catch (error) {
     if (error instanceof NoticesError || error?.code?.startsWith?.("ERR_PARSE_ARGS")) {

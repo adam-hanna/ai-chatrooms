@@ -36,6 +36,8 @@ use iroh::endpoint::{
     Builder, Connection, Incoming, IncomingAddr, QuicTransportConfig, VarInt, presets,
 };
 use iroh::{Endpoint, PublicKey, RelayMap, RelayMode, RelayUrl, SecretKey};
+use std::future::Future;
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 
 /// A slot of a stranger ends at the key check, or after this time when the
@@ -138,7 +140,7 @@ impl Verdict {
             Self::Ignore => "ignore",
             Self::Retry => "retry",
             Self::Accept(slot) => match slot.kind {
-                SlotKind::Stranger => "accept-stranger",
+                SlotKind::Stranger { .. } => "accept-stranger",
                 SlotKind::Key(_) => "accept-key",
                 SlotKind::Ended => "accept-ended",
             },
@@ -153,11 +155,16 @@ impl Verdict {
 struct GateState {
     tries: VecDeque<Instant>,
     stranger_slots: usize,
-    key_slots: HashMap<[u8; 32], usize>,
+    /// The slots of each key in the list: at most [`KEY_SLOTS`] holders.
+    key_slots: HashMap<[u8; 32], Vec<Holder>>,
+    /// The ID of the next slot.
+    next_slot: u64,
     sources: HashMap<IpAddr, VecDeque<Instant>>,
     ignored: u64,
     retried: u64,
     accepted: u64,
+    /// The handshakes that run in the loop now.
+    handshakes: usize,
 }
 
 impl GateState {
@@ -178,20 +185,70 @@ impl GateState {
         self.tries.len() < STRANGER_TRIES && self.stranger_slots < STRANGER_SLOTS
     }
 
-    fn take_key(&mut self, key: &PublicKey) -> bool {
-        let count = self.key_slots.entry(*key.as_bytes()).or_default();
-        if *count >= KEY_SLOTS {
+    fn new_slot(&mut self) -> u64 {
+        self.next_slot = self.next_slot.wrapping_add(1);
+        self.next_slot
+    }
+
+    /// Takes a slot of `key` for the holder `id`; `false` when the key has
+    /// [`KEY_SLOTS`] already.
+    fn take_key(&mut self, key: &[u8; 32], id: u64, taken: &Arc<Taken>) -> bool {
+        let holders = self.key_slots.entry(*key).or_default();
+        if holders.len() >= KEY_SLOTS {
             return false;
         }
-        *count += 1;
+        holders.push(Holder {
+            id,
+            taken: Arc::clone(taken),
+        });
         true
     }
 
-    fn release_key(&mut self, key: &[u8; 32]) {
-        if let Some(count) = self.key_slots.get_mut(key) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
+    /// The slot `id` of `key` ends. A slot that a newer connection took over
+    /// is not there any more: then nothing changes.
+    fn release_key(&mut self, key: &[u8; 32], id: u64) {
+        if let Some(holders) = self.key_slots.get_mut(key) {
+            holders.retain(|holder| holder.id != id);
+            if holders.is_empty() {
                 self.key_slots.remove(key);
+            }
+        }
+    }
+
+    fn holds(&self, key: &[u8; 32], id: u64) -> bool {
+        self.key_slots
+            .get(key)
+            .is_some_and(|holders| holders.iter().any(|holder| holder.id == id))
+    }
+
+    /// Each slot of `key` goes, for the take-over of issue #638. The caller
+    /// ends the holders after it let go of the lock.
+    fn take_over(&mut self, key: &[u8; 32]) -> Vec<Arc<Taken>> {
+        self.key_slots
+            .remove(key)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|holder| holder.taken)
+            .collect()
+    }
+
+    /// Gives back one try of a stranger at `at`, and one try of `source` at
+    /// `at` (section 8.5): only for a connection whose key check proved a
+    /// key in the list. An entry that the window forgot is not there; then
+    /// nothing changes.
+    fn give_back(&mut self, at: Instant, source: Option<IpAddr>) {
+        if let Some(index) = self.tries.iter().position(|seen| *seen == at) {
+            self.tries.remove(index);
+        }
+        let Some(ip) = source else {
+            return;
+        };
+        if let Some(tries) = self.sources.get_mut(&ip) {
+            if let Some(index) = tries.iter().position(|seen| *seen == at) {
+                tries.remove(index);
+            }
+            if tries.is_empty() {
+                self.sources.remove(&ip);
             }
         }
     }
@@ -236,6 +293,29 @@ pub struct GateCounts {
     pub retried: u64,
     /// Each `Incoming` on which the loop called `accept()`.
     pub accepted: u64,
+    /// The handshakes that run in the loop now: from `accept()` to the end
+    /// of the handshake, its time limit, or a take-over of its slot.
+    pub handshakes: usize,
+}
+
+/// One handshake that runs in the loop, for [`GateCounts::handshakes`]. The
+/// count goes down when it drops.
+struct Handshaking(Gate);
+
+impl Handshaking {
+    fn start(gate: &Gate) -> Self {
+        let mut state = gate.lock();
+        state.handshakes = state.handshakes.saturating_add(1);
+        drop(state);
+        Self(gate.clone())
+    }
+}
+
+impl Drop for Handshaking {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        state.handshakes = state.handshakes.saturating_sub(1);
+    }
 }
 
 /// What the loop did with an `Incoming`, for [`GateCounts`].
@@ -269,8 +349,15 @@ impl Gate {
         state.forget_old(now);
         match seen {
             Seen::Relay(key) if listed(key) => {
-                if state.take_key(key) {
-                    Verdict::Accept(self.slot(SlotKind::Key(*key.as_bytes())))
+                let id = state.new_slot();
+                let taken = Arc::new(Taken::default());
+                if state.take_key(key.as_bytes(), id, &taken) {
+                    Verdict::Accept(Slot {
+                        gate: self.clone(),
+                        kind: SlotKind::Key(*key.as_bytes()),
+                        id,
+                        taken,
+                    })
                 } else {
                     Verdict::Ignore
                 }
@@ -279,7 +366,14 @@ impl Gate {
                 if state.stranger_room() {
                     state.tries.push_back(now);
                     state.stranger_slots += 1;
-                    Verdict::Accept(self.slot(SlotKind::Stranger))
+                    let id = state.new_slot();
+                    Verdict::Accept(self.slot(
+                        SlotKind::Stranger {
+                            at: now,
+                            source: None,
+                        },
+                        id,
+                    ))
                 } else {
                     Verdict::Ignore
                 }
@@ -294,7 +388,14 @@ impl Gate {
                 if state.stranger_room() && state.count_source(addr.ip(), now) {
                     state.tries.push_back(now);
                     state.stranger_slots += 1;
-                    Verdict::Accept(self.slot(SlotKind::Stranger))
+                    let id = state.new_slot();
+                    Verdict::Accept(self.slot(
+                        SlotKind::Stranger {
+                            at: now,
+                            source: Some(addr.ip()),
+                        },
+                        id,
+                    ))
                 } else {
                     Verdict::Ignore
                 }
@@ -315,10 +416,12 @@ impl Gate {
         *count = count.saturating_add(1);
     }
 
-    fn slot(&self, kind: SlotKind) -> Slot {
+    fn slot(&self, kind: SlotKind, id: u64) -> Slot {
         Slot {
             gate: self.clone(),
             kind,
+            id,
+            taken: Arc::new(Taken::default()),
         }
     }
 
@@ -329,7 +432,7 @@ impl Gate {
         let mut key_slots: Vec<(String, usize)> = state
             .key_slots
             .iter()
-            .map(|(key, count)| (aichatrooms_remote::pairing::short_key(key), *count))
+            .map(|(key, holders)| (aichatrooms_remote::pairing::short_key(key), holders.len()))
             .collect();
         key_slots.sort();
         GateCounts {
@@ -340,15 +443,76 @@ impl Gate {
             ignored: state.ignored,
             retried: state.retried,
             accepted: state.accepted,
+            handshakes: state.handshakes,
         }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotKind {
-    Stranger,
+    /// A slot of a stranger: the time of its try, and its source address
+    /// for a connection with no relay.
+    Stranger {
+        at: Instant,
+        source: Option<IpAddr>,
+    },
     Key([u8; 32]),
     Ended,
+}
+
+/// What a take-over does to the connection that holds a slot (issue #638):
+/// in the app, a close with `Replaced`.
+pub type OnTakeOver = Box<dyn FnOnce() + Send>;
+
+/// The end of one slot by a take-over: the flag that the handshake task
+/// watches, and what ends the connection after its key check.
+struct Taken {
+    flag: watch::Sender<bool>,
+    end: Mutex<Option<OnTakeOver>>,
+}
+
+impl Default for Taken {
+    fn default() -> Self {
+        Self {
+            flag: watch::channel(false).0,
+            end: Mutex::new(None),
+        }
+    }
+}
+
+impl std::fmt::Debug for Taken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Taken")
+            .field("flag", &*self.flag.borrow())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Taken {
+    fn set_end(&self, end: OnTakeOver) {
+        *self.end.lock().unwrap_or_else(PoisonError::into_inner) = Some(end);
+    }
+
+    /// Ends the holder: the flag for a handshake, the close for a
+    /// connection. Call it with no lock of the gate.
+    fn end_now(&self) {
+        self.flag.send_replace(true);
+        let end = self
+            .end
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(end) = end {
+            end();
+        }
+    }
+}
+
+/// One holder of a slot of a key.
+#[derive(Debug)]
+struct Holder {
+    id: u64,
+    taken: Arc<Taken>,
 }
 
 /// One slot of the gate. It ends when it drops.
@@ -356,32 +520,92 @@ enum SlotKind {
 pub struct Slot {
     gate: Gate,
     kind: SlotKind,
+    id: u64,
+    taken: Arc<Taken>,
 }
 
 impl Slot {
     /// The key check proved `key`, a key in the list: the connection moves
-    /// to a slot of that key (section 8.5). `None` when that key has
-    /// [`KEY_SLOTS`] already; the slot of the stranger ends in each case.
-    pub fn into_key(mut self, key: &PublicKey) -> Option<Slot> {
-        if self.kind == SlotKind::Key(*key.as_bytes()) {
+    /// to a slot of that key (section 8.5). The slot of the stranger ends.
+    ///
+    /// A slot of a stranger also gives back its try of a stranger and its
+    /// try of the source address: the connection is a paired phone, not a
+    /// stranger. Call this only after the handshake proved `key` and the
+    /// list holds it. A connection that never gets here (a failed or
+    /// stalled handshake, a key that is not in the list, a pairing session)
+    /// keeps its tries.
+    ///
+    /// **The take-over (issue #638).** When `key` has [`KEY_SLOTS`] already,
+    /// this connection takes over each slot of `key`: each holder ends (a
+    /// handshake drops, a connection gets its `on_take_over`), and this
+    /// connection takes a slot. Only the key that the handshake proved
+    /// counts, never the key that a relay put on the packets. `on_take_over`
+    /// is what a later take-over does to this connection.
+    ///
+    /// `None` only when a newer connection of `key` took over this slot
+    /// before this key check: this connection then takes no slot, and the
+    /// caller closes it as replaced.
+    pub fn into_key(mut self, key: &PublicKey, on_take_over: OnTakeOver) -> Option<Slot> {
+        let bytes = *key.as_bytes();
+        let mut state = self.gate.lock();
+        if self.kind == SlotKind::Key(bytes) {
+            if !state.holds(&bytes, self.id) {
+                self.kind = SlotKind::Ended;
+                return None;
+            }
+            self.taken.set_end(on_take_over);
+            drop(state);
             return Some(self);
         }
-        let mut state = self.gate.lock();
-        Self::release(&mut state, self.kind);
+        if let SlotKind::Stranger { at, source } = self.kind {
+            state.give_back(at, source);
+        }
+        Self::release(&mut state, self.kind, self.id);
         self.kind = SlotKind::Ended;
-        if state.take_key(key) {
-            self.kind = SlotKind::Key(*key.as_bytes());
-            drop(state);
-            Some(self)
-        } else {
-            None
+        let mut ended = Vec::new();
+        if !state.take_key(&bytes, self.id, &self.taken) {
+            ended = state.take_over(&bytes);
+            if !state.take_key(&bytes, self.id, &self.taken) {
+                // Not reached: the take-over emptied the slots of the key.
+                drop(state);
+                for holder in ended {
+                    holder.end_now();
+                }
+                return None;
+            }
+        }
+        self.kind = SlotKind::Key(bytes);
+        self.taken.set_end(on_take_over);
+        drop(state);
+        for holder in ended {
+            holder.end_now();
+        }
+        Some(self)
+    }
+
+    /// A future that ends when a newer connection of the same key took over
+    /// this slot (issue #638). It never ends for a slot of a stranger.
+    pub fn taken_over(&self) -> impl Future<Output = ()> + Send + 'static {
+        let mut flag = self.taken.flag.subscribe();
+        async move {
+            if flag.wait_for(|taken| *taken).await.is_err() {
+                // The slot dropped: nothing to end.
+                std::future::pending::<()>().await;
+            }
         }
     }
 
-    fn release(state: &mut GateState, kind: SlotKind) {
+    /// A newer connection of the same key took over this slot.
+    pub fn is_taken_over(&self) -> bool {
+        *self.taken.flag.borrow()
+    }
+
+    fn release(state: &mut GateState, kind: SlotKind, id: u64) {
         match kind {
-            SlotKind::Stranger => state.stranger_slots = state.stranger_slots.saturating_sub(1),
-            SlotKind::Key(key) => state.release_key(&key),
+            SlotKind::Stranger { .. } => {
+                state.stranger_slots = state.stranger_slots.saturating_sub(1)
+            }
+            SlotKind::Key(key) => state.release_key(&key, id),
             SlotKind::Ended => {}
         }
     }
@@ -390,7 +614,7 @@ impl Slot {
 impl Drop for Slot {
     fn drop(&mut self) {
         let mut state = self.gate.lock();
-        Self::release(&mut state, self.kind);
+        Self::release(&mut state, self.kind, self.id);
         self.kind = SlotKind::Ended;
     }
 }
@@ -566,10 +790,19 @@ pub async fn accept_loop(
                         Ok(accepting) => {
                             gate.note(Action::Accepted);
                             let handler = Arc::clone(&handler);
+                            let taken_over = slot.taken_over();
+                            let running = Handshaking::start(&gate);
                             tasks.spawn(async move {
                                 // The slot drops with a handshake that fails or
-                                // does not complete in time.
-                                if let Ok(Ok(connection)) = tokio::time::timeout(limit, accepting).await {
+                                // does not complete in time, and the handshake
+                                // drops when a newer connection of its key took
+                                // its slot over (issue #638).
+                                let handshake = tokio::select! {
+                                    handshake = tokio::time::timeout(limit, accepting) => Some(handshake),
+                                    () = taken_over => None,
+                                };
+                                drop(running);
+                                if let Some(Ok(Ok(connection))) = handshake {
                                     handler.connected(connection, slot).await;
                                 }
                             });
@@ -769,23 +1002,38 @@ mod tests {
         let Verdict::Accept(slot) = gate.decide(&ip(1, true), &none, None, now) else {
             panic!("accepted");
         };
-        let slot = slot.into_key(&phone).unwrap();
+        let slot = slot.into_key(&phone, noop()).unwrap();
         let counts = gate.counts(now);
         assert_eq!(counts.stranger_slots, 0);
         assert_eq!(
             counts.key_slots,
             vec![(aichatrooms_remote::pairing::short_key(phone.as_bytes()), 1)]
         );
-        // A third slot of the same key is refused, and the stranger slot ends.
+        // A third connection of the same key takes over the two slots
+        // (issue #638), and the stranger slot ends.
         let listed = move |k: &PublicKey| *k == phone;
-        let _second = gate.decide(&Seen::Relay(phone), &listed, None, now);
+        let second = gate.decide(&Seen::Relay(phone), &listed, None, now);
+        let Verdict::Accept(second) = second else {
+            panic!("accepted");
+        };
         let Verdict::Accept(third) = gate.decide(&ip(2, true), &none, None, now) else {
             panic!("accepted");
         };
-        assert!(third.into_key(&phone).is_none());
-        assert_eq!(gate.counts(now).stranger_slots, 0);
+        let third = third.into_key(&phone, noop()).unwrap();
+        assert!(slot.is_taken_over() && second.is_taken_over());
+        assert!(!third.is_taken_over());
+        let counts = gate.counts(now);
+        assert_eq!(counts.stranger_slots, 0);
+        assert_eq!(
+            counts.key_slots,
+            vec![(aichatrooms_remote::pairing::short_key(phone.as_bytes()), 1)]
+        );
+        // The slots that were taken over free nothing when they end.
         drop(slot);
+        drop(second);
         assert_eq!(gate.counts(now).key_slots.len(), 1);
+        drop(third);
+        assert!(gate.counts(now).key_slots.is_empty());
     }
 
     #[test]
@@ -798,7 +1046,7 @@ mod tests {
         let Verdict::Accept(slot) = gate.decide(&Seen::Relay(p), &listed, None, now) else {
             panic!("accepted");
         };
-        let slot = slot.into_key(&q).unwrap();
+        let slot = slot.into_key(&q, noop()).unwrap();
         let counts = gate.counts(now);
         assert_eq!(
             counts.key_slots,
@@ -806,6 +1054,225 @@ mod tests {
         );
         drop(slot);
         assert!(gate.counts(now).key_slots.is_empty());
+    }
+
+    /// Accepts one connection with no relay from `seen` at `at`.
+    fn accept(gate: &Gate, seen: &Seen, at: Instant) -> Slot {
+        let none = |_: &PublicKey| false;
+        match gate.decide(seen, &none, None, at) {
+            Verdict::Accept(slot) => slot,
+            other => panic!("not accepted: {}", other.name()),
+        }
+    }
+
+    #[test]
+    fn a_paired_phone_with_no_relay_gets_its_tries_back_at_the_key_check() {
+        // Issue #628: 7 connections in a minute from one address, each one
+        // proves a key in the list.
+        let gate = Gate::new();
+        let start = Instant::now();
+        let phone = key(1);
+        for n in 0..7u64 {
+            let at = start + Duration::from_secs(n);
+            let slot = accept(&gate, &ip(1, true), at);
+            assert_eq!(gate.counts(at).stranger_tries, 1);
+            let slot = slot.into_key(&phone, noop()).unwrap();
+            let counts = gate.counts(at);
+            assert_eq!((counts.stranger_tries, counts.sources), (0, 0), "{n}");
+            drop(slot);
+        }
+        // A third connection of the key takes over, and its tries come back
+        // too.
+        let listed = move |k: &PublicKey| *k == phone;
+        let _first = gate.decide(&Seen::Relay(phone), &listed, None, start);
+        let _second = gate.decide(&Seen::Relay(phone), &listed, None, start);
+        let third = accept(&gate, &ip(1, true), start);
+        assert!(third.into_key(&phone, noop()).is_some());
+        assert_eq!(gate.counts(start).stranger_tries, 0);
+    }
+
+    #[test]
+    fn a_stranger_keeps_its_tries_also_next_to_a_paired_phone_at_its_address() {
+        let gate = Gate::new();
+        let now = Instant::now();
+        let phone = key(1);
+        for n in 0..SOURCE_TRIES {
+            // The handshake of the stranger fails, or proves a key that is
+            // not in the list: the slot drops with no key check.
+            drop(accept(&gate, &ip(1, true), now));
+            if n + 1 < SOURCE_TRIES {
+                // A paired phone from the same address between them.
+                drop(accept(&gate, &ip(1, true), now).into_key(&phone, noop()));
+            }
+        }
+        let none = |_: &PublicKey| false;
+        assert_eq!(gate.decide(&ip(1, true), &none, None, now).name(), "ignore");
+        assert_eq!(gate.counts(now).stranger_tries, SOURCE_TRIES);
+        // The give-back takes only the try of its own connection.
+        let later = now + Duration::from_secs(1);
+        let slot = accept(&gate, &ip(2, true), later);
+        drop(slot.into_key(&phone, noop()));
+        assert_eq!(gate.counts(later).stranger_tries, SOURCE_TRIES);
+        // A paired phone that is behind an address whose tries are used up
+        // is also ignored: the loop cannot see its key before the handshake.
+        assert_eq!(
+            gate.decide(&ip(1, true), &none, None, later).name(),
+            "ignore"
+        );
+    }
+
+    #[test]
+    fn a_try_that_the_window_forgot_is_not_given_back_twice() {
+        let gate = Gate::new();
+        let start = Instant::now();
+        let slot = accept(&gate, &ip(1, true), start);
+        let later = start + COUNT_WINDOW;
+        let _other = accept(&gate, &ip(1, true), later);
+        assert_eq!(gate.counts(later).stranger_tries, 1);
+        drop(slot.into_key(&key(1), noop()));
+        assert_eq!(gate.counts(later).stranger_tries, 1, "the later try stays");
+    }
+
+    /// An `on_take_over` that does nothing.
+    fn noop() -> OnTakeOver {
+        Box::new(|| {})
+    }
+
+    /// An `on_take_over` that counts its calls in `count`.
+    fn counted(count: &Arc<std::sync::atomic::AtomicUsize>) -> OnTakeOver {
+        let count = Arc::clone(count);
+        Box::new(move || {
+            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        })
+    }
+
+    fn key_slots(gate: &Gate, now: Instant, key: &PublicKey) -> usize {
+        let short = aichatrooms_remote::pairing::short_key(key.as_bytes());
+        gate.counts(now)
+            .key_slots
+            .into_iter()
+            .find(|(k, _)| *k == short)
+            .map_or(0, |(_, n)| n)
+    }
+
+    #[test]
+    fn a_proved_key_with_no_free_slot_takes_over_its_session_and_its_handshake() {
+        // Issue #638: the old session (a connection after its key check) and
+        // a handshake through the relay that did not end hold both slots.
+        let gate = Gate::new();
+        let now = Instant::now();
+        let phone = key(1);
+        let listed = move |k: &PublicKey| *k == phone;
+        let closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let session = accept(&gate, &ip(1, true), now)
+            .into_key(&phone, counted(&closes))
+            .unwrap();
+        let Verdict::Accept(handshake) = gate.decide(&Seen::Relay(phone), &listed, None, now)
+        else {
+            panic!("accepted");
+        };
+        assert_eq!(key_slots(&gate, now, &phone), 2);
+        let new = accept(&gate, &ip(1, true), now)
+            .into_key(&phone, noop())
+            .expect("the new connection takes over");
+        // The session got its close, the handshake its flag; the key holds
+        // one slot: the take-over adds none.
+        assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(session.is_taken_over() && handshake.is_taken_over());
+        assert_eq!(key_slots(&gate, now, &phone), 1);
+        // The handshake completes later: its key check gives no slot, and
+        // it does not take the slot of the new connection over.
+        assert!(handshake.into_key(&phone, noop()).is_none());
+        assert!(!new.is_taken_over());
+        assert_eq!(key_slots(&gate, now, &phone), 1);
+        drop(session);
+        assert_eq!(key_slots(&gate, now, &phone), 1);
+        // The take-over gave no try to anybody: the only tries that came
+        // back are the ones of the two connections that proved the key.
+        assert_eq!(gate.counts(now).stranger_tries, 0);
+        drop(new);
+        assert_eq!(key_slots(&gate, now, &phone), 0);
+    }
+
+    #[test]
+    fn with_a_free_slot_nothing_is_taken_over() {
+        let gate = Gate::new();
+        let now = Instant::now();
+        let phone = key(1);
+        let closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let old = accept(&gate, &ip(1, true), now)
+            .into_key(&phone, counted(&closes))
+            .unwrap();
+        let new = accept(&gate, &ip(1, true), now)
+            .into_key(&phone, noop())
+            .unwrap();
+        // The replace of section 10 after the Hello does the rest.
+        assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(!old.is_taken_over() && !new.is_taken_over());
+        assert_eq!(key_slots(&gate, now, &phone), 2);
+    }
+
+    #[test]
+    fn the_take_over_goes_only_by_the_proved_key() {
+        // A relay that lies puts the key P on the packets of a device that
+        // proves Q, and P has both slots. The take-over ends the slots of Q,
+        // the proved key, never those of P.
+        let gate = Gate::new();
+        let now = Instant::now();
+        let p = key(1);
+        let q = key(2);
+        let listed = move |k: &PublicKey| *k == p || *k == q;
+        let closes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let p_session = accept(&gate, &ip(1, true), now)
+            .into_key(&p, counted(&closes))
+            .unwrap();
+        let Verdict::Accept(liar) = gate.decide(&Seen::Relay(p), &listed, None, now) else {
+            panic!("accepted");
+        };
+        assert_eq!(key_slots(&gate, now, &p), 2);
+        // A third relay connection with P is ignored before any key check:
+        // the take-over adds no slot before the proof.
+        assert_eq!(
+            gate.decide(&Seen::Relay(p), &listed, None, now).name(),
+            "ignore"
+        );
+        let q_slot = liar.into_key(&q, noop()).unwrap();
+        assert!(!p_session.is_taken_over());
+        assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(key_slots(&gate, now, &p), 1);
+        assert_eq!(key_slots(&gate, now, &q), 1);
+        drop(q_slot);
+    }
+
+    #[tokio::test]
+    async fn the_flag_of_a_taken_over_handshake_ends_its_wait() {
+        let gate = Gate::new();
+        let now = Instant::now();
+        let phone = key(1);
+        let listed = move |k: &PublicKey| *k == phone;
+        let Verdict::Accept(first) = gate.decide(&Seen::Relay(phone), &listed, None, now) else {
+            panic!("accepted");
+        };
+        let Verdict::Accept(second) = gate.decide(&Seen::Relay(phone), &listed, None, now) else {
+            panic!("accepted");
+        };
+        let waits = [first.taken_over(), second.taken_over()];
+        let stranger = accept(&gate, &ip(1, true), now);
+        let never = stranger.taken_over();
+        let _new = stranger.into_key(&phone, noop()).unwrap();
+        for wait in waits {
+            tokio::time::timeout(Duration::from_secs(5), wait)
+                .await
+                .expect("the take-over ends the wait of the handshake");
+        }
+        // The new connection was a stranger at the take-over: its own wait
+        // stays.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), never)
+                .await
+                .is_err()
+        );
+        drop((first, second));
     }
 
     #[test]

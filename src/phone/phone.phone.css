@@ -4,10 +4,30 @@
  * (phoneCss.test.ts). The layout of each screen comes with issues 3.2 and 3.3.
  */
 
+/*
+ * The safe areas, in one place (review of PR #635, P2-3; insets.ts). iOS and
+ * a browser: the CSS keeps the page clear of the system bars and the notch.
+ * Android: the native side pads the parent of the webview (mobile/plugins/
+ * insets), so the CSS adds nothing, also when the System WebView fills env().
+ */
+[data-form="phone"] {
+  --phone-inset-top: env(safe-area-inset-top);
+  --phone-inset-right: env(safe-area-inset-right);
+  --phone-inset-bottom: env(safe-area-inset-bottom);
+  --phone-inset-left: env(safe-area-inset-left);
+}
+
+[data-form="phone"][data-insets="native"] {
+  --phone-inset-top: 0px;
+  --phone-inset-right: 0px;
+  --phone-inset-bottom: 0px;
+  --phone-inset-left: 0px;
+}
+
 /* The page respects the safe areas, and never scrolls to the side. */
 [data-form="phone"] body {
-  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
-    env(safe-area-inset-left);
+  padding: var(--phone-inset-top) var(--phone-inset-right) var(--phone-inset-bottom)
+    var(--phone-inset-left);
   overflow-x: hidden;
 }
 

@@ -12,9 +12,13 @@ publish = false
 # Not a member of the workspace of `src-tauri/Cargo.toml` (docs/design-phone.md,
 # section 4.1): this crate has its own lock file and its own build folder
 # (`mobile/src-tauri/target`), so the desktop build and `pnpm check` do not
-# get slower. The empty table makes Cargo stop here and not look for a
-# workspace above this folder.
+# get slower. The table makes Cargo stop here and not look for a workspace
+# above this folder. Its other members are the local plugins of Android: the
+# insets (docs/design-phone.md, section 14.1) and the camera scan (section
+# 8.1, #647). They share this lock file and this build folder, and the
+# scripts phone:* lint, test and format them.
 [workspace]
+members = ["../plugins/insets", "../plugins/scan"]
 
 [lib]
 # Tauri loads a mobile app as a library: a `cdylib` on Android and a
@@ -82,34 +86,52 @@ keyring-core = "1.1.1"
 # `vibe-code` (section 9.4; not verified, section 24).
 [target.'cfg(target_os = "android")'.dependencies]
 android-native-keyring-store = "2.0.0"
-# The camera, for the pairing code (section 8.1). Android only: on iOS the
-# plugin loads only with `unsafe` code, so iOS pairs by the typed code in
-# v0.2.0 (section 24).
-tauri-plugin-barcode-scanner = "~2.5.3"
 # The flag `FLAG_SECURE` of the window and `KeyguardManager.isDeviceSecure()`,
 # through the JNI handle of Tauri (sections 12 and 16.1, `src/screen.rs`): the
 # version that `wry` uses.
 jni = "0.21.1"
+# The insets of the window: the system bars, the display cutout and the
+# keyboard (docs/design-phone.md, section 14.1). A local plugin with a Kotlin
+# listener and no command.
+tauri-plugin-aichatrooms-insets = { path = "../plugins/insets" }
+# The camera, for the pairing code (section 8.1): CameraX and the open-source
+# decoder ZXing core, with no Google Play services and no ML Kit (#647, owner
+# decision of 31 December 2026). A local plugin with no Rust command.
+tauri-plugin-aichatrooms-scan = { path = "../plugins/scan" }
 
 # iOS: the data protection Keychain, with "this device only" (section 20.1).
 [target.'cfg(target_os = "ios")'.dependencies]
 apple-native-keyring-store = { version = "1.0.3", features = ["protected"] }
+# The camera, for the pairing code (section 8.1). Its Swift class uses the
+# camera code of iOS (AVFoundation) and loads through the macro in
+# `src/ios_binding.rs` (owner decision of 30 December 2026, #613). Only iOS:
+# its Android library decodes with ML Kit (#647).
+tauri-plugin-barcode-scanner = "~2.5.3"
 
 [dev-dependencies]
 # The key store in memory and the clock of the tests of the shared crate.
 aichatrooms-remote = { path = "../../src-tauri/remote", features = ["test-support"] }
 tempfile = "3.27.0"
+# The guard `tests/one_binding.rs` reads the manifest (the same version as the
+# lock file has for the build crates of Tauri).
+toml = "1.2.3"
 tokio = { version = "1.54.1", default-features = false, features = [
   "io-util",
   "macros",
   "rt",
   "rt-multi-thread",
   "sync",
+  "test-util",
   "time",
 ] }
 
 [lints.rust]
-# The phone app gives no `unsafe` (docs/design-phone.md, section 19.4).
+# The phone app gives no unchecked code of its own (docs/design-phone.md,
+# section 19.4). The lint does not report code from a macro of another
+# crate, and two macros of Tauri make such code in two named places: the
+# entry point on `run` in `src/app.rs` (each Tauri phone app needs it) and
+# the iOS plugin binding in `src/ios_binding.rs` (owner decision of
+# 30 December 2026, #613). `tests/one_binding.rs` keeps them there.
 unsafe_code = "forbid"
 
 [lints.clippy]
@@ -127,3 +149,26 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# The Swift packages of Tauri and of the three plugins with iOS code (the
+# barcode plugin only on iOS). swift-rs
+# builds a Swift package with `swift build -c debug` only when Cargo gives the
+# build script of its crate DEBUG=true, and `package."*"` above gives
+# DEBUG=false. In the Swift release configuration the `Logger` of Tauri drops
+# each line. On iOS Tauri sends the standard output of the Rust to that
+# `Logger` (the system log, subsystem dev.aichatrooms.phone, category app), so
+# the log of a debug build reached nothing, and mobile.yml reads it (PR #612).
+# Each plugin package has its own copy of the Tauri package, so the plugins
+# need it too. A release build does not use these lines: its Swift code stays
+# in the release configuration, with no log.
+[profile.dev.package.tauri]
+debug = "line-tables-only"
+
+[profile.dev.package.tauri-plugin-notification]
+debug = "line-tables-only"
+
+[profile.dev.package.tauri-plugin-biometric]
+debug = "line-tables-only"
+
+[profile.dev.package.tauri-plugin-barcode-scanner]
+debug = "line-tables-only"

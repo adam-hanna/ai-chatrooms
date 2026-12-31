@@ -7,13 +7,18 @@
 //! screen recording of it. Tauri 2.13 has no way to set it on a phone
 //! (`set_content_protected` works only on macOS and Windows), so this file
 //! calls the method of the window through JNI on the thread of the webview,
-//! with the safe API of the crate `jni` that Tauri itself uses. No `unsafe`.
+//! with the safe API of the crate `jni` that Tauri itself uses. No unchecked code.
 //!
 //! [`device_secure`] reads `KeyguardManager.isDeviceSecure()` the same way.
 //! It is true for a PIN, a pattern or a password, also with no fingerprint,
 //! so the phone does not depend on the status of the biometric plugin (which
 //! never says "no lock" on Android). When it gives no answer, the phone uses
 //! the status of the plugin, and the lock applies (it fails closed).
+//!
+//! The insets of the system bars, the display cutout and the keyboard are
+//! not in this file: the plugin `mobile/plugins/insets` sets them as the
+//! padding of the parent of the webview, from a listener of the insets
+//! (that needs a Kotlin class; JNI alone cannot make a listener).
 //!
 //! Not built here: no Android tools on the machine of issue 3.1. Issue 4.2
 //! does the first build, and a person checks the app switcher on a phone

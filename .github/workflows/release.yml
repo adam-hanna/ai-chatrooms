@@ -1,8 +1,9 @@
 name: Release
 
-# The release build of macOS (docs/design-m4.md, sections 11.1 and 11.3) and
-# the preview builds of Windows (docs/windows.md, "The release build") and of
-# Linux (docs/design-m4.md, section 11.5).
+# The release build of macOS (docs/design-m4.md, sections 11.1 and 11.3), the
+# preview builds of Windows (docs/windows.md, "The release build") and of
+# Linux (docs/design-m4.md, section 11.5), and the phone app for Android and
+# the iPhone (docs/design-phone.md, section 20).
 #
 # A person starts the workflow by hand (workflow_dispatch). GitHub shows "Run
 # workflow" only for a workflow file on the default branch;
@@ -15,9 +16,11 @@ name: Release
 # runs the smoke test, and makes the update file of macOS. It builds the
 # Windows installer for x64, checks it, installs it and runs the smoke test of
 # Windows. It builds the Debian package and the AppImage for x64, checks them
-# and runs the smoke test of Linux on several distributions. It attests the
-# build provenance of the five files, and makes a DRAFT release with them and
-# SHA256SUMS. A person installs the draft, and then publishes it. The workflow
+# and runs the smoke test of Linux on several distributions, and makes the
+# source archive of the GPL and LGPL code in the AppImage (#619). It builds the
+# phone app: an arm64 .apk, which only a release from a tag v* signs, and an
+# .ipa with no signature. It attests the build provenance of the files, and
+# makes a DRAFT release with them and SHA256SUMS. A person installs the draft, and then publishes it. The workflow
 # never publishes. Only a run from `develop`, `main` or a tag `v*` makes the
 # draft release, and only with `draft_release` on. A run from another ref, or
 # with `draft_release` off, builds, checks and attests only. The first job
@@ -52,7 +55,27 @@ name: Release
 #   code of the repository or of a dependency: the checks, the build, the
 #   smoke test. Each one uploads its release files as a workflow artifact of
 #   its own (`release-macos`, `release-windows`, `release-linux`), and gives
-#   the name and the SHA-256 of each file as job outputs.
+#   the name and the SHA-256 of each file as job outputs. The job `linux` puts
+#   the source archive of the AppImage into one more artifact,
+#   `release-linux-sources`: it is not an update file, so only `attest` and
+#   `release` download it, and latest.json does not name it.
+# - `android` and `ios` (contents: read) build the phone app, with the
+#   commands of the jobs `android_release` and `ios_release` of mobile.yml.
+#   `android` uploads the unsigned .apk (`release-android-unsigned`), `ios`
+#   runs the host tests of the phone crate and uploads the .ipa with no
+#   signature (`release-ios`). Each gives the name and the SHA-256 of its file
+#   as job outputs.
+# - `sign_apk` (no permission, the environment `release-signing`, only for a
+#   draft from a tag v*) signs the .apk with the Android key (owner step P0,
+#   issue #535) and checks its certificate against
+#   mobile/scripts/android-cert.sha256 (docs/design-phone.md, section 20.2).
+#   Its checkout has only mobile/scripts/, and it runs no build code. With no
+#   key and no android-cert.sha256, it gives `signed` "false": the release then has no .apk, and its
+#   notes say so. It uploads the signed .apk (`release-android`).
+# - `sign_apk_proof` (no permission, no environment) has the steps of
+#   `sign_apk`, but makes a throwaway key and its android-cert.sha256 in the
+#   job in place of the secrets and the file of the commit. A run with
+#   `signing_proof` starts it, as `sign_proof`. No release takes its .apk.
 # - `sign` (no permission, the environment `release-signing`) runs no
 #   checkout, no npm and no cargo. It checks each value of another job against
 #   a strict pattern, checks the three update files against the outputs of the
@@ -74,8 +97,10 @@ name: Release
 #   build code. It downloads each artifact by its name into a folder of its
 #   own, checks the file names and compares the hash of each file with the
 #   output of the job that made it. Then it makes a signed build provenance
-#   attestation of the five files (issue #361), and of the `.sig` files and
-#   `latest.json` of `sign` and `verify`. A user checks it with
+#   attestation of the five desktop files (issue #361), the source archive
+#   of the AppImage (#619) and the .ipa, of the
+#   signed .apk of `sign_apk`, and of the `.sig` files and `latest.json` of
+#   `sign` and `verify`. A user checks it with
 #   `gh attestation verify` (https://adam-hanna.github.io/ai-chatrooms/install#verify).
 # - `release` (contents: write) runs no checkout and no build code. It makes
 #   the same checks, writes SHA256SUMS from the job outputs and makes the
@@ -84,8 +109,9 @@ name: Release
 # and each job has only the permissions of its own step. A build job cannot
 # replace a file of another build job: only a job sets its own outputs, and a
 # file whose hash differs from them stops the run. `attest` and `release` need
-# the three build jobs: when one of them fails, no attestation and no draft
-# release come, also not one with the files of the other systems only.
+# the five build jobs (`sign_apk` passed or skipped): when one of them fails,
+# no attestation and no draft release come, also not one with the files of
+# the other systems only.
 # `sign` and `verify` can be skipped, so `attest` and `release` have an
 # explicit condition: a failure of `sign` or `verify` stops them, a run
 # whose job `version` gives `sign` "true" needs both `sign` and `verify`,
@@ -127,7 +153,7 @@ on:
         type: boolean
         default: true
       signing_proof:
-        description: "Sign the update files with a throwaway key made in the job (needs draft_release off; not from a tag). A proof run attests nothing."
+        description: "Sign the update files and the Android .apk with throwaway keys made in the jobs (needs draft_release off; not from a tag). A proof run attests nothing."
         type: boolean
         default: false
 
@@ -219,6 +245,14 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
+
+      # docs/design-phone.md, sections 7.5 and 20.1: the phone app has the
+      # version of the desktop app, and a patch release X.Y.Z (Z > 0) keeps the
+      # snapshot of the phone protocol of the tag vX.Y.0. The script fetches
+      # that tag (a public repository: no token).
+      - name: Check the version of the phone app and the phone snapshot
+        shell: bash
+        run: node scripts/release-version.mjs --fetch
 
       # docs/design-updater.md, section 10.1: the notes of a release from a tag
       # are docs/releases/<version>.md. A run for a tag with no such file
@@ -694,6 +728,8 @@ jobs:
       deb_sha256: ${{ steps.files.outputs.deb_sha256 }}
       appimage_name: ${{ steps.files.outputs.appimage_name }}
       appimage_sha256: ${{ steps.files.outputs.appimage_sha256 }}
+      sources_name: ${{ steps.files.outputs.sources_name }}
+      sources_sha256: ${{ steps.files.outputs.sources_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -770,12 +806,22 @@ jobs:
         run: pnpm check:ci
 
       # The script checks the SHA-256 of each tool that makes the AppImage
-      # (scripts/release-linux.mjs).
+      # (scripts/release-linux.mjs). It also makes the source archive of the
+      # GPL and LGPL code in the AppImage (scripts/appimage-sources.mjs,
+      # #619): it downloads each source package from Launchpad and the pinned
+      # runtime sources from GitHub, each with a time limit and at most three
+      # tries, and checks the size and the SHA-256 of each file. The whole
+      # source step stops after 20 minutes. When Launchpad or GitHub does not
+      # answer, this step fails on purpose: wait, then start the run again
+      # (docs/design-m4.md, section 11.5, "The source archive").
       - name: Build the release (Debian package and AppImage, no signature)
         run: pnpm release:linux
 
       # Names with no space, as for the DMG. The name and the SHA-256 of each
-      # file are outputs of this job.
+      # file are outputs of this job. The source archive (#619) goes into a
+      # folder and an artifact of its own: the update files and the jobs of
+      # the update key never get it. Its name is the one that the notices in
+      # the AppImage give (sourceArchiveName of scripts/appimage-notices.mjs).
       - name: Make the release files
         id: files
         shell: bash
@@ -786,38 +832,51 @@ jobs:
           shopt -s nullglob
           debs=("$base"/deb/*.deb)
           appimages=("$base"/appimage/*.AppImage)
-          if [ "${#debs[@]}" -ne 1 ] || [ "${#appimages[@]}" -ne 1 ]; then
-            echo "::error::Expected one .deb and one .AppImage in $base, found ${#debs[@]} and ${#appimages[@]}"
+          sources=("$base"/appimage-sources/*)
+          if [ "${#debs[@]}" -ne 1 ] || [ "${#appimages[@]}" -ne 1 ] || [ "${#sources[@]}" -ne 1 ]; then
+            echo "::error::Expected one .deb, one .AppImage and one source archive in $base, found ${#debs[@]}, ${#appimages[@]} and ${#sources[@]}"
             ls -l "$base"/* || true
             exit 1
           fi
-          mkdir -p release-files
+          mkdir -p release-files release-sources
           deb="AI-Chatrooms_${VERSION}_amd64.deb"
           appimage="AI-Chatrooms_${VERSION}_x86_64.AppImage"
+          source_archive="AI-Chatrooms_${VERSION}_AppImage-sources.tar"
+          if [ "${sources[0]}" != "$base/appimage-sources/$source_archive" ]; then
+            echo "::error::The source archive must have the name $source_archive"
+            exit 1
+          fi
           cp "${debs[0]}" "release-files/$deb"
           cp "${appimages[0]}" "release-files/$appimage"
+          cp "${sources[0]}" "release-sources/$source_archive"
           chmod 755 "release-files/$appimage"
           deb_sha256=$(sha256sum "release-files/$deb" | cut -d ' ' -f 1)
           appimage_sha256=$(sha256sum "release-files/$appimage" | cut -d ' ' -f 1)
-          printf '%s  %s\n' "$deb_sha256" "$deb" "$appimage_sha256" "$appimage"
+          sources_sha256=$(sha256sum "release-sources/$source_archive" | cut -d ' ' -f 1)
+          printf '%s  %s\n' "$deb_sha256" "$deb" "$appimage_sha256" "$appimage" \
+            "$sources_sha256" "$source_archive"
           {
             echo "deb_name=$deb"
             echo "deb_sha256=$deb_sha256"
             echo "appimage_name=$appimage"
             echo "appimage_sha256=$appimage_sha256"
+            echo "sources_name=$source_archive"
+            echo "sources_sha256=$sources_sha256"
           } >> "$GITHUB_OUTPUT"
 
       # The AppImage as a user starts it: with a mount (FUSE). A container has
       # no FUSE, so this part runs on the runner itself
-      # (scripts/release-smoke-linux.mjs).
+      # (scripts/release-smoke-linux.mjs). It also unpacks the source archive
+      # and checks it against the notices in the AppImage (#619).
       - name: Run the smoke test on the mounted AppImage
         timeout-minutes: 12
         shell: bash
         env:
           APPIMAGE: release-files/${{ steps.files.outputs.appimage_name }}
+          SOURCES: release-sources/${{ steps.files.outputs.sources_name }}
           VERSION: ${{ steps.version.outputs.version }}
           OUT: ${{ runner.temp }}/smoke-linux
-        run: node scripts/release-smoke-linux.mjs --version "$VERSION" --out "$OUT/appimage-mounted" --fuse "$APPIMAGE"
+        run: node scripts/release-smoke-linux.mjs --version "$VERSION" --out "$OUT/appimage-mounted" --fuse --sources "$SOURCES" "$APPIMAGE"
 
       # Install, start, crash, stop and remove the package, and start the
       # AppImage, each on new containers of several distributions. A container
@@ -851,6 +910,561 @@ jobs:
         with:
           name: release-linux
           path: release-files/
+          if-no-files-found: error
+          retention-days: 7
+
+      # Only the jobs attest and release download it (#619).
+      - name: Upload the source archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-linux-sources
+          path: release-sources/
+          if-no-files-found: error
+          retention-days: 7
+
+  # The phone app for Android (docs/design-phone.md, sections 20.1 to 20.3):
+  # one release .apk for arm64, with no signature yet. Only the job
+  # `sign_apk` gets the key and signs it. This job runs the build code of
+  # the repository and of the dependencies, so it has no secret and no token
+  # that can write. The build command is the command of the job
+  # `android_release` of mobile.yml, which proves it before a release. A
+  # release build cannot hold the mock computer (`compile_error!` in
+  # mobile/src-tauri/src/lib.rs). The host tests of the phone crate run in the
+  # job `ios`.
+  android:
+    name: Build the phone app (Android, arm64, no signature)
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      apk_name: ${{ steps.files.outputs.name }}
+      apk_sha256: ${{ steps.files.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The token stays out of .git/config.
+          persist-credentials: false
+
+      # The same rule as the macOS job. The job `version` checked that the
+      # phone app has the same version (scripts/release-version.mjs).
+      - name: Read the version and check the tag
+        id: version
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' src-tauri/Cargo.toml | head -n 1)
+          if [ -z "$version" ]; then
+            echo "::error::No version in src-tauri/Cargo.toml"
+            exit 1
+          fi
+          if [ "$REF_TYPE" = tag ] && [ "$REF_NAME" != "v$version" ]; then
+            echo "::error::The tag $REF_NAME differs from the version v$version of src-tauri/Cargo.toml"
+            exit 1
+          fi
+          echo "Version $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      # The Gradle version of the Tauri Android project does not run on JDK 25
+      # (docs/design-phone.md, section 20.1).
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+
+      # rust-toolchain.toml does not list the phone targets, so that the
+      # desktop jobs do not download them (section 20.3).
+      - name: Install the Rust toolchain and the Android target
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-linux-android
+          rustup show active-toolchain
+
+      - run: pnpm install --frozen-lockfile
+
+      # The Tauri CLI finds the phone app from the folder `mobile/`.
+      # `beforeBuildCommand` makes the phone UI. ANDROID_NDK_LATEST_HOME is a
+      # variable of the runner image, so the shell reads it.
+      - name: Build the release .apk (arm64, unsigned)
+        working-directory: mobile
+        shell: bash
+        run: |
+          set -euo pipefail
+          export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          tauri="$GITHUB_WORKSPACE/node_modules/.bin/tauri"
+          "$tauri" android init --ci
+          # The licence notices (#611): the file of the target, then the
+          # overlay that puts it in the .apk. The init script compares the
+          # Android libraries of the build with the reviewed list before the
+          # first task of the app module.
+          node "$GITHUB_WORKSPACE/scripts/third-party-notices.mjs" --target aarch64-linux-android
+          mkdir -p "$HOME/.gradle/init.d"
+          cp "$GITHUB_WORKSPACE/mobile/scripts/android-libraries.init.gradle" "$HOME/.gradle/init.d/"
+          "$tauri" android build --apk --target aarch64 --ci --config src-tauri/tauri.notices.conf.json
+
+      # #647: the .apk holds no library of Google Play services or ML Kit,
+      # and the decode test of the scan plugin passes. Both run Gradle in the
+      # project that the build made (mobile/scripts/scan-checks.mjs).
+      - name: Check the Android libraries (no Google Play services, no ML Kit)
+        shell: bash
+        run: node mobile/scripts/scan-checks.mjs libraries mobile/src-tauri/gen/android
+
+      - name: Test the decoder of the camera scan
+        shell: bash
+        run: node mobile/scripts/scan-checks.mjs decoder-test mobile/src-tauri/gen/android
+
+      - name: Make the release file
+        id: files
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          unsigned=mobile/src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk
+          # The package name, the version name $VERSION and the library for
+          # arm64 (mobile.yml runs the same check on its release build).
+          mobile/scripts/check-apk.sh "$unsigned" "$VERSION"
+          mkdir -p release-files
+          name="AI-Chatrooms_${VERSION}_android-arm64-unsigned.apk"
+          cp "$unsigned" "release-files/$name"
+          sha256=$(sha256sum "release-files/$name" | cut -d ' ' -f 1)
+          printf '%s  %s\n' "$sha256" "$name"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the release file
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-android-unsigned
+          path: release-files/
+          if-no-files-found: error
+          retention-days: 7
+
+  # The phone app for the iPhone (docs/design-phone.md, sections 20.1 and
+  # 20.2; owner decision of 29 December 2026: ship it as experimental). The
+  # owner has no Apple Developer account, so the .ipa has no signature: the
+  # user signs it with their own Apple ID with a tool such as AltStore or
+  # Sideloadly. `tauri ios build --no-sign` makes the archive with no signing
+  # identity. The job has no secret. The build command is the command of the
+  # job `ios_release` of mobile.yml.
+  ios:
+    name: Build and check the phone app (iPhone, no signature)
+    needs: version
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      ipa_name: ${{ steps.files.outputs.name }}
+      ipa_sha256: ${{ steps.files.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The token stays out of .git/config.
+          persist-credentials: false
+
+      # The same rule as the macOS job.
+      - name: Read the version and check the tag
+        id: version
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' src-tauri/Cargo.toml | head -n 1)
+          if [ -z "$version" ]; then
+            echo "::error::No version in src-tauri/Cargo.toml"
+            exit 1
+          fi
+          if [ "$REF_TYPE" = tag ] && [ "$REF_NAME" != "v$version" ]; then
+            echo "::error::The tag $REF_NAME differs from the version v$version of src-tauri/Cargo.toml"
+            exit 1
+          fi
+          echo "Version $version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      - name: Install the Rust toolchain and the iPhone target
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-ios
+          rustup show active-toolchain
+
+      - run: pnpm install --frozen-lockfile
+
+      # The host tests of the phone crate, with and without the mock computer,
+      # as the desktop jobs run their checks before the build.
+      - name: Tests of the phone crate
+        run: pnpm phone:test
+
+      - name: Build the release .ipa (no signature)
+        working-directory: mobile
+        shell: bash
+        run: |
+          set -euo pipefail
+          tauri="$GITHUB_WORKSPACE/node_modules/.bin/tauri"
+          scripts/ios-init.sh "$tauri"
+          # The licence notices (#611): the file of the target, then the
+          # overlay that puts it in the .ipa.
+          node "$GITHUB_WORKSPACE/scripts/third-party-notices.mjs" --target aarch64-apple-ios
+          "$tauri" ios build --target aarch64 --no-sign --ci --config src-tauri/tauri.notices.conf.json
+
+      # mobile/scripts/check-ipa.sh checks the .ipa (one Payload/<app>.app,
+      # the identifier, the iPhone platform, no provisioning profile) and
+      # copies it to its release name.
+      - name: Make the release file
+        id: files
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          name="AI-Chatrooms_${VERSION}_ios-unsigned.ipa"
+          mobile/scripts/check-ipa.sh mobile/src-tauri/gen/apple/build "release-files/$name" "$VERSION"
+          sha256=$(shasum -a 256 "release-files/$name" | cut -d ' ' -f 1)
+          printf '%s  %s\n' "$sha256" "$name"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "sha256=$sha256" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the release file
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-ios
+          path: release-files/
+          if-no-files-found: error
+          retention-days: 7
+
+  # docs/design-phone.md, section 20.2: the one job with the Android signing
+  # key. The key is a set of secrets of the environment `release-signing`
+  # (owner step P0, issue #535), so the job runs only for a draft from a tag
+  # v*, after the approval of the owner. It needs all build jobs, so that it
+  # signs nothing for a run with a failed build. The job `sign` needs only the
+  # desktop builds, so it can wait for the approval before this job: then the
+  # owner approves two times. The rules:
+  # 1. Each value of another job goes into a step only through `env:`, and the
+  #    job checks the name and the SHA-256 of the downloaded .apk against the
+  #    outputs of the job `android`.
+  # 2. The checkout has only mobile/scripts/ (sign-apk.sh and the expected
+  #    certificate SHA-256 in android-cert.sha256; not cone mode, so no file
+  #    of the root of the repository), with no token in
+  #    .git/config. The job runs no npm, no cargo and no build code. It runs
+  #    zipalign and apksigner of the Android SDK of the runner image.
+  # 3. Only the step "Sign the .apk" names a secret. It moves the base64 key
+  #    store into a shell variable that it does not export, before it starts
+  #    a program, decodes it into a temporary folder that it deletes, and
+  #    prints no secret. sign-apk.sh gives the passwords to apksigner with
+  #    `env:`.
+  # 4. sign-apk.sh checks the certificate of the signed file against
+  #    android-cert.sha256 of the commit, and gives no file for another
+  #    certificate.
+  # 5. With no key in the environment and no android-cert.sha256 in the
+  #    commit, the job passes with `signed` "false": the release has no .apk,
+  #    and its notes say so. With one of the two and not the other, it fails.
+  # 6. No step writes to GITHUB_PATH or GITHUB_ENV.
+  sign_apk:
+    name: Sign the Android .apk
+    needs: [version, macos, windows, linux, android, ios]
+    if: >-
+      inputs.draft_release && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {}
+    environment: release-signing
+    outputs:
+      signed: ${{ steps.sign.outputs.signed }}
+      apk_name: ${{ steps.sign.outputs.name }}
+      apk_sha256: ${{ steps.sign.outputs.sha256 }}
+    steps:
+      - name: Download the unsigned .apk
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-android-unsigned
+          path: unsigned
+
+      - name: Check the values and the file against the job that made them
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          ANDROID_VERSION: ${{ needs.android.outputs.version }}
+          APK_NAME: ${{ needs.android.outputs.apk_name }}
+          APK_SHA256: ${{ needs.android.outputs.apk_sha256 }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          # An error line holds no value of another job: only fixed text, the
+          # version of the job version, and hashes that passed the pattern.
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]]; then
+            fail "The job version gives no version of the form MAJOR.MINOR.PATCH with an optional -rc.N"
+          fi
+          if [ "$ANDROID_VERSION" != "$VERSION" ]; then
+            fail "The android job gives another version than $VERSION of the job version"
+          fi
+          expected="AI-Chatrooms_${VERSION}_android-arm64-unsigned.apk"
+          if [ "$APK_NAME" != "$expected" ]; then
+            fail "The android job gives another file name than $expected"
+          fi
+          if ! [[ "$APK_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            fail "The android job gives no SHA-256 for $expected"
+          fi
+          found=$(ls -A unsigned)
+          if [ "$found" != "$expected" ]; then
+            fail "The artifact of the android job must hold only $expected. It holds other files."
+          fi
+          actual=$(sha256sum "unsigned/$expected" | cut -d ' ' -f 1)
+          if [ "$actual" != "$APK_SHA256" ]; then
+            fail "unsigned/$expected has the SHA-256 $actual, not the SHA-256 that the android job gave"
+          fi
+          echo "unsigned/$expected: SHA-256 $actual, the same as the output of the android job"
+
+      - name: Check out the signing script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          persist-credentials: false
+          sparse-checkout: /mobile/scripts/
+          sparse-checkout-cone-mode: false
+
+      - name: Sign the .apk
+        id: sign
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          ANDROID_KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          # The key store leaves the environment before the step starts a
+          # program. The shell variable is not exported: no program gets it.
+          keystore=${ANDROID_KEYSTORE:-}
+          unset ANDROID_KEYSTORE
+          certificate=repo/mobile/scripts/android-cert.sha256
+          if [ -z "$keystore" ]; then
+            if [ -e "$certificate" ]; then
+              fail "The commit has mobile/scripts/android-cert.sha256, but the environment release-signing has no Android signing key (owner step P0, issue #535)."
+            fi
+            echo "::warning::The environment release-signing has no Android signing key (owner step P0, issue #535). This release has no .apk."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ ! -s "$certificate" ]; then
+            fail "The Android signing key is set, but the commit has no mobile/scripts/android-cert.sha256 with the SHA-256 of its certificate (owner step P0)."
+          fi
+          folder=$(mktemp -d)
+          trap 'rm -rf "$folder"' EXIT
+          printf '%s' "$keystore" | base64 --decode > "$folder/release.keystore"
+          keystore=
+          export ANDROID_KEYSTORE_FILE="$folder/release.keystore"
+          name="AI-Chatrooms_${VERSION}_android-arm64.apk"
+          mkdir -p signed
+          repo/mobile/scripts/sign-apk.sh \
+            "unsigned/AI-Chatrooms_${VERSION}_android-arm64-unsigned.apk" "signed/$name" \
+            "$(cat "$certificate")"
+          rm -rf "$folder"
+          sha256=$(sha256sum "signed/$name" | cut -d ' ' -f 1)
+          printf '%s  %s\n' "$sha256" "$name"
+          {
+            echo "signed=true"
+            echo "name=$name"
+            echo "sha256=$sha256"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload the signed .apk
+        if: steps.sign.outputs.signed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-android
+          path: signed/
+          if-no-files-found: error
+          retention-days: 7
+
+  # docs/design-updater.md, section 10.2, and docs/design-phone.md, section
+  # 20.2: the proof of `sign_apk`, for a run with `signing_proof` (not a draft,
+  # not from a tag). It has the steps of `sign_apk` with a throwaway key made
+  # in the job in place of the four secrets, and no environment: the checkout,
+  # sign-apk.sh, the certificate check and the hash steps run once before the
+  # real key exists. No release takes its .apk: a proof run makes no draft and
+  # no attestation. Keep the steps the same as the steps of `sign_apk`, but
+  # the key (scripts/release-workflow.test.mjs checks it).
+  sign_apk_proof:
+    name: Sign the Android .apk with a throwaway key (proof, no environment)
+    needs: [version, android]
+    if: >-
+      inputs.signing_proof && !inputs.draft_release &&
+      !startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {}
+    outputs:
+      signed: ${{ steps.sign.outputs.signed }}
+      apk_name: ${{ steps.sign.outputs.name }}
+      apk_sha256: ${{ steps.sign.outputs.sha256 }}
+    steps:
+      - name: Download the unsigned .apk
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-android-unsigned
+          path: unsigned
+
+      - name: Check the values and the file against the job that made them
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          ANDROID_VERSION: ${{ needs.android.outputs.version }}
+          APK_NAME: ${{ needs.android.outputs.apk_name }}
+          APK_SHA256: ${{ needs.android.outputs.apk_sha256 }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          # An error line holds no value of another job: only fixed text, the
+          # version of the job version, and hashes that passed the pattern.
+          if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$ ]]; then
+            fail "The job version gives no version of the form MAJOR.MINOR.PATCH with an optional -rc.N"
+          fi
+          if [ "$ANDROID_VERSION" != "$VERSION" ]; then
+            fail "The android job gives another version than $VERSION of the job version"
+          fi
+          expected="AI-Chatrooms_${VERSION}_android-arm64-unsigned.apk"
+          if [ "$APK_NAME" != "$expected" ]; then
+            fail "The android job gives another file name than $expected"
+          fi
+          if ! [[ "$APK_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            fail "The android job gives no SHA-256 for $expected"
+          fi
+          found=$(ls -A unsigned)
+          if [ "$found" != "$expected" ]; then
+            fail "The artifact of the android job must hold only $expected. It holds other files."
+          fi
+          actual=$(sha256sum "unsigned/$expected" | cut -d ' ' -f 1)
+          if [ "$actual" != "$APK_SHA256" ]; then
+            fail "unsigned/$expected has the SHA-256 $actual, not the SHA-256 that the android job gave"
+          fi
+          echo "unsigned/$expected: SHA-256 $actual, the same as the output of the android job"
+
+      - name: Check out the signing script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          persist-credentials: false
+          sparse-checkout: /mobile/scripts/
+          sparse-checkout-cone-mode: false
+
+      # The proof only: a throwaway key store with a random password, made in
+      # a temporary folder that the step deletes. The log masks the key store
+      # and the password. They go to the key step as step outputs, in place of
+      # the secrets of `sign_apk`. The SHA-256 of its certificate goes into
+      # android-cert.sha256 of the checkout folder (never into a commit), in
+      # place of the file of the commit.
+      - name: Make a throwaway Android key
+        id: throwaway
+        shell: bash
+        run: |
+          set -euo pipefail
+          folder=$(mktemp -d)
+          trap 'rm -rf "$folder"' EXIT
+          PROOF_PASSWORD=$(openssl rand -hex 32)
+          echo "::add-mask::$PROOF_PASSWORD"
+          export PROOF_PASSWORD
+          keytool -genkeypair -keystore "$folder/throwaway.p12" -storetype PKCS12 \
+            -storepass:env PROOF_PASSWORD -alias throwaway -keyalg RSA -keysize 2048 \
+            -validity 2 -dname "CN=Throwaway proof key, O=Not a release key" > /dev/null 2>&1
+          keytool -list -v -keystore "$folder/throwaway.p12" -storetype PKCS12 \
+            -storepass:env PROOF_PASSWORD -alias throwaway |
+            sed -n 's/^[[:space:]]*SHA256: \([0-9A-F:]*\)$/\1/p' > "$folder/throwaway.sha256"
+          if ! [ -s "$folder/throwaway.sha256" ]; then
+            echo "::error::keytool gave no SHA-256 for the throwaway key"
+            exit 1
+          fi
+          cp "$folder/throwaway.sha256" repo/mobile/scripts/android-cert.sha256
+          keystore=$(base64 -w 0 < "$folder/throwaway.p12")
+          echo "::add-mask::$keystore"
+          {
+            echo "keystore=$keystore"
+            echo "password=$PROOF_PASSWORD"
+            echo "alias=throwaway"
+          } >> "$GITHUB_OUTPUT"
+          echo "The certificate of the throwaway key: SHA-256 $(cat "$folder/throwaway.sha256")"
+
+      - name: Sign the .apk
+        id: sign
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          ANDROID_KEYSTORE: ${{ steps.throwaway.outputs.keystore }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ steps.throwaway.outputs.password }}
+          ANDROID_KEY_ALIAS: ${{ steps.throwaway.outputs.alias }}
+          ANDROID_KEY_PASSWORD: ${{ steps.throwaway.outputs.password }}
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          # The key store leaves the environment before the step starts a
+          # program. The shell variable is not exported: no program gets it.
+          keystore=${ANDROID_KEYSTORE:-}
+          unset ANDROID_KEYSTORE
+          certificate=repo/mobile/scripts/android-cert.sha256
+          if [ -z "$keystore" ]; then
+            if [ -e "$certificate" ]; then
+              fail "The commit has mobile/scripts/android-cert.sha256, but the environment release-signing has no Android signing key (owner step P0, issue #535)."
+            fi
+            echo "::warning::The environment release-signing has no Android signing key (owner step P0, issue #535). This release has no .apk."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ ! -s "$certificate" ]; then
+            fail "The Android signing key is set, but the commit has no mobile/scripts/android-cert.sha256 with the SHA-256 of its certificate (owner step P0)."
+          fi
+          folder=$(mktemp -d)
+          trap 'rm -rf "$folder"' EXIT
+          printf '%s' "$keystore" | base64 --decode > "$folder/release.keystore"
+          keystore=
+          export ANDROID_KEYSTORE_FILE="$folder/release.keystore"
+          name="AI-Chatrooms_${VERSION}_android-arm64.apk"
+          mkdir -p signed
+          repo/mobile/scripts/sign-apk.sh \
+            "unsigned/AI-Chatrooms_${VERSION}_android-arm64-unsigned.apk" "signed/$name" \
+            "$(cat "$certificate")"
+          rm -rf "$folder"
+          sha256=$(sha256sum "signed/$name" | cut -d ' ' -f 1)
+          printf '%s  %s\n' "$sha256" "$name"
+          {
+            echo "signed=true"
+            echo "name=$name"
+            echo "sha256=$sha256"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload the signed .apk
+        if: steps.sign.outputs.signed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-android
+          path: signed/
           if-no-files-found: error
           retention-days: 7
 
@@ -1581,7 +2195,7 @@ jobs:
   # `verify` when they run.
   attest:
     name: Attest the build provenance
-    needs: [version, macos, windows, linux, sign, sign_proof, verify]
+    needs: [version, macos, windows, linux, android, ios, sign_apk, sign, sign_proof, verify]
     # GitHub skips a job when a job in its `needs` was skipped, so the
     # condition is explicit (docs/design-updater.md, section 10.2): the build
     # jobs passed; `sign` and `verify` passed or were skipped; `verify`
@@ -1592,6 +2206,8 @@ jobs:
     if: >-
       needs.version.result == 'success' && needs.macos.result == 'success' &&
       needs.windows.result == 'success' && needs.linux.result == 'success' &&
+      needs.android.result == 'success' && needs.ios.result == 'success' &&
+      (needs.sign_apk.result == 'success' || needs.sign_apk.result == 'skipped') &&
       needs.sign_proof.result == 'skipped' &&
       (needs.sign.result == 'success' || needs.sign.result == 'skipped') &&
       (needs.verify.result == 'success' || needs.verify.result == 'skipped') &&
@@ -1625,6 +2241,27 @@ jobs:
           name: release-linux
           path: linux
 
+      - name: Download the source archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-linux-sources
+          path: linux-sources
+
+      - name: Download the iPhone file
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-ios
+          path: ios
+
+      # The signed .apk only when `sign_apk` signed it: never the unsigned
+      # file of the job `android`.
+      - name: Download the Android file
+        if: needs.sign_apk.outputs.signed == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-android
+          path: sign_apk
+
       # The `.sig` files and latest.json only of a run with `sign`, never of a
       # proof run.
       - name: Download the signatures
@@ -1652,6 +2289,8 @@ jobs:
           MACOS_TAG: ${{ needs.macos.outputs.tag }}
           WINDOWS_VERSION: ${{ needs.windows.outputs.version }}
           LINUX_VERSION: ${{ needs.linux.outputs.version }}
+          ANDROID_VERSION: ${{ needs.android.outputs.version }}
+          IOS_VERSION: ${{ needs.ios.outputs.version }}
           DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
           DMG_SHA256: ${{ needs.macos.outputs.dmg_sha256 }}
           UPDATE_NAME: ${{ needs.macos.outputs.update_name }}
@@ -1662,6 +2301,13 @@ jobs:
           DEB_SHA256: ${{ needs.linux.outputs.deb_sha256 }}
           APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
           APPIMAGE_SHA256: ${{ needs.linux.outputs.appimage_sha256 }}
+          SOURCES_NAME: ${{ needs.linux.outputs.sources_name }}
+          SOURCES_SHA256: ${{ needs.linux.outputs.sources_sha256 }}
+          IPA_NAME: ${{ needs.ios.outputs.ipa_name }}
+          IPA_SHA256: ${{ needs.ios.outputs.ipa_sha256 }}
+          APK_SIGNED: ${{ needs.sign_apk.outputs.signed == 'true' }}
+          APK_NAME: ${{ needs.sign_apk.outputs.apk_name }}
+          APK_SHA256: ${{ needs.sign_apk.outputs.apk_sha256 }}
           SIGNED: ${{ needs.sign.result == 'success' }}
           MACOS_SIG_NAME: ${{ needs.sign.outputs.macos_sig_name }}
           MACOS_SIG_SHA256: ${{ needs.sign.outputs.macos_sig_sha256 }}
@@ -1689,6 +2335,12 @@ jobs:
           fi
           if [ "$LINUX_VERSION" != "$VERSION" ]; then
             fail "The linux job gives another version than $VERSION of the job version"
+          fi
+          if [ "$ANDROID_VERSION" != "$VERSION" ]; then
+            fail "The android job gives another version than $VERSION of the job version"
+          fi
+          if [ "$IOS_VERSION" != "$VERSION" ]; then
+            fail "The ios job gives another version than $VERSION of the job version"
           fi
           # The files of one artifact: exactly the names in the arguments.
           check_folder() {
@@ -1720,14 +2372,29 @@ jobs:
           installer="AI-Chatrooms_${VERSION}_x64-setup.exe"
           deb="AI-Chatrooms_${VERSION}_amd64.deb"
           appimage="AI-Chatrooms_${VERSION}_x86_64.AppImage"
+          source_archive="AI-Chatrooms_${VERSION}_AppImage-sources.tar"
+          ipa="AI-Chatrooms_${VERSION}_ios-unsigned.ipa"
+          apk="AI-Chatrooms_${VERSION}_android-arm64.apk"
           check_folder macos "$dmg" "$update"
           check_folder windows "$installer"
           check_folder linux "$deb" "$appimage"
+          check_folder linux-sources "$source_archive"
+          check_folder ios "$ipa"
           check macos "$DMG_NAME" "$DMG_SHA256" "$dmg"
           check macos "$UPDATE_NAME" "$UPDATE_SHA256" "$update"
           check windows "$INSTALLER_NAME" "$INSTALLER_SHA256" "$installer"
           check linux "$DEB_NAME" "$DEB_SHA256" "$deb"
           check linux "$APPIMAGE_NAME" "$APPIMAGE_SHA256" "$appimage"
+          check linux-sources "$SOURCES_NAME" "$SOURCES_SHA256" "$source_archive"
+          check ios "$IPA_NAME" "$IPA_SHA256" "$ipa"
+          # The .apk only when sign_apk signed it (with no key, the release has
+          # no .apk).
+          if [ "$APK_SIGNED" = true ]; then
+            check_folder sign_apk "$apk"
+            check sign_apk "$APK_NAME" "$APK_SHA256" "$apk"
+          elif [ -e sign_apk ]; then
+            fail "The run has a folder sign_apk, but the job sign_apk signed no .apk"
+          fi
           if [ "$SIGNED" = true ]; then
             check_folder signatures "$update.sig" "$installer.sig" "$appimage.sig"
             check_folder latest latest.json
@@ -1737,8 +2404,10 @@ jobs:
             check latest latest.json "$LATEST_SHA256" latest.json
           fi
 
-      # The paths are the names that the check above compared.
-      - name: Attest the five files
+      # The paths are the names that the check above compared. The source
+      # archive (#619) is a release file like the others, so it has an
+      # attestation too.
+      - name: Attest the files of the builds
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: |
@@ -1747,6 +2416,15 @@ jobs:
             windows/${{ needs.windows.outputs.installer_name }}
             linux/${{ needs.linux.outputs.deb_name }}
             linux/${{ needs.linux.outputs.appimage_name }}
+            linux-sources/${{ needs.linux.outputs.sources_name }}
+            ios/${{ needs.ios.outputs.ipa_name }}
+
+      - name: Attest the signed .apk
+        if: needs.sign_apk.outputs.signed == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            sign_apk/${{ needs.sign_apk.outputs.apk_name }}
 
       - name: Attest the signatures and latest.json
         if: needs.sign.result == 'success'
@@ -1780,19 +2458,21 @@ jobs:
   release:
     name: Draft release
     # The draft comes only after the attestation exists, and only with the
-    # three builds. Only a run from develop, main or a tag v* makes it (a run from
+    # five builds. Only a run from develop, main or a tag v* makes it (a run from
     # another ref has the version of that ref and could give a second draft
     # with the name and the tag of the real release), and only with
     # `draft_release` on. Never in a proof run. In a run whose job `version`
     # gives `sign` "true", only with the signatures of `sign` and the
     # latest.json of `verify` (docs/design-updater.md, section 10.2).
-    needs: [version, macos, windows, linux, sign, sign_proof, verify, attest]
+    needs: [version, macos, windows, linux, android, ios, sign_apk, sign, sign_proof, verify, attest]
     if: >-
       inputs.draft_release &&
       (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' ||
       startsWith(github.ref, 'refs/tags/v')) &&
       needs.version.result == 'success' && needs.macos.result == 'success' &&
       needs.windows.result == 'success' && needs.linux.result == 'success' &&
+      needs.android.result == 'success' && needs.ios.result == 'success' &&
+      (needs.sign_apk.result == 'success' || needs.sign_apk.result == 'skipped') &&
       needs.attest.result == 'success' && needs.sign_proof.result == 'skipped' &&
       (needs.sign.result == 'success' || needs.sign.result == 'skipped') &&
       (needs.verify.result == 'success' || needs.verify.result == 'skipped') &&
@@ -1824,6 +2504,25 @@ jobs:
           name: release-linux
           path: linux
 
+      - name: Download the source archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-linux-sources
+          path: linux-sources
+
+      - name: Download the iPhone file
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-ios
+          path: ios
+
+      - name: Download the Android file
+        if: needs.sign_apk.outputs.signed == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-android
+          path: sign_apk
+
       - name: Download the signatures
         if: needs.sign.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1846,6 +2545,8 @@ jobs:
           MACOS_TAG: ${{ needs.macos.outputs.tag }}
           WINDOWS_VERSION: ${{ needs.windows.outputs.version }}
           LINUX_VERSION: ${{ needs.linux.outputs.version }}
+          ANDROID_VERSION: ${{ needs.android.outputs.version }}
+          IOS_VERSION: ${{ needs.ios.outputs.version }}
           DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
           DMG_SHA256: ${{ needs.macos.outputs.dmg_sha256 }}
           UPDATE_NAME: ${{ needs.macos.outputs.update_name }}
@@ -1856,6 +2557,13 @@ jobs:
           DEB_SHA256: ${{ needs.linux.outputs.deb_sha256 }}
           APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
           APPIMAGE_SHA256: ${{ needs.linux.outputs.appimage_sha256 }}
+          SOURCES_NAME: ${{ needs.linux.outputs.sources_name }}
+          SOURCES_SHA256: ${{ needs.linux.outputs.sources_sha256 }}
+          IPA_NAME: ${{ needs.ios.outputs.ipa_name }}
+          IPA_SHA256: ${{ needs.ios.outputs.ipa_sha256 }}
+          APK_SIGNED: ${{ needs.sign_apk.outputs.signed == 'true' }}
+          APK_NAME: ${{ needs.sign_apk.outputs.apk_name }}
+          APK_SHA256: ${{ needs.sign_apk.outputs.apk_sha256 }}
           SIGNED: ${{ needs.sign.result == 'success' }}
           MACOS_SIG_NAME: ${{ needs.sign.outputs.macos_sig_name }}
           MACOS_SIG_SHA256: ${{ needs.sign.outputs.macos_sig_sha256 }}
@@ -1883,6 +2591,12 @@ jobs:
           fi
           if [ "$LINUX_VERSION" != "$VERSION" ]; then
             fail "The linux job gives another version than $VERSION of the job version"
+          fi
+          if [ "$ANDROID_VERSION" != "$VERSION" ]; then
+            fail "The android job gives another version than $VERSION of the job version"
+          fi
+          if [ "$IOS_VERSION" != "$VERSION" ]; then
+            fail "The ios job gives another version than $VERSION of the job version"
           fi
           # The files of one artifact: exactly the names in the arguments.
           check_folder() {
@@ -1914,14 +2628,29 @@ jobs:
           installer="AI-Chatrooms_${VERSION}_x64-setup.exe"
           deb="AI-Chatrooms_${VERSION}_amd64.deb"
           appimage="AI-Chatrooms_${VERSION}_x86_64.AppImage"
+          source_archive="AI-Chatrooms_${VERSION}_AppImage-sources.tar"
+          ipa="AI-Chatrooms_${VERSION}_ios-unsigned.ipa"
+          apk="AI-Chatrooms_${VERSION}_android-arm64.apk"
           check_folder macos "$dmg" "$update"
           check_folder windows "$installer"
           check_folder linux "$deb" "$appimage"
+          check_folder linux-sources "$source_archive"
+          check_folder ios "$ipa"
           check macos "$DMG_NAME" "$DMG_SHA256" "$dmg"
           check macos "$UPDATE_NAME" "$UPDATE_SHA256" "$update"
           check windows "$INSTALLER_NAME" "$INSTALLER_SHA256" "$installer"
           check linux "$DEB_NAME" "$DEB_SHA256" "$deb"
           check linux "$APPIMAGE_NAME" "$APPIMAGE_SHA256" "$appimage"
+          check linux-sources "$SOURCES_NAME" "$SOURCES_SHA256" "$source_archive"
+          check ios "$IPA_NAME" "$IPA_SHA256" "$ipa"
+          # The .apk only when sign_apk signed it (with no key, the release has
+          # no .apk).
+          if [ "$APK_SIGNED" = true ]; then
+            check_folder sign_apk "$apk"
+            check sign_apk "$APK_NAME" "$APK_SHA256" "$apk"
+          elif [ -e sign_apk ]; then
+            fail "The run has a folder sign_apk, but the job sign_apk signed no .apk"
+          fi
           if [ "$SIGNED" = true ]; then
             check_folder signatures "$update.sig" "$installer.sig" "$appimage.sig"
             check_folder latest latest.json
@@ -1932,8 +2661,10 @@ jobs:
           fi
 
       # SHA256SUMS from the outputs of the jobs: the DMG, the macOS update
-      # file, the installer, the Debian package, the AppImage, and in a run
-      # with `sign` the three `.sig` files and latest.json.
+      # file, the installer, the Debian package, the AppImage, the source
+      # archive of the AppImage, the .ipa, the
+      # signed .apk when `sign_apk` signed it, and in a run with `sign` the
+      # three `.sig` files and latest.json.
       - name: Make SHA256SUMS
         shell: bash
         env:
@@ -1947,6 +2678,13 @@ jobs:
           DEB_SHA256: ${{ needs.linux.outputs.deb_sha256 }}
           APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
           APPIMAGE_SHA256: ${{ needs.linux.outputs.appimage_sha256 }}
+          SOURCES_NAME: ${{ needs.linux.outputs.sources_name }}
+          SOURCES_SHA256: ${{ needs.linux.outputs.sources_sha256 }}
+          IPA_NAME: ${{ needs.ios.outputs.ipa_name }}
+          IPA_SHA256: ${{ needs.ios.outputs.ipa_sha256 }}
+          APK_SIGNED: ${{ needs.sign_apk.outputs.signed == 'true' }}
+          APK_NAME: ${{ needs.sign_apk.outputs.apk_name }}
+          APK_SHA256: ${{ needs.sign_apk.outputs.apk_sha256 }}
           SIGNED: ${{ needs.sign.result == 'success' }}
           MACOS_SIG_NAME: ${{ needs.sign.outputs.macos_sig_name }}
           MACOS_SIG_SHA256: ${{ needs.sign.outputs.macos_sig_sha256 }}
@@ -1961,9 +2699,16 @@ jobs:
             "$UPDATE_SHA256" "$UPDATE_NAME" \
             "$INSTALLER_SHA256" "$INSTALLER_NAME" \
             "$DEB_SHA256" "$DEB_NAME" \
-            "$APPIMAGE_SHA256" "$APPIMAGE_NAME" > SHA256SUMS
+            "$APPIMAGE_SHA256" "$APPIMAGE_NAME" \
+            "$SOURCES_SHA256" "$SOURCES_NAME" \
+            "$IPA_SHA256" "$IPA_NAME" > SHA256SUMS
           cp macos/"$DMG_NAME" macos/"$UPDATE_NAME" windows/"$INSTALLER_NAME" \
-            linux/"$DEB_NAME" linux/"$APPIMAGE_NAME" .
+            linux/"$DEB_NAME" linux/"$APPIMAGE_NAME" linux-sources/"$SOURCES_NAME" \
+            ios/"$IPA_NAME" .
+          if [ "$APK_SIGNED" = true ]; then
+            printf '%s  %s\n' "$APK_SHA256" "$APK_NAME" >> SHA256SUMS
+            cp sign_apk/"$APK_NAME" .
+          fi
           if [ "$SIGNED" = true ]; then
             printf '%s  %s\n' \
               "$MACOS_SIG_SHA256" "$MACOS_SIG_NAME" \
@@ -2013,6 +2758,11 @@ jobs:
           INSTALLER_NAME: ${{ needs.windows.outputs.installer_name }}
           DEB_NAME: ${{ needs.linux.outputs.deb_name }}
           APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
+          SOURCES_NAME: ${{ needs.linux.outputs.sources_name }}
+          IPA_NAME: ${{ needs.ios.outputs.ipa_name }}
+          APK_SIGNED: ${{ needs.sign_apk.outputs.signed == 'true' }}
+          APK_TRIED: ${{ needs.sign_apk.result == 'success' }}
+          APK_NAME: ${{ needs.sign_apk.outputs.apk_name }}
           SIGNED: ${{ needs.sign.result == 'success' }}
           MACOS_SIG_NAME: ${{ needs.sign.outputs.macos_sig_name }}
           WINDOWS_SIG_NAME: ${{ needs.sign.outputs.windows_sig_name }}
@@ -2023,7 +2773,18 @@ jobs:
           else
             signature="an ad-hoc signature. The first start needs \"Open Anyway\" (https://adam-hanna.github.io/ai-chatrooms/install#first-start)"
           fi
-          assets=("$DMG_NAME" "$UPDATE_NAME" "$INSTALLER_NAME" "$DEB_NAME" "$APPIMAGE_NAME")
+          assets=("$DMG_NAME" "$UPDATE_NAME" "$INSTALLER_NAME" "$DEB_NAME" "$APPIMAGE_NAME" "$SOURCES_NAME" "$IPA_NAME")
+          # docs/design-phone.md, section 20.2. With no key, the release has no
+          # .apk and says so.
+          if [ "$APK_SIGNED" = true ]; then
+            assets+=("$APK_NAME")
+            android="**Android phone app:** \`$APK_NAME\`, for Android 7 or later on arm64, signed with the release key of this repository. Install it with \`adb install $APK_NAME\`, or open the file on the phone and allow the install. Android refuses an update that another key signed."
+          elif [ "$APK_TRIED" = true ]; then
+            android="**Android phone app:** this release has no .apk, because the environment release-signing has no Android signing key. An unsigned .apk does not install."
+          else
+            android="**Android phone app:** this draft has no .apk. Only a release from a tag v* signs the .apk."
+          fi
+          iphone="**iPhone phone app (experimental):** \`$IPA_NAME\`, with no signature, for iOS 15 or later. Sign it with your own Apple ID with a signing tool such as AltStore or Sideloadly, on a Mac or a Windows computer. With a free Apple ID the signature lasts 7 days: then sign it again. iOS 16 and later need Developer Mode on the phone."
           if [ "$SIGNED" = true ]; then
             assets+=("$MACOS_SIG_NAME" "$WINDOWS_SIG_NAME" "$LINUX_SIG_NAME" latest.json)
             update="**Update from the app:** an installed app with the updater finds this version after it is published as the latest release. The app installs an update only when it has a signature of the update key of this repository for a newer version: \`$UPDATE_NAME\` on macOS, the installer on Windows, the AppImage on Linux. The Debian package opens the release page."
@@ -2046,7 +2807,11 @@ jobs:
 
           **Windows (preview):** \`$INSTALLER_NAME\`, for Windows on x64. Preview, unsigned. The owner of this repository ran the app by hand on Windows with the real Claude Code and Codex CLIs. The automated tests on Windows use simulated CLIs, and no live test suite ran on Windows. Windows SmartScreen warns when you start the installer: click \"More info\", then \"Run anyway\". With Smart App Control on, Windows blocks the installer, and the preview cannot be installed. The installer installs the app for your user account only and needs no administrator rights. The app needs Git for Windows (https://adam-hanna.github.io/ai-chatrooms/install#windows).
 
-          **Linux (preview):** \`$DEB_NAME\` for Debian 12 or later and Ubuntu 22.04 or later, and \`$APPIMAGE_NAME\` for other distributions with glibc 2.35 or later, both for x64. Preview: built and tested with simulated CLIs only, on a virtual screen with no graphics card; not yet run with the real Claude Code and Codex CLIs on Linux, and not yet started by a person on a Linux desktop. The app needs git (https://adam-hanna.github.io/ai-chatrooms/install#linux).
+          **Linux (preview):** \`$DEB_NAME\` for Debian 12 or later and Ubuntu 22.04 or later, and \`$APPIMAGE_NAME\` for other distributions with glibc 2.35 or later, both for x64. Preview: built and tested with simulated CLIs only, on a virtual screen with no graphics card; not yet run with the real Claude Code and Codex CLIs on Linux, and not yet started by a person on a Linux desktop. The app needs git (https://adam-hanna.github.io/ai-chatrooms/install#linux). \`$SOURCES_NAME\` holds the source of the GPL and LGPL libraries in the AppImage (its THIRD-PARTY-NOTICES.txt names each one); it is not an installer.
+
+          $android
+
+          $iphone
 
           $update
 

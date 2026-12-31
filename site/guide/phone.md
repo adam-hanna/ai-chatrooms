@@ -4,13 +4,13 @@ From version 0.2.0, AI Chatrooms has a phone app for Android and for the iPhone.
 
 - The phone app needs [remote access](./remote-access) on the computer. The computer must be on and awake, and the desktop app must run.
 - The iPhone app is **experimental**. It has no signature: you sign it yourself with your Apple ID.
-- **Nothing of the phone app ran on a real phone before the release.** The tests ran only on a computer: the screens in tests and in a headless browser with a fake computer, and the Rust code of the phone with a mock computer. Expect faults, and [report them](../reference/limits-and-troubleshooting#report-a-problem).
+- **Nothing of the phone app ran on a real phone before the release.** The tests ran only on computers: the screens in tests and in a headless browser with a fake computer, the Rust code of the phone with a mock computer, and debug builds of the app with the mock computer on an Android emulator and an iPhone simulator. Expect faults, and [report them](../reference/limits-and-troubleshooting#report-a-problem).
 
 ## Install on Android {#android}
 
 The release has one file for Android phones with an arm64 processor: `AI-Chatrooms_<version>_android-arm64.apk`. The app needs Android 7.0 or later. It is not in a store.
 
-1. Download the `.apk` and `SHA256SUMS` from the [Releases page](https://github.com/adam-hanna/ai-chatrooms/releases). Check the file as in [Check a download](../install#verify).
+1. Download the `.apk` and `SHA256SUMS` from the [Releases page](https://github.com/adam-hanna/ai-chatrooms/releases). Check the file as in [Check a download](../install#verify). A release with no signed `.apk` says so in its notes.
 2. Install it on the phone. Either open the file on the phone and let Android install an app from this source, or connect the phone to a computer with USB debugging on and run `adb install AI-Chatrooms_<version>_android-arm64.apk`.
 3. For a new version, install the new `.apk` over the old one. Android refuses an `.apk` with another signature: for an `.apk` that you built and signed yourself, remove the app first, then pair again.
 
@@ -37,10 +37,9 @@ Only the computer can let a phone in. Do these steps at the computer, with the p
 
 1. Read [Before you turn it on](./remote-access#before). Set a screen lock on the phone. At the computer, open **Settings**, group **Remote access**, and turn it on ([Turn it on](./remote-access#turn-on)).
 2. Select **Pair a phone**. The page shows a QR code. "This text is like a password for 5 minutes." A code is good for 5 minutes and for one try. **Show as text** shows the same code as text. The app has no Copy button, because other programs, also agents, can read the clipboard.
-3. On the phone, open the app and select **Pair a computer**.
-   - On Android, select **Scan the code** and scan the QR code.
-   - On the iPhone, the app cannot scan yet. At the computer, select **Show as text**. On the phone, type the text into "The text that the computer shows". The text has about 150 characters or more: it starts with `aichatrooms-pair:1?id=`, then two groups of 64 characters (the digits 0 to 9 and the letters a to f), then the relay and the name of the computer. Type it within the 5 minutes. A wrong text uses up the one try: then make a new code at the computer.
-   - On each phone you can also type or paste the text. Then select **Pair**.
+3. On the phone, open the app and select **Pair a computer**. Then scan the code, or type it.
+   - **Scan:** select **Scan the code**, allow the camera the first time, and point the camera at the QR code. The camera image stays on the phone. On Android, the app reads the QR code with the open-source decoder ZXing. The scan needs no Google Play services and sends no data to Google. A scan ends after 2 minutes, and when the app goes to the background. Then the phone says "No code was read. Type the code that the computer shows." A QR code that is not a pairing code shows "This is not a pairing code of AI Chatrooms."
+   - **Type:** at the computer, select **Show as text**. On the phone, type or paste the text into "The text that the computer shows", then select **Pair**. The text has about 150 characters or more: it starts with `aichatrooms-pair:1?id=`, then two groups of 64 characters (the digits 0 to 9 and the letters a to f), then the relay and the name of the computer. Type it within the 5 minutes. A wrong text uses up the one try: then make a new code at the computer. A phone with no camera, or a phone where you do not allow the camera, can pair with the text of the code.
 4. The phone shows a number with six digits, and the computer shows a question with the name of the phone and a number: "Allow only when your phone shows the same number. If your phone shows an error or no number, choose Do not allow."
 5. Select **Allow** only when the two numbers are the same. Close the question or select **Do not allow** for each question that you did not expect. Do not press Return in this question: on macOS, Return can choose **Allow**.
 
@@ -56,7 +55,11 @@ The phone shows the same parts as the desktop app, one page at a time: the list 
 - **The New room wizard** has a folder browser: folders only, in your home folder and in the folders of your rooms. It does not show hidden folders, so it does not reach iCloud Drive or other cloud folders in `~/Library` on macOS. Make a room in such a folder at the computer; after that, the phone can open the folder of that room. When macOS asks at the computer for access to a folder, the phone says that the computer asks for permission: answer there, or choose another folder.
 - **Only at the computer:** pairing, turning remote access on, the settings of remote access, updates, the export, the choice of a CLI file and the data folder. In remote access, a phone can only take rights away: remove itself or another phone, and turn remote access off.
 - **When two screens change the same value**, the last change wins, and the other screen shows the new value. A form that you changed keeps your text and says "This changed while this form was open."
-- **The connection.** The phone connects directly when it can, else through a relay ([Relays](./remote-access#relays)). While it connects, the phone shows **Connecting**, with **Choose another computer**. With no connection, the line at the top of the phone says why, and the phone shows the last state that it read. When the phone does not know if an action was done, it says "It is not known if this action was done. Look before you try again."
+- **The connection.** The phone connects directly when it can, else through a relay ([Relays](./remote-access#relays)). While it connects, the phone shows **Connecting**, with **Try again now** and **Choose another computer**. With no connection, the line at the top of the phone says why, for example "No connection. Trying again…", and the phone shows the last state that it read.
+- **With no connection, each action that changes something is off**, with the sentence "Off while the phone has no connection to the computer." You can still read, go back, and edit the text of the composer. When the phone does not know if an action was done, it says "It is not known if this action was done. Look before you try again."
+- **A message that waits for an answer.** After a break of the connection, the phone sends the message again, and the computer posts it at most once. Send stays off until the computer answers, and Back works while the phone waits.
+- **The same phone on two devices.** When a newer connection with the key of this phone opens (for example a copy of the phone on another device), the computer closes the older one. That device shows "A newer connection of this phone to the computer is open." and stops trying until you select **Try again now**.
+- **The keyboard on Android.** With the keyboard open, the text field and Send stay in view. The count of the requests moves to the bar of all rooms. While the text field has the focus, the facts of the room, the buttons Chat, Agents and Members, and the Filters row (while no filter is on) go away. They come back when the focus leaves the field. The app also stays out from under the status bar and the navigation bar of the phone.
 
 ## The lock and the confirmation {#lock}
 
@@ -88,7 +91,7 @@ On the phone, **Settings** has the group **This phone**:
 - **Notifications**: see [Notifications](#notifications).
 - **Remove another phone**: the short key of this phone, and a field for the short key of another phone (below).
 - **Remote access**: **Turn off remote access…**. "Turn off remote access on the computer? Each phone loses its connection. Only a person at the computer can turn it on again."
-- **About**: the version of the phone app, and **Show the log**.
+- **About**: the version of the phone app, **Third-party notices** (the licence notices of the code of other projects in the app; see [Third-party notices](../reference/settings#third-party-notices)), and **Show the log**. When the computer has a newer version, it also says "A newer phone app exists."
 - **Start again**: **Start again on this phone**. "This removes the key of this phone, its list of computers and its settings. Then pair each computer again. The computers still list this phone: remove it there." It works also while the app is locked.
 
 ## If you lose your phone {#lost-phone}
@@ -106,7 +109,10 @@ With only one phone, you can do nothing until you are at the computer. Until the
 
 - Nothing ran on a real phone, on mobile data or through a public relay before the release.
 - The phone works only while the computer is on and awake and the desktop app runs. A laptop sleeps when it is closed.
-- The iPhone app is experimental: it has no signature, a free Apple ID signature lasts 7 days, the app cannot scan the QR code, and nobody checked yet that the app switcher of iOS hides the screen of a locked app. Its list of computers is not left out of the iCloud backup. The list holds the address of each computer in the app, and a device that knows this address can find the IP addresses of the computer while remote access is on.
+- The iPhone app is experimental: it has no signature, a free Apple ID signature lasts 7 days, and nobody checked yet that the app switcher of iOS hides the screen of a locked app. After Control Center or the notification centre, the cover of the app can stay over the app (issue #646). Its list of computers is not left out of the iCloud backup. The list holds the address of each computer in the app, and a device that knows this address can find the IP addresses of the computer while remote access is on.
 - Notifications come only while the app runs.
+- On Android, some changes of the system settings (for example the font size, the display size or the navigation mode) and a stop of the app in the background load the page of the app again. The app then shows the list of rooms: the open room, the text in the composer, the text of a message that waits for its answer, and a form that is not complete go. Everything on the computer stays (issue #645).
+- On Android with the phone on its side and the keyboard open, the text field can be partly under the keyboard. Scroll, or close the keyboard, to reach Send.
+- In a rare case, the phone shows a lost connection and connects again where the computer gave a reason, for example that it removed the phone or that remote access is off (issue #648). The next connection then shows the true state.
 - A phone and a computer connect only with the same major and minor version of the app. Update the phone app when you update the desktop app to a new minor version.
 - [Remote access](./remote-access) gives the limits of the relays and the questions of macOS after an update.

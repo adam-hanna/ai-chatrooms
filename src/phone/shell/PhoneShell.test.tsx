@@ -493,6 +493,19 @@ describe("pairing (design 8.1; PR #609, points 11 and 12)", () => {
     expect(screen.getByText(NO_COMPUTER_TEXT)).toBeTruthy();
   });
 
+  test("Back during a scan ends the scan in the phone Rust and drops its late code", async () => {
+    const phone = fakePhoneApi({ ...empty(), canScan: true });
+    const scan = pending<string>();
+    phone.api.scan.mockReturnValueOnce(scan.promise);
+    await startPairing(phone);
+    await click("Scan the code");
+    await click("Back");
+    expect(phone.api.pairCancel).toHaveBeenCalledOnce();
+    expect(screen.getByText(NO_COMPUTER_TEXT)).toBeTruthy();
+    await settle(() => scan.resolve("aichatrooms-pair:late"));
+    expect(phone.api.pairBegin).not.toHaveBeenCalled();
+  });
+
   test("Back before the digits stops the late answer of the begin", async () => {
     const phone = fakePhoneApi(empty());
     const begin = pending<{ digits: string; computerName: string | null }>();

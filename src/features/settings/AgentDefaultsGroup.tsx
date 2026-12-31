@@ -26,6 +26,7 @@ import { pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
 import { ChangedLine } from "./ChangedLine";
 import { normalRoles, RoleDefaultsEditor, sameRoles } from "./RoleDefaultsEditor";
 import "./settings.css";
+import { ActionsOffNote, useActionsOff } from "../actionsOff/actionsOff";
 
 /** The phone: why Back waits while the group saves. */
 export const AGENT_DEFAULTS_REASON = pageWriteReason("Saving the defaults for new agents.");
@@ -114,9 +115,11 @@ export function AgentDefaultsGroup(props: AgentDefaultsGroupProps): JSX.Element 
     setStatus(null);
   };
 
+  // Design 12 (issue #632): the write is off while the phone has no connection.
+  const actionsOff = useActionsOff();
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (busy) return;
+    if (busy || actionsOff.off) return;
     setChecked(true);
     setFailure(null);
     setStatus(null);
@@ -278,13 +281,19 @@ export function AgentDefaultsGroup(props: AgentDefaultsGroupProps): JSX.Element 
           {changedElsewhere && <ChangedLine onUse={takeNewValues} />}
 
           <div className="settings-actions">
-            <button type="submit" className="primary" disabled={!dirty}>
+            <button
+              type="submit"
+              className="primary"
+              disabled={!dirty || actionsOff.off}
+              aria-describedby={actionsOff.noteId}
+            >
               {busy ? "Saving…" : "Save"}
             </button>
             <button type="button" disabled={!dirty} onClick={takeNewValues}>
               Undo changes
             </button>
           </div>
+          <ActionsOffNote state={actionsOff} />
         </fieldset>
       </form>
       <LateLine late={write.late} />

@@ -20,6 +20,7 @@ import { pageWriteReason, usePageWrite } from "./pageWrite";
 export const DELETE_ROOM_REASON = pageWriteReason("Deleting the room.");
 
 import "./roomSettings.css";
+import { ActionsOffNote, useActionsOff } from "../actionsOff/actionsOff";
 
 /**
  * The props of design-m4 14.3. `RoomView` mounts this component in the room
@@ -298,6 +299,8 @@ function DeleteDialog(props: {
   const busy = write.holding;
   const closed = props.room.state === "closed";
   const { onClose } = props;
+  // Design 12 (issue #632): the delete is off while the phone has no connection.
+  const actionsOff = useActionsOff();
 
   // A Reopen closes a question that has no call and no error. A delete that
   // runs, or its result, stays: the user must see it.
@@ -313,7 +316,7 @@ function DeleteDialog(props: {
   async function run(): Promise<void> {
     // The delete can take about 15 s. A second click does nothing: a second
     // delete would return `not_found`.
-    if (running.current) return;
+    if (running.current || actionsOff.off) return;
     running.current = true;
     setPhase("deleting");
     setError(null);
@@ -390,7 +393,8 @@ function DeleteDialog(props: {
           <button
             type="button"
             className="room-actions-danger"
-            aria-disabled={deleting}
+            aria-disabled={deleting || actionsOff.off}
+            aria-describedby={actionsOff.noteId}
             onClick={() => void run()}
           >
             {deleting ? "Deleting…" : "Delete room"}
@@ -408,6 +412,7 @@ function DeleteDialog(props: {
           {phase === "deleted" ? "Close" : "Cancel"}
         </button>
       </div>
+      {phase !== "deleted" && closed && <ActionsOffNote state={actionsOff} />}
     </Modal>
   );
 }
