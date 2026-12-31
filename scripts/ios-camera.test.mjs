@@ -43,6 +43,21 @@ describe("the scan probe of the simulator run", () => {
     expect(launch).toContain('xcrun simctl privacy "$device" grant camera "$bundle"\n');
     expect(launch).toContain(`SIMCTL_CHILD_${variable}=1 xcrun simctl launch`);
     expect(launch).toContain(`grep -qF "phone: scan probe: unavailable: ${noCode}" "$log"`);
+    expect(launch.indexOf("grant camera")).toBeLessThan(launch.indexOf("xcrun simctl launch"));
+  });
+
+  test("the record of the camera question comes after each proof and fails nothing", () => {
+    const proofs = launch.indexOf('echo "launch-ios: the app runs with the mock computer');
+    const record = launch.slice(launch.indexOf("record_question() {"));
+    expect(proofs).toBeGreaterThan(0);
+    expect(launch.indexOf("record_question() {")).toBeGreaterThan(proofs);
+    expect(record).toContain('xcrun simctl privacy "$device" reset camera "$bundle" || return 0');
+    expect(record.trimEnd().endsWith("record_question")).toBe(true);
+    // Each command of the record that can fail has its own way out.
+    const body = record.slice(0, record.indexOf("\n}\n"));
+    for (const line of body.split("\n").filter((line) => /xcrun|swift |cat |grep /.test(line))) {
+      expect(line, line).toMatch(/\|\| (return 0|true|echo .*)$/);
+    }
   });
 });
 

@@ -6,24 +6,28 @@
 //! - One scan at a time. A second scan while one runs gets [`SCAN_RUNS`] at
 //!   once. The native classes of the plugin keep one open call, and a second
 //!   scan would replace it with no answer.
-//! - The camera starts only while the app shows. A system question (the
-//!   camera question of the phone) also takes the app out of the front, so
-//!   a stop during the question does not end the scan: the scan waits until
-//!   the app shows again, and starts then. A stop after the answer and
-//!   before the start thus also holds the start.
-//! - A stop while the camera runs ends the scan with the plugin command
-//!   `cancel`, but not in the first [`Limits::setup`] of the scan. The plugin
-//!   gives no "started" event, and a `cancel` before its set-up ran can fail
-//!   in the plugin (Android: the camera stays open; iOS: the app can stop).
-//!   So the stop waits until the scan has run that long.
-//! - Each scan ends after [`Limits::scan`] from its call (the camera covers
-//!   the whole screen, and iOS shows no control to leave it).
+//! - The camera starts right after the answer to the permission question.
+//!   The user can answer only while the app is active, so no return event
+//!   is needed. iOS gives no event at the end of a system sheet (the camera
+//!   question, Face ID, Control Center): with no scene manifest, tao 0.38.1
+//!   sends `Suspended` at "will resign active", `Resumed` only at "will
+//!   enter foreground", and `Focused(true)` only when the window becomes
+//!   key again. So a "going away" during the permission step (that is the
+//!   question itself) changes nothing.
+//! - A "going away" or a "leave" (Back) while the camera runs ends the scan
+//!   with the plugin command `cancel`, but not in the first
+//!   [`Limits::setup`] of the scan. The plugin gives no "started" event, and
+//!   a `cancel` before its set-up ran can fail in the plugin (Android: the
+//!   camera stays open; iOS: the app can stop). A "leave" during the
+//!   permission step ends the scan after the answer, with no camera.
+//! - Each scan ends after [`Limits::scan`] from its call, also in the
+//!   permission step (the camera covers the whole screen, and iOS shows no
+//!   control to leave it).
 
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use aichatrooms_remote::client::BoxFuture;
-use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::phone::PhoneError;
@@ -35,10 +39,11 @@ pub const NO_PERMISSION: &str = "AI Chatrooms has no permission to use the camer
 pub const NO_CODE: &str = "No code was read. Type the code that the computer shows.";
 
 /// The sentence when the camera gave no answer to the permission question.
-pub const NO_ANSWER: &str = "The camera did not answer.";
+pub const NO_ANSWER: &str = "The camera did not answer. Type the code that the computer shows.";
 
 /// The sentence for a second scan while one runs.
-pub const SCAN_RUNS: &str = "A scan already runs.";
+pub const SCAN_RUNS: &str =
+    "A scan already runs. Wait until it ends, or type the code that the computer shows.";
 
 /// The camera plugin gave an error.
 #[derive(Debug)]
@@ -77,25 +82,22 @@ struct Inner {
 
 struct Run {
     id: u64,
-    /// When the plugin got `scan`.
-    started: Option<Instant>,
+    phase: Phase,
     /// A `cancel` went to the plugin for this scan.
     cancelled: bool,
 }
 
-/// The scan of the app: at most one at a time.
-pub struct ScanState {
-    inner: Mutex<Inner>,
-    front: watch::Sender<bool>,
+enum Phase {
+    /// The permission step. `left`: the user left the scan (Back).
+    Asking { left: bool },
+    /// The plugin got `scan` at this time.
+    Started(Instant),
 }
 
-impl Default for ScanState {
-    fn default() -> Self {
-        Self {
-            inner: Mutex::default(),
-            front: watch::channel(true).0,
-        }
-    }
+/// The scan of the app: at most one at a time.
+#[derive(Default)]
+pub struct ScanState {
+    inner: Mutex<Inner>,
 }
 
 /// Ends the run of `id` when the scan ends, also when its future is dropped.
@@ -119,11 +121,18 @@ impl ScanState {
     }
 
     /// Asks for the camera, then reads one QR code. Gives its text.
+    /// `answered` runs when the permission question gets its answer: the
+    /// user is in the app then.
     ///
     /// # Errors
     ///
     /// [`SCAN_RUNS`], no permission, no answer, or no code.
-    pub async fn scan(&self, scanner: &dyn Scanner, limits: Limits) -> Result<String, PhoneError> {
+    pub async fn scan(
+        &self,
+        scanner: &dyn Scanner,
+        limits: Limits,
+        answered: &(dyn Fn() + Sync),
+    ) -> Result<String, PhoneError> {
         let deadline = Instant::now() + limits.scan;
         let id = {
             let mut inner = self.lock();
@@ -134,36 +143,31 @@ impl ScanState {
             inner.next += 1;
             inner.run = Some(Run {
                 id,
-                started: None,
+                phase: Phase::Asking { left: false },
                 cancelled: false,
             });
             id
         };
         let _end = EndRun { state: self, id };
-        let granted = scanner
-            .permission()
-            .await
-            .map_err(|Failed| PhoneError::unavailable(NO_ANSWER))?;
+        let granted = match tokio::time::timeout_at(deadline, scanner.permission()).await {
+            Ok(Ok(granted)) => granted,
+            Ok(Err(Failed)) | Err(_) => return Err(PhoneError::unavailable(NO_ANSWER)),
+        };
+        answered();
         if !granted {
             return Err(PhoneError::invalid(NO_PERMISSION));
         }
-        // The camera starts only while the app shows. [`Self::stop`] sets
-        // `front` before it reads `started`, and this reads `front` under
-        // the same lock as it sets `started`: a stop sees the start, or the
-        // start sees the stop.
-        let mut front = self.front.subscribe();
-        loop {
-            let shown = tokio::time::timeout_at(deadline, front.wait_for(|shown| *shown)).await;
-            if shown.is_err() {
+        // The answer and the start in one hold: a "leave" sees the start, or
+        // the start sees the "leave".
+        {
+            let mut inner = self.lock();
+            let Some(run) = inner.run.as_mut().filter(|run| run.id == id) else {
+                return Err(PhoneError::unavailable(NO_CODE));
+            };
+            if matches!(run.phase, Phase::Asking { left: true }) {
                 return Err(PhoneError::unavailable(NO_CODE));
             }
-            let mut inner = self.lock();
-            if *self.front.borrow() {
-                if let Some(run) = inner.run.as_mut() {
-                    run.started = Some(Instant::now());
-                }
-                break;
-            }
+            run.phase = Phase::Started(Instant::now());
         }
         match tokio::time::timeout_at(deadline, scanner.scan()).await {
             Ok(Ok(text)) => Ok(text),
@@ -171,39 +175,44 @@ impl ScanState {
             // a stop: the user types the code.
             Ok(Err(Failed)) => Err(PhoneError::unavailable(NO_CODE)),
             Err(_) => {
-                self.cancel_run(scanner, id, limits).await;
+                self.cancel_after_setup(scanner, id, limits).await;
                 Err(PhoneError::unavailable(NO_CODE))
             }
         }
     }
 
-    /// The app goes away: a scan that runs ends, and a scan that did not
-    /// start waits until the app shows again.
-    pub async fn stop(&self, scanner: &dyn Scanner, limits: Limits) {
-        self.front.send_replace(false);
-        let id = self
-            .lock()
-            .run
-            .as_ref()
-            .and_then(|run| run.started.map(|_| run.id));
-        if let Some(id) = id {
-            self.cancel_run(scanner, id, limits).await;
+    /// The app goes away (`Suspended`). Gives the scan to end with
+    /// [`Self::cancel_after_setup`]: only a scan whose camera started. In
+    /// the permission step the "going away" is the question itself.
+    pub fn going_away(&self) -> Option<u64> {
+        self.lock().run.as_ref().and_then(|run| match run.phase {
+            Phase::Started(_) => Some(run.id),
+            Phase::Asking { .. } => None,
+        })
+    }
+
+    /// The user left the scan (Back, or the pairing page closed). A scan in
+    /// the permission step starts no camera. Gives the scan to end with
+    /// [`Self::cancel_after_setup`] when its camera started.
+    pub fn leave(&self) -> Option<u64> {
+        let mut inner = self.lock();
+        let run = inner.run.as_mut()?;
+        match run.phase {
+            Phase::Started(_) => Some(run.id),
+            Phase::Asking { ref mut left } => {
+                *left = true;
+                None
+            }
         }
     }
 
-    /// The app shows again.
-    pub fn back(&self) {
-        self.front.send_replace(true);
-    }
-
-    /// Sends `cancel` for the scan `id`, after its set-up time, once.
-    async fn cancel_run(&self, scanner: &dyn Scanner, id: u64, limits: Limits) {
-        let started = self
-            .lock()
-            .run
-            .as_ref()
-            .filter(|run| run.id == id)
-            .and_then(|run| run.started);
+    /// Sends `cancel` for the scan `id`, after its set-up time, once: the
+    /// time limit and a stop can both come, and the mark keeps it to one.
+    pub async fn cancel_after_setup(&self, scanner: &dyn Scanner, id: u64, limits: Limits) {
+        let started = self.lock().run.as_ref().and_then(|run| match run.phase {
+            Phase::Started(at) if run.id == id => Some(at),
+            _ => None,
+        });
         let Some(started) = started else {
             return;
         };
@@ -227,7 +236,7 @@ impl ScanState {
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use tokio::sync::{Notify, oneshot};
 
@@ -238,10 +247,14 @@ mod tests {
         setup: Duration::from_secs(2),
     };
 
+    fn nothing() {}
+
     /// A camera with a permission answer and a scan that the test ends.
     #[derive(Default)]
     struct FakeScanner {
         answer: Mutex<Option<oneshot::Receiver<bool>>>,
+        /// The scan does not end at a `cancel`.
+        deaf: AtomicBool,
         scans: AtomicUsize,
         cancels: AtomicUsize,
         cancelled: Notify,
@@ -272,7 +285,11 @@ mod tests {
             let answer = self.answer.lock().unwrap().take();
             Box::pin(async move {
                 match answer {
-                    Some(answer) => answer.await.map_err(|_| Failed),
+                    // A dropped sender: a question that never gets an answer.
+                    Some(answer) => match answer.await {
+                        Ok(granted) => Ok(granted),
+                        Err(_) => std::future::pending().await,
+                    },
                     None => Ok(true),
                 }
             })
@@ -282,8 +299,12 @@ mod tests {
         fn scan(&self) -> BoxFuture<'_, Result<String, Failed>> {
             self.scans.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
-                self.cancelled.notified().await;
-                Err(Failed)
+                loop {
+                    self.cancelled.notified().await;
+                    if !self.deaf.load(Ordering::SeqCst) {
+                        return Err(Failed);
+                    }
+                }
             })
         }
 
@@ -300,86 +321,134 @@ mod tests {
         }
     }
 
+    fn spawn_scan(
+        state: &Arc<ScanState>,
+        scanner: &Arc<FakeScanner>,
+    ) -> tokio::task::JoinHandle<Result<String, PhoneError>> {
+        let (state, scanner) = (state.clone(), scanner.clone());
+        tokio::spawn(async move { state.scan(&*scanner, TEST_LIMITS, &nothing).await })
+    }
+
+    /// The `Suspended` of the app, as `camera::going_away` does it.
+    async fn going_away(state: &ScanState, scanner: &FakeScanner) {
+        if let Some(id) = state.going_away() {
+            state.cancel_after_setup(scanner, id, TEST_LIMITS).await;
+        }
+    }
+
     /// Review of PR #643, P3-1: a second scan while one runs gets an answer
-    /// at once, and the first scan keeps the camera and its stop.
+    /// at once, with the way to the typed code, and the first scan keeps
+    /// the camera and its stop.
     #[tokio::test(start_paused = true)]
     async fn a_second_scan_while_one_runs_gets_an_answer_at_once() {
         let state = Arc::new(ScanState::default());
         let scanner = Arc::new(FakeScanner::default());
-        let (first_state, first_scanner) = (state.clone(), scanner.clone());
-        let first =
-            tokio::spawn(async move { first_state.scan(&*first_scanner, TEST_LIMITS).await });
+        let first = spawn_scan(&state, &scanner);
         settle().await;
         assert_eq!(scanner.scans(), 1);
-        let second = state.scan(&*scanner, TEST_LIMITS).await.unwrap_err();
+        let second = state
+            .scan(&*scanner, TEST_LIMITS, &nothing)
+            .await
+            .unwrap_err();
         assert_eq!(second.message, SCAN_RUNS);
+        assert!(second.message.contains("type the code"));
         assert_eq!(
             scanner.scans(),
             1,
             "the second scan does not reach the camera"
         );
-        // The stop still ends the first scan, after the set-up time.
-        state.stop(&*scanner, TEST_LIMITS).await;
+        going_away(&state, &scanner).await;
         assert_eq!(scanner.cancels(), 1);
         assert_eq!(first.await.unwrap().unwrap_err().message, NO_CODE);
         // Then a new scan can run.
-        state.back();
-        let (third_state, third_scanner) = (state.clone(), scanner.clone());
-        let third =
-            tokio::spawn(async move { third_state.scan(&*third_scanner, TEST_LIMITS).await });
+        let third = spawn_scan(&state, &scanner);
         settle().await;
         assert_eq!(scanner.scans(), 2);
         third.abort();
     }
 
-    /// Review of PR #643, P3-1: a stop that comes before the start of the
-    /// camera (during the question, or after the answer) holds the start
-    /// until the app shows again. With no return, the scan ends at its time
-    /// limit and the camera never starts.
+    /// Verify round 2 of PR #643, P1: the camera question of iOS gives
+    /// `Suspended`, and no return event may come after it. The answer
+    /// starts the camera with no return event. A Face ID prompt before the
+    /// scan (a "going away" with no scan and no return) changes nothing.
     #[tokio::test(start_paused = true)]
-    async fn a_stop_before_the_start_holds_the_camera_until_the_app_shows() {
+    async fn the_answer_starts_the_camera_with_no_return_event() {
         let state = Arc::new(ScanState::default());
         let (scanner, answer) = FakeScanner::held();
-        let (task_state, task_scanner) = (state.clone(), scanner.clone());
-        let scan = tokio::spawn(async move { task_state.scan(&*task_scanner, TEST_LIMITS).await });
+        let answers = Arc::new(AtomicUsize::new(0));
+        let (task_state, task_scanner, task_answers) =
+            (state.clone(), scanner.clone(), answers.clone());
+        let scan = tokio::spawn(async move {
+            let answered = || {
+                task_answers.fetch_add(1, Ordering::SeqCst);
+            };
+            task_state
+                .scan(&*task_scanner, TEST_LIMITS, &answered)
+                .await
+        });
         settle().await;
-        state.stop(&*scanner, TEST_LIMITS).await;
+        going_away(&state, &scanner).await;
         answer.send(true).unwrap();
         settle().await;
-        assert_eq!(scanner.scans(), 0, "no camera while the app is away");
+        assert_eq!(scanner.scans(), 1, "the camera starts after the answer");
         assert_eq!(scanner.cancels(), 0);
-        state.back();
-        settle().await;
-        assert_eq!(scanner.scans(), 1, "the camera starts when the app shows");
-        state.stop(&*scanner, TEST_LIMITS).await;
+        assert_eq!(answers.load(Ordering::SeqCst), 1, "the answer is told");
+        going_away(&state, &scanner).await;
         assert_eq!(scan.await.unwrap().unwrap_err().message, NO_CODE);
 
-        // No return: the time limit ends the scan with no camera.
+        // The Face ID prompt of the app lock, then a scan: no return event.
+        let state = Arc::new(ScanState::default());
+        going_away(&state, &FakeScanner::default()).await;
+        let scanner = Arc::new(FakeScanner::default());
+        let scan = spawn_scan(&state, &scanner);
+        settle().await;
+        assert_eq!(
+            scanner.scans(),
+            1,
+            "the camera starts after a Face ID prompt"
+        );
+        scan.abort();
+    }
+
+    /// Verify round 2, P3-3: "Back" ends the scan. In the permission step
+    /// no camera starts after the answer; with the camera on, `cancel` goes
+    /// after the set-up time.
+    #[tokio::test(start_paused = true)]
+    async fn back_ends_the_scan_in_each_step() {
+        let state = Arc::new(ScanState::default());
         let (scanner, answer) = FakeScanner::held();
-        let (task_state, task_scanner) = (state.clone(), scanner.clone());
-        state.back();
-        let scan = tokio::spawn(async move { task_state.scan(&*task_scanner, TEST_LIMITS).await });
+        let scan = spawn_scan(&state, &scanner);
         settle().await;
+        assert_eq!(state.leave(), None);
         answer.send(true).unwrap();
-        state.stop(&*scanner, TEST_LIMITS).await;
-        settle().await;
         assert_eq!(scan.await.unwrap().unwrap_err().message, NO_CODE);
-        assert_eq!(scanner.scans(), 0);
-        assert_eq!(scanner.cancels(), 0);
+        assert_eq!(scanner.scans(), 0, "no camera after Back");
+
+        let scanner = Arc::new(FakeScanner::default());
+        let scan = spawn_scan(&state, &scanner);
+        settle().await;
+        let id = state.leave().expect("the camera runs");
+        state.cancel_after_setup(&*scanner, id, TEST_LIMITS).await;
+        assert_eq!(scanner.cancels(), 1);
+        assert_eq!(scan.await.unwrap().unwrap_err().message, NO_CODE);
+        // Then a new scan reaches the camera at once.
+        let scan = spawn_scan(&state, &scanner);
+        settle().await;
+        assert_eq!(scanner.scans(), 2);
+        scan.abort();
     }
 
     /// Review of PR #643, P3-2: a stop right after the start of the camera
-    /// sends `cancel` only after the set-up time of the scan, and only once.
+    /// sends `cancel` only after the set-up time of the scan.
     #[tokio::test(start_paused = true)]
     async fn a_stop_in_the_first_moments_waits_for_the_set_up() {
         let state = Arc::new(ScanState::default());
         let scanner = Arc::new(FakeScanner::default());
-        let (task_state, task_scanner) = (state.clone(), scanner.clone());
-        let scan = tokio::spawn(async move { task_state.scan(&*task_scanner, TEST_LIMITS).await });
+        let scan = spawn_scan(&state, &scanner);
         settle().await;
         assert_eq!(scanner.scans(), 1);
         let (stop_state, stop_scanner) = (state.clone(), scanner.clone());
-        let stop = tokio::spawn(async move { stop_state.stop(&*stop_scanner, TEST_LIMITS).await });
+        let stop = tokio::spawn(async move { going_away(&stop_state, &stop_scanner).await });
         settle().await;
         tokio::time::advance(TEST_LIMITS.setup - Duration::from_millis(10)).await;
         settle().await;
@@ -388,23 +457,68 @@ mod tests {
         stop.await.unwrap();
         assert_eq!(scanner.cancels(), 1);
         assert_eq!(scan.await.unwrap().unwrap_err().message, NO_CODE);
-        // A second stop after the end sends nothing.
-        state.stop(&*scanner, TEST_LIMITS).await;
+        // A stop after the end sends nothing.
+        going_away(&state, &scanner).await;
         assert_eq!(scanner.cancels(), 1);
     }
 
-    /// The time limit ends a scan with one `cancel`, and a no as the
-    /// permission answer starts no camera.
+    /// Verify round 2, P3-4: the time limit and a stop of the same scan send
+    /// one `cancel` (a plugin that does not end the scan at the first one).
     #[tokio::test(start_paused = true)]
-    async fn the_time_limit_and_a_refusal_end_the_scan() {
-        let state = ScanState::default();
-        let scanner = FakeScanner::default();
-        let ended = state.scan(&scanner, TEST_LIMITS).await.unwrap_err();
-        assert_eq!(ended.message, NO_CODE);
-        assert_eq!((scanner.scans(), scanner.cancels()), (1, 1));
+    async fn the_time_limit_and_a_stop_send_one_cancel() {
+        let limits = Limits {
+            scan: Duration::from_secs(3),
+            setup: Duration::from_secs(2),
+        };
+        let state = Arc::new(ScanState::default());
+        let scanner = Arc::new(FakeScanner::default());
+        scanner.deaf.store(true, Ordering::SeqCst);
+        let (task_state, task_scanner) = (state.clone(), scanner.clone());
+        let scan =
+            tokio::spawn(async move { task_state.scan(&*task_scanner, limits, &nothing).await });
+        settle().await;
+        let id = state.going_away().expect("the camera runs");
+        let (stop_state, stop_scanner) = (state.clone(), scanner.clone());
+        let stop = tokio::spawn(async move {
+            stop_state
+                .cancel_after_setup(&*stop_scanner, id, limits)
+                .await;
+        });
+        assert_eq!(scan.await.unwrap().unwrap_err().message, NO_CODE);
+        stop.await.unwrap();
+        assert_eq!(scanner.cancels(), 1);
+    }
+
+    /// Verify round 2, P3-2: the time limit also covers the permission
+    /// step, so a question with no answer does not block the next scan. A
+    /// no as the answer starts no camera.
+    #[tokio::test(start_paused = true)]
+    async fn the_time_limit_covers_the_question_and_a_refusal_ends_the_scan() {
+        let state = Arc::new(ScanState::default());
+        let (scanner, answer) = FakeScanner::held();
+        drop(answer);
+        let ended = tokio::time::timeout(
+            TEST_LIMITS.scan * 2,
+            state.scan(&*scanner, TEST_LIMITS, &nothing),
+        )
+        .await
+        .expect("the time limit ends the question")
+        .unwrap_err();
+        assert_eq!(ended.message, NO_ANSWER);
+        let next = FakeScanner::default();
+        let ended = state.scan(&next, TEST_LIMITS, &nothing).await.unwrap_err();
+        assert_eq!(ended.message, NO_CODE, "the next scan reaches the camera");
+        assert_eq!(
+            (next.scans(), next.cancels()),
+            (1, 1),
+            "the time limit ends it"
+        );
         let (scanner, answer) = FakeScanner::held();
         answer.send(false).unwrap();
-        let refused = state.scan(&*scanner, TEST_LIMITS).await.unwrap_err();
+        let refused = state
+            .scan(&*scanner, TEST_LIMITS, &nothing)
+            .await
+            .unwrap_err();
         assert_eq!(refused.message, NO_PERMISSION);
         assert_eq!(scanner.scans(), 0);
     }

@@ -10,9 +10,9 @@
 //! binding in `src/ios_binding.rs` (owner decision of 30 December 2026,
 //! issue #613).
 //!
-//! `src/scan.rs` keeps the state of a scan: one at a time, the camera only
-//! while the app shows, the end at the time limit and when the app goes
-//! away, and no `cancel` in the set-up time of a scan.
+//! `src/scan.rs` keeps the state of a scan: one at a time, the camera right
+//! after the permission answer, the end at the time limit, when the app goes
+//! away and at Back, and no `cancel` in the set-up time of a scan.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -102,25 +102,47 @@ pub fn init() -> TauriPlugin<Wry> {
 }
 
 /// Asks for the camera, then reads one QR code. Gives its text.
-pub async fn scan(app: &AppHandle) -> Result<String, PhoneError> {
+/// `answered` runs when the permission question gets its answer.
+pub async fn scan(app: &AppHandle, answered: &(dyn Fn() + Sync)) -> Result<String, PhoneError> {
     let camera = app
         .try_state::<Camera>()
         .ok_or_else(|| PhoneError::unavailable("The camera is not ready."))?;
-    camera.state.scan(&camera.plugin, LIMITS).await
+    camera.state.scan(&camera.plugin, LIMITS, answered).await
 }
 
-/// The app goes away: a scan that runs ends (after its set-up time), and a
-/// scan that did not start waits until the app shows again.
-pub async fn stop(app: &AppHandle) {
-    if let Some(camera) = app.try_state::<Camera>() {
-        camera.state.stop(&camera.plugin, LIMITS).await;
+/// Ends the scan `id` after its set-up time, in a task.
+fn cancel_later(app: &AppHandle, id: u64) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Some(camera) = app.try_state::<Camera>() {
+            camera
+                .state
+                .cancel_after_setup(&camera.plugin, id, LIMITS)
+                .await;
+        }
+    });
+}
+
+/// The app goes away (`Suspended`, on the thread of the window event): a
+/// scan whose camera runs ends. In the permission step the "going away" is
+/// the question itself, and it changes nothing.
+pub fn going_away(app: &AppHandle) {
+    let id = app
+        .try_state::<Camera>()
+        .and_then(|camera| camera.state.going_away());
+    if let Some(id) = id {
+        cancel_later(app, id);
     }
 }
 
-/// The app shows again.
-pub fn back(app: &AppHandle) {
-    if let Some(camera) = app.try_state::<Camera>() {
-        camera.state.back();
+/// The user left the scan (Back, or the pairing page closed): the scan
+/// ends, and a scan in the permission step starts no camera.
+pub fn leave(app: &AppHandle) {
+    let id = app
+        .try_state::<Camera>()
+        .and_then(|camera| camera.state.leave());
+    if let Some(id) = id {
+        cancel_later(app, id);
     }
 }
 
@@ -140,7 +162,8 @@ pub async fn probe(app: &AppHandle) {
         return;
     }
     tracing::info!("phone: scan probe: the scan starts");
-    match scan(app).await {
+    let answered = || tracing::info!("phone: scan probe: the permission step answered");
+    match scan(app, &answered).await {
         Ok(_) => tracing::info!("phone: scan probe: a code was read"),
         Err(error) => tracing::info!("phone: scan probe: {}: {}", error.kind, error.message),
     }

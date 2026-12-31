@@ -567,6 +567,17 @@ impl Phone {
         proof
     }
 
+    /// A sheet of the OS that the app opened got its answer: the camera
+    /// question of a scan (#613). The user answers only while the app is
+    /// active, so the user is in the app. When exactly one "going away"
+    /// came since the mark `mark` (the sheet itself) and no return took it,
+    /// that time away ends here, as after the prompt of the app lock. iOS
+    /// may send no return event after a system sheet. `true` when this
+    /// ended a time away: then tell the computer ([`Phone::tell_interest`]).
+    pub fn sheet_answered(&self, mark: u64) -> bool {
+        self.prompt_returned(mark + 1)
+    }
+
     /// The prompt with the proof ended, and the "going away" `mark` was the
     /// prompt itself: the app is in front again. `true` when this ended a
     /// time away.

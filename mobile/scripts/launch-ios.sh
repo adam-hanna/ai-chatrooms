@@ -25,6 +25,8 @@
 # runs one scan at its start (`camera::probe`). The simulator has no camera,
 # so the log must say that the scan gave no code, the way to the typed code,
 # and the app must keep running. A tap on "Scan the code" runs the same scan.
+# At the end, one more start with no camera permission records the camera
+# question of iOS (it fails nothing).
 #
 # The out folder gets the screenshot, the text that OCR read and the log of the
 # app. On a failure it also gets the system log of the simulator for the app
@@ -170,3 +172,29 @@ if ! grep -qF "phone: scan probe: unavailable: No code was read. Type the code t
 fi
 echo "launch-ios: the scan probe ended with no code and the way to the typed code, and the app runs"
 echo "launch-ios: the app runs with the mock computer and the list of rooms drew"
+
+# One more scan, only for the record (#613): it fails nothing. The camera
+# permission is reset, so the scan probe asks the camera question of iOS,
+# which nobody answers. Then simctl gives the permission while the question
+# shows. The output shows the text on the screen and the window events and
+# the scan probe lines of the log.
+record_question() {
+  xcrun simctl privacy "$device" reset camera "$bundle" || return 0
+  local again
+  again=$(SIMCTL_CHILD_AICHATROOMS_SCAN_PROBE=1 xcrun simctl launch --terminate-running-process "$device" "$bundle") || return 0
+  pid=$(sed -n "s/^$bundle: \([0-9][0-9]*\)\$/\1/p" <<< "$again" | tail -n 1)
+  if [ -z "$pid" ]; then
+    return 0
+  fi
+  sleep 30
+  xcrun simctl io "$device" screenshot "$out/ios-question.png" || return 0
+  swift "$here/ocr.swift" "$out/ios-question.png" > "$out/ocr-question.txt" 2> /dev/null || true
+  xcrun simctl privacy "$device" grant camera "$bundle" || true
+  sleep 20
+  read_log
+  echo "launch-ios: record: the screen 30 s after the start with no camera permission (OCR):"
+  cat "$out/ocr-question.txt" 2> /dev/null || true
+  echo "launch-ios: record: the window events and the scan probe in the log (the permission given by simctl 30 s after the start):"
+  grep -E "phone: (window event|scan probe)" "$log" || echo "launch-ios: record: no such line"
+}
+record_question

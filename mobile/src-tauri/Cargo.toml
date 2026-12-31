@@ -99,6 +99,9 @@ apple-native-keyring-store = { version = "1.0.3", features = ["protected"] }
 # The key store in memory and the clock of the tests of the shared crate.
 aichatrooms-remote = { path = "../../src-tauri/remote", features = ["test-support"] }
 tempfile = "3.27.0"
+# The guard `tests/one_binding.rs` reads the manifest (the same version as the
+# lock file has for the build crates of Tauri).
+toml = "1.2.3"
 tokio = { version = "1.54.1", default-features = false, features = [
   "io-util",
   "macros",

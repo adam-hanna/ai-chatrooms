@@ -80,6 +80,7 @@ const DEPENDENCIES: &[&str] = &[
     "tauri-plugin-notification",
     "tempfile",
     "tokio",
+    "toml",
     "tracing",
     "tracing-subscriber",
 ];
@@ -272,39 +273,76 @@ fn the_two_macros_stay_in_their_places_and_nothing_else_brings_code_in() {
     );
 }
 
+/// The names of the packages of each direct dependency of the manifest
+/// `text`: each kind (normal, build, dev) and each target. A renamed
+/// dependency gives the name of its package.
+fn direct_dependencies(text: &str) -> Vec<String> {
+    const KINDS: [&str; 5] = [
+        "dependencies",
+        "build-dependencies",
+        "build_dependencies",
+        "dev-dependencies",
+        "dev_dependencies",
+    ];
+    let manifest: toml::Table = text.parse().unwrap();
+    let mut tables: Vec<&toml::Table> = KINDS
+        .iter()
+        .filter_map(|kind| manifest.get(*kind))
+        .map(|value| value.as_table().unwrap())
+        .collect();
+    if let Some(targets) = manifest.get("target") {
+        for target in targets.as_table().unwrap().values() {
+            let target = target.as_table().unwrap();
+            tables.extend(
+                KINDS
+                    .iter()
+                    .filter_map(|kind| target.get(*kind))
+                    .map(|value| value.as_table().unwrap()),
+            );
+        }
+    }
+    let mut names: Vec<String> = tables
+        .into_iter()
+        .flat_map(|table| table.iter())
+        .map(|(key, value)| {
+            value
+                .get("package")
+                .and_then(toml::Value::as_str)
+                .unwrap_or(key)
+                .to_owned()
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 #[test]
 fn the_direct_dependencies_are_the_known_ones() {
     let manifest = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
-    let mut table = String::new();
-    let mut names: Vec<String> = Vec::new();
-    for line in manifest.lines() {
-        if line.starts_with('[') {
-            table = line.to_owned();
-            continue;
-        }
-        if !table.ends_with("dependencies]") {
-            continue;
-        }
-        let Some((name, _)) = line.split_once('=') else {
-            continue;
-        };
-        let name = name.trim();
-        if !line.starts_with([' ', '#', '"', ']'])
-            && !name.is_empty()
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
-            names.push(name.to_owned());
-        }
-    }
-    names.sort();
-    names.dedup();
     assert_eq!(
-        names, DEPENDENCIES,
+        direct_dependencies(&manifest),
+        DEPENDENCIES,
         "a new direct dependency can bring a macro that makes unchecked code: \
          check it, then change DEPENDENCIES"
     );
+}
+
+/// Verify round 2 of PR #643, P3-1: each way to write a dependency counts.
+#[test]
+fn the_dependency_check_reads_each_form() {
+    let forms = [
+        "[target.'cfg(target_os = \"ios\")'.dependencies.once_cell]\nversion = \"1\"\n",
+        "[dependencies]\n\"once_cell\" = \"1\"\n",
+        "[build-dependencies]\n  once_cell = \"1\"\n",
+        "[dev-dependencies]\nother = { package = \"once_cell\", version = \"1\" }\n",
+        "[target.x.dev_dependencies]\nonce_cell = \"1\"\n",
+        "[dependencies.once_cell]\nversion = \"1\"\n",
+    ];
+    for form in forms {
+        let names = direct_dependencies(&format!("[package]\nname = \"p\"\n{form}"));
+        assert!(names.contains(&"once_cell".to_owned()), "{form}: {names:?}");
+    }
 }
 
 /// The files of the crate with `text` added at the end of `file` (a new

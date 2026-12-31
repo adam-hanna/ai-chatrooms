@@ -1971,6 +1971,50 @@ async fn a_late_return_after_a_newer_going_away_changes_nothing() {
     assert_eq!(rig.ui.events().last().unwrap().1, json!({ "cover": false }));
 }
 
+/// Verify round 2 of PR #643: the camera question of a scan gives a
+/// "going away", and on iOS no return event may come after it. Its answer
+/// ends that time away: the cover goes, and a short trip later does not
+/// lock. With no question (no "going away" since the mark), or with a
+/// second "going away" in the question, the answer changes nothing.
+#[tokio::test]
+async fn the_answer_to_the_camera_question_is_no_time_away() {
+    let clock = ManualClock::new(1_800_000_000_000);
+    let rig = rig(Plan {
+        lock_on: true,
+        answers: vec![Proof::Given],
+        clock: clock.clone(),
+        ..Plan::default()
+    })
+    .await;
+    assert!(rig.phone.unlock().await);
+    let mark = rig.phone.coming_back();
+    assert!(!rig.phone.sheet_answered(mark), "no question came");
+    rig.ui.clear();
+    rig.phone.going_away();
+    clock.advance(Duration::from_secs(10 * 60));
+    assert!(
+        rig.phone.sheet_answered(mark),
+        "the question is no time away"
+    );
+    assert_eq!(
+        rig.ui.events().last().unwrap(),
+        &(ui::PHONE_COVER.to_owned(), json!({ "cover": false })),
+        "the cover goes with no return event"
+    );
+    rig.phone.suspended().await;
+    clock.advance(Duration::from_secs(60));
+    rig.phone.resumed().await;
+    assert!(!rig.phone.is_locked(), "one minute away does not lock");
+    // A second "going away" in the question: the time away stays.
+    let mark = rig.phone.coming_back();
+    rig.phone.going_away();
+    rig.phone.going_away();
+    clock.advance(Duration::from_secs(10 * 60));
+    assert!(!rig.phone.sheet_answered(mark));
+    rig.phone.resumed().await;
+    assert!(rig.phone.is_locked(), "ten minutes away lock");
+}
+
 /// A network whose pairing waits until the test lets it go.
 struct SlowPairing {
     inner: Arc<dyn Network>,

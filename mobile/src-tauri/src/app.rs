@@ -248,7 +248,12 @@ async fn phone_pair_finish(slot: State<'_, Slot>) -> Result<ComputerView, PhoneE
 }
 
 #[tauri::command]
-async fn phone_pair_cancel(slot: State<'_, Slot>) -> Result<(), PhoneError> {
+async fn phone_pair_cancel(app: AppHandle, slot: State<'_, Slot>) -> Result<(), PhoneError> {
+    // Back also ends a scan of the pairing code (`src/scan.rs`).
+    #[cfg(mobile)]
+    crate::camera::leave(&app);
+    #[cfg(not(mobile))]
+    let _ = app;
     phone(&slot).await?.pair_cancel().await;
     Ok(())
 }
@@ -304,7 +309,17 @@ async fn phone_scan(app: AppHandle, slot: State<'_, Slot>) -> Result<String, Pho
     }
     #[cfg(mobile)]
     {
-        crate::camera::scan(&app).await
+        // The camera question of the OS gives `Suspended`, and on iOS no
+        // return event may come after it. The answer ends that time away,
+        // as the answer of the app's own prompt does (`Phone::sheet_answered`).
+        let mark = phone.coming_back();
+        let answered = || {
+            if phone.sheet_answered(mark) {
+                let phone = phone.clone();
+                tauri::async_runtime::spawn(async move { phone.tell_interest().await });
+            }
+        };
+        crate::camera::scan(&app, &answered).await
     }
     #[cfg(not(mobile))]
     {
@@ -374,22 +389,24 @@ pub fn run() {
             let Some(phone) = slot.0.borrow().clone() else {
                 return;
             };
+            // The window events of the life cycle go to the log: which events
+            // come after a system sheet of iOS is not verified on a phone
+            // (#536; design-phone 24).
             match event {
                 #[cfg(mobile)]
                 tauri::WindowEvent::Suspended => {
+                    tracing::info!("phone: window event: Suspended");
                     // The cover goes before the app is away (design 12).
                     phone.going_away();
                     // The scan covers the whole screen: it ends when the app
-                    // goes away, so that the user can type the code. A scan
-                    // that did not start waits until the app shows again
+                    // goes away, so that the user can type the code
                     // (`src/scan.rs`).
-                    let app = window.app_handle().clone();
-                    tauri::async_runtime::spawn(async move { crate::camera::stop(&app).await });
+                    crate::camera::going_away(window.app_handle());
                     tauri::async_runtime::spawn(async move { phone.tell_interest().await });
                 }
                 #[cfg(mobile)]
                 tauri::WindowEvent::Resumed => {
-                    crate::camera::back(window.app_handle());
+                    tracing::info!("phone: window event: Resumed");
                     // The mark now, on this thread: a later `Suspended` makes
                     // the task change nothing.
                     let mark = phone.coming_back();
@@ -398,12 +415,17 @@ pub fn run() {
                 // On iOS, `Suspended` is "will resign active" and also comes
                 // for a system sheet (the Face ID prompt of the app itself),
                 // after which no `Resumed` comes. The focus that comes back
-                // ends that state. Not verified on a phone (issue 4.2).
+                // ends that state. Not verified on a phone (issue 4.2). The
+                // prompt of the app lock and the camera question of a scan
+                // do not wait for it (`Phone::sheet_answered`).
                 tauri::WindowEvent::Focused(true) => {
-                    #[cfg(mobile)]
-                    crate::camera::back(window.app_handle());
+                    tracing::info!("phone: window event: Focused(true)");
                     let mark = phone.coming_back();
                     tauri::async_runtime::spawn(async move { phone.resumed_from(mark).await });
+                }
+                tauri::WindowEvent::Focused(false) => {
+                    tracing::info!("phone: window event: Focused(false)");
+                    drop(phone);
                 }
                 _ => drop(phone),
             }
