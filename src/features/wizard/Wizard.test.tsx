@@ -13,6 +13,7 @@ import type { NewRoom } from "../../bindings/NewRoom";
 import type { RepoInfo } from "../../bindings/RepoInfo";
 import type { RepoTrustInfo } from "../../bindings/RepoTrustInfo";
 import type { RoomTemplate } from "../../bindings/RoomTemplate";
+import type { TemplateFile } from "../../bindings/TemplateFile";
 import type { TemplateSummary } from "../../bindings/TemplateSummary";
 import { CoreError } from "../../core/errors";
 import { deferred, provider } from "../../state/testing";
@@ -150,6 +151,8 @@ function makeApi(change: Partial<WizardApi> = {}) {
           Promise.resolve({ id: "t2", name, agentCount: spec.agents.length, brief: spec.brief })),
     ),
     deleteTemplate: vi.fn(change.deleteTemplate ?? (() => Promise.resolve())),
+    importTemplateFile: vi.fn(change.importTemplateFile ?? (() => Promise.resolve(null))),
+    exportTemplateFile: vi.fn(change.exportTemplateFile ?? (() => Promise.resolve(null))),
     getRepoTrust: vi.fn(
       change.getRepoTrust ?? ((path: string) => Promise.resolve(trustInfo(path, false))),
     ),
@@ -1231,6 +1234,73 @@ describe("the base branch of one repository", () => {
 });
 
 describe("templates", () => {
+  test("Import template… fills the form from the file, names the file, and Start sends it", async () => {
+    const file: TemplateFile = {
+      fileName: "team.toml",
+      templateName: "Docs team",
+      room: {
+        name: "docs-pass",
+        brief: "Fix the README.",
+        repoPath: "/repo",
+        agents: [{ name: "writer", role: "Technical writer" }],
+      },
+    };
+    const api = makeApi({ importTemplateFile: () => Promise.resolve(file) });
+    const { onCreate } = renderWizard({ api });
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Import template…" })));
+    expect(api.importTemplateFile).toHaveBeenCalledTimes(1);
+    expect(api.inspectRepo).toHaveBeenCalledWith("/repo");
+    expect(text("Room name").value).toBe("docs-pass");
+    expect(row("writer")).toBeTruthy();
+    expect(
+      screen.getByText(/The form has the values of the file "team.toml" \(template "Docs team"\)/),
+    ).toBeTruthy();
+    await start();
+    const spec = lastSpec(onCreate);
+    expect(spec.name).toBe("docs-pass");
+    expect(spec.agents).toHaveLength(1);
+    expect(spec.agents[0]).toMatchObject({
+      name: "writer",
+      role: "Technical writer",
+      provider: "a",
+      permissionPreset: BUILT_IN_DEFAULTS.permissionPreset,
+      compactThreshold: BUILT_IN_DEFAULTS.compactThreshold,
+    });
+    expect(spec.moderator).toEqual(START_MODERATOR);
+    expect(spec.fullAuto).toBe(false);
+  });
+
+  test("a cancelled import changes nothing, and a failed import shows the error", async () => {
+    const api = makeApi({
+      importTemplateFile: vi
+        .fn<WizardApi["importTemplateFile"]>()
+        .mockResolvedValueOnce(null)
+        .mockRejectedValueOnce({ kind: "invalid", message: 'line 3, unknown field "colour"' }),
+    });
+    renderWizard({ api });
+    await settle();
+    fireEvent.change(text("Room name"), { target: { value: "kept" } });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Import template…" })));
+    expect(text("Room name").value).toBe("kept");
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Import template…" })));
+    expect(screen.getByRole("alert").textContent).toContain('line 3, unknown field "colour"');
+    expect(text("Room name").value).toBe("kept");
+  });
+
+  test("Export template… writes the template through the core and shows the path", async () => {
+    const api = makeApi({
+      exportTemplateFile: () => Promise.resolve({ path: "/work/team.toml", bytes: 120 }),
+    });
+    renderWizard({ api, templates: [SUMMARY] });
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Export template…" })));
+    expect(api.exportTemplateFile).toHaveBeenCalledWith("t1");
+    expect(screen.getByText(/The template was exported to/).textContent).toContain(
+      "/work/team.toml",
+    );
+  });
+
   test("Use fills the form and the moderator from the template, and Start sends its spec", async () => {
     const { api, onCreate } = renderWizard({ templates: [SUMMARY] });
     await settle();

@@ -957,6 +957,23 @@ pub struct ExportReceipt {
     pub bytes: u64,
 }
 
+/// The answer to `import_template_file` (`docs/design-template-files.md`,
+/// section 11): the checked fields of a template file. `room` holds only the
+/// fields of `NewRoom` that the file gives, in the JSON form of `NewRoom`,
+/// with a relative `repoPath` made absolute. The wizard fills each absent
+/// field (section 5).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateFile {
+    /// The name of the file, with no folder.
+    pub file_name: String,
+    /// The key `templateName` of the file.
+    pub template_name: Option<String>,
+    #[cfg_attr(test, ts(type = "Record<string, unknown>"))]
+    pub room: serde_json::Value,
+}
+
 /// The payload of `room://deleted` (`docs/design-m4.md`, section 3.4).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]

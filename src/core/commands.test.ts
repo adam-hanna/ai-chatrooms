@@ -34,6 +34,7 @@ import {
   dismissUpdateResult,
   editMember,
   exportRoom,
+  exportTemplateFile,
   getAgent,
   getAgentDefaults,
   getDataInfo,
@@ -46,6 +47,7 @@ import {
   getRoomDefaults,
   getTemplate,
   getUpdateStatus,
+  importTemplateFile,
   inspectRepo,
   listApprovalRules,
   listApprovals,
@@ -204,6 +206,9 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
   await getTemplate("t1");
   await saveTemplate("t", SPEC, false);
   await deleteTemplate("t1");
+  // #665.
+  await importTemplateFile();
+  await exportTemplateFile("t1");
   await roomTemplate("r1");
   await inspectRepo("/repo");
   await worktreeStatus("m1");
@@ -335,6 +340,8 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
     { cmd: "get_template", args: { id: "t1" } },
     { cmd: "save_template", args: { name: "t", spec: SPEC, replace: false } },
     { cmd: "delete_template", args: { id: "t1" } },
+    { cmd: "import_template_file", args: {} },
+    { cmd: "export_template_file", args: { id: "t1" } },
     { cmd: "room_template", args: { roomId: "r1" } },
     { cmd: "inspect_repo", args: { path: "/repo" } },
     { cmd: "worktree_status", args: { memberId: "m1" } },

@@ -48,7 +48,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 /// The directories that must not name a provider. M4 adds `catalog`,
-/// `notify` and `export` (`docs/design-m4.md`, sections 2 and 5.1).
+/// `notify` and `export` (`docs/design-m4.md`, sections 2 and 5.1). Issue
+/// #665 adds `template_file` (`docs/design-template-files.md`).
 const PROVIDER_FREE: &[&str] = &[
     "hub",
     "supervisor",
@@ -59,6 +60,7 @@ const PROVIDER_FREE: &[&str] = &[
     "catalog",
     "notify",
     "export",
+    "template_file",
 ];
 
 /// M4: a provider-free directory that a later issue makes. The check reads
@@ -1218,9 +1220,10 @@ fn the_crate_lint_denies_unsafe_code() {
 // The phone design (`docs/design-phone.md`, section 4.2)
 //
 // 6. `hub/`, `supervisor/`, `drivers/`, `bus_mcp/`, `store/`, `worktree/`,
-//    `catalog/` and `export/` do not use `crate::remote`, `crate::background`
-//    or the shared crate `aichatrooms_remote`. So no bus tool and no agent
-//    path reaches remote access (section 9.6).
+//    `catalog/`, `export/` and `template_file/` (#665) do not use
+//    `crate::remote`, `crate::background` or the shared crate
+//    `aichatrooms_remote`. So no bus tool and no agent path reaches remote
+//    access (section 9.6).
 // 7. `src/remote/` does not use `crate::store`, `crate::hub` or
 //    `crate::supervisor`, and does not call the accessors `store()`, `hub()`
 //    and `supervisors()` of `Core`: it calls the bodies of the commands
@@ -1238,6 +1241,7 @@ const NO_REMOTE_ACCESS: &[&str] = &[
     "worktree",
     "catalog",
     "export",
+    "template_file",
 ];
 
 /// Each path into a module of `names`, in the code (not in a comment or a

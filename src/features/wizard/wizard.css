@@ -199,3 +199,17 @@
   unicode-bidi: isolate;
   overflow-wrap: anywhere;
 }
+
+/* #665: Import template… above the template list. */
+.wizard-import {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.5rem;
+  margin-bottom: 0.75rem;
+}
+
+.wizard-import .field-error {
+  flex-basis: 100%;
+  margin: 0;
+}

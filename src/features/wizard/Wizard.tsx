@@ -40,6 +40,7 @@ import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
 import type { RoomSettings } from "../../bindings/RoomSettings";
 import type { TemplateSummary } from "../../bindings/TemplateSummary";
+import { COMMANDS } from "../../core/commands";
 import { errorText, shortenHome, shortenHomePaths } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { platform } from "../../core/platform";
@@ -73,6 +74,7 @@ import {
   checkDraft,
   chosenAfter,
   type DraftErrors,
+  defaultProvider,
   draftInUse,
   draftWanted,
   emptyAgent,
@@ -96,6 +98,7 @@ import {
   worktreeInUse,
 } from "./draft";
 import { FolderBrowser } from "./FolderBrowser";
+import { fileDraft } from "./fileDraft";
 import { type FolderApi, folderApi } from "./folderApi";
 import "./wizard.css";
 import "./wizard.phone.css";
@@ -255,12 +258,6 @@ function pathStateOf(check: RepoCheck | null, path: string): PathState {
   return check.state === "done" ? { state: "done", info: check.info } : { state: "failed" };
 }
 
-/** The provider of a new agent: a usable provider, a different one for each row where possible. */
-function defaultProvider(providers: readonly ProviderStatus[], index: number): string {
-  const usable = providers.filter((status) => status.usable);
-  return usable[index % Math.max(usable.length, 1)]?.id ?? "";
-}
-
 /** The open dialog of the wizard: the moderator, a new agent, or an agent of the list. */
 type DialogState =
   | { kind: "moderator"; value: NewModerator; opened: NewModerator }
@@ -332,6 +329,9 @@ export function Wizard(props: WizardProps): JSX.Element {
   );
   const [submitError, setSubmitError] = useState<CoreError | null>(null);
   const [templateNote, setTemplateNote] = useState<string | null>(null);
+  // #665: the import of a template file runs, or failed.
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState<CoreError | null>(null);
   const [saving, setSaving] = useState(false);
   const [dialog, setDialog] = useState<DialogState | null>(null);
   // The changes of the template list in this wizard: a saved template and a
@@ -348,6 +348,9 @@ export function Wizard(props: WizardProps): JSX.Element {
   const editButtons = useRef(new Map<number, HTMLButtonElement>());
   // The phone form: the step that shows, and the folder browser.
   const phone = platform.form === "phone";
+  // #665: only the computer opens a file panel (design-template-files 11).
+  const canImport = !phone && platform.canRun(COMMANDS.importTemplateFile);
+  const canExport = !phone && platform.canRun(COMMANDS.exportTemplateFile);
   const waiting = phone && props.createWaiting === true;
   const [step, setStep] = useState<PhoneStep>(
     props.initialView === "templates" ? "templates" : "room",
@@ -786,6 +789,33 @@ export function Wizard(props: WizardProps): JSX.Element {
     setDeletedTemplates((current) => [...current, templateId]);
   }
 
+  /**
+   * #665 (docs/design-template-files.md, sections 5 and 11): the core opens
+   * the open panel and checks the file. The form gets the fields of the file
+   * and, for each other field, the value of a new room. Nothing starts.
+   */
+  async function importFile(): Promise<void> {
+    setImporting(true);
+    setImportError(null);
+    try {
+      const file = await api.importTemplateFile();
+      if (file === null) return;
+      const result = fileDraft(file, providers, props.defaults, props.roomDefaults, newKey);
+      guardrailsChosen.current = result.guardrailsChosen;
+      setDraft(result.draft);
+      setStartRun((count) => count + 1);
+      setChecked(false);
+      setSubmitError(null);
+      setTemplateNote(result.note);
+      setRepoCheck(null);
+      inspect(result.draft.repoPath);
+    } catch (reason: unknown) {
+      setImportError(toCoreError(reason));
+    } finally {
+      setImporting(false);
+    }
+  }
+
   async function saveTemplate(name: string, replace: boolean): Promise<void> {
     const found = checkDraft(draftWanted(draft, defaults), providers, pathState, true);
     if (found.spec === null) {
@@ -1060,7 +1090,25 @@ export function Wizard(props: WizardProps): JSX.Element {
             >
               Start from a template
             </h2>
-            <TemplateList templates={templates} onUse={applyTemplate} onDelete={deleteTemplate} />
+            {canImport && (
+              <div className="wizard-import">
+                <button type="button" disabled={importing} onClick={() => void importFile()}>
+                  {importing ? "Reading the file…" : "Import template…"}
+                </button>
+                <span className="hint">A template file in JSON, TOML or YAML.</span>
+                {importError !== null && (
+                  <p className="field-error" role="alert">
+                    The file was not imported: {errorText(importError)}
+                  </p>
+                )}
+              </div>
+            )}
+            <TemplateList
+              templates={templates}
+              onUse={applyTemplate}
+              onDelete={deleteTemplate}
+              onExport={canExport ? api.exportTemplateFile : undefined}
+            />
             {templateNote !== null && (
               <p className="hint" role="status">
                 {templateNote}

@@ -1,0 +1,58 @@
+# A room template (file format version 1).
+version: 1
+templateName: "Billing team"
+name: billing-fixes
+brief: |-
+  Fix the rounding bug in the invoice totals.
+  Add a test for each currency.
+repoPath: "."
+baseBranch: main
+settings:
+  depthCap: 8
+  turnsPerAgentPerHour: 20
+  concurrentTurns: 2
+  turnBudget: 200
+  duplicateWindowSecs: 120
+  routingTimeoutSecs: 600
+  moderatorTurnsPerHour: 90
+  waitingPerAgent: 3
+agents:
+  - name: builder
+    role: Implementer
+    about: "Writes the code and the tests."
+    provider: claude
+    model: sonnet
+    effort: high
+    prompt: |-
+      You write the code.
+      Keep each change small, and run the tests before you hand off.
+    worktree: true
+    permissionPreset: edit_worktree
+    contextPolicy: compact
+    compactThreshold: 80
+  - name: reviewer
+    role: Reviewer
+    about: "Reads each change and finds the bugs."
+    provider: codex
+    model: gpt-6-luna
+    effort: medium
+    prompt: |-
+      You review each change of the builder.
+      Say what is wrong and why. Do not edit files.
+    worktree: false
+    permissionPreset: ask
+    contextPolicy: restart
+    compactThreshold: 70
+moderator:
+  name: moderator
+  settings:
+    provider: claude
+    model: haiku
+    effort: low
+    about: "Decides which messages go to which agent."
+    prompt: |-
+      You are the moderator of this room.
+      Allow a message when it moves the work forward. Refuse a message that repeats an earlier one.
+    contextPolicy: manual
+    compactThreshold: 90
+fullAuto: true

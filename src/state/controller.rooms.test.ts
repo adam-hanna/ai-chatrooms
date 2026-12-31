@@ -791,6 +791,8 @@ async function runSwitches(
     getTemplate: unused,
     saveTemplate: unused,
     deleteTemplate: unused,
+    importTemplateFile: unused,
+    exportTemplateFile: unused,
     roomTemplate: unused,
     inspectRepo: unused,
     worktreeStatus: unused,

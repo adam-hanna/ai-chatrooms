@@ -366,6 +366,12 @@ export type DraftErrors = {
  * when the default is on and `hasGit` is `true` (the room has a git
  * repository). Add agent of the members panel gives `repo?.isGit === true`.
  */
+/** The provider of a new agent: a usable provider, a different one for each row where possible. */
+export function defaultProvider(providers: readonly ProviderStatus[], index: number): string {
+  const usable = providers.filter((status) => status.usable);
+  return usable[index % Math.max(usable.length, 1)]?.id ?? "";
+}
+
 export function emptyAgent(
   provider = "",
   defaults: AgentDefaults = BUILT_IN_DEFAULTS,

@@ -113,6 +113,7 @@ binding.SettingsLimits.ts 66d2e46bda45ffdb38f6234c03dcf873c5d3d9b309a4165596751a
 binding.StayAwake.ts a0ed7766ca2de6b49f957c9c14712ff93faf9e82d7767e29ff9f7ef994573459
 binding.StopReason.ts ee7ae7c306da178ca0e97186a2c7608818ab3b18ae978178aeebef414527e4ba
 binding.SurfaceView.ts 6706aaa56e817b1356254868295a556bff55c3ca6217728c4baa1e8c354fefd4
+binding.TemplateFile.ts 9bdcfc5d562097869f89f95dcb8f231c8602bf2334468eb2a3c735ad7ff4bc54
 binding.TemplateId.ts ff675b6261fc64a4ddee8985615ebd26f46b1e1394e5f1bedfdb379ebef2e427
 binding.TemplateSummary.ts 02e7b9defdb7e088650ca4bc13ec948912c9dd1bfc1f8109fa7932fe54e2808c
 binding.TranscriptEvent.ts b71ed92c849eb10dae6a8a7b3358af757133a437dcab2d14c81eae9dc3e1ab02
@@ -167,6 +168,7 @@ command.dismiss_update_result desktop_only change confirm=never
 command.edit_member phone change confirm=when
 command.edit_member.args expectedPreset:PermissionPreset memberId:MemberId settings:AgentSettings
 command.export_room desktop_only read confirm=never
+command.export_template_file desktop_only read confirm=never
 command.get_agent phone read confirm=never
 command.get_agent.args memberId:MemberId
 command.get_agent_defaults phone read confirm=never
@@ -189,6 +191,7 @@ command.get_room_defaults.args -
 command.get_template phone read confirm=never
 command.get_template.args id:TemplateId
 command.get_update_status desktop_only read confirm=never
+command.import_template_file desktop_only read confirm=never
 command.inspect_repo phone read confirm=never
 command.inspect_repo.args path:String
 command.list_approval_rules phone read confirm=never

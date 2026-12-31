@@ -99,7 +99,7 @@ Seven flows define v1. Each is something the user does entirely inside the app. 
 
 1. The user clicks New room and enters a name, a brief, and optionally a repo path.
 2. The user sets the moderator of the room: name, provider, model, effort, prompt and context policy (M5; M2 to M4: the user marked one agent, or none). The step starts from the defaults of the settings, so the user can leave it as it is. The moderator has no worktree and no permission preset (section 6.4; `docs/design-m5.md`, section 13).
-3. The user adds agents, from scratch or from a saved template. Each agent has: name, role, provider, model, effort, prompt, permission preset, and worktree on or off. No agent is marked as the moderator.
+3. The user adds agents, from scratch or from a saved template. Each agent has: name, role, provider, model, effort, prompt, permission preset, and worktree on or off. No agent is marked as the moderator. (v0.2.0, #665) The user can also fill the whole form from a template file in JSON, TOML or YAML (Import template…). The core opens the file panel, reads the file and checks it; the import starts nothing and saves nothing. Each field that the file does not give gets the value of a new room. A template file never holds the trust of a repository, an "Always allow" rule, "Use my API key" or an adopted session (`docs/design-template-files.md`).
 4. The user clicks Start. The supervisor creates worktrees and starts every agent's session with the protocol card, the brief and the agent's prompt (section 8.2). Each agent shows Ready when its first turn completes.
 5. The user posts the first message, which is normally the task.
 
@@ -1237,7 +1237,7 @@ Notes:
 - `rooms.next_seq` is read and incremented in the same transaction that inserts the message.
 - The supervisor claims deliveries with an input ID before the driver returns the turn ID, and one turn can answer two inputs (section 6.1). Thus a delivery in `in_turn` holds `input_id`, and `turn_id` is set when the turn completes.
 - The first migration of M1 creates the tables that M1 uses: `rooms`, `members`, `sessions`, `messages`, `deliveries`, `turns`, `turn_events` and `child_processes`. `routing_decisions`, `room_events` and `templates` come with M2, and `approvals` with M3 (`docs/design.md`, section 3).
-- A room template's `spec_json` and the New room form share one TypeScript and one Rust type.
+- A room template's `spec_json` and the New room form share one TypeScript and one Rust type. A template file (v0.2.0, #665) has the fields of that type with the same names, and two more: `version` and `templateName`. No second type holds the fields, so a new field of `NewRoom` is in the file format with no other change (`docs/design-template-files.md`, section 3).
 - M4 adds two type values and no migration (`docs/design-m4.md`, sections 3.3 and 4.1). `turn_events.type` `steered`: an urgent message that the supervisor steered into the running turn, with the payload `{ "inputId", "text" }` (section 11.5). `room_events.type` `route_changed`: a member started a session on another route than its last session (section 5 (e)). Both columns are `TEXT` with no `CHECK`.
 - M4 deletes the rows of a closed room on Delete room (section 12, "Data at rest").
 - M5 adds one migration (`docs/design-m5.md`, section 8.1): `routing_decisions.notice_seq`, `members.roster_at`, `rooms.moderator_turns`, and `replace_count` in `members` and in `sessions` (a session from before a replace of the moderator is never resumed, and the hub refuses its claims, its decisions and its messages). It adds values and no `CHECK`: the decision actions `allow`, `redirect` and `refuse`, the message kind `decision`, and the room events `moderator_set`, `gate_notice` and `earlier_moderator_replaced`. `routing_state` gets no new value (section 7.2). The migration changes no message, no delivery and no preset of an earlier version. It raises the roster revision of each room, so that each agent gets the prompts of the other agents one time, and it adds one timeline notice to each room. A later migration of M5 (issue #428) adds `members.about` with an empty text: an earlier room opens with no descriptions, and nothing else changes for it.
@@ -1252,7 +1252,7 @@ The main window has three columns: rooms on the left, the selected room's timeli
 ### 11.1 Rooms sidebar
 
 - One row per room: name, state (Running, Paused, Quiet, Closed), unread count, and a badge when an agent in it needs approval or a message waits for a decision of the human. (M5) A room with no moderator shows "No moderator". A room with a message that waits for a decision shows the count, and not Quiet. (v0.2.0, #500) A room with the switch "Full auto for every agent" on shows "Full auto" next to its name.
-- Buttons: New room, Templates, Settings.
+- Buttons: New room, Templates, Settings. (v0.2.0, #665) The template list (Templates, and "Start from a template" in the New room wizard) has Import template…, and each template has Export template… (section 4, F1). Only the computer shows them.
 
 ### 11.2 Room timeline
 
@@ -1277,7 +1277,7 @@ Each agent is a card showing name, role, provider, model, effort, state, context
 
 Card actions: Transcript (it shows the view "Agents" with that agent, section 11.5; owner decision of 28 December 2026, #489), Stop turn, Compact, Restart with handoff, Hold, Edit, Remove. (M5) Edit and Add agent open a dialog (section 11.6). Actions the driver does not support are hidden. Both v1 drivers support each action. The "what to keep" field of Compact shows a note when the driver has `compact_keep: false`: the agent gets the text with its next turn (section 8.4).
 
-Panel actions: Add agent, Pause or Resume room, Close room, Room settings, Save as template. M4 adds Export room (with the warning of section 11.8) and, for a closed room, Delete room (section 12; `docs/design-m4.md`, sections 8.2, 8.3 and 14.3).
+Panel actions: Add agent, Pause or Resume room, Close room, Room settings, Save as template. M4 adds Export room (with the warning of section 11.8) and, for a closed room, Delete room (section 12; `docs/design-m4.md`, sections 8.2, 8.3 and 14.3). (v0.2.0, #665) A saved template can go to a file: Export template… in the template list (section 11.1), with the save panel of the core. The phone does not show it.
 
 ### 11.5 The view "Agents"
 

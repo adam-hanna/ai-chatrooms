@@ -1199,6 +1199,9 @@ fn valid_args(command: &str) -> Value {
         "set_remote_access" => json!({ "change": { "kind": "turn_off" } }),
         // #605: the notices file of the package.
         "third_party_notices" => json!({}),
+        // #665 (`docs/design-template-files.md`, section 11).
+        "import_template_file" => json!({}),
+        "export_template_file" => json!({ "id": "t1" }),
         other => panic!("give the arguments of the new command {other} in valid_args"),
     }
 }

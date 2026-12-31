@@ -57,6 +57,7 @@ export default defineConfig({
         text: 'Reference',
         items: [
           { text: 'Settings', link: '/reference/settings' },
+          { text: 'Template file format', link: '/reference/template-file' },
           { text: 'Your data, logs and privacy', link: '/reference/data-and-privacy' },
           { text: 'Known limits and troubleshooting', link: '/reference/limits-and-troubleshooting' },
         ],

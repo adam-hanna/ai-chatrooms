@@ -72,6 +72,9 @@ const NEVER_ON_A_PHONE: &[&str] = &[
     "set_remote_access",
     // The notices file of the desktop package (#605)
     "third_party_notices",
+    // Template files (docs/design-template-files.md, section 11)
+    "export_template_file",
+    "import_template_file",
 ];
 
 /// Test 4: a phone command whose body `commands::<name>_with` comes with a

@@ -1,6 +1,7 @@
 // The list of room templates (PRD 11.4; docs/design-m2.md, sections 10 and
 // 11.5): start a room from a template, or delete a template. The New room
-// wizard shows it.
+// wizard shows it. #665: the computer also writes a template to a file
+// (Export template…, docs/design-template-files.md, section 11).
 //
 // The phone form (docs/design-phone.md, section 14.2, "Templates"; phone
 // issue 3.3): a list with a menu for each template. The menu is a sheet with
@@ -8,12 +9,14 @@
 // sheet for at most 30 s (`usePageWrite`).
 
 import { type JSX, useEffect, useId, useRef, useState } from "react";
+import type { ExportReceipt } from "../../bindings/ExportReceipt";
 import type { TemplateSummary } from "../../bindings/TemplateSummary";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { platform } from "../../core/platform";
 import { Modal } from "../roomSettings/Modal";
 import { PAGE_WRITE_LATE_TEXT, pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
+import { pathText } from "../roomSettings/RoomActions";
 import "./templates.css";
 import "./templates.phone.css";
 import { ActionsOffNote, useActionsOff } from "../actionsOff/actionsOff";
@@ -27,6 +30,11 @@ export type TemplateListProps = {
   onUse: (id: string) => Promise<void>;
   /** Deletes the template. Rejects with a `CoreError`. */
   onDelete: (id: string) => Promise<void>;
+  /**
+   * #665: writes the template to a file; the core opens the save panel.
+   * `null`: the user cancelled. Absent: no Export button (the phone).
+   */
+  onExport?: ((id: string) => Promise<ExportReceipt | null>) | undefined;
 };
 
 export function TemplateList(props: TemplateListProps): JSX.Element {
@@ -41,22 +49,34 @@ export function TemplateList(props: TemplateListProps): JSX.Element {
           template={template}
           onUse={props.onUse}
           onDelete={props.onDelete}
+          onExport={props.onExport}
         />
       ))}
     </ul>
   );
 }
 
+type Action = "use" | "delete" | "export";
+
+/** The start of the text of a failed action. */
+const FAILED_TEXT: Record<Action, string> = {
+  use: "The template could not be read: ",
+  delete: "The template was not deleted: ",
+  export: "The template was not exported: ",
+};
+
 function TemplateRow(props: {
   template: TemplateSummary;
   onUse: (id: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
+  onExport?: ((id: string) => Promise<ExportReceipt | null>) | undefined;
 }): JSX.Element {
   const { template } = props;
   const id = useId();
-  const [busy, setBusy] = useState<"use" | "delete" | null>(null);
+  const [busy, setBusy] = useState<Action | null>(null);
   const [confirming, setConfirming] = useState(false);
-  const [error, setError] = useState<{ action: "use" | "delete"; error: CoreError } | null>(null);
+  const [error, setError] = useState<{ action: Action; error: CoreError } | null>(null);
+  const [exported, setExported] = useState<ExportReceipt | null>(null);
   const confirmButton = useRef<HTMLButtonElement>(null);
   const deleteButton = useRef<HTMLButtonElement>(null);
   // Design 12 (issue #632): the delete is off while the phone has no connection.
@@ -88,6 +108,21 @@ function TemplateRow(props: {
     }
   }, [confirming]);
 
+  async function exportFile(
+    onExport: (id: string) => Promise<ExportReceipt | null>,
+  ): Promise<void> {
+    setBusy("export");
+    setError(null);
+    setExported(null);
+    try {
+      setExported(await onExport(template.id));
+    } catch (reason: unknown) {
+      setError({ action: "export", error: toCoreError(reason) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
   async function run(action: "use" | "delete"): Promise<void> {
     setBusy(action);
     setError(null);
@@ -109,9 +144,7 @@ function TemplateRow(props: {
   const agents = template.agentCount === 1 ? "1 agent" : `${template.agentCount} agents`;
   const errorLine = error !== null && (
     <p className="field-error templates-error" role="alert">
-      {error.action === "use"
-        ? "The template could not be read: "
-        : "The template was not deleted: "}
+      {FAILED_TEXT[error.action]}
       {errorText(error.error)}
     </p>
   );
@@ -241,6 +274,19 @@ function TemplateRow(props: {
         >
           {busy === "use" ? "Reading…" : "Use"}
         </button>
+        {props.onExport !== undefined && (
+          <button
+            type="button"
+            disabled={busy !== null}
+            aria-describedby={`${id}-name`}
+            onClick={() => {
+              const onExport = props.onExport;
+              if (onExport !== undefined) void exportFile(onExport);
+            }}
+          >
+            {busy === "export" ? "Exporting…" : "Export template…"}
+          </button>
+        )}
         <button
           type="button"
           ref={deleteButton}
@@ -251,6 +297,15 @@ function TemplateRow(props: {
           Delete
         </button>
       </div>
+      {exported !== null && (
+        <p className="hint" role="status">
+          The template was exported to{" "}
+          <bdi className="templates-untrusted" dir="ltr">
+            {pathText(exported.path)}
+          </bdi>
+          .
+        </p>
+      )}
       {confirming && (
         <fieldset className="templates-confirm" aria-label={`Delete the template ${template.name}`}>
           <p>
@@ -270,14 +325,7 @@ function TemplateRow(props: {
           </button>
         </fieldset>
       )}
-      {error !== null && (
-        <p className="field-error templates-error" role="alert">
-          {error.action === "use"
-            ? "The template could not be read: "
-            : "The template was not deleted: "}
-          {errorText(error.error)}
-        </p>
-      )}
+      {errorLine}
     </li>
   );
 }

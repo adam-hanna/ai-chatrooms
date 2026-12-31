@@ -76,6 +76,8 @@ function makeApi(): WizardApi {
     ),
     saveTemplate: vi.fn(() => Promise.resolve({ id: "t2", name: "x", agentCount: 0, brief: "" })),
     deleteTemplate: vi.fn(() => Promise.resolve()),
+    importTemplateFile: vi.fn(() => Promise.resolve(null)),
+    exportTemplateFile: vi.fn(() => Promise.resolve(null)),
     getRepoTrust: vi.fn((path: string) =>
       Promise.resolve({ path, root: path, trusted: false, settings: [], instructions: [] }),
     ),
@@ -254,6 +256,19 @@ describe("the steps", () => {
     expect(shownSteps()).toEqual(["Room"]);
     expect(field("Room name").value).toBe("From template");
     expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  test("the phone shows no Import template… and no Export template… (#665)", async () => {
+    renderWizard({
+      initialView: "templates",
+      templates: [{ id: "t1", name: "Pair", agentCount: 0, brief: "" }],
+    });
+    await settle();
+    expect(screen.queryByRole("button", { name: "Import template…" })).toBeNull();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Menu" })));
+    const menu = screen.getByRole("dialog", { name: "Pair" });
+    expect(within(menu).queryByRole("button", { name: "Export template…" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Export template…" })).toBeNull();
   });
 
   test("Start with an error shows the step of the first error", async () => {
