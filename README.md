@@ -32,11 +32,16 @@ The installer has no signature, so Windows shows a warning before it runs. It ne
 
 Use the Debian package on Debian 12 or later and Ubuntu 22.04 or later, and the AppImage on other distributions with glibc 2.35 or later, on x64. Both need git. The preview did not run with a real CLI. [Linux (preview)](https://adam-hanna.github.io/ai-chatrooms/install#linux) gives each step and the limits.
 
+### Phone app (from version 0.2.0)
+
+A phone app for Android and the iPhone controls the app on your computer. It needs remote access, which is a preview and is off by default, and the iPhone app is experimental. On 31 December 2026, no part of the phone app had run on a real phone, on mobile data or through a public relay. "A paired phone can do almost all that you can do at this computer. Pair only your own phone." [The phone app](https://adam-hanna.github.io/ai-chatrooms/guide/phone) and [Remote access](https://adam-hanna.github.io/ai-chatrooms/guide/remote-access) give each step and each limit.
+
 ## Privacy
 
 - The app keeps its data on your computer. It has no account and no telemetry.
 - From version 0.2.0, the app asks GitHub for one public file to find a new version. The requests hold no identifier and no data of your rooms. The switch "Check for updates" in the settings turns it off.
-- Agents run on your subscription login. The app needs no API key and stores no credential.
+- Remote access (from version 0.2.0, off by default) connects the computer to your paired phones, through a relay when no direct path exists. The content is encrypted from end to end. "The company that runs the relay can see your IP address and when you use the app, but not what you write. A relay that does not follow its protocol can also show all the IP addresses of this computer, also those of your local network, to a device of its choice." "While remote access is on, a device that knows the address of this computer in the app can find its IP addresses. A removed phone and a person who saw the QR code know this address." See [Before you turn it on](https://adam-hanna.github.io/ai-chatrooms/guide/remote-access#before).
+- Agents run on your subscription login. The app needs no API key and stores no credential. The one exception, from version 0.2.0: the keys of remote access, only in the key store of your system.
 - The agent CLIs send your prompts and the files that the agents read to their providers, as they do in a terminal.
 - An export and a debug log can hold secrets. Check them before you share them.
 
@@ -89,4 +94,4 @@ The workflow `.github/workflows/pages.yml` builds the site and checks its links 
 
 ## License
 
-See `LICENSE`. The licences of the third-party code in the app are in `THIRD-PARTY-NOTICES.txt` in each package, and in the app under Settings, Updates, **Third-party notices** ([Third-party notices](https://adam-hanna.github.io/ai-chatrooms/reference/settings#third-party-notices)). `pnpm notices` writes the file and checks each licence against `scripts/notices/allow.json`; `pnpm bundle` and the release builds run it. The AppImage also holds the copyright file of each Ubuntu package that it holds, and its notices name each of these packages with the source of its exact version (`scripts/notices/system.json`). Each release holds the source of the GPL and LGPL code of the AppImage in `AI-Chatrooms_<version>_AppImage-sources.tar` (`scripts/appimage-sources.mjs`).
+See `LICENSE`. The licences of the third-party code in the app are in `THIRD-PARTY-NOTICES.txt` in each package, and in the app under Settings, Updates, **Third-party notices** (in the phone app: This phone, About) ([Third-party notices](https://adam-hanna.github.io/ai-chatrooms/reference/settings#third-party-notices)). `pnpm notices` writes the file and checks each licence against `scripts/notices/allow.json`; `pnpm bundle` and the release builds run it. The AppImage also holds the copyright file of each Ubuntu package that it holds, and its notices name each of these packages with the source of its exact version (`scripts/notices/system.json`). Each release holds the source of the GPL and LGPL code of the AppImage in `AI-Chatrooms_<version>_AppImage-sources.tar` (`scripts/appimage-sources.mjs`).

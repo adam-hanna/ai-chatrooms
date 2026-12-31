@@ -62,6 +62,12 @@ The path and the size of the database, the log folder, and **Show in file manage
 
 **Database copies** lists each copy that the app made before a new version changed the database, for example "Before the update to 0.2.1, made Dec 29, 2026 (4.0 MB). Version 0.2.0 opens this copy." **Delete…** asks first, then deletes each copy. With no copy, you cannot go back to the earlier version of the app with a copy. See [The database copy](../install#database-copy).
 
+## Remote access {#remote-access}
+
+From version 0.2.0. Off by default. The switch, **Pair a phone**, the list of paired phones with **Remove**, **Start at login**, **Keep the computer awake**, **Own relay** and **Reset remote access…**. [Remote access](../guide/remote-access#settings) tells what each one does, and [The phone app](../guide/phone) tells how to pair a phone.
+
+On the phone, this group is **This phone**: see [This phone](../guide/phone#this-phone).
+
 ## Updates {#updates}
 
 - The version of the app, and **Third-party notices**: see [Third-party notices](#third-party-notices).
@@ -78,5 +84,6 @@ The app contains code of other projects: the Rust crates of the program and the 
 - **macOS:** `AI Chatrooms.app/Contents/Resources/THIRD-PARTY-NOTICES.txt`.
 - **Windows:** in the install folder, next to the app.
 - **Linux:** `/usr/lib/AI Chatrooms/THIRD-PARTY-NOTICES.txt` for the Debian package, and the same path inside the AppImage.
+- **The phone app** (from version 0.2.0): `assets/THIRD-PARTY-NOTICES.txt` in the `.apk`, and `Payload/AI Chatrooms.app/assets/THIRD-PARTY-NOTICES.txt` in the `.ipa`. On the phone, **This phone**, group **About**, has the same button **Third-party notices**. The file of the Android app also lists the Android libraries in the program, each under an open-source licence.
 
 The AppImage also holds files of the system that built it (Ubuntu 22.04), for example the libraries of WebKitGTK, GTK and GLib. It holds the copyright file of each of these Ubuntu packages in `usr/share/doc/<package>/copyright`. Each licence text that a copyright file names in `/usr/share/common-licenses` (for example the GPL and the LGPL) is at the same path in the AppImage. Its notices thus have one more section: for each package, its version, its files, where the source of that exact version is, and the path of its copyright file in the AppImage. The section also names the tools that make the AppImage, with their licence texts, and repeats the texts of `usr/share/common-licenses`. Each release holds the source of the GPL and LGPL code of the AppImage next to it, in the file `AI-Chatrooms_<version>_AppImage-sources.tar`: the exact Ubuntu source packages of these libraries, and the source of the LGPL part of the AppImage runtime (libfuse). The section names the folder of each package in this file. The Launchpad page of each package is a second place to get its source. The Debian package uses the libraries of your system, so its notices do not have this section.
