@@ -14,6 +14,8 @@
 //! after the permission answer, the end at the time limit, when the app goes
 //! away and at Back, and no `cancel` in the set-up time of a scan.
 
+use std::sync::Arc;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tauri::plugin::{Builder, PluginHandle, TauriPlugin};
@@ -24,8 +26,9 @@ use tauri_plugin_barcode_scanner as _;
 
 use aichatrooms_remote::client::BoxFuture;
 
+use crate::phone::Phone;
 use crate::phone::PhoneError;
-use crate::scan::{Failed, LIMITS, ScanState, Scanner};
+use crate::scan::{Failed, LIMITS, Permission, ScanState, Scanner};
 
 // The binding of the Swift class: one of the two places of the phone crate
 // where a macro of Tauri makes unchecked code (`src/ios_binding.rs`).
@@ -46,14 +49,47 @@ struct Scanned {
 }
 
 impl Scanner for Plugin {
-    fn permission(&self) -> BoxFuture<'_, Result<bool, Failed>> {
+    /// `checkPermissions` first: a decided permission ("granted" or
+    /// "denied") shows no question, so no request goes out and `asked` is
+    /// `false`. Else ("prompt", and on Android "prompt-with-rationale")
+    /// `requestPermissions` shows the camera question of the OS.
+    fn permission(&self) -> BoxFuture<'_, Result<Permission, Failed>> {
         Box::pin(async move {
+            let camera = |answer: &Value| {
+                answer
+                    .get("camera")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            };
+            let state: Value = self
+                .0
+                .run_mobile_plugin_async("checkPermissions", json!({}))
+                .await
+                .map_err(|_| Failed)?;
+            match camera(&state).as_deref() {
+                Some("granted") => {
+                    return Ok(Permission {
+                        granted: true,
+                        asked: false,
+                    });
+                }
+                Some("denied") => {
+                    return Ok(Permission {
+                        granted: false,
+                        asked: false,
+                    });
+                }
+                _ => {}
+            }
             let answer: Value = self
                 .0
                 .run_mobile_plugin_async("requestPermissions", json!({}))
                 .await
                 .map_err(|_| Failed)?;
-            Ok(answer.get("camera").and_then(Value::as_str) == Some("granted"))
+            Ok(Permission {
+                granted: camera(&answer).as_deref() == Some("granted"),
+                asked: true,
+            })
         })
     }
 
@@ -101,17 +137,13 @@ pub fn init() -> TauriPlugin<Wry> {
         .build()
 }
 
-/// Asks for the camera, then reads one QR code. Gives its text.
-/// `answered` runs when the permission question gets its answer, and tells
-/// if the camera may start (`false` when the app is locked).
-pub async fn scan(
-    app: &AppHandle,
-    answered: &(dyn Fn() -> bool + Sync),
-) -> Result<String, PhoneError> {
+/// Asks for the camera, then reads one QR code ([`Phone::scan_code`]).
+/// Gives its text.
+pub async fn scan(app: &AppHandle, phone: &Arc<Phone>) -> Result<String, PhoneError> {
     let camera = app
         .try_state::<Camera>()
         .ok_or_else(|| PhoneError::unavailable("The camera is not ready."))?;
-    camera.state.scan(&camera.plugin, LIMITS, answered).await
+    phone.scan_code(&camera.state, &camera.plugin, LIMITS).await
 }
 
 /// Ends the scan `id` after its set-up time, in a task.
@@ -167,12 +199,16 @@ pub async fn probe(app: &AppHandle) {
         return;
     }
     tracing::info!("phone: scan probe: the scan starts");
+    let Some(camera) = app.try_state::<Camera>() else {
+        tracing::info!("phone: scan probe: the camera is not ready");
+        return;
+    };
     // The probe logs no code, so it needs no check of the lock.
-    let answered = || {
-        tracing::info!("phone: scan probe: the permission step answered");
+    let answered = |asked: bool| {
+        tracing::info!(asked, "phone: scan probe: the permission step answered");
         true
     };
-    match scan(app, &answered).await {
+    match camera.state.scan(&camera.plugin, LIMITS, &answered).await {
         Ok(_) => tracing::info!("phone: scan probe: a code was read"),
         Err(error) => tracing::info!("phone: scan probe: {}: {}", error.kind, error.message),
     }

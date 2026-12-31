@@ -61,6 +61,7 @@ use crate::lock::{self, Lock};
 use crate::notices::{self, Notice, Notifier};
 use crate::plog::LogBuffer;
 use crate::proof::{self, Reads};
+use crate::scan::{Limits, ScanState, Scanner};
 use crate::settings::{Patch, PhoneSettings, SettingsFile};
 use crate::ui::{self, Ui};
 
@@ -567,16 +568,55 @@ impl Phone {
         proof
     }
 
+    /// Reads a pairing QR code with the camera `scanner` of `state` (#613;
+    /// design 8.1). The camera starts only when the app is unlocked and in
+    /// front after the permission step, and a code that comes while the app
+    /// is locked does not go to the webview.
+    ///
+    /// # Errors
+    ///
+    /// Locked, or the error of the scan.
+    pub async fn scan_code(
+        self: &Arc<Self>,
+        state: &ScanState,
+        scanner: &dyn Scanner,
+        limits: Limits,
+    ) -> Result<String, PhoneError> {
+        let since = self.ticket()?;
+        let mark = self.coming_back();
+        let answered = |asked: bool| self.camera_answered(mark, asked);
+        let result = state.scan(scanner, limits, &answered).await;
+        self.release(since, result, PhoneError::locked())
+    }
+
+    /// The permission step of a scan that started at the mark `mark` got
+    /// its answer. Only when the OS showed the camera question (`asked`)
+    /// does the answer apply the return rule of the lock
+    /// ([`Phone::sheet_answered`]). With no question, the plugin answers at
+    /// once, and a "going away" since `mark` is a real one: the answer
+    /// changes nothing. `true` when the camera may start: the app is
+    /// unlocked and in front.
+    fn camera_answered(self: &Arc<Self>, mark: u64, asked: bool) -> bool {
+        if asked && self.sheet_answered(mark) {
+            let phone = self.clone();
+            tokio::spawn(async move { phone.tell_interest().await });
+        }
+        let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        !self.lock.is_locked() && self.lock.is_front()
+    }
+
     /// A sheet of the OS that the app opened got its answer: the camera
-    /// question of a scan (#613), taken at the mark `mark` before the
-    /// question. The answer comes only while the app is in front, and iOS
-    /// may send no return event after a system sheet. So when exactly one
-    /// "going away" came since `mark` and no return took it, the answer
-    /// applies the return rule of the lock ([`Phone::resumed_from`]): a time
-    /// away of [`crate::lock::LOCK_AFTER`] or more locks, then the cover
-    /// goes. The answer proves nothing about who holds the phone, so it
-    /// never ends a time away with no check, as the proof of the app's own
-    /// prompt does. `true` when the rule ran: then tell the computer
+    /// question of a scan (#613), with the mark `mark` taken before the
+    /// question. Call it only when the OS showed the question: the user can
+    /// answer a question only while the app is in front (iOS: a tap;
+    /// Android: the answer comes at the return to the app). iOS may send no
+    /// return event after a system sheet. So when exactly one "going away"
+    /// came since `mark` and no return took it, the answer applies the
+    /// return rule of the lock ([`Phone::resumed_from`]): a time away of
+    /// [`crate::lock::LOCK_AFTER`] or more locks, then the cover goes. The
+    /// answer proves nothing about who holds the phone, so it never ends a
+    /// time away with no check, as the proof of the app's own prompt does.
+    /// `true` when the rule ran: then tell the computer
     /// ([`Phone::tell_interest`]).
     pub fn sheet_answered(&self, mark: u64) -> bool {
         self.returned_at(mark + 1).is_some()

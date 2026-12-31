@@ -360,7 +360,8 @@ fn the_direct_dependencies_are_the_known_ones() {
 }
 
 /// Each problem of the manifest `text` of a local plugin: no forbid lint
-/// for unchecked code, or a direct dependency that is not in
+/// for unchecked code, a macro crate (its macros could bring code into the
+/// phone crate), or a direct dependency that is not in
 /// [`PLUGIN_DEPENDENCIES`].
 fn plugin_problems(text: &str) -> Vec<String> {
     let manifest: toml::Table = text.parse().unwrap();
@@ -372,6 +373,12 @@ fn plugin_problems(text: &str) -> Vec<String> {
     let mut problems = Vec::new();
     if lint != Some("forbid") {
         problems.push(format!("the lint of unchecked code is {lint:?}"));
+    }
+    let lib = manifest.get("lib");
+    for key in ["proc-macro", "proc_macro"] {
+        if lib.and_then(|lib| lib.get(key)).is_some() {
+            problems.push(format!("a macro crate ({key} in [lib])"));
+        }
     }
     let names = direct_dependencies(text);
     if names != PLUGIN_DEPENDENCIES {
@@ -402,6 +409,10 @@ fn the_local_plugins_forbid_unchecked_code_and_have_known_dependencies() {
         assert!(!plugin_problems(&weak).is_empty());
         let more = format!("{text}\n[target.x.dependencies]\nonce_cell = \"1\"\n");
         assert!(!plugin_problems(&more).is_empty());
+        for key in ["proc-macro", "proc_macro"] {
+            let macros = format!("{text}\n[lib]\n{key} = true\n");
+            assert!(!plugin_problems(&macros).is_empty(), "{key}");
+        }
     }
 }
 
