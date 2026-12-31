@@ -352,10 +352,11 @@ jobs:
         run: pnpm phone:lint
       - name: Tests of the phone crate
         run: pnpm phone:test
-      # The licence notices of both phone targets, with no package (#611):
+      # The licence notices of each release target, with no package (#611):
       # a desktop build checks only the desktop targets, so a pull request
-      # sees a licence fault of the phone here. The npm packages of the file
-      # come from node_modules.
+      # sees a licence fault of the phone here. Only a run of each target
+      # warns about an unused entry for both apps (a warning, as before
+      # #611). The npm packages of the file come from node_modules.
       - run: pnpm install --frozen-lockfile
-      - name: Licence notices of the phone app (check only)
-        run: node scripts/third-party-notices.mjs --check phone
+      - name: Licence notices of each release target (check only)
+        run: node scripts/third-party-notices.mjs --check all

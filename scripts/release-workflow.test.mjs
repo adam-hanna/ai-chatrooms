@@ -1487,14 +1487,14 @@ describe("the phone in ci.yml", () => {
       "pnpm phone:fmt:check",
       "pnpm phone:lint",
       "pnpm phone:test",
-      // The licence notices of both phone targets (#611), after the install.
-      "node scripts/third-party-notices.mjs --check phone",
+      // The licence notices of each release target (#611), after the install.
+      "node scripts/third-party-notices.mjs --check all",
     ]) {
       expect(text).toContain(`run: ${script}`);
     }
     expect(text.indexOf("run: pnpm install --frozen-lockfile")).toBeGreaterThan(0);
     expect(text.indexOf("run: pnpm install --frozen-lockfile")).toBeLessThan(
-      text.indexOf("--check phone"),
+      text.indexOf("--check all"),
     );
     expect(text).toContain("workspaces: mobile/src-tauri");
     expect(ciJobs.get("phone_changes")).toContain("    timeout-minutes: 5");
@@ -1699,9 +1699,20 @@ describe("mobile.yml", () => {
         "--config src-tauri/tauri.notices.conf.json",
       );
     }
+    // The Android release builds check the Android libraries before the build:
+    // the init script goes into init.d before `tauri android build`.
+    for (const lines of [job("android"), mobileJobs.get("android_release")]) {
+      const all = lines.join("\n");
+      const init = all.indexOf(
+        'cp "$GITHUB_WORKSPACE/mobile/scripts/android-libraries.init.gradle" "$HOME/.gradle/init.d/"\n',
+      );
+      expect(init).toBeGreaterThan(all.indexOf('mkdir -p "$HOME/.gradle/init.d"\n'));
+      expect(all.indexOf('"$tauri" android build ')).toBeGreaterThan(init);
+    }
     // The debug builds of mobile.yml have no notices: no release ships them.
     for (const name of ["android", "ios"]) {
       expect(mobileJobs.get(name).join("\n"), name).not.toContain("tauri.notices.conf.json");
+      expect(mobileJobs.get(name).join("\n"), name).not.toContain("android-libraries.init.gradle");
     }
     const overlay = JSON.parse(
       readFileSync(join(root, "mobile", "src-tauri", "tauri.notices.conf.json"), "utf8"),

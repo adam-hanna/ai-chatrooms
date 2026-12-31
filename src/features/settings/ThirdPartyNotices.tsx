@@ -75,7 +75,7 @@ export function NoticesButton(props: NoticesButtonProps): JSX.Element {
           <h2 id={`${id}-title`}>Third-party notices</h2>
           <p>
             The app contains code of other projects. These are their names, versions, licences and
-            licence texts.
+            licence texts. Where the notices do not copy the text of some terms, they give its link.
           </p>
           {shown.kind === "loading" && <p aria-live="polite">Reading the notices…</p>}
           {shown.kind === "error" && (

@@ -1004,8 +1004,12 @@ jobs:
           tauri="$GITHUB_WORKSPACE/node_modules/.bin/tauri"
           "$tauri" android init --ci
           # The licence notices (#611): the file of the target, then the
-          # overlay that puts it in the .apk.
+          # overlay that puts it in the .apk. The init script compares the
+          # Android libraries of the build with the reviewed list before the
+          # first task of the app module.
           node "$GITHUB_WORKSPACE/scripts/third-party-notices.mjs" --target aarch64-linux-android
+          mkdir -p "$HOME/.gradle/init.d"
+          cp "$GITHUB_WORKSPACE/mobile/scripts/android-libraries.init.gradle" "$HOME/.gradle/init.d/"
           "$tauri" android build --apk --target aarch64 --ci --config src-tauri/tauri.notices.conf.json
 
       - name: Make the release file

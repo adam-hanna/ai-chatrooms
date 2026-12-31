@@ -1,0 +1,70 @@
+// The Android libraries of the release .apk (#611, docs/design-phone.md,
+// section 20.1). The release jobs copy this init script to
+// ~/.gradle/init.d/ before `tauri android build`.
+//
+// Before the first task of the app module (`preBuild`), the task
+// `aichatroomsAndroidLibraries` writes each Maven library of the resolved
+// release runtime classpath (`universalReleaseRuntimeClasspath`), one
+// `group:name:version` on each line, to
+// mobile/src-tauri/target/android-libraries.txt. The versions are the
+// versions that Gradle selected, not the declared ones. Then it runs
+// `node scripts/android-libraries.mjs --check <file>`, which fails on each
+// difference with the reviewed file scripts/notices/android-libraries.json.
+// So the build stops before it compiles or packages anything.
+
+gradle.projectsEvaluated { g ->
+    // An init script of init.d also runs for the nested builds (buildSrc):
+    // only the main build has the app module.
+    if (g.parent != null) return
+    def app = g.rootProject.findProject(":app")
+    if (app == null) {
+        throw new GradleException("android-libraries: the build has no project :app")
+    }
+    def configuration = app.configurations.findByName("universalReleaseRuntimeClasspath")
+    if (configuration == null) {
+        throw new GradleException("android-libraries: :app has no configuration universalReleaseRuntimeClasspath")
+    }
+    // mobile/src-tauri/gen/android -> the root of the repository.
+    def repo = new File(g.rootProject.rootDir, "../../../..").canonicalPath
+    def out = new File(repo, "mobile/src-tauri/target/android-libraries.txt").path
+    def script = new File(repo, "scripts/android-libraries.mjs").path
+    def root = configuration.incoming.resolutionResult.rootComponent
+    def task = app.tasks.register("aichatroomsAndroidLibraries") {
+        outputs.upToDateWhen { false }
+        doLast {
+            def found = new TreeSet<String>()
+            def seen = new HashSet<Object>()
+            def queue = new ArrayDeque<Object>()
+            queue.add(root.get())
+            while (!queue.isEmpty()) {
+                def component = queue.poll()
+                if (!seen.add(component.id)) continue
+                def id = component.id
+                if (id instanceof org.gradle.api.artifacts.component.ModuleComponentIdentifier) {
+                    found.add("${id.group}:${id.module}:${id.version}".toString())
+                }
+                component.dependencies.each { dependency ->
+                    if (dependency instanceof org.gradle.api.artifacts.result.UnresolvedDependencyResult) {
+                        throw new GradleException("android-libraries: unresolved ${dependency.attempted.displayName}")
+                    }
+                    if (dependency instanceof org.gradle.api.artifacts.result.ResolvedDependencyResult) {
+                        queue.add(dependency.selected)
+                    }
+                }
+            }
+            def file = new File(out)
+            file.parentFile.mkdirs()
+            file.text = found.join("\n") + "\n"
+            // The output of the check goes into the message of the failure:
+            // the Tauri CLI shows the output of Gradle only on a failure, and
+            // the output of a process of the Gradle daemon does not reach it.
+            def process = new ProcessBuilder(["node", script, "--check", out]).redirectErrorStream(true).start()
+            def output = process.inputStream.getText("UTF-8").trim()
+            if (process.waitFor() != 0) {
+                throw new GradleException("android-libraries: the libraries of the build differ from scripts/notices/android-libraries.json:\n" + output)
+            }
+            println(output)
+        }
+    }
+    app.tasks.named("preBuild").configure { dependsOn(task) }
+}

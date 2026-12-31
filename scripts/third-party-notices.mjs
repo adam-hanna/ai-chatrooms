@@ -103,6 +103,7 @@
 // and check-ipa.sh check both.
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -116,6 +117,7 @@ import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { readLibraries } from "./android-libraries.mjs";
 
 /** The name of the file in each package. */
 export const NOTICES_FILE = "THIRD-PARTY-NOTICES.txt";
@@ -689,6 +691,149 @@ function acceptedText(pkg, path, accept) {
 }
 
 /**
+ * The entries of `allowedFor` for the package (kind and name) and the
+ * expression: a licence that the owner allowed for one package by name.
+ * Another package with the same licence is still not on the list.
+ */
+function byName(allow, pkg, expression) {
+  return (allow.allowedFor ?? []).filter(
+    (each) => each.kind === pkg.kind && each.name === pkg.name && each.expression === expression,
+  );
+}
+
+/**
+ * True when an entry of `allowedFor` allows the licence for the package in
+ * the program of `target`. An entry with `targets` allows it only in the
+ * program of those Rust targets.
+ */
+export function allowedByName(allow, pkg, expression, target) {
+  return byName(allow, pkg, expression).some(
+    (each) => each.targets === undefined || (target !== undefined && each.targets.includes(target)),
+  );
+}
+
+/** The words of a problem for a licence that an entry allows by name only for other targets. */
+function otherTargetsText(allow, pkg, expression, target) {
+  const targets = byName(allow, pkg, expression).flatMap((each) => each.targets ?? []);
+  return targets.length === 0
+    ? ""
+    : ` (allowedFor allows it by name only for ${targets.join(", ")}, not for ${target ?? "this build"})`;
+}
+
+/**
+ * The line of the phone file with the SHA-256 of its inputs (#611): the lock
+ * files, package.json, the data of scripts/notices/ and this script. The
+ * package check (scripts/check-phone-notices.mjs) compares it with the
+ * inputs of the tree, so an old file of the same target fails.
+ */
+export const INPUTS_LINE = "Inputs: sha256:";
+
+/** The inputs of the phone file, relative to `base`, with `/`, sorted. */
+export function phoneInputFiles(base = root) {
+  const files = ["mobile/src-tauri/Cargo.lock", "package.json", "pnpm-lock.yaml"];
+  files.push("scripts/android-libraries.mjs", "scripts/third-party-notices.mjs");
+  const walk = (folder) => {
+    for (const name of readdirSync(join(base, folder), { withFileTypes: true })) {
+      const path = `${folder}/${name.name}`;
+      if (name.isDirectory()) walk(path);
+      else if (name.isFile()) files.push(path);
+    }
+  };
+  walk("scripts/notices");
+  return files.sort();
+}
+
+/** The SHA-256 of the inputs of the phone file (each path, its size and its bytes). */
+export function inputsHash(base = root) {
+  const hash = createHash("sha256");
+  for (const file of phoneInputFiles(base)) {
+    const bytes = readFileSync(join(base, file));
+    hash.update(`${file}\0${bytes.length}\0`);
+    hash.update(bytes);
+  }
+  return hash.digest("hex");
+}
+
+/** True for an Android target: its program holds the Android libraries (#611). */
+export function isAndroidTarget(target) {
+  return /-linux-android(eabi)?$/.test(target);
+}
+
+/**
+ * The entries of the Android libraries of the reviewed file
+ * scripts/notices/android-libraries.json for the program of `target`
+ * (#611). Each licence must be on the allow list, or be allowed by name
+ * (kind `maven`, name `group:name`). The texts: the standard texts
+ * (`standardTexts` of the entry, by default each licence of the expression;
+ * from scripts/notices/texts/ or `licenceTexts` of the file), then each file
+ * of `files` (a path under scripts/notices/: the NOTICE and licence files of
+ * the jar or aar). `readFile` reads such a path.
+ */
+export function androidEntries(
+  reviewed,
+  allow,
+  standardTexts,
+  target,
+  readFile = (path) => readFileSync(join(DATA, path), "utf8"),
+) {
+  const allowed = new Set(allow.allowed);
+  const waitFor = new Set((allow.waitForOwner ?? []).map((entry) => entry.expression));
+  const texts = { ...standardTexts, ...(reviewed.licenceTexts ?? {}) };
+  const problems = [];
+  const waiting = [];
+  const used = new Set();
+  const entries = reviewed.libraries.map((library) => {
+    const pkg = { kind: "maven", name: `${library.group}:${library.name}` };
+    const label = `Android library ${pkg.name} ${library.version}`;
+    const expression = normalizeExpression(library.licence);
+    if (expression === "") {
+      problems.push(`${label} has no licence`);
+    } else if (allowedByName(allow, pkg, expression, target)) {
+      used.add(`${pkg.kind} ${pkg.name}: ${expression}`);
+    } else if (waitFor.has(expression)) {
+      used.add(expression);
+      waiting.push(`${label}: ${expression}`);
+    } else if (allowed.has(expression)) {
+      used.add(expression);
+    } else {
+      problems.push(
+        `${label} has the licence "${expression}", which is not on the allow list scripts/notices/allow.json${otherTargetsText(allow, pkg, expression, target)}`,
+      );
+    }
+    const entryTexts = [];
+    for (const id of library.standardTexts ?? licenceIds(expression)) {
+      if (texts[id] === undefined) {
+        problems.push(
+          `${label}: no text of ${id} in scripts/notices/texts/ or in licenceTexts of scripts/notices/android-libraries.json`,
+        );
+      } else {
+        entryTexts.push(cleanText(texts[id]));
+      }
+    }
+    for (const path of library.files ?? []) {
+      let text;
+      try {
+        text = cleanText(readFile(path));
+      } catch (error) {
+        problems.push(`${label}: cannot read scripts/notices/${path}: ${error.message}`);
+        continue;
+      }
+      if (!entryTexts.includes(text)) entryTexts.push(text);
+    }
+    if (entryTexts.length === 0) problems.push(`${label} has no licence text`);
+    return {
+      kind: "maven",
+      name: pkg.name,
+      version: library.version,
+      expression,
+      texts: entryTexts,
+      note: library.note,
+    };
+  });
+  return { entries, problems, waiting, used };
+}
+
+/**
  * Finds the licence texts of each package and checks each one against the
  * allow list. The options: `target` (the Rust target of the program, for an
  * entry of `allowedFor` with `targets`), `skip` (the rules of scripts/notices/skip.json),
@@ -709,26 +854,8 @@ export function checkPackages(packages, allow, standardTexts, options = {}) {
   const { skip = [], accept = [], cache = new Map(), limits = LIMITS, target } = options;
   const allowed = new Set(allow.allowed);
   const waitFor = new Set((allow.waitForOwner ?? []).map((entry) => entry.expression));
-  // A licence that the owner allowed for one package by name: another
-  // package with the same licence is still not on the list. An entry with
-  // `targets` allows it only in the program of those Rust targets.
-  const byName = (pkg, expression) =>
-    (allow.allowedFor ?? []).filter(
-      (each) => each.kind === pkg.kind && each.name === pkg.name && each.expression === expression,
-    );
-  const allowedFor = (pkg, expression) =>
-    byName(pkg, expression).some(
-      (each) =>
-        each.targets === undefined || (target !== undefined && each.targets.includes(target)),
-    );
-  // The words of a problem for a licence that an entry allows by name only
-  // for other targets.
-  const otherTargets = (pkg, expression) => {
-    const targets = byName(pkg, expression).flatMap((each) => each.targets ?? []);
-    return targets.length === 0
-      ? ""
-      : ` (allowedFor allows it by name only for ${targets.join(", ")}, not for ${target ?? "this build"})`;
-  };
+  const allowedFor = (pkg, expression) => allowedByName(allow, pkg, expression, target);
+  const otherTargets = (pkg, expression) => otherTargetsText(allow, pkg, expression, target);
   const problems = [];
   const waiting = [];
   const used = new Set();
@@ -774,6 +901,9 @@ export function checkPackages(packages, allow, standardTexts, options = {}) {
     // texts) have their review in the repository; the texts of a package are
     // checked here.
     const checked = pkg.files === undefined ? files : [];
+    // `standardTexts` of a reviewed entry: the standard texts that the file
+    // refers to, but that the package does not hold.
+    const extraTexts = [];
     for (const file of checked) {
       if (file.nested) entry.nestedFiles.push({ path: file.name, text: file.text });
       const accepted = acceptedText(pkg, file.name, accept);
@@ -785,6 +915,7 @@ export function checkPackages(packages, allow, standardTexts, options = {}) {
       let ids = [...found];
       if (accepted !== undefined) {
         usedAccepts.add(accepted);
+        extraTexts.push(...(accepted.standardTexts ?? []));
         const reviewed = licenceIds(normalizeExpression(accepted.licence));
         // The entry must name each licence that the script finds in the text.
         // A family ID (for example APSL) counts as named by a licence of the
@@ -842,6 +973,15 @@ export function checkPackages(packages, allow, standardTexts, options = {}) {
     const own = files.filter((each) => !each.nested);
     if (own.length > 0) {
       entry.texts = own.map((file) => file.text);
+      for (const id of new Set(extraTexts)) {
+        if (standardTexts[id] === undefined) {
+          problems.push(
+            `${label}: its entry of scripts/notices/accept.json names the standard text ${id}, which scripts/notices/texts/ does not have`,
+          );
+        } else if (!entry.texts.includes(standardTexts[id])) {
+          entry.texts.push(standardTexts[id]);
+        }
+      }
       return entry;
     }
     for (const id of licenceIds(expression)) {
@@ -892,6 +1032,8 @@ const SECTIONS = [
   { kind: "crate", title: "Rust crates in the program", what: "crate" },
   { kind: "toolchain", title: "The Rust standard library in the program", what: "toolchain" },
   { kind: "npm", title: "npm packages in the user interface", what: "npm" },
+  // Only in the file of an Android target (#611).
+  { kind: "maven", title: "Android libraries in the program", what: "library", optional: true },
   {
     kind: "vendored",
     title: "Code of other projects in the source or the build of the app",
@@ -907,13 +1049,13 @@ function registryPage(entry) {
 }
 
 /** The text of the file. */
-export function renderNotices({ product, version, target, entries }) {
+export function renderNotices({ product, version, target, entries, inputs }) {
   const ids = new Map();
   const users = [];
   const sections = SECTIONS.map((section) => ({
     ...section,
     entries: entries.filter((entry) => entry.kind === section.kind),
-  }));
+  })).filter((section) => !section.optional || section.entries.length > 0);
   for (const section of sections) {
     for (const entry of section.entries) {
       const user = `${section.what} ${entry.name} ${entry.version}`.trim();
@@ -951,6 +1093,7 @@ export function renderNotices({ product, version, target, entries }) {
     ).trimStart(),
     "",
   ];
+  if (inputs !== undefined) out.push(`${INPUTS_LINE}${inputs}`, "");
   for (const section of sections) {
     out.push(`${section.title}: ${section.entries.length}`);
   }
@@ -1101,6 +1244,8 @@ export function lockPackages(text) {
  * name for an entry of each version.
  */
 export function entryApps(kind, key, locks) {
+  // The Android libraries are only in the phone app (#611).
+  if (kind === "maven") return ["phone"];
   if (kind !== "crate") return Object.keys(APPS);
   return Object.keys(APPS).filter((app) => locks[app]?.has(key));
 }
@@ -1277,6 +1422,14 @@ export function main(argv, env = process.env) {
         cache,
         target: each.target,
       });
+      // The Java and Kotlin libraries of the .apk (#611).
+      if (isAndroidTarget(each.target)) {
+        const android = androidEntries(readLibraries(), allow, standardTexts, each.target);
+        result.entries.push(...android.entries);
+        result.problems.push(...android.problems);
+        result.waiting.push(...android.waiting);
+        for (const key of android.used) result.used.add(key);
+      }
       for (const problem of result.problems) {
         problems.set(problem, [...(problems.get(problem) ?? []), each.target]);
       }
@@ -1337,6 +1490,7 @@ export function main(argv, env = process.env) {
       version: apps[written.name].pkg.version,
       target,
       entries: result0.entries,
+      inputs: written.name === "phone" ? inputsHash() : undefined,
     });
     const tooLarge = sizeProblem(text);
     if (tooLarge !== undefined) throw new NoticesError(tooLarge);

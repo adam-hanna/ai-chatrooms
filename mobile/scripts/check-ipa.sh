@@ -68,15 +68,14 @@ fi
 echo "check-ipa: $(basename "$app"), $identifier, version $version, for the iPhone, no provisioning profile"
 # The licence notices (#611): the file of mobile/src-tauri/tauri.notices.conf.json
 # in the app, and its text in the program, for the screen "This phone".
-notices=()
-while IFS= read -r found; do notices+=("$found"); done < <(find "$app" -type f -name THIRD-PARTY-NOTICES.txt)
+check=$(dirname "$0")/../../scripts/check-phone-notices.mjs
 program=$app/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")
-if [ "${#notices[@]}" -ne 1 ] ||
-  ! node "$(dirname "$0")/../../scripts/check-phone-notices.mjs" "${notices[0]}" "$program" aarch64-apple-ios; then
-  echo "check-ipa: the app does not hold exactly one THIRD-PARTY-NOTICES.txt (found ${#notices[@]}) with its text in the program" >&2
+if ! notices=$(find "$app" -type f | node "$check" --pick) ||
+  ! node "$check" "$notices" "$program" aarch64-apple-ios; then
+  echo "check-ipa: the app does not hold exactly one THIRD-PARTY-NOTICES.txt with its text in the program" >&2
   exit 1
 fi
-echo "check-ipa: the licence notices are at ${notices[0]#"$work/"} and in the program"
+echo "check-ipa: the licence notices are at ${notices#"$work/"} and in the program"
 # Information only: the signature state of the app.
 codesign -dv "$app" 2>&1 | sed 's/^/check-ipa: codesign: /' || true
 

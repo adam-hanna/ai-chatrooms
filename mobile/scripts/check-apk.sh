@@ -59,16 +59,16 @@ echo "check-apk: $package, version $found, not debuggable, with the library for 
 
 # The licence notices (#611): the file of mobile/src-tauri/tauri.notices.conf.json
 # in the .apk, and its text in the library, for the screen "This phone".
-notices=$(grep -E '[[:space:]][^[:space:]]*THIRD-PARTY-NOTICES\.txt$' <<< "$listing" | awk '{print $NF}' || true)
-if [ -z "$notices" ] || [ "$(wc -l <<< "$notices")" -ne 1 ]; then
-  echo "check-apk: the .apk does not hold exactly one THIRD-PARTY-NOTICES.txt (found: ${notices:-none})" >&2
+check=$(dirname "$0")/../../scripts/check-phone-notices.mjs
+if ! notices=$(awk '{print $NF}' <<< "$listing" | node "$check" --pick); then
+  echo "check-apk: the .apk does not hold exactly one THIRD-PARTY-NOTICES.txt" >&2
   exit 1
 fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 library=lib/arm64-v8a/libaichatrooms_phone.so
 unzip -q "$apk" "$notices" "$library" -d "$work"
-if ! node "$(dirname "$0")/../../scripts/check-phone-notices.mjs" "$work/$notices" "$work/$library" aarch64-linux-android; then
+if ! node "$check" "$work/$notices" "$work/$library" aarch64-linux-android; then
   echo "check-apk: the licence notices of the .apk fail their check" >&2
   exit 1
 fi
