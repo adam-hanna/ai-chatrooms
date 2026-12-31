@@ -1,0 +1,7 @@
+# Written by the build of the plugin (tauri-plugin).
+/android/.tauri
+/android/build
+/permissions
+# The lock file of the phone app (mobile/src-tauri/Cargo.lock) holds this crate.
+/Cargo.lock
+/target

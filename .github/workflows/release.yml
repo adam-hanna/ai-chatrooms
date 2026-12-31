@@ -1012,6 +1012,17 @@ jobs:
           cp "$GITHUB_WORKSPACE/mobile/scripts/android-libraries.init.gradle" "$HOME/.gradle/init.d/"
           "$tauri" android build --apk --target aarch64 --ci --config src-tauri/tauri.notices.conf.json
 
+      # #647: the .apk holds no library of Google Play services or ML Kit,
+      # and the decode test of the scan plugin passes. Both run Gradle in the
+      # project that the build made (mobile/scripts/scan-checks.mjs).
+      - name: Check the Android libraries (no Google Play services, no ML Kit)
+        shell: bash
+        run: node mobile/scripts/scan-checks.mjs libraries mobile/src-tauri/gen/android
+
+      - name: Test the decoder of the camera scan
+        shell: bash
+        run: node mobile/scripts/scan-checks.mjs decoder-test mobile/src-tauri/gen/android
+
       - name: Make the release file
         id: files
         shell: bash

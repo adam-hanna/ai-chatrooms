@@ -592,7 +592,9 @@ export function npmPackagesOf(projectRoot) {
  * `source` (the file of the repository with the code, or that makes the build
  * add it), `origin` (where the code comes from), `notice` (the file of the
  * repository with the licence notice) and `use` (how the app uses the code),
- * and can have a `version`.
+ * and can have a `version` and `targets` (the Rust targets whose program holds
+ * the code, such as the Kotlin of the .apk: #647; with no `targets`, each
+ * target).
  */
 export function vendoredOf(projectRoot, entries) {
   return entries
@@ -601,6 +603,18 @@ export function vendoredOf(projectRoot, entries) {
         if (typeof entry[key] !== "string" || entry[key] === "") {
           throw new NoticesError(`an entry of vendored.json has no ${key}`);
         }
+      }
+      if (
+        entry.targets !== undefined &&
+        !(
+          Array.isArray(entry.targets) &&
+          entry.targets.length > 0 &&
+          entry.targets.every((target) => typeof target === "string" && target !== "")
+        )
+      ) {
+        throw new NoticesError(
+          `the entry ${entry.name} of vendored.json has targets that are not a list of Rust targets`,
+        );
       }
       if (!existsSync(join(projectRoot, entry.source))) {
         throw new NoticesError(
@@ -623,9 +637,18 @@ export function vendoredOf(projectRoot, entries) {
           { name: entry.notice, text: cleanText(readFileSync(noticePath, "utf8")), nested: false },
         ],
         authors: [],
+        targets: entry.targets,
       };
     })
     .sort(comparePackages);
+}
+
+/** The shared entries for the program of `target`: a vendored entry only for its targets. */
+export function sharedFor(shared, target) {
+  return shared.filter(
+    (entry) =>
+      entry.kind !== "vendored" || entry.targets === undefined || entry.targets.includes(target),
+  );
 }
 
 /**
@@ -1419,12 +1442,17 @@ export function main(argv, env = process.env) {
         FETCH_HINT,
       );
       const crates = cratesOf(tree, app.metadata, own);
-      const result = checkPackages([...crates, ...shared], allow, standardTexts, {
-        skip,
-        accept,
-        cache,
-        target: each.target,
-      });
+      const result = checkPackages(
+        [...crates, ...sharedFor(shared, each.target)],
+        allow,
+        standardTexts,
+        {
+          skip,
+          accept,
+          cache,
+          target: each.target,
+        },
+      );
       // The Java and Kotlin libraries of the .apk (#611).
       if (isAndroidTarget(each.target)) {
         const android = androidEntries(readLibraries(), allow, standardTexts, each.target);
