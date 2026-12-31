@@ -7,14 +7,15 @@
 //!   once. The native classes of the plugin keep one open call, and a second
 //!   scan would replace it with no answer.
 //! - The camera starts right after the answer to the permission question,
-//!   when the caller says that it may (`answered`: the app is unlocked and
-//!   in front). No return event is needed: iOS gives no event at the end of
-//!   a system sheet (the camera question, Face ID, Control Center). With no
-//!   scene manifest, tao 0.38.1 sends `Suspended` at "will resign active",
-//!   `Resumed` only at "will enter foreground", and `Focused(true)` only
-//!   when the window becomes key again. So a "going away" during the
-//!   permission step does not end the scan; the caller decides at the
-//!   answer, and [`Permission::asked`] tells it if the OS showed a question.
+//!   when the app says that it may ([`ScanHost::may_start`]: the app is
+//!   unlocked and in front). No return event is needed: iOS gives no event
+//!   at the end of a system sheet (the camera question, Face ID, Control
+//!   Center). With no scene manifest, tao 0.38.1 sends `Suspended` at "will
+//!   resign active", `Resumed` only at "will enter foreground", and
+//!   `Focused(true)` only when the window becomes key again. So a "going
+//!   away" during the permission step does not end the scan; the app
+//!   decides at the answer, and [`Permission::asked`] tells it if the OS
+//!   showed a question.
 //! - A "going away" or a "leave" (Back) while the camera runs ends the scan
 //!   with the plugin command `cancel`, but not in the first
 //!   [`Limits::setup`] of the scan. The plugin gives no "started" event, and
@@ -52,25 +53,73 @@ pub const SCAN_RUNS: &str =
 #[derive(Debug)]
 pub struct Failed;
 
-/// The answer of the permission step.
+/// The answer of the permission step ([`permission`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Permission {
     /// The phone gives the permission.
     pub granted: bool,
-    /// The OS showed the camera question: the permission was not decided
-    /// before. When it was decided, the plugin answers at once and shows
-    /// nothing.
+    /// The OS showed the camera question: the state of the permission
+    /// changed with the request.
     pub asked: bool,
 }
 
+/// The state of the camera permission that the plugin gives: "granted",
+/// "denied", or another word ("prompt"; on Android also
+/// "prompt-with-rationale").
+pub const GRANTED: &str = "granted";
+/// See [`GRANTED`].
+pub const DENIED: &str = "denied";
+
 /// The commands of the camera plugin.
 pub trait Scanner: Send + Sync {
-    /// Asks for the camera when the permission is not decided yet.
-    fn permission(&self) -> BoxFuture<'_, Result<Permission, Failed>>;
+    /// The state of the camera permission (`checkPermissions`).
+    fn check(&self) -> BoxFuture<'_, Result<String, Failed>>;
+    /// Asks for the camera (`requestPermissions`). Gives the state in the
+    /// answer.
+    fn request(&self) -> BoxFuture<'_, Result<String, Failed>>;
     /// Reads one QR code over the whole screen. Gives its text.
     fn scan(&self) -> BoxFuture<'_, Result<String, Failed>>;
     /// Ends the open scan: the camera closes and `scan` gives an error.
     fn cancel(&self) -> BoxFuture<'_, ()>;
+}
+
+/// The permission step. A decided permission ([`GRANTED`] or [`DENIED`])
+/// sends no request. Else the request goes out, and the state is read
+/// again: the answer counts as a question ([`Permission::asked`]) only when
+/// the state changed. An answer that changes nothing (iOS gives "prompt"
+/// also for a camera that the phone does not allow to change, so no
+/// question shows) counts as no question, and so does an error of the
+/// second read. Both fail safe: the caller then does not end a time away.
+///
+/// # Errors
+///
+/// An error of the plugin in the first read or in the request.
+pub async fn permission(scanner: &dyn Scanner) -> Result<Permission, Failed> {
+    let before = scanner.check().await?;
+    if before == GRANTED || before == DENIED {
+        return Ok(Permission {
+            granted: before == GRANTED,
+            asked: false,
+        });
+    }
+    let answer = scanner.request().await?;
+    let asked = match scanner.check().await {
+        Ok(after) => after != before,
+        Err(Failed) => false,
+    };
+    Ok(Permission {
+        granted: answer == GRANTED,
+        asked,
+    })
+}
+
+/// What the app decides around the permission step of a scan.
+pub trait ScanHost: Sync {
+    /// The permission step got its answer. `asked`: the OS showed the
+    /// camera question ([`Permission::asked`]).
+    fn answered(&self, asked: bool);
+    /// The camera may start now: the app is unlocked and in front.
+    fn may_start(&self) -> bool;
 }
 
 /// The times of a scan.
@@ -135,9 +184,9 @@ impl ScanState {
     }
 
     /// Asks for the camera, then reads one QR code. Gives its text.
-    /// `answered` runs when the permission step gets its answer, with
-    /// [`Permission::asked`], and tells if the camera may start (`false`
-    /// when the app is locked or not in front).
+    /// `host` hears the answer of the permission step, and says if the
+    /// camera may start ([`ScanHost::may_start`], read in the same hold as
+    /// the start of the camera).
     ///
     /// # Errors
     ///
@@ -146,7 +195,7 @@ impl ScanState {
         &self,
         scanner: &dyn Scanner,
         limits: Limits,
-        answered: &(dyn Fn(bool) -> bool + Sync),
+        host: &dyn ScanHost,
     ) -> Result<String, PhoneError> {
         let deadline = Instant::now() + limits.scan;
         let id = {
@@ -164,26 +213,24 @@ impl ScanState {
             id
         };
         let _end = EndRun { state: self, id };
-        let permission = match tokio::time::timeout_at(deadline, scanner.permission()).await {
+        let permission = match tokio::time::timeout_at(deadline, permission(scanner)).await {
             Ok(Ok(permission)) => permission,
             Ok(Err(Failed)) | Err(_) => return Err(PhoneError::unavailable(NO_ANSWER)),
         };
-        // The app can lock or go away in the permission step: then no
-        // camera.
-        if !answered(permission.asked) {
-            return Err(PhoneError::unavailable(NO_CODE));
-        }
+        host.answered(permission.asked);
         if !permission.granted {
             return Err(PhoneError::invalid(NO_PERMISSION));
         }
-        // The answer and the start in one hold: a "leave" sees the start, or
-        // the start sees the "leave".
+        // The check and the start in one hold: a "leave" sees the start, or
+        // the start sees the "leave". The app can lock or go away in the
+        // permission step or after the answer: then no camera. A "going
+        // away" after this hold sees the start and ends the scan.
         {
             let mut inner = self.lock();
             let Some(run) = inner.run.as_mut().filter(|run| run.id == id) else {
                 return Err(PhoneError::unavailable(NO_CODE));
             };
-            if matches!(run.phase, Phase::Asking { left: true }) {
+            if matches!(run.phase, Phase::Asking { left: true }) || !host.may_start() {
                 return Err(PhoneError::unavailable(NO_CODE));
             }
             run.phase = Phase::Started(Instant::now());
@@ -211,8 +258,9 @@ impl ScanState {
     }
 
     /// The user left the scan (Back, or the pairing page closed), or the app
-    /// locked. A scan in the permission step starts no camera. Gives the scan to end with
-    /// [`Self::cancel_after_setup`] when its camera started.
+    /// locked. A scan in the permission step starts no camera. Gives the
+    /// scan to end with [`Self::cancel_after_setup`] when its camera
+    /// started.
     pub fn leave(&self) -> Option<u64> {
         let mut inner = self.lock();
         let run = inner.run.as_mut()?;
@@ -266,15 +314,51 @@ mod tests {
         setup: Duration::from_secs(2),
     };
 
-    /// The app is not locked at the answer.
-    fn unlocked(_asked: bool) -> bool {
-        true
+    /// The app: it counts the answers and says if the camera may start.
+    struct TestHost {
+        answers: Mutex<Vec<bool>>,
+        start: AtomicBool,
+    }
+
+    impl TestHost {
+        /// The app is unlocked and in front.
+        fn open() -> Self {
+            Self {
+                answers: Mutex::new(Vec::new()),
+                start: AtomicBool::new(true),
+            }
+        }
+
+        /// The app is locked or away.
+        fn closed() -> Self {
+            let host = Self::open();
+            host.start.store(false, Ordering::SeqCst);
+            host
+        }
+
+        fn answers(&self) -> Vec<bool> {
+            self.answers.lock().unwrap().clone()
+        }
+    }
+
+    impl ScanHost for TestHost {
+        fn answered(&self, asked: bool) {
+            self.answers.lock().unwrap().push(asked);
+        }
+
+        fn may_start(&self) -> bool {
+            self.start.load(Ordering::SeqCst)
+        }
     }
 
     /// A camera with a permission answer and a scan that the test ends.
     #[derive(Default)]
     struct FakeScanner {
+        /// The question waits for this answer; with none, the permission
+        /// was given before.
         answer: Mutex<Option<oneshot::Receiver<bool>>>,
+        held: bool,
+        given: Mutex<Option<bool>>,
         /// The scan does not end at a `cancel`.
         deaf: AtomicBool,
         scans: AtomicUsize,
@@ -288,6 +372,7 @@ mod tests {
             let (tx, rx) = oneshot::channel();
             let scanner = Self {
                 answer: Mutex::new(Some(rx)),
+                held: true,
                 ..Self::default()
             };
             (Arc::new(scanner), tx)
@@ -305,23 +390,27 @@ mod tests {
     impl Scanner for FakeScanner {
         /// [`FakeScanner::held`] asks the question; the default is a
         /// permission that was given before (no question).
-        fn permission(&self) -> BoxFuture<'_, Result<Permission, Failed>> {
+        fn check(&self) -> BoxFuture<'_, Result<String, Failed>> {
+            let state = match (self.held, *self.given.lock().unwrap()) {
+                (false, _) | (true, Some(true)) => GRANTED,
+                (true, Some(false)) => DENIED,
+                (true, None) => "prompt",
+            };
+            Box::pin(async move { Ok(state.to_owned()) })
+        }
+
+        fn request(&self) -> BoxFuture<'_, Result<String, Failed>> {
             let answer = self.answer.lock().unwrap().take();
             Box::pin(async move {
-                match answer {
-                    // A dropped sender: a question that never gets an answer.
-                    Some(answer) => match answer.await {
-                        Ok(granted) => Ok(Permission {
-                            granted,
-                            asked: true,
-                        }),
-                        Err(_) => std::future::pending().await,
-                    },
-                    None => Ok(Permission {
-                        granted: true,
-                        asked: false,
-                    }),
-                }
+                // A dropped sender: a question that never gets an answer.
+                let Some(Ok(granted)) = (match answer {
+                    Some(answer) => Some(answer.await),
+                    None => None,
+                }) else {
+                    return std::future::pending().await;
+                };
+                *self.given.lock().unwrap() = Some(granted);
+                Ok(if granted { GRANTED } else { DENIED }.to_owned())
             })
         }
 
@@ -356,7 +445,7 @@ mod tests {
         scanner: &Arc<FakeScanner>,
     ) -> tokio::task::JoinHandle<Result<String, PhoneError>> {
         let (state, scanner) = (state.clone(), scanner.clone());
-        tokio::spawn(async move { state.scan(&*scanner, TEST_LIMITS, &unlocked).await })
+        tokio::spawn(async move { state.scan(&*scanner, TEST_LIMITS, &TestHost::open()).await })
     }
 
     /// The `Suspended` of the app, as `camera::going_away` does it.
@@ -377,7 +466,7 @@ mod tests {
         settle().await;
         assert_eq!(scanner.scans(), 1);
         let second = state
-            .scan(&*scanner, TEST_LIMITS, &unlocked)
+            .scan(&*scanner, TEST_LIMITS, &TestHost::open())
             .await
             .unwrap_err();
         assert_eq!(second.message, SCAN_RUNS);
@@ -405,17 +494,11 @@ mod tests {
     async fn the_answer_starts_the_camera_with_no_return_event() {
         let state = Arc::new(ScanState::default());
         let (scanner, answer) = FakeScanner::held();
-        let answers = Arc::new(AtomicUsize::new(0));
-        let (task_state, task_scanner, task_answers) =
-            (state.clone(), scanner.clone(), answers.clone());
+        let host = Arc::new(TestHost::open());
+        let (task_state, task_scanner, task_host) = (state.clone(), scanner.clone(), host.clone());
         let scan = tokio::spawn(async move {
-            let answered = |asked: bool| {
-                assert!(asked, "the question showed");
-                task_answers.fetch_add(1, Ordering::SeqCst);
-                true
-            };
             task_state
-                .scan(&*task_scanner, TEST_LIMITS, &answered)
+                .scan(&*task_scanner, TEST_LIMITS, &*task_host)
                 .await
         });
         settle().await;
@@ -424,7 +507,7 @@ mod tests {
         settle().await;
         assert_eq!(scanner.scans(), 1, "the camera starts after the answer");
         assert_eq!(scanner.cancels(), 0);
-        assert_eq!(answers.load(Ordering::SeqCst), 1, "the answer is told");
+        assert_eq!(host.answers(), [true], "the answer of a question is told");
         going_away(&state, &scanner).await;
         assert_eq!(scan.await.unwrap().unwrap_err().message, NO_CODE);
 
@@ -480,8 +563,9 @@ mod tests {
         let (scanner, answer) = FakeScanner::held();
         let (task_state, task_scanner) = (state.clone(), scanner.clone());
         let scan = tokio::spawn(async move {
-            let locked = |_asked: bool| false;
-            task_state.scan(&*task_scanner, TEST_LIMITS, &locked).await
+            task_state
+                .scan(&*task_scanner, TEST_LIMITS, &TestHost::closed())
+                .await
         });
         settle().await;
         answer.send(true).unwrap();
@@ -504,27 +588,131 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_refusal_is_an_answer_too() {
         let state = ScanState::default();
-        let answers = AtomicUsize::new(0);
-        let answered = |asked: bool| {
-            assert!(asked, "the question showed");
-            answers.fetch_add(1, Ordering::SeqCst);
-            true
-        };
+        let host = TestHost::open();
         let (scanner, answer) = FakeScanner::held();
         answer.send(false).unwrap();
-        let refused = state
-            .scan(&*scanner, TEST_LIMITS, &answered)
-            .await
-            .unwrap_err();
+        let refused = state.scan(&*scanner, TEST_LIMITS, &host).await.unwrap_err();
         assert_eq!(refused.message, NO_PERMISSION);
-        assert_eq!(answers.load(Ordering::SeqCst), 1);
-        let (scanner, answer) = FakeScanner::held();
-        answer.send(false).unwrap();
-        let locked = state
-            .scan(&*scanner, TEST_LIMITS, &|_| false)
-            .await
-            .unwrap_err();
-        assert_eq!(locked.message, NO_CODE);
+        assert_eq!(host.answers(), [true], "a refusal is told as a question");
+        assert_eq!(scanner.scans(), 0);
+    }
+
+    /// A permission step from a script: the states that `check` gives in
+    /// order, and the answer of `request` (`None`: an error).
+    struct Script {
+        states: Mutex<std::collections::VecDeque<Option<&'static str>>>,
+        answer: Option<&'static str>,
+        requests: AtomicUsize,
+    }
+
+    impl Script {
+        fn new(states: &[Option<&'static str>], answer: Option<&'static str>) -> Self {
+            Self {
+                states: Mutex::new(states.iter().copied().collect()),
+                answer,
+                requests: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Scanner for Script {
+        fn check(&self) -> BoxFuture<'_, Result<String, Failed>> {
+            let state = self.states.lock().unwrap().pop_front().unwrap();
+            Box::pin(async move { state.map(str::to_owned).ok_or(Failed) })
+        }
+
+        fn request(&self) -> BoxFuture<'_, Result<String, Failed>> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { self.answer.map(str::to_owned).ok_or(Failed) })
+        }
+
+        fn scan(&self) -> BoxFuture<'_, Result<String, Failed>> {
+            Box::pin(async { Err(Failed) })
+        }
+
+        fn cancel(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    /// Verify round 5 of PR #643, P2-1: the answer counts as a question only
+    /// when the state of the permission changed with the request. A
+    /// decided permission sends no request. A state that does not change
+    /// (iOS gives "prompt" also for a camera that the phone does not allow
+    /// to change) and an error of the second read count as no question.
+    #[tokio::test]
+    async fn the_answer_counts_as_a_question_only_when_the_state_changed() {
+        let yes = |asked| Permission {
+            granted: true,
+            asked,
+        };
+        let no = |asked| Permission {
+            granted: false,
+            asked,
+        };
+        // The states of `check`, the answer of `request`, the result, and
+        // the count of requests.
+        type Case = (
+            &'static [Option<&'static str>],
+            Option<&'static str>,
+            Permission,
+            usize,
+        );
+        let cases: [Case; 7] = [
+            (&[Some(GRANTED)], None, yes(false), 0),
+            (&[Some(DENIED)], None, no(false), 0),
+            (
+                &[Some("prompt"), Some(GRANTED)],
+                Some(GRANTED),
+                yes(true),
+                1,
+            ),
+            (&[Some("prompt"), Some(DENIED)], Some(DENIED), no(true), 1),
+            (
+                &[Some("prompt"), Some("prompt")],
+                Some(DENIED),
+                no(false),
+                1,
+            ),
+            (
+                &[Some("prompt-with-rationale"), Some("prompt-with-rationale")],
+                Some(DENIED),
+                no(false),
+                1,
+            ),
+            (&[Some("prompt"), None], Some(GRANTED), yes(false), 1),
+        ];
+        for (states, answer, expected, requests) in cases {
+            let script = Script::new(states, answer);
+            let got = permission(&script).await.unwrap();
+            assert_eq!(got, expected, "{states:?} {answer:?}");
+            assert_eq!(script.requests.load(Ordering::SeqCst), requests);
+        }
+        // An error of the first read or of the request: no answer.
+        assert!(permission(&Script::new(&[None], None)).await.is_err());
+        let failed = Script::new(&[Some("prompt")], None);
+        assert!(permission(&failed).await.is_err());
+    }
+
+    /// Verify round 5, P3-1: the app goes away after the answer and before
+    /// the camera starts: the check in the hold of the start sees it, and
+    /// no camera starts.
+    #[tokio::test(start_paused = true)]
+    async fn a_going_away_after_the_answer_starts_no_camera() {
+        struct AwayAtTheAnswer(AtomicBool);
+        impl ScanHost for AwayAtTheAnswer {
+            fn answered(&self, _asked: bool) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+            fn may_start(&self) -> bool {
+                self.0.load(Ordering::SeqCst)
+            }
+        }
+        let state = ScanState::default();
+        let scanner = FakeScanner::default();
+        let host = AwayAtTheAnswer(AtomicBool::new(true));
+        let ended = state.scan(&scanner, TEST_LIMITS, &host).await.unwrap_err();
+        assert_eq!(ended.message, NO_CODE);
         assert_eq!(scanner.scans(), 0);
     }
 
@@ -564,8 +752,11 @@ mod tests {
         let scanner = Arc::new(FakeScanner::default());
         scanner.deaf.store(true, Ordering::SeqCst);
         let (task_state, task_scanner) = (state.clone(), scanner.clone());
-        let scan =
-            tokio::spawn(async move { task_state.scan(&*task_scanner, limits, &unlocked).await });
+        let scan = tokio::spawn(async move {
+            task_state
+                .scan(&*task_scanner, limits, &TestHost::open())
+                .await
+        });
         settle().await;
         let id = state.going_away().expect("the camera runs");
         let (stop_state, stop_scanner) = (state.clone(), scanner.clone());
@@ -589,14 +780,17 @@ mod tests {
         drop(answer);
         let ended = tokio::time::timeout(
             TEST_LIMITS.scan * 2,
-            state.scan(&*scanner, TEST_LIMITS, &unlocked),
+            state.scan(&*scanner, TEST_LIMITS, &TestHost::open()),
         )
         .await
         .expect("the time limit ends the question")
         .unwrap_err();
         assert_eq!(ended.message, NO_ANSWER);
         let next = FakeScanner::default();
-        let ended = state.scan(&next, TEST_LIMITS, &unlocked).await.unwrap_err();
+        let ended = state
+            .scan(&next, TEST_LIMITS, &TestHost::open())
+            .await
+            .unwrap_err();
         assert_eq!(ended.message, NO_CODE, "the next scan reaches the camera");
         assert_eq!(
             (next.scans(), next.cancels()),
@@ -606,7 +800,7 @@ mod tests {
         let (scanner, answer) = FakeScanner::held();
         answer.send(false).unwrap();
         let refused = state
-            .scan(&*scanner, TEST_LIMITS, &unlocked)
+            .scan(&*scanner, TEST_LIMITS, &TestHost::open())
             .await
             .unwrap_err();
         assert_eq!(refused.message, NO_PERMISSION);

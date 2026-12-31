@@ -22,7 +22,7 @@ use aichatrooms_phone::phone::{
     PROMPT_FAILED, Parts, Phone, PhoneError, SENT_WHILE_LOCKED, STARTED_AGAIN,
 };
 use aichatrooms_phone::plog::LogBuffer;
-use aichatrooms_phone::scan::{Failed, LIMITS, NO_CODE, Permission, ScanState, Scanner};
+use aichatrooms_phone::scan::{Failed, LIMITS, ScanState, Scanner};
 use aichatrooms_phone::settings::{self, Patch};
 use aichatrooms_phone::standin::{self, Answer, StandIn};
 use aichatrooms_phone::ui::{self, RecordingUi};
@@ -2128,29 +2128,66 @@ enum Step {
     Nothing,
     /// A "going away", then this time on the clock.
     GoAway(Duration),
+    /// Two "going away" events, then this time on the clock.
+    GoAwayTwice(Duration),
     /// The app locks.
     Lock,
 }
+
+/// The permission of the test camera: the state before the request, the
+/// answer of the request and the state after it (`None`: an error).
+#[derive(Clone, Copy)]
+struct Access {
+    before: &'static str,
+    answer: Option<&'static str>,
+    after: Option<&'static str>,
+}
+
+/// Given before: no request, no question.
+const DECIDED: Access = Access {
+    before: "granted",
+    answer: None,
+    after: None,
+};
+const ASKED_YES: Access = Access {
+    before: "prompt",
+    answer: Some("granted"),
+    after: Some("granted"),
+};
+const ASKED_NO: Access = Access {
+    before: "prompt",
+    answer: Some("denied"),
+    after: Some("denied"),
+};
+/// A request whose answer changes nothing (iOS gives "prompt" also for a
+/// camera that the phone does not allow to change): no question.
+const NOT_CHANGED: Access = Access {
+    before: "prompt",
+    answer: Some("denied"),
+    after: Some("prompt"),
+};
 
 /// A camera for [`Phone::scan_code`]: its permission step and its scan run
 /// a [`Step`], then answer at once.
 struct TestCamera {
     phone: Arc<Phone>,
     clock: Arc<ManualClock>,
-    permission: Permission,
+    access: Access,
     in_permission: Step,
     in_scan: Step,
+    checks: std::sync::atomic::AtomicUsize,
     scans: std::sync::atomic::AtomicUsize,
 }
 
 impl TestCamera {
-    fn new(rig: &Rig, clock: &Arc<ManualClock>, permission: Permission) -> Self {
+    fn new(rig: &Rig, clock: &Arc<ManualClock>, access: Access) -> Self {
         Self {
             phone: rig.phone.clone(),
             clock: clock.clone(),
-            permission,
+            access,
             in_permission: Step::Nothing,
             in_scan: Step::Nothing,
+            checks: std::sync::atomic::AtomicUsize::new(0),
             scans: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -2162,8 +2199,17 @@ impl TestCamera {
                 self.phone.going_away();
                 self.clock.advance(time);
             }
+            Step::GoAwayTwice(time) => {
+                self.phone.going_away();
+                self.phone.going_away();
+                self.clock.advance(time);
+            }
             Step::Lock => self.phone.lock_now().await,
         }
+    }
+
+    fn checks(&self) -> usize {
+        self.checks.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     fn scans(&self) -> usize {
@@ -2172,11 +2218,24 @@ impl TestCamera {
 }
 
 impl Scanner for TestCamera {
-    fn permission(&self) -> BoxFuture<'_, Result<Permission, Failed>> {
+    /// The step of the permission runs at the first read, before any
+    /// answer.
+    fn check(&self) -> BoxFuture<'_, Result<String, Failed>> {
+        let first = self
+            .checks
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            == 0;
         Box::pin(async move {
-            self.run(self.in_permission).await;
-            Ok(self.permission)
+            if first {
+                self.run(self.in_permission).await;
+                return Ok(self.access.before.to_owned());
+            }
+            self.access.after.map(str::to_owned).ok_or(Failed)
         })
+    }
+
+    fn request(&self) -> BoxFuture<'_, Result<String, Failed>> {
+        Box::pin(async move { self.access.answer.map(str::to_owned).ok_or(Failed) })
     }
 
     fn scan(&self) -> BoxFuture<'_, Result<String, Failed>> {
@@ -2192,44 +2251,65 @@ impl Scanner for TestCamera {
     }
 }
 
-const DECIDED: Permission = Permission {
-    granted: true,
-    asked: false,
-};
-const ASKED_YES: Permission = Permission {
-    granted: true,
-    asked: true,
-};
-const ASKED_NO: Permission = Permission {
-    granted: false,
-    asked: true,
-};
-
-/// Verify round 4 of PR #643, P1-1: with the permission decided before, the
-/// OS shows no question, so a "going away" in the permission step is a real
-/// one. The answer then changes nothing: the cover stays, no camera starts,
-/// and a return an hour later locks.
+/// Verify rounds 4 and 5 of PR #643: with no camera question (a decided
+/// permission, or a request that changes nothing), a "going away" in the
+/// permission step is a real one. The answer then changes nothing: the
+/// cover stays, no camera starts, and a return an hour later locks.
 #[tokio::test]
 async fn an_answer_with_no_question_keeps_the_time_away() {
+    for access in [DECIDED, NOT_CHANGED] {
+        let (rig, clock) = camera_rig().await;
+        let state = ScanState::default();
+        let mut camera = TestCamera::new(&rig, &clock, access);
+        camera.in_permission = Step::GoAway(Duration::ZERO);
+        let ended = rig
+            .phone
+            .scan_code(&state, &camera, LIMITS)
+            .await
+            .unwrap_err();
+        assert_ne!(ended.message, LOCKED);
+        assert_eq!(camera.scans(), 0, "no camera while the app is away");
+        assert_eq!(
+            rig.ui.events().last().unwrap(),
+            &(ui::PHONE_COVER.to_owned(), json!({ "cover": true })),
+            "the cover stays"
+        );
+        clock.advance(Duration::from_secs(60 * 60));
+        rig.phone.resumed().await;
+        assert!(rig.phone.is_locked(), "an hour away locks at the return");
+    }
+}
+
+/// Verify round 5: the camera question with a second "going away" in it:
+/// the answer changes nothing, the cover stays and no camera starts. The
+/// app locked before a scan: no camera question over the lock screen.
+#[tokio::test]
+async fn the_answer_needs_the_question_alone_and_an_unlocked_app() {
     let (rig, clock) = camera_rig().await;
     let state = ScanState::default();
-    let mut camera = TestCamera::new(&rig, &clock, DECIDED);
-    camera.in_permission = Step::GoAway(Duration::ZERO);
-    let ended = rig
-        .phone
+    let mut camera = TestCamera::new(&rig, &clock, ASKED_YES);
+    camera.in_permission = Step::GoAwayTwice(Duration::from_secs(60));
+    rig.phone
         .scan_code(&state, &camera, LIMITS)
         .await
         .unwrap_err();
-    assert_eq!(ended.message, NO_CODE);
-    assert_eq!(camera.scans(), 0, "no camera while the app is away");
+    assert_eq!(camera.scans(), 0);
     assert_eq!(
         rig.ui.events().last().unwrap(),
         &(ui::PHONE_COVER.to_owned(), json!({ "cover": true })),
         "the cover stays"
     );
-    clock.advance(Duration::from_secs(60 * 60));
-    rig.phone.resumed().await;
-    assert!(rig.phone.is_locked(), "an hour away locks at the return");
+
+    let (rig, clock) = camera_rig().await;
+    rig.phone.lock_now().await;
+    let camera = TestCamera::new(&rig, &clock, ASKED_YES);
+    let ended = rig
+        .phone
+        .scan_code(&state, &camera, LIMITS)
+        .await
+        .unwrap_err();
+    assert_eq!(ended.message, LOCKED);
+    assert_eq!(camera.checks(), 0, "no camera question while locked");
 }
 
 /// The camera starts only when the app is unlocked and in front after the
@@ -2260,9 +2340,9 @@ async fn the_camera_starts_only_when_the_app_is_unlocked_and_in_front() {
         &(ui::PHONE_COVER.to_owned(), json!({ "cover": false }))
     );
 
-    for permission in [ASKED_YES, ASKED_NO] {
+    for access in [ASKED_YES, ASKED_NO] {
         let (rig, clock) = camera_rig().await;
-        let mut camera = TestCamera::new(&rig, &clock, permission);
+        let mut camera = TestCamera::new(&rig, &clock, access);
         camera.in_permission = Step::GoAway(Duration::from_secs(60 * 60));
         let ended = rig
             .phone

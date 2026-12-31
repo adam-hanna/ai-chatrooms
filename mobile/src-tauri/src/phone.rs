@@ -61,7 +61,7 @@ use crate::lock::{self, Lock};
 use crate::notices::{self, Notice, Notifier};
 use crate::plog::LogBuffer;
 use crate::proof::{self, Reads};
-use crate::scan::{Limits, ScanState, Scanner};
+use crate::scan::{Limits, ScanHost, ScanState, Scanner};
 use crate::settings::{Patch, PhoneSettings, SettingsFile};
 use crate::ui::{self, Ui};
 
@@ -583,26 +583,12 @@ impl Phone {
         limits: Limits,
     ) -> Result<String, PhoneError> {
         let since = self.ticket()?;
-        let mark = self.coming_back();
-        let answered = |asked: bool| self.camera_answered(mark, asked);
-        let result = state.scan(scanner, limits, &answered).await;
+        let host = ScanAt {
+            phone: self,
+            mark: self.coming_back(),
+        };
+        let result = state.scan(scanner, limits, &host).await;
         self.release(since, result, PhoneError::locked())
-    }
-
-    /// The permission step of a scan that started at the mark `mark` got
-    /// its answer. Only when the OS showed the camera question (`asked`)
-    /// does the answer apply the return rule of the lock
-    /// ([`Phone::sheet_answered`]). With no question, the plugin answers at
-    /// once, and a "going away" since `mark` is a real one: the answer
-    /// changes nothing. `true` when the camera may start: the app is
-    /// unlocked and in front.
-    fn camera_answered(self: &Arc<Self>, mark: u64, asked: bool) -> bool {
-        if asked && self.sheet_answered(mark) {
-            let phone = self.clone();
-            tokio::spawn(async move { phone.tell_interest().await });
-        }
-        let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
-        !self.lock.is_locked() && self.lock.is_front()
     }
 
     /// A sheet of the OS that the app opened got its answer: the camera
@@ -1621,6 +1607,36 @@ impl Phone {
             }
         }
         self.emit_content(ui::PHONE_COMPUTERS, &Value::Null);
+    }
+}
+
+/// The app around the permission step of a scan that started at the mark
+/// `mark` ([`Phone::scan_code`]).
+struct ScanAt<'a> {
+    phone: &'a Arc<Phone>,
+    mark: u64,
+}
+
+impl ScanHost for ScanAt<'_> {
+    /// Only when the OS showed the camera question (`asked`) does the
+    /// answer apply the return rule of the lock ([`Phone::sheet_answered`]).
+    /// With no question, a "going away" since `mark` is a real one: the
+    /// answer changes nothing.
+    fn answered(&self, asked: bool) {
+        if asked && self.phone.sheet_answered(self.mark) {
+            let phone = self.phone.clone();
+            tokio::spawn(async move { phone.tell_interest().await });
+        }
+    }
+
+    /// The app is unlocked and in front.
+    fn may_start(&self) -> bool {
+        let _held = self
+            .phone
+            .gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        !self.phone.lock.is_locked() && self.phone.lock.is_front()
     }
 }
 
