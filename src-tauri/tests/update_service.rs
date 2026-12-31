@@ -223,8 +223,10 @@ impl AppLife for FakeLife {
     }
 
     fn restart(&self) {
-        self.restarts.fetch_add(1, Ordering::SeqCst);
         push(&self.log, "restart");
+        // Issue #640: count last. Tests wait for this count and then read
+        // the log, so the log must already hold the restart.
+        self.restarts.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -663,10 +665,14 @@ async fn the_schedule_checks_ten_seconds_after_the_start_then_each_six_hours() {
     pause().await;
     assert_eq!(rig.source.checks.load(Ordering::SeqCst), 0);
     rig.clock.advance(1_000);
-    until("the first check", || {
-        rig.source.checks.load(Ordering::SeqCst) == 1
+    // Issue #640: wait for the result in the status, not for the call of
+    // the source. The fake counts a check when the call starts, and the
+    // service writes `last_check` only after the call returns.
+    until("the result of the first check", || {
+        rig.service.status().last_check.is_some()
     })
     .await;
+    assert_eq!(rig.source.checks.load(Ordering::SeqCst), 1);
     let check = rig.service.status().last_check.unwrap();
     assert_eq!(check.at, START + 10_000);
     assert!(check.ok);
@@ -676,10 +682,16 @@ async fn the_schedule_checks_ten_seconds_after_the_start_then_each_six_hours() {
     pause().await;
     assert_eq!(rig.source.checks.load(Ordering::SeqCst), 1);
     rig.clock.advance(HOUR);
-    until("the second check", || {
-        rig.source.checks.load(Ordering::SeqCst) == 2
+    let second = START + 10_000 + 6 * HOUR;
+    until("the result of the second check", || {
+        rig.service
+            .status()
+            .last_check
+            .is_some_and(|check| check.at == second)
     })
     .await;
+    assert_eq!(rig.source.checks.load(Ordering::SeqCst), 2);
+    assert!(rig.service.status().last_check.unwrap().ok);
 }
 
 /// Review of PR #579, P2-3: a check that panics is a failed check, and the
@@ -690,8 +702,10 @@ async fn a_check_that_panics_waits_before_the_next_check() {
     rig.source.check_panics.store(true, Ordering::SeqCst);
     rig.start().await;
     rig.clock.advance(10_000);
-    until("the first check", || {
-        rig.source.checks.load(Ordering::SeqCst) >= 1
+    // Issue #640: wait for the failed check in the status, not for the call
+    // of the source (the fake counts a check when the call starts).
+    until("the result of the first check", || {
+        rig.service.status().last_check.is_some()
     })
     .await;
     pause().await;
