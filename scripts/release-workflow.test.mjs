@@ -537,9 +537,13 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
     const script = flatten(runScripts(stepNamed(proof, "Make a throwaway certificate"))[0]).join(
       "\n",
     );
-    const asStep = (command) => command.replace(/^openssl /, '"$tool" ');
-    expect(script).toContain(asStep(commands[0]));
-    expect(script).toContain(`${asStep(commands[1])} -passout env:PROOF_PASSWORD`);
+    for (const command of commands) {
+      expect(command).toMatch(/^\/usr\/bin\/openssl /);
+    }
+    expect(script).toContain(commands[0]);
+    expect(script).toContain(`${commands[1]} -passout env:PROOF_PASSWORD`);
+    // The openssl of PATH only prints its version.
+    expect(script).not.toMatch(/"\$path_tool" (?:req|pkcs12|x509)/);
     expect(commands[0]).toContain("rsa:3072");
     expect(commands[0]).toContain("-days 7300");
     expect(commands[0]).toContain('-subj "/CN=AI Chatrooms Release Signing"');
@@ -581,7 +585,18 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
     const script = codeLines(keyScript())
       .filter((line) => !/^(?:fail|echo) "/.test(line))
       .join("\n");
-    for (const tool of ["security", "codesign", "openssl", "base64", "shasum", "tr", "cut"]) {
+    for (const tool of [
+      "security",
+      "codesign",
+      "openssl",
+      "base64",
+      "shasum",
+      "tr",
+      "cut",
+      "sed",
+      "awk",
+      "grep",
+    ]) {
       const uses = [
         ...script.matchAll(new RegExp(`(?:^|[\\s|(])([^\\s(]*\\b${tool})(?=\\s|$)`, "gm")),
       ].map((m) => m[1]);
@@ -589,6 +604,11 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
       for (const program of uses) {
         expect(program, tool).toBe(`/usr/bin/${tool}`);
       }
+    }
+    for (const lines of [sign, proof]) {
+      expect(stepNamed(lines, "Sign the app")).toContain(
+        "        shell: /bin/bash --noprofile --norc -eo pipefail {0}",
+      );
     }
   });
 
@@ -680,9 +700,13 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
         join(stubs, "security"),
         [
           ...head,
+          'list="${RUNNER_TEMP}/../search-list"',
           'case "$1" in',
           '  create-keychain) : > "${@: -1}" ;;',
-          '  delete-keychain) rm -f "$2" ;;',
+          '  delete-keychain) rm -f "$2"; grep -Fxv "$2" "$list" > "$list.new" || true; mv "$list.new" "$list" ;;',
+          "  list-keychains)",
+          '    if [ "$4" = -s ]; then shift 4; printf "%s\\n" "$@" > "$list"',
+          '    else sed \'s/.*/    "&"/\' "$list"; fi ;;',
           "esac",
           "",
         ].join("\n"),
@@ -695,6 +719,10 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
           mode: 0o755,
         },
       );
+      writeFileSync(
+        join(folder, "search-list"),
+        "/Users/runner/Library/Keychains/login.keychain-db\n",
+      );
       if (pem !== undefined) {
         mkdirSync(join(folder, "repo", "src-tauri"), { recursive: true });
         writeFileSync(join(folder, "repo", "src-tauri", "macos-release-cert.pem"), pem);
@@ -702,19 +730,24 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
       const script = keyScript()
         .replaceAll("/usr/bin/security", join(stubs, "security"))
         .replaceAll("/usr/bin/codesign --", `${join(stubs, "codesign")} --`);
-      const result = spawnSync("bash", ["-eo", "pipefail", "-c", script], {
-        cwd: folder,
-        encoding: "utf8",
-        env: {
-          PATH: process.env.PATH,
-          RUNNER_TEMP: join(folder, "runner"),
-          GITHUB_OUTPUT: join(folder, "output"),
-          MACOS_CERT_P12: p12,
-          MACOS_CERT_PASSWORD: password,
-          DEVELOPER_ID: developerId,
-          PRODUCT: "AI Chatrooms",
+      // The shell of the key step (on macOS, bash 3.2).
+      const result = spawnSync(
+        "/bin/bash",
+        ["--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        {
+          cwd: folder,
+          encoding: "utf8",
+          env: {
+            PATH: process.env.PATH,
+            RUNNER_TEMP: join(folder, "runner"),
+            GITHUB_OUTPUT: join(folder, "output"),
+            MACOS_CERT_P12: p12,
+            MACOS_CERT_PASSWORD: password,
+            DEVELOPER_ID: developerId,
+            PRODUCT: "AI Chatrooms",
+          },
         },
-      });
+      );
       const read = (name) => {
         try {
           return readFileSync(join(folder, name), "utf8");
@@ -727,6 +760,7 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
         log: read("log"),
         output: read("output"),
         left: spawnSync("ls", ["-A", join(folder, "runner")], { encoding: "utf8" }).stdout.trim(),
+        list: read("search-list"),
       };
     } finally {
       rmSync(folder, { recursive: true, force: true });
@@ -743,8 +777,23 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
     expect(result.stdout).toContain(
       "::warning::The environment release-signing has no macOS certificate",
     );
+    expect(result.stdout).toContain("The app keeps the ad-hoc signature of the macos job.");
     expect(result.log).toBe("");
+    expect(result.left).toBe("");
   });
+
+  onBash(
+    "no secret, no certificate file and a Developer ID: the Developer ID app, with no warning",
+    () => {
+      const result = runKey({ developerId: "true" });
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.output).toBe("signed=false\n");
+      expect(result.stdout).not.toContain("::warning::");
+      expect(result.stdout).not.toContain("ad-hoc");
+      expect(result.stdout).toContain("The app keeps the Developer ID signature of the macos job.");
+      expect(result.log).toBe("");
+    },
+  );
 
   onBash.each([
     [
@@ -770,6 +819,11 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
       "Keep one of them",
     ],
     ["a developer_id that is not true or false", { developerId: "yes" }, "no developer_id"],
+    [
+      "a certificate file that holds no certificate",
+      { pem: PEM, p12: "cDEy", password: "pw" },
+      "src-tauri/macos-release-cert.pem holds no certificate in PEM form",
+    ],
   ])("%s: the step fails with a fixed text and makes no keychain", (_, options, text) => {
     const result = runKey(options);
     expect(result.status).not.toBe(0);
@@ -853,23 +907,40 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
       expect(signed.status, signed.stdout + signed.stderr).toBe(0);
       expect(signed.output).toBe("signed=true\n");
       const calls = signed.log.trim().split("\n");
+      const create = calls.findIndex((line) => line.startsWith("security create-keychain"));
       const keychain = /^security create-keychain -p [0-9a-f]{64} (\S+release\.keychain-db) /.exec(
-        calls[0],
+        calls[create],
       )?.[1];
       expect(keychain, signed.log).toBeDefined();
       expect(calls.map((line) => line.split(" ").slice(0, 2).join(" "))).toEqual([
+        "security list-keychains",
+        "security list-keychains",
         "security create-keychain",
         "security set-keychain-settings",
         "security unlock-keychain",
         "security import",
         "security set-key-partition-list",
+        "security find-identity",
+        "security list-keychains",
+        "security list-keychains",
+        "security list-keychains",
         "codesign --force",
+        "security list-keychains",
         "security delete-keychain",
+        "security list-keychains",
       ]);
-      expect(calls[3]).toMatch(/ -f pkcs12 -P [0-9a-f]{64} -T \/usr\/bin\/codesign /);
-      expect(calls[5]).toContain(
+      const login = "/Users/runner/Library/Keychains/login.keychain-db";
+      expect(calls[5]).toMatch(/ -f pkcs12 -P [0-9a-f]{64} -T \/usr\/bin\/codesign /);
+      expect(calls[7]).toContain(`security find-identity -p codesigning ${keychain} `);
+      // The keychain goes first on the list for codesign, and the saved list comes back after it.
+      expect(calls[9]).toContain(`security list-keychains -d user -s ${keychain} ${login} `);
+      expect(calls[11]).toContain(
         `codesign --force --options runtime --timestamp=none --keychain ${keychain} --sign ${sha1} bundles/app/AI Chatrooms.app`,
       );
+      expect(calls[12]).toContain(`security list-keychains -d user -s ${login} `);
+      expect(signed.list).toBe(`${login}\n`);
+      expect(signed.stdout).toContain("Diagnostics: /usr/bin/openssl is ");
+      expect(signed.stdout).toContain("CA:FALSE");
       // No program got a secret variable or a secret value as an argument.
       for (const line of calls) {
         expect(line).toMatch(/\[secret variables: 0\]$/);
@@ -877,7 +948,8 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
         expect(line).not.toContain(p12.slice(0, 40));
       }
       expect(signed.stdout).not.toContain(password);
-      expect(signed.left, "the folder of the keychain").toBe("");
+      // Only the saved search list stays, for the step "Delete the keychain".
+      expect(signed.left, "the folder of the keychain").toBe("macos-sign-search-list.txt");
 
       // A failure of codesign: the trap still deletes the keychain.
       const failed = runKey({ p12, password, pem: made.pem, codesignFails: true });
@@ -885,14 +957,414 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
       expect(failed.log).toMatch(
         /^security delete-keychain \S+\/runner\/macos-sign\/release\.keychain-db /m,
       );
-      expect(failed.left).toBe("");
+      // The trap put the saved search list back before it deleted the keychain.
+      expect(failed.list).toBe("/Users/runner/Library/Keychains/login.keychain-db\n");
+      expect(failed.left).toBe("macos-sign-search-list.txt");
 
       // A wrong password: a fixed text, and no keychain.
       const wrong = runKey({ p12, password: "another password", pem: made.pem });
       expect(wrong.status).not.toBe(0);
       expect(wrong.stdout).toContain("::error::/usr/bin/openssl cannot read MACOS_CERT_P12");
-      expect(wrong.log).toBe("");
-      expect(wrong.left).toBe("");
+      expect(
+        wrong.log
+          .split("\n")
+          .filter((line) => line && !line.startsWith("security list-keychains -d user [")),
+      ).toEqual([]);
+      expect(wrong.left).toBe("macos-sign-search-list.txt");
+    },
+  );
+
+  // The check of the extensions of the certificate, in the key step and in the
+  // throwaway step: the same awk program and the same expected value. The
+  // texts are the forms of `openssl x509 -text` that run 53020230080 printed.
+  const extensionCheck = (script) => {
+    const match =
+      /extensions=\$\(\/usr\/bin\/openssl x509 -in "[^"]+" -noout -text \| \/usr\/bin\/awk '\n([\s\S]*?)'\)\n/.exec(
+        script,
+      );
+    expect(match, "the extension check").not.toBeNull();
+    return match[1];
+  };
+  const throwawayScript = () => runScripts(stepNamed(proof, "Make a throwaway certificate"))[0];
+
+  test("the key step and the throwaway step check one Basic Constraints with CA:FALSE and codeSigning", () => {
+    const program = extensionCheck(keyScript());
+    expect(extensionCheck(throwawayScript())).toBe(program);
+    expect(extensionCheck(keyScript(proof))).toBe(program);
+    for (const script of [keyScript(), throwawayScript()]) {
+      expect(script).toContain('if [ "$extensions" != "1 CA:FALSE; 1" ]; then');
+    }
+    // The key step checks before it makes a keychain.
+    const lines = codeLines(keyScript());
+    expect(lines.findIndex((line) => line.startsWith('if [ "$extensions"'))).toBeLessThan(
+      lines.findIndex((line) => line.includes("security create-keychain")),
+    );
+    const awk = (input) => spawnSync("awk", [program], { input, encoding: "utf8" }).stdout;
+    const libressl = [
+      "        X509v3 extensions:",
+      "            X509v3 Key Usage: critical",
+      "                Digital Signature",
+      "            X509v3 Extended Key Usage: critical",
+      "                Code Signing",
+      "            X509v3 Basic Constraints: critical",
+      "                CA:FALSE",
+      "",
+    ].join("\n");
+    const openssl111 = [
+      "        X509v3 extensions:",
+      "            X509v3 Subject Key Identifier: ",
+      "                AB:CD",
+      "            X509v3 Basic Constraints: critical",
+      "                CA:TRUE",
+      "            X509v3 Key Usage: critical",
+      "                Digital Signature",
+      "            X509v3 Extended Key Usage: critical",
+      "                Code Signing",
+      "            X509v3 Basic Constraints: critical",
+      "                CA:FALSE",
+      "",
+    ].join("\n");
+    expect(awk(libressl)).toBe("1 CA:FALSE; 1");
+    expect(awk(openssl111)).toBe("2 CA:TRUE;CA:FALSE; 1");
+    expect(awk(libressl.replace("Code Signing", "TLS Web Server Authentication"))).toBe(
+      "1 CA:FALSE; 0",
+    );
+    expect(awk(libressl.replace("CA:FALSE", "CA:TRUE"))).toBe("1 CA:TRUE; 1");
+    expect(awk("no extension\n")).toBe("0  0");
+  });
+
+  test("each check of the signed app runs: the conditions of the check steps, and codesign --verify with -R", () => {
+    for (const lines of [sign, proof]) {
+      const check = stepNamed(lines, "Check the signature and the designated requirement");
+      expect(check).toContain("        if: steps.sign.outputs.signed == 'true'");
+      expect(check.match(/^ {8}if: .*$/gm)).toHaveLength(1);
+      expect(runScripts(check)[0]).toContain(
+        '/usr/bin/codesign --verify --deep --strict -R="$expected" "$bundle"',
+      );
+    }
+    const verify = stepNamed(
+      job("macos_verify"),
+      "Check the designated requirement and run the smoke test",
+    );
+    expect(verify).toContain("        if: steps.choose.outputs.signed == 'true'");
+    expect(verify.match(/^ {8}if: .*$/gm)).toHaveLength(1);
+    const script = runScripts(verify)[0];
+    expect(script).toContain('/usr/bin/codesign --verify --deep --strict -R="$expected" "$app"');
+    expect(script.match(/codesign --verify/g)).toHaveLength(1);
+  });
+
+  // The check steps with stand-ins for codesign, openssl, plutil, PlistBuddy,
+  // hdiutil and node. Each app bundle holds the answers of the stand-in of
+  // codesign: `stub-verify` (ok or not), `stub-satisfies` (the one requirement
+  // that the signature satisfies), `stub-requirement` (the text that
+  // `codesign -d -r-` shows), `stub-details` and `stub-entitlements`.
+  const IDENTIFIER = "dev.aichatrooms.app";
+  const CERT = "-----BEGIN CERTIFICATE-----\nstand-in\n-----END CERTIFICATE-----\n";
+  const CERT_SHA1 = createHash("sha1").update(CERT).digest("hex");
+  const EXPECTED = `identifier "${IDENTIFIER}" and certificate leaf = H"${CERT_SHA1}"`;
+  const goodApp = (cdhash = "a".repeat(40)) => ({
+    verify: "ok",
+    satisfies: EXPECTED,
+    requirement: EXPECTED,
+    details: [
+      `Identifier=${IDENTIFIER}`,
+      "Format=app bundle with Mach-O thin (arm64)",
+      "CodeDirectory v=20500 size=1000 flags=0x10000(runtime) hashes=20+7 location=embedded",
+      "Signature size=1500",
+      "Authority=AI Chatrooms Release Signing",
+      `CDHash=${cdhash}`,
+    ].join("\n"),
+    entitlements: "",
+    version: "0.2.0",
+  });
+  function writeApp(path, app) {
+    mkdirSync(join(path, "Contents"), { recursive: true });
+    for (const key of ["verify", "satisfies", "requirement", "details", "entitlements"]) {
+      writeFileSync(join(path, `stub-${key}`), app[key]);
+    }
+    // The stand-in of PlistBuddy prints this file.
+    writeFileSync(join(path, "Contents", "Info.plist"), app.version);
+  }
+  const STUBS = {
+    codesign: [
+      "#!/bin/bash",
+      'bundle="${@: -1}"',
+      'case "$1" in',
+      "  --verify)",
+      '    [ "$(cat "$bundle/stub-verify")" = ok ] || exit 1',
+      '    for arg in "$@"; do',
+      '      case "$arg" in -R=*) [ "${arg#-R=}" = "$(cat "$bundle/stub-satisfies")" ] || exit 3 ;; esac',
+      "    done ;;",
+      "  --display)",
+      '    case "$2" in',
+      '      --verbose=2) printf "Executable=%s\\n" "$bundle" >&2; cat "$bundle/stub-details" >&2 ;;',
+      '      --entitlements) cat "$bundle/stub-entitlements" ;;',
+      '      --requirements) printf "Executable=%s\\n" "$bundle" >&2; printf "designated => %s\\n" "$(cat "$bundle/stub-requirement")" ;;',
+      "    esac ;;",
+      "esac",
+    ],
+    openssl: ["#!/bin/bash", 'cat "$3"'],
+    plutil: [
+      "#!/bin/bash",
+      'case "$1" in',
+      `  -extract) case "$2" in productName) echo "AI Chatrooms" ;; identifier) echo "${IDENTIFIER}" ;; esac ;;`,
+      '  -convert) if grep -q "<key>"; then echo "{\\"jit\\":true}"; else echo "{}"; fi ;;',
+      "esac",
+    ],
+    PlistBuddy: ["#!/bin/bash", 'cat "$3"'],
+    hdiutil: [
+      "#!/bin/bash",
+      'case "$1" in',
+      '  attach) shift; while [ "$1" != -mountpoint ]; do shift; done; cp -R "$3.contents/." "$2/" ;;',
+      "esac",
+    ],
+    smoke: ["#!/bin/bash", 'echo "smoke test of $1"'],
+  };
+  function runCheck(script, { env = {}, prepare }) {
+    const folder = mkdtempSync(join(tmpdir(), "macos-check-"));
+    try {
+      const stubs = join(folder, "stubs");
+      mkdirSync(stubs);
+      mkdirSync(join(folder, "tmp"));
+      for (const [name, lines] of Object.entries(STUBS)) {
+        writeFileSync(join(stubs, name), `${lines.join("\n")}\n`, { mode: 0o755 });
+      }
+      prepare(folder);
+      const run = script
+        .replaceAll("/usr/bin/codesign", join(stubs, "codesign"))
+        .replaceAll("/usr/bin/openssl", join(stubs, "openssl"))
+        .replaceAll("/usr/bin/plutil", join(stubs, "plutil"))
+        .replaceAll("/usr/libexec/PlistBuddy", join(stubs, "PlistBuddy"))
+        .replaceAll("/usr/bin/hdiutil", join(stubs, "hdiutil"))
+        .replaceAll("/usr/bin/shasum", "shasum")
+        .replaceAll("node scripts/release-smoke.mjs", join(stubs, "smoke"));
+      return spawnSync("bash", ["-eo", "pipefail", "-c", run], {
+        cwd: folder,
+        encoding: "utf8",
+        env: { PATH: process.env.PATH, TMPDIR: join(folder, "tmp"), ...env },
+      });
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  }
+
+  const signCheck = runScripts(
+    stepNamed(sign, "Check the signature and the designated requirement"),
+  )[0];
+  function runSignCheck(apps) {
+    return runCheck(signCheck, {
+      env: { PRODUCT: "AI Chatrooms", IDENTIFIER },
+      prepare: (folder) => {
+        mkdirSync(join(folder, "repo", "src-tauri"), { recursive: true });
+        writeFileSync(join(folder, "repo", "src-tauri", "macos-release-cert.pem"), CERT);
+        for (const [name, app] of Object.entries(apps)) {
+          writeApp(join(folder, "bundles", name, "AI Chatrooms.app"), app);
+        }
+      },
+    });
+  }
+
+  onBash(
+    "the check step of macos_sign passes a right signature, and shows the requirement of two builds",
+    PROGRAMS,
+    () => {
+      const one = runSignCheck({ app: goodApp() });
+      expect(one.status, one.stdout + one.stderr).toBe(0);
+      expect(one.stdout).toContain(`designated requirement: ${EXPECTED}`);
+      const two = runSignCheck({ app: goodApp(), second: goodApp("b".repeat(40)) });
+      expect(two.status, two.stdout + two.stderr).toBe(0);
+      expect(two.stdout).toContain(`::notice::2 builds with other code`);
+      expect(two.stdout).toContain(`have the same designated requirement: ${EXPECTED}`);
+    },
+  );
+
+  onBash.each([
+    [
+      "another requirement text",
+      { requirement: `identifier "${IDENTIFIER}" and certificate leaf = H"${"0".repeat(40)}"` },
+      "another designated requirement",
+    ],
+    ["a signature that does not satisfy the requirement", { satisfies: "anchor apple" }, ""],
+    ["a signature that codesign --verify refuses", { verify: "bad" }, ""],
+    [
+      "an ad-hoc signature",
+      { details: `${goodApp().details}\nSignature=adhoc` },
+      "still has an ad-hoc signature",
+    ],
+    [
+      "no hardened runtime",
+      { details: goodApp().details.replace("flags=0x10000(runtime)", "flags=0x0(none)") },
+      "has no hardened runtime",
+    ],
+    [
+      "entitlements",
+      { entitlements: "<plist><dict><key>jit</key><true/></dict></plist>" },
+      "has entitlements",
+    ],
+  ])("the check step of macos_sign fails on %s", (_, change, text) => {
+    const result = runSignCheck({ app: { ...goodApp(), ...change } });
+    expect(result.status, result.stdout + result.stderr).not.toBe(0);
+    expect(result.stdout).toContain(text);
+  });
+
+  onBash("the check step of macos_sign fails when two builds have the same code", () => {
+    const result = runSignCheck({ app: goodApp(), second: goodApp() });
+    expect(result.status).not.toBe(0);
+    expect(result.stdout).toContain("Two builds have the same code");
+  });
+
+  const verifyCheck = runScripts(
+    stepNamed(job("macos_verify"), "Check the designated requirement and run the smoke test"),
+  )[0];
+  function runVerifyCheck({ update = {}, dmg = {}, link = true }) {
+    return runCheck(verifyCheck, {
+      env: { VERSION: "0.2.0", PROOF: "false", PROOF_SHA1: "" },
+      prepare: (folder) => {
+        mkdirSync(join(folder, "src-tauri"), { recursive: true });
+        writeFileSync(join(folder, "src-tauri", "macos-release-cert.pem"), CERT);
+        const macos = join(folder, "macos");
+        const source = join(folder, "update");
+        writeApp(join(source, "AI Chatrooms.app"), { ...goodApp(), ...update });
+        mkdirSync(macos);
+        const tar = spawnSync(
+          "tar",
+          [
+            "-czf",
+            join(macos, "AI-Chatrooms_0.2.0_aarch64.app.tar.gz"),
+            "-C",
+            source,
+            "AI Chatrooms.app",
+          ],
+          { encoding: "utf8" },
+        );
+        expect(tar.status, tar.stderr).toBe(0);
+        const contents = join(macos, "AI-Chatrooms_0.2.0_aarch64.dmg.contents");
+        writeApp(join(contents, "AI Chatrooms.app"), { ...goodApp(), ...dmg });
+        if (link) {
+          spawnSync("ln", ["-s", "/Applications", join(contents, "Applications")]);
+        }
+        writeFileSync(join(macos, "AI-Chatrooms_0.2.0_aarch64.dmg"), "stand-in");
+      },
+    });
+  }
+  const other = `identifier "${IDENTIFIER}" and certificate leaf = H"${"0".repeat(40)}"`;
+
+  onBash(
+    "the check step of macos_verify passes a right app and starts the smoke test on the app of the DMG",
+    PROGRAMS,
+    () => {
+      const result = runVerifyCheck({});
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      expect(result.stdout).toContain(
+        `The app in the update file: version 0.2.0, designated requirement ${EXPECTED}`,
+      );
+      expect(result.stdout).toContain(
+        `The app in the DMG: version 0.2.0, designated requirement ${EXPECTED}`,
+      );
+      expect(result.stdout).toMatch(/^smoke test of \S*\/AI Chatrooms\.app$/m);
+    },
+  );
+
+  onBash.each([
+    [
+      "another requirement text in the update file",
+      { update: { requirement: other } },
+      "The app in the update file has another designated requirement",
+    ],
+    [
+      "another requirement text in the DMG",
+      { dmg: { requirement: other } },
+      "The app in the DMG has another designated requirement",
+    ],
+    [
+      "a signature that does not satisfy the requirement",
+      { update: { satisfies: "anchor apple" } },
+      "",
+    ],
+    ["a signature that codesign --verify refuses", { update: { verify: "bad" } }, ""],
+    ["a signature that codesign --verify refuses in the DMG", { dmg: { verify: "bad" } }, ""],
+    ["another version", { update: { version: "0.1.9" } }, "has another version than 0.2.0"],
+    ["another version in the DMG", { dmg: { version: "0.1.9" } }, "has another version than 0.2.0"],
+    ["no link to /Applications", { link: false }, "The DMG has no link to /Applications"],
+  ])("the check step of macos_verify fails on %s, before the smoke test", (_, options, text) => {
+    const result = runVerifyCheck(options);
+    expect(result.status, result.stdout + result.stderr).not.toBe(0);
+    expect(result.stdout).toContain(text);
+    expect(result.stdout).not.toContain("smoke test of");
+  });
+
+  // The step "Delete the keychain" with a stand-in for security that keeps
+  // the search list in a file.
+  const deleteStep = runScripts(stepNamed(sign, "Delete the keychain"))[0];
+  function runDelete({ list, saved, keychainFile = false }) {
+    const folder = mkdtempSync(join(tmpdir(), "macos-delete-"));
+    try {
+      const runner = join(folder, "runner");
+      const keychain = join(runner, "macos-sign", "release.keychain-db");
+      mkdirSync(join(runner, "macos-sign"), { recursive: true });
+      if (keychainFile) {
+        writeFileSync(keychain, "");
+      }
+      const listFile = join(folder, "search-list");
+      writeFileSync(
+        listFile,
+        `${list.map((line) => line.replace("<keychain>", keychain)).join("\n")}\n`,
+      );
+      if (saved !== undefined) {
+        writeFileSync(join(runner, "macos-sign-search-list.txt"), `${saved.join("\n")}\n`);
+      }
+      const stub = join(folder, "security");
+      writeFileSync(
+        stub,
+        [
+          "#!/bin/bash",
+          `list="${listFile}"`,
+          `echo "security $*" >> "${join(folder, "log")}"`,
+          'case "$1" in',
+          '  delete-keychain) rm -f "$2"; grep -Fxv "$2" "$list" > "$list.new" || true; mv "$list.new" "$list" ;;',
+          '  list-keychains) if [ "$4" = -s ]; then shift 4; printf "%s\\n" "$@" > "$list"; else sed \'s/.*/    "&"/\' "$list"; fi ;;',
+          "esac",
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      const result = spawnSync("bash", ["-c", deleteStep.replaceAll("/usr/bin/security", stub)], {
+        cwd: folder,
+        encoding: "utf8",
+        env: { PATH: process.env.PATH, RUNNER_TEMP: runner },
+      });
+      return {
+        ...result,
+        keychain,
+        list: readFileSync(listFile, "utf8"),
+        left: spawnSync("ls", ["-A", runner], { encoding: "utf8" }).stdout.trim(),
+      };
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  }
+  const LOGIN = "/Users/runner/Library/Keychains/login.keychain-db";
+
+  onBash(
+    "the step Delete the keychain: deletes the keychain, puts the saved list back, and checks the list",
+    PROGRAMS,
+    () => {
+      const clean = runDelete({ list: [LOGIN], saved: [LOGIN], keychainFile: true });
+      expect(clean.status, clean.stdout + clean.stderr).toBe(0);
+      expect(clean.stdout).toContain(
+        "No keychain of this job is left, and the search list is as before",
+      );
+      expect(clean.left).toBe("");
+      // The key step stopped after it changed the list, with no keychain file.
+      const changed = runDelete({ list: ["/other.keychain-db", LOGIN], saved: [LOGIN] });
+      expect(changed.status, changed.stdout + changed.stderr).toBe(0);
+      expect(changed.list).toBe(`${LOGIN}\n`);
+      expect(changed.stdout).toContain("The search list of keychains before this step:");
+      expect(changed.stdout).toContain("The search list of keychains after this step:");
+      // No saved list: a keychain of the job that is still on the list fails the step.
+      const left = runDelete({ list: ["<keychain>", LOGIN] });
+      expect(left.status).not.toBe(0);
+      expect(left.stdout).toContain("::error::The keychain of this job is still there");
     },
   );
 });

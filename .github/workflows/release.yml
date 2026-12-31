@@ -1652,11 +1652,15 @@ jobs:
       # too. Both protect only files of this step, in a folder of the step
       # that the trap deletes, also after a failure; the step "Delete the
       # keychain" deletes it again. The identity is the SHA-1 of the
-      # certificate of the commit, so codesign signs with no other one. Each
-      # program runs by its absolute path.
+      # certificate of the commit, so codesign signs with no other one. The
+      # step saves the search list of keychains, adds its keychain to it for
+      # codesign, and puts the saved list back (also in the trap); the step
+      # "Delete the keychain" compares the list with the saved one. Each
+      # program runs by its absolute path, also the shell (/bin/bash, with no
+      # profile and no rc file).
       - name: Sign the app
         id: sign
-        shell: bash
+        shell: /bin/bash --noprofile --norc -eo pipefail {0}
         env:
           MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
@@ -1679,7 +1683,11 @@ jobs:
             if [ -e "$certificate" ]; then
               fail "The commit has src-tauri/macos-release-cert.pem, but the environment release-signing has no macOS certificate (MACOS_CERT_P12 and MACOS_CERT_PASSWORD; owner step S6, docs/design-updater.md, section 13)."
             fi
-            echo "::warning::The environment release-signing has no macOS certificate, and the commit has no src-tauri/macos-release-cert.pem (owner step S6, docs/design-updater.md, section 13). The app keeps the ad-hoc signature of the macos job."
+            if [ "$DEVELOPER_ID" = true ]; then
+              echo "The environment release-signing has no macOS certificate. The app keeps the Developer ID signature of the macos job."
+            else
+              echo "::warning::The environment release-signing has no macOS certificate, and the commit has no src-tauri/macos-release-cert.pem (owner step S6, docs/design-updater.md, section 13). The app keeps the ad-hoc signature of the macos job."
+            fi
             echo "signed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -1700,13 +1708,43 @@ jobs:
           if [ "$DEVELOPER_ID" = true ]; then
             fail "The macos job signed the app with a Developer ID, and the environment release-signing has the macOS certificate too. Keep one of them: a second signature removes the notarization."
           fi
-          sha1=$(/usr/bin/openssl x509 -in "$certificate" -outform der | /usr/bin/shasum -a 1 | /usr/bin/cut -d ' ' -f 1)
+          sha1=$(/usr/bin/openssl x509 -in "$certificate" -outform der | /usr/bin/shasum -a 1 | /usr/bin/cut -d ' ' -f 1) ||
+            fail "src-tauri/macos-release-cert.pem holds no certificate in PEM form"
           if ! [[ "$sha1" =~ ^[0-9a-f]{40}$ ]]; then
             fail "src-tauri/macos-release-cert.pem holds no certificate in PEM form"
           fi
+          # Exactly one Basic Constraints extension, CA:FALSE, and the extended
+          # key usage codeSigning. The OpenSSL 1.1.1 of Homebrew adds a second
+          # Basic Constraints (CA:TRUE) to the commands of owner step S6.
+          extensions=$(/usr/bin/openssl x509 -in "$certificate" -noout -text | /usr/bin/awk '
+            after_bc { gsub(/^ +| +$/, ""); bc = bc $0 ";"; after_bc = 0 }
+            after_eku { if ($0 ~ /Code Signing/) eku = 1; after_eku = 0 }
+            /X509v3 Basic Constraints/ { count++; after_bc = 1 }
+            /X509v3 Extended Key Usage/ { after_eku = 1 }
+            END { printf "%d %s %d", count, bc, eku }')
+          if [ "$extensions" != "1 CA:FALSE; 1" ]; then
+            fail "src-tauri/macos-release-cert.pem must have exactly one Basic Constraints extension, with CA:FALSE, and the extended key usage codeSigning (found: $extensions). Make the certificate again with /usr/bin/openssl (owner step S6, docs/design-updater.md, section 13)."
+          fi
           folder="$RUNNER_TEMP/macos-sign"
           keychain="$folder/release.keychain-db"
+          list_file="$RUNNER_TEMP/macos-sign-search-list.txt"
+          search_list() {
+            /usr/bin/security list-keychains -d user | /usr/bin/sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//'
+          }
+          # The search list of keychains before this step. The step "Delete
+          # the keychain" compares the list with this file.
+          saved=()
+          while IFS= read -r line; do
+            if [ -n "$line" ]; then
+              saved+=("$line")
+            fi
+          done < <(search_list)
+          search_list > "$list_file"
+          list_changed=false
           cleanup() {
+            if [ "$list_changed" = true ]; then
+              /usr/bin/security list-keychains -d user -s ${saved[@]+"${saved[@]}"} || true
+            fi
             if [ -e "$keychain" ]; then
               /usr/bin/security delete-keychain "$keychain" || true
             fi
@@ -1742,6 +1780,24 @@ jobs:
           /bin/rm -f "$folder/import.p12"
           /usr/bin/security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
             -k "$keychain_password" "$keychain" > /dev/null
+          # Facts for a failure of codesign, with no secret: the tool, the
+          # extensions of the certificate, the identities of the keychain of
+          # the step, and the search list.
+          echo "Diagnostics: /usr/bin/openssl is $(/usr/bin/openssl version)"
+          /usr/bin/openssl x509 -in "$certificate" -noout -text |
+            /usr/bin/grep -E -A1 'X509v3 (Key Usage|Extended Key Usage|Basic Constraints)' || true
+          echo "Diagnostics: the code-signing identities of the keychain of the step"
+          /usr/bin/security find-identity -p codesigning "$keychain" || true
+          echo "Diagnostics: the search list of keychains before the step adds its keychain"
+          search_list
+          # codesign --keychain takes the identity from this keychain, but it
+          # builds the certificate chain only from the search list (man
+          # codesign). The step puts its keychain on the list for codesign,
+          # and puts the saved list back after it (and in the trap).
+          list_changed=true
+          /usr/bin/security list-keychains -d user -s "$keychain" ${saved[@]+"${saved[@]}"}
+          echo "Diagnostics: the search list of keychains for codesign"
+          search_list
           shopt -s nullglob
           count=0
           for bundle in bundles/*/"$PRODUCT.app"; do
@@ -1752,11 +1808,16 @@ jobs:
           if [ "$count" -eq 0 ]; then
             fail "No app to sign in bundles/"
           fi
+          /usr/bin/security list-keychains -d user -s ${saved[@]+"${saved[@]}"}
+          list_changed=false
           /usr/bin/security delete-keychain "$keychain"
           if [ -e "$keychain" ]; then
             fail "The keychain of the step is still there after delete-keychain"
           fi
-          echo "Signed $count app bundle(s) with the certificate of SHA-1 $sha1. The keychain of the step is deleted."
+          if search_list | /usr/bin/grep -Fxq "$keychain"; then
+            fail "The keychain of the step is still on the search list after delete-keychain"
+          fi
+          echo "Signed $count app bundle(s) with the certificate of SHA-1 $sha1. The keychain of the step is deleted, and the search list is as before."
           echo "signed=true" >> "$GITHUB_OUTPUT"
 
       # The keychain of the job is deleted in each case, also after a failure
@@ -1765,16 +1826,45 @@ jobs:
         if: always()
         shell: bash
         run: |
+          set -uo pipefail
           keychain="$RUNNER_TEMP/macos-sign/release.keychain-db"
+          list_file="$RUNNER_TEMP/macos-sign-search-list.txt"
+          search_list() {
+            /usr/bin/security list-keychains -d user | /usr/bin/sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//'
+          }
+          echo "The search list of keychains before this step:"
+          search_list
           if [ -e "$keychain" ]; then
             /usr/bin/security delete-keychain "$keychain" || true
           fi
           /bin/rm -rf "$RUNNER_TEMP/macos-sign"
-          if [ -e "$keychain" ] || /usr/bin/security list-keychains -d user | grep -Fq "macos-sign/release.keychain-db"; then
-            echo "::error::The keychain of this job is still there"
-            exit 1
+          # The key step saved the search list before it changed it. Put the
+          # saved list back when the list is not the same.
+          if [ -f "$list_file" ] && [ "$(search_list)" != "$(/bin/cat "$list_file")" ]; then
+            saved=()
+            while IFS= read -r line; do
+              if [ -n "$line" ]; then
+                saved+=("$line")
+              fi
+            done < "$list_file"
+            /usr/bin/security list-keychains -d user -s ${saved[@]+"${saved[@]}"} || true
           fi
-          echo "No keychain of this job is left"
+          echo "The search list of keychains after this step:"
+          search_list
+          status=0
+          if [ -e "$keychain" ] || search_list | /usr/bin/grep -Fxq "$keychain"; then
+            echo "::error::The keychain of this job is still there"
+            status=1
+          fi
+          if [ -f "$list_file" ] && [ "$(search_list)" != "$(/bin/cat "$list_file")" ]; then
+            echo "::error::The search list of keychains is not the same as before the key step"
+            status=1
+          fi
+          /bin/rm -f "$list_file"
+          if [ "$status" -eq 0 ]; then
+            echo "No keychain of this job is left, and the search list is as before"
+          fi
+          exit "$status"
 
       # The designated requirement names the identifier of the app and the
       # certificate of the commit (docs/design-updater.md, section 2.5): the
@@ -1796,7 +1886,7 @@ jobs:
           shopt -s nullglob
           hashes=()
           for bundle in bundles/*/"$PRODUCT.app"; do
-            /usr/bin/codesign --verify --deep --strict "$bundle"
+            /usr/bin/codesign --verify --deep --strict -R="$expected" "$bundle"
             details=$(/usr/bin/codesign --display --verbose=2 "$bundle" 2>&1)
             printf '%s\n' "$details" | grep -E '^(Identifier=|Format=|CodeDirectory |Signature|Authority=|TeamIdentifier=|CDHash=)' || true
             if printf '%s\n' "$details" | grep -q '^Signature=adhoc$'; then
@@ -2027,10 +2117,12 @@ jobs:
 
       # The proof only: a throwaway certificate, made with the commands of
       # owner step S6 (docs/design-updater.md, section 13), so that this run
-      # also proves them. They run with each openssl of the runner: the one of
-      # PATH (it signs) and /usr/bin/openssl (LibreSSL, as on each Mac). Only
+      # also proves them. They run with /usr/bin/openssl (LibreSSL, as on each
+      # Mac), as in S6. The openssl of PATH on the runner is the OpenSSL 1.1.1
+      # of Homebrew: it adds a second Basic Constraints extension (CA:TRUE),
+      # and the step only prints its version. Only
       # `-passout env:PROOF_PASSWORD` is added: the owner types the password at
-      # the prompt. The key step reads each file with /usr/bin/openssl. The
+      # the prompt. The step checks the extensions as the key step does. The
       # files stay in a temp folder that the step deletes. The log masks the
       # password and the base64 file; they go to the key step as step outputs,
       # in place of the secrets of `macos_sign`. The certificate goes into the
@@ -2050,35 +2142,38 @@ jobs:
           PROOF_PASSWORD=$(/usr/bin/openssl rand -hex 32)
           echo "::add-mask::$PROOF_PASSWORD"
           export PROOF_PASSWORD
-          tools=()
           path_tool=$(command -v openssl || true)
           if [ -n "$path_tool" ] && [ "$path_tool" != /usr/bin/openssl ]; then
-            tools+=("$path_tool")
+            echo "Information: the openssl of PATH is $path_tool ($("$path_tool" version)). The step does not use it."
           fi
-          tools+=(/usr/bin/openssl)
-          index=0
-          for tool in "${tools[@]}"; do
-            out="$folder/$index"
-            mkdir "$out"
-            echo "== $tool: $("$tool" version)"
-            (
-              cd "$out"
-              "$tool" req -x509 -newkey rsa:3072 -nodes -keyout cert.key -out cert.pem -days 7300 \
-                -subj "/CN=AI Chatrooms Release Signing" -addext "keyUsage=critical,digitalSignature" \
-                -addext "extendedKeyUsage=critical,codeSigning" -addext "basicConstraints=critical,CA:false"
-              "$tool" pkcs12 -export -inkey cert.key -in cert.pem -out cert.p12 \
-                -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 -passout env:PROOF_PASSWORD
-            )
-            "$tool" x509 -in "$out/cert.pem" -noout -text |
-              grep -E 'Subject:|Not Before|Not After|Public-Key|X509v3 (Key Usage|Extended Key Usage|Basic Constraints)|Digital Signature|Code Signing|CA:'
-            /usr/bin/openssl pkcs12 -in "$out/cert.p12" -passin env:PROOF_PASSWORD -noout
-            echo "/usr/bin/openssl reads the file of $tool"
-            index=$((index + 1))
-          done
+          echo "== /usr/bin/openssl: $(/usr/bin/openssl version)"
+          (
+            cd "$folder"
+            /usr/bin/openssl req -x509 -newkey rsa:3072 -nodes -keyout cert.key -out cert.pem -days 7300 \
+              -subj "/CN=AI Chatrooms Release Signing" -addext "keyUsage=critical,digitalSignature" \
+              -addext "extendedKeyUsage=critical,codeSigning" -addext "basicConstraints=critical,CA:false"
+            /usr/bin/openssl pkcs12 -export -inkey cert.key -in cert.pem -out cert.p12 \
+              -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 -passout env:PROOF_PASSWORD
+          )
+          /usr/bin/openssl x509 -in "$folder/cert.pem" -noout -text |
+            grep -E 'Subject:|Not Before|Not After|Public-Key|X509v3 (Key Usage|Extended Key Usage|Basic Constraints)|Digital Signature|Code Signing|CA:'
+          # The check of the key step: exactly one Basic Constraints
+          # extension, CA:FALSE, and the extended key usage codeSigning.
+          extensions=$(/usr/bin/openssl x509 -in "$folder/cert.pem" -noout -text | /usr/bin/awk '
+            after_bc { gsub(/^ +| +$/, ""); bc = bc $0 ";"; after_bc = 0 }
+            after_eku { if ($0 ~ /Code Signing/) eku = 1; after_eku = 0 }
+            /X509v3 Basic Constraints/ { count++; after_bc = 1 }
+            /X509v3 Extended Key Usage/ { after_eku = 1 }
+            END { printf "%d %s %d", count, bc, eku }')
+          if [ "$extensions" != "1 CA:FALSE; 1" ]; then
+            echo "::error::The commands of owner step S6 made a certificate with other extensions than one Basic Constraints with CA:FALSE and the extended key usage codeSigning (found: $extensions)"
+            exit 1
+          fi
+          /usr/bin/openssl pkcs12 -in "$folder/cert.p12" -passin env:PROOF_PASSWORD -noout
           mkdir -p repo/src-tauri
-          cp "$folder/0/cert.pem" repo/src-tauri/macos-release-cert.pem
-          sha1=$(/usr/bin/openssl x509 -in "$folder/0/cert.pem" -outform der | /usr/bin/shasum -a 1 | cut -d ' ' -f 1)
-          p12=$(/usr/bin/base64 < "$folder/0/cert.p12" | tr -d '\r\n')
+          cp "$folder/cert.pem" repo/src-tauri/macos-release-cert.pem
+          sha1=$(/usr/bin/openssl x509 -in "$folder/cert.pem" -outform der | /usr/bin/shasum -a 1 | cut -d ' ' -f 1)
+          p12=$(/usr/bin/base64 < "$folder/cert.p12" | tr -d '\r\n')
           echo "::add-mask::$p12"
           rm -rf "$folder"
           mkdir -p bundles/second
@@ -2102,11 +2197,15 @@ jobs:
       # too. Both protect only files of this step, in a folder of the step
       # that the trap deletes, also after a failure; the step "Delete the
       # keychain" deletes it again. The identity is the SHA-1 of the
-      # certificate of the commit, so codesign signs with no other one. Each
-      # program runs by its absolute path.
+      # certificate of the commit, so codesign signs with no other one. The
+      # step saves the search list of keychains, adds its keychain to it for
+      # codesign, and puts the saved list back (also in the trap); the step
+      # "Delete the keychain" compares the list with the saved one. Each
+      # program runs by its absolute path, also the shell (/bin/bash, with no
+      # profile and no rc file).
       - name: Sign the app
         id: sign
-        shell: bash
+        shell: /bin/bash --noprofile --norc -eo pipefail {0}
         env:
           MACOS_CERT_P12: ${{ steps.throwaway.outputs.p12 }}
           MACOS_CERT_PASSWORD: ${{ steps.throwaway.outputs.password }}
@@ -2129,7 +2228,11 @@ jobs:
             if [ -e "$certificate" ]; then
               fail "The commit has src-tauri/macos-release-cert.pem, but the environment release-signing has no macOS certificate (MACOS_CERT_P12 and MACOS_CERT_PASSWORD; owner step S6, docs/design-updater.md, section 13)."
             fi
-            echo "::warning::The environment release-signing has no macOS certificate, and the commit has no src-tauri/macos-release-cert.pem (owner step S6, docs/design-updater.md, section 13). The app keeps the ad-hoc signature of the macos job."
+            if [ "$DEVELOPER_ID" = true ]; then
+              echo "The environment release-signing has no macOS certificate. The app keeps the Developer ID signature of the macos job."
+            else
+              echo "::warning::The environment release-signing has no macOS certificate, and the commit has no src-tauri/macos-release-cert.pem (owner step S6, docs/design-updater.md, section 13). The app keeps the ad-hoc signature of the macos job."
+            fi
             echo "signed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -2150,13 +2253,43 @@ jobs:
           if [ "$DEVELOPER_ID" = true ]; then
             fail "The macos job signed the app with a Developer ID, and the environment release-signing has the macOS certificate too. Keep one of them: a second signature removes the notarization."
           fi
-          sha1=$(/usr/bin/openssl x509 -in "$certificate" -outform der | /usr/bin/shasum -a 1 | /usr/bin/cut -d ' ' -f 1)
+          sha1=$(/usr/bin/openssl x509 -in "$certificate" -outform der | /usr/bin/shasum -a 1 | /usr/bin/cut -d ' ' -f 1) ||
+            fail "src-tauri/macos-release-cert.pem holds no certificate in PEM form"
           if ! [[ "$sha1" =~ ^[0-9a-f]{40}$ ]]; then
             fail "src-tauri/macos-release-cert.pem holds no certificate in PEM form"
           fi
+          # Exactly one Basic Constraints extension, CA:FALSE, and the extended
+          # key usage codeSigning. The OpenSSL 1.1.1 of Homebrew adds a second
+          # Basic Constraints (CA:TRUE) to the commands of owner step S6.
+          extensions=$(/usr/bin/openssl x509 -in "$certificate" -noout -text | /usr/bin/awk '
+            after_bc { gsub(/^ +| +$/, ""); bc = bc $0 ";"; after_bc = 0 }
+            after_eku { if ($0 ~ /Code Signing/) eku = 1; after_eku = 0 }
+            /X509v3 Basic Constraints/ { count++; after_bc = 1 }
+            /X509v3 Extended Key Usage/ { after_eku = 1 }
+            END { printf "%d %s %d", count, bc, eku }')
+          if [ "$extensions" != "1 CA:FALSE; 1" ]; then
+            fail "src-tauri/macos-release-cert.pem must have exactly one Basic Constraints extension, with CA:FALSE, and the extended key usage codeSigning (found: $extensions). Make the certificate again with /usr/bin/openssl (owner step S6, docs/design-updater.md, section 13)."
+          fi
           folder="$RUNNER_TEMP/macos-sign"
           keychain="$folder/release.keychain-db"
+          list_file="$RUNNER_TEMP/macos-sign-search-list.txt"
+          search_list() {
+            /usr/bin/security list-keychains -d user | /usr/bin/sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//'
+          }
+          # The search list of keychains before this step. The step "Delete
+          # the keychain" compares the list with this file.
+          saved=()
+          while IFS= read -r line; do
+            if [ -n "$line" ]; then
+              saved+=("$line")
+            fi
+          done < <(search_list)
+          search_list > "$list_file"
+          list_changed=false
           cleanup() {
+            if [ "$list_changed" = true ]; then
+              /usr/bin/security list-keychains -d user -s ${saved[@]+"${saved[@]}"} || true
+            fi
             if [ -e "$keychain" ]; then
               /usr/bin/security delete-keychain "$keychain" || true
             fi
@@ -2192,6 +2325,24 @@ jobs:
           /bin/rm -f "$folder/import.p12"
           /usr/bin/security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
             -k "$keychain_password" "$keychain" > /dev/null
+          # Facts for a failure of codesign, with no secret: the tool, the
+          # extensions of the certificate, the identities of the keychain of
+          # the step, and the search list.
+          echo "Diagnostics: /usr/bin/openssl is $(/usr/bin/openssl version)"
+          /usr/bin/openssl x509 -in "$certificate" -noout -text |
+            /usr/bin/grep -E -A1 'X509v3 (Key Usage|Extended Key Usage|Basic Constraints)' || true
+          echo "Diagnostics: the code-signing identities of the keychain of the step"
+          /usr/bin/security find-identity -p codesigning "$keychain" || true
+          echo "Diagnostics: the search list of keychains before the step adds its keychain"
+          search_list
+          # codesign --keychain takes the identity from this keychain, but it
+          # builds the certificate chain only from the search list (man
+          # codesign). The step puts its keychain on the list for codesign,
+          # and puts the saved list back after it (and in the trap).
+          list_changed=true
+          /usr/bin/security list-keychains -d user -s "$keychain" ${saved[@]+"${saved[@]}"}
+          echo "Diagnostics: the search list of keychains for codesign"
+          search_list
           shopt -s nullglob
           count=0
           for bundle in bundles/*/"$PRODUCT.app"; do
@@ -2202,11 +2353,16 @@ jobs:
           if [ "$count" -eq 0 ]; then
             fail "No app to sign in bundles/"
           fi
+          /usr/bin/security list-keychains -d user -s ${saved[@]+"${saved[@]}"}
+          list_changed=false
           /usr/bin/security delete-keychain "$keychain"
           if [ -e "$keychain" ]; then
             fail "The keychain of the step is still there after delete-keychain"
           fi
-          echo "Signed $count app bundle(s) with the certificate of SHA-1 $sha1. The keychain of the step is deleted."
+          if search_list | /usr/bin/grep -Fxq "$keychain"; then
+            fail "The keychain of the step is still on the search list after delete-keychain"
+          fi
+          echo "Signed $count app bundle(s) with the certificate of SHA-1 $sha1. The keychain of the step is deleted, and the search list is as before."
           echo "signed=true" >> "$GITHUB_OUTPUT"
 
       # The keychain of the job is deleted in each case, also after a failure
@@ -2215,16 +2371,45 @@ jobs:
         if: always()
         shell: bash
         run: |
+          set -uo pipefail
           keychain="$RUNNER_TEMP/macos-sign/release.keychain-db"
+          list_file="$RUNNER_TEMP/macos-sign-search-list.txt"
+          search_list() {
+            /usr/bin/security list-keychains -d user | /usr/bin/sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//'
+          }
+          echo "The search list of keychains before this step:"
+          search_list
           if [ -e "$keychain" ]; then
             /usr/bin/security delete-keychain "$keychain" || true
           fi
           /bin/rm -rf "$RUNNER_TEMP/macos-sign"
-          if [ -e "$keychain" ] || /usr/bin/security list-keychains -d user | grep -Fq "macos-sign/release.keychain-db"; then
-            echo "::error::The keychain of this job is still there"
-            exit 1
+          # The key step saved the search list before it changed it. Put the
+          # saved list back when the list is not the same.
+          if [ -f "$list_file" ] && [ "$(search_list)" != "$(/bin/cat "$list_file")" ]; then
+            saved=()
+            while IFS= read -r line; do
+              if [ -n "$line" ]; then
+                saved+=("$line")
+              fi
+            done < "$list_file"
+            /usr/bin/security list-keychains -d user -s ${saved[@]+"${saved[@]}"} || true
           fi
-          echo "No keychain of this job is left"
+          echo "The search list of keychains after this step:"
+          search_list
+          status=0
+          if [ -e "$keychain" ] || search_list | /usr/bin/grep -Fxq "$keychain"; then
+            echo "::error::The keychain of this job is still there"
+            status=1
+          fi
+          if [ -f "$list_file" ] && [ "$(search_list)" != "$(/bin/cat "$list_file")" ]; then
+            echo "::error::The search list of keychains is not the same as before the key step"
+            status=1
+          fi
+          /bin/rm -f "$list_file"
+          if [ "$status" -eq 0 ]; then
+            echo "No keychain of this job is left, and the search list is as before"
+          fi
+          exit "$status"
 
       # The designated requirement names the identifier of the app and the
       # certificate of the commit (docs/design-updater.md, section 2.5): the
@@ -2246,7 +2431,7 @@ jobs:
           shopt -s nullglob
           hashes=()
           for bundle in bundles/*/"$PRODUCT.app"; do
-            /usr/bin/codesign --verify --deep --strict "$bundle"
+            /usr/bin/codesign --verify --deep --strict -R="$expected" "$bundle"
             details=$(/usr/bin/codesign --display --verbose=2 "$bundle" 2>&1)
             printf '%s\n' "$details" | grep -E '^(Identifier=|Format=|CodeDirectory |Signature|Authority=|TeamIdentifier=|CDHash=)' || true
             if printf '%s\n' "$details" | grep -q '^Signature=adhoc$'; then
@@ -2478,7 +2663,7 @@ jobs:
           expected="identifier \"$identifier\" and certificate leaf = H\"$sha1\""
           check_app() {
             local app=$1 place=$2 requirement shown
-            /usr/bin/codesign --verify --deep --strict "$app"
+            /usr/bin/codesign --verify --deep --strict -R="$expected" "$app"
             requirement=$(/usr/bin/codesign --display --requirements - "$app" 2>&1 | sed -n 's/^designated => //p')
             if [ "$requirement" != "$expected" ]; then
               fail "The app in $place has another designated requirement than the certificate"
