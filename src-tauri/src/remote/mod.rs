@@ -549,6 +549,12 @@ impl RemoteService {
             hellos_waiting: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
             hellos_passed: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(any(test, feature = "test-support"))]
+            control_hold: Arc::new(tokio::sync::Mutex::new(())),
+            #[cfg(any(test, feature = "test-support"))]
+            control_armed: AtomicBool::new(false),
+            #[cfg(any(test, feature = "test-support"))]
+            controls_waiting: std::sync::atomic::AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
             start_notice: AtomicBool::new(false),
             next_connection: AtomicU64::new(1),
@@ -945,6 +951,22 @@ impl RemoteService {
         self.inner.hellos_passed.load(Ordering::SeqCst)
     }
 
+    /// Keeps the next control frame that a phone session reads waiting
+    /// before its step, until the guard drops: as a frame that came before
+    /// a close and that the session reads after it. Only that one frame
+    /// waits. `None` when a test already holds it.
+    pub fn hold_next_control(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let guard = Arc::clone(&self.inner.control_hold).try_lock_owned().ok()?;
+        let _ = self.inner.control_armed.swap(true, Ordering::SeqCst);
+        Some(guard)
+    }
+
+    /// The count of control frames that wait for
+    /// [`RemoteService::hold_next_control`].
+    pub fn controls_waiting(&self) -> usize {
+        self.inner.controls_waiting.load(Ordering::SeqCst)
+    }
+
     /// Waits until no change holds `op`, or the time ends. `false` when the
     /// time ended.
     pub async fn idle(&self, limit: Duration) -> bool {
@@ -1003,6 +1025,14 @@ pub(crate) struct State {
     /// The count of the changes of the login item by the user. A read that
     /// began before a change keeps nothing ([`Service::read_login`]).
     login_epoch: u64,
+}
+
+impl State {
+    /// `true` while remote access is on and the phone `key` is in the list.
+    fn lists(&self, key: &[u8; 32]) -> bool {
+        let hex = aichatrooms_remote::hex::encode(key);
+        self.remote == RemoteState::On && self.settings.phones.iter().any(|entry| entry.key == hex)
+    }
 }
 
 impl Default for State {
@@ -1128,6 +1158,14 @@ pub struct Service {
     hellos_waiting: std::sync::atomic::AtomicUsize,
     #[cfg(any(test, feature = "test-support"))]
     hellos_passed: std::sync::atomic::AtomicUsize,
+    /// A test holds it to keep one control frame of a phone waiting after
+    /// its read and before its step ([`RemoteService::hold_next_control`]).
+    #[cfg(any(test, feature = "test-support"))]
+    control_hold: Arc<tokio::sync::Mutex<()>>,
+    #[cfg(any(test, feature = "test-support"))]
+    control_armed: AtomicBool,
+    #[cfg(any(test, feature = "test-support"))]
+    controls_waiting: std::sync::atomic::AtomicUsize,
     stopped: AtomicBool,
     /// The notification of the start is due (section 9.7).
     start_notice: AtomicBool,
@@ -2304,9 +2342,7 @@ impl Service {
 
     /// `true` while remote access is on and the phone `key` is in the list.
     fn listed_key(&self, key: &[u8; 32]) -> bool {
-        let hex = aichatrooms_remote::hex::encode(key);
-        let st = self.lock();
-        st.remote == RemoteState::On && st.settings.phones.iter().any(|entry| entry.key == hex)
+        self.lock().lists(key)
     }
 
     fn claim_request_id(&self, id: &str) -> bool {
@@ -2528,13 +2564,14 @@ impl Service {
             let _ = tokio::time::timeout(BIND_HOLD_LIMIT, self.hello_hold.lock()).await;
             let _ = self.hellos_waiting.fetch_sub(1, Ordering::SeqCst);
         }
-        // A revoke can come during the handshake: check the list again.
-        if !self.is_listed(&key) {
-            close(&connection, CloseCode::NotPaired, b"");
-            return;
-        }
         let id = self.next_connection.fetch_add(1, Ordering::SeqCst);
         let bytes = *key.as_bytes();
+        // A revoke can come during the handshake: check the list again. The
+        // check and the entry in the live list are under one lock (issue
+        // 5.1): a removal changes the list in memory, then takes each live
+        // entry of the phone under the lock, so this session either sees
+        // the phone gone or is in the live list when the removal closes it.
+        //
         // Issue #638 (review of PR #642): a newer connection of the same key
         // can take over this slot after its key check. A closed connection
         // still gives the frames that came before the close, so this session
@@ -2544,22 +2581,37 @@ impl Service {
         // newer one.
         let entered = {
             let mut st = self.lock();
-            (!slot.is_taken_over()).then(|| {
-                st.live.insert(
+            if !st.lists(&bytes) {
+                Entered::NotListed
+            } else if slot.is_taken_over() {
+                Entered::TakenOver
+            } else {
+                Entered::In(st.live.insert(
                     bytes,
                     Live {
                         id,
                         connection: connection.clone(),
                     },
-                )
-            })
+                ))
+            }
         };
-        #[cfg(any(test, feature = "test-support"))]
-        let _ = self.hellos_passed.fetch_add(1, Ordering::SeqCst);
-        let Some(older) = entered else {
-            tracing::debug!(key = %key.fmt_short(), "a newer connection of a phone took over the slot of this one after its Hello");
-            close(&connection, CloseCode::Replaced, b"");
-            return;
+        let older = match entered {
+            Entered::NotListed => {
+                close(&connection, CloseCode::NotPaired, b"");
+                return;
+            }
+            Entered::TakenOver => {
+                #[cfg(any(test, feature = "test-support"))]
+                let _ = self.hellos_passed.fetch_add(1, Ordering::SeqCst);
+                tracing::debug!(key = %key.fmt_short(), "a newer connection of a phone took over the slot of this one after its Hello");
+                close(&connection, CloseCode::Replaced, b"");
+                return;
+            }
+            Entered::In(older) => {
+                #[cfg(any(test, feature = "test-support"))]
+                let _ = self.hellos_passed.fetch_add(1, Ordering::SeqCst);
+                older
+            }
         };
         if let Some(older) = older {
             close(&older.connection, CloseCode::Replaced, b"");
@@ -2706,6 +2758,13 @@ impl Service {
                 frame = read_frame::<FromPhone, _>(recv, CONTROL_FRAME_MAX) => frame,
                 _ = connection.closed() => return,
             };
+            #[cfg(any(test, feature = "test-support"))]
+            if frame.is_ok() && self.control_armed.swap(false, Ordering::SeqCst) {
+                let _ = self.controls_waiting.fetch_add(1, Ordering::SeqCst);
+                // Bounded as the other holds of the tests.
+                let _ = tokio::time::timeout(BIND_HOLD_LIMIT, self.control_hold.lock()).await;
+                let _ = self.controls_waiting.fetch_sub(1, Ordering::SeqCst);
+            }
             match frame {
                 Ok(FromPhone::Hello { .. }) => {
                     close(connection, CloseCode::BadFrame, b"");
@@ -2774,6 +2833,16 @@ impl Service {
                             }
                         }
                     }
+                }
+                Ok(FromPhone::RemovePhone { .. } | FromPhone::TurnOff { .. })
+                    if !self.is_listed(key) =>
+                {
+                    // Issue 5.1: a change of a control frame checks the list
+                    // as each call does (section 8.4). A frame that came
+                    // before a removal can be read after it.
+                    tracing::info!("a control frame came from a phone that is not paired now");
+                    close(connection, CloseCode::NotPaired, b"");
+                    return;
                 }
                 Ok(FromPhone::RemovePhone {
                     phone,
@@ -2987,6 +3056,16 @@ impl crate::update::RemoteAccess for RemoteAccess {
             tracing::warn!("remote access did not stop in time for the update");
         }
     }
+}
+
+/// What the step after the `Hello` found ([`Service::phone_session`]).
+enum Entered {
+    /// The phone is not in the list now, or remote access is off.
+    NotListed,
+    /// A newer connection of the same key took over the slot.
+    TakenOver,
+    /// The session is in the live list; the older entry of the key.
+    In(Option<Live>),
 }
 
 /// The accept loop holds the service only weakly, so that the loop and the
