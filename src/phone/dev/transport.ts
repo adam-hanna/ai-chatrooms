@@ -4,6 +4,10 @@
 // and no computer. It answers the reads with the invented data of
 // `fakeData.ts`, and keeps the messages that you post until the page loads
 // again. Each other change fails with a clear text.
+//
+// Phone issue 4.1: the commands of the phone itself (`phone_state`, the lock,
+// pairing, "This phone") go to the fake phone Rust of `fakePhone.ts`. The
+// query `?phone=<scene>` chooses its first state.
 
 import type { MessageDraft } from "../../bindings/MessageDraft";
 import type { MessageView } from "../../bindings/MessageView";
@@ -11,6 +15,8 @@ import type { PostReceipt } from "../../bindings/PostReceipt";
 import type { RoomSummary } from "../../bindings/RoomSummary";
 import type { COMMANDS } from "../../core/commands";
 import type { InvokeArgs, Transport, UnlistenFn } from "../../core/transport";
+import { watchLocked } from "../core/lockedAnswer";
+import { isPhoneCommand } from "../core/phoneCommands";
 import {
   AGENT_DEFAULTS,
   DATA_INFO,
@@ -30,6 +36,7 @@ import {
   sampleTurns,
   UPDATE_STATUS,
 } from "./fakeData";
+import { createFakePhone } from "./fakePhone";
 
 export type { InvokeArgs, Transport, UnlistenFn } from "../../core/transport";
 
@@ -48,6 +55,14 @@ function emit(event: string, payload: unknown): void {
     handler(payload);
   }
 }
+
+/** The fake phone Rust, in the state of the query `?phone=<scene>`. */
+const phone = createFakePhone(
+  typeof window === "undefined"
+    ? ""
+    : (new URLSearchParams(window.location.search).get("phone") ?? ""),
+  emit,
+);
 
 function post(args: InvokeArgs): PostReceipt {
   const draft = args.draft as MessageDraft;
@@ -180,21 +195,8 @@ const ANSWERS: { [Name in CommandName]?: (args: InvokeArgs) => unknown } = {
 };
 
 export const transport: Transport = {
-  call: <T>(command: string, args: InvokeArgs): Promise<T> => {
-    const answer = ANSWERS[command as CommandName];
-    if (answer === undefined) {
-      // The shape of the `CommandError` of the core.
-      return Promise.reject({
-        kind: "unavailable",
-        message: `The phone preview in a browser has no core for "${command}".`,
-      });
-    }
-    try {
-      return Promise.resolve(answer(args) as T);
-    } catch (error: unknown) {
-      return Promise.reject(error);
-    }
-  },
+  call: <T>(command: string, args: InvokeArgs): Promise<T> =>
+    watchLocked(answerOf<T>(command, args)),
   listen: (event, handler): Promise<UnlistenFn> => {
     let set = listeners.get(event);
     if (set === undefined) {
@@ -207,3 +209,26 @@ export const transport: Transport = {
     });
   },
 };
+
+function answerOf<T>(command: string, args: InvokeArgs): Promise<T> {
+  if (isPhoneCommand(command) && phone.knows(command)) {
+    try {
+      return Promise.resolve(phone.call(command, args) as T);
+    } catch (error: unknown) {
+      return Promise.reject(error);
+    }
+  }
+  const answer = ANSWERS[command as CommandName];
+  if (answer === undefined) {
+    // The shape of the `CommandError` of the core.
+    return Promise.reject({
+      kind: "unavailable",
+      message: `The phone preview in a browser has no core for "${command}".`,
+    });
+  }
+  try {
+    return Promise.resolve(answer(args) as T);
+  } catch (error: unknown) {
+    return Promise.reject(error);
+  }
+}

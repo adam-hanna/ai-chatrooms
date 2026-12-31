@@ -86,6 +86,7 @@ test("the page is a list of the groups, with no heading and no Close of its own"
     "Defaults for new rooms",
     "Notifications",
     "Data",
+    "This phone",
   ]);
   // The page bar of the shell has the heading and Back.
   expect(screen.queryByRole("heading", { level: 1 })).toBeNull();
