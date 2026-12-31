@@ -8,7 +8,7 @@ import type { MessageDraft } from "../../bindings/MessageDraft";
 import { HUMAN, member } from "../../state/testing";
 import { chooseOption, failOnConsoleErrors, settle } from "../../state/testingDom";
 import { SHEET_CLASS } from "../roomSettings/Modal";
-import { Composer, PHONE_KEYS_TEXT, PHONE_OPTIONS_LABEL } from "./Composer";
+import { Composer, PHONE_KEYS_TEXT, PHONE_OPTIONS_LABEL, SENT_ANYWAY_KINDS } from "./Composer";
 
 vi.mock("../../core/platform", async (original) => {
   const real = await original<typeof import("../../core/platform")>();
@@ -24,8 +24,8 @@ afterEach(() => {
 const IMPL = member("m-impl", { name: "impl", role: "implementer" });
 const REVIEWER = member("m-rev", { name: "reviewer", role: "reviewer" });
 
-function renderComposer() {
-  const onSend = vi.fn((_draft: MessageDraft) => Promise.resolve());
+function renderComposer(answer: () => Promise<void> = () => Promise.resolve()) {
+  const onSend = vi.fn((_draft: MessageDraft) => answer());
   render(
     <Composer
       members={[HUMAN, IMPL, REVIEWER]}
@@ -110,5 +110,45 @@ describe("the sheet of the recipients, the kind and urgent", () => {
     type(`${textBox().value}look at the parser`);
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Send" })));
     expect(onSend.mock.calls[0]?.[0]).toMatchObject({ kind: "task", urgent: true });
+  });
+});
+
+// Phone issue 4.1 (PR #609, points 4 and 9): after these errors the message
+// can be in the room. The composer keeps no text to send again.
+describe("a send that can be in the room", () => {
+  const RUST = import.meta.glob(
+    ["../../../mobile/src-tauri/src/lock.rs", "../../../mobile/src-tauri/src/phone.rs"],
+    { query: "?raw", import: "default", eager: true },
+  ) as Record<string, string>;
+
+  test("the kinds are the ones of the phone Rust", () => {
+    const sources = Object.values(RUST).join("\n");
+    expect(sources).toMatch(/pub const SENT_WHILE_LOCKED: &str = "sent_while_locked";/);
+    expect(sources).toMatch(/pub const STARTED_AGAIN: &str = "started_again";/);
+    expect([...SENT_ANYWAY_KINDS].sort()).toEqual(["sent_while_locked", "started_again"]);
+  });
+
+  for (const kind of ["sent_while_locked", "started_again"]) {
+    test(`${kind}: the text goes, the sentence is a status, and no error asks to try again`, async () => {
+      const sentence = `The sentence of ${kind}.`;
+      renderComposer(() => Promise.reject({ kind, message: sentence }));
+      type("@impl fix it");
+      await settle(() => fireEvent.click(screen.getByRole("button", { name: "Send" })));
+      expect(textBox().value).toBe("");
+      expect(screen.getByText(sentence).getAttribute("role")).toBe("status");
+      expect(screen.queryByRole("alert")).toBeNull();
+      // A new text clears the sentence.
+      type("@impl next");
+      expect(screen.queryByText(sentence)).toBeNull();
+    });
+  }
+
+  test("another error keeps the text, so that the user can try again", async () => {
+    const sentence = "The open computer changed while the phone asked you. Nothing was sent.";
+    renderComposer(() => Promise.reject({ kind: "unavailable", message: sentence }));
+    type("@impl fix it");
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Send" })));
+    expect(textBox().value).toBe("@impl fix it");
+    expect(screen.getByRole("alert").textContent).toBe(sentence);
   });
 });

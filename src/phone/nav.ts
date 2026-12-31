@@ -15,14 +15,22 @@
 // The entries are all the same: only their count matters. So a removal takes
 // away the last entry, also when the layer is not the top one.
 //
+// A reload of the page keeps the entries of the page before (phone issue
+// 4.1). With no layer, a back gesture on such an entry steps back again, up
+// to the first entry of the page: no gesture is lost on an entry that closes
+// nothing, and the screen never goes empty.
+//
 // The desktop build never imports this file (`src/phone/modules.ts`). The
 // app reads the stack through `BackLayersContext` of
 // `src/features/roomSettings/Modal.tsx`, and `src/phone/boot.tsx` gives it.
 
 import type { BackLayers } from "../features/roomSettings/Modal";
 
-/** The part of `History` that the stack uses. */
-export type HistoryLike = Pick<History, "pushState" | "go">;
+/**
+ * The part of `History` that the stack uses. `state` tells an entry of the
+ * stack from the first entry of the page (phone issue 4.1).
+ */
+export type HistoryLike = Pick<History, "pushState" | "go"> & { readonly state?: unknown };
 
 /** The part of `Window` that the stack uses. */
 export type PopTarget = Pick<Window, "addEventListener" | "removeEventListener">;
@@ -40,6 +48,15 @@ type Layer = { close: () => boolean | undefined };
 
 /** The state of each history entry of the stack. */
 const ENTRY = { aichatroomsBack: true };
+
+/** True for the state of an entry of the stack (also one of a page before a reload). */
+function isEntry(state: unknown): boolean {
+  return (
+    typeof state === "object" &&
+    state !== null &&
+    (state as { aichatroomsBack?: unknown }).aichatroomsBack === true
+  );
+}
 
 /**
  * A back stack. With `history` and `target` it keeps the history entries of
@@ -86,6 +103,15 @@ export function createBackStack(
   function onPop(): void {
     if (skip > 0) {
       skip -= 1;
+      return;
+    }
+    // Phone issue 4.1: a reload of the page (after "Start again on this
+    // phone", or by the OS) keeps the history entries of the page before,
+    // and the new stack has no layer for them. A back gesture on such an
+    // entry goes on back to the first entry of the page, so that the user
+    // is never stuck on an entry that closes nothing.
+    if (layers.length === 0) {
+      if (isEntry(env?.history.state)) env?.history.go(-1);
       return;
     }
     const before = layers.length;
