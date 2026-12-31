@@ -7,7 +7,7 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -169,7 +169,8 @@ describe("the job sign", () => {
   test("no permission, the environment release-signing, and only for a draft from a tag v*", () => {
     expect(sign).toContain("    permissions: {}");
     expect(sign).toContain("    environment: release-signing");
-    expect(conditionOf(sign)).toBe(
+    // The whole condition is in the test of the conditions below.
+    expect(conditionOf(sign)).toContain(
       "needs.version.outputs.sign == 'true' && inputs.draft_release && startsWith(github.ref, 'refs/tags/v')",
     );
   });
@@ -363,9 +364,12 @@ describe("the job sign_proof", () => {
     const text = proof.join("\n");
     expect(text).not.toMatch(/environment:|secrets\./);
     expect(proof).toContain("    permissions: {}");
-    expect(conditionOf(proof)).toBe(
-      "inputs.signing_proof && !inputs.draft_release && !startsWith(github.ref, 'refs/tags/')",
-    );
+    // The whole condition is in the test of the conditions below.
+    expect(
+      conditionOf(proof).startsWith(
+        "inputs.signing_proof && !inputs.draft_release && !startsWith(github.ref, 'refs/tags/') &&",
+      ),
+    ).toBe(true);
   });
 
   test("has the steps of sign, with a throwaway key in place of the secrets", () => {
@@ -1726,6 +1730,102 @@ describe("the source archive of the AppImage (#619)", () => {
   });
 });
 
+/** The direct `needs` of each job of a workflow, and its condition (or null). */
+function needsAndConditions(text) {
+  const jobs = new Map();
+  for (const [name, lines] of jobsOf(text)) {
+    const body = lines.join("\n");
+    const match = /^ {4}needs: (?:\[(.*)\]|(\S+))$/m.exec(body);
+    const needs = match === null ? [] : match[1] !== undefined ? match[1].split(", ") : [match[2]];
+    const start = lines.findIndex((line) => /^ {4}if: /.test(line));
+    let condition = null;
+    if (start > -1) {
+      const first = lines[start].replace(/^ {4}if: /, "");
+      condition = /^[>|]-?$/.test(first) ? conditionOf(lines) : first;
+    }
+    jobs.set(name, { needs, condition });
+  }
+  return jobs;
+}
+
+/** Each job in the whole chain of `needs` of a job. */
+function chainOf(jobs, name, seen = new Set()) {
+  for (const need of jobs.get(name)?.needs ?? []) {
+    if (!seen.has(need)) {
+      seen.add(need);
+      chainOf(jobs, need, seen);
+    }
+  }
+  return seen;
+}
+
+const jobGraph = needsAndConditions(workflow);
+
+// GitHub adds success() to a condition with no status function, and
+// success() is false when a job anywhere in the chain of `needs` was skipped
+// (issue #513: run 53043025206 skipped `sign_proof`). So a job whose chain
+// has a job that can be skipped (a job with a condition) needs a status
+// function and a check of the result of each job of its `needs`.
+describe("each job after a job that can be skipped checks the results of its needs", () => {
+  const folder = join(root, ".github", "workflows");
+  const files = readdirSync(folder).filter((name) => /\.ya?ml$/.test(name));
+
+  /** The jobs of a workflow that break the rule, with what they miss. */
+  function breaches(text) {
+    const all = needsAndConditions(text);
+    const found = [];
+    for (const [name, { needs, condition }] of all) {
+      const skippable = [...chainOf(all, name)].filter((one) => all.get(one)?.condition != null);
+      if (skippable.length === 0) {
+        continue;
+      }
+      const status =
+        condition !== null && /\b(?:always|cancelled|success|failure)\(\)/.test(condition);
+      const unchecked = needs.filter((need) => !(condition ?? "").includes(`needs.${need}.result`));
+      if (!status || unchecked.length > 0) {
+        found.push(
+          `${name}: status function ${status}; no result check of: ${unchecked.join(", ")}`,
+        );
+      }
+    }
+    return found;
+  }
+
+  test.each(files)("%s", (name) => {
+    const text = readFileSync(join(folder, name), "utf8").replace(/\r\n/g, "\n");
+    expect(breaches(text)).toEqual([]);
+  });
+
+  test("the rule finds the conditions of sign and sign_proof before the fix (c004926e)", () => {
+    const before = workflow
+      .replace(
+        conditionBlock("sign"),
+        "    if: >-\n      needs.version.outputs.sign == 'true' && inputs.draft_release &&\n      startsWith(github.ref, 'refs/tags/v')\n",
+      )
+      .replace(
+        conditionBlock("sign_proof"),
+        "    if: >-\n      inputs.signing_proof && !inputs.draft_release &&\n      !startsWith(github.ref, 'refs/tags/')\n",
+      );
+    const found = breaches(before);
+    expect(found.find((line) => line.startsWith("sign: status function false"))).toBeDefined();
+    expect(
+      found.find((line) => line.startsWith("sign_proof: status function false")),
+    ).toBeDefined();
+  });
+
+  /** The text of the condition of a job of this workflow, from `if: >-`. */
+  function conditionBlock(name) {
+    const lines = workflow.split("\n");
+    const start = lines.indexOf(`  ${name}:`);
+    const at = lines.findIndex((line, index) => index > start && line === "    if: >-");
+    let end = at + 1;
+    while (lines[end].startsWith("      ")) {
+      end += 1;
+    }
+    return `${lines.slice(at, end).join("\n")}\n`;
+  }
+});
+
 describe("the whole workflow", () => {
   test("each action is pinned by its commit hash", () => {
     const uses = workflow.split("\n").filter((line) => /^\s+(?:- )?uses: /.test(line));
@@ -1749,10 +1849,44 @@ describe("the whole workflow", () => {
       "inputs.signing_proof && !inputs.draft_release && !startsWith(github.ref, 'refs/tags/')",
     );
     expect(conditionOf(job("macos_verify"))).toBe(
-      "(needs.macos_sign.result == 'success' || needs.macos_sign_proof.result == 'success') && !cancelled()",
+      [
+        "needs.version.result == 'success' &&",
+        "(needs.macos_sign.result == 'success' || needs.macos_sign_proof.result == 'success') &&",
+        "!cancelled()",
+      ].join(" "),
+    );
+    const buildsPassed = [
+      "needs.version.result == 'success' && needs.macos.result == 'success' &&",
+      "needs.windows.result == 'success' && needs.linux.result == 'success' &&",
+    ];
+    // sign and sign_proof: each job of `needs` passed, also macos_sign (or
+    // macos_sign_proof) and macos_verify (issue #513, run 53043025206).
+    expect(conditionOf(job("sign"))).toBe(
+      [
+        "needs.version.result == 'success' && needs.version.outputs.sign == 'true' &&",
+        "inputs.draft_release && startsWith(github.ref, 'refs/tags/v') &&",
+        "needs.macos.result == 'success' && needs.windows.result == 'success' &&",
+        "needs.linux.result == 'success' && needs.macos_sign.result == 'success' &&",
+        "needs.macos_verify.result == 'success' && !cancelled()",
+      ].join(" "),
+    );
+    expect(conditionOf(job("sign_proof"))).toBe(
+      [
+        "inputs.signing_proof && !inputs.draft_release &&",
+        "!startsWith(github.ref, 'refs/tags/') &&",
+        ...buildsPassed,
+        "needs.macos_sign_proof.result == 'success' && needs.macos_verify.result == 'success' &&",
+        "!cancelled()",
+      ].join(" "),
     );
     expect(conditionOf(job("verify"))).toBe(
-      "(needs.sign.result == 'success' || needs.sign_proof.result == 'success') && !cancelled()",
+      [
+        ...buildsPassed,
+        "(needs.macos_sign.result == 'success' || needs.macos_sign.result == 'skipped') &&",
+        "(needs.macos_sign_proof.result == 'success' || needs.macos_sign_proof.result == 'skipped') &&",
+        "(needs.sign.result == 'success' || needs.sign_proof.result == 'success') &&",
+        "!cancelled()",
+      ].join(" "),
     );
     const builds = [
       "needs.version.result == 'success' && needs.macos.result == 'success' &&",
@@ -1788,8 +1922,11 @@ describe("the whole workflow", () => {
   });
 
   // Each kind of run, with the jobs after the builds that run in it. The
-  // builds pass. A job with no status function in its condition (`sign`,
-  // `sign_proof`) runs only when each job of its `needs` passed, as in GitHub.
+  // builds pass. A job with no status function in its condition runs only
+  // when each job in the whole chain of its `needs` passed, as in GitHub:
+  // "If a run contains a series of jobs that need each other, a failure or
+  // skip applies to all jobs in the dependency chain from the point of
+  // failure or skip onwards" (workflow syntax, `jobs.<job_id>.needs`).
   const ORDER = [
     "sign_apk",
     "sign_apk_proof",
@@ -1855,7 +1992,8 @@ describe("the whole workflow", () => {
       expect(needs.length, name).toBeGreaterThan(0);
       const condition = conditionOf(lines);
       const implicit = !/cancelled\(\)|always\(\)|success\(\)|failure\(\)/.test(condition);
-      const ready = !implicit || needs.every((need) => run.result[need] === "success");
+      const ready =
+        !implicit || [...chainOf(jobGraph, name)].every((need) => run.result[need] === "success");
       if (!ready || !evaluate(condition, run)) {
         run.result[name] = "skipped";
       } else {
@@ -2319,7 +2457,10 @@ describe("the job sign_apk_proof", () => {
     const text = proof.join("\n");
     expect(text).not.toMatch(/environment:|secrets\./);
     expect(proof).toContain("    permissions: {}");
-    expect(conditionOf(proof)).toBe(conditionOf(job("sign_proof")));
+    const gate =
+      "inputs.signing_proof && !inputs.draft_release && !startsWith(github.ref, 'refs/tags/')";
+    expect(conditionOf(proof)).toBe(gate);
+    expect(conditionOf(job("sign_proof")).startsWith(`${gate} &&`)).toBe(true);
     expect(proof).toContain("    needs: [version, android]");
   });
 

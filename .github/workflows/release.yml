@@ -2558,7 +2558,14 @@ jobs:
   macos_verify:
     name: Check and start the signed macOS app
     needs: [version, macos_sign, macos_sign_proof]
+    # GitHub adds success() to a condition with no status function, and
+    # success() is false when a job anywhere in the chain of `needs` was
+    # skipped (run 53043025206: `sign_proof` was skipped because
+    # `macos_sign` was skipped). So the condition has `!cancelled()` and
+    # checks the result of each job of `needs` (docs/design-updater.md,
+    # section 10.2; scripts/release-workflow.test.mjs checks it).
     if: >-
+      needs.version.result == 'success' &&
       (needs.macos_sign.result == 'success' || needs.macos_sign_proof.result == 'success') &&
       !cancelled()
     runs-on: macos-15
@@ -2738,9 +2745,22 @@ jobs:
   sign:
     name: Sign the update files
     needs: [version, macos, windows, linux, macos_sign, macos_verify]
+    # GitHub adds success() to a condition with no status function, and
+    # success() is false when a job anywhere in the chain of `needs` was
+    # skipped (run 53043025206: `sign_proof` was skipped because
+    # `macos_sign` was skipped). So the condition has `!cancelled()` and
+    # checks the result of each job of `needs` (docs/design-updater.md,
+    # section 10.2; scripts/release-workflow.test.mjs checks it).
+    # In a run from a tag, `macos_sign` always runs and passes in each state
+    # that the release allows (with or without the certificate), and
+    # `macos_verify` passes after it. A failure of either one stops the job:
+    # it never signs the file of the macos job in place of the signed one.
     if: >-
-      needs.version.outputs.sign == 'true' && inputs.draft_release &&
-      startsWith(github.ref, 'refs/tags/v')
+      needs.version.result == 'success' && needs.version.outputs.sign == 'true' &&
+      inputs.draft_release && startsWith(github.ref, 'refs/tags/v') &&
+      needs.macos.result == 'success' && needs.windows.result == 'success' &&
+      needs.linux.result == 'success' && needs.macos_sign.result == 'success' &&
+      needs.macos_verify.result == 'success' && !cancelled()
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions: {}
@@ -2993,9 +3013,19 @@ jobs:
   sign_proof:
     name: Sign with a throwaway key (proof, no environment)
     needs: [version, macos, windows, linux, macos_sign_proof, macos_verify]
+    # GitHub adds success() to a condition with no status function, and
+    # success() is false when a job anywhere in the chain of `needs` was
+    # skipped (run 53043025206: `sign_proof` was skipped because
+    # `macos_sign` was skipped). So the condition has `!cancelled()` and
+    # checks the result of each job of `needs` (docs/design-updater.md,
+    # section 10.2; scripts/release-workflow.test.mjs checks it).
     if: >-
       inputs.signing_proof && !inputs.draft_release &&
-      !startsWith(github.ref, 'refs/tags/')
+      !startsWith(github.ref, 'refs/tags/') &&
+      needs.version.result == 'success' && needs.macos.result == 'success' &&
+      needs.windows.result == 'success' && needs.linux.result == 'success' &&
+      needs.macos_sign_proof.result == 'success' && needs.macos_verify.result == 'success' &&
+      !cancelled()
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions: {}
@@ -3275,7 +3305,17 @@ jobs:
   verify:
     name: Write and check latest.json
     needs: [version, macos, windows, linux, macos_sign, macos_sign_proof, sign, sign_proof]
+    # GitHub adds success() to a condition with no status function, and
+    # success() is false when a job anywhere in the chain of `needs` was
+    # skipped (run 53043025206: `sign_proof` was skipped because
+    # `macos_sign` was skipped). So the condition has `!cancelled()` and
+    # checks the result of each job of `needs` (docs/design-updater.md,
+    # section 10.2; scripts/release-workflow.test.mjs checks it).
     if: >-
+      needs.version.result == 'success' && needs.macos.result == 'success' &&
+      needs.windows.result == 'success' && needs.linux.result == 'success' &&
+      (needs.macos_sign.result == 'success' || needs.macos_sign.result == 'skipped') &&
+      (needs.macos_sign_proof.result == 'success' || needs.macos_sign_proof.result == 'skipped') &&
       (needs.sign.result == 'success' || needs.sign_proof.result == 'success') &&
       !cancelled()
     runs-on: ubuntu-24.04
