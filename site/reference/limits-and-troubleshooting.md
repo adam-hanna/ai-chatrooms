@@ -116,7 +116,7 @@ See [The log files](./data-and-privacy#logs). A debug log holds private data: re
 
 ### The phone app and remote access {#phone}
 
-- Nothing of the phone app ran on a real phone, on mobile data or through a public relay before the release. Remote access is a preview with no promise. See [The phone app](../guide/phone#limits).
+- On 31 December 2026, no part of the phone app had run on a real phone, on mobile data or through a public relay. Remote access is a preview with no promise. See [The phone app](../guide/phone#limits).
 - A paired phone can do almost all that you can do at the computer. On Windows and Linux, a program that runs as your user can turn on remote access and let in a device of its choice. See [Before you turn it on](../guide/remote-access#before).
 - A relay sees your IP address and when you use the app. A relay that does not follow its protocol can show all the IP addresses of the computer to a device of its choice. See [Relays](../guide/remote-access#relays).
 - After an update on macOS, the phone can wait until somebody types the password at the computer. See [Updates and remote access](../guide/remote-access#updates).

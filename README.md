@@ -34,7 +34,7 @@ Use the Debian package on Debian 12 or later and Ubuntu 22.04 or later, and the 
 
 ### Phone app (from version 0.2.0)
 
-A phone app for Android and the iPhone controls the app on your computer. It needs remote access, which is a preview and is off by default, and the iPhone app is experimental. Nothing of the phone app ran on a real phone before the release. "A paired phone can do almost all that you can do at this computer. Pair only your own phone." [The phone app](https://adam-hanna.github.io/ai-chatrooms/guide/phone) and [Remote access](https://adam-hanna.github.io/ai-chatrooms/guide/remote-access) give each step and each limit.
+A phone app for Android and the iPhone controls the app on your computer. It needs remote access, which is a preview and is off by default, and the iPhone app is experimental. On 31 December 2026, no part of the phone app had run on a real phone, on mobile data or through a public relay. "A paired phone can do almost all that you can do at this computer. Pair only your own phone." [The phone app](https://adam-hanna.github.io/ai-chatrooms/guide/phone) and [Remote access](https://adam-hanna.github.io/ai-chatrooms/guide/remote-access) give each step and each limit.
 
 ## Privacy
 

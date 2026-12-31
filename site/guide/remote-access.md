@@ -2,7 +2,7 @@
 
 From version 0.2.0, a phone that you paired can control the app on your computer: see [The phone app](./phone). Remote access is the part of the desktop app that lets such a phone in. It is off until you turn it on.
 
-Remote access is a preview with no promise. Nothing of it ran on a real phone or through a public relay before the release, and no run used the real key store of a system. On Windows and Linux the tray, the login item and "Keep the computer awake" ran only with fakes in tests. The computer must be on and awake, and the app must run on it.
+Remote access is a preview with no promise. On 31 December 2026, no part of the phone app had run on a real phone, on mobile data or through a public relay. On that day, no run had used the real key store of a system, and on Windows and Linux the tray, the login item and "Keep the computer awake" had run only with fakes in tests. The computer must be on and awake, and the app must run on it.
 
 ## Before you turn it on {#before}
 
@@ -39,13 +39,13 @@ The group **Remote access** has these parts:
 
 - **The switch** and the state: Off, Starting…, On, or Not on with the reason and **Try again**.
 - **Pair a phone**: see [Pair a phone](./phone#pair).
-- **Paired phones**: the name of each phone, "Paired on …", "Last seen …" and its short key ("Key …", 8 characters). A phone that is connected shows **Connected now**. A new phone shows **Not confirmed** until its first connection, and the entry ends after 10 minutes with no connection. **Remove** removes a phone after a question, and its connection ends. With remote access off, the list shows no phone and no **Remove**, only "The list of paired phones shows when remote access is on." The app holds at most 8 phones.
+- **Paired phones**: the name of each phone, "Paired on …", "Last seen …" and its short key ("Key …", 8 characters). A phone that is connected shows **Connected now**. A new phone shows **Not confirmed** until its first connection, and the entry ends after 10 minutes with no connection. **Remove** removes a phone after a question, and its connection ends. After you turn remote access off, the list and **Remove** stay until the app quits, and **Remove** works while remote access is off. After a start of the app with remote access off, the list shows no phone and no **Remove**, only "The list of paired phones shows when remote access is on." (issue #636). The app holds at most 8 phones.
 - **Start at login** (while remote access is on): "The app starts with no window when you log in. It turns off when remote access turns off." The switch shows what your system says. When remote access is off and your system still has the login item, the switch shows with "Remote access is off, but the app still starts at login. Turn the switch off to stop it." The app changes the login item only when you change the switch, or when you or a phone turn off or reset remote access: it never adds a login item again that you removed in the settings of your system. When the system does not answer, the page says "Your computer did not say if the app starts at login. The switch shows the last state that the app knows." On macOS, an item that you turned off with "Allow in the Background" in System Settings can still show as on. On Linux, an item that your desktop turned off with a key in the file can still show as on.
 - **Keep the computer awake**: **While agents work** (the default), **While remote access is on**, or **Never**. "It has an effect only while remote access is on. It stops only the sleep of an idle computer, not of the screen. A laptop still sleeps when it is closed, and a computer that sleeps cannot be reached."
 - **Own relay**: see [Relays](#relays).
 - **Reset remote access…**: "Your computer asks first. The app makes a new key and forgets each paired phone. Each phone must pair again." It works also while remote access is off, and it does not turn remote access on. It also turns remote access and **Start at login** off, and sets **Keep the computer awake** and **Own relay** back to their defaults. See [If you lose your phone](./phone#lost-phone).
 
-With remote access off, the page says: "“Keep the computer awake” and “Own relay” show when remote access turns on. Only then does the app read their stored values."
+After a start of the app with remote access off, the page says: "“Keep the computer awake” and “Own relay” show when remote access turns on. Only then does the app read their stored values."
 
 ## The window and the tray {#tray}
 
