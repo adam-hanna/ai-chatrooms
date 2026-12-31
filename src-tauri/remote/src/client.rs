@@ -2011,8 +2011,10 @@ fn ending_of_connect(error: &iroh::endpoint::ConnectError) -> Ending {
 }
 
 /// How many times a dial goes again at once after the computer refused its
-/// Retry token, before a new endpoint dials (section 8.5, issue #638).
-pub const TOKEN_REDIALS: u32 = 2;
+/// Retry token, before a new endpoint dials (section 8.5, issue #638). Each
+/// refused connect can leave a handshake on the computer that holds a slot
+/// for up to 10 s (section 8.5 gives the costs), so the count is low.
+pub const TOKEN_REDIALS: u32 = 1;
 
 /// The most time for the bind of the new endpoint of issue #638.
 const RENEW_LIMIT: Duration = Duration::from_secs(10);
@@ -2088,11 +2090,11 @@ trait Redial: Send + Sync {
 
 /// One dial with the rule of section 8.5 (issue #638). After a connect
 /// whose Retry token the computer refused, the dial goes again at once, at
-/// most [`TOKEN_REDIALS`] times, with no wait. Then a new endpoint with the
-/// same key, which knows no learned route, dials once more on the same
+/// most [`TOKEN_REDIALS`] times (one), with no wait. Then a new endpoint with
+/// the same key, which knows no learned route, dials once more on the same
 /// route: by the relay, the only route that the computer publishes. Each
 /// other failure ends the dial at once. So a dial has at most
-/// `TOKEN_REDIALS + 2` connects and one new endpoint.
+/// `TOKEN_REDIALS + 2` connects (three) and one new endpoint.
 async fn dial_with_redials(
     redial: &dyn Redial,
     computer: [u8; KEY_BYTES],
@@ -2107,7 +2109,7 @@ async fn dial_with_redials(
             Err(ConnectFailure::Ended(ending)) => return Err(ending),
         }
     }
-    tracing::info!("remote link: a new endpoint dials, after three refused Retry tokens");
+    tracing::info!("remote link: a new endpoint dials, after two refused Retry tokens");
     if let Err(error) = redial.renew().await {
         tracing::warn!(%error, "remote link: the new endpoint did not start");
         return Err(Ending::Lost);
@@ -2175,9 +2177,17 @@ impl Connection for IrohConnection {
 pub struct IrohNetwork {
     /// The endpoint of now. The rule of the Retry token (section 8.5)
     /// replaces it with a new one with the same key.
-    endpoint: Arc<Mutex<iroh::Endpoint>>,
+    endpoint: Arc<Mutex<EndpointNow>>,
     plan: EndpointPlan,
     online: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+/// The endpoint of an [`IrohNetwork`], and if [`IrohNetwork::close`] ran.
+/// After the close, a new endpoint of the rule of the Retry token closes at
+/// once and does not take the place of the old one.
+struct EndpointNow {
+    endpoint: iroh::Endpoint,
+    closed: bool,
 }
 
 impl fmt::Debug for IrohNetwork {
@@ -2204,7 +2214,10 @@ impl IrohNetwork {
             .await
             .map_err(|error| EndpointError(error.to_string()))?;
         Ok(Self {
-            endpoint: Arc::new(Mutex::new(endpoint)),
+            endpoint: Arc::new(Mutex::new(EndpointNow {
+                endpoint,
+                closed: false,
+            })),
             plan,
             online,
         })
@@ -2214,12 +2227,30 @@ impl IrohNetwork {
         self.endpoint
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .endpoint
             .clone()
     }
 
-    /// Closes the endpoint of the phone.
+    /// Closes the endpoint of the phone. A new endpoint of the rule of the
+    /// Retry token that starts after this closes at once.
     pub async fn close(&self) {
-        self.endpoint().close().await;
+        let endpoint = {
+            let mut now = self.endpoint.lock().unwrap_or_else(PoisonError::into_inner);
+            now.closed = true;
+            now.endpoint.clone()
+        };
+        endpoint.close().await;
+    }
+
+    /// The rule of the Retry token makes a new endpoint, for a test.
+    ///
+    /// # Errors
+    ///
+    /// An [`EndpointError`] when the new endpoint does not start, or when
+    /// the network closed.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn renew_for_test(&self) -> Result<(), EndpointError> {
+        self.renew().await
     }
 
     /// The local socket of the endpoint of now, for a test.
@@ -2255,20 +2286,54 @@ impl Redial for IrohNetwork {
         // A task, so that a dial that ends at its time limit never stops the
         // change half way: the new endpoint takes the place of the old one,
         // and the old one closes (`iroh` gives the close at most about 3 s).
-        let task = tokio::spawn(async move {
-            let new = tokio::time::timeout(RENEW_LIMIT, endpoint_builder(key, &plan)?.bind())
-                .await
-                .map_err(|_| EndpointError("the new endpoint did not start in time".to_owned()))?
-                .map_err(|error| EndpointError(error.to_string()))?;
-            let old = std::mem::replace(
-                &mut *slot.lock().unwrap_or_else(PoisonError::into_inner),
-                new,
-            );
-            old.close().await;
-            Ok(())
+        // The dial goes on when the new endpoint is in place: it does not
+        // wait for the close of the old one, which has its own socket.
+        let (done, swapped) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let new = match tokio::time::timeout(RENEW_LIMIT, async {
+                endpoint_builder(key, &plan)?
+                    .bind()
+                    .await
+                    .map_err(|error| EndpointError(error.to_string()))
+            })
+            .await
+            {
+                Ok(Ok(new)) => new,
+                Ok(Err(error)) => {
+                    let _ = done.send(Err(error));
+                    return;
+                }
+                Err(_) => {
+                    let _ = done.send(Err(EndpointError(
+                        "the new endpoint did not start in time".to_owned(),
+                    )));
+                    return;
+                }
+            };
+            let swap = {
+                let mut now = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                if now.closed {
+                    Err(new)
+                } else {
+                    Ok(std::mem::replace(&mut now.endpoint, new))
+                }
+            };
+            match swap {
+                Ok(old) => {
+                    let _ = done.send(Ok(()));
+                    old.close().await;
+                }
+                Err(new) => {
+                    // The network closed during the bind: the new endpoint
+                    // takes no place and closes.
+                    let _ = done.send(Err(EndpointError("the network closed".to_owned())));
+                    new.close().await;
+                }
+            }
         });
         Box::pin(async move {
-            task.await
+            swapped
+                .await
                 .map_err(|_| EndpointError("the new endpoint did not start".to_owned()))?
         })
     }
@@ -2564,29 +2629,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_retry_token_dials_again_at_once_at_most_twice() {
+    async fn a_refused_retry_token_dials_again_at_once_one_time() {
+        use ConnectFailure::TokenRefused;
+        let script = Script::new(vec![TokenRefused], true);
+        assert_eq!(dial_script(&script).await, Ok(()));
+        let once = format!("once {:?}", relay());
+        assert_eq!(script.log(), [once.clone(), once]);
+    }
+
+    #[tokio::test]
+    async fn a_second_refused_token_makes_a_new_endpoint_that_dials_the_same_route() {
         use ConnectFailure::TokenRefused;
         let script = Script::new(vec![TokenRefused, TokenRefused], true);
         assert_eq!(dial_script(&script).await, Ok(()));
         let once = format!("once {:?}", relay());
-        assert_eq!(script.log(), [once.clone(), once.clone(), once]);
-    }
-
-    #[tokio::test]
-    async fn a_third_refused_token_makes_a_new_endpoint_that_dials_the_same_route() {
-        use ConnectFailure::TokenRefused;
-        let script = Script::new(vec![TokenRefused, TokenRefused, TokenRefused], true);
-        assert_eq!(dial_script(&script).await, Ok(()));
-        let once = format!("once {:?}", relay());
         assert_eq!(
             script.log(),
-            [
-                once.clone(),
-                once.clone(),
-                once.clone(),
-                "renew".to_owned(),
-                once
-            ]
+            [once.clone(), once.clone(), "renew".to_owned(), once]
         );
     }
 
@@ -2595,11 +2654,7 @@ mod tests {
         use ConnectFailure::TokenRefused;
         let script = Script::new((0..10).map(|_| TokenRefused).collect(), true);
         assert_eq!(dial_script(&script).await, Err(Ending::Lost));
-        assert_eq!(
-            script.log().len(),
-            TOKEN_REDIALS as usize + 3,
-            "4 connects and 1 new endpoint"
-        );
+        assert_eq!(script.log().len(), 4, "3 connects and 1 new endpoint");
         assert_eq!(
             script.log().iter().filter(|step| *step == "renew").count(),
             1
@@ -2607,7 +2662,7 @@ mod tests {
         // A new endpoint that does not start ends the dial.
         let script = Script::new((0..10).map(|_| TokenRefused).collect(), false);
         assert_eq!(dial_script(&script).await, Err(Ending::Lost));
-        assert_eq!(script.log().len(), TOKEN_REDIALS as usize + 2);
+        assert_eq!(script.log().len(), 3, "2 connects and the new endpoint");
     }
 
     #[tokio::test]
@@ -2621,6 +2676,42 @@ mod tests {
             assert_eq!(dial_script(&script).await, Err(ending));
             assert_eq!(script.log().len(), 1);
         }
+    }
+
+    #[test]
+    fn only_the_transport_error_invalid_token_is_a_refused_token() {
+        // Review of PR #642: another transport close (a failed TLS check, a
+        // protocol violation, a refused connection) ends the dial at once,
+        // with no redial and no new endpoint.
+        use iroh::endpoint::{
+            ApplicationClose, ConnectError, ConnectingError, ConnectionClose, ConnectionError,
+            TransportError, TransportErrorCode,
+        };
+        let transport = |code: TransportErrorCode| {
+            let close = ConnectionClose::from(TransportError::new(code, String::new()));
+            ConnectError::from(ConnectingError::from(ConnectionError::ConnectionClosed(
+                close,
+            )))
+        };
+        assert!(token_refused(&transport(TransportErrorCode::INVALID_TOKEN)));
+        for code in [
+            TransportErrorCode::NO_ERROR,
+            TransportErrorCode::PROTOCOL_VIOLATION,
+            TransportErrorCode::CONNECTION_REFUSED,
+            TransportErrorCode::crypto(0x2a),
+        ] {
+            let error = transport(code);
+            assert!(!token_refused(&error), "{code:?}");
+            assert_eq!(ending_of_connect(&error), Ending::Lost, "{code:?}");
+        }
+        // An application close with the same number is not a transport close.
+        let application = ConnectError::from(ConnectingError::from(
+            ConnectionError::ApplicationClosed(ApplicationClose {
+                error_code: iroh::endpoint::VarInt::from_u32(0xb),
+                reason: Vec::new().into(),
+            }),
+        ));
+        assert!(!token_refused(&application));
     }
 
     #[test]

@@ -1805,13 +1805,13 @@ async fn dial(
 async fn a_refused_retry_token_dials_again_at_once_on_the_same_endpoint() {
     let rig = Rig::start(Options::default()).await;
     let phone = rig.add_phone("Pixel").await;
-    // The first two connects meet the race, the third one does not.
-    let routes = TwoRoutes::start(rig.addr(), |index, _| index < 2).await;
+    // The first connect meets the race, the second one does not.
+    let routes = TwoRoutes::start(rig.addr(), |index, _| index < 1).await;
     let net = net_on(&routes, &phone).await;
     let socket = net.bound_sockets();
     let conn = dial(&rig, &net, &routes)
         .await
-        .expect("the third connect passes");
+        .expect("the second connect passes");
     assert_eq!(
         &conn.computer(),
         rig.service.endpoint_id().unwrap().as_bytes()
@@ -1819,11 +1819,11 @@ async fn a_refused_retry_token_dials_again_at_once_on_the_same_endpoint() {
     let (retries, refused) = routes.seen();
     assert_eq!(
         refused,
-        2,
+        1,
         "refused tokens: {retries:?}\n{}",
         routes.trace()
     );
-    assert_eq!(retries.len(), 3, "{}", routes.trace());
+    assert_eq!(retries.len(), 2, "{}", routes.trace());
     assert!(
         retries.iter().all(|port| *port == retries[0]),
         "one endpoint: {retries:?}"
@@ -1835,7 +1835,7 @@ async fn a_refused_retry_token_dials_again_at_once_on_the_same_endpoint() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_third_refused_token_dials_with_a_new_endpoint_with_the_same_key() {
+async fn a_second_refused_token_dials_with_a_new_endpoint_with_the_same_key() {
     let rig = Rig::start(Options::default()).await;
     let phone = rig.add_phone("Pixel").await;
     // Each connect of the first endpoint meets the race.
@@ -1853,14 +1853,14 @@ async fn a_third_refused_token_dials_with_a_new_endpoint_with_the_same_key() {
     let (retries, refused) = routes.seen();
     assert_eq!(
         refused,
-        3,
+        2,
         "refused tokens: {retries:?}\n{}",
         routes.trace()
     );
-    assert_eq!(retries.len(), 4, "{}", routes.trace());
+    assert_eq!(retries.len(), 3, "{}", routes.trace());
     assert_ne!(
-        retries[3], retries[0],
-        "the fourth connect came from a new socket"
+        retries[2], retries[0],
+        "the third connect came from a new socket"
     );
     assert_ne!(net.bound_sockets(), old);
     // The same key: the key check of the computer put the connection in a
@@ -1887,7 +1887,7 @@ async fn a_third_refused_token_dials_with_a_new_endpoint_with_the_same_key() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_dial_whose_token_is_always_refused_ends_after_four_connects() {
+async fn a_dial_whose_token_is_always_refused_ends_after_three_connects() {
     let rig = Rig::start(Options::default()).await;
     let phone = rig.add_phone("Pixel").await;
     let routes = TwoRoutes::start(rig.addr(), |_, _| true).await;
@@ -1899,12 +1899,38 @@ async fn a_dial_whose_token_is_always_refused_ends_after_four_connects() {
     let (retries, refused) = routes.seen();
     assert_eq!(
         (retries.len(), refused),
-        (4, 4),
+        (3, 3),
         "{retries:?}\n{}",
         routes.trace()
     );
     let ports: std::collections::BTreeSet<u16> = retries.into_iter().collect();
     assert_eq!(ports.len(), 2, "one new endpoint");
     net.close().await;
+    rig.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_endpoint_after_the_close_of_the_network_takes_no_place() {
+    // Review of PR #642: a close of the network during the change of the
+    // endpoint must not leave the new endpoint open in its place. The close
+    // marks the network first, and the change checks the mark when it puts
+    // the new endpoint in place.
+    let rig = Rig::start(Options::default()).await;
+    let phone = rig.add_phone("Pixel").await;
+    let net = aichatrooms_remote::client::IrohNetwork::bind(
+        &phone.key,
+        aichatrooms_remote::client::EndpointPlan::loopback(rig.addr()),
+        Arc::new(|| true),
+    )
+    .await
+    .unwrap();
+    let before = net.bound_sockets();
+    net.close().await;
+    assert!(
+        guard("the new endpoint", net.renew_for_test())
+            .await
+            .is_err()
+    );
+    assert_eq!(net.bound_sockets(), before, "the closed endpoint stays");
     rig.stop().await;
 }

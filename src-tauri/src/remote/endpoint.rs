@@ -163,6 +163,8 @@ struct GateState {
     ignored: u64,
     retried: u64,
     accepted: u64,
+    /// The handshakes that run in the loop now.
+    handshakes: usize,
 }
 
 impl GateState {
@@ -291,6 +293,29 @@ pub struct GateCounts {
     pub retried: u64,
     /// Each `Incoming` on which the loop called `accept()`.
     pub accepted: u64,
+    /// The handshakes that run in the loop now: from `accept()` to the end
+    /// of the handshake, its time limit, or a take-over of its slot.
+    pub handshakes: usize,
+}
+
+/// One handshake that runs in the loop, for [`GateCounts::handshakes`]. The
+/// count goes down when it drops.
+struct Handshaking(Gate);
+
+impl Handshaking {
+    fn start(gate: &Gate) -> Self {
+        let mut state = gate.lock();
+        state.handshakes = state.handshakes.saturating_add(1);
+        drop(state);
+        Self(gate.clone())
+    }
+}
+
+impl Drop for Handshaking {
+    fn drop(&mut self) {
+        let mut state = self.0.lock();
+        state.handshakes = state.handshakes.saturating_sub(1);
+    }
 }
 
 /// What the loop did with an `Incoming`, for [`GateCounts`].
@@ -418,6 +443,7 @@ impl Gate {
             ignored: state.ignored,
             retried: state.retried,
             accepted: state.accepted,
+            handshakes: state.handshakes,
         }
     }
 }
@@ -765,18 +791,19 @@ pub async fn accept_loop(
                             gate.note(Action::Accepted);
                             let handler = Arc::clone(&handler);
                             let taken_over = slot.taken_over();
+                            let running = Handshaking::start(&gate);
                             tasks.spawn(async move {
                                 // The slot drops with a handshake that fails or
                                 // does not complete in time, and the handshake
                                 // drops when a newer connection of its key took
                                 // its slot over (issue #638).
-                                tokio::select! {
-                                    handshake = tokio::time::timeout(limit, accepting) => {
-                                        if let Ok(Ok(connection)) = handshake {
-                                            handler.connected(connection, slot).await;
-                                        }
-                                    }
-                                    () = taken_over => {}
+                                let handshake = tokio::select! {
+                                    handshake = tokio::time::timeout(limit, accepting) => Some(handshake),
+                                    () = taken_over => None,
+                                };
+                                drop(running);
+                                if let Some(Ok(Ok(connection))) = handshake {
+                                    handler.connected(connection, slot).await;
                                 }
                             });
                         }

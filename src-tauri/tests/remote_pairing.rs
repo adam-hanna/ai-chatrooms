@@ -798,6 +798,41 @@ async fn the_take_over_closes_the_old_session_before_the_hello() {
 }
 
 #[tokio::test]
+async fn a_session_that_was_taken_over_after_its_hello_does_not_replace_the_newer_one() {
+    // Review of PR #642: the old connection read its Hello before a newer
+    // connection of the same key took over its slot. The hold keeps the old
+    // session between its Hello and its entry in the live list, so the
+    // order is forced: the newer session enters first, then the old one
+    // goes on. It must not close the newer one.
+    let rig = rig().await;
+    let device = rig.pair_phone("Pixel").await;
+    let hold = rig.service.hold_next_hello().unwrap();
+    let old_phone = endpoint(device.clone()).await;
+    let addr = rig.service.endpoint_addr().unwrap();
+    let old = tokio::spawn(async move {
+        let result = test_phone::connect(&old_phone, addr, APP, WAIT).await;
+        (old_phone, result.err())
+    });
+    wait_until(|| rig.service.hellos_waiting() == 1).await;
+    // The old session holds one slot of the key; the test holds the other.
+    let held = rig.service.hold_key_slots(&device.public(), 2).unwrap();
+    assert_eq!(held.len(), 1);
+    let (_new_phone, newer) = rig.connect(&device).await;
+    assert!(held[0].is_taken_over());
+    assert_eq!(rig.service.hellos_passed(), 1, "the newer session entered");
+    drop(hold);
+    wait_until(|| rig.service.hellos_passed() == 2).await;
+    let (_old_phone, refused) = tokio::time::timeout(WAIT, old).await.unwrap().unwrap();
+    assert!(refused.is_some(), "the old session gets no Welcome");
+    assert_eq!(
+        newer.connection.close_reason(),
+        None,
+        "the newer session lives on"
+    );
+    assert_eq!(rig.service.live_sessions(), 1);
+}
+
+#[tokio::test]
 async fn a_removed_phone_takes_over_no_slot() {
     // The key check refuses a key that is not in the list before any
     // take-over: the slots of the paired phone stay.

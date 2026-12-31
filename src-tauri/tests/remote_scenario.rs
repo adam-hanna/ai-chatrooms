@@ -89,6 +89,8 @@ const REVIEWED: &str = "The change looks right.";
 /// keep-alive after the last packet that came), plus 35 s for a slow CI
 /// runner. The loss comes 20 to 25 s after the cut.
 const LOST: Duration = Duration::from_secs(60);
+/// The text of a failed bind of `[::1]` (issue #639).
+const NEEDS_IPV6: &str = "this test needs the IPv6 loopback address [::1] (issue #639): the cut of step 7 must be the only route of its phone";
 /// The longest wait for the client to come back after the cut is mended.
 /// At worst a dial through the closed cut runs to its end
 /// (`wire::DIAL_WITH_LOOKUP`, 20 s), then the client waits
@@ -203,7 +205,7 @@ impl Cut {
         let front = Arc::new(
             tokio::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))
                 .await
-                .unwrap(),
+                .expect(NEEDS_IPV6),
         );
         let back = Arc::new(
             tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
@@ -451,7 +453,11 @@ impl Scene {
         let net = Arc::new(
             IrohNetwork::bind(&key, plan, Arc::new(|| true))
                 .await
-                .unwrap(),
+                .expect(if computer.is_ipv6() {
+                    NEEDS_IPV6
+                } else {
+                    "the phone endpoint binds"
+                }),
         );
         let list_dir = tempfile::tempdir().unwrap();
         let list = PairedList::in_dir(list_dir.path());
