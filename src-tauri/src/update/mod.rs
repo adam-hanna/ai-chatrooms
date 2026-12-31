@@ -1797,42 +1797,433 @@ mod tests {
         }
     }
 
-    /// Section 3 and 12.1: when `plugins.updater` exists, it requires a
-    /// signed version, has no `dangerous…` key and no `allowDowngrades`, and
-    /// has one `https` endpoint.
-    #[test]
-    fn the_updater_configuration_keeps_the_rules_of_section_3() {
-        let text = std::fs::read_to_string(manifest_dir().join("tauri.conf.json")).unwrap();
-        let config: Value = serde_json::from_str(&text).unwrap();
+    /// The one endpoint of section 3.
+    const SECTION_3_ENDPOINT: &str =
+        "https://github.com/adam-hanna/ai-chatrooms/releases/latest/download/latest.json";
+
+    /// Each `dangerous…` and downgrade key at any depth, in both spellings
+    /// of the plugin.
+    fn weakening_keys(value: &Value, path: &str, found: &mut Vec<String>) {
+        if let Some(object) = value.as_object() {
+            for (key, inner) in object {
+                let here = format!("{path}.{key}");
+                let lower = key.to_lowercase();
+                if lower.starts_with("dangerous") || lower.replace('-', "") == "allowdowngrades" {
+                    found.push(here.clone());
+                }
+                weakening_keys(inner, &here, found);
+            }
+        }
+    }
+
+    /// The key ID of the owner's update key (section 16, U6, the key commit).
+    /// The test decodes the committed key and compares its ID, so that a bad
+    /// edit of the key fails on the PR, before the job `version` of a run
+    /// from a tag.
+    const OWNER_KEY_ID: &str = "72290AAE2A1FB032";
+
+    /// The keys of `plugins.updater` of section 3, and no other.
+    const SECTION_3_KEYS: [&str; 4] = ["endpoints", "pubkey", "requireSignedVersion", "windows"];
+
+    /// Standard base64 with padding, strict: `None` for each other text
+    /// (a space, a line end, a missing pad).
+    fn strict_base64(text: &str) -> Option<Vec<u8>> {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        if text.is_empty() || !text.len().is_multiple_of(4) {
+            return None;
+        }
+        let body = text.trim_end_matches('=');
+        if text.len() - body.len() > 2 {
+            return None;
+        }
+        let mut bits = 0u32;
+        let mut count = 0;
+        let mut out = Vec::new();
+        for byte in body.bytes() {
+            let value = ALPHABET.iter().position(|&a| a == byte)?;
+            bits = (bits << 6) | u32::try_from(value).ok()?;
+            count += 6;
+            if count >= 8 {
+                count -= 8;
+                out.push(u8::try_from((bits >> count) & 0xff).ok()?);
+            }
+        }
+        Some(out)
+    }
+
+    /// The key ID of a `pubkey` value: the text is base64 of the two lines
+    /// of a minisign public key; the second line is base64 of `Ed`, the
+    /// key ID (8 bytes, little-endian) and the 32 bytes of the key. The ID
+    /// in the comment line must be the same.
+    fn key_id_of(pubkey: &str) -> Option<String> {
+        let text = String::from_utf8(strict_base64(pubkey)?).ok()?;
+        let mut lines = text.strip_suffix('\n')?.split('\n');
+        let comment = lines.next()?;
+        let key = strict_base64(lines.next()?)?;
+        if lines.next().is_some() || key.len() != 42 || &key[..2] != b"Ed" {
+            return None;
+        }
+        let id: String = key[2..10]
+            .iter()
+            .rev()
+            .map(|b| format!("{b:02X}"))
+            .collect();
+        (comment == format!("untrusted comment: minisign public key: {id}")).then_some(id)
+    }
+
+    /// The configuration files that Tauri can merge into a build, other than
+    /// `tauri.conf.json`: each `tauri.<name>.conf.json` (or `.json5`) and
+    /// `Tauri.<name>.toml` in `src-tauri/`. Tauri merges the file of the
+    /// platform of the build; the release builds also give
+    /// `tauri.notices.conf.json` with `--config`.
+    fn merged_config_files(dir: &std::path::Path) -> Vec<PathBuf> {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                let name = path.file_name().unwrap().to_string_lossy().to_lowercase();
+                name != "tauri.conf.json"
+                    && name.starts_with("tauri.")
+                    && (name.ends_with(".conf.json")
+                        || name.ends_with(".conf.json5")
+                        || name.ends_with(".toml"))
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// A merged configuration file must not touch the updater: no `plugins`
+    /// key, no updater key and no key that weakens it. The test reads the
+    /// text, so it covers JSON, JSON5 and TOML.
+    fn merged_file_errors(name: &str, text: &str) -> Vec<String> {
+        [
+            "plugins",
+            "updater",
+            "dangerous",
+            "downgrade",
+            "createupdaterartifacts",
+        ]
+        .iter()
+        .filter(|word| text.to_lowercase().contains(*word))
+        .map(|word| format!("{name} names {word}"))
+        .collect()
+    }
+
+    /// The rules of section 3 for `tauri.conf.json`, after the key commit of
+    /// U6: `plugins.updater` exists with exactly the keys of section 3,
+    /// requires a signed version, has no key that weakens the plugin, has
+    /// exactly the endpoint of section 3 and the passive Windows install,
+    /// and holds the owner's public key (by its key ID). The bundle has no
+    /// `createUpdaterArtifacts`. Each broken rule is one text.
+    fn section_3_errors(config: &Value) -> Vec<String> {
+        let mut errors = Vec::new();
+        if config
+            .get("bundle")
+            .and_then(|bundle| bundle.get("createUpdaterArtifacts"))
+            .is_some()
+        {
+            errors.push("bundle.createUpdaterArtifacts is set".to_owned());
+        }
         let Some(updater) = config
             .get("plugins")
             .and_then(|plugins| plugins.get(UPDATER_CONFIG_KEY))
         else {
-            return;
+            errors.push("tauri.conf.json has no plugins.updater".to_owned());
+            return errors;
         };
-        let updater = updater.as_object().unwrap();
+        let mut keys: Vec<&str> = updater
+            .as_object()
+            .map(|object| object.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        keys.sort_unstable();
+        if keys != SECTION_3_KEYS {
+            errors.push(format!(
+                "plugins.updater has the keys {keys:?}, not {SECTION_3_KEYS:?}"
+            ));
+        }
+        if updater.get("requireSignedVersion") != Some(&Value::Bool(true)) {
+            errors.push("requireSignedVersion is not true".to_owned());
+        }
+        weakening_keys(updater, "plugins.updater", &mut errors);
+        if updater.get("endpoints") != Some(&serde_json::json!([SECTION_3_ENDPOINT])) {
+            errors.push(format!("endpoints is not [{SECTION_3_ENDPOINT}]"));
+        }
+        if updater.get("windows") != Some(&serde_json::json!({ "installMode": "passive" })) {
+            errors.push("windows is not exactly { installMode: passive }".to_owned());
+        }
+        let pubkey = updater.get("pubkey").and_then(Value::as_str).unwrap_or("");
+        match key_id_of(pubkey) {
+            Some(id) if id == OWNER_KEY_ID => {}
+            Some(id) => errors.push(format!("pubkey has the key ID {id}, not {OWNER_KEY_ID}")),
+            None => {
+                errors.push("pubkey is not a minisign public key in one line of base64".to_owned())
+            }
+        }
+        errors
+    }
+
+    /// Sections 3 and 12.1, on the configuration of this checkout. After the
+    /// key commit of U6, a `tauri.conf.json` with no `plugins.updater` fails.
+    #[test]
+    fn the_updater_configuration_keeps_the_rules_of_section_3() {
+        let text = std::fs::read_to_string(manifest_dir().join("tauri.conf.json")).unwrap();
+        let config: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(section_3_errors(&config), Vec::<String>::new());
+        assert!(SECTION_3_ENDPOINT.starts_with(RELEASE_ENDPOINT_PREFIX));
+        let files = merged_config_files(&manifest_dir());
+        assert!(
+            files
+                .iter()
+                .any(|path| path.ends_with("tauri.linux.conf.json")),
+            "the scan must see tauri.linux.conf.json: {files:?}"
+        );
+        for path in files {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(merged_file_errors(&name, &text), Vec::<String>::new());
+            // A JSON file can write a key name with escapes: check the parsed
+            // key names too.
+            if name.to_lowercase().ends_with(".json") {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(
+                    merged_file_errors(&name, &key_names(&value)),
+                    Vec::<String>::new()
+                );
+            }
+        }
+    }
+
+    /// Each key name of a JSON value at any depth, one on each line.
+    fn key_names(value: &Value) -> String {
+        match value {
+            Value::Object(object) => object
+                .iter()
+                .map(|(key, inner)| format!("{key}\n{}", key_names(inner)))
+                .collect(),
+            Value::Array(items) => items.iter().map(key_names).collect(),
+            _ => String::new(),
+        }
+    }
+
+    /// Standard base64 with padding, for the test cases only.
+    fn base64_of(bytes: &[u8]) -> String {
+        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let n =
+                chunk.iter().fold(0u32, |n, b| (n << 8) | u32::from(*b)) << (8 * (3 - chunk.len()));
+            for index in 0..4 {
+                if index <= chunk.len() {
+                    out.push(char::from(
+                        ALPHABET[((n >> (18 - 6 * index)) & 63) as usize],
+                    ));
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    /// The key ID rule and the rule of the merged files, with texts made in
+    /// the test.
+    #[test]
+    fn the_key_id_and_the_merged_files_are_checked() {
+        let text = std::fs::read_to_string(manifest_dir().join("tauri.conf.json")).unwrap();
+        let config: Value = serde_json::from_str(&text).unwrap();
+        let pubkey = config["plugins"][UPDATER_CONFIG_KEY]["pubkey"]
+            .as_str()
+            .unwrap();
+        assert_eq!(key_id_of(pubkey).as_deref(), Some(OWNER_KEY_ID));
+        // The same key bytes with another ID, in the comment and in the key.
+        let inner = String::from_utf8(strict_base64(pubkey).unwrap()).unwrap();
+        let mut key = strict_base64(inner.lines().nth(1).unwrap()).unwrap();
+        key[2] ^= 1;
+        let id: String = key[2..10]
+            .iter()
+            .rev()
+            .map(|b| format!("{b:02X}"))
+            .collect();
+        let other = base64_of(
+            format!(
+                "untrusted comment: minisign public key: {id}\n{}\n",
+                base64_of(&key)
+            )
+            .as_bytes(),
+        );
+        assert_eq!(key_id_of(&other).as_deref(), Some(id.as_str()));
+        assert_ne!(id, OWNER_KEY_ID);
+        assert_eq!(base64_of(&strict_base64(pubkey).unwrap()), pubkey);
+        // A comment that names another ID than the key bytes.
+        let mixed = base64_of(inner.replace(OWNER_KEY_ID, &id).as_bytes());
+        assert_eq!(key_id_of(&mixed), None);
+
+        for text in [
+            r#"{"plugins":{"updater":{"pubkey":"x"}}}"#,
+            r#"{"plugins":{}}"#,
+            r#"{"bundle":{"createUpdaterArtifacts":true}}"#,
+            r#"{"x":{"dangerousInsecureTransportProtocol":true}}"#,
+            "[plugins.updater]\nendpoints = []\n",
+        ] {
+            assert!(
+                !merged_file_errors("tauri.macos.conf.json", text).is_empty(),
+                "{text}"
+            );
+        }
+        // Escaped key names pass the text scan, and the parsed key names
+        // find them.
+        let escaped: Value = serde_json::from_str(r#"{"plugins":{"updater":{}}}"#).unwrap();
+        assert!(!merged_file_errors("tauri.macos.conf.json", &key_names(&escaped)).is_empty());
         assert_eq!(
-            updater.get("requireSignedVersion"),
-            Some(&Value::Bool(true))
+            merged_file_errors(
+                "tauri.macos.conf.json",
+                r#"{"bundle":{"category":"DeveloperTool"}}"#
+            ),
+            Vec::<String>::new()
         );
-        assert!(!updater.contains_key("allowDowngrades"));
-        assert!(
-            updater
-                .keys()
-                .all(|key| !key.to_lowercase().starts_with("dangerous"))
-        );
-        let endpoints = updater["endpoints"].as_array().unwrap();
-        assert_eq!(endpoints.len(), 1);
-        assert!(
-            endpoints[0]
-                .as_str()
-                .unwrap()
-                .starts_with(RELEASE_ENDPOINT_PREFIX)
-        );
-        assert!(
-            !updater["pubkey"].as_str().unwrap().is_empty(),
-            "a configured build needs the public key of the owner"
-        );
+    }
+
+    /// The rules of section 3 refuse each change of the block of this
+    /// checkout: no block, each weakening key, another endpoint, no public
+    /// key.
+    #[test]
+    fn the_rules_of_section_3_refuse_each_weaker_block() {
+        let text = std::fs::read_to_string(manifest_dir().join("tauri.conf.json")).unwrap();
+        let good: Value = serde_json::from_str(&text).unwrap();
+        let changed = |change: &dyn Fn(&mut serde_json::Map<String, Value>)| {
+            let mut config = good.clone();
+            change(
+                config["plugins"][UPDATER_CONFIG_KEY]
+                    .as_object_mut()
+                    .unwrap(),
+            );
+            config
+        };
+        let mut no_block = good.clone();
+        no_block.as_object_mut().unwrap().remove("plugins");
+        let cases = [
+            ("no block", no_block),
+            (
+                "no requireSignedVersion",
+                changed(&|u| {
+                    u.remove("requireSignedVersion");
+                }),
+            ),
+            (
+                "requireSignedVersion false",
+                changed(&|u| {
+                    u.insert("requireSignedVersion".into(), Value::Bool(false));
+                }),
+            ),
+            (
+                "kebab spelling",
+                changed(&|u| {
+                    u.insert("require-signed-version".into(), Value::Bool(true));
+                }),
+            ),
+            (
+                "allowDowngrades",
+                changed(&|u| {
+                    u.insert("allowDowngrades".into(), Value::Bool(false));
+                }),
+            ),
+            (
+                "allow-downgrades",
+                changed(&|u| {
+                    u.insert("allow-downgrades".into(), Value::Bool(true));
+                }),
+            ),
+            (
+                "dangerous key",
+                changed(&|u| {
+                    u.insert("dangerousAcceptInvalidCerts".into(), Value::Bool(false));
+                }),
+            ),
+            (
+                "nested dangerous key",
+                changed(&|u| {
+                    u.insert("windows".into(), serde_json::json!({ "dangerousX": true }));
+                }),
+            ),
+            (
+                "http endpoint",
+                changed(&|u| {
+                    u.insert(
+                        "endpoints".into(),
+                        serde_json::json!([SECTION_3_ENDPOINT.replacen("https", "http", 1)]),
+                    );
+                }),
+            ),
+            (
+                "second endpoint",
+                changed(&|u| {
+                    u.insert(
+                        "endpoints".into(),
+                        serde_json::json!([SECTION_3_ENDPOINT, SECTION_3_ENDPOINT]),
+                    );
+                }),
+            ),
+            (
+                "no pubkey",
+                changed(&|u| {
+                    u.remove("pubkey");
+                }),
+            ),
+            (
+                "pubkey with a line end",
+                changed(&|u| {
+                    let key = format!("{}\n", u["pubkey"].as_str().unwrap());
+                    u.insert("pubkey".into(), Value::String(key));
+                }),
+            ),
+            (
+                "pubkey with one changed character",
+                changed(&|u| {
+                    let key = u["pubkey"].as_str().unwrap().replacen("dW5", "dW6", 1);
+                    u.insert("pubkey".into(), Value::String(key));
+                }),
+            ),
+            (
+                "installMode basicUi",
+                changed(&|u| {
+                    u.insert(
+                        "windows".into(),
+                        serde_json::json!({ "installMode": "basicUi" }),
+                    );
+                }),
+            ),
+            (
+                "no windows",
+                changed(&|u| {
+                    u.remove("windows");
+                }),
+            ),
+            (
+                "installerArgs",
+                changed(&|u| {
+                    u.insert(
+                        "windows".into(),
+                        serde_json::json!({ "installMode": "passive", "installerArgs": ["/x"] }),
+                    );
+                }),
+            ),
+            (
+                "another key",
+                changed(&|u| {
+                    u.insert("headers".into(), serde_json::json!({}));
+                }),
+            ),
+        ];
+        let mut artifacts = good.clone();
+        artifacts["bundle"]["createUpdaterArtifacts"] = Value::Bool(true);
+        let cases = cases
+            .into_iter()
+            .chain([("createUpdaterArtifacts", artifacts)]);
+        assert_eq!(section_3_errors(&good), Vec::<String>::new());
+        for (name, config) in cases {
+            assert!(!section_3_errors(&config).is_empty(), "{name}");
+        }
     }
 
     /// Section 4.3 (review of PR #579): no log line of the updater above

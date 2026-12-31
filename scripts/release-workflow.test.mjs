@@ -16,6 +16,14 @@ import { sourceArchiveName } from "./appimage-notices.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const sha256 = (text) => createHash("sha256").update(text).digest("hex");
+// The time limit of each test that starts programs (bash, git, grep, node),
+// in place of the default of 5 s (#662). The test "attest: the step checks
+// the hash of each file" runs the step 13 times (once right, once for each
+// wrong hash), and each run starts up to 49 programs (bash, ls, sort,
+// sha256sum, cut): 436 in all, counted on macOS. On a loaded CI runner it
+// took more than 5 s one time. No retry: a test that needs more than this
+// time has a real fault.
+const PROGRAMS = { timeout: 30_000 };
 const workflow = readFileSync(join(root, ".github", "workflows", "release.yml"), "utf8").replace(
   /\r\n/g,
   "\n",
@@ -282,6 +290,7 @@ describe("the job sign", () => {
 
   test.runIf(process.platform !== "win32")(
     "the subshell gives the program only the key variables",
+    PROGRAMS,
     () => {
       const result = runSubshell("");
       expect(result.status, result.stderr).toBe(0);
@@ -301,6 +310,7 @@ describe("the job sign", () => {
 
   test.runIf(process.platform !== "win32")(
     "the subshell stops before the program when compgen is not there",
+    PROGRAMS,
     () => {
       // The exported functions reach the program when the function loop
       // does nothing: this checks the test itself.
@@ -996,6 +1006,7 @@ describe("the notices file in each package", () => {
 
   test.skipIf(process.platform !== "darwin")(
     "the macOS smoke test stops with exit code 1 when the notices file is missing or bad",
+    PROGRAMS,
     () => {
       const app = mkdtempSync(join(tmpdir(), "aichatrooms-smoke-notices-"));
       try {
@@ -1351,11 +1362,11 @@ describe("the whole workflow", () => {
       { ref: develop, draft: false, proof: true },
       ["sign_apk_proof", "macos_sign_proof", "macos_verify", "sign_proof", "verify"],
     ],
-  ])("the jobs of a run: %s", (_, run, expected) => {
+  ])("the jobs of a run: %s", PROGRAMS, (_, run, expected) => {
     expect(simulate({ proof: false, ...run })).toEqual(expected);
   });
 
-  onBash("a failure of a signing job or of verify stops attest and release", () => {
+  onBash("a failure of a signing job or of verify stops attest and release", PROGRAMS, () => {
     const signed = { ref: tag, draft: true, proof: false, configured: true };
     const mac = ["macos_sign", "macos_verify"];
     expect(simulate({ ...signed, fail: ["sign"] })).toEqual(["sign_apk", ...mac]);
@@ -1555,6 +1566,24 @@ describe("the phone app in the release", () => {
   const signApk = job("sign_apk");
   const signApkText = signApk.join("\n");
 
+  // Owner step P0 (#535): the expected certificate SHA-256 of the release
+  // key. A bad form shows otherwise only in the first draft run from a tag,
+  // after the approval. The test does not hold the value: a new key changes
+  // only the file.
+  test("mobile/scripts/android-cert.sha256 is one line that sign-apk.sh reads as 64 hex characters", () => {
+    const text = readFileSync(join(root, "mobile", "scripts", "android-cert.sha256"), "utf8");
+    expect(text).toMatch(/^[^\n]+\n$/);
+    // The clean-up of sign-apk.sh, in the same form.
+    const script = readFileSync(join(root, "mobile", "scripts", "sign-apk.sh"), "utf8");
+    expect(script).toContain(
+      `expected=$(printf '%s' "$expected" | tr -d ':[:space:]' | tr 'A-F' 'a-f')`,
+    );
+    const value = text
+      .replace(/[: \t\n\v\f\r]/g, "")
+      .replace(/[A-F]/g, (letter) => letter.toLowerCase());
+    expect(value).toMatch(/^[0-9a-f]{64}$/);
+  });
+
   test("sign_apk: no permission, the environment release-signing, only for a draft from a tag v*", () => {
     expect(signApk).toContain("    permissions: {}");
     expect(signApk).toContain("    environment: release-signing");
@@ -1636,7 +1665,7 @@ describe("the phone app in the release", () => {
     ["the key with no certificate file", { key: true, certificate: false }, "fail"],
     ["the key and an empty certificate file", { key: true, certificate: "" }, "fail"],
     ["the key and the certificate file", { key: true, certificate: true }, "sign"],
-  ])("sign_apk: the key step with %s", (_, { key, certificate }, expected) => {
+  ])("sign_apk: the key step with %s", PROGRAMS, (_, { key, certificate }, expected) => {
     const step = stepsOf(signApk).find((one) => nameOf(one) === "Sign the .apk");
     const folder = mkdtempSync(join(tmpdir(), "sign-apk-step-"));
     try {
@@ -1811,7 +1840,8 @@ describe("the job sign_apk_proof", () => {
 // #612). Each step that compares downloaded files with the outputs of the job
 // that made them runs here in bash, in a temporary folder with invented
 // files. With the right hashes it passes; with one wrong hash it fails.
-describe.runIf(process.platform !== "win32")("each check of a hash fails on a wrong file", () => {
+const onBashSuite = describe.runIf(process.platform !== "win32");
+onBashSuite("each check of a hash fails on a wrong file", PROGRAMS, () => {
   const version = "0.2.0";
   const update = `AI-Chatrooms_${version}_aarch64.app.tar.gz`;
   const installer = `AI-Chatrooms_${version}_x64-setup.exe`;
@@ -2090,7 +2120,7 @@ describe("the phone in ci.yml", () => {
     ["docs/design-phone.md", false],
     ["site/package.json", false],
     [".github/workflows/release.yml", false],
-  ])("the filter of phone files: %s is %s", (path, expected) => {
+  ])("the filter of phone files: %s is %s", PROGRAMS, (path, expected) => {
     expect(pattern).toBeDefined();
     expect(matches(path)).toBe(expected);
   });
@@ -2100,6 +2130,7 @@ describe("the phone in ci.yml", () => {
   // compare with.
   test.runIf(process.platform !== "win32")(
     "the step finds the changed files of a PR and runs the job when it cannot compare",
+    PROGRAMS,
     () => {
       const script = runScripts(filter)[0];
       expect(script).toContain("changed=$(git diff --name-only HEAD^1 HEAD)");
@@ -2309,7 +2340,7 @@ describe("mobile.yml", () => {
 // A syntax check of each script with `bash -n`. Not on Windows: the `bash` of
 // the path there can be the stub of WSL.
 describe.runIf(process.platform !== "win32")("the scripts", () => {
-  test("each run script is valid bash", () => {
+  test("each run script is valid bash", PROGRAMS, () => {
     const others = ["ci.yml", "mobile.yml"].map((name) =>
       readFileSync(join(root, ".github", "workflows", name), "utf8").replace(/\r\n/g, "\n"),
     );
