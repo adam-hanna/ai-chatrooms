@@ -22,7 +22,7 @@ use ai_chatrooms::hub::{HubHandle, PostOrigin, SupervisorLink, spawn_hub};
 use ai_chatrooms::model::{
     ApprovalId, ApprovalState, ApprovalView, MemberId, MemberState, MemberStatus, MemberView,
     MessageDraft, NewAgent, NewRoom, NotificationSettings, PermissionPreset, ProviderId, Room,
-    RoomAction, RoomEventKind, RoomEventView, RoomSettings, RoomSummary, Route,
+    RoomAction, RoomEventKind, RoomEventView, RoomId, RoomSettings, RoomSummary, Route,
 };
 use ai_chatrooms::notify::{
     Desktop, NoticeKind, Notices, Notifier, NotifierOptions, Permission, PhoneNotice, PhoneNotices,
@@ -610,6 +610,13 @@ async fn a_deleted_room_and_a_missing_member_give_no_notice() {
     let ghost = MemberId::from("ghost");
     let kept = h.room("kept").await;
     h.approval(&kept, &ghost, "a2", ApprovalState::Open);
+    // A room that the store does not have: no `room://deleted` came, so
+    // only the read of the room at the end of the window stops the notice
+    // (review of PR #658).
+    let mut lost = kept.clone();
+    lost.id = RoomId::from("no-such-room");
+    let member = h.member(&kept, "impl").await;
+    h.approval(&lost, &member, "a3", ApprovalState::Open);
     tokio::time::sleep(WINDOW * 3).await;
     assert!(h.desktop.shown().is_empty(), "{:?}", h.desktop.shown());
 }
@@ -726,7 +733,7 @@ async fn emit_never_waits_for_the_task_and_a_full_queue_loses_only_signals() {
         store,
         NotifierOptions {
             capacity: 8,
-            call_limit: Duration::from_secs(30),
+            call_limit: CALL_LIMIT,
             ..options()
         },
     )
@@ -909,7 +916,16 @@ async fn a_real_core_sends_one_approval_notice_and_its_shutdown_ends_in_time() {
         assert!(start.elapsed() < Duration::from_secs(10), "no notice");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(state().await, MemberState::NeedsApproval);
+    // The state comes through the machine and a store write of the hub,
+    // which nothing orders before the notice (review of PR #658). The
+    // request stays open, so the state stays once it came.
+    let asked = Instant::now();
+    let mut now = state().await;
+    while now != MemberState::NeedsApproval && asked.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        now = state().await;
+    }
+    assert_eq!(now, MemberState::NeedsApproval);
     tokio::time::sleep(WINDOW * 3).await;
     assert_eq!(
         desktop.shown(),
