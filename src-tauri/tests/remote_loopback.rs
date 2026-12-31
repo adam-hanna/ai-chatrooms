@@ -299,7 +299,9 @@ async fn arguments_at_their_limit_get_a_reply_and_one_byte_over_closes_with_bad_
     assert!(reply.is_err(), "no Reply: {reply:?}");
     assert_eq!(
         raw.link.closed_code(remote_rig::WAIT).await,
-        Some(u64::from(CloseCode::BadFrame.code()))
+        Some(u64::from(CloseCode::BadFrame.code())),
+        "close reason: {:?}",
+        raw.link.connection.close_reason()
     );
     raw.close().await;
 
@@ -325,7 +327,9 @@ async fn arguments_at_their_limit_get_a_reply_and_one_byte_over_closes_with_bad_
         let _ = send.finish();
         assert_eq!(
             raw.link.closed_code(remote_rig::WAIT).await,
-            Some(u64::from(CloseCode::BadFrame.code()))
+            Some(u64::from(CloseCode::BadFrame.code())),
+            "close reason: {:?}",
+            raw.link.connection.close_reason()
         );
         raw.close().await;
     }
@@ -523,7 +527,9 @@ async fn a_revoke_closes_the_phone_at_once_and_its_lanes_and_ledger_go() {
         .unwrap();
     assert_eq!(
         raw.link.closed_code(remote_rig::WAIT).await,
-        Some(u64::from(CloseCode::NotPaired.code()))
+        Some(u64::from(CloseCode::NotPaired.code())),
+        "close reason: {:?}",
+        raw.link.connection.close_reason()
     );
     assert_eq!(rig.service.ledger_bytes(&phone.public), None);
     until("the lanes go", || rig.service.open_lanes() == 0).await;
@@ -590,7 +596,9 @@ async fn a_second_connection_replaces_the_first_and_a_new_phone_is_told_to_the_o
     let again = rig.raw(&first).await;
     assert_eq!(
         raw.link.closed_code(remote_rig::WAIT).await,
-        Some(u64::from(CloseCode::Replaced.code()))
+        Some(u64::from(CloseCode::Replaced.code())),
+        "close reason: {:?}",
+        raw.link.connection.close_reason()
     );
     until("one lane for each phone", || rig.service.open_lanes() == 2).await;
     done(again.call(&call_of("list_rooms", json!({}))).await);
@@ -914,7 +922,9 @@ async fn a_removal_in_effect_but_not_saved_tells_not_saved() {
     assert_eq!(kinds, [NOT_SAVED_NOTICE]);
     assert_eq!(
         raw_b.link.closed_code(remote_rig::WAIT).await,
-        Some(u64::from(CloseCode::NotPaired.code()))
+        Some(u64::from(CloseCode::NotPaired.code())),
+        "close reason: {:?}",
+        raw_b.link.connection.close_reason()
     );
     assert!(!rig.service.view().phones.iter().any(|p| p.name == "Beta"));
     raw_a.close().await;
@@ -1393,7 +1403,9 @@ async fn a_removal_past_its_limit_says_so_and_its_result_comes_later() {
     assert_eq!(later, (REMOVED_NOTICE.to_owned(), Some("Beta".to_owned())));
     assert_eq!(
         raw_b.link.closed_code(remote_rig::WAIT).await,
-        Some(u64::from(CloseCode::NotPaired.code()))
+        Some(u64::from(CloseCode::NotPaired.code())),
+        "close reason: {:?}",
+        raw_b.link.connection.close_reason()
     );
     raw_a.close().await;
     raw_b.close().await;
@@ -1423,7 +1435,9 @@ async fn an_unpair_past_its_limit_stays_open_until_the_removal_ends() {
     guard("the reset", reset).await.unwrap();
     assert_eq!(
         raw_a.link.closed_code(remote_rig::WAIT).await,
-        Some(u64::from(CloseCode::NotPaired.code()))
+        Some(u64::from(CloseCode::NotPaired.code())),
+        "close reason: {:?}",
+        raw_a.link.connection.close_reason()
     );
     assert!(!rig.service.view().phones.iter().any(|p| p.name == "Alpha"));
     raw_a.close().await;
@@ -1463,7 +1477,12 @@ async fn a_second_connection_during_a_failed_unpair_replaces_the_first() {
     let code = first.link.closed_code(remote_rig::WAIT).await;
     std::fs::set_permissions(&rig.data, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert_eq!(result, [NOT_REMOVED_NOTICE]);
-    assert_eq!(code, Some(u64::from(CloseCode::Replaced.code())));
+    assert_eq!(
+        code,
+        Some(u64::from(CloseCode::Replaced.code())),
+        "close reason: {:?}",
+        first.link.connection.close_reason()
+    );
     assert!(rig.service.view().phones.iter().any(|p| p.name == "Alpha"));
     done(second.call(&call_of("list_rooms", json!({}))).await);
     let hex = aichatrooms_remote::hex::encode(&a.public);
@@ -1472,7 +1491,9 @@ async fn a_second_connection_during_a_failed_unpair_replaces_the_first() {
         .unwrap();
     assert_eq!(
         second.link.closed_code(remote_rig::WAIT).await,
-        Some(u64::from(CloseCode::NotPaired.code()))
+        Some(u64::from(CloseCode::NotPaired.code())),
+        "close reason: {:?}",
+        second.link.connection.close_reason()
     );
     first.close().await;
     second.close().await;
@@ -1934,5 +1955,38 @@ async fn a_new_endpoint_after_the_close_of_the_network_takes_no_place() {
             .is_err()
     );
     assert_eq!(net.bound_sockets(), before, "the closed endpoint stays");
+    rig.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_close_after_the_change_of_the_endpoint_closes_the_new_endpoint() {
+    // Issue #650: the review of PR #642 checked this path by reading only.
+    // After the change, the close must close the endpoint that took the
+    // place of the old one, so that no later dial can use it.
+    use aichatrooms_remote::client::{Network as _, Route};
+    let rig = Rig::start(Options::default()).await;
+    let phone = rig.add_phone("Pixel").await;
+    let net = aichatrooms_remote::client::IrohNetwork::bind(
+        &phone.key,
+        aichatrooms_remote::client::EndpointPlan::loopback(rig.addr()),
+        Arc::new(|| true),
+    )
+    .await
+    .unwrap();
+    let old = net.bound_sockets();
+    guard("the new endpoint", net.renew_for_test())
+        .await
+        .unwrap();
+    assert_ne!(net.bound_sockets(), old, "the new endpoint is in place");
+    let computer = *rig.service.endpoint_id().unwrap().as_bytes();
+    // The new endpoint dials.
+    let conn = guard("a dial", net.dial(computer, Route::Lookup))
+        .await
+        .expect("the new endpoint dials");
+    conn.close(0, b"");
+    guard("the close of the network", net.close()).await;
+    // The endpoint of now is closed: a dial fails.
+    let after = guard("a dial after the close", net.dial(computer, Route::Lookup)).await;
+    assert!(after.is_err(), "a dial after the close passed");
     rig.stop().await;
 }

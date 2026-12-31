@@ -468,7 +468,9 @@ pub mod test_phone {
         CONTROL_FRAME_MAX, FromComputer, FromPhone, PAIR_ALPN, PAIR_FRAME_MAX, PROTOCOL,
         REMOTE_ALPN, read_frame, write_frame,
     };
-    use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
+    use iroh::endpoint::{
+        ConnectError, ConnectingError, Connection, ConnectionError, RecvStream, SendStream, VarInt,
+    };
     use iroh::{Endpoint, EndpointAddr, SecretKey};
 
     /// The pairing key of a pairing text, by the one derivation.
@@ -526,17 +528,40 @@ pub mod test_phone {
         hello: &PairFromPhone,
         wait: Duration,
     ) -> Result<PairLink, String> {
+        open(endpoint, addr, hello, wait)
+            .await
+            .map_err(|(text, _)| text)
+    }
+
+    /// [`open_pair`], with the close of the connection when the computer
+    /// closed it before the `Hello` was written.
+    async fn open(
+        endpoint: &Endpoint,
+        addr: EndpointAddr,
+        hello: &PairFromPhone,
+        wait: Duration,
+    ) -> Result<PairLink, (String, Option<ConnectionError>)> {
         let connection = tokio::time::timeout(wait, endpoint.connect(addr, PAIR_ALPN))
             .await
-            .map_err(|_| "no answer".to_owned())?
-            .map_err(|error| error.to_string())?;
+            .map_err(|_| ("no answer".to_owned(), None))?
+            .map_err(|error| {
+                let close = match &error {
+                    ConnectError::Connection { source, .. }
+                    | ConnectError::Connecting {
+                        source: ConnectingError::ConnectionError { source, .. },
+                        ..
+                    } => Some(source.clone()),
+                    _ => None,
+                };
+                (error.to_string(), close)
+            })?;
         let (mut send, recv) = connection
             .open_bi()
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| (error.to_string(), Some(error)))?;
         write_frame(&mut send, hello, PAIR_FRAME_MAX)
             .await
-            .map_err(|error| format!("{error:?}"))?;
+            .map_err(|error| (format!("{error:?}"), connection.close_reason()))?;
         Ok(PairLink {
             connection,
             send,
@@ -577,6 +602,14 @@ pub mod test_phone {
 
     /// One whole pairing session: each frame of the computer.
     ///
+    /// The computer closes a pairing connection that does not prove the
+    /// pairing key of the window with the code 0 right after the handshake
+    /// (`RemoteService::connected`). That close can reach the phone before
+    /// the connect or the write of the `Hello` ends, mostly under load
+    /// (issue #650). The computer then sent no frame, so the result is no
+    /// frame, as when the close comes after the write. Each other error
+    /// stays an error.
+    ///
     /// # Errors
     ///
     /// See [`open_pair`].
@@ -586,7 +619,15 @@ pub mod test_phone {
         hello: &PairFromPhone,
         wait: Duration,
     ) -> Result<Vec<PairFromComputer>, String> {
-        let mut link = open_pair(endpoint, addr, hello, wait).await?;
+        let mut link = match open(endpoint, addr, hello, wait).await {
+            Ok(link) => link,
+            Err((_, Some(ConnectionError::ApplicationClosed(close))))
+                if close.error_code == VarInt::from_u32(0) =>
+            {
+                return Ok(Vec::new());
+            }
+            Err((text, _)) => return Err(text),
+        };
         let frames = link.rest(wait).await;
         link.close();
         Ok(frames)
