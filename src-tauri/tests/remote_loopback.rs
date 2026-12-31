@@ -1554,6 +1554,8 @@ struct RouteState {
     /// Forces the refusal for the `Retry` with this index and this port of
     /// the phone.
     force: Box<dyn Fn(usize, u16) -> bool + Send>,
+    /// One line for each packet, for the message of a failed test.
+    trace: Vec<String>,
 }
 
 /// Two UDP forwarders on 127.0.0.1 to the computer: two direct routes of one
@@ -1583,19 +1585,30 @@ fn is_retry(packet: &[u8]) -> bool {
     packet.len() > 5 && packet[0] & 0xf0 == 0xf0 && packet[1..5] == [0, 0, 0, 1]
 }
 
-/// The destination connection ID of a QUIC version 1 `Initial` packet with
-/// no token: the first packets of a connect, also when the phone sends them
-/// again. A new connect has a new ID. The type, the IDs and the token length
-/// have no header protection.
-fn first_initial(packet: &[u8]) -> Option<Vec<u8>> {
-    if packet.len() < 7 || packet[0] & 0xb0 != 0x80 || packet[1..5] != [0, 0, 0, 1] {
+/// The destination and the source connection ID of a QUIC version 1 packet
+/// with a long header. The IDs have no header protection.
+fn long_ids(packet: &[u8]) -> Option<(&[u8], &[u8])> {
+    if packet.len() < 7 || packet[0] & 0x80 == 0 || packet[1..5] != [0, 0, 0, 1] {
         return None;
     }
     let dcid_end = 6 + usize::from(packet[5]);
-    let scid_len = *packet.get(dcid_end)?;
-    let token = dcid_end + 1 + usize::from(scid_len);
+    let scid_len = usize::from(*packet.get(dcid_end)?);
+    let scid = packet.get(dcid_end + 1..dcid_end + 1 + scid_len)?;
+    Some((&packet[6..dcid_end], scid))
+}
+
+/// The two connection IDs of a QUIC version 1 `Initial` packet with no
+/// token: the first packets of a connect, also when the phone sends them
+/// again. A new connect has new IDs. The type and the token length have no
+/// header protection.
+fn first_initial(packet: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if packet.first()? & 0xb0 != 0x80 {
+        return None;
+    }
+    let (dcid, scid) = long_ids(packet)?;
+    let token = 7 + dcid.len() + scid.len();
     // A token length of 0 is the one byte 0 (a QUIC varint).
-    (packet.get(token) == Some(&0)).then(|| packet[6..dcid_end].to_vec())
+    (packet.get(token) == Some(&0)).then(|| (dcid.to_vec(), scid.to_vec()))
 }
 
 impl TwoRoutes {
@@ -1609,6 +1622,7 @@ impl TwoRoutes {
             retries: Vec::new(),
             refused: 0,
             force: Box::new(force),
+            trace: Vec::new(),
         }));
         let mut fronts = Vec::new();
         let mut backs = Vec::new();
@@ -1627,8 +1641,10 @@ impl TwoRoutes {
                 // `Retry` of the connect.
                 let mut last = 0usize;
                 let mut retry_route = 0usize;
-                // The connection ID of the first packets of the connect.
+                // The connection IDs of the first packets of the connect:
+                // the one that the phone chose for the computer, and its own.
                 let mut connect: Option<Vec<u8>> = None;
+                let mut phone_cid: Option<Vec<u8>> = None;
                 let mut bufs = [
                     vec![0u8; 65_536],
                     vec![0u8; 65_536],
@@ -1655,11 +1671,12 @@ impl TwoRoutes {
                         let mut st = state.lock().unwrap();
                         if up {
                             last = route;
-                            if let Some(id) = first_initial(&packet) {
+                            if let Some((id, phone_id)) = first_initial(&packet) {
                                 // A packet that the phone sends again keeps
                                 // the phase of its connect.
                                 if connect.as_ref() != Some(&id) {
                                     connect = Some(id);
+                                    phone_cid = Some(phone_id);
                                     st.phase = Phase::Fresh;
                                 }
                             }
@@ -1671,6 +1688,12 @@ impl TwoRoutes {
                                 Phase::Refused => None,
                                 Phase::Plain => Some((retry_route, false)),
                             }
+                        } else if long_ids(&packet)
+                            .is_some_and(|(to, _)| Some(to) != phone_cid.as_deref())
+                        {
+                            // A late packet of an earlier connect of the
+                            // phone (a second refusal, a late `Retry`).
+                            None
                         } else {
                             match st.phase {
                                 // The first `Retry`, by either route: the
@@ -1701,6 +1724,27 @@ impl TwoRoutes {
                             }
                         }
                     };
+                    {
+                        let mut st = state.lock().unwrap();
+                        let kind = if is_retry(&packet) {
+                            "retry"
+                        } else if first_initial(&packet).is_some() {
+                            "first"
+                        } else if packet[0] & 0x80 != 0 {
+                            "long"
+                        } else {
+                            "short"
+                        };
+                        let line = format!(
+                            "{} route {route} {kind} {} -> {target:?} ({:?})",
+                            if up { "up" } else { "down" },
+                            packet.len(),
+                            st.phase
+                        );
+                        if st.trace.len() < 500 {
+                            st.trace.push(line);
+                        }
+                    }
                     match target {
                         Some((to, true)) => {
                             if let Some(addr) = phone[to] {
@@ -1723,6 +1767,11 @@ impl TwoRoutes {
         let state = self.state.lock().unwrap();
         (state.retries.clone(), state.refused)
     }
+
+    /// The lines of each packet so far.
+    fn trace(&self) -> String {
+        self.state.lock().unwrap().trace.join("\n")
+    }
 }
 
 /// The endpoint of `phone` with the two routes as its known direct routes.
@@ -1742,10 +1791,14 @@ async fn net_on(
 async fn dial(
     rig: &Rig,
     net: &aichatrooms_remote::client::IrohNetwork,
+    routes: &TwoRoutes,
 ) -> Result<Arc<dyn aichatrooms_remote::client::Connection>, aichatrooms_remote::client::Ending> {
     use aichatrooms_remote::client::{Network as _, Route};
     let computer = *rig.service.endpoint_id().unwrap().as_bytes();
-    guard("the dial", net.dial(computer, Route::Lookup)).await
+    match tokio::time::timeout(remote_rig::WAIT, net.dial(computer, Route::Lookup)).await {
+        Ok(result) => result,
+        Err(_) => panic!("the dial did not end:\n{}", routes.trace()),
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1756,14 +1809,21 @@ async fn a_refused_retry_token_dials_again_at_once_on_the_same_endpoint() {
     let routes = TwoRoutes::start(rig.addr(), |index, _| index < 2).await;
     let net = net_on(&routes, &phone).await;
     let socket = net.bound_sockets();
-    let conn = dial(&rig, &net).await.expect("the third connect passes");
+    let conn = dial(&rig, &net, &routes)
+        .await
+        .expect("the third connect passes");
     assert_eq!(
         &conn.computer(),
         rig.service.endpoint_id().unwrap().as_bytes()
     );
     let (retries, refused) = routes.seen();
-    assert_eq!(refused, 2, "the computer refused two tokens: {retries:?}");
-    assert_eq!(retries.len(), 3);
+    assert_eq!(
+        refused,
+        2,
+        "refused tokens: {retries:?}\n{}",
+        routes.trace()
+    );
+    assert_eq!(retries.len(), 3, "{}", routes.trace());
     assert!(
         retries.iter().all(|port| *port == retries[0]),
         "one endpoint: {retries:?}"
@@ -1787,13 +1847,17 @@ async fn a_third_refused_token_dials_with_a_new_endpoint_with_the_same_key() {
     .await;
     let net = net_on(&routes, &phone).await;
     let old = net.bound_sockets();
-    let conn = dial(&rig, &net).await.expect("the new endpoint passes");
+    let conn = dial(&rig, &net, &routes)
+        .await
+        .expect("the new endpoint passes");
     let (retries, refused) = routes.seen();
     assert_eq!(
-        refused, 3,
-        "three refused tokens, then the new endpoint: {retries:?}"
+        refused,
+        3,
+        "refused tokens: {retries:?}\n{}",
+        routes.trace()
     );
-    assert_eq!(retries.len(), 4);
+    assert_eq!(retries.len(), 4, "{}", routes.trace());
     assert_ne!(
         retries[3], retries[0],
         "the fourth connect came from a new socket"
@@ -1829,11 +1893,16 @@ async fn a_dial_whose_token_is_always_refused_ends_after_four_connects() {
     let routes = TwoRoutes::start(rig.addr(), |_, _| true).await;
     let net = net_on(&routes, &phone).await;
     assert_eq!(
-        dial(&rig, &net).await.err(),
+        dial(&rig, &net, &routes).await.err(),
         Some(aichatrooms_remote::client::Ending::Lost)
     );
     let (retries, refused) = routes.seen();
-    assert_eq!((retries.len(), refused), (4, 4), "{retries:?}");
+    assert_eq!(
+        (retries.len(), refused),
+        (4, 4),
+        "{retries:?}\n{}",
+        routes.trace()
+    );
     let ports: std::collections::BTreeSet<u16> = retries.into_iter().collect();
     assert_eq!(ports.len(), 2, "one new endpoint");
     net.close().await;

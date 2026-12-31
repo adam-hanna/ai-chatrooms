@@ -27,7 +27,7 @@ mod remote_rig;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -180,9 +180,18 @@ impl Gate {
 // The cut
 // ---------------------------------------------------------------------------
 
-/// A UDP relay of the test between one phone and the computer, on
-/// 127.0.0.1. While it is cut, it drops each packet in both directions: the
-/// connection is lost with no close, as on a network that goes away.
+/// A UDP relay of the test between one phone and the computer. While it is
+/// cut, it drops each packet in both directions: the connection is lost with
+/// no close, as on a network that goes away.
+///
+/// The cut must be the only route (issue #639). The computer gives the phone
+/// its own address (127.0.0.1 and its port) as a candidate of the NAT
+/// traversal of `iroh`, and `iroh` can open a second path to it on the same
+/// connection, also after the cut. The connection then moves to that path
+/// and never ends at its idle limit. So the phone side of the relay is on
+/// `[::1]`, and the phone of the cut binds only `[::1]` (`pair_at`): it
+/// cannot send to an IPv4 address, so the cut is its only route. The
+/// computer side stays on 127.0.0.1.
 struct Cut {
     addr: SocketAddr,
     open: Arc<AtomicBool>,
@@ -191,9 +200,16 @@ struct Cut {
 
 impl Cut {
     async fn start(computer: SocketAddr) -> Self {
-        let bind = || tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0));
-        let front = Arc::new(bind().await.unwrap());
-        let back = Arc::new(bind().await.unwrap());
+        let front = Arc::new(
+            tokio::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0))
+                .await
+                .unwrap(),
+        );
+        let back = Arc::new(
+            tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap(),
+        );
         let addr = front.local_addr().unwrap();
         let open = Arc::new(AtomicBool::new(true));
         let phone: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
@@ -426,8 +442,14 @@ impl Scene {
         let public = *SecretKey::from_bytes(key.secret_bytes())
             .public()
             .as_bytes();
+        let mut plan = EndpointPlan::loopback(computer);
+        if computer.is_ipv6() {
+            // The phone of a cut (issue #639): only `[::1]`, so that the cut
+            // is its only route to the computer.
+            plan.bind_addr = Some(SocketAddr::from((Ipv6Addr::LOCALHOST, 0)));
+        }
         let net = Arc::new(
-            IrohNetwork::bind(&key, EndpointPlan::loopback(computer), Arc::new(|| true))
+            IrohNetwork::bind(&key, plan, Arc::new(|| true))
                 .await
                 .unwrap(),
         );
