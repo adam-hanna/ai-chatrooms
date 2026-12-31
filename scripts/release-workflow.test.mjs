@@ -994,8 +994,9 @@ describe("the phone app in the release", () => {
 
   // #647: each Android release build fails when a library of Google Play
   // services or ML Kit is on the classpath, and runs the decode test of the
-  // scan plugin, right after the build and before the .apk goes anywhere.
+  // scan plugin, after the build and before the .apk goes anywhere.
   test("each Android release build checks its libraries and tests the decoder of the scan", () => {
+    const UPLOAD = "Upload the list of the Android libraries";
     const checks = (lines, next) => {
       const steps = stepsOf(lines);
       const names = steps.map(nameOf);
@@ -1004,8 +1005,11 @@ describe("the phone app in the release", () => {
       const libraries = at("Check the Android libraries");
       const decoder = at("Test the decoder of the camera scan");
       expect(build).toBeGreaterThan(-1);
-      expect(libraries).toBe(build + 1);
-      expect(decoder).toBe(build + 2);
+      expect(libraries).toBeGreaterThan(build);
+      // Between the build and the check, only the upload of the list of the
+      // Android libraries (#611), which runs also after a failure.
+      expect(names.slice(build + 1, libraries).filter((name) => name !== UPLOAD)).toEqual([]);
+      expect(decoder).toBe(libraries + 1);
       expect(at(next)).toBeGreaterThan(decoder);
       for (const step of [steps[libraries], steps[decoder]]) {
         expect(step).not.toMatch(/continue-on-error|if:/);

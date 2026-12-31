@@ -3,15 +3,20 @@
 // Google Play services and ML Kit that the barcode plugin brought, and the
 // test check fails on a report with a failure or a missing test.
 
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, expect, test } from "vitest";
 import {
+  DECODER,
   FORBIDDEN_GROUPS,
   librariesOf,
   librariesVerdict,
+  ruleProblems,
   TEST_CLASS,
   TESTS,
   testVerdict,
 } from "../mobile/scripts/scan-checks.mjs";
+import { coordinatesOf, readLibraries } from "./android-libraries.mjs";
 
 // The form of `gradle -q :app:dependencies --configuration
 // universalReleaseRuntimeClasspath`, cut to a few lines. The libraries of
@@ -161,6 +166,33 @@ describe("the decoder test check", () => {
     expect(testVerdict([report({ skipped: 1 })])).toEqual([`${TEST_CLASS}: skipped=1`]);
     expect(testVerdict([report({ names: TESTS.slice(1) })])).toEqual([
       `${TEST_CLASS}.${TESTS[0]} is not in the report`,
+    ]);
+  });
+});
+
+describe("the reviewed list of the Android libraries agrees with the rule (#611, #647)", () => {
+  const reviewed = readLibraries();
+  const coordinates = reviewed.libraries.map(coordinatesOf);
+
+  test("no reviewed library is of a forbidden group, and the decoder is in the list", () => {
+    expect(ruleProblems(coordinates)).toEqual([]);
+    // The rule finds a library of a forbidden group that a person adds to the list.
+    expect(
+      ruleProblems([...coordinates, "com.google.android.gms:play-services-base:18.1.0"]),
+    ).toEqual([
+      "com.google.android.gms:play-services-base:18.1.0 is a library of Google (com.google.android.gms): the .apk must not hold it (#647)",
+    ]);
+  });
+
+  test("the reviewed decoder is the version of the Gradle file of the scan plugin", () => {
+    const gradle = readFileSync(
+      join(import.meta.dirname, "..", "mobile", "plugins", "scan", "android", "build.gradle.kts"),
+      "utf8",
+    );
+    const declared = /implementation\("com\.google\.zxing:core:([^"]+)"\)/.exec(gradle)?.[1];
+    expect(declared).toBeDefined();
+    expect(coordinates.filter((each) => each.startsWith(`${DECODER}:`))).toEqual([
+      `${DECODER}:${declared}`,
     ]);
   });
 });

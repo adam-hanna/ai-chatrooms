@@ -12,6 +12,16 @@
 // transport of data to Google, or does not hold ZXing core. So the release
 // build stops when such a library comes back, also through another plugin.
 //
+// The release build also compares the same classpath with the reviewed list
+// scripts/notices/android-libraries.json (#611: the init script
+// mobile/scripts/android-libraries.init.gradle, and check-apk.sh). That list
+// is for the licence notices: it names each library and version, and a
+// person adds an entry after a review of its licence. This check is the rule
+// of the owner (31 December 2026): it names the forbidden groups, so a
+// library of such a group fails here also when a person adds it to the
+// list. scripts/scan-checks.test.mjs checks that the list agrees with this
+// rule.
+//
 // `decoder-test` runs the JVM unit test of the decoder of the scan plugin
 // (mobile/plugins/scan/android/src/test/) and fails unless its report shows
 // each test, with no failure and no skipped test. The Android Gradle plugin 9
@@ -88,6 +98,16 @@ export function librariesVerdict(text) {
       `the classpath has ${libraries.length} libraries: not the output of Gradle for universalReleaseRuntimeClasspath`,
     );
   }
+  problems.push(...ruleProblems(libraries));
+  return { libraries, problems };
+}
+
+/**
+ * The problems of a list of libraries (`group:name:version`) under the rule
+ * of the owner: no library of a forbidden group, and the decoder.
+ */
+export function ruleProblems(libraries) {
+  const problems = [];
   for (const library of libraries) {
     const group = library.split(":")[0];
     const forbidden = FORBIDDEN_GROUPS.find((one) => group === one || group.startsWith(`${one}.`));
@@ -98,7 +118,7 @@ export function librariesVerdict(text) {
   if (!libraries.some((library) => library.startsWith(`${DECODER}:`))) {
     problems.push(`${DECODER} is not on the classpath: the scan plugin has no decoder`);
   }
-  return { libraries, problems };
+  return problems;
 }
 
 /** The value of the attribute `name` in the tag text `tag`, or undefined. */
