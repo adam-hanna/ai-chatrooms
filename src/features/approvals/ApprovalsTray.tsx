@@ -24,7 +24,7 @@ import { Modal, usePageBusy } from "../roomSettings/Modal";
 import { boxText, type InputView, inputView, lastLine, lineCount, visibleText } from "./inputView";
 import "./approvals.css";
 import "./approvals.phone.css";
-import { ActionsOffNote, useActionsOff } from "../actionsOff/actionsOff";
+import { ActionsOffNote, describedBy as joinIds, useActionsOff } from "../actionsOff/actionsOff";
 
 export type ApprovalsTrayProps = {
   /** The open requests of each room. */
@@ -644,10 +644,11 @@ function ApprovalItem(props: ItemProps): JSX.Element {
     }
     // A held key repeats: it answers nothing. A key that was down when the
     // focus came by itself answers nothing until it is released.
-    if (!onItem || off || event.repeat || props.keysWait()) {
+    if (!onItem || busy || event.repeat || props.keysWait()) {
       return;
     }
-    if (event.key === "a" || event.key === "A") {
+    // Design 12: D only opens the reason form, so it works with no connection.
+    if ((event.key === "a" || event.key === "A") && !actionsOff.off) {
       event.preventDefault();
       props.onAnswer({ kind: "allow_once" });
     } else if (event.key === "d" || event.key === "D") {
@@ -742,12 +743,8 @@ function ApprovalItem(props: ItemProps): JSX.Element {
           >
             Allow once
           </button>
-          <button
-            type="button"
-            disabled={off}
-            aria-describedby={actionsOff.noteId}
-            onClick={props.onOpenReason}
-          >
+          {/* Design 12: it only opens the reason form, so it stays on; Deny in the form is off. */}
+          <button type="button" disabled={busy} onClick={props.onOpenReason}>
             Deny…
           </button>
         </div>
@@ -758,8 +755,7 @@ function ApprovalItem(props: ItemProps): JSX.Element {
           approval={approval}
           agent={agent}
           agentKnown={agentKnown}
-          busy={off}
-          offNote={actionsOff.noteId}
+          busy={busy}
           shown={row.phase !== "reason"}
           prefix={prefix}
           note={note}
@@ -835,9 +831,8 @@ function PhoneAlwaysAllow(props: {
   approval: ApprovalView;
   agent: string;
   agentKnown: boolean;
+  /** The answer of the row runs or ran. */
   busy: boolean;
-  /** The ID of the sentence "no connection" (issue #632), or `undefined`. */
-  offNote: string | undefined;
   /** `false` while the reason field of Deny is open. */
   shown: boolean;
   prefix: boolean;
@@ -852,6 +847,9 @@ function PhoneAlwaysAllow(props: {
   // The title takes the focus, so that the sheet opens at its top.
   const title = useRef<HTMLHeadingElement>(null);
   const id = useId();
+  // Design 12 (issue #632): Always allow… only opens the sheet, so it stays
+  // on; each choice in the sheet is off, with the sentence in the sheet.
+  const actionsOff = useActionsOff();
   if (!props.agentKnown) {
     return (
       <p className="hint">Always allow is off: the app does not know the name of this agent.</p>
@@ -869,7 +867,6 @@ function PhoneAlwaysAllow(props: {
             type="button"
             aria-haspopup="dialog"
             disabled={props.busy}
-            aria-describedby={props.offNote}
             onClick={() => setOpen(true)}
           >
             Always allow…
@@ -900,10 +897,11 @@ function PhoneAlwaysAllow(props: {
                   key={choice.id}
                   type="button"
                   className={choice.proposal ? "approval-proposal" : undefined}
-                  disabled={props.busy || atComputer}
+                  disabled={props.busy || atComputer || actionsOff.off}
                   aria-label={`${choiceName(choice, approval.choices.length)}${atComputer ? ONLY_AT_COMPUTER : ""}`}
-                  aria-describedby={atComputer ? `${id}-computer` : undefined}
+                  aria-describedby={joinIds(atComputer && `${id}-computer`, actionsOff.noteId)}
                   onClick={() => {
+                    if (actionsOff.off) return;
                     setOpen(false);
                     props.onAnswer({ kind: "always_allow", choice: choice.id });
                   }}
@@ -914,6 +912,7 @@ function PhoneAlwaysAllow(props: {
               );
             })}
           </fieldset>
+          <ActionsOffNote state={actionsOff} />
           {approval.choices.some((choice) => choice.kind !== "prefix") && (
             <p className="hint" id={`${id}-computer`}>
               {PHONE_EXACT_TEXT}

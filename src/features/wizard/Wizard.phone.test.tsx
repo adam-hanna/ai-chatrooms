@@ -12,6 +12,12 @@ import type { RepoInfo } from "../../bindings/RepoInfo";
 import { CoreError } from "../../core/errors";
 import { deferred, provider } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
+import {
+  ACTIONS_OFF_TEXT,
+  ActionsOffContext,
+  LinkDownContext,
+  NOT_CONNECTED_TEXT,
+} from "../actionsOff/actionsOff";
 import { DEFAULT_ROOM_SETTINGS } from "../roomSettings/limits";
 import { type PageGuard, PageGuardContext } from "../roomSettings/Modal";
 import { PAGE_WRITE_LATE_TEXT, PAGE_WRITE_LIMIT_MS } from "../roomSettings/pageWrite";
@@ -634,5 +640,133 @@ describe("a create of an earlier wizard that still waits (review of PR #608, P1-
     await settle(() => fireEvent.click(screen.getByRole("button", { name: "Start" })));
     expect(screen.queryByRole("dialog", { name: CREATE_ANOTHER_QUESTION })).toBeNull();
     expect(onCreate).toHaveBeenCalledTimes(1);
+  });
+});
+
+// Design 12 (issue #632; review of PR #635, P2-1, P3-3, P3-6): each control
+// of the wizard that starts a create is off with no connection.
+describe("the wizard with no connection", () => {
+  function renderLinked(props: Partial<WizardProps> = {}) {
+    const onCreate = vi.fn(props.onCreate ?? (() => Promise.resolve()));
+    const api = makeApi();
+    const folders = folderApi();
+    const tree = (off: boolean, down: boolean) => (
+      <ActionsOffContext.Provider value={off}>
+        <LinkDownContext.Provider value={down}>
+          <Wizard
+            providers={[READY]}
+            templates={[]}
+            api={api}
+            onCreate={onCreate}
+            onCancel={vi.fn()}
+            folderApi={folders}
+            createWaiting={props.createWaiting}
+          />
+        </LinkDownContext.Provider>
+      </ActionsOffContext.Provider>
+    );
+    const view = render(tree(false, false));
+    return {
+      onCreate,
+      link(off: boolean, down = off) {
+        view.rerender(tree(off, down));
+      },
+    };
+  }
+
+  async function fillToLastStep(fullAuto = false): Promise<void> {
+    fireEvent.change(field("Room name"), { target: { value: "Parser" } });
+    fireEvent.change(field("Repository path"), { target: { value: "/work/app" } });
+    await settle(() => fireEvent.blur(field("Repository path")));
+    await next();
+    await next();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Add agent" })));
+    const box = screen.getByRole("dialog", { name: "Add agent" });
+    fireEvent.change(within(box).getByLabelText("Name"), { target: { value: "dev" } });
+    fireEvent.change(within(box).getByLabelText("Prompt"), { target: { value: "Build it." } });
+    await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Add agent" })));
+    if (fullAuto) {
+      await settle(() =>
+        fireEvent.click(screen.getByRole("checkbox", { name: "Full auto for every agent" })),
+      );
+    }
+    await next();
+  }
+
+  function reasonOf(element: HTMLElement): string | null {
+    const ids = (element.getAttribute("aria-describedby") ?? "").split(" ").filter(Boolean);
+    const texts = ids.map((id) => document.getElementById(id)?.textContent ?? "");
+    return texts.find((text) => text === ACTIONS_OFF_TEXT) ?? null;
+  }
+
+  test("Start is off with its reason, and a submit sends nothing", async () => {
+    const { onCreate, link } = renderLinked();
+    await settle();
+    await fillToLastStep();
+    link(true);
+    const start = screen.getByRole("button", { name: "Start" });
+    expect(start).toHaveProperty("disabled", true);
+    expect(reasonOf(start)).toBe(ACTIONS_OFF_TEXT);
+    const form = start.closest("form");
+    if (form === null) throw new Error("no form");
+    await settle(() => fireEvent.submit(form));
+    expect(onCreate).not.toHaveBeenCalled();
+    link(false);
+    expect(screen.getByRole("button", { name: "Start" })).toHaveProperty("disabled", false);
+  });
+
+  test("the confirm of Full auto: Turn on Full auto is off with its reason while it shows", async () => {
+    const { onCreate, link } = renderLinked();
+    await settle();
+    await fillToLastStep(true);
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Start" })));
+    const confirm = screen.getByRole("dialog", { name: "Turn on Full auto for every agent?" });
+    link(true);
+    const turnOn = within(confirm).getByRole("button", { name: "Turn on Full auto" });
+    expect(turnOn).toHaveProperty("disabled", true);
+    expect(reasonOf(turnOn)).toBe(ACTIONS_OFF_TEXT);
+    await settle(() => fireEvent.click(turnOn));
+    expect(onCreate).not.toHaveBeenCalled();
+    // Cancel stays on.
+    expect(within(confirm).getByRole("button", { name: "Cancel" })).toHaveProperty(
+      "disabled",
+      false,
+    );
+    link(false);
+    await settle(() => fireEvent.click(turnOn));
+    expect(onCreate).toHaveBeenCalledTimes(1);
+  });
+
+  test("the question about another room: Start another room is off with its reason", async () => {
+    const { onCreate, link } = renderLinked({ createWaiting: true });
+    await settle();
+    await fillToLastStep();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Start" })));
+    const question = screen.getByRole("dialog", { name: CREATE_ANOTHER_QUESTION });
+    link(true);
+    const yes = within(question).getByRole("button", { name: "Start another room" });
+    expect(yes).toHaveProperty("disabled", true);
+    expect(reasonOf(yes)).toBe(ACTIONS_OFF_TEXT);
+    await settle(() => fireEvent.click(yes));
+    expect(onCreate).not.toHaveBeenCalled();
+    expect(within(question).getByRole("button", { name: "Do not start" })).toHaveProperty(
+      "disabled",
+      false,
+    );
+  });
+
+  test("in the short delay before the controls go off, a create with Full auto says 'not connected' and sends nothing (no proof prompt)", async () => {
+    const { onCreate, link } = renderLinked();
+    await settle();
+    await fillToLastStep(true);
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Start" })));
+    // The link broke less than ACTIONS_OFF_DELAY_MS ago: the controls are still on.
+    link(false, true);
+    const confirm = screen.getByRole("dialog", { name: "Turn on Full auto for every agent?" });
+    const turnOn = within(confirm).getByRole("button", { name: "Turn on Full auto" });
+    expect(turnOn).toHaveProperty("disabled", false);
+    await settle(() => fireEvent.click(turnOn));
+    expect(onCreate).not.toHaveBeenCalled();
+    expect(screen.getByText(NOT_CONNECTED_TEXT, { exact: false })).toBeTruthy();
   });
 });

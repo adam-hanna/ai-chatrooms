@@ -172,7 +172,12 @@ export function SaveTemplateDialog(props: SaveTemplateDialogProps): JSX.Element 
             type="button"
             ref={replaceButton}
             disabled={saving}
-            onClick={() => void save(true)}
+            // The focus stays on the answer when the link breaks.
+            aria-disabled={actionsOff.off || undefined}
+            aria-describedby={actionsOff.noteId}
+            onClick={() => {
+              if (!actionsOff.off) void save(true);
+            }}
           >
             {saving ? "Saving…" : "Replace"}
           </button>{" "}
@@ -185,6 +190,7 @@ export function SaveTemplateDialog(props: SaveTemplateDialogProps): JSX.Element 
           >
             Cancel
           </button>
+          <ActionsOffNote state={actionsOff} />
         </fieldset>
       )}
       {error !== null && (

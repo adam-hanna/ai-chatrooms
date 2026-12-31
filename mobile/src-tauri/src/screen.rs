@@ -27,6 +27,24 @@
 //! webview then has only the safe part of the screen, and the bars show the
 //! background of the window.
 //!
+//! One path only (review of PR #635, P2-3): on Android the native padding
+//! owns the insets. The page knows it before its first paint
+//! (`src/phone/insets.ts` sets `data-insets="native"` on the root element
+//! from the user agent), and the phone CSS then adds no
+//! `env(safe-area-inset-*)`. So a System WebView that fills `env()` gives no
+//! second space. iOS keeps the CSS path.
+//!
+//! At a cold start the window can have no insets yet. [`fit_system_bars_soon`]
+//! (from `setup`) then tries again a few times; each `Resumed`, `Focused` and
+//! `Resized` of the window also calls [`fit_system_bars`].
+//!
+//! Not handled: the keyboard on Android 15 and later. Edge to edge, Android
+//! does not resize the window for the keyboard, and this file has no
+//! listener of the insets (that needs a Java class, and the app has none).
+//! If the System WebView does not move the page for the keyboard itself, the
+//! composer is under the keyboard. The Android run of `mobile.yml` must show
+//! it (`docs/design-phone.md`, section 24).
+//!
 //! Not built here: no Android tools on the machine of issue 3.1. Issue 4.2
 //! does the first build, and a person checks the app switcher on a phone
 //! (section 21.4).
@@ -116,27 +134,67 @@ const CONTENT_ID: i32 = 0x0102_0002;
 /// The first SDK with `WindowInsets.getInsets(int)` (Android 11).
 const SDK_INSETS_BY_TYPE: i32 = 30;
 
+/// The first SDK with `WindowInsets.getDisplayCutout()` (Android 9).
+const SDK_CUTOUT: i32 = 28;
+
+/// The tries of [`fit_system_bars_soon`], and the time between two tries.
+const FIT_TRIES: u32 = 10;
+const FIT_GAP: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// Gives the parent of the webview a padding of the insets of the system
 /// bars and the display cutout (see the top of this file). The app calls it
 /// at each `Resumed`, `Focused(true)` and `Resized` of the window: a turn of
 /// the phone changes the insets. Before the window has insets (at the very
 /// start) it changes nothing, and a later event does it. It never waits.
 pub fn fit_system_bars(app: &AppHandle) {
+    fit(app, None);
+}
+
+/// [`fit_system_bars`] at the start: it tries again, at most [`FIT_TRIES`]
+/// times, while the window has no insets yet. It waits on its own thread,
+/// never on the thread of the webview.
+pub fn fit_system_bars_soon(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        for _ in 0..FIT_TRIES {
+            let (tell, answer) = std::sync::mpsc::channel::<bool>();
+            if fit(&app, Some(tell)) && matches!(answer.recv_timeout(ASK_LIMIT), Ok(true)) {
+                return;
+            }
+            std::thread::sleep(FIT_GAP);
+        }
+        tracing::warn!("phone: the window had no insets at the start");
+    });
+}
+
+/// Sets the padding on the thread of the webview. `tell` gets `true` when the
+/// padding is set, `false` when the window has no insets yet or a call
+/// failed. Returns `false` when the call was not sent to that thread.
+fn fit(app: &AppHandle, tell: Option<std::sync::mpsc::Sender<bool>>) -> bool {
     let Some(window) = app.get_webview_window("main") else {
-        return;
+        return false;
     };
     let result = window.with_webview(move |webview| {
         webview.jni_handle().exec(move |env, activity, _webview| {
-            if pad_content(env, activity).is_err() {
-                // A Java exception must not stay pending on this thread.
-                let _ = env.exception_clear();
-                tracing::warn!("phone: the padding of the system bars was not set");
+            let done = match pad_content(env, activity) {
+                Ok(done) => done,
+                Err(_) => {
+                    // A Java exception must not stay pending on this thread.
+                    let _ = env.exception_clear();
+                    tracing::warn!("phone: the padding of the system bars was not set");
+                    false
+                }
+            };
+            if let Some(tell) = tell {
+                let _ = tell.send(done);
             }
         });
     });
     if result.is_err() {
         tracing::warn!("phone: the padding of the system bars was not set");
+        return false;
     }
+    true
 }
 
 /// The left, top, right and bottom insets in pixels, or `None` before the
@@ -202,13 +260,37 @@ fn system_insets(
     ]) {
         *side = env.call_method(&insets, name, "()I", &[])?.i()?;
     }
+    // Android 9 and 10: the display cutout is not in the stable insets. Take
+    // the larger value of each side. No cutout gives `null`.
+    if sdk >= SDK_CUTOUT {
+        let cutout = env
+            .call_method(
+                &insets,
+                "getDisplayCutout",
+                "()Landroid/view/DisplayCutout;",
+                &[],
+            )?
+            .l()?;
+        if !cutout.is_null() {
+            for (side, name) in sides.iter_mut().zip([
+                "getSafeInsetLeft",
+                "getSafeInsetTop",
+                "getSafeInsetRight",
+                "getSafeInsetBottom",
+            ]) {
+                let safe = env.call_method(&cutout, name, "()I", &[])?.i()?;
+                *side = (*side).max(safe);
+            }
+        }
+    }
     Ok(Some(sides))
 }
 
-/// Sets the padding of `android.R.id.content` to the system insets.
-fn pad_content(env: &mut JNIEnv<'_>, activity: &JObject<'_>) -> jni::errors::Result<()> {
+/// Sets the padding of `android.R.id.content` to the system insets. `false`:
+/// the window has no insets or no content view yet.
+fn pad_content(env: &mut JNIEnv<'_>, activity: &JObject<'_>) -> jni::errors::Result<bool> {
     let Some([left, top, right, bottom]) = system_insets(env, activity)? else {
-        return Ok(());
+        return Ok(false);
     };
     let content = env
         .call_method(
@@ -219,7 +301,7 @@ fn pad_content(env: &mut JNIEnv<'_>, activity: &JObject<'_>) -> jni::errors::Res
         )?
         .l()?;
     if content.is_null() {
-        return Ok(());
+        return Ok(false);
     }
     env.call_method(
         &content,
@@ -232,5 +314,5 @@ fn pad_content(env: &mut JNIEnv<'_>, activity: &JObject<'_>) -> jni::errors::Res
             JValue::Int(bottom),
         ],
     )?;
-    Ok(())
+    Ok(true)
 }

@@ -41,7 +41,7 @@ import type { RepoInfo } from "../../bindings/RepoInfo";
 import type { RoomSettings } from "../../bindings/RoomSettings";
 import type { TemplateSummary } from "../../bindings/TemplateSummary";
 import { errorText, shortenHome, shortenHomePaths } from "../../core/coreText";
-import { type CoreError, toCoreError } from "../../core/errors";
+import { CoreError, toCoreError } from "../../core/errors";
 import { platform } from "../../core/platform";
 import { AgentDialog } from "../agentForm/AgentDialog";
 import { moderatorStartProvider, moderatorStartValues } from "../agentForm/moderatorStart";
@@ -99,7 +99,12 @@ import { FolderBrowser } from "./FolderBrowser";
 import { type FolderApi, folderApi } from "./folderApi";
 import "./wizard.css";
 import "./wizard.phone.css";
-import { ActionsOffNote, useActionsOff } from "../actionsOff/actionsOff";
+import {
+  type ActionsOff,
+  ActionsOffNote,
+  NOT_CONNECTED_TEXT,
+  useActionsOff,
+} from "../actionsOff/actionsOff";
 import { ChangedLine, CLOSE_LINE, usePresetChange } from "../settings/ChangedLine";
 
 /** The hint of the moderator step (design-m5 15.1). */
@@ -917,6 +922,13 @@ export function Wizard(props: WizardProps): JSX.Element {
   }
 
   async function create(spec: NewRoom, done: () => void, anyway = false): Promise<void> {
+    if (actionsOff.down) {
+      // The phone has no connection: say it before a create with Full auto
+      // asks for the proof of the user (review of PR #635, P3-3).
+      setSubmitError(new CoreError("unavailable", NOT_CONNECTED_TEXT));
+      done();
+      return;
+    }
     if (waiting && !anyway) {
       // An earlier create waits: ask first. Nothing is sent until "yes".
       done();
@@ -934,7 +946,7 @@ export function Wizard(props: WizardProps): JSX.Element {
 
   /** The "yes" of `CREATE_ANOTHER_QUESTION`: the create goes. */
   function createAnyway(spec: NewRoom): void {
-    if (busyRef.current) return;
+    if (busyRef.current || actionsOff.off) return;
     busyRef.current = true;
     setAskAnother(null);
     setBusy("start");
@@ -949,7 +961,7 @@ export function Wizard(props: WizardProps): JSX.Element {
   }
 
   function confirmCreate(spec: NewRoom): void {
-    if (busyRef.current) return;
+    if (busyRef.current || actionsOff.off) return;
     busyRef.current = true;
     setBusy("start");
     void create(spec, () => {
@@ -1468,6 +1480,7 @@ export function Wizard(props: WizardProps): JSX.Element {
           agentNames={confirmFullAuto.agents.map((agent) => agent.name)}
           busy={busy === "start" && write.holding}
           late={busy === "start" && write.late}
+          off={actionsOff}
           returnFocus={startButton}
           onConfirm={() => confirmCreate(confirmFullAuto)}
           onCancel={() => setConfirmFullAuto(null)}
@@ -1475,6 +1488,7 @@ export function Wizard(props: WizardProps): JSX.Element {
       )}
       {askAnother !== null && (
         <AnotherRoomQuestion
+          off={actionsOff}
           returnFocus={startButton}
           onYes={() => createAnyway(askAnother)}
           onNo={() => setAskAnother(null)}
@@ -1798,6 +1812,8 @@ function RepoState(props: { check: RepoCheck | null; repoPath: string }): JSX.El
  * sends nothing, so it has no write and no `busy`.
  */
 function AnotherRoomQuestion(props: {
+  /** Design 12 (issue #632): the phone has no connection. */
+  off: ActionsOff;
   returnFocus: RefObject<HTMLElement | null>;
   onYes: () => void;
   onNo: () => void;
@@ -1816,13 +1832,20 @@ function AnotherRoomQuestion(props: {
       <h2 id={`${id}-title`}>{CREATE_ANOTHER_QUESTION}</h2>
       <p id={`${id}-text`}>{CREATE_WAITING_TEXT}</p>
       <div className="room-actions-dialog-buttons">
-        <button type="button" className="primary" onClick={props.onYes}>
+        <button
+          type="button"
+          className="primary"
+          disabled={props.off.off}
+          aria-describedby={props.off.noteId}
+          onClick={props.onYes}
+        >
           Start another room
         </button>
         <button ref={no} type="button" onClick={props.onNo}>
           Do not start
         </button>
       </div>
+      <ActionsOffNote state={props.off} />
     </Modal>
   );
 }

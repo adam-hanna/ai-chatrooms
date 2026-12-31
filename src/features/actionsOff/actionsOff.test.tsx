@@ -8,14 +8,21 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import type { ApprovalAnswer } from "../../bindings/ApprovalAnswer";
 import type { CapabilityView } from "../../bindings/CapabilityView";
 import type { MessageDraft } from "../../bindings/MessageDraft";
-import { approval, HUMAN, member, message, ROOM_ID, summary } from "../../state/testing";
+import type { ProviderSettings } from "../../bindings/ProviderSettings";
+import type { RoomSummary } from "../../bindings/RoomSummary";
+import { approval, HUMAN, member, message, provider, ROOM_ID, summary } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { ApprovalsTray } from "../approvals/ApprovalsTray";
 import { Composer } from "../composer/Composer";
 import { ContextActionsPart } from "../members/ContextControls";
 import { Confirm } from "../members/MemberActions";
+import { MembersPanel } from "../members/MembersPanel";
+import { ROOM_PROPS } from "../members/testing";
+import { RoomControls } from "../room/RoomControls";
 import { RoomSettings } from "../roomSettings/RoomSettings";
-import { GateControls } from "../timeline/Controls";
+import { API_KEY_LABEL, ProvidersGroup } from "../settings/ProvidersGroup";
+import { SaveTemplateDialog } from "../templates/SaveTemplateDialog";
+import { CloseControls, GateControls } from "../timeline/Controls";
 import { ACTIONS_OFF_TEXT, ActionsOffContext } from "./actionsOff";
 
 failOnConsoleErrors();
@@ -123,7 +130,6 @@ function controls(): HTMLElement[] {
   return [
     screen.getByRole("button", { name: "Send" }),
     within(tray).getByRole("button", { name: "Allow once" }),
-    within(tray).getByRole("button", { name: "Deny…" }),
     screen.getByRole("button", { name: "Stop the turn of busy" }),
     screen.getByRole("button", { name: "Remove" }),
     screen.getByRole("button", { name: "Save" }),
@@ -193,9 +199,11 @@ describe("the phone with no connection", () => {
     for (const cancel of cancels) expect(isOff(cancel)).toBe(false);
     fireEvent.click(cancels[0] as HTMLElement);
     expect(spies.onCancel.mock.calls.length + spies.onClose.mock.calls.length).toBe(1);
-    // Redirect… opens its form (no change): only its submit is off.
+    // One rule (design 12): a button that only opens a form stays on; only
+    // the control in the form that sends the change is off.
     const redirect = screen.getByRole("button", { name: "Redirect message #7" });
     expect(isOff(redirect)).toBe(false);
+    expect(isOff(within(openTray()).getByRole("button", { name: "Deny…" }))).toBe(false);
   });
 
   test("the connection comes back: each control is on again, with no sentence", async () => {
@@ -257,11 +265,162 @@ describe("the desktop", () => {
       import: "default",
       eager: true,
     }) as Record<string, string>;
-    const providers = Object.entries(files)
-      .filter(
-        ([path, text]) => !path.includes(".test.") && text.includes("ActionsOffContext.Provider"),
-      )
-      .map(([path]) => path);
-    expect(providers).toEqual(["../../phone/shell/PhoneShell.tsx"]);
+    for (const name of ["ActionsOffContext.Provider", "LinkDownContext.Provider"]) {
+      const providers = Object.entries(files)
+        .filter(([path, text]) => !path.includes(".test.") && text.includes(name))
+        .map(([path]) => path);
+      expect(providers).toEqual(["../../phone/shell/PhoneShell.tsx"]);
+    }
+  });
+});
+
+// Review of PR #635, P2-1: the controls that the first round missed.
+describe("the phone with no connection: more controls", () => {
+  const off = (children: ReactNode) => (
+    <ActionsOffContext.Provider value={true}>{children}</ActionsOffContext.Provider>
+  );
+
+  function expectOff(control: HTMLElement): void {
+    expect(isOff(control), control.textContent ?? "").toBe(true);
+    expect(reasonOf(control), control.textContent ?? "").toBe(ACTIONS_OFF_TEXT);
+  }
+
+  test("the room controls: Pause, Resume, Reopen and Close the room", async () => {
+    const onAction = vi.fn(() => Promise.resolve());
+    const room = (state: RoomSummary["state"]) => (
+      <RoomControls
+        room={summary({ state })}
+        settingsOpen={false}
+        onAction={onAction}
+        onToggleSettings={vi.fn()}
+      />
+    );
+    const view = render(off(room("running")));
+    expectOff(screen.getByRole("button", { name: "Pause" }));
+    fireEvent.click(screen.getByRole("button", { name: "Pause" }));
+    // Close only opens the question: it stays on.
+    const close = screen.getByRole("button", { name: "Close" });
+    expect(isOff(close)).toBe(false);
+    await settle(() => fireEvent.click(close));
+    const answer = screen.getByRole("button", { name: "Close the room" });
+    expectOff(answer);
+    await settle(() => fireEvent.click(answer));
+    expect(isOff(screen.getByRole("button", { name: "Cancel" }))).toBe(false);
+    view.rerender(off(room("paused")));
+    expectOff(screen.getByRole("button", { name: "Resume" }));
+    fireEvent.click(screen.getByRole("button", { name: "Resume" }));
+    view.rerender(off(room("closed")));
+    expectOff(screen.getByRole("button", { name: "Reopen" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reopen" }));
+    await settle();
+    expect(onAction).not.toHaveBeenCalled();
+  });
+
+  test("a close proposal: Accept and Keep open", async () => {
+    const onAnswerClose = vi.fn(() => Promise.resolve());
+    render(off(<CloseControls onAnswerClose={onAnswerClose} />));
+    for (const name of ["Accept", "Keep open"]) {
+      const button = screen.getByRole("button", { name });
+      expectOff(button);
+      fireEvent.click(button);
+    }
+    await settle();
+    expect(onAnswerClose).not.toHaveBeenCalled();
+  });
+
+  test("Retry of an agent with an error", async () => {
+    const onRetry = vi.fn(() => Promise.resolve());
+    render(
+      off(
+        <MembersPanel
+          {...ROOM_PROPS}
+          members={[
+            HUMAN,
+            member("impl", { state: "error", error: { kind: "other", message: "m" } }),
+          ]}
+          providers={[provider("provider-a")]}
+          activity={{}}
+          onRetry={onRetry}
+        />,
+      ),
+    );
+    const retry = screen.getByRole("button", { name: "Retry impl" });
+    expectOff(retry);
+    await settle(() => fireEvent.click(retry));
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  test("Retry of an agent on a rate-limited hold", async () => {
+    const onRetry = vi.fn(() => Promise.resolve());
+    render(
+      off(
+        <MembersPanel
+          {...ROOM_PROPS}
+          members={[
+            HUMAN,
+            member("impl", { state: "held", hold: { reason: "rate_limited", until: null } }),
+          ]}
+          providers={[provider("provider-a")]}
+          activity={{}}
+          onRetry={onRetry}
+        />,
+      ),
+    );
+    const retry = screen.getByRole("button", { name: "Retry impl" });
+    expectOff(retry);
+    await settle(() => fireEvent.click(retry));
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  test("Replace of a template with the same name", async () => {
+    const onSave = vi.fn(() => Promise.resolve());
+    const dialog = (
+      <SaveTemplateDialog
+        initialName="Pair"
+        existingNames={["Pair"]}
+        onSave={onSave}
+        onClose={vi.fn()}
+      />
+    );
+    const view = render(
+      <ActionsOffContext.Provider value={false}>{dialog}</ActionsOffContext.Provider>,
+    );
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Save" })));
+    // The link breaks while the question shows.
+    view.rerender(off(dialog));
+    const replace = screen.getByRole("button", { name: "Replace" });
+    expectOff(replace);
+    await settle(() => fireEvent.click(replace));
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  test("Use my API key: the switch and its confirm", async () => {
+    const onSet = vi.fn(() => Promise.resolve());
+    const settings: ProviderSettings = { apiKeyFallback: {} };
+    const group = (
+      <ProvidersGroup
+        statuses={[provider("a", { displayName: "Alpha CLI" })]}
+        settings={settings}
+        change={{ running: null, results: {} }}
+        settingsReadFailed={false}
+        onCheckAgain={() => Promise.resolve()}
+        onChooseCli={() => Promise.resolve()}
+        onClearCli={() => Promise.resolve()}
+        onSetApiKeyFallback={onSet}
+        onDismissResult={vi.fn()}
+      />
+    );
+    const view = render(
+      <ActionsOffContext.Provider value={false}>{group}</ActionsOffContext.Provider>,
+    );
+    // The confirm opens while the link is up, then the link breaks.
+    await settle(() => fireEvent.click(screen.getByRole("checkbox", { name: API_KEY_LABEL })));
+    view.rerender(off(group));
+    expectOff(screen.getByRole("checkbox", { name: API_KEY_LABEL }));
+    const confirm = screen.getByRole("button", { name: "Use my API key" });
+    expectOff(confirm);
+    await settle(() => fireEvent.click(confirm));
+    expect(onSet).not.toHaveBeenCalled();
+    expect(isOff(screen.getByRole("button", { name: "Cancel" }))).toBe(false);
   });
 });

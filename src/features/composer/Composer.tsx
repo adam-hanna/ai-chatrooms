@@ -3,6 +3,7 @@ import {
   type JSX,
   type KeyboardEvent,
   type SyntheticEvent,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -21,6 +22,7 @@ import { ActionsOffNote, describedBy as joinIds, useActionsOff } from "../action
 import { textsOf } from "../markdown/pipeline";
 import { useDraftOutcome } from "../markdown/runner";
 import { Modal, usePageBusy } from "../roomSettings/Modal";
+import { HeldSendsContext, type SendOutcome, useHeldSend } from "./heldSends";
 import {
   ALL_MENTION,
   completeMention,
@@ -110,7 +112,7 @@ export const SENT_ANYWAY_KINDS: readonly string[] = ["sent_while_locked", "start
  * again": Send stays off until the answer, and Back works again.
  */
 export const PHONE_SEND_WAIT_TEXT =
-  "No answer yet. The phone sends the message again when the connection comes back, for up to 5 minutes, and the computer posts it at most once. Send stays off until the answer comes. Back works: the message still goes.";
+  "No answer yet. After a break of the connection, the phone sends the message again, and the computer posts it at most once. Send stays off until the computer answers. Back works: the send goes on, and if it fails, a notice names the room and the text comes back here.";
 
 export const SEND_TIMEOUT_TEXT =
   "The core did not answer in 30 seconds. The message can be in the room or not. Look at the timeline. To send the same text again, click Send again.";
@@ -176,8 +178,34 @@ export function Composer(props: {
    * `running`. The Urgent toggle needs it.
    */
   roomRunning: boolean;
+  /**
+   * The room, for the held sends of the phone (`heldSends.ts`, issue #632).
+   * The desktop gives no store, so there it changes nothing.
+   */
+  roomId?: string | undefined;
 }): JSX.Element {
   const { members, disabled, onSend } = props;
+  // The phone: a send of this room that outlives the page (`heldSends.ts`).
+  const heldStore = useContext(HeldSendsContext);
+  const roomId = props.roomId ?? null;
+  const store = roomId === null ? null : heldStore;
+  // The held send at the mount: its text shows again (a send that runs, or a failure).
+  const [heldAtMount] = useState(() =>
+    store === null || roomId === null ? null : store.get(roomId),
+  );
+  const held = useHeldSend(store, roomId);
+  // The number of the send that this composer started (`HeldSends.start`).
+  const mine = useRef<number | null>(null);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+  // A held send of a composer that went: this composer shows it.
+  const other = held !== null && held.id !== mine.current ? held : null;
+  const heldSending = other !== null && other.outcome === null;
   const id = useId();
   const ids = {
     text: `${id}-text`,
@@ -194,7 +222,7 @@ export function Composer(props: {
     option: (index: number) => `${id}-name-${index}`,
   };
 
-  const [text, setText] = useState("");
+  const [text, setText] = useState(heldAtMount?.text ?? "");
   const [kind, setKind] = useState<HumanKind>("message");
   const [urgentOn, setUrgentOn] = useState(false);
   const [caret, setCaret] = useState(0);
@@ -223,7 +251,7 @@ export function Composer(props: {
   // The number of the newest send. An answer of an older send changes nothing.
   const sendNumber = useRef(0);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const textNow = useRef("");
+  const textNow = useRef(heldAtMount?.text ?? "");
   // The body of the send that had no answer. Enter does not send it again.
   const [unanswered, setUnanswered] = useState<string | null>(null);
   const composing = useRef(false);
@@ -288,7 +316,12 @@ export function Composer(props: {
   const noRecipient = view.recipients.length === 0;
   const toModerator = noRecipient && !stored && moderator !== null;
   const ready =
-    !disabled && !actionsOff.off && !sending && !empty && (stored || !noRecipient || toModerator);
+    !disabled &&
+    !actionsOff.off &&
+    !sending &&
+    !heldSending &&
+    !empty &&
+    (stored || !noRecipient || toModerator);
   // Without `holding`, `view` is `mentions`: a send uses the names that show.
   const canSend = ready && !checking;
 
@@ -325,6 +358,39 @@ export function Composer(props: {
   useEffect(() => {
     textNow.current = text;
   }, [text]);
+
+  // The phone: a composer of the room shows; the held send of the room comes here.
+  useEffect(() => {
+    if (store === null || roomId === null) return;
+    return store.attach(roomId);
+  }, [store, roomId]);
+
+  /** Clears the text after a send, when it is still the text of the send. */
+  function clearText(body: string): void {
+    if (textNow.current !== body) return;
+    textNow.current = "";
+    setText("");
+    setCaret(0);
+    setKind("message");
+    setUrgentOn(false);
+    setClosedAt(null);
+  }
+
+  // The outcome of a held send of a composer that went (Back, then the room
+  // again): shown as this composer shows its own outcome, then taken.
+  useEffect(() => {
+    if (store === null || other === null || other.outcome === null) return;
+    const outcome = other.outcome;
+    if (outcome.kind === "sent") {
+      clearText(other.text);
+    } else if (outcome.kind === "failed") {
+      setError(outcome.error);
+    } else {
+      clearText(other.text);
+      setSentAnyway(outcome.error);
+    }
+    store.take(other.roomId, other.id);
+  });
 
   // No timer outlives the composer.
   useEffect(
@@ -417,6 +483,12 @@ export function Composer(props: {
       urgent,
     };
     let late = false;
+    // The phone: the send is held above the page, so that it outlives Back.
+    const heldId = store === null || roomId === null ? null : store.start(roomId, draft.body);
+    mine.current = heldId;
+    const settle = (outcome: SendOutcome): void => {
+      if (heldId !== null) store?.finish(heldId, outcome, mounted.current);
+    };
     timer.current = setTimeout(() => {
       if (current() && phone) {
         // The phone: the client still holds the change (issue #632). Send
@@ -433,19 +505,13 @@ export function Composer(props: {
       }
     }, SEND_TIME_LIMIT_MS);
     const clearSent = (): void => {
-      if (current() && textNow.current === draft.body) {
-        // After the time limit, the human can have changed the text. Then
-        // the text stays.
-        textNow.current = "";
-        setText("");
-        setCaret(0);
-        setKind("message");
-        setUrgentOn(false);
-        setClosedAt(null);
-      }
+      // After the time limit, the human can have changed the text. Then the
+      // text stays.
+      if (current()) clearText(draft.body);
     };
     try {
       await onSend(draft);
+      settle({ kind: "sent" });
       clearSent();
       if (current()) {
         setTimedOut(false);
@@ -453,7 +519,9 @@ export function Composer(props: {
       }
     } catch (reason) {
       const coreError = toCoreError(reason);
-      if (SENT_ANYWAY_KINDS.includes(coreError.kind)) {
+      const maybe = SENT_ANYWAY_KINDS.includes(coreError.kind);
+      settle({ kind: maybe ? "maybe" : "failed", error: errorText(coreError) });
+      if (maybe) {
         // The message can be in the room: no text to send again.
         clearSent();
         if (current()) {
@@ -592,10 +660,14 @@ export function Composer(props: {
       // During a short parse, Send keeps its look, and a send waits
       // for the outcome of the newest text (issue #441).
       disabled={holding ? !ready : !canSend}
-      aria-busy={sending}
+      aria-busy={sending || heldSending}
       aria-describedby={joinIds(ids.to, actionsOff.noteId)}
     >
-      {sending ? "Sending…" : unanswered !== null && unanswered === text ? "Send again" : "Send"}
+      {sending || heldSending
+        ? "Sending…"
+        : unanswered !== null && unanswered === text
+          ? "Send again"
+          : "Send"}
     </button>
   );
 
@@ -685,7 +757,7 @@ export function Composer(props: {
             {SEND_TIMEOUT_TEXT}
           </p>
         )}
-        {waitingLong && (
+        {(waitingLong || heldSending) && (
           <p className="composer-sent-anyway" role="status">
             {PHONE_SEND_WAIT_TEXT}
           </p>

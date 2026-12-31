@@ -9,7 +9,9 @@
 // (`OUTSIDE_INERT`). While a sheet is open, the text of each new notice of
 // the shell and of the app goes into it. With no sheet, the notice itself
 // is in the tree and is read, so the region stays empty (no second reading).
-// Under the cover (the app in the background) nothing is read.
+// A notice whose text changes in place (the same element) is read again.
+// Under the cover (the app in the background, or the lock) nothing is read,
+// and the region goes empty, so that no old text stays in the tree.
 
 import { type JSX, type RefObject, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -51,24 +53,40 @@ export function SheetAnnouncer(props: {
     if (element === null) return;
     const observer = new MutationObserver((records) => {
       if (cover.current || !sheetOpen()) return;
-      const texts: string[] = [];
+      // Each notice once, in the order of the records.
+      const notices = new Set<Element>();
       for (const record of records) {
+        // A change inside a notice: its text changed in place.
+        const target =
+          record.target instanceof Element ? record.target : record.target.parentElement;
+        const changed = target?.closest(NOTICE);
+        if (changed !== null && changed !== undefined && element.contains(changed)) {
+          notices.add(changed);
+        }
         for (const node of record.addedNodes) {
           if (!(node instanceof Element)) continue;
           const found = node.matches(NOTICE) ? [node] : [...node.querySelectorAll(NOTICE)];
-          for (const notice of found) {
-            const text = noticeText(notice);
-            if (text.length > 0) texts.push(text);
-          }
+          for (const notice of found) notices.add(notice);
         }
+      }
+      const texts: string[] = [];
+      for (const notice of notices) {
+        if (!notice.isConnected) continue;
+        const text = noticeText(notice);
+        if (text.length > 0) texts.push(text);
       }
       if (texts.length === 0) return;
       next.current += 1;
       setSaid({ id: next.current, text: texts.join(" ") });
     });
-    observer.observe(element, { childList: true, subtree: true });
+    observer.observe(element, { childList: true, subtree: true, characterData: true });
     return () => observer.disconnect();
   }, [root]);
+
+  // The cover (also the lock): the region goes empty at once.
+  useEffect(() => {
+    if (props.cover) setSaid(null);
+  }, [props.cover]);
 
   // The region goes empty when the sheet closes, so that an old text is not
   // read again by a screen reader that moves through the page.
@@ -89,7 +107,7 @@ export function SheetAnnouncer(props: {
       aria-live="polite"
       {...{ [OUTSIDE_INERT]: "" }}
     >
-      {said !== null && <p key={said.id}>{said.text}</p>}
+      {said !== null && !props.cover && <p key={said.id}>{said.text}</p>}
     </div>,
     document.body,
   );

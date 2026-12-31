@@ -8,7 +8,7 @@ import { afterEach, describe, expect, test } from "vitest";
 import { Modal, OUTSIDE_INERT } from "../../features/roomSettings/Modal";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import { noticeText } from "./announcer";
-import { type FakePhone, fakePhoneApi } from "./fakeApi.testing";
+import { type FakePhone, fakePhoneApi, lockedView } from "./fakeApi.testing";
 import { PhoneShell } from "./PhoneShell";
 import { PHONE_EVENTS } from "./types";
 
@@ -21,14 +21,14 @@ afterEach(() => {
 /** An app with a sheet, and a notice of its own (as the late notices of App.tsx). */
 function SheetApp(): JSX.Element {
   const [open, setOpen] = useState(false);
-  const [notice, setNotice] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const title = useRef<HTMLHeadingElement>(null);
   const opener = useRef<HTMLButtonElement>(null);
   return (
     <main aria-label="The app">
-      {notice && (
+      {notice !== null && (
         <div className="notice notice-error" role="alert">
-          <span>The settings were not saved.</span> <button type="button">OK</button>
+          <span>{notice}</span> <button type="button">OK</button>
         </div>
       )}
       <button type="button" ref={opener} onClick={() => setOpen(true)}>
@@ -46,8 +46,12 @@ function SheetApp(): JSX.Element {
             A sheet
           </h2>
           {/* A test hook: the app notice, sent from inside the sheet. */}
-          <button type="button" onClick={() => setNotice(true)}>
+          <button type="button" onClick={() => setNotice("The settings were not saved.")}>
             Make an app notice
+          </button>
+          {/* The same element gets a new text (as a notice with the same key). */}
+          <button type="button" onClick={() => setNotice("The settings were not saved again.")}>
+            Change the app notice
           </button>
           <button type="button" onClick={() => setOpen(false)}>
             Close the sheet
@@ -113,6 +117,42 @@ describe("the live region", () => {
     await show(phone);
     await settle(() => phone.emit(PHONE_EVENTS.notice, REMOVED));
     expect(document.querySelector(".phone-shell-notices .notice")?.closest("[inert]")).toBeNull();
+    expect(region().textContent).toBe("");
+  });
+
+  test("a notice whose text changes in place is read again, with the new text", async () => {
+    const phone = fakePhoneApi();
+    await show(phone);
+    await click("Open the sheet");
+    await click("Make an app notice");
+    const first = region().querySelector("p");
+    await click("Change the app notice");
+    expect(region().textContent).toBe("The settings were not saved again.");
+    // A new element, so that a screen reader reads it as new.
+    expect(region().querySelector("p")).not.toBe(first);
+  });
+
+  test("the cover (also the lock) empties the region at once", async () => {
+    const phone = fakePhoneApi();
+    await show(phone);
+    await click("Open the sheet");
+    await click("Make an app notice");
+    expect(region().textContent).toBe("The settings were not saved.");
+    await settle(() => phone.emit(PHONE_EVENTS.cover, { cover: true }));
+    expect(region().textContent).toBe("");
+    // The cover goes: the old text does not come back.
+    await settle(() => phone.emit(PHONE_EVENTS.cover, { cover: false }));
+    expect(region().textContent).toBe("");
+  });
+
+  test("the lock empties the region at once", async () => {
+    const phone = fakePhoneApi();
+    await show(phone);
+    await click("Open the sheet");
+    await click("Make an app notice");
+    expect(region().textContent).toBe("The settings were not saved.");
+    phone.setView(lockedView());
+    await settle(() => phone.emit(PHONE_EVENTS.locked));
     expect(region().textContent).toBe("");
   });
 

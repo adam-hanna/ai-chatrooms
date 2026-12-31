@@ -12,6 +12,14 @@
 
 import { createContext, type JSX, useContext, useId } from "react";
 
+/**
+ * The text of the client with no session (`CallError::NotConnected` in
+ * `src-tauri/remote/src/client.rs`). A control that asks the user for a
+ * proof before the client can refuse (a create with Full auto) checks
+ * `down` first and shows this text (review of PR #635, P3-3).
+ */
+export const NOT_CONNECTED_TEXT = "The phone is not connected to the computer.";
+
 /** The sentence near each control that is off. */
 export const ACTIONS_OFF_TEXT = "Off while the phone has no connection to the computer.";
 
@@ -21,18 +29,27 @@ export const ACTIONS_OFF_TEXT = "Off while the phone has no connection to the co
  */
 export const ActionsOffContext = createContext<boolean>(false);
 
+/**
+ * `true` while the link of the phone is not connected, also in the short
+ * delay before `ActionsOffContext` turns on. `false` on the desktop.
+ */
+export const LinkDownContext = createContext<boolean>(false);
+
 export type ActionsOff = {
   /** The control is off. */
   off: boolean;
   /** The ID of the sentence for `aria-describedby`, or `undefined` while on. */
   noteId: string | undefined;
+  /** The link is not connected now (`LinkDownContext`). */
+  down: boolean;
 };
 
 /** The state for the controls of one component. */
 export function useActionsOff(): ActionsOff {
   const off = useContext(ActionsOffContext);
+  const down = useContext(LinkDownContext);
   const id = useId();
-  return { off, noteId: off ? `${id}-actions-off` : undefined };
+  return { off, noteId: off ? `${id}-actions-off` : undefined, down: down || off };
 }
 
 /** The visible sentence, or nothing while the actions are on. */

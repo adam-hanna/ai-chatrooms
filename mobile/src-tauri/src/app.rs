@@ -353,6 +353,9 @@ pub fn run() {
         .manage(Slot(slot))
         .invoke_handler(include!("command_list.rs"))
         .setup(move |app| {
+            // Android: the padding of the system bars at a cold start (screen.rs).
+            #[cfg(target_os = "android")]
+            crate::screen::fit_system_bars_soon(app.handle());
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 match start(handle, log).await {

@@ -202,6 +202,7 @@ describe("a send with no answer after the time limit", () => {
     type("@impl go");
     await settle(() => fireEvent.click(sendButton()));
     expect(holds.length).toBe(1);
+    expect(textBox().readOnly).toBe(true);
     await settle(() => vi.advanceTimersByTime(SEND_TIME_LIMIT_MS));
     // No "Send again", no time-out alert: the send still goes.
     expect(sendButton().textContent).toBe("Sending…");
@@ -210,6 +211,8 @@ describe("a send with no answer after the time limit", () => {
     expect(screen.getByText(PHONE_SEND_WAIT_TEXT).getAttribute("role")).toBe("status");
     // Back works again: the page holds nothing.
     expect(holds).toEqual([]);
+    // The text stays editable in the long wait (before it, it is read-only).
+    expect(textBox().readOnly).toBe(false);
     // A second tap sends nothing.
     await settle(() => fireEvent.click(sendButton()));
     expect(onSend).toHaveBeenCalledOnce();
@@ -218,6 +221,20 @@ describe("a send with no answer after the time limit", () => {
     expect(textBox().value).toBe("");
     expect(sendButton().textContent).toBe("Send");
     expect(screen.queryByText(PHONE_SEND_WAIT_TEXT)).toBeNull();
+  });
+
+  test("a text that the user changed in the long wait stays after the answer", async () => {
+    vi.useFakeTimers();
+    const answer = deferred<void>();
+    renderHeld(() => answer.promise);
+    type("@impl go");
+    await settle(() => fireEvent.click(sendButton()));
+    await settle(() => vi.advanceTimersByTime(SEND_TIME_LIMIT_MS));
+    type("@impl the next message");
+    expect(textBox().value).toBe("@impl the next message");
+    await settle(() => answer.resolve());
+    expect(textBox().value).toBe("@impl the next message");
+    expect(sendButton().textContent).toBe("Send");
   });
 
   test("an answer of the client after 5 minutes ('not known') ends the wait and keeps the text", async () => {
