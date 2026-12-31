@@ -182,3 +182,20 @@
     display: none;
   }
 }
+
+/*
+ * A low, narrow screen (upright with the keyboard open, or an upright split
+ * screen; room.phone.css): the line of the room has no place for the count
+ * of the requests, so this bar shows it again. The slot of the room is the
+ * size container of the height of the view, because the bar takes a part of
+ * the screen.
+ */
+@media (max-height: 520px) and (max-width: 480px) {
+  [data-form="phone"] .phone-app-room > .phone-approvals-bar {
+    display: block;
+  }
+
+  [data-form="phone"] .phone-app-room > .phone-slot.phone-slot-room {
+    container-type: size;
+  }
+}

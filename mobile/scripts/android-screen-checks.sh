@@ -12,13 +12,27 @@
 # <out>/checks.txt. The script runs each step also after a failed one, and
 # exits 1 at the end when a check failed.
 #
-# The checks: the page leaves the insets to the native side
-# (data-insets="native", a body padding of 0); the text field of the
-# composer is above the keyboard (upright); the room shows again after Home and a new
-# start; the log has the padding line of mobile/plugins/insets, also with
-# the keyboard, and no failure line. The
-# turns of the phone, the 3-button bar, the dark mode and the display cutout
-# give screenshots and values only: a person looks at them.
+# The checks (the verdicts are in screen-verdict.mjs, with a test on
+# recorded values):
+# - the page leaves the insets to the native side (data-insets="native", a
+#   body padding of 0);
+# - at each step the WebView is under no visible status bar or navigation
+#   bar (the frames of `dumpsys window windows` against the bounds of the
+#   WebView in the screen tree): at the start, after Home, in both turns,
+#   with the 3-button bar upright and on its side, in the dark mode (also a
+#   cold start) and under the cutout;
+# - upright with the keyboard: the viewport got lower, the text field is in
+#   it and nothing covers it, Send is in it, the count of the requests still
+#   shows; after the focus leaves the field, the rows of the room are back;
+# - the room shows again after Home, and the list of rooms after a new start;
+# - the log has the padding line of mobile/plugins/insets, also with the
+#   keyboard, and no failure line.
+# The keyboard on its side gives values only.
+#
+# Android can stop the app on an emulator with Google Play services (run
+# 52899874145). The job uses the image with no Google Play services, and
+# each step that needs the room opens it again when it is not on the screen,
+# with a line in checks.txt.
 set -uo pipefail
 
 out=${1:?usage: android-screen-checks.sh <out> <package> <room> <message>}
@@ -81,20 +95,7 @@ page() {
 }
 
 # The values of the page that the checks read, as one JSON object.
-values_js='(() => {
-  const body = getComputedStyle(document.body);
-  const box = document.querySelector("textarea");
-  const rect = box === null ? null : box.getBoundingClientRect();
-  return {
-    insets: document.documentElement.dataset.insets ?? null,
-    padding: [body.paddingTop, body.paddingRight, body.paddingBottom, body.paddingLeft].join(" "),
-    innerHeight: window.innerHeight,
-    innerWidth: window.innerWidth,
-    visualHeight: window.visualViewport === null ? null : window.visualViewport.height,
-    ratio: window.devicePixelRatio,
-    composerBottom: rect === null ? null : rect.bottom,
-  };
-})()'
+values_js=$(cat "$here/screen-values.js")
 
 # Writes the values of the page to "$out/page-$1.json" and prints them.
 values() {
@@ -127,37 +128,50 @@ open_room() {
   wait_for_text "$name" "$message" 60 && sleep 3
 }
 
-# One field of a JSON object of the page values, or the empty text.
-field_of() {
-  node -e 'try { const v = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); const x = v === null ? null : v[process.argv[2]]; if (x !== null && x !== undefined) console.log(x); } catch {}' "$out/page-$1.json" "$2"
+# Writes the lines of one verdict of screen-verdict.mjs to checks.txt. With
+# the mark INFO a failure is only a value.
+verdict() {
+  local mark=$1 line
+  shift
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    if [ "$mark" = INFO ] && [ "${line%% *}" = FAIL ]; then
+      line="INFO ${line#FAIL }"
+    fi
+    note "${line%% *}" "${line#* }"
+  done < <(node "$here/screen-verdict.mjs" "$@")
+}
+
+# The WebView is under no system bar now. $1 names the step.
+bars() {
+  adb shell dumpsys window windows > "$out/dumpsys-window-$1.txt" 2>&1 || true
+  if dump "bars-$1"; then
+    verdict PASS bars "$out/dumpsys-window-$1.txt" "$out/bars-$1.xml" "$1"
+  else
+    note FAIL "bars $1: no screen tree"
+  fi
+}
+
+# The room is on the screen (upright), or it opens again. $1 names the step.
+ensure_room() {
+  if dump "$1-check" && grep -qF -- "$message" "$out/$1-check.xml"; then
+    return 0
+  fi
+  note INFO "$1: the room was not on the screen (Android can stop the app on an emulator); it opens again"
+  open_room "$1-again" || note FAIL "$1: the room did not open again"
 }
 
 # The keyboard: tap the text field of the composer, type, take a screenshot
-# and read the page. The field is above the keyboard when the viewport of
-# the page got smaller by at least 100 CSS pixels and the bottom of the field
-# is in it (2 px for the border: the WebView scrolls the field just into
-# view). $1 names the step; $2 is the mark of the check (PASS for a check,
-# INFO for values only). Then the field loses the focus, so the keyboard
-# goes away.
-# A missing result of the keyboard step: a failure for a check, else a value.
-miss() {
-  if [ "$mark" = PASS ]; then note FAIL "$1"; else note INFO "$1"; fi
-}
-
+# and read the page; then the field loses the focus, and the rows of the room
+# must come back. $1 names the step; $2 is PASS for a check, INFO for values
+# only.
 keyboard() {
-  local name=$1 mark=$2 bounds before after bottom
-  bounds=""
+  local name=$1 mark=$2 bounds=""
   if dump "keyboard-$name-before"; then
     bounds=$(bounds_of "keyboard-$name-before" android.widget.EditText)
   fi
-  if [ -z "$bounds" ] && open_room "keyboard-$name-again"; then
-    # Android can stop the app on an emulator (run 52899874145: the process
-    # of Google Play services ended and took the app with it).
-    note INFO "keyboard $name: the room was not on the screen; it shows again"
-    bounds=$(bounds_of "keyboard-$name-again" android.widget.EditText)
-  fi
   if [ -z "$bounds" ]; then
-    miss "keyboard $name: no text field of the composer in the screen tree"
+    note "$([ "$mark" = PASS ] && echo FAIL || echo INFO)" "keyboard $name: no text field of the composer in the screen tree"
     return
   fi
   values "before-keyboard-$name" > /dev/null
@@ -169,19 +183,10 @@ keyboard() {
   adb shell dumpsys input_method > "$out/dumpsys-input-method-$name.txt" 2>&1 || true
   shot "keyboard-$name" 1
   values "keyboard-$name"
-  if ! grep -q 'mInputShown=true' "$out/dumpsys-input-method-$name.txt"; then
-    miss "keyboard $name: the keyboard did not show; see android-keyboard-$name.png"
-    return
-  fi
-  before=$(field_of "before-keyboard-$name" innerHeight)
-  after=$(field_of "keyboard-$name" innerHeight)
-  bottom=$(field_of "keyboard-$name" composerBottom)
-  if [ -z "$before" ] || [ -z "$after" ] || [ -z "$bottom" ]; then
-    miss "keyboard $name: no value of the page; see android-keyboard-$name.png"
-  elif node -e 'const [b, a, f] = process.argv.slice(1).map(Number); process.exit(a <= b - 100 && f <= a + 2 ? 0 : 1)' "$before" "$after" "$bottom"; then
-    note "$mark" "keyboard $name: the text field (bottom $bottom) is above the keyboard (viewport $before -> $after CSS px)"
+  if grep -q 'mInputShown=true' "$out/dumpsys-input-method-$name.txt"; then
+    verdict "$mark" keyboard "$out/page-before-keyboard-$name.json" "$out/page-keyboard-$name.json" "$name"
   else
-    miss "keyboard $name: the text field (bottom $bottom) is not above the keyboard (viewport $before -> $after CSS px)"
+    note "$([ "$mark" = PASS ] && echo FAIL || echo INFO)" "keyboard $name: the keyboard did not show; see android-keyboard-$name.png"
   fi
   page 'document.activeElement instanceof HTMLElement && document.activeElement.blur(), true' > /dev/null || true
   sleep 2
@@ -189,10 +194,11 @@ keyboard() {
     adb shell input keyevent KEYCODE_BACK
     sleep 2
   fi
+  values "refocus-$name" > /dev/null
+  verdict "$mark" refocus "$out/page-before-keyboard-$name.json" "$out/page-refocus-$name.json" "$name"
 }
 
 # 1. The start: the window and its insets, and the values of the page.
-adb shell dumpsys window windows > "$out/dumpsys-window-start.txt" 2>&1 || true
 values start
 if [ -s "$out/page-start.json" ] && [ "$(cat "$out/page-start.json")" != null ]; then
   if grep -q '"insets":"native"' "$out/page-start.json"; then
@@ -206,8 +212,9 @@ if [ -s "$out/page-start.json" ] && [ "$(cat "$out/page-start.json")" != null ];
     note FAIL "the body has a padding: $(cat "$out/page-start.json")"
   fi
 else
-  note INFO "no value of the page (no debugging port): $(cat "$out/page-eval-error.txt" 2> /dev/null)"
+  note FAIL "no value of the page (no debugging port): $(cat "$out/page-eval-error.txt" 2> /dev/null)"
 fi
+bars start
 
 # 2. Home, then the app again: the room shows again.
 adb shell input keyevent KEYCODE_HOME
@@ -220,19 +227,22 @@ else
 fi
 shot resumed
 values resumed
+bars resumed
 
 # 3. A turn of the phone both ways.
+ensure_room rotation
 adb shell settings put system accelerometer_rotation 0
 for turn in 1 3; do
   adb shell settings put system user_rotation "$turn"
   shot "rotation-$turn" 4
-  adb shell dumpsys window windows > "$out/dumpsys-window-rotation-$turn.txt" 2>&1 || true
   values "rotation-$turn"
+  bars "rotation-$turn"
 done
 adb shell settings put system user_rotation 0
 sleep 3
 
 # 4. The keyboard, upright and turned.
+ensure_room keyboard
 keyboard upright PASS
 adb shell settings put system user_rotation 1
 sleep 4
@@ -240,27 +250,39 @@ keyboard rotation-1 INFO
 adb shell settings put system user_rotation 0
 sleep 3
 
-# 5. The 3-button navigation bar, on its side.
+# 5. The 3-button navigation bar, upright and on its side. Android makes the
+# activity again, so the app shows the list of rooms (issue #645).
 adb shell cmd overlay list > "$out/overlays.txt" 2>&1 || true
 three=com.android.internal.systemui.navbar.threebutton
 if grep -qF "$three" "$out/overlays.txt"; then
   adb shell cmd overlay enable-exclusive --category "$three" > /dev/null 2>&1 ||
     adb shell cmd overlay enable "$three" > /dev/null 2>&1 || true
-  sleep 3
+  wait_for_text threebutton-list "$room" 60 || true
   shot threebutton
+  bars threebutton
   adb shell settings put system user_rotation 1
   shot threebutton-rotation-1 4
   values threebutton-rotation-1
+  bars threebutton-rotation-1
   adb shell settings put system user_rotation 0
   sleep 3
-  note INFO "3-button bar: see android-threebutton*.png"
 else
   note INFO "no 3-button overlay on this image"
 fi
 
-# 6. The dark mode.
+# 6. The dark mode: a change while the app runs, then a cold start.
 adb shell cmd uimode night yes > /dev/null 2>&1 || true
 shot dark 4
+bars dark
+adb shell am force-stop "$package"
+adb shell am start -n "$package/.MainActivity" > /dev/null
+if wait_for_text dark-cold "$room" 120; then
+  note PASS "the list of rooms shows at a cold start in the dark mode"
+else
+  note FAIL "the list of rooms did not show at a cold start in the dark mode"
+fi
+shot dark-cold
+bars dark-cold
 adb shell cmd uimode night no > /dev/null 2>&1 || true
 sleep 3
 
@@ -277,8 +299,8 @@ if grep -qF "$tall" "$out/overlays.txt"; then
     note FAIL "the list of rooms did not show with the cutout"
   fi
   shot cutout
-  adb shell dumpsys window windows > "$out/dumpsys-window-cutout.txt" 2>&1 || true
   values cutout
+  bars cutout
   adb shell cmd overlay disable "$tall" > /dev/null 2>&1 || true
 else
   note INFO "no cutout overlay on this image"

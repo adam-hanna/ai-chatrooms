@@ -168,7 +168,12 @@ jobs:
         with:
           api-level: ${{ matrix.api }}
           arch: x86_64
-          target: google_apis
+          # No Google Play services: on API 34 Android stopped the app when a
+          # process of them ended (run 52899874145, "depends on provider
+          # ...FontsProvider in dying proc"). The page asks for no downloadable
+          # font, and the debug build with the mock computer needs no service
+          # of Google.
+          target: default
           disable-animations: true
           emulator-boot-timeout: 900
           script: mobile/scripts/launch-android.sh "$APK" launch-android "$ROOM" "$MESSAGE"

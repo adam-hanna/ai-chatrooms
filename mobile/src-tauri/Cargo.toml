@@ -12,9 +12,12 @@ publish = false
 # Not a member of the workspace of `src-tauri/Cargo.toml` (docs/design-phone.md,
 # section 4.1): this crate has its own lock file and its own build folder
 # (`mobile/src-tauri/target`), so the desktop build and `pnpm check` do not
-# get slower. The empty table makes Cargo stop here and not look for a
-# workspace above this folder.
+# get slower. The table makes Cargo stop here and not look for a workspace
+# above this folder. Its one other member is the local insets plugin of
+# Android (docs/design-phone.md, section 14.1): it shares this lock file and
+# this build folder, and the scripts phone:* lint and format it.
 [workspace]
+members = ["../plugins/insets"]
 
 [lib]
 # Tauri loads a mobile app as a library: a `cdylib` on Android and a
