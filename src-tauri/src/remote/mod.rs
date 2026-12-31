@@ -2364,11 +2364,31 @@ impl Service {
             return false;
         }
         let used = ids.used.get(key).copied().unwrap_or(0);
-        if used >= REQUEST_IDS_EACH || ids.seen.len() >= REQUEST_IDS_MAX {
-            tracing::warn!(
-                phone = %short_key(key),
-                "a phone used its share of the request IDs of this start of the app"
-            );
+        // The cause of a refusal, with `true` the first time in this boot:
+        // one warning for each phone key and one for the limit of all
+        // phones, however many frames a phone sends (issue #655).
+        let full = if used >= REQUEST_IDS_EACH {
+            Some((IdsFull::Share, ids.told.insert(*key)))
+        } else if ids.seen.len() >= REQUEST_IDS_MAX {
+            Some((IdsFull::All, !std::mem::replace(&mut ids.told_all, true)))
+        } else {
+            None
+        };
+        if let Some((cause, first)) = full {
+            drop(ids);
+            match cause {
+                IdsFull::Share if first => tracing::warn!(
+                    phone = %short_key(key),
+                    "a phone used its share of the request IDs of this start of the app: \
+                     its confirmed actions are refused until the next start"
+                ),
+                IdsFull::All if first => tracing::warn!(
+                    phone = %short_key(key),
+                    "the request IDs of this start of the app are used up: \
+                     each confirmed action is refused until the next start"
+                ),
+                _ => {}
+            }
             return false;
         }
         ids.seen.insert(id.to_owned());
@@ -3091,6 +3111,20 @@ impl crate::update::RemoteAccess for RemoteAccess {
 struct RequestIds {
     seen: HashSet<String>,
     used: HashMap<[u8; 32], usize>,
+    /// The keys whose full share has its warning. Only a key of `used` can
+    /// fill its share, so this set is not larger than `used`.
+    told: HashSet<[u8; 32]>,
+    /// The limit of all phones has its warning.
+    told_all: bool,
+}
+
+/// Why [`Service::claim_request_id`] refused a new ID.
+#[derive(Clone, Copy)]
+enum IdsFull {
+    /// The phone used its share ([`REQUEST_IDS_EACH`]).
+    Share,
+    /// The phones used [`REQUEST_IDS_MAX`] together.
+    All,
 }
 
 /// What the step after the `Hello` found ([`Service::phone_session`]).
