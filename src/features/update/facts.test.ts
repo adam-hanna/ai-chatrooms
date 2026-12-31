@@ -30,6 +30,7 @@ function viewOf(state: RemoteState): RemoteAccessView {
     checked: true,
     systemWarning: null,
     startAtLogin: false,
+    startAtLoginUnknown: false,
     stayAwake: "while_agents_work",
     ownRelay: null,
     phones: [],
@@ -78,12 +79,10 @@ describe("remoteOnOf", () => {
     expect(remoteOnOf(null)).toBe(false);
   });
 
-  test("the state is read again at remote://changed and core://resync only", () => {
-    expect(readsRemoteAgain(EVENTS.remoteChanged)).toBe(true);
+  test("the state is read again at core://resync only; remote://changed holds the view", () => {
     expect(readsRemoteAgain(EVENTS.coreResync)).toBe(true);
-    const others = Object.values(EVENTS).filter(
-      (name) => name !== EVENTS.remoteChanged && name !== EVENTS.coreResync,
-    );
+    expect(readsRemoteAgain(EVENTS.remoteChanged)).toBe(false);
+    const others = Object.values(EVENTS).filter((name) => name !== EVENTS.coreResync);
     expect(others.length).toBeGreaterThan(0);
     for (const name of others) expect(readsRemoteAgain(name)).toBe(false);
   });
@@ -211,6 +210,25 @@ describe("useRemoteState", () => {
     await fake.changed({ kind: "off" });
     await act(async () => late.resolve(viewOf({ kind: "on" })));
     expect(result.current).toBe("off");
+  });
+
+  test("the first read starts only when the listen call ends (the rule of events.rs)", async () => {
+    for (const listenFails of [false, true]) {
+      const fake = fakeSource({ kind: "on" });
+      const listening = deferred<() => void>();
+      fake.source.listen.mockImplementationOnce(() => listening.promise);
+      const { result, unmount } = renderHook(() => useRemoteState(true, fake.source));
+      await act(async () => undefined);
+      expect(fake.source.listen).toHaveBeenCalledTimes(1);
+      expect(fake.source.read).not.toHaveBeenCalled();
+      await act(async () => {
+        if (listenFails) listening.reject(new CoreError("internal", "no events"));
+        else listening.resolve(() => undefined);
+      });
+      expect(fake.source.read).toHaveBeenCalledTimes(1);
+      expect(result.current).toBe("on");
+      unmount();
+    }
   });
 
   test("the end stops listening", async () => {
