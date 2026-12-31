@@ -39,6 +39,14 @@ pub struct UpdateStatus {
     /// to one system ("On macOS also ..."). Issue U5: the UI does not guess
     /// it from the webview.
     pub system: UpdateSystem,
+    /// Issue #604: the macOS program has the ad-hoc signature, for the row
+    /// "`Confirm`, remote access on" of section 9.2. The core reads it from
+    /// the code signature of its own program (`update/signature.rs`).
+    /// Absent: not macOS, or not known; the dialog then shows the general
+    /// sentence of the row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional))]
+    pub ad_hoc_signature: Option<bool>,
 }
 
 /// The system of the computer (section 4.1, issue U5).
@@ -77,6 +85,7 @@ impl UpdateStatus {
             error: None,
             last_install: None,
             system: UpdateSystem::of_this_computer(),
+            ad_hoc_signature: None,
         }
     }
 }
@@ -249,6 +258,7 @@ mod tests {
                 text: "no".into(),
             }),
             system: UpdateSystem::Macos,
+            ad_hoc_signature: Some(true),
             ..UpdateStatus::idle("0.2.0", false, true)
         };
         assert_eq!(
@@ -263,7 +273,7 @@ mod tests {
                     { "room": "billing", "member": "impl", "state": "needs_approval" }] },
                 "error": null,
                 "lastInstall": { "kind": "failed", "from": "0.2.0", "to": "0.3.0", "text": "no" },
-                "system": "macos"
+                "system": "macos", "adHocSignature": true
             })
         );
         assert_eq!(
