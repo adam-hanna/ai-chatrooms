@@ -568,14 +568,18 @@ impl Phone {
     }
 
     /// A sheet of the OS that the app opened got its answer: the camera
-    /// question of a scan (#613). The user answers only while the app is
-    /// active, so the user is in the app. When exactly one "going away"
-    /// came since the mark `mark` (the sheet itself) and no return took it,
-    /// that time away ends here, as after the prompt of the app lock. iOS
-    /// may send no return event after a system sheet. `true` when this
-    /// ended a time away: then tell the computer ([`Phone::tell_interest`]).
+    /// question of a scan (#613), taken at the mark `mark` before the
+    /// question. The answer comes only while the app is in front, and iOS
+    /// may send no return event after a system sheet. So when exactly one
+    /// "going away" came since `mark` and no return took it, the answer
+    /// applies the return rule of the lock ([`Phone::resumed_from`]): a time
+    /// away of [`crate::lock::LOCK_AFTER`] or more locks, then the cover
+    /// goes. The answer proves nothing about who holds the phone, so it
+    /// never ends a time away with no check, as the proof of the app's own
+    /// prompt does. `true` when the rule ran: then tell the computer
+    /// ([`Phone::tell_interest`]).
     pub fn sheet_answered(&self, mark: u64) -> bool {
-        self.prompt_returned(mark + 1)
+        self.returned_at(mark + 1).is_some()
     }
 
     /// The prompt with the proof ended, and the "going away" `mark` was the
@@ -693,6 +697,20 @@ impl Phone {
     /// `mark`, this call changes nothing: a late "cover off" never comes
     /// after a newer "cover on", and the time away stays for the next one.
     pub async fn resumed_from(&self, mark: u64) {
+        if self.returned_at(mark).is_none() {
+            return;
+        }
+        self.say_interest().await;
+        if let Some(link) = self.link().await {
+            link.poke();
+        }
+    }
+
+    /// The return rule of the lock, for a return at the mark `mark`: lock
+    /// after [`crate::lock::LOCK_AFTER`] away, then the cover goes. `None`
+    /// when the app went away again after `mark` (nothing changes), else
+    /// `Some(true)` when this locked the app.
+    fn returned_at(&self, mark: u64) -> Option<bool> {
         let lock_on = self.settings.load().settings.lock;
         // No status decides: it can be stale. With the lock on, the time away
         // locks, and the prompt of the unlock asks the OS fresh (a phone with
@@ -700,7 +718,7 @@ impl Phone {
         let locked = {
             let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
             if self.away_count.load(Ordering::SeqCst) != mark {
-                return;
+                return None;
             }
             let locked = self.lock.resumed(self.clock.now_ms(), lock_on);
             if locked {
@@ -718,10 +736,7 @@ impl Phone {
         // Again at each return: Android can make the window of the activity
         // again, with no flag.
         self.ui.hide_snapshots(lock_on);
-        self.say_interest().await;
-        if let Some(link) = self.link().await {
-            link.poke();
-        }
+        Some(locked)
     }
 
     /// Turns the app lock on, or off with the proof.

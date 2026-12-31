@@ -10,7 +10,9 @@
 //! The forbid lint of `Cargo.toml` refuses unchecked code that is written
 //! in the crate, but not code that a macro of another crate makes. So this
 //! test reads each `.rs` file of the crate folder (but `target/` and
-//! `gen/`) as text, and keeps these macros in their places. It also refuses
+//! `gen/`) and of the local plugins in `mobile/plugins/` (our own code in
+//! the workspace of the phone app) as text, and keeps these macros in their
+//! places. It also refuses
 //! each other way to bring code in: an include or a path attribute that is
 //! not in the allow list, the inner macros of Tauri and of swift-rs, and a
 //! new direct dependency.
@@ -75,6 +77,7 @@ const DEPENDENCIES: &[&str] = &[
     "serde_json",
     "tauri",
     "tauri-build",
+    "tauri-plugin-aichatrooms-insets",
     "tauri-plugin-barcode-scanner",
     "tauri-plugin-biometric",
     "tauri-plugin-notification",
@@ -85,34 +88,56 @@ const DEPENDENCIES: &[&str] = &[
     "tracing-subscriber",
 ];
 
+/// The direct dependencies of each local plugin in `mobile/plugins/`.
+const PLUGIN_DEPENDENCIES: &[&str] = &["tauri", "tauri-plugin"];
+
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// Each `.rs` file of the crate folder, but the build folder and the
-/// generated projects, with its path from the crate folder (with `/`).
+/// The folder of each local plugin (`mobile/plugins/<name>`).
+fn plugin_folders() -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = std::fs::read_dir(root().join("../plugins"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_dir())
+        .collect();
+    folders.sort();
+    folders
+}
+
+/// Each `.rs` file of the crate folder and of each local plugin, but their
+/// build folders and the generated projects, with its path from the crate
+/// folder (with `/`; a plugin file starts with `../plugins/`).
 fn rust_files() -> Vec<(String, String)> {
-    fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
+    fn walk(base: &Path, dir: &Path, found: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                if dir == root() && (name == "target" || name == "gen") {
+                if dir == base && (name == "target" || name == "gen") {
                     continue;
                 }
-                walk(&path, found);
+                walk(base, &path, found);
             } else if path.extension().is_some_and(|ext| ext == "rs") {
                 found.push(path);
             }
         }
     }
     let mut found = Vec::new();
-    walk(&root(), &mut found);
+    walk(&root(), &root(), &mut found);
+    for folder in plugin_folders() {
+        walk(&folder, &folder, &mut found);
+    }
     found
         .into_iter()
         .map(|path| {
-            let relative = path.strip_prefix(root()).unwrap();
-            let name = relative
+            let name = match path.strip_prefix(root()) {
+                Ok(relative) => relative.to_path_buf(),
+                Err(_) => Path::new("../plugins")
+                    .join(path.strip_prefix(root().join("../plugins")).unwrap()),
+            };
+            let name = name
                 .components()
                 .map(|part| part.as_os_str().to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
@@ -265,6 +290,12 @@ fn the_two_macros_stay_in_their_places_and_nothing_else_brings_code_in() {
     let files = rust_files();
     assert!(files.len() > 10, "the walk found the files: {files:?}");
     assert!(files.iter().any(|(name, _)| name == "build/android.rs"));
+    assert!(
+        files
+            .iter()
+            .any(|(name, _)| name == "../plugins/insets/src/lib.rs"),
+        "the walk reads the local plugins"
+    );
     let found = problems(&files);
     assert!(
         found.is_empty(),
@@ -328,6 +359,52 @@ fn the_direct_dependencies_are_the_known_ones() {
     );
 }
 
+/// Each problem of the manifest `text` of a local plugin: no forbid lint
+/// for unchecked code, or a direct dependency that is not in
+/// [`PLUGIN_DEPENDENCIES`].
+fn plugin_problems(text: &str) -> Vec<String> {
+    let manifest: toml::Table = text.parse().unwrap();
+    let lint = manifest
+        .get("lints")
+        .and_then(|lints| lints.get("rust"))
+        .and_then(|rust| rust.get(word(&["un", "safe_code"]).as_str()))
+        .and_then(toml::Value::as_str);
+    let mut problems = Vec::new();
+    if lint != Some("forbid") {
+        problems.push(format!("the lint of unchecked code is {lint:?}"));
+    }
+    let names = direct_dependencies(text);
+    if names != PLUGIN_DEPENDENCIES {
+        problems.push(format!(
+            "check a new dependency, then change PLUGIN_DEPENDENCIES: {names:?}"
+        ));
+    }
+    problems
+}
+
+/// Each local plugin forbids unchecked code in its manifest and has only
+/// the known direct dependencies.
+#[test]
+fn the_local_plugins_forbid_unchecked_code_and_have_known_dependencies() {
+    let folders = plugin_folders();
+    assert!(
+        !folders.is_empty(),
+        "mobile/plugins/ holds the insets plugin"
+    );
+    for folder in folders {
+        let text = std::fs::read_to_string(folder.join("Cargo.toml")).unwrap();
+        let found = plugin_problems(&text);
+        assert!(found.is_empty(), "{}: {found:?}", folder.display());
+        // The check finds a changed copy.
+        let k = word(&["un", "safe_code"]);
+        let weak = text.replace(&format!("{k} = \"forbid\""), &format!("{k} = \"warn\""));
+        assert_ne!(weak, text);
+        assert!(!plugin_problems(&weak).is_empty());
+        let more = format!("{text}\n[target.x.dependencies]\nonce_cell = \"1\"\n");
+        assert!(!plugin_problems(&more).is_empty());
+    }
+}
+
 /// Verify round 2 of PR #643, P3-1: each way to write a dependency counts.
 #[test]
 fn the_dependency_check_reads_each_form() {
@@ -384,6 +461,20 @@ fn the_check_finds_each_way_in() {
         (
             "a second entry point",
             with("src/lib.rs", &format!("#[tauri::{e}]\nfn other() {{}}\n")),
+        ),
+        (
+            "the keyword in a local plugin",
+            with(
+                "../plugins/insets/src/lib.rs",
+                &format!("fn _x() {{ {k} {{}} }}\n"),
+            ),
+        ),
+        (
+            "the binding macro in a local plugin",
+            with(
+                "../plugins/insets/src/lib.rs",
+                &format!("tauri::{b}!(init_plugin_other);\n"),
+            ),
         ),
         (
             "a file in a new folder",

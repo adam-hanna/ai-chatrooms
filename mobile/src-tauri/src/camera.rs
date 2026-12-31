@@ -102,8 +102,12 @@ pub fn init() -> TauriPlugin<Wry> {
 }
 
 /// Asks for the camera, then reads one QR code. Gives its text.
-/// `answered` runs when the permission question gets its answer.
-pub async fn scan(app: &AppHandle, answered: &(dyn Fn() + Sync)) -> Result<String, PhoneError> {
+/// `answered` runs when the permission question gets its answer, and tells
+/// if the camera may start (`false` when the app is locked).
+pub async fn scan(
+    app: &AppHandle,
+    answered: &(dyn Fn() -> bool + Sync),
+) -> Result<String, PhoneError> {
     let camera = app
         .try_state::<Camera>()
         .ok_or_else(|| PhoneError::unavailable("The camera is not ready."))?;
@@ -135,8 +139,9 @@ pub fn going_away(app: &AppHandle) {
     }
 }
 
-/// The user left the scan (Back, or the pairing page closed): the scan
-/// ends, and a scan in the permission step starts no camera.
+/// The user left the scan (Back, or the pairing page closed), or the app
+/// locked: the scan ends, and a scan in the permission step starts no
+/// camera.
 pub fn leave(app: &AppHandle) {
     let id = app
         .try_state::<Camera>()
@@ -162,7 +167,11 @@ pub async fn probe(app: &AppHandle) {
         return;
     }
     tracing::info!("phone: scan probe: the scan starts");
-    let answered = || tracing::info!("phone: scan probe: the permission step answered");
+    // The probe logs no code, so it needs no check of the lock.
+    let answered = || {
+        tracing::info!("phone: scan probe: the permission step answered");
+        true
+    };
     match scan(app, &answered).await {
         Ok(_) => tracing::info!("phone: scan probe: a code was read"),
         Err(error) => tracing::info!("phone: scan probe: {}: {}", error.kind, error.message),

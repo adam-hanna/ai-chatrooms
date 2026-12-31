@@ -2022,13 +2022,8 @@ async fn a_late_return_after_a_newer_going_away_changes_nothing() {
     assert_eq!(rig.ui.events().last().unwrap().1, json!({ "cover": false }));
 }
 
-/// Verify round 2 of PR #643: the camera question of a scan gives a
-/// "going away", and on iOS no return event may come after it. Its answer
-/// ends that time away: the cover goes, and a short trip later does not
-/// lock. With no question (no "going away" since the mark), or with a
-/// second "going away" in the question, the answer changes nothing.
-#[tokio::test]
-async fn the_answer_to_the_camera_question_is_no_time_away() {
+/// A rig with the app lock on, unlocked, and its clock.
+async fn camera_rig() -> (Rig, Arc<ManualClock>) {
     let clock = ManualClock::new(1_800_000_000_000);
     let rig = rig(Plan {
         lock_on: true,
@@ -2038,32 +2033,97 @@ async fn the_answer_to_the_camera_question_is_no_time_away() {
     })
     .await;
     assert!(rig.phone.unlock().await);
+    rig.ui.clear();
+    (rig, clock)
+}
+
+/// Verify round 3 of PR #643, P0: the camera question, then a real trip to
+/// the background with no second "going away" (Android: the activity is
+/// already paused), then the answer before the return event (Android gives
+/// the answer before `onResume`). The answer to the camera question applies
+/// the return rule of the lock: the app locks, and the return after it
+/// keeps the lock.
+#[tokio::test]
+async fn the_answer_after_a_long_time_away_locks_before_the_return() {
+    let (rig, clock) = camera_rig().await;
+    let mark = rig.phone.coming_back();
+    rig.phone.going_away();
+    clock.advance(Duration::from_secs(60 * 60));
+    assert!(rig.phone.sheet_answered(mark));
+    assert!(rig.phone.is_locked(), "an hour away locks at the answer");
+    assert_eq!(
+        rig.ui.names()[1..],
+        [ui::PHONE_LOCKED.to_owned(), ui::PHONE_COVER.to_owned()],
+        "the lock screen is there before the cover goes"
+    );
+    let back = rig.phone.coming_back();
+    rig.phone.resumed_from(back).await;
+    assert!(rig.phone.is_locked(), "the return keeps the lock");
+}
+
+/// The return event first, then the answer: the return locks, and the
+/// answer changes nothing.
+#[tokio::test]
+async fn the_answer_after_the_return_keeps_the_lock() {
+    let (rig, clock) = camera_rig().await;
+    let mark = rig.phone.coming_back();
+    rig.phone.going_away();
+    clock.advance(Duration::from_secs(60 * 60));
+    let back = rig.phone.coming_back();
+    rig.phone.resumed_from(back).await;
+    assert!(rig.phone.is_locked());
+    rig.phone.sheet_answered(mark);
+    assert!(rig.phone.is_locked(), "the answer does not unlock");
+}
+
+/// A normal camera question takes seconds: no lock, and the cover goes with
+/// no return event. A later trip to the background counts from its own
+/// "going away": a long one locks.
+#[tokio::test]
+async fn a_short_question_takes_the_cover_off_and_a_later_trip_still_locks() {
+    let (rig, clock) = camera_rig().await;
     let mark = rig.phone.coming_back();
     assert!(!rig.phone.sheet_answered(mark), "no question came");
-    rig.ui.clear();
     rig.phone.going_away();
-    clock.advance(Duration::from_secs(10 * 60));
-    assert!(
-        rig.phone.sheet_answered(mark),
-        "the question is no time away"
-    );
+    clock.advance(Duration::from_secs(5));
+    assert!(rig.phone.sheet_answered(mark));
+    assert!(!rig.phone.is_locked(), "five seconds do not lock");
     assert_eq!(
         rig.ui.events().last().unwrap(),
         &(ui::PHONE_COVER.to_owned(), json!({ "cover": false })),
         "the cover goes with no return event"
     );
     rig.phone.suspended().await;
-    clock.advance(Duration::from_secs(60));
+    clock.advance(Duration::from_secs(6 * 60));
     rig.phone.resumed().await;
-    assert!(!rig.phone.is_locked(), "one minute away does not lock");
-    // A second "going away" in the question: the time away stays.
+    assert!(rig.phone.is_locked(), "six minutes away lock");
+}
+
+/// The camera question for two minutes, then a real trip to the background
+/// of four minutes with no second "going away" (Android), then the answer
+/// at the return: the time away counts from the question, so it locks. A
+/// second "going away" during the question (not the question alone) makes
+/// the answer change nothing, and the time away stays for the return.
+#[tokio::test]
+async fn the_time_away_counts_from_the_question() {
+    let (rig, clock) = camera_rig().await;
+    let mark = rig.phone.coming_back();
+    rig.phone.going_away();
+    clock.advance(Duration::from_secs(2 * 60));
+    // Home: no event. Four minutes later the user opens the app.
+    clock.advance(Duration::from_secs(4 * 60));
+    assert!(rig.phone.sheet_answered(mark));
+    assert!(rig.phone.is_locked(), "six minutes since the question lock");
+
+    let (rig, clock) = camera_rig().await;
     let mark = rig.phone.coming_back();
     rig.phone.going_away();
     rig.phone.going_away();
     clock.advance(Duration::from_secs(10 * 60));
     assert!(!rig.phone.sheet_answered(mark));
+    assert!(!rig.phone.is_locked(), "the answer decides nothing here");
     rig.phone.resumed().await;
-    assert!(rig.phone.is_locked(), "ten minutes away lock");
+    assert!(rig.phone.is_locked(), "the return locks");
 }
 
 /// A network whose pairing waits until the test lets it go.

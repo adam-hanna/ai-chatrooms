@@ -189,9 +189,24 @@ async fn phone_unlock(slot: State<'_, Slot>) -> Result<bool, PhoneError> {
 }
 
 #[tauri::command]
-async fn phone_lock(slot: State<'_, Slot>) -> Result<(), PhoneError> {
-    phone(&slot).await?.lock_now().await;
+async fn phone_lock(app: AppHandle, slot: State<'_, Slot>) -> Result<(), PhoneError> {
+    let phone = phone(&slot).await?;
+    phone.lock_now().await;
+    end_scan_when_locked(&app, &phone);
     Ok(())
+}
+
+/// A lock ends a scan of the pairing code: no camera and no code while the
+/// app is locked (`src/scan.rs`).
+fn end_scan_when_locked(app: &AppHandle, phone: &Phone) {
+    #[cfg(mobile)]
+    {
+        if phone.is_locked() {
+            crate::camera::leave(app);
+        }
+    }
+    #[cfg(not(mobile))]
+    let _ = (app, phone);
 }
 
 #[tauri::command]
@@ -310,14 +325,16 @@ async fn phone_scan(app: AppHandle, slot: State<'_, Slot>) -> Result<String, Pho
     #[cfg(mobile)]
     {
         // The camera question of the OS gives `Suspended`, and on iOS no
-        // return event may come after it. The answer ends that time away,
-        // as the answer of the app's own prompt does (`Phone::sheet_answered`).
+        // return event may come after it. The answer to the camera question
+        // applies the return rule of the lock (`Phone::sheet_answered`). The
+        // camera starts only when the app is not locked after it.
         let mark = phone.coming_back();
         let answered = || {
             if phone.sheet_answered(mark) {
                 let phone = phone.clone();
                 tauri::async_runtime::spawn(async move { phone.tell_interest().await });
             }
+            !phone.is_locked()
         };
         crate::camera::scan(&app, &answered).await
     }
@@ -414,7 +431,11 @@ pub fn run() {
                     // The mark now, on this thread: a later `Suspended` makes
                     // the task change nothing.
                     let mark = phone.coming_back();
-                    tauri::async_runtime::spawn(async move { phone.resumed_from(mark).await });
+                    let app = window.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        phone.resumed_from(mark).await;
+                        end_scan_when_locked(&app, &phone);
+                    });
                 }
                 // On iOS, `Suspended` is "will resign active" and also comes
                 // for a system sheet (the Face ID prompt of the app itself),
@@ -425,7 +446,11 @@ pub fn run() {
                 tauri::WindowEvent::Focused(true) => {
                     tracing::info!("phone: window event: Focused(true)");
                     let mark = phone.coming_back();
-                    tauri::async_runtime::spawn(async move { phone.resumed_from(mark).await });
+                    let app = window.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        phone.resumed_from(mark).await;
+                        end_scan_when_locked(&app, &phone);
+                    });
                 }
                 tauri::WindowEvent::Focused(false) => {
                     tracing::info!("phone: window event: Focused(false)");
