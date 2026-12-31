@@ -1982,6 +1982,27 @@ mod tests {
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
             let text = std::fs::read_to_string(&path).unwrap();
             assert_eq!(merged_file_errors(&name, &text), Vec::<String>::new());
+            // A JSON file can write a key name with escapes: check the parsed
+            // key names too.
+            if name.to_lowercase().ends_with(".json") {
+                let value: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(
+                    merged_file_errors(&name, &key_names(&value)),
+                    Vec::<String>::new()
+                );
+            }
+        }
+    }
+
+    /// Each key name of a JSON value at any depth, one on each line.
+    fn key_names(value: &Value) -> String {
+        match value {
+            Value::Object(object) => object
+                .iter()
+                .map(|(key, inner)| format!("{key}\n{}", key_names(inner)))
+                .collect(),
+            Value::Array(items) => items.iter().map(key_names).collect(),
+            _ => String::new(),
         }
     }
 
@@ -2050,6 +2071,10 @@ mod tests {
                 "{text}"
             );
         }
+        // Escaped key names pass the text scan, and the parsed key names
+        // find them.
+        let escaped: Value = serde_json::from_str(r#"{"plugins":{"updater":{}}}"#).unwrap();
+        assert!(!merged_file_errors("tauri.macos.conf.json", &key_names(&escaped)).is_empty());
         assert_eq!(
             merged_file_errors(
                 "tauri.macos.conf.json",
