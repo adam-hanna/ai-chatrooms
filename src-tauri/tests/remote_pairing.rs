@@ -766,7 +766,9 @@ async fn a_phone_with_no_free_slot_takes_over_its_old_session() {
     // key stops there and does not push the new one out in a loop.
     assert_eq!(
         first.closed_code(WAIT).await,
-        Some(u64::from(CloseCode::Replaced.code()))
+        Some(u64::from(CloseCode::Replaced.code())),
+        "{:?}",
+        first.connection.close_reason()
     );
     assert!(held[0].is_taken_over());
     assert_eq!(rig.service.live_sessions(), 1);
