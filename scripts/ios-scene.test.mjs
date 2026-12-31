@@ -108,6 +108,33 @@ describe("the scene manifest of the iPhone app", () => {
     expect(step).not.toContain("--terminate-running-process");
   });
 
+  test("app.rs gives each return event to the rule of the system", () => {
+    /** The text of the match arm that starts with `head`, up to the next arm. */
+    const arm = (head) => {
+      const start = appRust.indexOf(head);
+      expect(start, head).toBeGreaterThan(0);
+      const rest = appRust.slice(start + head.length);
+      return rest.slice(0, rest.search(/\n\s*(tauri::WindowEvent::|_ =>)/));
+    };
+    expect(arm("tauri::WindowEvent::Resumed => {")).toContain(
+      "phone.back_from(mark, Back::Foreground).await;",
+    );
+    expect(arm("tauri::WindowEvent::Focused(true) => {")).toContain(
+      "phone.back_from(mark, Back::Active).await;",
+    );
+    // Each return event takes its mark on the thread of the event.
+    for (const head of [
+      "tauri::WindowEvent::Resumed => {",
+      "tauri::WindowEvent::Focused(true) => {",
+    ]) {
+      expect(arm(head)).toContain("let mark = phone.coming_back();");
+    }
+    const destroyed = appRust.slice(appRust.indexOf("tauri::WindowEvent::Destroyed"));
+    expect(destroyed).toMatch(
+      /^tauri::WindowEvent::Destroyed\s+if returns::stops_when_the_window_ends\(returns::THIS_SYSTEM\) =>\s+\{[^}]*std::process::exit\(0\);/,
+    );
+  });
+
   test("each start of launch-ios.sh turns off the notification question of the mock build", () => {
     const starts = launch
       .split("\n")

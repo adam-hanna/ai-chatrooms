@@ -23,6 +23,7 @@ use crate::phone::{
     ComputerView, NetworkMaker, PairingView, Parts, Phone, PhoneError, PhoneView, Removed,
 };
 use crate::plog::LogBuffer;
+use crate::returns::{self, Back};
 use crate::settings::{Patch, PhoneSettings};
 use crate::ui::Ui;
 
@@ -438,6 +439,9 @@ pub fn run() {
                     crate::camera::going_away(window.app_handle());
                     tauri::async_runtime::spawn(async move { phone.tell_interest().await });
                 }
+                // Android: `onResume`. iOS: "will enter foreground"; the
+                // scene is not active yet. `crate::returns` decides which
+                // return event ends a time away on which system (#646).
                 #[cfg(mobile)]
                 tauri::WindowEvent::Resumed => {
                     tracing::info!("phone: window event: Resumed");
@@ -446,7 +450,7 @@ pub fn run() {
                     let mark = phone.coming_back();
                     let app = window.app_handle().clone();
                     tauri::async_runtime::spawn(async move {
-                        phone.resumed_from(mark).await;
+                        phone.back_from(mark, Back::Foreground).await;
                         end_scan_when_locked(&app, &phone);
                     });
                 }
@@ -455,19 +459,28 @@ pub fn run() {
                 // centre, the Face ID prompt of the app itself), after which
                 // no `Resumed` comes. The app has a scene manifest
                 // (`Info.ios.plist`, #646), so tao sends `Focused(true)` at
-                // "did become active": the true end of each sheet. It goes
-                // through the return rule of the lock (time check, then the
-                // cover). Not verified on a phone (#536). The prompt of the
-                // app lock and the camera question of a scan do not wait for
-                // it (`Phone::sheet_answered`).
+                // "did become active": on iOS the only event that ends a time
+                // away. Not verified on a phone (#536). The prompt of the app
+                // lock does not wait for it (`Phone::ask`, #649).
                 tauri::WindowEvent::Focused(true) => {
                     tracing::info!("phone: window event: Focused(true)");
                     let mark = phone.coming_back();
                     let app = window.app_handle().clone();
                     tauri::async_runtime::spawn(async move {
-                        phone.resumed_from(mark).await;
+                        phone.back_from(mark, Back::Active).await;
                         end_scan_when_locked(&app, &phone);
                     });
+                }
+                // iOS ended the one scene of the app (or the app ends): tao
+                // gives the next scene no window, and it cannot stop the
+                // event loop on iOS. So the app stops here, and the next open
+                // is a new start, locked when the app lock is on (#646).
+                tauri::WindowEvent::Destroyed
+                    if returns::stops_when_the_window_ends(returns::THIS_SYSTEM) =>
+                {
+                    tracing::info!("phone: window event: Destroyed; the app stops");
+                    drop(phone);
+                    std::process::exit(0);
                 }
                 tauri::WindowEvent::Focused(false) => {
                     tracing::info!("phone: window event: Focused(false)");

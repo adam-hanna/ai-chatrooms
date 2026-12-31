@@ -32,7 +32,8 @@
 # of the simulator and back. With the scene manifest of Info.ios.plist, tao
 # sends `Focused(true)` at "did become active". So the log must show
 # `Suspended`, then `Resumed`, then `Focused(true)`, and the screen must show
-# <room name> again (the cover of the app lock is gone). The simulator cannot
+# <room name> again: on iOS only `Focused(true)` takes the cover of the app
+# lock off (mobile/src-tauri/src/returns.rs). The simulator cannot
 # open Control Center, so only a real iPhone shows the event after a system
 # sheet (docs/design-phone.md, section 24).
 #

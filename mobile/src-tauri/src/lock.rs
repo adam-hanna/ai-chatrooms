@@ -150,6 +150,21 @@ impl Lock {
             .take()
             .is_some()
     }
+
+    /// A return event that does not end the time away (iOS "will enter
+    /// foreground", #646; `crate::returns`): it locks at `now_ms` when the
+    /// open time away is [`LOCK_AFTER`] or more and the lock setting is on,
+    /// as [`Lock::resumed`] does. The time away stays open and the app stays
+    /// out of the front. `true` when this call locked it.
+    pub fn returning(&self, now_ms: i64, lock_on: bool) -> bool {
+        let away = *self
+            .away_since
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let limit = i64::try_from(LOCK_AFTER.as_millis()).unwrap_or(i64::MAX);
+        let long = away.is_some_and(|since| now_ms.saturating_sub(since) >= limit);
+        long && lock_on && self.lock_now()
+    }
 }
 
 #[cfg(test)]
@@ -229,5 +244,31 @@ mod tests {
         lock.suspended(29 * 60_000);
         assert!(!lock.resumed(30 * 60_000, true), "one minute away");
         assert!(!lock.prompt_returned(), "nothing open");
+    }
+
+    #[test]
+    fn a_return_that_does_not_end_the_time_away_keeps_it_open() {
+        let minute = 60_000;
+        let lock = Lock::new(false);
+        lock.suspended(0);
+        assert!(!lock.returning(minute, true), "one minute does not lock");
+        assert!(!lock.is_front(), "still out of the front");
+        assert!(lock.returning(5 * minute, true), "the limit locks at once");
+        assert!(!lock.returning(6 * minute, true), "locked once");
+        assert!(!lock.is_front());
+        let later = Lock::new(false);
+        later.suspended(0);
+        assert!(!later.returning(minute, true));
+        assert!(
+            later.resumed(5 * minute, true),
+            "the time away is still open"
+        );
+        let off = Lock::new(false);
+        off.suspended(0);
+        assert!(!off.returning(60 * minute, false), "the lock is off");
+        assert!(
+            !Lock::new(false).returning(60 * minute, true),
+            "no time away"
+        );
     }
 }
