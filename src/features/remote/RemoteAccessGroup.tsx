@@ -172,8 +172,10 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
     );
   }, [api]);
 
-  // The start: listen first, then read, so that no change is lost. The end:
-  // stop listening, and end a live pairing (the page closed).
+  // The start: listen first, then read, so that no change is lost: the
+  // first read starts when the listen call ends, also when it fails (the
+  // rule at the top of `events.rs`). The end: stop listening, and end a
+  // live pairing (the page closed).
   useEffect(() => {
     mounted.current = true;
     let unlisten: (() => void) | null = null;
@@ -181,13 +183,16 @@ export function RemoteAccessGroup(props: RemoteAccessGroupProps): JSX.Element {
     api.listen(refresh).then(
       (stop) => {
         if (stopped) stop();
-        else unlisten = stop;
+        else {
+          unlisten = stop;
+          refresh();
+        }
       },
       () => {
         // With no events, the reads after each action still show the state.
+        if (!stopped) refresh();
       },
     );
-    refresh();
     api.getSystem().then(
       (value) => {
         if (mounted.current) setSystem(value);

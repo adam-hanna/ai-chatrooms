@@ -34,18 +34,21 @@ pub enum UpdateSide {
 #[serde(rename_all = "camelCase")]
 pub struct RemoteAccessView {
     pub state: RemoteState,
-    /// `true` when `stayAwake`, `ownRelay`, `startAtLogin` and `phones` are
-    /// the stored values: the core checked the settings file in this run, or
-    /// no file exists (then the core keeps a change in memory and writes it
-    /// at the first "Turn on"). `false` before the check of a file: the core
-    /// gives default values, and the page shows none of them (issue #599).
+    /// `true` when `stayAwake`, `ownRelay` and `phones` are the stored
+    /// values: the core checked the settings file in this run, or no file
+    /// exists (then the core keeps a change in memory and writes it at the
+    /// first "Turn on"). `false` before the check of a file: the core gives
+    /// default values, and the page shows none of them (issue #599).
+    /// `startAtLogin` is the answer of the OS, also before the check (issue
+    /// #624).
     pub checked: bool,
     /// The warning of section 19.3 for this system, the same text as in the
     /// question "Turn on remote access?": `None` on macOS. The core builds it
     /// from the catalog, so the page has no provider name (issue #598).
     pub system_warning: Option<String>,
     /// What the OS says about the login item of the app, not what the app
-    /// wrote (section 13.2; issue #624). The core reads the OS at each read
+    /// wrote (section 13.2; issue #624): on macOS and Linux, that the file
+    /// of the entry exists (issue #631). The core reads the OS at each read
     /// of this view by the page and after each change. When the OS did not
     /// answer ([`RemoteAccessView::start_at_login_unknown`]), and before the
     /// first read, it is the last value that the app knows.

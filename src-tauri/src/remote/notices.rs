@@ -23,6 +23,7 @@ use tauri::{AppHandle, Runtime};
 use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_notification::NotificationExt as _;
 
+pub use crate::background::autostart::LoginFault;
 use crate::background::autostart::{LoginWorker, PluginLoginItem};
 
 /// The answer of a panel. Each fault, a closed panel and a panel that the
@@ -54,15 +55,15 @@ pub trait RemoteOs: Send + Sync + 'static {
 
     /// What the OS says about the login item of the app (section 13.2;
     /// issue #624). `None`: this side has no login item (a test of another
-    /// subject). `Some(Err)`: the OS did not answer.
-    fn login_item(&self) -> Option<Result<bool, String>> {
+    /// subject). `Some(Err)`: no value.
+    fn login_item(&self) -> Option<Result<bool, LoginFault>> {
         None
     }
 
     /// Adds (`true`) or removes the login item. Only a change of the user
-    /// at the computer calls it: the switch "Start at login", "Turn off" and
-    /// "Reset". `None`: this side has no login item.
-    fn set_login_item(&self, on: bool) -> Option<Result<(), String>> {
+    /// calls it: the switch "Start at login", "Turn off" (from the computer
+    /// or from a phone) and "Reset". `None`: this side has no login item.
+    fn set_login_item(&self, on: bool) -> Option<Result<(), LoginFault>> {
         let _ = on;
         None
     }
@@ -269,11 +270,11 @@ impl<R: Runtime> RemoteOs for TauriOs<R> {
         }
     }
 
-    fn login_item(&self) -> Option<Result<bool, String>> {
+    fn login_item(&self) -> Option<Result<bool, LoginFault>> {
         Some(self.login.read())
     }
 
-    fn set_login_item(&self, on: bool) -> Option<Result<(), String>> {
+    fn set_login_item(&self, on: bool) -> Option<Result<(), LoginFault>> {
         Some(self.login.write(on).map(|_| ()))
     }
 }
@@ -291,7 +292,7 @@ mod stand_in {
     use std::sync::{Condvar, Mutex, PoisonError};
     use std::time::Duration;
 
-    use super::{Answer, RemoteOs};
+    use super::{Answer, LoginFault, RemoteOs};
 
     /// One call of the OS side.
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -318,8 +319,17 @@ mod stand_in {
         on: bool,
         /// The OS does not answer a read.
         fails: bool,
-        /// The OS does not answer a write; a read still answers.
+        /// The OS refuses each write; a read still answers.
         refuses_writes: bool,
+        /// Each write gets no answer in time (the write does not happen).
+        writes_get_no_answer: bool,
+        /// A write of this value waits until [`ScriptedOs::release_login`].
+        hold_write: Option<bool>,
+        /// The next read takes its value, then waits until
+        /// [`ScriptedOs::release_login`].
+        hold_next_read: bool,
+        /// A read waits now.
+        read_held: bool,
         calls: Vec<LoginCall>,
     }
 
@@ -347,6 +357,7 @@ mod stand_in {
         calls: Mutex<Vec<OsCall>>,
         turn_on_warnings: Mutex<Vec<Option<String>>>,
         login: Mutex<Login>,
+        login_wake: Condvar,
     }
 
     /// The most time that a held pairing question waits. Then it answers
@@ -369,6 +380,7 @@ mod stand_in {
                 calls: Mutex::new(Vec::new()),
                 turn_on_warnings: Mutex::new(Vec::new()),
                 login: Mutex::new(Login::default()),
+                login_wake: Condvar::new(),
             }
         }
     }
@@ -449,6 +461,34 @@ mod stand_in {
         /// still answers.
         pub fn refuse_login_writes(&self, refuses: bool) {
             self.login_lock().refuses_writes = refuses;
+        }
+
+        /// While set, each write gets no answer in time, and the login item
+        /// does not change.
+        pub fn login_writes_get_no_answer(&self, no_answer: bool) {
+            self.login_lock().writes_get_no_answer = no_answer;
+        }
+
+        /// The next writes of `on` wait until [`ScriptedOs::release_login`]
+        /// (at most [`HOLD_LIMIT`]). The call shows in
+        /// [`ScriptedOs::login_calls`] when it starts to wait.
+        pub fn hold_login_writes_of(&self, on: bool) {
+            self.login_lock().hold_write = Some(on);
+        }
+
+        /// The next read takes the value of the login item now, then waits
+        /// until [`ScriptedOs::release_login`] (at most [`HOLD_LIMIT`]).
+        pub fn hold_next_login_read(&self) {
+            self.login_lock().hold_next_read = true;
+        }
+
+        /// Ends each hold of the login item.
+        pub fn release_login(&self) {
+            let mut login = self.login_lock();
+            login.hold_write = None;
+            login.hold_next_read = false;
+            login.read_held = false;
+            self.login_wake.notify_all();
         }
 
         /// Each call of the login item so far.
@@ -547,21 +587,39 @@ mod stand_in {
             self.record(OsCall::Notify(text.to_owned()));
         }
 
-        fn login_item(&self) -> Option<Result<bool, String>> {
+        fn login_item(&self) -> Option<Result<bool, LoginFault>> {
             let mut login = self.login_lock();
             login.calls.push(LoginCall::Read);
-            Some(if login.fails {
-                Err("no answer".to_owned())
+            let answer = if login.fails {
+                Err(LoginFault::NoAnswer)
             } else {
                 Ok(login.on)
-            })
+            };
+            if login.hold_next_read {
+                login.hold_next_read = false;
+                login.read_held = true;
+                let _ = self
+                    .login_wake
+                    .wait_timeout_while(login, HOLD_LIMIT, |login| login.read_held)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            Some(answer)
         }
 
-        fn set_login_item(&self, on: bool) -> Option<Result<(), String>> {
+        fn set_login_item(&self, on: bool) -> Option<Result<(), LoginFault>> {
             let mut login = self.login_lock();
             login.calls.push(LoginCall::Write(on));
+            if login.hold_write == Some(on) {
+                login = self
+                    .login_wake
+                    .wait_timeout_while(login, HOLD_LIMIT, |login| login.hold_write == Some(on))
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
             Some(if login.refuses_writes {
-                Err("refused".to_owned())
+                Err(LoginFault::Os("refused".to_owned()))
+            } else if login.writes_get_no_answer {
+                Err(LoginFault::NoAnswer)
             } else {
                 login.on = on;
                 Ok(())

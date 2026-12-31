@@ -16,7 +16,8 @@ use std::time::Duration;
 use ai_chatrooms::events::RecordingSink;
 use ai_chatrooms::remote::endpoint::{Limits, NetConfig, loopback_builder};
 use ai_chatrooms::remote::identity::{self, StoreKind, fault};
-use ai_chatrooms::remote::login::NOT_CHANGED;
+use ai_chatrooms::remote::login::{NO_ANSWER, NOT_CHANGED};
+use ai_chatrooms::remote::notices::LoginCall;
 use ai_chatrooms::remote::notices::{self, Answer, OsCall, ScriptedOs};
 use ai_chatrooms::remote::pairing::test_phone;
 use ai_chatrooms::remote::settings::{self as file, Settings};
@@ -738,8 +739,9 @@ async fn a_revoke_whose_counter_the_key_store_does_not_take_answers_an_error() {
 }
 
 /// P2-2 and P3-3: "Own relay" or "Start at login" at the same time as "Turn
-/// off" never leaves an endpoint, a state "on", or a file with
-/// `startAtLogin` and no `on`.
+/// off" never leaves an endpoint, a state "on", a file with `startAtLogin`
+/// and no `on`, or a login item (issue #624; the exact order is in
+/// `a_turn_off_during_the_write_on_leaves_no_item`).
 #[tokio::test]
 async fn a_change_at_the_same_time_as_turn_off_leaves_remote_access_off() {
     let rig = Rig::new();
@@ -769,6 +771,9 @@ async fn a_change_at_the_same_time_as_turn_off_leaves_remote_access_off() {
             !settings.on && !settings.start_at_login
         })
         .await;
+        // The switch turns off with remote access: no login item stays
+        // (review of PR #630, P2-2).
+        wait_until(|| !rig.os.login_item_now()).await;
         service.change(RemoteAccessChange::TurnOn).await.unwrap();
     }
     service.stop().await;
@@ -1846,5 +1851,165 @@ async fn the_os_answers_before_the_check_of_the_file() {
     );
     assert!(rig.os.login_writes().is_empty());
     rig.store.fail_reads(None);
+    service.stop().await;
+}
+
+/// "Reset" removes the login item: the switch turns off with remote access
+/// (review of PR #630, P2-3).
+#[tokio::test]
+async fn reset_removes_the_login_item() {
+    let rig = Rig::new();
+    let service = on_with_start_at_login(&rig).await;
+    service.change(RemoteAccessChange::Reset).await.unwrap();
+    assert_eq!(service.state(), RemoteState::Off);
+    wait_until(|| !rig.os.login_item_now()).await;
+    assert_eq!(rig.os.login_writes(), [true, false]);
+    service.stop().await;
+}
+
+/// While remote access is off and the OS still has the item (a removal that
+/// failed), the switch "off" works and removes it; "on" gives `conflict`
+/// (review of PR #630, P2-3).
+#[tokio::test]
+async fn the_switch_off_works_while_remote_access_is_off() {
+    let rig = Rig::new();
+    let service = on_with_start_at_login(&rig).await;
+    rig.os.refuse_login_writes(true);
+    service.change(RemoteAccessChange::TurnOff).await.unwrap();
+    wait_until(|| rig.os.login_writes().len() == 2).await;
+    rig.os.refuse_login_writes(false);
+    let view = page(&service).read_view().await;
+    assert_eq!(view.state, RemoteState::Off);
+    assert!(view.start_at_login, "on while off: {view:?}");
+    let error = service
+        .change(RemoteAccessChange::StartAtLogin { on: true })
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ai_chatrooms::error::ErrorKind::Conflict);
+    let view = service
+        .change(RemoteAccessChange::StartAtLogin { on: false })
+        .await
+        .unwrap();
+    assert!(!view.start_at_login, "{view:?}");
+    assert!(!rig.os.login_item_now());
+    assert_eq!(rig.os.login_writes(), [true, false, false]);
+    service.stop().await;
+}
+
+/// The switch "on" while a "Turn off" comes: the removal of the "Turn off"
+/// reaches the OS first, then the write "on" ends. The switch writes "off"
+/// again, so the item never stays on while remote access is off (review of
+/// PR #630, P2-2). The fake holds the write "on" to make this order.
+#[tokio::test]
+async fn a_turn_off_during_the_write_on_leaves_no_item() {
+    let rig = Rig::new();
+    rig.turned_on().await;
+    let service = rig.start().await;
+    rig.os.hold_login_writes_of(true);
+    let switch = {
+        let service = Arc::clone(&service);
+        tokio::spawn(async move {
+            service
+                .change(RemoteAccessChange::StartAtLogin { on: true })
+                .await
+        })
+    };
+    wait_until(|| rig.os.login_writes() == [true]).await;
+    tokio::time::timeout(AT_ONCE, service.change(RemoteAccessChange::TurnOff))
+        .await
+        .expect("Turn off waited for the switch")
+        .unwrap();
+    // The removal of the "Turn off" reaches the OS while the write "on"
+    // still waits.
+    wait_until(|| rig.os.login_writes() == [true, false]).await;
+    rig.os.release_login();
+    switch.await.unwrap().unwrap();
+    assert_eq!(service.state(), RemoteState::Off);
+    assert_eq!(rig.os.login_writes(), [true, false, false]);
+    assert!(!rig.os.login_item_now(), "the item stays off");
+    assert!(!page(&service).read_view().await.start_at_login);
+    service.stop().await;
+}
+
+/// A read that began before a change of the user keeps nothing: its old
+/// answer does not replace the answer after the change (review of PR #630,
+/// P3-1).
+#[tokio::test]
+async fn an_old_read_does_not_replace_the_answer_after_a_change() {
+    let rig = Rig::new();
+    rig.turned_on().await;
+    let service = rig.start().await;
+    rig.os.hold_next_login_read();
+    let old = {
+        let access = page(&service);
+        tokio::spawn(async move { access.read_view().await })
+    };
+    wait_until(|| rig.os.login_calls() == [LoginCall::Read]).await;
+    let view = service
+        .change(RemoteAccessChange::StartAtLogin { on: true })
+        .await
+        .unwrap();
+    assert!(view.start_at_login, "{view:?}");
+    rig.os.release_login();
+    let _ = old.await.unwrap();
+    assert!(service.view().start_at_login, "{:?}", service.view());
+    service.stop().await;
+}
+
+/// A refused write reads the OS again, so the view shows what the OS says
+/// with no other read of the page (review of PR #630, P3-1).
+#[tokio::test]
+async fn a_refused_write_shows_what_the_os_says() {
+    let rig = Rig::new();
+    let service = on_with_start_at_login(&rig).await;
+    rig.os.set_login_item_by_hand(false);
+    rig.os.refuse_login_writes(true);
+    let error = service
+        .change(RemoteAccessChange::StartAtLogin { on: true })
+        .await
+        .unwrap_err();
+    assert_eq!(error.message, NOT_CHANGED);
+    assert!(!service.view().start_at_login, "{:?}", service.view());
+    service.stop().await;
+}
+
+/// A write with no answer in time says so: the change can still happen
+/// (review of PR #630, P3-2).
+#[tokio::test]
+async fn a_write_with_no_answer_says_that_it_can_still_happen() {
+    let rig = Rig::new();
+    rig.turned_on().await;
+    let service = rig.start().await;
+    rig.os.login_writes_get_no_answer(true);
+    let error = service
+        .change(RemoteAccessChange::StartAtLogin { on: true })
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind, ai_chatrooms::error::ErrorKind::Io);
+    assert_eq!(error.message, NO_ANSWER);
+    assert!(
+        !rig.settings().start_at_login,
+        "the settings did not change"
+    );
+    service.stop().await;
+}
+
+/// The OS took the change and only remote.json was not written: the answer
+/// is success, and the page shows the OS (review of PR #630, P3-5).
+#[tokio::test]
+async fn a_failed_write_of_the_settings_after_the_os_write_is_no_error() {
+    let rig = Rig::new();
+    rig.turned_on().await;
+    let service = rig.start().await;
+    let temp = rig.dir.path().join(format!("{}.tmp", file::FILE));
+    std::fs::create_dir(&temp).unwrap();
+    let view = service
+        .change(RemoteAccessChange::StartAtLogin { on: true })
+        .await
+        .unwrap();
+    std::fs::remove_dir(&temp).unwrap();
+    assert!(view.start_at_login, "{view:?}");
+    assert!(rig.os.login_item_now());
+    assert!(!rig.settings().start_at_login, "the file was not written");
     service.stop().await;
 }

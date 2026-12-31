@@ -297,6 +297,43 @@ describe("each state of the switch", () => {
     expect(core.api.setRemoteAccess).toHaveBeenCalledWith({ kind: "start_at_login", on: false });
   });
 
+  test("after remote://changed the page reads again and shows what the OS says now (issue #624)", async () => {
+    const core = fakeCore({ ...ON, startAtLogin: true });
+    const { group } = await show(core);
+    const login = () =>
+      within(group()).getByRole<HTMLInputElement>("checkbox", { name: "Start at login" });
+    expect(login().checked).toBe(true);
+    const reads = core.api.getRemoteAccess.mock.calls.length;
+    await core.emit({ ...ON, startAtLogin: false });
+    expect(core.api.getRemoteAccess.mock.calls.length).toBe(reads + 1);
+    expect(login().checked).toBe(false);
+  });
+
+  test("the first read starts only when the listen call ends (the rule of events.rs)", async () => {
+    for (const listenFails of [false, true]) {
+      const core = fakeCore(ON);
+      const listening = deferred<() => void>();
+      core.api.listen.mockImplementationOnce(() => listening.promise);
+      const clock = testClock();
+      const view = render(
+        <RemoteAccessGroup
+          api={core.api}
+          now={clock.now}
+          every={clock.every}
+          formatTime={(at) => `time ${at}`}
+        />,
+      );
+      await settle();
+      expect(core.api.getRemoteAccess).not.toHaveBeenCalled();
+      await settle(() => {
+        if (listenFails) listening.reject(new Error("no events"));
+        else listening.resolve(() => undefined);
+      });
+      expect(core.api.getRemoteAccess).toHaveBeenCalledTimes(1);
+      view.unmount();
+    }
+  });
+
   test("off with no answer of the OS: no switch (issue #624)", async () => {
     const core = fakeCore({
       ...OFF,

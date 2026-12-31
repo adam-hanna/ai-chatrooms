@@ -1669,10 +1669,8 @@ impl Service {
     async fn turn_off(self: &Arc<Self>, by: OffBy) -> Result<(), CommandError> {
         let (known, count) = self.off_now();
         // The switch "Start at login" turns off with remote access (section
-        // 13.2). A phone does not change the login item (issue #624).
-        if matches!(by, OffBy::User) {
-            self.remove_login_after_off();
-        }
+        // 13.2), also at a "Turn off" from a phone. Best effort, in a task.
+        self.remove_login_after_off();
         let marked = self.mark_off().await;
         self.pairing_changed();
         self.shut(CloseCode::RemoteOff).await;
@@ -1855,28 +1853,50 @@ impl Service {
     /// The switch "Start at login": the only change that adds the login
     /// item (section 13.2; issue #624). It writes the OS first, then the
     /// settings, then reads the OS again for the view. When the OS does not
-    /// take the change, the settings do not change.
+    /// take the change, the settings do not change. When the OS took it and
+    /// only the settings were not written, the answer is success: the OS is
+    /// the record, and the next read shows it.
     async fn set_start_at_login(self: &Arc<Self>, on: bool) -> Result<(), CommandError> {
         let _op = self.op.lock().await;
-        // The state is read under `op`: a "Turn off" cannot come between the
-        // check and the write.
-        if on && self.lock().remote != RemoteState::On {
-            return Err(CommandError::new(
-                ErrorKind::Conflict,
-                "Start at login works only while remote access is on.",
-            ));
-        }
+        // "Turn off" does not take `op` (section 9.4), so it can come after
+        // this check. The count `offs` finds it after the write.
+        let offs = {
+            let st = self.lock();
+            if on && st.remote != RemoteState::On {
+                return Err(CommandError::new(
+                    ErrorKind::Conflict,
+                    "Start at login works only while remote access is on.",
+                ));
+            }
+            st.offs
+        };
         let written = self.write_login(on).await?;
+        if written && on && self.lock().offs != offs {
+            // A "Turn off" came during the write: its removal can have
+            // reached the OS first. The switch turns off with remote access,
+            // so the last write is "off".
+            tracing::info!("remote access turned off during the write of the login item");
+            if let Err(error) = self.write_login(false).await {
+                tracing::warn!(message = %error.message, "the login item stays on while remote access is off");
+            }
+        }
         let saved = self
             .edit_locked(|settings| {
                 settings.start_at_login = on;
                 Ok(())
             })
             .await;
-        if written {
-            self.read_login().await;
+        if !written {
+            return saved;
         }
-        saved
+        self.read_login().await;
+        if let Err(error) = &saved {
+            tracing::warn!(
+                message = %error.message,
+                "the login item changed, but remote.json was not written; the page shows the OS"
+            );
+        }
+        Ok(())
     }
 
     async fn set_own_relay(self: &Arc<Self>, url: Option<String>) -> Result<(), CommandError> {

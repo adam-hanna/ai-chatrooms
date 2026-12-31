@@ -6,14 +6,14 @@
 //! **The OS is the record (issue #624).** The page shows what the OS says,
 //! not what the app wrote: the service of remote access reads the login
 //! item when the page reads its state and after each change
-//! (`crate::remote`). The user can remove the item in the settings of the
-//! OS, and the app then shows it as off.
+//! (`crate::remote::login`). On macOS and Linux the plugin reads only that
+//! the file of the entry exists (issue #631).
 //!
 //! **Only a change of the user writes.** The app writes the login item only
-//! for a change at the computer: the switch "Start at login", and "Turn off"
-//! and "Reset" there (the switch turns off with remote access). No start of
-//! the app, no "Turn on", no other setting, no update and no read writes
-//! it. So the app never adds again an item that the user removed. This
+//! for a change of the user: the switch "Start at login", and each "Turn
+//! off" and "Reset", from the computer or from a phone (the switch turns off
+//! with remote access). No start of the app, no "Turn on", no other
+//! setting, no update and no read writes it. So the app never adds again an item that the user removed. This
 //! module has no rule of its own: it reads and writes when the service asks.
 //!
 //! **Only through [`LoginItem`].** The real one is the plugin
@@ -98,8 +98,24 @@ pub fn sync(item: &dyn LoginItem, wanted: bool) -> Result<bool, String> {
 /// answer is only logged (review of PR #601, P3-2).
 pub const LIMIT: Duration = Duration::from_secs(2);
 
-/// The text of an answer that did not come in [`LIMIT`].
-pub const NO_ANSWER: &str = "the OS did not answer in time";
+/// Why a call of the login item gave no value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoginFault {
+    /// No answer in [`LIMIT`], or the thread of the login item ended. A
+    /// write can still end later on the thread.
+    NoAnswer,
+    /// The OS answered with an error.
+    Os(String),
+}
+
+impl std::fmt::Display for LoginFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoAnswer => f.write_str("the OS did not answer in time"),
+            Self::Os(text) => f.write_str(text),
+        }
+    }
+}
 
 /// One job for the thread of the login item.
 enum Job {
@@ -158,8 +174,8 @@ impl LoginWorker {
     ///
     /// # Errors
     ///
-    /// The text of the OS, or [`NO_ANSWER`].
-    pub fn read(&self) -> Result<bool, String> {
+    /// [`LoginFault`].
+    pub fn read(&self) -> Result<bool, LoginFault> {
         self.run(Job::Read, || self.item.is_enabled())
     }
 
@@ -169,9 +185,9 @@ impl LoginWorker {
     ///
     /// # Errors
     ///
-    /// The text of the OS, or [`NO_ANSWER`]: then the write can still end
-    /// on the thread.
-    pub fn write(&self, wanted: bool) -> Result<bool, String> {
+    /// [`LoginFault`]: after [`LoginFault::NoAnswer`] the write can still
+    /// end on the thread.
+    pub fn write(&self, wanted: bool) -> Result<bool, LoginFault> {
         let result = self.run(
             |reply| Job::Write(wanted, reply),
             || sync(self.item.as_ref(), wanted),
@@ -184,30 +200,29 @@ impl LoginWorker {
         &self,
         job: impl FnOnce(Sender<Result<bool, String>>) -> Job,
         here: impl FnOnce() -> Result<bool, String>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, LoginFault> {
         let sender = self
             .tx
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let Some(sender) = sender else {
-            return here();
+            return here().map_err(LoginFault::Os);
         };
         let (reply, answer) = channel();
         if sender.send(job(reply)).is_err() {
-            return here();
+            return here().map_err(LoginFault::Os);
         }
         match answer.recv_timeout(LIMIT) {
-            Ok(result) => result,
-            Err(RecvTimeoutError::Timeout) => Err(NO_ANSWER.to_owned()),
-            Err(RecvTimeoutError::Disconnected) => {
-                Err("the thread of the login item ended".to_owned())
+            Ok(result) => result.map_err(LoginFault::Os),
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                Err(LoginFault::NoAnswer)
             }
         }
     }
 }
 
-fn log_write(on: bool, result: &Result<bool, String>, late: bool) {
+fn log_write<E: std::fmt::Display>(on: bool, result: &Result<bool, E>, late: bool) {
     match result {
         Ok(true) => tracing::info!(on, late, "the login item of the app changed"),
         Ok(false) => {}
@@ -336,7 +351,7 @@ pub(crate) mod tests {
         };
         let worker = LoginWorker::new(Arc::new(item.clone()));
         let start = Instant::now();
-        assert_eq!(worker.write(true), Err(NO_ANSWER.to_owned()));
+        assert_eq!(worker.write(true), Err(LoginFault::NoAnswer));
         let waited = start.elapsed();
         assert!(waited >= LIMIT, "{waited:?}");
         assert!(waited < LIMIT * 2, "{waited:?}");
@@ -378,7 +393,7 @@ pub(crate) mod tests {
             ..FakeLoginItem::default()
         };
         let worker = LoginWorker::new(Arc::new(item.clone()));
-        assert_eq!(worker.read(), Err("no answer".to_owned()));
+        assert_eq!(worker.read(), Err(LoginFault::Os("no answer".to_owned())));
         assert_eq!(*item.calls.lock().unwrap(), ["is_enabled"]);
     }
 }
