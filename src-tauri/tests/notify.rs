@@ -22,7 +22,7 @@ use ai_chatrooms::hub::{HubHandle, PostOrigin, SupervisorLink, spawn_hub};
 use ai_chatrooms::model::{
     ApprovalId, ApprovalState, ApprovalView, MemberId, MemberState, MemberStatus, MemberView,
     MessageDraft, NewAgent, NewRoom, NotificationSettings, PermissionPreset, ProviderId, Room,
-    RoomAction, RoomEventKind, RoomEventView, RoomSettings, RoomSummary, Route,
+    RoomAction, RoomEventKind, RoomEventView, RoomId, RoomSettings, RoomSummary, Route,
 };
 use ai_chatrooms::notify::{
     Desktop, NoticeKind, Notices, Notifier, NotifierOptions, Permission, PhoneNotice, PhoneNotices,
@@ -39,6 +39,11 @@ const MARKER: &str = "SECRET-MARKER-4242";
 /// The window of the tests.
 const WINDOW: Duration = Duration::from_millis(300);
 
+/// The time limit of one desktop call or store read of the notifier in the
+/// tests. It is longer than each [`Hold`], so that a held focus check does
+/// not end at the limit (the notifier then opens the window in the hold).
+const CALL_LIMIT: Duration = Duration::from_secs(30);
+
 /// A stand-in desktop that records each notice.
 struct RecordingDesktop {
     focused: AtomicBool,
@@ -50,6 +55,10 @@ struct RecordingDesktop {
     shown: Mutex<Vec<String>>,
     /// While a test holds this lock, `is_focused` waits.
     gate: Mutex<()>,
+    /// While `true`, `is_focused` waits ([`RecordingDesktop::hold`]).
+    held: AtomicBool,
+    /// `true` when a focus check waits for the end of a hold.
+    holding: AtomicBool,
 }
 
 impl RecordingDesktop {
@@ -61,7 +70,25 @@ impl RecordingDesktop {
             grant_on_request: AtomicBool::new(true),
             shown: Mutex::new(Vec::new()),
             gate: Mutex::new(()),
+            held: AtomicBool::new(false),
+            holding: AtomicBool::new(false),
         })
+    }
+
+    /// Holds the task of the notifier at its next focus check, until
+    /// [`Hold::release`]. The task adds a draft to its desktop window only
+    /// after that check, and it takes the next signal only after it, so no
+    /// window of a later signal starts in the hold. (The first draft goes
+    /// to the window of the phones before the check.) The steps of a test
+    /// in the hold thus all come before the end of the window, also when
+    /// the store writes of the hub are slow (issue #657).
+    fn hold(self: &Arc<Self>) -> Hold {
+        self.holding.store(false, Ordering::SeqCst);
+        self.held.store(true, Ordering::SeqCst);
+        Hold {
+            desktop: Arc::clone(self),
+            start: Instant::now(),
+        }
     }
 
     fn shown(&self) -> Vec<String> {
@@ -76,8 +103,45 @@ impl RecordingDesktop {
     }
 }
 
+/// A hold of the notifier task ([`RecordingDesktop::hold`]). A drop also
+/// ends the hold (for example at a failed assertion).
+struct Hold {
+    desktop: Arc<RecordingDesktop>,
+    start: Instant,
+}
+
+impl Hold {
+    /// Waits until the notifier task waits in the held focus check, then
+    /// ends the hold. The wait proves that the hold caught the first draft:
+    /// else no window could start, and the test would prove nothing.
+    async fn release(self) {
+        while !self.desktop.holding.load(Ordering::SeqCst) {
+            assert!(
+                self.start.elapsed() < Duration::from_secs(10),
+                "the notifier made no focus check in the hold"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            self.start.elapsed() < CALL_LIMIT,
+            "the hold took longer than the call limit of the notifier"
+        );
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.desktop.held.store(false, Ordering::SeqCst);
+    }
+}
+
 impl Desktop for RecordingDesktop {
     fn is_focused(&self) -> bool {
+        // The notifier runs this in a blocking thread, never in its task.
+        while self.held.load(Ordering::SeqCst) {
+            self.holding.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let _gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         self.focused.load(Ordering::SeqCst)
     }
@@ -122,6 +186,7 @@ fn options() -> NotifierOptions {
     NotifierOptions {
         window: WINDOW,
         focus_cache: Duration::ZERO,
+        call_limit: CALL_LIMIT,
         ..NotifierOptions::default()
     }
 }
@@ -530,16 +595,28 @@ async fn a_deleted_room_and_a_missing_member_give_no_notice() {
     let h = Harness::new().await;
     let room = h.room("billing").await;
     let member = h.member(&room, "impl").await;
+    // The close and the delete are store writes. On a slow machine they can
+    // end after the window (issue #657): the hold starts the window after
+    // the delete.
+    let hold = h.desktop.hold();
     h.approval(&room, &member, "a1", ApprovalState::Open);
     h.hub
         .set_room_state(room.id.clone(), RoomAction::Close)
         .await
         .unwrap();
     h.hub.delete_room(room.id.clone()).await.unwrap();
+    hold.release().await;
     // A row that is gone at the read: a member of no room.
     let ghost = MemberId::from("ghost");
     let kept = h.room("kept").await;
     h.approval(&kept, &ghost, "a2", ApprovalState::Open);
+    // A room that the store does not have: no `room://deleted` came, so
+    // only the read of the room at the end of the window stops the notice
+    // (review of PR #658).
+    let mut lost = kept.clone();
+    lost.id = RoomId::from("no-such-room");
+    let member = h.member(&kept, "impl").await;
+    h.approval(&lost, &member, "a3", ApprovalState::Open);
     tokio::time::sleep(WINDOW * 3).await;
     assert!(h.desktop.shown().is_empty(), "{:?}", h.desktop.shown());
 }
@@ -624,6 +701,9 @@ async fn a_fact_that_ends_in_the_window_gives_no_notice() {
     let room = h.room("billing").await;
     let member = h.member(&room, "impl").await;
     let other = h.member(&room, "review").await;
+    // The status changes are store writes: the hold keeps them in the
+    // window (issue #657).
+    let hold = h.desktop.hold();
     // Two requests; the user answers one in the tray during the window.
     h.approval(&room, &member, "a1", ApprovalState::Open);
     h.approval(&room, &other, "a2", ApprovalState::Open);
@@ -632,6 +712,7 @@ async fn a_fact_that_ends_in_the_window_gives_no_notice() {
     h.status(&member, MemberState::Idle, None).await;
     h.status(&member, MemberState::Error, None).await;
     h.status(&member, MemberState::Starting, None).await;
+    hold.release().await;
     assert_eq!(
         h.notices(1).await,
         ["\"billing\": \"review\" needs approval"]
@@ -652,7 +733,7 @@ async fn emit_never_waits_for_the_task_and_a_full_queue_loses_only_signals() {
         store,
         NotifierOptions {
             capacity: 8,
-            call_limit: Duration::from_secs(30),
+            call_limit: CALL_LIMIT,
             ..options()
         },
     )
@@ -835,7 +916,16 @@ async fn a_real_core_sends_one_approval_notice_and_its_shutdown_ends_in_time() {
         assert!(start.elapsed() < Duration::from_secs(10), "no notice");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert_eq!(state().await, MemberState::NeedsApproval);
+    // The state comes through the machine and a store write of the hub,
+    // which nothing orders before the notice (review of PR #658). The
+    // request stays open, so the state stays once it came.
+    let asked = Instant::now();
+    let mut now = state().await;
+    while now != MemberState::NeedsApproval && asked.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        now = state().await;
+    }
+    assert_eq!(now, MemberState::NeedsApproval);
     tokio::time::sleep(WINDOW * 3).await;
     assert_eq!(
         desktop.shown(),
@@ -973,6 +1063,9 @@ async fn a_notice_that_the_settings_turn_off_or_that_ends_in_the_window_never_re
         .await
         .unwrap();
     let phones = h.phones();
+    // The status changes are store writes: the hold keeps them in the
+    // window (issue #657).
+    let hold = h.desktop.hold();
     // The switch "approval" is off.
     h.approval(&room, &member, "a1", ApprovalState::Open);
     // The error of "review" ends in the window: "still true" is false.
@@ -982,6 +1075,7 @@ async fn a_notice_that_the_settings_turn_off_or_that_ends_in_the_window_never_re
     // The error of "impl" stays, and its switch is on.
     h.status(&member, MemberState::Idle, None).await;
     h.status(&member, MemberState::Error, None).await;
+    hold.release().await;
     let notices = h.phone_notices(&phones, 1).await;
     let texts: Vec<&str> = notices.iter().map(|notice| notice.text.as_str()).collect();
     assert_eq!(texts, ["\"billing\": \"impl\" stopped with an error"]);
