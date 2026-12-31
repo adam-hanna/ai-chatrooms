@@ -12,7 +12,7 @@
 
 ## What can leave your computer {#what-can-leave}
 
-The app itself sends only the requests of the updater to another computer: the [update check](#update-check) and, after your click, the download. While you turn on [remote access](../guide/remote-access) (off by default), the app also connects to your paired phones, through a relay when no direct path exists, and publishes the relay URL of the computer in a public lookup service. The content of these connections is encrypted from end to end. The relay and the lookup service see the IP addresses and the times: see [Relays](../guide/remote-access#relays). Each CLI sends the text of its turns to its provider. That text can hold each file that the agent reads.
+The app itself sends only the requests of the updater to another computer: the [update check](#update-check) and, after your click, the download. While [remote access](../guide/remote-access) is on (it is off by default), the app also connects to your paired phones, through a relay when no direct path exists, and publishes the relay URL of the computer in a public lookup service. The content of these connections is encrypted from end to end. "The company that runs the relay can see your IP address and when you use the app, but not what you write. A relay that does not follow its protocol can also show all the IP addresses of this computer, also those of your local network, to a device of its choice." "While remote access is on, a device that knows the address of this computer in the app can find its IP addresses. A removed phone and a person who saw the QR code know this address." See [Before you turn it on](../guide/remote-access#before) and [Relays](../guide/remote-access#relays). Each CLI sends the text of its turns to its provider. That text can hold each file that the agent reads.
 
 - The app sets no read limit for an agent. A Codex agent on Ask or Edit in worktree runs a command that only reads with no request, also for a file outside its working folder, for example in your home folder. For Claude Code such a read on Edit in worktree was not tested. See [What an agent can read](../guide/permissions#reads).
 - On the API-key route, a command of the agent can read the key from its environment.
@@ -47,6 +47,7 @@ From version 0.2.0, the data folder also holds:
 
 - The folder `backups/` with the [database copies](../install#database-copy). A copy holds the text of your rooms. The folder and each copy are private to your account, as the database is (mode 0700 and 0600). Delete room deletes each copy first.
 - During and after an update, the file `update.json`: the versions and the result of the last install. The app deletes it when the next start is complete.
+- With [remote access](../guide/remote-access): `remote.json` (the settings of remote access and the list of paired phones, with a check that only the key in the key store of your system can make), `remote-seen.json` (when each phone was last seen), and the marks `remote-off` and `remote-close-told`. The keys themselves are only in the key store of your system. **Reset remote access…** deletes `remote.json`, `remote-seen.json` and the keys.
 
 The webview of the app keeps its own data:
 
@@ -60,7 +61,7 @@ The worktrees of the agents are in each repository, in `.aichatrooms/worktrees/`
 ## The log files {#logs}
 
 - The log file is `logs/aichatrooms.log` in the data folder. At 10 MiB, the app starts a new file and keeps at most 5 files (`aichatrooms.log` to `aichatrooms.log.4`), thus at most about 50 MiB on disk.
-- The default log level is `info`. At this level, the log holds no message bodies and no tool inputs. It holds paths, for example the path of the data directory, which holds your user name. For each CLI, it holds whether the app found it, whether it is logged in, and whether it is usable.
+- The default log level is `info`. At this level, the log holds no message bodies and no tool inputs. With remote access, it holds one line for each change of the list of phones, each first connection and each change that a phone makes. Such a line names the phone only by its short key (8 characters), and a change only by the name of its command, with no arguments. The phone app keeps its own log on the phone (**Show the log** in **This phone**). It holds paths, for example the path of the data directory, which holds your user name. For each CLI, it holds whether the app found it, whether it is logged in, and whether it is usable.
 
 ::: danger At RUST_LOG=debug, the log files hold private data
 They hold message bodies and tool inputs, which can hold source code, secrets that an agent read, or other private text. They can also hold the outputs of the CLIs that the app never logs at the default level: the e-mail address, the organization and the plan of your account, the content of your Claude settings files, and your Codex configuration with the arguments and variables of each MCP server (these can hold tokens). The files can grow to about 50 MiB on disk, and they stay on disk until newer lines replace them.

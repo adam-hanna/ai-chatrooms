@@ -1,10 +1,10 @@
 # The phone app
 
-From version 0.2.0, AI Chatrooms has a phone app for Android and for the iPhone. It is a second screen of the desktop app: you read and control your rooms from the phone, from any network. The agents still run on your computer. The phone stores no room, no message and no transcript: it shows what the computer sends.
+From version 0.2.0, AI Chatrooms has a phone app for Android and for the iPhone. It is a second screen of the desktop app: you read and control your rooms from the phone, on the network of the computer or through the internet. The agents still run on your computer. The phone stores no room, no message and no transcript: it shows what the computer sends.
 
 - The phone app needs [remote access](./remote-access) on the computer. The computer must be on and awake, and the desktop app must run.
 - The iPhone app is **experimental**. It has no signature: you sign it yourself with your Apple ID.
-- **Nothing of the phone app ran on a real phone before the release.** The tests ran on a computer, in a browser, on an Android emulator and on an iPhone simulator. Expect faults, and [report them](../reference/limits-and-troubleshooting#report-a-problem).
+- **Nothing of the phone app ran on a real phone before the release.** The tests ran only on a computer: the screens in tests and in a headless browser with a fake computer, and the Rust code of the phone with a mock computer. Expect faults, and [report them](../reference/limits-and-troubleshooting#report-a-problem).
 
 ## Install on Android {#android}
 
@@ -14,7 +14,7 @@ The release has one file for Android phones with an arm64 processor: `AI-Chatroo
 2. Install it on the phone. Either open the file on the phone and let Android install an app from this source, or connect the phone to a computer with USB debugging on and run `adb install AI-Chatrooms_<version>_android-arm64.apk`.
 3. For a new version, install the new `.apk` over the old one. Android refuses an `.apk` with another signature: for an `.apk` that you built and signed yourself, remove the app first, then pair again.
 
-Google starts to ask for a registered developer for each app on certified Android phones, in some countries now and in all countries from 2027. The app is not registered. Where this applies, Android can refuse the install, or ask for a longer way.
+Google starts to ask for a registered developer for each app on certified Android phones: in some countries now, and "in 2027 and beyond" in all countries. The app is not registered. Where this applies, Android can refuse the install, or ask for a longer way.
 
 ## Install on the iPhone (experimental) {#iphone}
 
@@ -35,14 +35,14 @@ You can build the `.apk` and the `.ipa` from the source. The developer guide [`d
 
 Only the computer can let a phone in. Do these steps at the computer, with the phone next to you.
 
-1. At the computer, open **Settings**, group **Remote access**, and turn it on ([Turn it on](./remote-access#turn-on)).
+1. Read [Before you turn it on](./remote-access#before). Set a screen lock on the phone. At the computer, open **Settings**, group **Remote access**, and turn it on ([Turn it on](./remote-access#turn-on)).
 2. Select **Pair a phone**. The page shows a QR code. "This text is like a password for 5 minutes." A code is good for 5 minutes and for one try. **Show as text** shows the same code as text. The app has no Copy button, because other programs, also agents, can read the clipboard.
 3. On the phone, open the app and select **Pair a computer**.
    - On Android, select **Scan the code** and scan the QR code.
-   - On the iPhone, the app cannot scan yet. At the computer, select **Show as text**. On the phone, type the text into "The text that the computer shows".
+   - On the iPhone, the app cannot scan yet. At the computer, select **Show as text**. On the phone, type the text into "The text that the computer shows". The text has about 150 characters or more: it starts with `aichatrooms-pair:1?id=`, then two groups of 64 characters (the digits 0 to 9 and the letters a to f), then the relay and the name of the computer. Type it within the 5 minutes. A wrong text uses up the one try: then make a new code at the computer.
    - On each phone you can also type or paste the text. Then select **Pair**.
 4. The phone shows a number with six digits, and the computer shows a question with the name of the phone and a number: "Allow only when your phone shows the same number. If your phone shows an error or no number, choose Do not allow."
-5. Select **Allow** only when the two numbers are the same. Close the question or select **Do not allow** for each question that you did not expect.
+5. Select **Allow** only when the two numbers are the same. Close the question or select **Do not allow** for each question that you did not expect. Do not press Return in this question: on macOS, Return can choose **Allow**.
 
 The phone then shows the rooms of the computer. One phone can pair with more than one computer, and the list **Computers** of the phone shows each one. A computer holds at most 8 phones.
 
@@ -54,7 +54,7 @@ The phone shows the same parts as the desktop app, one page at a time: the list 
 
 - **A long tool result** in the view "Agents" loads only when you tap it, to save mobile data.
 - **The New room wizard** has a folder browser: folders only, in your home folder and in the folders of your rooms. It does not show hidden folders, so it does not reach iCloud Drive or other cloud folders in `~/Library` on macOS. Make a room in such a folder at the computer; after that, the phone can open the folder of that room. When macOS asks at the computer for access to a folder, the phone says that the computer asks for permission: answer there, or choose another folder.
-- **Only at the computer:** pairing, turning remote access on, the settings of remote access, updates, the export, the choice of a CLI file and the data folder. A phone can only take rights away: remove itself or another phone, and turn remote access off.
+- **Only at the computer:** pairing, turning remote access on, the settings of remote access, updates, the export, the choice of a CLI file and the data folder. In remote access, a phone can only take rights away: remove itself or another phone, and turn remote access off.
 - **When two screens change the same value**, the last change wins, and the other screen shows the new value. A form that you changed keeps your text and says "This changed while this form was open."
 - **The connection.** The phone connects directly when it can, else through a relay ([Relays](./remote-access#relays)). While it connects, the phone shows **Connecting**, with **Choose another computer**. With no connection, the line at the top of the phone says why, and the phone shows the last state that it read. When the phone does not know if an action was done, it says "It is not known if this action was done. Look before you try again."
 
@@ -64,7 +64,7 @@ The phone uses its own screen lock: your face, your fingerprint or the code of t
 
 - **The app lock** is on by default. After 5 minutes in the background, the app locks: "Unlock it with the screen lock of the phone: your face, your fingerprint or the code. The app shows nothing of your computer while it is locked." To turn the lock off in **This phone**, the phone asks for its screen lock first.
 - **Risky actions** ask for the screen lock each time, before the phone sends them: Full auto for a new or changed agent (also as a default), the switch "Full auto for every agent" when it goes on, "Always allow", the trust of a repository, "Use my API key", the delete of a room or a worktree, "Remove another phone" and "Turn off remote access". The question of the phone names the action, the room and the agent. For "Always allow" it shows the words of the rule.
-- **The exact rule of "Always allow"** for a whole command is refused on the phone: "The phone cannot show what this action does, so it does not send it. Do it at the computer."
+- **The exact rule of "Always allow"** for a whole command, and a rule with more than 160 characters, are refused on the phone: "The phone cannot show what this action does, so it does not send it. Do it at the computer."
 - **A phone with no screen lock** cannot do a risky action: "This phone has no screen lock, so the app cannot ask for your confirmation. Set a PIN or a screen lock on the phone first." Its app lock then opens with one tap. Set a screen lock on the phone.
 
 The confirmation protects a phone that somebody else holds while it is open. A paired phone has the rights of your user account on the computer, because it can start an agent on Full auto.
@@ -74,6 +74,7 @@ The confirmation protects a phone that somebody else holds while it is open. A p
 The phone shows a notification for the same events as the computer: an agent needs approval, an agent stops with an error, a message waits for your decision, a room is quiet, an agent now uses your API key. It also tells you when a new phone connects to the computer.
 
 - "You get notifications only while the app runs. iPhone stops the app a short time after you leave it. Android can stop it too." There is no push server.
+- The phone asks for the permission to show notifications after an unlock or a pairing. Without the permission, the phone shows no notification.
 - By default a notification says only what happened, for example "An approval waits", with no room and no agent name, because other people can see a locked phone. The switch **Show room and agent names** in **This phone** adds the names.
 - The phone has its own switch for each kind. "The switches of the computer also apply: the phone can only turn off a notice that the computer sends, never turn on one that the computer turned off."
 - The phone shows no notification for the room that is open on its screen.
@@ -88,22 +89,24 @@ On the phone, **Settings** has the group **This phone**:
 - **Remove another phone**: the short key of this phone, and a field for the short key of another phone (below).
 - **Remote access**: **Turn off remote access…**. "Turn off remote access on the computer? Each phone loses its connection. Only a person at the computer can turn it on again."
 - **About**: the version of the phone app, and **Show the log**.
-- **Start again on this phone**: "This removes the key of this phone, its list of computers and its settings. Then pair each computer again. The computers still list this phone: remove it there." It works also while the app is locked.
+- **Start again**: **Start again on this phone**. "This removes the key of this phone, its list of computers and its settings. Then pair each computer again. The computers still list this phone: remove it there." It works also while the app is locked.
 
 ## If you lose your phone {#lost-phone}
 
 "If you lose your phone, remove it at the computer as soon as you can. From the phone app you cannot let a phone in, only remove one."
 
-- **At the computer:** Settings, **Remote access**, **Paired phones**, **Remove** next to the phone. Its connection ends at once.
-- **From a second paired phone:** **This phone**, **Remove another phone**. Type the short key of the lost phone: 8 characters, the digits 0 to 9 and the letters a to f. The computer shows the short key of each phone in its list ("Key …"), and **This phone** shows the short key of the phone itself. Write down the short key of each phone before you need it. The second phone can also turn remote access off.
+- **While remote access is off, no phone can connect.** But **Turn off** keeps each pairing, also from a phone: when you turn remote access on again, the lost phone can connect again.
+- **Remove only the lost phone, at the computer.** The list **Paired phones** shows only while remote access is on. So turn remote access on, and at once select **Remove** next to the lost phone. Until your click, the lost phone can connect. After the click, its connection ends at once.
+- **Remove each phone, at the computer.** Select **Reset remote access…** in Settings, group **Remote access**. It works while remote access is off, and it does not turn remote access on. Your computer asks first: "The app makes a new key and forgets each paired phone. Each phone must pair again." Reset also turns remote access and **Start at login** off, and sets **Keep the computer awake** and **Own relay** back to their defaults ("While agents work", no own relay). Then pair your other phones again.
+- **From a second paired phone, while remote access is on.** **This phone**, **Remove another phone**. Type the short key of the lost phone: 8 characters, the digits 0 to 9 and the letters a to f. The computer shows the short key of each phone in its list ("Key …"), and **This phone** shows the short key of the phone itself. Write down the short key of each phone before you need it. The second phone can also turn remote access off, but that keeps the pairing of the lost phone.
 
-With only one phone, you can do nothing until you are at the computer. Until then the lost phone keeps its access, behind the screen lock of the phone and the app lock.
+With only one phone, you can do nothing until you are at the computer. Until then the lost phone keeps its access, behind the screen lock of the phone and the app lock. On a phone with no screen lock, the app lock opens with one tap. A person who holds such a phone can then do each action that does not ask for the screen lock: for example, send a message to an agent that already runs on Full auto, or answer an approval with **Allow once**. So set a screen lock on the phone before you pair it.
 
 ## Limits {#limits}
 
 - Nothing ran on a real phone, on mobile data or through a public relay before the release.
 - The phone works only while the computer is on and awake and the desktop app runs. A laptop sleeps when it is closed.
-- The iPhone app is experimental: it has no signature, a free Apple ID signature lasts 7 days, the app cannot scan the QR code, and nobody checked yet that the app switcher of iOS hides the screen of a locked app.
+- The iPhone app is experimental: it has no signature, a free Apple ID signature lasts 7 days, the app cannot scan the QR code, and nobody checked yet that the app switcher of iOS hides the screen of a locked app. Its list of computers is not left out of the iCloud backup. The list holds the address of each computer in the app, and a device that knows this address can find the IP addresses of the computer while remote access is on.
 - Notifications come only while the app runs.
 - A phone and a computer connect only with the same major and minor version of the app. Update the phone app when you update the desktop app to a new minor version.
 - [Remote access](./remote-access) gives the limits of the relays and the questions of macOS after an update.

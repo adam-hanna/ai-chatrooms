@@ -32,24 +32,15 @@ The installer has no signature, so Windows shows a warning before it runs. It ne
 
 Use the Debian package on Debian 12 or later and Ubuntu 22.04 or later, and the AppImage on other distributions with glibc 2.35 or later, on x64. Both need git. The preview did not run with a real CLI. [Linux (preview)](https://adam-hanna.github.io/ai-chatrooms/install#linux) gives each step and the limits.
 
-## Phone app (from version 0.2.0)
+### Phone app (from version 0.2.0)
 
-A phone app for Android and the iPhone controls the app on your computer from any network. It needs remote access on the computer, which is off by default and is a preview with no promise. The computer must be on and awake, and the app must run. **Nothing of the phone app ran on a real phone before the release.** [The phone app](https://adam-hanna.github.io/ai-chatrooms/guide/phone) and [Remote access](https://adam-hanna.github.io/ai-chatrooms/guide/remote-access) give each step and each limit.
-
-- **Android:** install `AI-Chatrooms_<version>_android-arm64.apk` from the release, on the phone or with `adb install`.
-- **iPhone (experimental):** the `.ipa` has no signature. Sign it with your Apple ID in a signing tool, for example AltStore or Sideloadly, on a Mac or a Windows computer. The tool gets your Apple ID login and the app: use a tool that you trust. With a free Apple ID a signature lasts 7 days. AltStore signs again from the phone only while its helper program runs on a computer on the same Wi-Fi, so a trip of more than 7 days ends the use of the app until you are back. iOS 16 and later need Developer Mode on the phone. At the first start, allow "Local Network": without it, a direct connection on Wi-Fi does not work, and the relay works.
-- **Pair** at the computer only: Settings, **Remote access**, turn it on, **Pair a phone**. On the phone, **Pair a computer**: scan the QR code (Android), or type the text of **Show as text** (the iPhone app cannot scan yet). Select **Allow** only when the computer and the phone show the same number.
-- "A paired phone can do almost all that you can do at this computer. Pair only your own phone." On Windows and Linux, a program that runs as your user, also an agent that runs a command with no sandbox, can turn on remote access and let in a device of its choice.
-- **Relays.** With no own relay, the app uses the free public relays of the company behind iroh. The company says that they are for "development and hobby use only", and: "We recommend against using public relays for sensitive or confidential data." The content is encrypted from end to end, but the relay sees the IP addresses, the times and the amounts of data. With an own relay, the app still uses the public lookup service of that company: it gets the URL of your relay, and it sees the IP address of the computer and when remote access is on.
-- **Notifications** come only while the phone app runs. There is no push server.
-- **A lost phone:** remove it at the computer as soon as you can (Settings, **Remote access**, **Remove**), or from a second paired phone with its short key. From the phone app you cannot let a phone in, only remove one.
-- **macOS after an update:** the app has an ad-hoc signature, so after an update macOS can ask for your password at the computer before the app reads the key of remote access. Until somebody answers, the phone cannot connect.
+A phone app for Android and the iPhone controls the app on your computer. It needs remote access, which is a preview and is off by default, and the iPhone app is experimental. Nothing of the phone app ran on a real phone before the release. "A paired phone can do almost all that you can do at this computer. Pair only your own phone." [The phone app](https://adam-hanna.github.io/ai-chatrooms/guide/phone) and [Remote access](https://adam-hanna.github.io/ai-chatrooms/guide/remote-access) give each step and each limit.
 
 ## Privacy
 
 - The app keeps its data on your computer. It has no account and no telemetry.
 - From version 0.2.0, the app asks GitHub for one public file to find a new version. The requests hold no identifier and no data of your rooms. The switch "Check for updates" in the settings turns it off.
-- Remote access (from version 0.2.0, off by default) connects the computer to your paired phones, through a relay when no direct path exists. The relay and the lookup service see the IP addresses and the times, not the content.
+- Remote access (from version 0.2.0, off by default) connects the computer to your paired phones, through a relay when no direct path exists. The content is encrypted from end to end. "The company that runs the relay can see your IP address and when you use the app, but not what you write. A relay that does not follow its protocol can also show all the IP addresses of this computer, also those of your local network, to a device of its choice." "While remote access is on, a device that knows the address of this computer in the app can find its IP addresses. A removed phone and a person who saw the QR code know this address." See [Before you turn it on](https://adam-hanna.github.io/ai-chatrooms/guide/remote-access#before).
 - Agents run on your subscription login. The app needs no API key and stores no credential. The one exception, from version 0.2.0: the keys of remote access, only in the key store of your system.
 - The agent CLIs send your prompts and the files that the agents read to their providers, as they do in a terminal.
 - An export and a debug log can hold secrets. Check them before you share them.

@@ -672,7 +672,7 @@ A paired phone can also take rights away (owner decision 5), each with the proof
 - "Remove another phone" (`RemovePhone`): for example a lost phone, from a second phone of the user.
 - "Turn off remote access" (`TurnOff`): the computer closes each connection and stops the endpoint. Only a person at the computer can turn it on again.
 
-**A lost phone while the user is away.** Only the computer can let a phone in. A user with one phone, who loses it while away, can do nothing until they are at the computer: the lost phone keeps its access, behind the lock of the phone and the app lock. The README says this, and tells the user to remove the phone at the computer as soon as possible.
+**A lost phone while the user is away.** Only the computer can let a phone in. A user with one phone, who loses it while away, can do nothing until they are at the computer: the lost phone keeps its access, behind the lock of the phone and the app lock. The site page "The phone app" (`site/guide/phone.md`) says this, and tells the user to remove the phone at the computer as soon as possible.
 
 ### 8.5 Who can learn the IP addresses of the computer
 
@@ -845,7 +845,7 @@ The release has an ad hoc signature, which changes with each build. macOS then t
 **A fixed certificate.** A certificate that the owner makes himself, with no Apple account, can perhaps remove the question. The updater design (#485, PR #501) owns its spike, its issue and its owner decision. This design does what follows in each outcome:
 
 - **It works**: an update does not ask for the key. The phone connects again after the restart, as after each restart.
-- **It does not work**: after each update the question blocks the phone until a person answers at the computer. The update dialog says so (below), and the README says it under the limits of remote access.
+- **It does not work**: after each update the question blocks the phone until a person answers at the computer. The update dialog says so (below), and the site page "Remote access" (`site/guide/remote-access.md`) says it.
 
 **Who restarts.** An update starts only at the computer (section 5.4). But the updater can wait: "Restart when they finish" restarts the app when the agents end their turns, and the person can be gone at that time. The phone then shows:
 
@@ -1174,10 +1174,10 @@ What the current vendor pages say (29 December 2026, section 26):
 
 The design (owner decision 2):
 
-- `v0.2.0` uses the free public relays, and the page and the README say that this part is a preview with no promise.
+- `v0.2.0` uses the free public relays, and the page, the README and the site pages say that this part is a preview with no promise.
 - The setting "Own relay" takes one `https` URL. The QR code gives it to the phone. After a change of it, a paired phone still finds the new relay through the lookup. The first version has no access token for a relay.
 - The state `Failed` or "No relay" is visible at the computer. Phones on the same network can go on with their direct connection.
-- Keep `iroh` new: check its version for each release. A phone app that the user does not update can stop to work when the company ends the support of its version. The README says so.
+- Keep `iroh` new: check its version for each release. A phone app that the user does not update can stop to work when the company ends the support of its version. The site page "Remote access" says so.
 
 ## 19. Threat model
 
@@ -1199,7 +1199,7 @@ The control of the agents, which run with the rights of the user. The content of
 | Another program of the same OS user | On Windows and Linux: turn on remote access and let in a device of its choice, act as the computer toward the paired phones, and press "Allow" in the panel (on Linux with X11, not usually with Wayland). On macOS: only after a question of the OS. On each OS it can read the database, as today | Not a boundary of this app (PRD 12). The signals of section 9.7 |
 | The tool that signs the iPhone app (AltStore, Sideloadly or another) | It gets the Apple ID login of the user and the app file, and installs what it signed | The user chooses it. The README names the risk (section 20.2) |
 
-### 19.3 What we say in the UI and in the README
+### 19.3 What we say in the UI and on the documentation site
 
 - "A paired phone can do almost all that you can do at this computer. Pair only your own phone."
 - "The company that runs the relay can see your IP address and when you use the app, but not what you write. A relay that does not follow its protocol can also show all the IP addresses of this computer, also those of your local network, to a device of its choice."
@@ -1207,7 +1207,7 @@ The control of the agents, which run with the rights of the user. The content of
 - On Windows and Linux, next to the switch and in the question "Turn on remote access?", so that the user reads it before the switch goes on: "On this system, a program that runs as your user can turn on remote access and let in a device of its choice. An agent is such a program when it runs a command with no sandbox: on Full auto, after 'Allow once' or an 'Always allow' rule, and each allowed command of a Codex agent. The app tells you at each start which phones are paired."
 - Next to "Own relay" (**added by the owner decision of 30 December 2026**, issue #598: one more sentence, and no other text of this section changes): "With an own relay, the app still uses the public lookup service of the company behind iroh, so that a phone can find this computer: that service gets the URL of your relay, and it sees the IP address of this computer and when remote access is on." This is what the code does: with an own relay, the endpoint of the computer keeps the preset `N0` of `iroh` (`remote/endpoint.rs`, `NetConfig::public`), and only the relay map changes. The publisher of the preset sends the record of the computer (its relay URL, no IP address: `AddrFilter::relay_only`) to the lookup service of `iroh` over HTTPS at each change and every 5 minutes while remote access is on. A phone asks the lookup service for that record when its stored relay does not work (section 10).
 - "If you lose your phone, remove it at the computer as soon as you can. From the phone app you cannot let a phone in, only remove one."
-- The README also says the limits of section 9.5 (a question of macOS after an update) and of section 17 (notifications only while the app runs).
+- The site pages (`site/guide/phone.md`, `site/guide/remote-access.md`) also say the limits of section 9.5 (a question of macOS after an update) and of section 17 (notifications only while the app runs). The README keeps a short section with links to them, and its privacy points have the sentences above on the relay and on the address of the computer.
 
 ### 19.4 Other rules
 
@@ -1305,7 +1305,7 @@ One session with an Android phone and an iPhone before the release (owner step P
 13. After 7 days: sign the `.ipa` again. The pairing must stay.
 14. Start at login on macOS (issue #624, limit #631): turn the switch on, then turn "Allow in the Background" off for the app in System Settings, then look at the page. Record what the switch shows (today: on), and whether macOS shows a "background item added" notice at the turn on.
 
-Step 13 needs a week, so start with the iPhone. The release does not wait for step 13; the README says "not verified" until it is done.
+Step 13 needs a week, so start with the iPhone. The release does not wait for step 13; the site page "The phone app" says "not verified" until it is done.
 
 ## 22. Changes of earlier contracts and of the PRD
 

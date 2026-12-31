@@ -7,7 +7,7 @@ Nothing of the phone app ran on a real phone yet, and no run contacted a public 
 ## State (30 December 2026)
 
 - Merged: the issues 0.1 to 4.1 of `docs/design-phone-issues.md` and the spike S0: the shared crate, the desktop side (endpoint, key store, settings file, pairing, bridge, tray and the life of the app), the client of the phone, the phone app in Rust, the narrow layout and the screens that only the phone has. Also merged: #598 (the warning of design 19.3 as a catalog text), #599 and #604 (the updater reads the real state of remote access, `docs/design-updater.md`, section 7.6).
-- Open: 4.2 (#531, PR #612: the builds, the signing and CI), 4.3 (#532, PR #621: the scenario test), 5.1 (#533: the security review), 5.2 (#534: this guide), and the owner steps P0 (#535) and P1 (#536). Also open: #613 (the camera scan of the pairing code on an iPhone), #624 (PR #630: "Start at login" from the OS), #628 (fixed by PR #621: the tries of a paired phone on a direct path), #631 ("Start at login" on macOS after a change in System Settings) and #632 (actions while the phone has no connection).
+- Open: 4.2 (#531, PR #612: the builds, the signing and CI), 4.3 (#532, PR #621: the scenario test), 5.1 (#533: the security review), 5.2 (#534: this guide), and the owner steps P0 (#535) and P1 (#536). PR #630 ("Start at login" from the OS, `src-tauri/src/remote/login.rs`) closed #624. Also open: #613 (the camera scan of the pairing code on an iPhone), #628 (the tries of a paired phone on a direct path; PR #621 fixes it), #631 ("Start at login" on macOS after a change in System Settings) and #632 (actions while the phone has no connection).
 - The iPhone app is experimental (owner decision of 29 December 2026): an `.ipa` with no signature.
 - A known fault on Android: the banner at the top of the app draws under the status bar of the phone. The work of issue #632 fixes it. Do not use a screenshot of it in the documents.
 
@@ -21,7 +21,7 @@ The phone app is a second screen of the human, not a member and not an external 
 | --- | --- | --- |
 | The shared crate `aichatrooms-remote` | `src-tauri/remote/` | The frames and their limits (`wire.rs`), the rule of each command and event for a phone (`surface.rs`), the pairing text, the six digits and the pairing key (`pairing.rs`), the rule of a key store (`identity.rs`), the list of computers of a phone (`paired.rs`), the client of the phone (`client.rs`) and the view types of the UI (`view.rs`). No Tauri, no type of `ai_chatrooms` and no provider name |
 | Remote access in the desktop core | `src-tauri/src/remote/` | `RemoteService`: the `iroh` endpoint with its accept loop and its counts (`endpoint.rs`), the key store of the OS (`identity.rs`), `remote.json` and its check (`settings.rs`), the pairing and its panel of the OS (`pairing.rs`, `notices.rs`), the calls and the ledger (`bridge.rs`), the event lanes of each phone (`phones.rs`) |
-| The life of the desktop app | `src-tauri/src/background/` | The tray, the close of the window, start at login and "Keep the computer awake" (design 13) |
+| The life of the desktop app | `src-tauri/src/background/`, `src-tauri/src/remote/login.rs` | The tray, the close of the window, "Keep the computer awake", and the login item of "Start at login": `background/autostart.rs` calls the OS, and `remote/login.rs` decides when to read and write it (design 13, #624) |
 | The settings group of the desktop | `src/features/remote/` | The group "Remote access": the switch, the texts of design 19.3, "Pair a phone" with the QR code, the list of phones, start at login, stay awake, the own relay and "Reset remote access" |
 | The phone UI | `src/phone/` | The four modules that the phone build exchanges (`src/phone/modules.ts`, design 4.3), the back stack, and the screens that only the phone has: the list of computers, pairing, "Connecting", the lock and the group "This phone" (`src/phone/shell/`) |
 | The phone app in Rust | `mobile/src-tauri/` | A Tauri mobile app with its own `Cargo.lock`, not in the workspace. The app lock (`lock.rs`), the proof of the user (`device.rs`, `proof.rs`), the notifications (`notices.rs`), the key and the list of computers (`keys.rs`), the cover of the screen and `FLAG_SECURE` (`screen.rs`), and the mock computer of a debug build (`mock.rs`, `standin.rs`) |
@@ -139,7 +139,7 @@ keytool -list -v -keystore aichatrooms-release.jks -alias aichatrooms
 
 ### P1: the session with real phones (#536)
 
-Design 21.4: about two hours, with an Android phone, an iPhone and the release build. Steps 1 and 13 need a Mac or a Windows computer with a signing tool. The release waits for the steps 1 to 12; step 13 needs a week, so start with the iPhone. Before you write a result here, remove each name, address, code and ID from the text and the screenshots.
+Design 21.4: about two hours, with an Android phone, an iPhone and the release build. Steps 1 and 13 need a Mac or a Windows computer with a signing tool. The release waits for the steps 1 to 12; step 13 needs a week, so start with the iPhone. Step 14 needs a Mac and records a known limit (#631). Before you write a result here, remove each name, address, code and ID from the text and the screenshots.
 
 | # | Step (design 21.4) | Android | iPhone | Notes |
 | --- | --- | --- | --- | --- |
@@ -156,6 +156,7 @@ Design 21.4: about two hours, with an Android phone, an iPhone and the release b
 | 11 | Update the desktop app on macOS: see which questions macOS asks. Also with the phone connected (with remote access on, the update dialog has no "Restart when they finish": `docs/design-updater.md`, section 7.6) | | | |
 | 12 | The question of the Windows firewall, the question of macOS for the local network, and the question "Local Network" of the iPhone. Developer Mode on the iPhone | | | |
 | 13 | After 7 days: sign the `.ipa` again. The pairing must stay | | | |
+| 14 | Start at login on macOS (issue #624, limit #631): turn the switch on, then turn "Allow in the Background" off for the app in System Settings, then look at the page. Record what the switch shows (today: on), and whether macOS shows a "background item added" notice at the turn on | macOS only | macOS only | |
 
 Each result is "passed", "failed" or "not done".
 
@@ -164,12 +165,13 @@ Each result is "passed", "failed" or "not done".
 | Check | Source | Result |
 | --- | --- | --- |
 | A "Deny" in the macOS keychain panel gives one panel and the state "refused" | `docs/design-phone.md`, section 24 (the store of the OS) | |
-| macOS shows a "background item added" notice when the switch "Start at login" turns on | `docs/design-phone.md`, section 24 (the login item; owner step of PR #601) | |
-| Turn "Allow in the Background" off for the app in System Settings, then look at "Start at login" in the settings of the app | issue #631 | |
 | The cover hides the content in the app switcher of an iPhone | `docs/design-phone.md`, sections 12 and 24 | |
 | `FLAG_SECURE` on Android, also after the developer option "Don't keep activities" | `docs/design-phone.md`, section 24 (issue 3.1) | |
 | The answer "no screen lock" on each system: the app lock opens, a risky action is refused | `docs/design-phone.md`, sections 16.1 and 24 | |
 | "Start again on this phone" removes the notifications of the system | `docs/design-phone.md`, section 24 (issue 3.1) | |
+| "Start again on this phone" while a pairing waits for the computer: the pairing stops, and its computer does not go into the list | `docs/design-phone.md`, sections 16.1 and 24 (issue 3.1) | |
+| iOS: after a system sheet (the prompt of the screen lock), the app counts as back in front (the event `Focused`, since iOS sends no `Resumed` after a system sheet), and after a proof in the prompt of the app itself, the time of the prompt does not count as time away | `docs/design-phone.md`, sections 16.1 and 24 (issue 3.1) | |
+| Android: after a lost Keystore key, the phone makes a new key store and "Start again on this phone" works | `docs/design-phone.md`, section 24 (issue 3.1) | |
 | The tray on macOS, Windows and a Linux desktop, also in the AppImage | `docs/design-phone.md`, section 24 | |
 | The macOS questions after an update with the ad-hoc signature, and with the fixed certificate (U10, S5) | `docs/design-phone.md`, section 9.5; `docs/design-updater.md`, sections 2.6 and 7.6 | |
 
@@ -177,7 +179,7 @@ Each result is "passed", "failed" or "not done".
 
 The full list is in `docs/design-phone.md`, section 24. The points that matter most for a user:
 
-- Each behaviour on a real phone, on mobile data and through a relay. No test contacted a public relay or the lookup service. The phone UI ran only in Vitest, in a browser with the fake core, and on an emulator and a simulator with the mock computer.
+- Each behaviour on a real phone, on mobile data and through a relay. No test contacted a public relay or the lookup service. The phone UI ran only in Vitest and in headless Chrome with the fake core, and the phone crate only on the host with the mock computer (design 24). No emulator or simulator run is on `develop` yet.
 - The build of `iroh` 1.7 for Android and iOS on a real phone, and the web worker of the Markdown renderer in the Android webview.
 - The early filter of section 8.5 on a real network, on Windows and on Linux. A relay that does not follow its protocol can let a device learn the IP addresses of the computer (design 8.5, point 6).
 - The key store of the OS: no test and no dev run touched it. The map of its faults was read in the source.
