@@ -290,7 +290,9 @@ async fn a_phone_turns_it_off_only_with_a_valid_confirmation() {
     .unwrap();
     assert_eq!(
         link.closed_code(WAIT).await,
-        Some(u64::from(CloseCode::RemoteOff.code()))
+        Some(u64::from(CloseCode::RemoteOff.code())),
+        "close reason: {:?}",
+        link.connection.close_reason()
     );
     wait_until(|| !service.has_endpoint()).await;
     assert_eq!(service.state(), RemoteState::Off);
@@ -350,7 +352,8 @@ async fn a_slow_or_failed_removal_does_not_hold_the_turn_off_of_a_phone() {
         assert_eq!(
             link.closed_code(WAIT).await,
             Some(u64::from(CloseCode::RemoteOff.code())),
-            "{case}"
+            "{case}: close reason: {:?}",
+            link.connection.close_reason()
         );
         assert_eq!(service.state(), RemoteState::Off, "{case}");
         wait_until(|| rig.os.login_writes() == [false]).await;
