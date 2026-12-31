@@ -14,8 +14,10 @@
 //! the workspace of the phone app) as text, and keeps these macros in their
 //! places. It also refuses
 //! each other way to bring code in: an include or a path attribute that is
-//! not in the allow list, the inner macros of Tauri and of swift-rs, and a
-//! new direct dependency.
+//! not in the allow list, the inner macros of Tauri and of swift-rs, a new
+//! direct dependency, and a direct dependency in another table (#647: the
+//! Android library of the barcode plugin decodes with ML Kit, so that
+//! plugin stays an iOS dependency).
 //!
 //! The words that the test looks for are made at run time, so that this
 //! file does not hold them.
@@ -72,37 +74,41 @@ const PATHS: &[(&str, &str)] = &[
     ("src/lib.rs", "../build/notices.rs"),
 ];
 
-/// The direct dependencies of `Cargo.toml`, of each table. A new crate can
-/// bring a macro that makes unchecked code, so it changes this list.
+/// The direct dependencies of `Cargo.toml`, each as `<table>: <package>`.
+/// A new crate can bring a macro that makes unchecked code, so it changes
+/// this list. The table counts too (#647): the barcode plugin is only for
+/// iOS (its Android library decodes with ML Kit), the scan plugin only for
+/// Android, and `toml` only for the tests.
 const DEPENDENCIES: &[&str] = &[
-    "aichatrooms-remote",
-    "android-native-keyring-store",
-    "apple-native-keyring-store",
-    "iroh",
-    "jni",
-    "keyring-core",
-    "rustix",
-    "serde",
-    "serde_json",
-    "tauri",
-    "tauri-build",
-    "tauri-plugin-aichatrooms-insets",
-    "tauri-plugin-barcode-scanner",
-    "tauri-plugin-biometric",
-    "tauri-plugin-notification",
-    "tempfile",
-    "tokio",
-    "toml",
-    "tracing",
-    "tracing-subscriber",
+    "build-dependencies: tauri-build",
+    "dependencies: aichatrooms-remote",
+    "dependencies: iroh",
+    "dependencies: serde",
+    "dependencies: serde_json",
+    "dependencies: tauri",
+    "dependencies: tauri-plugin-notification",
+    "dependencies: tokio",
+    "dependencies: tracing",
+    "dependencies: tracing-subscriber",
+    "dev-dependencies: aichatrooms-remote",
+    "dev-dependencies: tempfile",
+    "dev-dependencies: tokio",
+    "dev-dependencies: toml",
+    r#"target.cfg(any(target_os = "android", target_os = "ios")).dependencies: keyring-core"#,
+    r#"target.cfg(any(target_os = "android", target_os = "ios")).dependencies: tauri-plugin-biometric"#,
+    r#"target.cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple")).dependencies: rustix"#,
+    r#"target.cfg(target_os = "android").dependencies: android-native-keyring-store"#,
+    r#"target.cfg(target_os = "android").dependencies: jni"#,
+    r#"target.cfg(target_os = "android").dependencies: tauri-plugin-aichatrooms-insets"#,
+    r#"target.cfg(target_os = "android").dependencies: tauri-plugin-aichatrooms-scan"#,
+    r#"target.cfg(target_os = "ios").dependencies: apple-native-keyring-store"#,
+    r#"target.cfg(target_os = "ios").dependencies: tauri-plugin-barcode-scanner"#,
 ];
 
-/// The direct dependencies of [`DEPENDENCIES`] that the crate may have only
-/// in one target table and with fixed features: the name, the table, the
-/// features, and the reason.
-const TARGET_DEPENDENCIES: &[(&str, &str, &[&str], &str)] = &[(
+/// The direct dependencies of [`DEPENDENCIES`] with fixed features and no
+/// default features: the name, the features, and the reason.
+const FIXED_FEATURES: &[(&str, &[&str], &str)] = &[(
     "rustix",
-    r#"cfg(any(target_os = "android", target_os = "linux", target_vendor = "apple"))"#,
     &["time"],
     "the safe clock_gettime of the boot clock of the app lock \
      (src/clock.rs, docs/design-phone.md section 16.1, issue 5.1)",
@@ -313,12 +319,14 @@ fn the_two_macros_stay_in_their_places_and_nothing_else_brings_code_in() {
     let files = rust_files();
     assert!(files.len() > 10, "the walk found the files: {files:?}");
     assert!(files.iter().any(|(name, _)| name == "build/android.rs"));
-    assert!(
-        files
-            .iter()
-            .any(|(name, _)| name == "../plugins/insets/src/lib.rs"),
-        "the walk reads the local plugins"
-    );
+    for plugin in ["insets", "scan"] {
+        assert!(
+            files
+                .iter()
+                .any(|(name, _)| *name == format!("../plugins/{plugin}/src/lib.rs")),
+            "the walk reads the local plugin {plugin}"
+        );
+    }
     let found = problems(&files);
     assert!(
         found.is_empty(),
@@ -327,44 +335,53 @@ fn the_two_macros_stay_in_their_places_and_nothing_else_brings_code_in() {
     );
 }
 
-/// The names of the packages of each direct dependency of the manifest
-/// `text`: each kind (normal, build, dev) and each target. A renamed
-/// dependency gives the name of its package.
-fn direct_dependencies(text: &str) -> Vec<String> {
-    const KINDS: [&str; 5] = [
-        "dependencies",
-        "build-dependencies",
-        "build_dependencies",
-        "dev-dependencies",
-        "dev_dependencies",
+/// Each direct dependency of the manifest `text`, as `<table>: <package>`:
+/// each kind (normal, build, dev; the spelling with `_` counts as the one
+/// with `-`) and each target (`target.<cfg>.<kind>`). A renamed dependency
+/// gives the name of its package.
+fn dependency_tables(text: &str) -> Vec<String> {
+    const KINDS: [(&str, &str); 5] = [
+        ("dependencies", "dependencies"),
+        ("build-dependencies", "build-dependencies"),
+        ("build_dependencies", "build-dependencies"),
+        ("dev-dependencies", "dev-dependencies"),
+        ("dev_dependencies", "dev-dependencies"),
     ];
+    fn add(prefix: &str, table: &toml::Table, found: &mut Vec<String>) {
+        for (key, kind) in KINDS {
+            let Some(deps) = table.get(key) else { continue };
+            for (name, value) in deps.as_table().unwrap() {
+                let package = value
+                    .get("package")
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or(name);
+                found.push(format!("{prefix}{kind}: {package}"));
+            }
+        }
+    }
     let manifest: toml::Table = text.parse().unwrap();
-    let mut tables: Vec<&toml::Table> = KINDS
-        .iter()
-        .filter_map(|kind| manifest.get(*kind))
-        .map(|value| value.as_table().unwrap())
-        .collect();
+    let mut found = Vec::new();
+    add("", &manifest, &mut found);
     if let Some(targets) = manifest.get("target") {
-        for target in targets.as_table().unwrap().values() {
-            let target = target.as_table().unwrap();
-            tables.extend(
-                KINDS
-                    .iter()
-                    .filter_map(|kind| target.get(*kind))
-                    .map(|value| value.as_table().unwrap()),
+        for (cfg, target) in targets.as_table().unwrap() {
+            add(
+                &format!("target.{cfg}."),
+                target.as_table().unwrap(),
+                &mut found,
             );
         }
     }
-    let mut names: Vec<String> = tables
+    found.sort();
+    found.dedup();
+    found
+}
+
+/// The names of the packages of each direct dependency of the manifest
+/// `text`, of each table.
+fn direct_dependencies(text: &str) -> Vec<String> {
+    let mut names: Vec<String> = dependency_tables(text)
         .into_iter()
-        .flat_map(|table| table.iter())
-        .map(|(key, value)| {
-            value
-                .get("package")
-                .and_then(toml::Value::as_str)
-                .unwrap_or(key)
-                .to_owned()
-        })
+        .map(|entry| entry.rsplit(": ").next().unwrap_or_default().to_owned())
         .collect();
     names.sort();
     names.dedup();
@@ -375,11 +392,19 @@ fn direct_dependencies(text: &str) -> Vec<String> {
 fn the_direct_dependencies_are_the_known_ones() {
     let manifest = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
     assert_eq!(
-        direct_dependencies(&manifest),
+        dependency_tables(&manifest),
         DEPENDENCIES,
-        "a new direct dependency can bring a macro that makes unchecked code: \
-         check it, then change DEPENDENCIES"
+        "a new direct dependency, or one in another table, can bring a macro \
+         that makes unchecked code or a library of Google (#647): check it, \
+         then change DEPENDENCIES"
     );
+    // The check finds the barcode plugin in the table of each target
+    // (#647), also when it stays in the table of iOS too.
+    let everywhere =
+        format!("{manifest}\n[dependencies.tauri-plugin-barcode-scanner]\nversion = \"~2.5.3\"\n");
+    let found = dependency_tables(&everywhere);
+    assert!(found.contains(&"dependencies: tauri-plugin-barcode-scanner".to_owned()));
+    assert_ne!(found, DEPENDENCIES);
 }
 
 /// Each problem of the manifest `text` of a local plugin: no forbid lint
@@ -418,8 +443,8 @@ fn plugin_problems(text: &str) -> Vec<String> {
 fn the_local_plugins_forbid_unchecked_code_and_have_known_dependencies() {
     let folders = plugin_folders();
     assert!(
-        !folders.is_empty(),
-        "mobile/plugins/ holds the insets plugin"
+        folders.len() >= 2,
+        "mobile/plugins/ holds the insets plugin and the scan plugin"
     );
     for folder in folders {
         let text = std::fs::read_to_string(folder.join("Cargo.toml")).unwrap();
@@ -500,6 +525,13 @@ fn the_check_finds_each_way_in() {
             "the keyword in a local plugin",
             with(
                 "../plugins/insets/src/lib.rs",
+                &format!("fn _x() {{ {k} {{}} }}\n"),
+            ),
+        ),
+        (
+            "the keyword in the scan plugin",
+            with(
+                "../plugins/scan/build.rs",
                 &format!("fn _x() {{ {k} {{}} }}\n"),
             ),
         ),
@@ -679,34 +711,33 @@ fn tables_of<'a>(manifest: &'a toml::Table, name: &str) -> Vec<(String, &'a toml
     found
 }
 
-/// Each dependency of [`TARGET_DEPENDENCIES`] is only in its table, with no
-/// default features and only its features.
+/// Each dependency of [`FIXED_FEATURES`] has no default features and only
+/// its features, in each table ([`DEPENDENCIES`] checks the tables).
 #[test]
-fn each_target_dependency_has_its_table_and_its_features() {
+fn each_dependency_with_fixed_features_has_only_them() {
     let manifest: toml::Table = std::fs::read_to_string(root().join("Cargo.toml"))
         .unwrap()
         .parse()
         .unwrap();
-    for (name, target, features, reason) in TARGET_DEPENDENCIES {
+    for (name, features, reason) in FIXED_FEATURES {
         let found = tables_of(&manifest, name);
-        assert_eq!(
-            found.len(),
-            1,
-            "{name} ({reason}): one table only: {found:?}"
-        );
-        let (table, entry) = &found[0];
-        assert_eq!(table, target, "{name} ({reason}): its table");
-        assert_eq!(
-            entry.get("default-features").and_then(toml::Value::as_bool),
-            Some(false),
-            "{name} ({reason}): no default features"
-        );
-        let mut got: Vec<&str> = entry
-            .get("features")
-            .and_then(toml::Value::as_array)
-            .map(|list| list.iter().filter_map(toml::Value::as_str).collect())
-            .unwrap_or_default();
-        got.sort_unstable();
-        assert_eq!(got, *features, "{name} ({reason}): its features");
+        assert!(!found.is_empty(), "{name} ({reason}): in no table");
+        for (table, entry) in &found {
+            assert_eq!(
+                entry.get("default-features").and_then(toml::Value::as_bool),
+                Some(false),
+                "{name} ({reason}) in {table:?}: no default features"
+            );
+            let mut got: Vec<&str> = entry
+                .get("features")
+                .and_then(toml::Value::as_array)
+                .map(|list| list.iter().filter_map(toml::Value::as_str).collect())
+                .unwrap_or_default();
+            got.sort_unstable();
+            assert_eq!(
+                got, *features,
+                "{name} ({reason}) in {table:?}: its features"
+            );
+        }
     }
 }

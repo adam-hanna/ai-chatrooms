@@ -1,14 +1,20 @@
 //! The camera of the phone for the pairing QR code (`docs/design-phone.md`,
 //! section 8.1), on Android and on iOS. Only the Rust of the phone calls it:
-//! the webview gets no permission of the barcode plugin (section 19.4).
+//! the webview gets no permission of a camera plugin (section 19.4).
 //!
-//! The crate `tauri-plugin-barcode-scanner` 2.5.3 has no Rust API: its
-//! handle is private and the crate gives only commands for the webview. So
-//! this small plugin loads the native class of that crate itself and calls
-//! its commands `requestPermissions`, `scan` and `cancel` from Rust. Android
-//! loads the Kotlin class by its name. iOS loads the Swift class through the
-//! binding in `src/ios_binding.rs` (owner decision of 30 December 2026,
-//! issue #613).
+//! This small plugin loads the native class of each phone itself and calls
+//! its commands `checkPermissions`, `requestPermissions`, `scan` and
+//! `cancel` from Rust. Both
+//! classes take the same commands and give the same answers.
+//!
+//! - Android: the class of the local plugin `mobile/plugins/scan` (#647,
+//!   owner decision of 31 December 2026): CameraX and the open-source decoder
+//!   ZXing core, with no Google Play services and no ML Kit.
+//! - iOS: the Swift class of `tauri-plugin-barcode-scanner` 2.5.3 (the camera
+//!   code of iOS, no code of Google). That crate has no Rust API: its handle
+//!   is private and it gives only commands for the webview. The class loads
+//!   through the binding in `src/ios_binding.rs` (owner decision of
+//!   30 December 2026, issue #613).
 //!
 //! `src/scan.rs` keeps the state of a scan: one at a time, the camera right
 //! after the permission answer, the end at the time limit, when the app goes
@@ -20,8 +26,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tauri::plugin::{Builder, PluginHandle, TauriPlugin};
 use tauri::{AppHandle, Manager, Wry};
-// The native library of the barcode plugin (its Kotlin class and its Swift
-// package) comes with the crate.
+// iOS: the Swift package of the barcode plugin comes with the crate.
+#[cfg(target_os = "ios")]
 use tauri_plugin_barcode_scanner as _;
 
 use aichatrooms_remote::client::BoxFuture;
@@ -113,8 +119,7 @@ pub fn init() -> TauriPlugin<Wry> {
     Builder::new("aichatrooms-camera")
         .setup(|app, api| {
             #[cfg(target_os = "android")]
-            let handle =
-                api.register_android_plugin("app.tauri.barcodescanner", "BarcodeScannerPlugin")?;
+            let handle = tauri_plugin_aichatrooms_scan::register(&api)?;
             #[cfg(target_os = "ios")]
             let handle = api.register_ios_plugin(init_plugin_barcode_scanner)?;
             app.manage(Camera {

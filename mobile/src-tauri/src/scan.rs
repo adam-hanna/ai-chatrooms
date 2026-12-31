@@ -19,8 +19,10 @@
 //! - A "going away" or a "leave" (Back) while the camera runs ends the scan
 //!   with the plugin command `cancel`, but not in the first
 //!   [`Limits::setup`] of the scan. The plugin gives no "started" event, and
-//!   a `cancel` before its set-up ran can fail in the plugin (Android: the
-//!   camera stays open; iOS: the app can stop). A "leave" during the
+//!   a `cancel` before its set-up ran can fail in the barcode plugin (iOS:
+//!   the app can stop; Android before #647: the camera stayed open). The
+//!   scan plugin of Android (`mobile/plugins/scan`) takes a `cancel` at any
+//!   time, and the rule stays for both systems. A "leave" during the
 //!   permission step ends the scan after the answer, with no camera.
 //! - Each scan ends after [`Limits::scan`] from its call, also in the
 //!   permission step (the camera covers the whole screen, and iOS shows no

@@ -1,15 +1,12 @@
 {
   "about": [
     "The Maven libraries of the release .apk (#611; scripts/android-libraries.mjs, docs/design-phone.md, section 20.1). Gradle compiles the Java and Kotlin libraries of Tauri, of each plugin and of the app template into the .apk.",
-    "The list is the resolved release runtime classpath of the app module (universalReleaseRuntimeClasspath), with the versions that Gradle selected: mobile/scripts/android-libraries.init.gradle writes it in the release jobs and fails the build on each difference with this file. The first list came from the mobile.yml run 52964800710 of 31 December 2026, with the POM and the jar or aar of each library.",
-    "Each entry: the coordinates, the licence (an SPDX expression, from the POM; a person checked it), pom (the licence names of the POM), standardTexts (the standard texts of scripts/notices/texts/ or of licenceTexts to add; by default each licence of the expression), files (the NOTICE and licence files of the jar or aar that are not the standard text, and the parts of third_party_licenses.txt of the libraries of Google; under scripts/notices/), and note.",
+    "The list is the resolved release runtime classpath of the app module (universalReleaseRuntimeClasspath), with the versions that Gradle selected: mobile/scripts/android-libraries.init.gradle writes it in the release jobs and fails the build on each difference with this file. The first list came from the mobile.yml run 52964800710 of 31 December 2026, with the POM and the jar or aar of each library. #647 removed the 17 libraries that the decoder of tauri-plugin-barcode-scanner brought (Google Play services, ML Kit, Firebase, the data transport of Google and javax.inject) and added the decoder ZXing core (the mobile.yml runs of PR #651).",
+    "Each entry: the coordinates, the licence (an SPDX expression, from the POM; a person checked it), pom (the licence names of the POM), standardTexts (the standard texts of scripts/notices/texts/ or of licenceTexts to add; by default each licence of the expression), files (the NOTICE and licence files of the jar or aar that are not the standard text, or of the source of the library when the jar has none but its code needs one; under scripts/notices/), and note.",
     "A POM can leave out code of other projects that the jar or aar holds. Also read the class packages of the .apk (dexdump of the release .apk): each package with a readable name must map to a listed library, to Tauri or to the app. Give the licence of such code in the expression and its text in files (androidx.webkit holds code of Chromium under BSD-3-Clause).",
-    "Licences that are not on the allow list of scripts/notices/allow.json need an entry of allowedFor (kind maven, name group:name). Add or change an entry only with a review of the POM and of the jar or aar."
+    "Licences that are not on the allow list of scripts/notices/allow.json need an entry of allowedFor (kind maven, name group:name). Add or change an entry only with a review of the POM and of the jar or aar.",
+    "A second check, mobile/scripts/scan-checks.mjs libraries (#647), states the rule of the owner by group: no library of Google Play services, ML Kit, Firebase or the data transport of Google (com.google.android.gms, com.google.mlkit, com.google.android.odml, com.google.android.datatransport, com.google.firebase, and each group under one of them), and the decoder com.google.zxing:core. This list names each library and version; that check names the forbidden groups, so a library of such a group fails also when a person adds it here."
   ],
-  "licenceTexts": {
-    "LicenseRef-Android-SDK-License": "Android Software Development Kit License: https://developer.android.com/studio/terms.html (the licence that the POM of each of these libraries of Google names). The text of these terms is not copied here.",
-    "LicenseRef-ML-Kit-Terms": "ML Kit Terms of Service: https://developers.google.com/ml-kit/terms (the licence that the POM of each of these libraries of Google names; last modified on 14 May 2025). These terms incorporate the Google APIs Terms of Service: https://developers.google.com/terms. The text of these terms is not copied here. ML Kit processes the camera images on the phone and does not send them to Google. It sends performance and use metrics to Google: https://developers.google.com/ml-kit/android-data-disclosure."
-  },
   "libraries": [
     {
       "group": "androidx.activity",
@@ -567,134 +564,11 @@
       "note": "A platform (BOM) with no code."
     },
     {
-      "group": "com.google.android.datatransport",
-      "name": "transport-api",
-      "version": "2.2.1",
-      "licence": "Apache-2.0",
-      "pom": "The Apache Software License, Version 2.0"
-    },
-    {
-      "group": "com.google.android.datatransport",
-      "name": "transport-backend-cct",
-      "version": "2.3.3",
-      "licence": "Apache-2.0",
-      "pom": "The Apache Software License, Version 2.0"
-    },
-    {
-      "group": "com.google.android.datatransport",
-      "name": "transport-runtime",
-      "version": "2.2.6",
-      "licence": "Apache-2.0",
-      "files": ["android/google/dagger-c71d239d.txt"],
-      "pom": "The Apache Software License, Version 2.0"
-    },
-    {
-      "group": "com.google.android.gms",
-      "name": "play-services-base",
-      "version": "18.1.0",
-      "licence": "LicenseRef-Android-SDK-License",
-      "files": [
-        "android/google/androidx-annotation-experimental-library-f7a4a732.txt",
-        "android/google/androidx-activity-library-8fc0f12a.txt",
-        "android/google/animal-sniffer-32d66e21.txt",
-        "android/google/checker-framework-annotations-0a0d9535.txt",
-        "android/google/dagger-c71d239d.txt",
-        "android/google/j2objc-bbdcea0f.txt",
-        "android/google/jsr-305-8036a9c5.txt",
-        "android/google/jsinterop-annotations-6fbcac4f.txt",
-        "android/google/kotlin-463ba783.txt",
-        "android/google/apksig-36805f14.txt"
-      ],
-      "pom": "Android Software Development Kit License"
-    },
-    {
-      "group": "com.google.android.gms",
-      "name": "play-services-basement",
-      "version": "18.1.0",
-      "licence": "LicenseRef-Android-SDK-License",
-      "files": [
-        "android/google/androidx-annotation-experimental-library-f7a4a732.txt",
-        "android/google/androidx-activity-library-8fc0f12a.txt",
-        "android/google/animal-sniffer-32d66e21.txt",
-        "android/google/checker-framework-annotations-0a0d9535.txt",
-        "android/google/dagger-c71d239d.txt",
-        "android/google/j2objc-bbdcea0f.txt",
-        "android/google/jsr-305-8036a9c5.txt",
-        "android/google/jsinterop-annotations-6fbcac4f.txt",
-        "android/google/kotlin-463ba783.txt",
-        "android/google/apksig-36805f14.txt"
-      ],
-      "pom": "Android Software Development Kit License"
-    },
-    {
-      "group": "com.google.android.gms",
-      "name": "play-services-mlkit-barcode-scanning",
-      "version": "18.1.0",
-      "licence": "LicenseRef-ML-Kit-Terms",
-      "files": [
-        "android/google/android-sdk-8598f4e1.txt",
-        "android/google/androidx-activity-library-8fc0f12a.txt",
-        "android/google/androidx-annotation-experimental-library-f7a4a732.txt",
-        "android/google/androidx-savedstate-library-3d539483.txt",
-        "android/google/androidx-versionedparcelable-library-e8bd4da5.txt",
-        "android/google/animal-sniffer-32d66e21.txt",
-        "android/google/checker-framework-annotations-0a0d9535.txt",
-        "android/google/dagger-c71d239d.txt",
-        "android/google/firebase-71ca0377.txt",
-        "android/google/j2objc-bbdcea0f.txt",
-        "android/google/jsr-305-8036a9c5.txt",
-        "android/google/jsr-330-9cf3b8a8.txt",
-        "android/google/jsinterop-annotations-6fbcac4f.txt",
-        "android/google/kotlin-9153c024.txt",
-        "android/google/tensorflow-lite-support-6c3f6ee3.txt",
-        "android/google/apksig-36805f14.txt"
-      ],
-      "pom": "ML Kit Terms of Service"
-    },
-    {
-      "group": "com.google.android.gms",
-      "name": "play-services-tasks",
-      "version": "18.0.2",
-      "licence": "LicenseRef-Android-SDK-License",
-      "files": [
-        "android/google/androidx-annotation-experimental-library-f7a4a732.txt",
-        "android/google/androidx-activity-library-8fc0f12a.txt",
-        "android/google/animal-sniffer-32d66e21.txt",
-        "android/google/checker-framework-annotations-0a0d9535.txt",
-        "android/google/dagger-c71d239d.txt",
-        "android/google/j2objc-bbdcea0f.txt",
-        "android/google/jsr-305-8036a9c5.txt",
-        "android/google/jsinterop-annotations-6fbcac4f.txt",
-        "android/google/kotlin-463ba783.txt",
-        "android/google/apksig-36805f14.txt"
-      ],
-      "pom": "Android Software Development Kit License"
-    },
-    {
       "group": "com.google.android.material",
       "name": "material",
       "version": "1.12.0",
       "licence": "Apache-2.0",
       "pom": "The Apache Software License, Version 2.0"
-    },
-    {
-      "group": "com.google.android.odml",
-      "name": "image",
-      "version": "1.0.0-beta1",
-      "licence": "LicenseRef-Android-SDK-License",
-      "files": [
-        "android/google/androidx-activity-library-8fc0f12a.txt",
-        "android/google/androidx-annotation-experimental-library-f7a4a732.txt",
-        "android/google/androidx-savedstate-library-3d539483.txt",
-        "android/google/androidx-versionedparcelable-library-e8bd4da5.txt",
-        "android/google/animal-sniffer-32d66e21.txt",
-        "android/google/checker-framework-annotations-0a0d9535.txt",
-        "android/google/dagger-c71d239d.txt",
-        "android/google/jsr-305-8036a9c5.txt",
-        "android/google/jsinterop-annotations-6fbcac4f.txt",
-        "android/google/tensorflow-lite-support-6c3f6ee3.txt"
-      ],
-      "pom": "Android Software Development Kit License"
     },
     {
       "group": "com.google.auto.value",
@@ -712,34 +586,6 @@
       "pom": "Apache 2.0"
     },
     {
-      "group": "com.google.firebase",
-      "name": "firebase-annotations",
-      "version": "16.0.0",
-      "licence": "Apache-2.0",
-      "pom": "The Apache Software License, Version 2.0"
-    },
-    {
-      "group": "com.google.firebase",
-      "name": "firebase-components",
-      "version": "16.1.0",
-      "licence": "Apache-2.0",
-      "pom": "The Apache Software License, Version 2.0"
-    },
-    {
-      "group": "com.google.firebase",
-      "name": "firebase-encoders-json",
-      "version": "17.1.0",
-      "licence": "Apache-2.0",
-      "pom": "The Apache Software License, Version 2.0"
-    },
-    {
-      "group": "com.google.firebase",
-      "name": "firebase-encoders",
-      "version": "16.1.0",
-      "licence": "Apache-2.0",
-      "pom": "The Apache Software License, Version 2.0"
-    },
-    {
       "group": "com.google.guava",
       "name": "listenablefuture",
       "version": "1.0",
@@ -748,108 +594,13 @@
       "note": "Its POM names no licence; its parent POM guava-parent 26.0-android names Apache 2.0."
     },
     {
-      "group": "com.google.mlkit",
-      "name": "barcode-scanning-common",
-      "version": "17.0.0",
-      "licence": "LicenseRef-ML-Kit-Terms",
-      "files": [
-        "android/google/android-sdk-8598f4e1.txt",
-        "android/google/androidx-activity-library-8fc0f12a.txt",
-        "android/google/androidx-annotation-experimental-library-f7a4a732.txt",
-        "android/google/androidx-core-library-a6cba85b.txt",
-        "android/google/androidx-savedstate-library-3d539483.txt",
-        "android/google/androidx-versionedparcelable-library-e8bd4da5.txt",
-        "android/google/animal-sniffer-32d66e21.txt",
-        "android/google/checker-framework-annotations-0a0d9535.txt",
-        "android/google/dagger-c71d239d.txt",
-        "android/google/firebase-71ca0377.txt",
-        "android/google/j2objc-bbdcea0f.txt",
-        "android/google/jsr-305-8036a9c5.txt",
-        "android/google/jsr-330-9cf3b8a8.txt",
-        "android/google/jsinterop-annotations-6fbcac4f.txt",
-        "android/google/kotlin-463ba783.txt",
-        "android/google/tensorflow-lite-support-6c3f6ee3.txt",
-        "android/google/apksig-36805f14.txt"
-      ],
-      "pom": "ML Kit Terms of Service"
-    },
-    {
-      "group": "com.google.mlkit",
-      "name": "common",
-      "version": "18.5.0",
-      "licence": "LicenseRef-ML-Kit-Terms",
-      "files": [
-        "android/google/android-sdk-8598f4e1.txt",
-        "android/google/androidx-activity-library-8fc0f12a.txt",
-        "android/google/androidx-annotation-experimental-library-f7a4a732.txt",
-        "android/google/androidx-savedstate-library-3d539483.txt",
-        "android/google/androidx-versionedparcelable-library-e8bd4da5.txt",
-        "android/google/animal-sniffer-32d66e21.txt",
-        "android/google/checker-framework-annotations-0a0d9535.txt",
-        "android/google/dagger-c71d239d.txt",
-        "android/google/firebase-71ca0377.txt",
-        "android/google/j2objc-bbdcea0f.txt",
-        "android/google/jsr-305-8036a9c5.txt",
-        "android/google/jsr-330-9cf3b8a8.txt",
-        "android/google/jsinterop-annotations-6fbcac4f.txt",
-        "android/google/kotlin-9153c024.txt",
-        "android/google/apksig-36805f14.txt"
-      ],
-      "pom": "ML Kit Terms of Service"
-    },
-    {
-      "group": "com.google.mlkit",
-      "name": "vision-common",
-      "version": "17.2.0",
-      "licence": "LicenseRef-ML-Kit-Terms",
-      "files": [
-        "android/google/android-sdk-8598f4e1.txt",
-        "android/google/androidx-activity-library-8fc0f12a.txt",
-        "android/google/androidx-annotation-experimental-library-f7a4a732.txt",
-        "android/google/androidx-savedstate-library-3d539483.txt",
-        "android/google/androidx-versionedparcelable-library-e8bd4da5.txt",
-        "android/google/animal-sniffer-32d66e21.txt",
-        "android/google/checker-framework-annotations-0a0d9535.txt",
-        "android/google/dagger-c71d239d.txt",
-        "android/google/firebase-71ca0377.txt",
-        "android/google/j2objc-bbdcea0f.txt",
-        "android/google/jsr-305-8036a9c5.txt",
-        "android/google/jsr-330-9cf3b8a8.txt",
-        "android/google/jsinterop-annotations-6fbcac4f.txt",
-        "android/google/kotlin-9153c024.txt",
-        "android/google/tensorflow-lite-support-6c3f6ee3.txt",
-        "android/google/apksig-36805f14.txt"
-      ],
-      "pom": "ML Kit Terms of Service"
-    },
-    {
-      "group": "com.google.mlkit",
-      "name": "vision-interfaces",
-      "version": "16.1.0",
-      "licence": "LicenseRef-ML-Kit-Terms",
-      "files": [
-        "android/google/android-sdk-8598f4e1.txt",
-        "android/google/androidx-activity-library-8fc0f12a.txt",
-        "android/google/androidx-annotation-experimental-library-f7a4a732.txt",
-        "android/google/androidx-savedstate-library-3d539483.txt",
-        "android/google/androidx-versionedparcelable-library-e8bd4da5.txt",
-        "android/google/animal-sniffer-32d66e21.txt",
-        "android/google/checker-framework-annotations-0a0d9535.txt",
-        "android/google/dagger-c71d239d.txt",
-        "android/google/j2objc-bbdcea0f.txt",
-        "android/google/jsr-305-8036a9c5.txt",
-        "android/google/jsinterop-annotations-6fbcac4f.txt",
-        "android/google/kotlin-9153c024.txt",
-        "android/google/apksig-36805f14.txt"
-      ],
-      "pom": "ML Kit Terms of Service"
-    },
-    {
-      "group": "javax.inject",
-      "name": "javax.inject",
-      "version": "1",
+      "group": "com.google.zxing",
+      "name": "core",
+      "version": "3.5.3",
       "licence": "Apache-2.0",
-      "pom": "The Apache Software License, Version 2.0"
+      "files": ["android/zxing-core-3.5.3-NOTICE.txt"],
+      "pom": "none (see the note)",
+      "note": "The decoder of the camera scan on Android (#647, mobile/plugins/scan). Its POM names no licence; its parent POM zxing-parent 3.5.3 names The Apache Software License, Version 2.0, and so does Bundle-License in the manifest of the jar. Each source file of the sources jar has the Apache-2.0 header. The jar holds only the packages com.google.zxing and has no NOTICE file. The source repository has one (tag zxing-3.5.3, the file NOTICE): its part for Barcode4J applies, because the PDF417 and Data Matrix encoders in the jar are modified from Barcode4J. Its part for JCommander is for the command line tool of ZXing, which is not in this jar. The file is the whole NOTICE, not changed."
     },
     {
       "group": "org.jetbrains.kotlin",
