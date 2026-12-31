@@ -22,6 +22,8 @@ failOnConsoleErrors();
  * transport for the dialog "Update" (design-updater 7.6; phone issue 2.2).
  */
 let remoteState: RemoteState = { kind: "off" };
+/** `get_remote_access` fails: the shell then does not know the state. */
+let remoteFails = false;
 
 function remoteView(): RemoteAccessView {
   return {
@@ -38,7 +40,12 @@ function remoteView(): RemoteAccessView {
 
 beforeEach(() => {
   remoteState = { kind: "off" };
-  mockIPC((command) => (command === "get_remote_access" ? remoteView() : undefined));
+  remoteFails = false;
+  mockIPC((command) => {
+    if (command !== "get_remote_access") return undefined;
+    if (remoteFails) throw { kind: "internal", message: "no answer" };
+    return remoteView();
+  });
 });
 
 afterEach(async () => {
@@ -160,22 +167,38 @@ describe("the updater in the app", () => {
     }
   });
 
-  test("remote access on: the dialog has Restart now and no Restart when they finish", async () => {
+  test("the state of remote access reaches the dialog: only a known off gives Restart when they finish", async () => {
+    // The lines of `App.tsx` that pass the state of remote access and the
+    // ad-hoc fact of the core to the dialog (design-updater 7.6 and 9.2;
+    // issue #604).
     const working = [{ room: "billing", member: "impl", state: "running" as const }];
-    for (const [state, whenIdle] of [
-      [{ kind: "off" }, true],
-      [{ kind: "on" }, false],
+    for (const [state, fails, whenIdle, sentence] of [
+      [{ kind: "off" }, false, true, null],
+      [{ kind: "failed", reason: { kind: "no_relay" } }, false, true, null],
+      [{ kind: "on" }, false, false, /^Remote access is on\. After the restart, the phone cannot/],
+      [{ kind: "starting" }, false, false, /^Remote access is on\./],
+      [
+        { kind: "off" },
+        true,
+        false,
+        /^The app cannot tell if remote access is on\. If it is on, after the restart the phone cannot/,
+      ],
     ] as const) {
       remoteState = state;
+      remoteFails = fails;
       const { core } = await start();
-      // The end of the download opens the dialog.
-      await changed(core, { ...OFFERED, phase: { kind: "downloading", done: 1, total: 2 } });
-      await changed(core, { ...OFFERED, phase: { kind: "confirm", working } });
+      // The end of the download opens the dialog. The core says: macOS with
+      // the ad-hoc signature.
+      const mac: UpdateStatus = { ...OFFERED, system: "macos", adHocSignature: true };
+      await changed(core, { ...mac, phase: { kind: "downloading", done: 1, total: 2 } });
+      await changed(core, { ...mac, phase: { kind: "confirm", working } });
       const dialog = screen.getByRole("dialog");
       expect(within(dialog).getByRole("button", { name: "Restart now" })).toBeTruthy();
       expect(
         within(dialog).queryByRole("button", { name: "Restart when they finish" }) !== null,
+        `${state.kind}, fails: ${fails}`,
       ).toBe(whenIdle);
+      if (sentence !== null) expect(within(dialog).getByText(sentence)).toBeTruthy();
       cleanup();
       await flushPromises();
     }

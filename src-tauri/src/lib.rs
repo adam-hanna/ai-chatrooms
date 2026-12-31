@@ -39,8 +39,8 @@ use crate::state::{CoreState, RestartAtExit, TauriLife, UpdateHold};
 use crate::update::place::{self, PackageType, Place};
 use crate::update::source::{Endpoint, PluginSource, SourceSettings};
 use crate::update::{
-    NoRemoteAccess, NotConfiguredSource, PlaceFacts, RemoteAccess, ServiceParts, Timing,
-    UPDATE_NOW_VARIABLE, UPDATER_CONFIG_KEY, UpdateService, UpdateSource,
+    NotConfiguredSource, PlaceFacts, RemoteAccess, ServiceParts, Timing, UPDATE_NOW_VARIABLE,
+    UPDATER_CONFIG_KEY, UpdateService, UpdateSource, signature,
 };
 
 /// The label of the main window in `tauri.conf.json`.
@@ -86,23 +86,18 @@ pub fn run() {
     if context.config().plugins.0.contains_key(UPDATER_CONFIG_KEY) {
         builder = builder.plugin(update::source::plugin());
     }
+    // The hold on new work of the updater and the handle of remote access,
+    // and in `setup` the update service with the same handle (issue #604).
+    let (builder, update_wiring) = UpdateWiring::manage(builder);
     let app = builder
         .manage(CoreState::new())
-        // The hold on new work of the updater (`docs/design-updater.md`,
-        // section 7.1). It lives longer than the core.
-        .manage(UpdateHold::default())
         // The AppImage that the app starts at its exit after an update
         // (section 6.3).
         .manage(RestartAtExit::default())
-        // Phone issue 0.2 (`docs/design-phone.md`, section 5.4): the handle
-        // of remote access. It lives longer than the core: the commands of
-        // remote access read it with no wait for the core, and
-        // `state::start` gives a clone to the core.
-        .manage(remote::RemoteAccess::default())
         .invoke_handler(commands::handler())
         .on_window_event(on_window_event)
-        .setup(|app| {
-            setup(app);
+        .setup(move |app| {
+            setup(app, update_wiring);
             Ok(())
         })
         .build(context);
@@ -177,7 +172,7 @@ fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
     }
 }
 
-fn setup<R: Runtime>(app: &App<R>) {
+fn setup<R: Runtime>(app: &App<R>, update_wiring: UpdateWiring) {
     let package = app.package_info();
     tracing::info!(name = %package.name, version = %package.version, "starting");
 
@@ -191,7 +186,7 @@ fn setup<R: Runtime>(app: &App<R>) {
     // The update service (`docs/design-updater.md`, section 4): Tauri state
     // of its own, next to `CoreState`. `state::launch` starts it after
     // `core://ready`.
-    app.manage(update_service(app));
+    update_wiring.install(app);
     // Phone issue 2.3 (`docs/design-phone.md`, section 13): the window by the
     // argument `--hidden` (the window starts hidden in `tauri.conf.json`),
     // the tray, the login item and the stay awake.
@@ -216,13 +211,51 @@ fn setup<R: Runtime>(app: &App<R>) {
     }));
 }
 
+/// The state that the updater and remote access share (issue #604;
+/// `docs/design-updater.md`, sections 7.1 and 7.6). `run` uses it, and a
+/// test uses it with the mock runtime of Tauri, so the test checks the same
+/// wiring as the app.
+pub struct UpdateWiring {
+    remote_access: remote::RemoteAccess,
+}
+
+impl UpdateWiring {
+    /// Manages two values on `builder`. Both live longer than the core.
+    ///
+    /// - The hold on new work of the updater (section 7.1).
+    /// - The one handle of remote access (phone issue 0.2;
+    ///   `docs/design-phone.md`, section 5.4). The commands of remote access
+    ///   read it with no wait for the core, and `state::start` gives a clone
+    ///   to the core.
+    pub fn manage<R: Runtime>(builder: tauri::Builder<R>) -> (tauri::Builder<R>, Self) {
+        let remote_access = remote::RemoteAccess::default();
+        let builder = builder
+            .manage(UpdateHold::default())
+            .manage(remote_access.clone());
+        (builder, Self { remote_access })
+    }
+
+    /// In `setup`: manages the update service (`docs/design-updater.md`,
+    /// section 4), Tauri state of its own next to `CoreState`. It gets a
+    /// clone of the managed handle of remote access, so the rule of section
+    /// 7.6 and the stop before the restart read the real state. No stand-in
+    /// exists.
+    pub fn install<R: Runtime>(self, app: &App<R>) {
+        app.manage(update_service(app, self.remote_access));
+    }
+}
+
 /// The update service of this app, with the real parts.
 ///
 /// The build is configured when `tauri.conf.json` has `plugins.updater` and
 /// the source has an endpoint (section 3: a debug build with no valid
 /// `AICHATROOMS_UPDATE_ENDPOINT` has none). Else the service gets
 /// [`NotConfiguredSource`] and never asks for an update.
-fn update_service<R: Runtime>(app: &App<R>) -> UpdateService {
+///
+/// `remote_access` is the handle that the app manages as Tauri state
+/// (issue #604): the rule of section 7.6 and the stop before the restart act
+/// on the real remote access.
+fn update_service<R: Runtime>(app: &App<R>, remote_access: remote::RemoteAccess) -> UpdateService {
     let handle = app.handle().clone();
     let settings = SourceSettings::for_this_app();
     let configured = app.config().plugins.0.contains_key(UPDATER_CONFIG_KEY)
@@ -234,12 +267,11 @@ fn update_service<R: Runtime>(app: &App<R>) -> UpdateService {
     } else {
         Arc::new(NotConfiguredSource)
     };
-    // Phone issue 2.1: the handle of remote access, so that a restart for an
-    // update closes each phone with the reason "update".
-    let remote: Arc<dyn RemoteAccess> = match app.try_state::<remote::RemoteAccess>() {
-        Some(access) => Arc::new(access.inner().clone()),
-        None => Arc::new(NoRemoteAccess),
-    };
+    // Phone issue 2.1 and issue #604: the handle of remote access, so that
+    // `confirm_update(when_idle)` is refused while remote access is on or
+    // starting, and a restart for an update closes each phone with the
+    // reason "update".
+    let remote: Arc<dyn RemoteAccess> = Arc::new(remote_access);
     let life = Arc::new(TauriLife::new(
         handle.clone(),
         Arc::clone(&remote),
@@ -270,6 +302,8 @@ fn update_service<R: Runtime>(app: &App<R>) -> UpdateService {
         }),
         timing: Timing::default(),
         update_now,
+        // Section 9.2: a short read of the code signature of the program.
+        ad_hoc_signature: signature::ad_hoc_signature_of_this_app(),
     })
 }
 
