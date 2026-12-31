@@ -10,12 +10,9 @@
 //! binding in `src/ios_binding.rs` (owner decision of 30 December 2026,
 //! issue #613).
 //!
-//! The scan covers the whole screen, and iOS shows no control to leave it.
-//! So the phone ends a scan after [`SCAN_LIMIT`], and when the app goes to
-//! the background ([`stop`]). The user can then type the code.
-
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+//! `src/scan.rs` keeps the state of a scan: one at a time, the camera only
+//! while the app shows, the end at the time limit and when the app goes
+//! away, and no `cancel` in the set-up time of a scan.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,31 +22,64 @@ use tauri::{AppHandle, Manager, Wry};
 // package) comes with the crate.
 use tauri_plugin_barcode_scanner as _;
 
-use crate::phone::PhoneError;
+use aichatrooms_remote::client::BoxFuture;
 
-// The binding of the Swift class: the one exception of the phone crate
-// (`src/ios_binding.rs`).
+use crate::phone::PhoneError;
+use crate::scan::{Failed, LIMITS, ScanState, Scanner};
+
+// The binding of the Swift class: one of the two places of the phone crate
+// where a macro of Tauri makes unchecked code (`src/ios_binding.rs`).
 #[cfg(target_os = "ios")]
 include!("ios_binding.rs");
 
-/// The longest scan. After it the phone ends the scan.
-pub const SCAN_LIMIT: Duration = Duration::from_secs(120);
-
-/// The sentence when the phone has no permission to use the camera.
-pub const NO_PERMISSION: &str = "AI Chatrooms has no permission to use the camera. Allow it in the settings of the phone, or type the code.";
-
-/// The sentence when the scan ended with no code.
-pub const NO_CODE: &str = "No code was read. Type the code that the computer shows.";
+/// The handle of the native class.
+struct Plugin(PluginHandle<Wry>);
 
 struct Camera {
-    handle: PluginHandle<Wry>,
-    /// A scan runs: [`stop`] ends only a scan that runs.
-    scanning: AtomicBool,
+    plugin: Plugin,
+    state: ScanState,
 }
 
 #[derive(Deserialize)]
 struct Scanned {
     content: String,
+}
+
+impl Scanner for Plugin {
+    fn permission(&self) -> BoxFuture<'_, Result<bool, Failed>> {
+        Box::pin(async move {
+            let answer: Value = self
+                .0
+                .run_mobile_plugin_async("requestPermissions", json!({}))
+                .await
+                .map_err(|_| Failed)?;
+            Ok(answer.get("camera").and_then(Value::as_str) == Some("granted"))
+        })
+    }
+
+    fn scan(&self) -> BoxFuture<'_, Result<String, Failed>> {
+        Box::pin(async move {
+            let scanned: Scanned = self
+                .0
+                .run_mobile_plugin_async(
+                    "scan",
+                    json!({ "formats": ["QR_CODE"], "windowed": false }),
+                )
+                .await
+                .map_err(|_| Failed)?;
+            Ok(scanned.content)
+        })
+    }
+
+    fn cancel(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let stopped: Result<Value, _> =
+                self.0.run_mobile_plugin_async("cancel", json!({})).await;
+            if stopped.is_err() {
+                tracing::warn!("phone: the camera did not stop");
+            }
+        })
+    }
 }
 
 /// The plugin that holds the handle of the native class.
@@ -62,8 +92,8 @@ pub fn init() -> TauriPlugin<Wry> {
             #[cfg(target_os = "ios")]
             let handle = api.register_ios_plugin(init_plugin_barcode_scanner)?;
             app.manage(Camera {
-                handle,
-                scanning: AtomicBool::new(false),
+                plugin: Plugin(handle),
+                state: ScanState::default(),
             });
             tracing::info!("phone: the camera is ready");
             Ok(())
@@ -76,35 +106,22 @@ pub async fn scan(app: &AppHandle) -> Result<String, PhoneError> {
     let camera = app
         .try_state::<Camera>()
         .ok_or_else(|| PhoneError::unavailable("The camera is not ready."))?;
-    let permission: Value = camera
-        .handle
-        .run_mobile_plugin_async("requestPermissions", json!({}))
-        .await
-        .map_err(|_| PhoneError::unavailable("The camera did not answer."))?;
-    if permission.get("camera").and_then(Value::as_str) != Some("granted") {
-        return Err(PhoneError::invalid(NO_PERMISSION));
+    camera.state.scan(&camera.plugin, LIMITS).await
+}
+
+/// The app goes away: a scan that runs ends (after its set-up time), and a
+/// scan that did not start waits until the app shows again.
+pub async fn stop(app: &AppHandle) {
+    if let Some(camera) = app.try_state::<Camera>() {
+        camera.state.stop(&camera.plugin, LIMITS).await;
     }
-    camera.scanning.store(true, Ordering::SeqCst);
-    let scanned = tokio::time::timeout(
-        SCAN_LIMIT,
-        camera.handle.run_mobile_plugin_async::<Scanned>(
-            "scan",
-            json!({ "formats": ["QR_CODE"], "windowed": false }),
-        ),
-    )
-    .await;
-    let result = match scanned {
-        Ok(Ok(scanned)) => Ok(scanned.content),
-        // Also a phone with no camera (the iOS simulator), a refusal and a
-        // stop: the user types the code.
-        Ok(Err(_)) => Err(PhoneError::unavailable(NO_CODE)),
-        Err(_) => {
-            stop(app).await;
-            Err(PhoneError::unavailable(NO_CODE))
-        }
-    };
-    camera.scanning.store(false, Ordering::SeqCst);
-    result
+}
+
+/// The app shows again.
+pub fn back(app: &AppHandle) {
+    if let Some(camera) = app.try_state::<Camera>() {
+        camera.state.back();
+    }
 }
 
 /// The variable of the scan probe ([`probe`]).
@@ -115,7 +132,7 @@ pub const PROBE_VARIABLE: &str = "AICHATROOMS_SCAN_PROBE";
 /// With [`PROBE_VARIABLE`] set to `1`, a debug build with the mock computer
 /// runs one scan at its start and logs the kind and the sentence of the
 /// answer, never the text of a code. The simulator has no camera, so the
-/// answer is [`NO_CODE`]: the way to the typed code, with no crash. A tap on
+/// answer is "no code": the way to the typed code, with no crash. A tap on
 /// "Scan the code" runs the same [`scan`].
 #[cfg(all(feature = "mock-computer", debug_assertions))]
 pub async fn probe(app: &AppHandle) {
@@ -126,21 +143,5 @@ pub async fn probe(app: &AppHandle) {
     match scan(app).await {
         Ok(_) => tracing::info!("phone: scan probe: a code was read"),
         Err(error) => tracing::info!("phone: scan probe: {}: {}", error.kind, error.message),
-    }
-}
-
-/// Ends a scan that runs: the camera closes, and the scan gives [`NO_CODE`].
-pub async fn stop(app: &AppHandle) {
-    let Some(camera) = app.try_state::<Camera>() else {
-        return;
-    };
-    if camera.scanning.swap(false, Ordering::SeqCst) {
-        let stopped: Result<Value, _> = camera
-            .handle
-            .run_mobile_plugin_async("cancel", json!({}))
-            .await;
-        if stopped.is_err() {
-            tracing::warn!("phone: the camera did not stop");
-        }
     }
 }

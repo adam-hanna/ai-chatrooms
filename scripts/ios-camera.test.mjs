@@ -23,11 +23,13 @@ function plistString(text, name) {
 }
 
 const cameraText = plistString(iosPlist, "NSCameraUsageDescription");
-const camera = readFileSync(join(root, "mobile", "src-tauri", "src", "camera.rs"), "utf8");
+const rust = ["camera.rs", "scan.rs"]
+  .map((file) => readFileSync(join(root, "mobile", "src-tauri", "src", file), "utf8"))
+  .join("\n");
 
-/** The value of the `&str` constant `name` of camera.rs. */
+/** The value of the `&str` constant `name` of camera.rs or scan.rs. */
 function rustConstant(name) {
-  return new RegExp(`pub const ${name}: &str =\\s*"([^"]*)";`).exec(camera)?.[1];
+  return new RegExp(`pub const ${name}: &str =\\s*"([^"]*)";`).exec(rust)?.[1];
 }
 
 describe("the scan probe of the simulator run", () => {

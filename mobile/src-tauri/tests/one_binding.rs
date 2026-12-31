@@ -1,115 +1,475 @@
-//! The one exception of the phone crate to the rule of `AGENTS.md` on
-//! unchecked code (owner decision of 30 December 2026, issue #613): the
-//! binding macro of Tauri for an iOS plugin in `src/ios_binding.rs`, and
-//! nothing else there. The forbid lint of `Cargo.toml` does not report code
-//! that a macro of another crate makes, so this test keeps the macro in that
-//! one file.
+//! The two places of the phone crate where a macro of Tauri expands
+//! unchecked code (`AGENTS.md`, the rule on unchecked code;
+//! `docs/design-phone.md`, section 19.4):
+//!
+//! - the entry point on `run` in `src/app.rs`. Each Tauri phone app needs
+//!   it, and the crate has had it since phone issue 3.1.
+//! - the binding of the Swift class of the barcode plugin in
+//!   `src/ios_binding.rs` (owner decision of 30 December 2026, issue #613).
+//!
+//! The forbid lint of `Cargo.toml` refuses unchecked code that is written
+//! in the crate, but not code that a macro of another crate makes. So this
+//! test reads each `.rs` file of the crate folder (but `target/` and
+//! `gen/`) as text, and keeps these macros in their places. It also refuses
+//! each other way to bring code in: an include or a path attribute that is
+//! not in the allow list, the inner macros of Tauri and of swift-rs, and a
+//! new direct dependency.
+//!
+//! The words that the test looks for are made at run time, so that this
+//! file does not hold them.
 
 use std::path::{Path, PathBuf};
 
-/// The keyword of unchecked code, made at run time so that this file does
-/// not hold it.
-fn keyword() -> String {
-    ["un", "safe"].concat()
+fn word(parts: &[&str]) -> String {
+    parts.concat()
 }
 
-/// The name of the binding macro of Tauri, made the same way.
+fn keyword() -> String {
+    word(&["un", "safe"])
+}
+
 fn binding_macro() -> String {
-    ["ios_plugin", "_binding"].concat()
+    word(&["ios_plugin", "_binding"])
+}
+
+fn entry_macro() -> String {
+    word(&["mobile_entry", "_point"])
+}
+
+/// The names that only the expansion of the two macros may hold: the inner
+/// macros of Tauri and of tao, and the crate of the Swift binding.
+fn inner_names() -> Vec<String> {
+    vec![
+        word(&["swift", "_rs"]),
+        word(&["android", "_binding"]),
+        word(&["android", "_fn"]),
+    ]
 }
 
 const BINDING_FILE: &str = "src/ios_binding.rs";
+const ENTRY_FILE: &str = "src/app.rs";
+
+/// Each include of the crate: the file, the macro and its argument.
+const INCLUDES: &[(&str, &str, &str)] = &[
+    ("build.rs", "", "src/command_list.rs"),
+    ("build.rs", "", "build/android.rs"),
+    ("src/lib.rs", "", "command_list.rs"),
+    ("src/app.rs", "", "command_list.rs"),
+    ("src/camera.rs", "", "ios_binding.rs"),
+    ("src/mock.rs", "_str", "../fixtures/computer.json"),
+];
+
+/// Each path attribute of the crate: the file and the path.
+const PATHS: &[(&str, &str)] = &[("src/lib.rs", "../build/android.rs")];
+
+/// The direct dependencies of `Cargo.toml`, of each table. A new crate can
+/// bring a macro that makes unchecked code, so it changes this list.
+const DEPENDENCIES: &[&str] = &[
+    "aichatrooms-remote",
+    "android-native-keyring-store",
+    "apple-native-keyring-store",
+    "iroh",
+    "jni",
+    "keyring-core",
+    "serde",
+    "serde_json",
+    "tauri",
+    "tauri-build",
+    "tauri-plugin-barcode-scanner",
+    "tauri-plugin-biometric",
+    "tauri-plugin-notification",
+    "tempfile",
+    "tokio",
+    "tracing",
+    "tracing-subscriber",
+];
 
 fn root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// Each `.rs` file of the crate: `src/`, `tests/` and `build.rs`. Not the
-/// build folder and not the generated projects.
-fn rust_files() -> Vec<PathBuf> {
+/// Each `.rs` file of the crate folder, but the build folder and the
+/// generated projects, with its path from the crate folder (with `/`).
+fn rust_files() -> Vec<(String, String)> {
     fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if dir == root() && (name == "target" || name == "gen") {
+                    continue;
+                }
                 walk(&path, found);
             } else if path.extension().is_some_and(|ext| ext == "rs") {
                 found.push(path);
             }
         }
     }
-    let mut found = vec![root().join("build.rs")];
-    walk(&root().join("src"), &mut found);
-    walk(&root().join("tests"), &mut found);
+    let mut found = Vec::new();
+    walk(&root(), &mut found);
     found
+        .into_iter()
+        .map(|path| {
+            let relative = path.strip_prefix(root()).unwrap();
+            let name = relative
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join("/");
+            (name, std::fs::read_to_string(&path).unwrap())
+        })
+        .collect()
 }
 
-/// True when `text` holds `word` as a whole word.
+fn is_part(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The start of each place where `text` holds `word` as a whole word.
+fn word_starts(text: &str, word: &str) -> Vec<usize> {
+    text.match_indices(word)
+        .filter(|(at, _)| {
+            !text[..*at].chars().next_back().is_some_and(is_part)
+                && !text[at + word.len()..].chars().next().is_some_and(is_part)
+        })
+        .map(|(at, _)| at)
+        .collect()
+}
+
 fn has_word(text: &str, word: &str) -> bool {
-    text.match_indices(word).any(|(at, _)| {
-        let before = text[..at].chars().next_back();
-        let after = text[at + word.len()..].chars().next();
-        let part = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
-        !part(before) && !part(after)
-    })
+    !word_starts(text, word).is_empty()
 }
 
-#[test]
-fn only_the_binding_file_has_the_macro_or_unchecked_code() {
-    let files = rust_files();
-    assert!(files.len() > 10, "the walk found the files: {files:?}");
-    let binding = root().join(BINDING_FILE);
-    assert!(files.contains(&binding), "{BINDING_FILE} exists");
-    let mut wrong = Vec::new();
-    for file in &files {
-        if *file == binding {
-            continue;
-        }
-        let text = std::fs::read_to_string(file).unwrap();
-        if has_word(&text, &keyword()) || text.contains(&binding_macro()) {
-            wrong.push(file.strip_prefix(root()).unwrap().display().to_string());
+fn compact(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Each problem of one file with an include: a call of an include macro
+/// that is not in [`INCLUDES`] (compared with no white space, up to the
+/// first `)`), or a use of an include macro under another name.
+fn include_problems(name: &str, text: &str) -> Vec<String> {
+    let mut problems = Vec::new();
+    let base = word(&["inc", "lude"]);
+    for suffix in ["", "_str", "_bytes"] {
+        let macro_name = format!("{base}{suffix}");
+        for at in word_starts(text, &macro_name) {
+            let after = compact(&text[at + macro_name.len()..]);
+            let before = compact(&text[..at]);
+            if let Some(call) = after.strip_prefix('!') {
+                let call = call.split(')').next().unwrap_or_default();
+                let allowed = INCLUDES.iter().any(|(file, kind, arg)| {
+                    *file == name && *kind == suffix && call == format!("(\"{arg}\"")
+                });
+                if !allowed {
+                    problems.push(format!("{name}: {macro_name}!{call})"));
+                }
+            } else if before.ends_with("::") || before.ends_with('{') || after.starts_with("as") {
+                problems.push(format!("{name}: {macro_name} under another name"));
+            }
         }
     }
-    assert!(
-        wrong.is_empty(),
-        "only {BINDING_FILE} may use the binding macro or unchecked code \
-         (owner decision of 30 December 2026, issue #613): {wrong:?}"
-    );
+    problems
 }
 
-#[test]
-fn the_binding_file_holds_the_one_macro_call_and_comments() {
-    let text = std::fs::read_to_string(root().join(BINDING_FILE)).unwrap();
-    let code: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with("//"))
-        .collect();
-    assert_eq!(
-        code,
-        [format!(
-            "tauri::{}!(init_plugin_barcode_scanner);",
-            binding_macro()
-        )],
-        "{BINDING_FILE} holds only the macro call and comments"
-    );
-    assert!(
-        text.contains("30 December 2026") && text.contains("#613"),
-        "the comment names the owner decision and the issue"
-    );
-}
-
-#[test]
-fn only_the_camera_includes_the_binding_file() {
-    let users: Vec<PathBuf> = rust_files()
-        .iter()
-        .filter(|file| {
-            std::fs::read_to_string(file)
-                .unwrap()
-                .contains("include!(\"ios_binding.rs\")")
+/// Each path attribute of one file that is not in [`PATHS`].
+fn path_problems(name: &str, text: &str) -> Vec<String> {
+    let text = compact(text);
+    let key = word(&["pa", "th="]);
+    text.match_indices(&key)
+        .filter(|(at, _)| text[..*at].ends_with(['[', '(', ',']))
+        .filter_map(|(at, _)| {
+            let value = text[at + key.len()..].split('"').nth(1).unwrap_or_default();
+            let allowed = PATHS
+                .iter()
+                .any(|(file, path)| *file == name && *path == value);
+            (!allowed).then(|| format!("{name}: path attribute {value:?}"))
         })
-        .cloned()
-        .collect();
-    assert_eq!(users, [root().join("src").join("camera.rs")]);
+        .collect()
+}
+
+/// Each problem of the crate. Each test below also runs this on a changed
+/// copy of the files, to show that it finds the change.
+fn problems(files: &[(String, String)]) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut binding_calls = Vec::new();
+    let mut entry_calls = Vec::new();
+    for (name, text) in files {
+        if name != BINDING_FILE && has_word(text, &keyword()) {
+            problems.push(format!("{name}: the keyword of unchecked code"));
+        }
+        for _ in word_starts(text, &binding_macro()) {
+            binding_calls.push(name.clone());
+        }
+        for _ in word_starts(text, &entry_macro()) {
+            entry_calls.push(name.clone());
+        }
+        for inner in inner_names() {
+            if has_word(text, &inner) {
+                problems.push(format!("{name}: {inner}"));
+            }
+        }
+        if word_starts(text, "swift")
+            .iter()
+            .any(|at| compact(&text[at + "swift".len()..]).starts_with('!'))
+        {
+            problems.push(format!("{name}: the inner macro of the Swift binding"));
+        }
+        problems.extend(include_problems(name, text));
+        problems.extend(path_problems(name, text));
+    }
+    if binding_calls != [BINDING_FILE] {
+        problems.push(format!(
+            "the binding macro must be once in {BINDING_FILE}: {binding_calls:?}"
+        ));
+    }
+    if entry_calls != [ENTRY_FILE] {
+        problems.push(format!(
+            "the entry point must be once in {ENTRY_FILE}: {entry_calls:?}"
+        ));
+    }
+    if let Some((_, text)) = files.iter().find(|(name, _)| name == ENTRY_FILE) {
+        let expected = format!("#[cfg_attr(mobile,tauri::{})]\npubfnrun()", entry_macro());
+        let code = text.lines().map(compact).collect::<Vec<_>>().join("\n");
+        if !code.contains(&expected) {
+            problems.push(format!("{ENTRY_FILE}: the entry point is not on `run`"));
+        }
+    }
+    if let Some((_, text)) = files.iter().find(|(name, _)| name == BINDING_FILE) {
+        let code: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty() && !line.starts_with("//"))
+            .collect();
+        if code
+            != [format!(
+                "tauri::{}!(init_plugin_barcode_scanner);",
+                binding_macro()
+            )]
+        {
+            problems.push(format!("{BINDING_FILE} holds other code: {code:?}"));
+        }
+        if !(text.contains("30 December 2026") && text.contains("#613")) {
+            problems.push(format!(
+                "{BINDING_FILE}: the comment does not name the decision"
+            ));
+        }
+    } else {
+        problems.push(format!("{BINDING_FILE} is missing"));
+    }
+    problems
+}
+
+#[test]
+fn the_two_macros_stay_in_their_places_and_nothing_else_brings_code_in() {
+    let files = rust_files();
+    assert!(files.len() > 10, "the walk found the files: {files:?}");
+    assert!(files.iter().any(|(name, _)| name == "build/android.rs"));
+    let found = problems(&files);
+    assert!(
+        found.is_empty(),
+        "the two places of unchecked code from a macro of Tauri, and the \
+         allow lists of this test (AGENTS.md; design-phone 19.4): {found:?}"
+    );
+}
+
+#[test]
+fn the_direct_dependencies_are_the_known_ones() {
+    let manifest = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
+    let mut table = String::new();
+    let mut names: Vec<String> = Vec::new();
+    for line in manifest.lines() {
+        if line.starts_with('[') {
+            table = line.to_owned();
+            continue;
+        }
+        if !table.ends_with("dependencies]") {
+            continue;
+        }
+        let Some((name, _)) = line.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        if !line.starts_with([' ', '#', '"', ']'])
+            && !name.is_empty()
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    names.dedup();
+    assert_eq!(
+        names, DEPENDENCIES,
+        "a new direct dependency can bring a macro that makes unchecked code: \
+         check it, then change DEPENDENCIES"
+    );
+}
+
+/// The files of the crate with `text` added at the end of `file` (a new
+/// file when it is not there).
+fn with(file: &str, text: &str) -> Vec<(String, String)> {
+    let mut files = rust_files();
+    match files.iter_mut().find(|(name, _)| name == file) {
+        Some((_, old)) => old.push_str(text),
+        None => files.push((file.to_owned(), text.to_owned())),
+    }
+    files
+}
+
+#[test]
+fn the_check_finds_each_way_in() {
+    let k = keyword();
+    let b = binding_macro();
+    let e = entry_macro();
+    let inc = word(&["inc", "lude"]);
+    let p = word(&["pa", "th"]);
+    let swift = word(&["swift", "_rs"]);
+    let cases: Vec<(&str, Vec<(String, String)>)> = vec![
+        (
+            "the keyword in a comment",
+            with("src/screen.rs", &format!("// an {k} note\n")),
+        ),
+        (
+            "the keyword in a build script",
+            with("build.rs", &format!("// {k}\n")),
+        ),
+        (
+            "a block in a test",
+            with("tests/phone.rs", &format!("fn _x() {{ {k} {{}} }}\n")),
+        ),
+        (
+            "the binding macro in another file",
+            with("src/app.rs", &format!("tauri::{b}!(other);\n")),
+        ),
+        (
+            "a second entry point",
+            with("src/lib.rs", &format!("#[tauri::{e}]\nfn other() {{}}\n")),
+        ),
+        (
+            "a file in a new folder",
+            with("sneak/x.rs", &format!("tauri::{b}!(init_plugin_other);\n")),
+        ),
+        (
+            "a path module to a new folder",
+            with(
+                "src/camera.rs",
+                &format!("#[{p} = \"../sneak/x.rs\"]\nmod sneak;\n"),
+            ),
+        ),
+        (
+            "a path in cfg_attr",
+            with(
+                "src/camera.rs",
+                &format!("#[cfg_attr(ios, {p}= \"x.rs\")]\nmod sneak;\n"),
+            ),
+        ),
+        (
+            "the inner macro of the binding",
+            with(
+                "src/camera.rs",
+                &format!(
+                    "tauri::{swift}::{}!(fn init_plugin_other() -> *const ());\n",
+                    word(&["sw", "ift"])
+                ),
+            ),
+        ),
+        (
+            "the inner macro with no path",
+            with(
+                "src/camera.rs",
+                &format!(
+                    "{} !(fn f() -> u8);
+",
+                    word(&["sw", "ift"])
+                ),
+            ),
+        ),
+        (
+            "the inner macro of the entry point",
+            with(
+                "src/app.rs",
+                &format!("tauri::{}!();\n", word(&["android", "_binding"])),
+            ),
+        ),
+        (
+            "an include with spaces",
+            with(
+                "src/lib.rs",
+                &format!("mod again {{ {inc}!( \"ios_binding.rs\" ); }}\n"),
+            ),
+        ),
+        (
+            "an include with concat",
+            with(
+                "src/lib.rs",
+                &format!("mod again {{ {inc}!(concat!(\"ios_\", \"binding.rs\")); }}\n"),
+            ),
+        ),
+        (
+            "an include of a file in a new folder",
+            with(
+                "src/lib.rs",
+                &format!("mod generated {{ {inc}!(\"../sneak/y.rs\"); }}\n"),
+            ),
+        ),
+        (
+            "an include from the build folder",
+            with(
+                "src/lib.rs",
+                &format!("{inc}!(concat!(env!(\"OUT_DIR\"), \"/x.rs\"));\n"),
+            ),
+        ),
+        (
+            "an include under another name",
+            with("src/lib.rs", &format!("use std::{inc} as i;\n")),
+        ),
+        (
+            "an allowed include in another file",
+            with("src/ui.rs", &format!("{inc}!(\"command_list.rs\");\n")),
+        ),
+        (
+            "a text include",
+            with(
+                "src/ui.rs",
+                &format!("const X: &str = {inc}_str!(\"x.txt\");\n"),
+            ),
+        ),
+    ];
+    assert!(problems(&rust_files()).is_empty());
+    for (case, files) in cases {
+        assert!(
+            !problems(&files).is_empty(),
+            "the check did not find: {case}"
+        );
+    }
+    // The binding file: other code, and no decision in its comment.
+    let mut files = rust_files();
+    let binding = files
+        .iter_mut()
+        .find(|(name, _)| name == BINDING_FILE)
+        .unwrap();
+    binding.1.push_str("pub fn extra() {}\n");
+    assert!(
+        !problems(&files).is_empty(),
+        "other code in the binding file"
+    );
+    let mut files = rust_files();
+    let binding = files
+        .iter_mut()
+        .find(|(name, _)| name == BINDING_FILE)
+        .unwrap();
+    binding.1 = binding.1.replace("30 December 2026", "30 Dec");
+    assert!(!problems(&files).is_empty(), "no decision in the comment");
+    // The entry point moved off `run`.
+    let mut files = rust_files();
+    let app = files
+        .iter_mut()
+        .find(|(name, _)| name == ENTRY_FILE)
+        .unwrap();
+    app.1 = app.1.replace("pub fn run()", "pub fn run_it()");
+    assert!(!problems(&files).is_empty(), "the entry point off run");
 }
 
 #[test]

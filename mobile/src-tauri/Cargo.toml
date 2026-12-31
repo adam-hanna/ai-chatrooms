@@ -78,8 +78,8 @@ tauri-plugin-biometric = "~2.5.0"
 # The key store of the phone, behind one API (sections 9.3 and 9.4).
 keyring-core = "1.1.1"
 # The camera, for the pairing code (section 8.1). On iOS its Swift class
-# loads through `src/ios_binding.rs`, the one exception of the phone crate to
-# the rule on unchecked code (owner decision of 30 December 2026, #613).
+# loads through the macro in `src/ios_binding.rs` (owner decision of
+# 30 December 2026, #613).
 tauri-plugin-barcode-scanner = "~2.5.3"
 
 # Android: an AES key in the Android Keystore wraps the device key, as in
@@ -105,14 +105,17 @@ tokio = { version = "1.54.1", default-features = false, features = [
   "rt",
   "rt-multi-thread",
   "sync",
+  "test-util",
   "time",
 ] }
 
 [lints.rust]
-# The phone app gives no unchecked code (docs/design-phone.md, section
-# 19.4). The one exception is the macro of `src/ios_binding.rs`: the lint
-# does not report code from a macro of another crate, and
-# `tests/one_binding.rs` keeps the macro in that one file.
+# The phone app gives no unchecked code of its own (docs/design-phone.md,
+# section 19.4). The lint does not report code from a macro of another
+# crate, and two macros of Tauri make such code in two named places: the
+# entry point on `run` in `src/app.rs` (each Tauri phone app needs it) and
+# the iOS plugin binding in `src/ios_binding.rs` (owner decision of
+# 30 December 2026, #613). `tests/one_binding.rs` keeps them there.
 unsafe_code = "forbid"
 
 [lints.clippy]

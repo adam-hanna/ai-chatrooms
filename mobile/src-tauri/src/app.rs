@@ -337,7 +337,9 @@ macro_rules! command_list {
     };
 }
 
-/// Runs the phone app.
+/// Runs the phone app. Its entry point macro is one of the two places of the
+/// phone crate where a macro of Tauri makes unchecked code
+/// (`tests/one_binding.rs`, design 19.4).
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let log = LogBuffer::default();
@@ -378,13 +380,16 @@ pub fn run() {
                     // The cover goes before the app is away (design 12).
                     phone.going_away();
                     // The scan covers the whole screen: it ends when the app
-                    // goes away, so that the user can type the code.
+                    // goes away, so that the user can type the code. A scan
+                    // that did not start waits until the app shows again
+                    // (`src/scan.rs`).
                     let app = window.app_handle().clone();
                     tauri::async_runtime::spawn(async move { crate::camera::stop(&app).await });
                     tauri::async_runtime::spawn(async move { phone.tell_interest().await });
                 }
                 #[cfg(mobile)]
                 tauri::WindowEvent::Resumed => {
+                    crate::camera::back(window.app_handle());
                     // The mark now, on this thread: a later `Suspended` makes
                     // the task change nothing.
                     let mark = phone.coming_back();
@@ -395,6 +400,8 @@ pub fn run() {
                 // after which no `Resumed` comes. The focus that comes back
                 // ends that state. Not verified on a phone (issue 4.2).
                 tauri::WindowEvent::Focused(true) => {
+                    #[cfg(mobile)]
+                    crate::camera::back(window.app_handle());
                     let mark = phone.coming_back();
                     tauri::async_runtime::spawn(async move { phone.resumed_from(mark).await });
                 }

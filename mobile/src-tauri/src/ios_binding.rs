@@ -1,9 +1,10 @@
 // The binding of the Swift class of the barcode plugin, for the camera scan
 // of the pairing code on iOS (`docs/design-phone.md`, section 8.1).
 //
-// This file is the one exception of the phone crate to the rule of
-// `AGENTS.md` on unchecked code: owner decision of 30 December 2026 on
-// issue #613 ("way 1"). The crate `tauri-plugin-barcode-scanner` 2.5.3 has
+// This file is one of the two places of the phone crate where a macro of
+// Tauri makes unchecked code (the rule of `AGENTS.md`; the other one is the
+// entry point on `run` in `src/app.rs`): owner decision of 30 December 2026
+// on issue #613 ("way 1"). The crate `tauri-plugin-barcode-scanner` 2.5.3 has
 // no Rust API, and its Swift class loads only through the macro below. The
 // macro declares the C function `init_plugin_barcode_scanner` of the Swift
 // package of that crate (its `@_cdecl`), as the crate itself does for its
