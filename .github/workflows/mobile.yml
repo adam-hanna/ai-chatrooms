@@ -37,14 +37,25 @@ name: Mobile
 # `run:` script only through `env:`. The artifacts are kept 7 days.
 
 on:
-  # TEMPORARY for PR #(this PR): GitHub starts a workflow by hand only when
-  # the file is on the default branch. So this trigger runs the workflow for
-  # the PR of issue #531, which changes these files. Before the merge, it
-  # becomes the trigger of section 20.3: PRs into main with the phone paths.
+  # Section 20.3: PRs into main (the merge of develop before a release) that
+  # change a file of the phone app or of its build. The phone UI is the
+  # desktop UI with the phone files of src/phone/ (vite.config.ts), so each
+  # file of src/ counts. PR #612 had a temporary trigger here (each PR that
+  # changed this file or mobile/scripts/), only for the proof runs of the PR.
   pull_request:
+    branches: [main]
     paths:
       - .github/workflows/mobile.yml
-      - mobile/scripts/**
+      - mobile/**
+      - src-tauri/remote/**
+      - src/**
+      - index.html
+      - vite.config.ts
+      - tsconfig*.json
+      - package.json
+      - pnpm-lock.yaml
+      - rust-toolchain.toml
+      - scripts/check-parse-worker.mjs
   push:
     tags: ["v*"]
   workflow_dispatch:

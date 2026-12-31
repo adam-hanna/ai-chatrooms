@@ -1049,6 +1049,24 @@ describe("mobile.yml", () => {
     expect(mobile).not.toContain("pull_request_target");
   });
 
+  test("the pull_request trigger: only PRs into main, with the phone paths", () => {
+    const block = /\n {2}pull_request:\n((?: {4}.*\n)+)/.exec(mobile);
+    expect(block).not.toBeNull();
+    expect(block[1]).toContain("    branches: [main]\n");
+    for (const path of [
+      ".github/workflows/mobile.yml",
+      "mobile/**",
+      "src-tauri/remote/**",
+      "src/**",
+      "vite.config.ts",
+      "pnpm-lock.yaml",
+      "rust-toolchain.toml",
+    ]) {
+      expect(block[1]).toContain(`      - ${path}\n`);
+    }
+    expect(mobile).not.toContain("TEMPORARY");
+  });
+
   test("only contents: read, and no secret", () => {
     expect(mobile).toContain("permissions:\n  contents: read\n");
     expect(mobile).not.toMatch(/secrets|id-token|: write/);
