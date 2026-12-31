@@ -185,8 +185,9 @@ async function runCase(name, options) {
 // the certificate (by its SHA-1, as the job macos_sign does), and runs the
 // update with a keychain item. An ad-hoc pair runs the same steps for
 // comparison. At the end, also after a failure (for example when the port is
-// in use), it deletes the keychain and checks that the search list is as
-// before. It never adds its keychain to the search list.
+// in use) and on Control-C or SIGTERM, it deletes the keychain and checks
+// that the search list is as before. It never adds its keychain to the
+// search list.
 async function cert() {
   const dir = join(run, "cert");
   rmSync(dir, { recursive: true, force: true });
@@ -214,6 +215,18 @@ async function cert() {
     .update(spawnSync("/usr/bin/openssl", ["x509", "-in", join(dir, "cert.pem"), "-outform", "der"]).stdout)
     .digest("hex");
   let server;
+  const cleanUp = () => {
+    server?.close();
+    if (existsSync(kc)) sh("security", ["delete-keychain", kc], { mayFail: true });
+    console.log(`search list as before: ${sh("security", ["list-keychains", "-d", "user"]) === listBefore}`);
+  };
+  // Node runs no `finally` on Control-C (SIGINT) or on SIGTERM: delete the keychain here too.
+  const onSignal = (signal) => {
+    cleanUp();
+    process.exit(signal === "SIGINT" ? 130 : 143);
+  };
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
   try {
     sh("security", ["create-keychain", "-p", pw, kc]);
     console.log(`search list changed by create-keychain: ${sh("security", ["list-keychains", "-d", "user"]) !== listBefore}`);
@@ -249,9 +262,9 @@ async function cert() {
       for (const step of steps(log)) console.log(JSON.stringify(step).replaceAll(folder, "<case>").replaceAll(dir, "<cert>"));
     }
   } finally {
-    server?.close();
-    if (existsSync(kc)) sh("security", ["delete-keychain", kc], { mayFail: true });
-    console.log(`search list as before: ${sh("security", ["list-keychains", "-d", "user"]) === listBefore}`);
+    process.removeListener("SIGINT", onSignal);
+    process.removeListener("SIGTERM", onSignal);
+    cleanUp();
   }
 }
 

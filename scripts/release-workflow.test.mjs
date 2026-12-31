@@ -607,7 +607,7 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
     }
     for (const lines of [sign, proof]) {
       expect(stepNamed(lines, "Sign the app")).toContain(
-        "        shell: /bin/bash --noprofile --norc -eo pipefail {0}",
+        "        shell: /bin/bash --noprofile --norc -p -eo pipefail {0}",
       );
     }
   });
@@ -684,7 +684,14 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
   // The step "Sign the app" in bash, with stand-ins for security and
   // codesign. Each stand-in writes its arguments and the count of
   // MACOS_CERT_ variables in its environment to the log.
-  function runKey({ p12 = "", password = "", pem, developerId = "false", codesignFails = false }) {
+  function runKey({
+    p12 = "",
+    password = "",
+    pem,
+    developerId = "false",
+    codesignFails = false,
+    deleteFails = false,
+  }) {
     const folder = mkdtempSync(join(tmpdir(), "macos-sign-"));
     try {
       const stubs = join(folder, "stubs");
@@ -703,7 +710,9 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
           'list="${RUNNER_TEMP}/../search-list"',
           'case "$1" in',
           '  create-keychain) : > "${@: -1}" ;;',
-          '  delete-keychain) rm -f "$2"; grep -Fxv "$2" "$list" > "$list.new" || true; mv "$list.new" "$list" ;;',
+          deleteFails
+            ? "  delete-keychain) exit 1 ;;"
+            : '  delete-keychain) rm -f "$2"; grep -Fxv "$2" "$list" > "$list.new" || true; mv "$list.new" "$list" ;;',
           "  list-keychains)",
           '    if [ "$4" = -s ]; then shift 4; printf "%s\\n" "$@" > "$list"',
           '    else sed \'s/.*/    "&"/\' "$list"; fi ;;',
@@ -733,7 +742,7 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
       // The shell of the key step (on macOS, bash 3.2).
       const result = spawnSync(
         "/bin/bash",
-        ["--noprofile", "--norc", "-eo", "pipefail", "-c", script],
+        ["--noprofile", "--norc", "-p", "-eo", "pipefail", "-c", script],
         {
           cwd: folder,
           encoding: "utf8",
@@ -961,6 +970,17 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
       expect(failed.list).toBe("/Users/runner/Library/Keychains/login.keychain-db\n");
       expect(failed.left).toBe("macos-sign-search-list.txt");
 
+      // codesign and delete-keychain fail: only the trap puts the list back.
+      const noDelete = runKey({
+        p12,
+        password,
+        pem: made.pem,
+        codesignFails: true,
+        deleteFails: true,
+      });
+      expect(noDelete.status).not.toBe(0);
+      expect(noDelete.list).toBe("/Users/runner/Library/Keychains/login.keychain-db\n");
+
       // A wrong password: a fixed text, and no keychain.
       const wrong = runKey({ p12, password: "another password", pem: made.pem });
       expect(wrong.status).not.toBe(0);
@@ -1070,9 +1090,12 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
       `Identifier=${IDENTIFIER}`,
       "Format=app bundle with Mach-O thin (arm64)",
       "CodeDirectory v=20500 size=1000 flags=0x10000(runtime) hashes=20+7 location=embedded",
+      "Hash type=sha256 size=32",
+      `CandidateCDHash sha256=${cdhash}`,
+      `CDHash=${cdhash}`,
       "Signature size=1500",
       "Authority=AI Chatrooms Release Signing",
-      `CDHash=${cdhash}`,
+      "TeamIdentifier=not set",
     ].join("\n"),
     entitlements: "",
     version: "0.2.0",
@@ -1097,7 +1120,12 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
       "    done ;;",
       "  --display)",
       '    case "$2" in',
-      '      --verbose=2) printf "Executable=%s\\n" "$bundle" >&2; cat "$bundle/stub-details" >&2 ;;',
+      // codesign --display prints CDHash= (and the hash lines) only from
+      // --verbose=3, Authority= from 2, and the other lines from 1 (man
+      // codesign; /usr/bin/codesign -d --verbose=N on macOS 27).
+      "      --verbose=*)",
+      '        printf "Executable=%s\\n" "$bundle" >&2',
+      '        awk -v level="${2#--verbose=}" \'/^(CDHash=|CandidateCDHash|Hash type=|CMSDigest)/ { if (level < 3) next } /^Authority=/ { if (level < 2) next } { print }\' "$bundle/stub-details" >&2 ;;',
       '      --entitlements) cat "$bundle/stub-entitlements" ;;',
       '      --requirements) printf "Executable=%s\\n" "$bundle" >&2; printf "designated => %s\\n" "$(cat "$bundle/stub-requirement")" ;;',
       "    esac ;;",
@@ -1207,6 +1235,19 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
     expect(result.stdout).toContain(text);
   });
 
+  onBash(
+    "the check step of macos_sign fails when codesign gives no CDHash, also for one build",
+    () => {
+      const details = goodApp()
+        .details.split("\n")
+        .filter((line) => !line.startsWith("CDHash="))
+        .join("\n");
+      const result = runSignCheck({ app: { ...goodApp(), details } });
+      expect(result.status).not.toBe(0);
+      expect(result.stdout).toContain("codesign gives no CDHash of 40 hex characters");
+    },
+  );
+
   onBash("the check step of macos_sign fails when two builds have the same code", () => {
     const result = runSignCheck({ app: goodApp(), second: goodApp() });
     expect(result.status).not.toBe(0);
@@ -1296,7 +1337,7 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
   // The step "Delete the keychain" with a stand-in for security that keeps
   // the search list in a file.
   const deleteStep = runScripts(stepNamed(sign, "Delete the keychain"))[0];
-  function runDelete({ list, saved, keychainFile = false }) {
+  function runDelete({ list, saved, keychainFile = false, failSetOnce = false, failRead = false }) {
     const folder = mkdtempSync(join(tmpdir(), "macos-delete-"));
     try {
       const runner = join(folder, "runner");
@@ -1320,19 +1361,27 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
           "#!/bin/bash",
           `list="${listFile}"`,
           `echo "security $*" >> "${join(folder, "log")}"`,
+          `once="${join(folder, "failed-once")}"`,
           'case "$1" in',
           '  delete-keychain) rm -f "$2"; grep -Fxv "$2" "$list" > "$list.new" || true; mv "$list.new" "$list" ;;',
-          '  list-keychains) if [ "$4" = -s ]; then shift 4; printf "%s\\n" "$@" > "$list"; else sed \'s/.*/    "&"/\' "$list"; fi ;;',
+          "  list-keychains)",
+          `    if [ "$4" = -s ]; then ${failSetOnce ? '[ -e "$once" ] || { : > "$once"; exit 1; }; ' : ""}shift 4; printf "%s\\n" "$@" > "$list"`,
+          `    else ${failRead ? "exit 1; " : ""}sed 's/.*/    "&"/' "$list"; fi ;;`,
           "esac",
           "",
         ].join("\n"),
         { mode: 0o755 },
       );
-      const result = spawnSync("bash", ["-c", deleteStep.replaceAll("/usr/bin/security", stub)], {
-        cwd: folder,
-        encoding: "utf8",
-        env: { PATH: process.env.PATH, RUNNER_TEMP: runner },
-      });
+      // The options of `shell: bash` on the runner.
+      const result = spawnSync(
+        "bash",
+        ["-eo", "pipefail", "-c", deleteStep.replaceAll("/usr/bin/security", stub)],
+        {
+          cwd: folder,
+          encoding: "utf8",
+          env: { PATH: process.env.PATH, RUNNER_TEMP: runner },
+        },
+      );
       return {
         ...result,
         keychain,
@@ -1367,6 +1416,34 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
       expect(left.stdout).toContain("::error::The keychain of this job is still there");
     },
   );
+
+  onBash(
+    "the step Delete the keychain: deletes the keychain when security cannot read the list, and then fails",
+    () => {
+      const result = runDelete({
+        list: [LOGIN],
+        saved: [LOGIN],
+        keychainFile: true,
+        failRead: true,
+      });
+      expect(result.status).not.toBe(0);
+      expect(result.stdout).toContain("::error::security cannot read the search list of keychains");
+      expect(result.left, "the keychain and the saved list").toBe("");
+    },
+  );
+
+  onBash("the step Delete the keychain: fails when it cannot put the saved list back", () => {
+    const result = runDelete({
+      list: ["/other.keychain-db", LOGIN],
+      saved: [LOGIN],
+      failSetOnce: true,
+    });
+    expect(result.status).not.toBe(0);
+    expect(result.list).toBe(`/other.keychain-db\n${LOGIN}\n`);
+    expect(result.stdout).toContain(
+      "::error::The search list of keychains is not the same as before the key step",
+    );
+  });
 });
 
 // The build jobs run the checks of CI (`pnpm check:ci`), so each one needs

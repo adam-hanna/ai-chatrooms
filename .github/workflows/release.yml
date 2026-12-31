@@ -1657,10 +1657,11 @@ jobs:
       # codesign, and puts the saved list back (also in the trap); the step
       # "Delete the keychain" compares the list with the saved one. Each
       # program runs by its absolute path, also the shell (/bin/bash, with no
-      # profile and no rc file).
+      # profile, no rc file, and -p: no BASH_ENV, ENV, SHELLOPTS or functions
+      # from the environment).
       - name: Sign the app
         id: sign
-        shell: /bin/bash --noprofile --norc -eo pipefail {0}
+        shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
         env:
           MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
@@ -1833,7 +1834,7 @@ jobs:
             /usr/bin/security list-keychains -d user | /usr/bin/sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//'
           }
           echo "The search list of keychains before this step:"
-          search_list
+          search_list || echo "(security list-keychains failed)"
           if [ -e "$keychain" ]; then
             /usr/bin/security delete-keychain "$keychain" || true
           fi
@@ -1850,8 +1851,12 @@ jobs:
             /usr/bin/security list-keychains -d user -s ${saved[@]+"${saved[@]}"} || true
           fi
           echo "The search list of keychains after this step:"
-          search_list
+          search_list || echo "(security list-keychains failed)"
           status=0
+          if ! search_list > /dev/null; then
+            echo "::error::security cannot read the search list of keychains"
+            status=1
+          fi
           if [ -e "$keychain" ] || search_list | /usr/bin/grep -Fxq "$keychain"; then
             echo "::error::The keychain of this job is still there"
             status=1
@@ -1887,7 +1892,9 @@ jobs:
           hashes=()
           for bundle in bundles/*/"$PRODUCT.app"; do
             /usr/bin/codesign --verify --deep --strict -R="$expected" "$bundle"
-            details=$(/usr/bin/codesign --display --verbose=2 "$bundle" 2>&1)
+            # Level 3: codesign prints CDHash= only from --verbose=3 (Authority=
+            # from 2; Signature= and the flags of CodeDirectory from 1).
+            details=$(/usr/bin/codesign --display --verbose=3 "$bundle" 2>&1)
             printf '%s\n' "$details" | grep -E '^(Identifier=|Format=|CodeDirectory |Signature|Authority=|TeamIdentifier=|CDHash=)' || true
             if printf '%s\n' "$details" | grep -q '^Signature=adhoc$'; then
               fail "$bundle still has an ad-hoc signature"
@@ -1906,6 +1913,9 @@ jobs:
               fail "$bundle has another designated requirement than the certificate of the commit"
             fi
             cdhash=$(printf '%s\n' "$details" | sed -n 's/^CDHash=//p')
+            if ! [[ "$cdhash" =~ ^[0-9a-f]{40}$ ]]; then
+              fail "codesign gives no CDHash of 40 hex characters for $bundle"
+            fi
             echo "$bundle: designated requirement: $requirement (CDHash $cdhash)"
             hashes+=("$cdhash")
           done
@@ -2202,10 +2212,11 @@ jobs:
       # codesign, and puts the saved list back (also in the trap); the step
       # "Delete the keychain" compares the list with the saved one. Each
       # program runs by its absolute path, also the shell (/bin/bash, with no
-      # profile and no rc file).
+      # profile, no rc file, and -p: no BASH_ENV, ENV, SHELLOPTS or functions
+      # from the environment).
       - name: Sign the app
         id: sign
-        shell: /bin/bash --noprofile --norc -eo pipefail {0}
+        shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
         env:
           MACOS_CERT_P12: ${{ steps.throwaway.outputs.p12 }}
           MACOS_CERT_PASSWORD: ${{ steps.throwaway.outputs.password }}
@@ -2378,7 +2389,7 @@ jobs:
             /usr/bin/security list-keychains -d user | /usr/bin/sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//'
           }
           echo "The search list of keychains before this step:"
-          search_list
+          search_list || echo "(security list-keychains failed)"
           if [ -e "$keychain" ]; then
             /usr/bin/security delete-keychain "$keychain" || true
           fi
@@ -2395,8 +2406,12 @@ jobs:
             /usr/bin/security list-keychains -d user -s ${saved[@]+"${saved[@]}"} || true
           fi
           echo "The search list of keychains after this step:"
-          search_list
+          search_list || echo "(security list-keychains failed)"
           status=0
+          if ! search_list > /dev/null; then
+            echo "::error::security cannot read the search list of keychains"
+            status=1
+          fi
           if [ -e "$keychain" ] || search_list | /usr/bin/grep -Fxq "$keychain"; then
             echo "::error::The keychain of this job is still there"
             status=1
@@ -2432,7 +2447,9 @@ jobs:
           hashes=()
           for bundle in bundles/*/"$PRODUCT.app"; do
             /usr/bin/codesign --verify --deep --strict -R="$expected" "$bundle"
-            details=$(/usr/bin/codesign --display --verbose=2 "$bundle" 2>&1)
+            # Level 3: codesign prints CDHash= only from --verbose=3 (Authority=
+            # from 2; Signature= and the flags of CodeDirectory from 1).
+            details=$(/usr/bin/codesign --display --verbose=3 "$bundle" 2>&1)
             printf '%s\n' "$details" | grep -E '^(Identifier=|Format=|CodeDirectory |Signature|Authority=|TeamIdentifier=|CDHash=)' || true
             if printf '%s\n' "$details" | grep -q '^Signature=adhoc$'; then
               fail "$bundle still has an ad-hoc signature"
@@ -2451,6 +2468,9 @@ jobs:
               fail "$bundle has another designated requirement than the certificate of the commit"
             fi
             cdhash=$(printf '%s\n' "$details" | sed -n 's/^CDHash=//p')
+            if ! [[ "$cdhash" =~ ^[0-9a-f]{40}$ ]]; then
+              fail "codesign gives no CDHash of 40 hex characters for $bundle"
+            fi
             echo "$bundle: designated requirement: $requirement (CDHash $cdhash)"
             hashes+=("$cdhash")
           done
