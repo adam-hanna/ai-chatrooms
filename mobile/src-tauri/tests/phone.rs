@@ -255,10 +255,7 @@ async fn while_locked_no_command_leaves_the_phone() {
         rig.phone.rename_computer(&key, Some("n")),
         Err(locked.clone())
     );
-    assert_eq!(
-        rig.phone.remove_phone("abcd", "P").await,
-        Err(locked.clone())
-    );
+    assert_eq!(rig.phone.remove_phone("abcd").await, Err(locked.clone()));
     assert_eq!(rig.phone.turn_off().await, Err(locked.clone()));
     assert_eq!(rig.phone.set_lock(false).await, Err(locked.clone()));
     assert_eq!(
@@ -840,7 +837,7 @@ async fn a_risky_call_with_no_connection_asks_nothing_and_says_not_connected() {
     }
     assert_eq!(
         rig.phone
-            .remove_phone("abcd1234", "Old phone")
+            .remove_phone("abcd1234")
             .await
             .unwrap_err()
             .message,
@@ -864,16 +861,13 @@ async fn remove_phone_and_turn_off_need_the_proof() {
     rig.connected().await;
     assert_eq!(
         rig.phone
-            .remove_phone("abcd1234", "Old phone")
+            .remove_phone("abcd1234")
             .await
             .unwrap_err()
             .message,
         NOT_CONFIRMED
     );
-    rig.phone
-        .remove_phone("abcd1234", "Old phone")
-        .await
-        .unwrap();
+    rig.phone.remove_phone("abcd1234").await.unwrap();
     assert_eq!(
         rig.phone.turn_off().await.unwrap_err().message,
         NOT_CONFIRMED
@@ -906,12 +900,70 @@ async fn remove_phone_and_turn_off_need_the_proof() {
     }
     assert_eq!(
         rig.device.prompts()[0],
-        "Remove the phone \"Old phone\" from \"Desk\""
+        "Remove the phone with the short key \"abcd1234\" from \"Desk\""
     );
     assert_eq!(
         rig.device.prompts()[2],
         "Turn off remote access on \"Desk\""
     );
+}
+
+/// Design 16.1 (issue 5.1): the webview gives no text of the prompt of
+/// "Remove another phone". The prompt names the short key that the phone
+/// sends; another text gets no prompt and sends nothing.
+#[tokio::test]
+async fn the_prompt_of_a_removal_holds_only_the_key_that_the_phone_sends() {
+    let rig = rig(Plan {
+        answers: vec![Proof::Given],
+        ..Plan::default()
+    })
+    .await;
+    rig.connected().await;
+    for text in [
+        "Old phone",
+        "abcd123",
+        "abcd12345",
+        "abcd\u{202e}1234",
+        "abcd 1234",
+        "abcd123g",
+        "\"abcd1234\"",
+    ] {
+        assert_eq!(
+            rig.phone.remove_phone(text).await.unwrap_err().message,
+            aichatrooms_phone::phone::NOT_A_SHORT_KEY,
+            "{text:?}"
+        );
+    }
+    assert!(rig.device.prompts().is_empty(), "no prompt for a text");
+    rig.phone.remove_phone("ABCD1234").await.unwrap();
+    assert_eq!(
+        rig.device.prompts(),
+        vec!["Remove the phone with the short key \"abcd1234\" from \"Desk\"".to_owned()]
+    );
+    let computer = rig.computer.clone();
+    until("the removal", || {
+        computer
+            .control()
+            .iter()
+            .any(|frame| matches!(frame, FromPhone::RemovePhone { .. }))
+    })
+    .await;
+    let sent: Vec<String> = rig
+        .computer
+        .control()
+        .into_iter()
+        .filter_map(|frame| match frame {
+            FromPhone::RemovePhone {
+                phone,
+                confirmation,
+            } => {
+                assert!(confirmation.confirms_remove_phone(&phone));
+                Some(phone)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, ["abcd1234"]);
 }
 
 #[tokio::test]
@@ -2597,7 +2649,7 @@ async fn a_switch_of_the_computer_during_the_prompt_of_a_control_sends_nothing()
         let caller = phone.clone();
         let control = tokio::spawn(async move {
             if which == "remove_phone" {
-                caller.remove_phone("abcd1234", "Old phone").await
+                caller.remove_phone("abcd1234").await
             } else {
                 caller.turn_off().await
             }

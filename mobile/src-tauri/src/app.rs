@@ -302,15 +302,8 @@ async fn phone_rename_computer(
 }
 
 #[tauri::command]
-async fn phone_remove_phone(
-    slot: State<'_, Slot>,
-    phone_key: String,
-    phone_name: String,
-) -> Result<(), PhoneError> {
-    phone(&slot)
-        .await?
-        .remove_phone(&phone_key, &phone_name)
-        .await
+async fn phone_remove_phone(slot: State<'_, Slot>, phone_key: String) -> Result<(), PhoneError> {
+    phone(&slot).await?.remove_phone(&phone_key).await
 }
 
 #[tauri::command]

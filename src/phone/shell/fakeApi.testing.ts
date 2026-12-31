@@ -149,7 +149,7 @@ export function fakePhoneApi(first: PhoneView = openView()) {
       order.push("removeComputer");
       return Promise.resolve({ toldTheComputer: true });
     }),
-    removePhone: fn<"removePhone">((_key: string, _name: string) => {
+    removePhone: fn<"removePhone">((_key: string) => {
       order.push("removePhone");
       return Promise.resolve();
     }),
