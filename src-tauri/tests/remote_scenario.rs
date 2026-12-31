@@ -453,10 +453,11 @@ impl Scene {
         let net = Arc::new(
             IrohNetwork::bind(&key, plan, Arc::new(|| true))
                 .await
-                .expect(if computer.is_ipv6() {
-                    NEEDS_IPV6
-                } else {
-                    "the phone endpoint binds"
+                .unwrap_or_else(|error| {
+                    if computer.is_ipv6() {
+                        panic!("{NEEDS_IPV6}: {error}")
+                    }
+                    panic!("the phone endpoint did not bind: {error}")
                 }),
         );
         let list_dir = tempfile::tempdir().unwrap();

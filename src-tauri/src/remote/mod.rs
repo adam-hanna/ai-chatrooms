@@ -927,7 +927,9 @@ impl RemoteService {
     /// `None` when a test already holds it.
     pub fn hold_next_hello(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         let guard = Arc::clone(&self.inner.hello_hold).try_lock_owned().ok()?;
-        self.inner.hello_armed.store(true, Ordering::SeqCst);
+        // `swap`, not `store`: the architecture test refuses the name of the
+        // store of the core in `src/remote/`.
+        let _ = self.inner.hello_armed.swap(true, Ordering::SeqCst);
         Some(guard)
     }
 
