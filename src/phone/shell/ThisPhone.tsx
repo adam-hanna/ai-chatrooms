@@ -13,6 +13,7 @@ import { type PhoneShell, useAction, usePhoneShell } from "./context";
 import { StartAgain } from "./screens";
 import {
   CHOOSE_ANOTHER,
+  LOCK_OFF_HINT,
   NAMES_HINT,
   NEWER_PHONE_APP,
   NO_DEVICE_LOCK_TEXT,
@@ -150,7 +151,7 @@ function LockPart(props: { shell: PhoneShell; settings: PhoneSettings }): JSX.El
         Lock the app after 5 minutes in the background
       </label>
       <p className="hint" id={`${id}-hint`}>
-        To turn the lock off, the phone asks for Face ID, your fingerprint or the PIN of the phone.
+        {LOCK_OFF_HINT}
       </p>
       {/* Point 6 of PR #609: only a hint. The prompt of the phone decides. */}
       {view.deviceLock === "none" && <p className="hint">{NO_DEVICE_LOCK_TEXT}</p>}
@@ -225,14 +226,23 @@ function OtherPhonePart(props: { shell: PhoneShell }): JSX.Element {
   const { api, view } = props.shell;
   const [key, setKey] = useState("");
   const [sent, setSent] = useState(false);
+  // The field was left once: from then on a sentence says what is wrong.
+  const [left, setLeft] = useState(false);
   const remove = useAction();
   const id = useId();
   const shortKey = key.trim().toLowerCase();
   const own = view.shortKey !== null && shortKey === view.shortKey;
   const valid = SHORT_KEY.test(shortKey) && !own;
-  // Why the button is off, once the user typed something.
-  const problem =
-    shortKey === "" ? null : own ? OWN_KEY_TEXT : SHORT_KEY.test(shortKey) ? null : SHORT_KEY_FORM;
+  // Why the button is off: only at 8 characters or after the user left the
+  // field, so that no error shows while a correct key is typed.
+  const judge = shortKey !== "" && (shortKey.length >= 8 || left);
+  const problem = !judge
+    ? null
+    : own
+      ? OWN_KEY_TEXT
+      : SHORT_KEY.test(shortKey)
+        ? null
+        : SHORT_KEY_FORM;
   return (
     <section className="panel" aria-label="Other phones">
       <h2>Remove another phone</h2>
@@ -257,6 +267,7 @@ function OtherPhonePart(props: { shell: PhoneShell }): JSX.Element {
             () => {
               setSent(true);
               setKey("");
+              setLeft(false);
             },
           );
         }}
@@ -277,6 +288,7 @@ function OtherPhonePart(props: { shell: PhoneShell }): JSX.Element {
             setKey(event.target.value);
             setSent(false);
           }}
+          onBlur={() => setLeft(true)}
         />
         <p className="hint" id={`${id}-hint`}>
           {OTHER_PHONE_HINT}

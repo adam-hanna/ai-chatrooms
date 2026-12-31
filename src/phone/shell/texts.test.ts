@@ -9,6 +9,8 @@ import { toCoreError } from "../../core/errors";
 import { LOCKED_TEXT } from "../core/lockedAnswer";
 import { rustFile, rustString } from "./rustSource.testing";
 import {
+  LOCK_OFF_HINT,
+  LOCKED_HINT,
   NO_DEVICE_LOCK_TEXT,
   NOTICE_KINDS,
   newerPhoneAppExists,
@@ -216,4 +218,12 @@ describe("a newer phone app (design 7.5)", () => {
   ])("phone %s, computer %s: %s", (phone, computer, expected) => {
     expect(newerPhoneAppExists(phone, computer)).toBe(expected);
   });
+});
+
+test("the lock texts name no system: the app runs on iOS and on Android", () => {
+  for (const text of [LOCKED_HINT, LOCK_OFF_HINT]) {
+    for (const name of ["Face ID", "Touch ID", "PIN", "iOS", "Android"]) {
+      expect(text).not.toContain(name);
+    }
+  }
 });

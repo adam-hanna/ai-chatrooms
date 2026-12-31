@@ -35,21 +35,16 @@ describe("nextMemory", () => {
       reason: { kind: "offline" },
       stopped: false,
       since: 70_000,
-      update: false,
     });
   });
 
-  test("the mark of an update stays until a connection", () => {
-    const update = nextMemory(NO_MEMORY, UPDATE, 0);
-    const after = nextMemory(nextMemory(update, CONNECTING, 1_000), UNREACHABLE, 5_000);
-    expect(after).toEqual({
-      reason: { kind: "unreachable" },
-      stopped: false,
-      since: 5_000,
-      update: true,
-    });
+  test("the hint comes 2 minutes after the computer stopped answering, and never with no network", () => {
+    const after = nextMemory(nextMemory(NO_MEMORY, UPDATE, 0), UNREACHABLE, 5_000);
     expect(hintFrom(after, 120_000)).toBe(125_000);
-    expect(hintFrom(nextMemory(NO_MEMORY, UNREACHABLE, 5_000), 120_000)).toBeNull();
-    expect(hintFrom(update, 120_000)).toBeNull();
+    // No close for an update seen: the same hint (design 9.5).
+    expect(hintFrom(nextMemory(NO_MEMORY, UNREACHABLE, 5_000), 120_000)).toBe(125_000);
+    expect(hintFrom(nextMemory(NO_MEMORY, UPDATE, 0), 120_000)).toBeNull();
+    const offline: LinkState = { kind: "retrying", reason: { kind: "offline" }, nextTryAt: 0 };
+    expect(hintFrom(nextMemory(NO_MEMORY, offline, 0), 120_000)).toBeNull();
   });
 });

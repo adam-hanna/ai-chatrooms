@@ -622,12 +622,12 @@ describe("the link (design 12)", () => {
   };
 
   /** One try of the client: `connecting`, 5 s of dial, then `retrying(unreachable)`, then a wait of 25 s. */
-  async function oneTry(phone: FakePhone): Promise<void> {
+  async function oneTry(phone: FakePhone, after: LinkState = UNREACHABLE): Promise<void> {
     await settle(() => phone.emit(PHONE_EVENTS.link, { kind: "connecting" }));
     await act(async () => {
       vi.advanceTimersByTime(5_000);
     });
-    await settle(() => phone.emit(PHONE_EVENTS.link, UNREACHABLE));
+    await settle(() => phone.emit(PHONE_EVENTS.link, after));
     await act(async () => {
       vi.advanceTimersByTime(25_000);
     });
@@ -675,14 +675,73 @@ describe("the link (design 12)", () => {
     expect(document.querySelector(".phone-offline-line")).toBeNull();
   });
 
-  test("with no restart for an update, no hint, also after 4 minutes of tries", async () => {
+  test("the phone never saw the close: 2 minutes with no answer give the hint (P2-C)", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     const phone = fakePhoneApi();
     await show(phone);
-    for (let n = 0; n < 8; n += 1) await oneTry(phone);
+    const line = () => document.querySelector(".phone-offline-line")?.textContent ?? "";
+    for (let n = 0; n < 3; n += 1) await oneTry(phone);
+    expect(line()).toContain(reasonText({ kind: "unreachable" }));
+    expect(line()).not.toContain(PASSWORD_HINT);
+    await oneTry(phone);
+    await oneTry(phone);
+    expect(line()).toContain(PASSWORD_HINT);
+  });
+
+  test("an update, then a lock and an unlock, then 2 minutes with no answer give the hint (P2-C)", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const phone = fakePhoneApi();
+    await show(phone);
+    await settle(() =>
+      phone.emit(PHONE_EVENTS.link, {
+        kind: "retrying",
+        reason: { kind: "stopping", update: true },
+        nextTryAt: 0,
+      }),
+    );
+    // Locked: the phone Rust sends no link state, the shell forgets the computer.
+    phone.setView(lockedView());
+    await settle(() => phone.emit(PHONE_EVENTS.locked));
+    phone.setView(openView({ link: UNREACHABLE }));
+    await settle(() => phone.emit(PHONE_EVENTS.unlocked));
+    const text = () => document.body.textContent ?? "";
+    expect(text()).toContain(reasonText({ kind: "unreachable" }));
+    expect(text()).not.toContain(PASSWORD_HINT);
+    await act(async () => {
+      vi.advanceTimersByTime(25_000);
+    });
+    for (let n = 0; n < 4; n += 1) await oneTry(phone);
+    expect(text()).toContain(PASSWORD_HINT);
+  });
+
+  test("a phone with no network gets no hint, also after 4 minutes of tries", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const phone = fakePhoneApi();
+    await show(phone);
+    const offline: LinkState = { kind: "retrying", reason: { kind: "offline" }, nextTryAt: 0 };
+    for (let n = 0; n < 8; n += 1) await oneTry(phone, offline);
     const line = document.querySelector(".phone-offline-line")?.textContent ?? "";
-    expect(line).toContain(reasonText({ kind: "unreachable" }));
+    expect(line).toContain(reasonText({ kind: "offline" }));
     expect(line).not.toContain(PASSWORD_HINT);
+  });
+
+  test("the memory of a link goes with its computer: another computer starts with 'Connecting to …' (N9)", async () => {
+    const phone = fakePhoneApi(openView({ link: UNREACHABLE }));
+    await show(phone);
+    expect(screen.getByRole("status").textContent).toContain(reasonText({ kind: "unreachable" }));
+    await click(CHOOSE_ANOTHER);
+    phone.setView(
+      openView({
+        open: OTHER_COMPUTER.key,
+        link: { kind: "connecting" },
+        computers: [
+          { ...COMPUTER, open: false },
+          { ...OTHER_COMPUTER, open: true },
+        ],
+      }),
+    );
+    await click(`Open ${OTHER_COMPUTER.called}`);
+    expect(screen.getByRole("status").textContent).toBe(`Connecting to ${OTHER_COMPUTER.called}…`);
   });
 
   test("on 'Connecting', the sentence and the buttons keep their place during each try (P1-A)", async () => {

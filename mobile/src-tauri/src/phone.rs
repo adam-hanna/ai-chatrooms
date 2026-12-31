@@ -901,6 +901,9 @@ impl Phone {
             .ok_or_else(|| PhoneError::new("not_found", "This computer is not in the list."))?;
         let net = self.network().await?;
         self.stop_link().await;
+        // The room of one computer never goes to another one: the UI says
+        // its room again when the app shows (review of PR #626, round 2).
+        self.forget_room();
         let config = LinkConfig::for_entry(&entry, &self.app_version)
             .map_err(|_| PhoneError::invalid("The key of this computer is not valid."))?;
         let (link, events) = Link::start(config, net, self.clock.clone());
@@ -1428,6 +1431,7 @@ impl Phone {
         // Also a pairing that waits for the computer (bounded wait).
         self.pair_cancel().await;
         self.stop_link().await;
+        self.forget_room();
         let keys = self.keys.clone();
         tokio::task::spawn_blocking(move || identity::forget_keys(&*keys))
             .await

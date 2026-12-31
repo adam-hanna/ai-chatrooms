@@ -551,6 +551,60 @@ async fn the_background_ends_the_interest_in_the_room_and_the_front_says_it_agai
     .await;
 }
 
+#[tokio::test]
+async fn the_lock_after_the_time_in_the_background_forgets_the_room() {
+    let clock = aichatrooms_remote::client::testing::ManualClock::new(1_800_000_000_000);
+    let rig = rig(Plan {
+        lock_on: true,
+        answers: vec![Proof::Given],
+        clock: clock.clone(),
+        ..Plan::default()
+    })
+    .await;
+    assert!(rig.phone.unlock().await);
+    rig.connected().await;
+    rig.phone
+        .interest(Some("r1".into()), Some("Billing".into()))
+        .await
+        .unwrap();
+    let computer = rig.computer.clone();
+    until("the room in front", || {
+        last_interest(&computer) == Some((Some("r1".to_owned()), true))
+    })
+    .await;
+    rig.phone.suspended().await;
+    clock.advance(Duration::from_secs(5 * 60));
+    rig.phone.resumed().await;
+    assert!(rig.phone.is_locked());
+    until("no room after the lock", || {
+        last_interest(&computer) == Some((None, false))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_open_of_a_computer_starts_with_no_room() {
+    let rig = rig(Plan::default()).await;
+    rig.connected().await;
+    rig.phone
+        .interest(Some("r1".into()), Some("Billing".into()))
+        .await
+        .unwrap();
+    let computer = rig.computer.clone();
+    until("the room in front", || {
+        last_interest(&computer) == Some((Some("r1".to_owned()), true))
+    })
+    .await;
+    rig.phone
+        .open_from_ui(&hex::encode(&COMPUTER))
+        .await
+        .unwrap();
+    until("no room on the new link", || {
+        last_interest(&computer) == Some((None, true))
+    })
+    .await;
+}
+
 // ---------------------------------------------------------------------------
 // The events
 

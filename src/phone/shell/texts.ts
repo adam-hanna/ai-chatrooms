@@ -243,7 +243,13 @@ export const READ_FAILED_START = "The phone app could not read its state:";
 
 export const LOCKED_TITLE = "The app is locked";
 export const LOCKED_HINT =
-  "Unlock it with Face ID, your fingerprint or the PIN of the phone. The app shows nothing of your computer while it is locked.";
+  "Unlock it with the screen lock of the phone: your face, your fingerprint or the code. The app shows nothing of your computer while it is locked.";
+/**
+ * The hint of the switch of the lock. Words that are true on iOS and on
+ * Android: the design gives no exact text (review of PR #626, round 2).
+ */
+export const LOCK_OFF_HINT =
+  "To turn the lock off, the phone asks for its screen lock: your face, your fingerprint or the code.";
 export const UNLOCK_WAITING = "Waiting for your confirmation…";
 export const NOT_UNLOCKED = "The app is still locked. Try again.";
 

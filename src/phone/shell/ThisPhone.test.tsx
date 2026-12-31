@@ -163,7 +163,9 @@ describe("This phone", () => {
       target: { value: "xyz" },
     });
     expect(submit.disabled).toBe(true);
-    // The button is off, and a sentence says why.
+    // No error while the user types; after the field is left, a sentence says why.
+    expect(other.queryByText(SHORT_KEY_FORM)).toBeNull();
+    fireEvent.blur(other.getByLabelText("Short key of the other phone"));
     expect(other.getByText(SHORT_KEY_FORM)).toBeTruthy();
     fireEvent.change(other.getByLabelText("Short key of the other phone"), {
       target: { value: "AB12CD34" },
@@ -172,6 +174,17 @@ describe("This phone", () => {
     await settle(() => fireEvent.click(submit));
     expect(phone.api.removePhone).toHaveBeenCalledWith("ab12cd34", "ab12cd34");
     expect(other.getByText(REQUEST_SENT_TEXT)).toBeTruthy();
+  });
+
+  test("a key of 8 characters that is not a short key gets its sentence at once", async () => {
+    renderGroup();
+    await settle();
+    const other = part("Other phones");
+    const field = other.getByLabelText("Short key of the other phone");
+    fireEvent.change(field, { target: { value: "ab12cd3" } });
+    expect(other.queryByText(SHORT_KEY_FORM)).toBeNull();
+    fireEvent.change(field, { target: { value: "ab12cd3z" } });
+    expect(other.getByText(SHORT_KEY_FORM)).toBeTruthy();
   });
 
   test("shows the short key of this phone, and refuses it with the right way (P2-B)", async () => {
