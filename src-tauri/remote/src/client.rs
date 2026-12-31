@@ -2286,8 +2286,9 @@ impl Redial for IrohNetwork {
         // A task, so that a dial that ends at its time limit never stops the
         // change half way: the new endpoint takes the place of the old one,
         // and the old one closes (`iroh` gives the close at most about 3 s).
-        // The dial goes on when the new endpoint is in place: it does not
-        // wait for the close of the old one, which has its own socket.
+        // The dial goes on after the close of the old endpoint (review of
+        // PR #642), so that no packet of the old endpoint mixes with the
+        // connect of the new one.
         let (done, swapped) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let new = match tokio::time::timeout(RENEW_LIMIT, async {
@@ -2320,8 +2321,8 @@ impl Redial for IrohNetwork {
             };
             match swap {
                 Ok(old) => {
-                    let _ = done.send(Ok(()));
                     old.close().await;
+                    let _ = done.send(Ok(()));
                 }
                 Err(new) => {
                     // The network closed during the bind: the new endpoint

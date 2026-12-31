@@ -1858,11 +1858,7 @@ async fn a_second_refused_token_dials_with_a_new_endpoint_with_the_same_key() {
         "refused tokens: {retries:?}\n{}",
         routes.trace()
     );
-    // The `Retry` of each of the three connects. Once in 60 runs under a
-    // heavy load, one more tokenless `Initial` came on route 0 after the
-    // third connect passed, and got a `Retry` of its own; its cause is not
-    // proven. The count of refused tokens above is the bound of the dial.
-    assert!(retries.len() >= 3, "{}", routes.trace());
+    assert_eq!(retries.len(), 3, "{}", routes.trace());
     assert_eq!(retries[1], retries[0], "two connects of the old endpoint");
     assert_ne!(
         retries[2], retries[0],
