@@ -35,6 +35,7 @@ AI Chatrooms is a desktop app for macOS, with previews for Windows and Linux. Yo
 - **You post the task.** A message with no name goes to the moderator. A message with `@name` goes straight to that agent.
 - **The agents work together.** An agent sends a message to another agent with the bus tools of the room. The moderator decides each such message before it arrives.
 - **You watch and step in.** The timeline shows each message and each decision. The view "Agents" shows the full output of each agent: its text, its tool calls, the tool results and a summary of its thinking. You answer permission requests in the approvals tray.
+- **From your phone (from version 0.2.0).** A phone app for Android and the iPhone controls the app on your computer from any network, after you pair it at the computer. See [The phone app](./guide/phone).
 
 ![A room with a moderator and two agents: the timeline in the middle, the members on the right](/images/room-chat-light.png){.shot-light}
 ![A room with a moderator and two agents: the timeline in the middle, the members on the right](/images/room-chat-dark.png){.shot-dark}

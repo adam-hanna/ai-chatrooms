@@ -62,6 +62,12 @@ The path and the size of the database, the log folder, and **Show in file manage
 
 **Database copies** lists each copy that the app made before a new version changed the database, for example "Before the update to 0.2.1, made Dec 29, 2026 (4.0 MB). Version 0.2.0 opens this copy." **Delete…** asks first, then deletes each copy. With no copy, you cannot go back to the earlier version of the app with a copy. See [The database copy](../install#database-copy).
 
+## Remote access {#remote-access}
+
+From version 0.2.0. Off by default. The switch, **Pair a phone**, the list of paired phones with **Remove**, **Start at login**, **Keep the computer awake**, **Own relay** and **Reset remote access…**. [Remote access](../guide/remote-access#settings) tells what each one does, and [The phone app](../guide/phone) tells how to pair a phone.
+
+On the phone, this group is **This phone**: see [This phone](../guide/phone#this-phone).
+
 ## Updates {#updates}
 
 - The version of the app, and **Third-party notices**: see [Third-party notices](#third-party-notices).

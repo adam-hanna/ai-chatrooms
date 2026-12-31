@@ -35,6 +35,8 @@ Before `v0.2.0` is public, the owner proves one true update with two pre-release
 
 The private bus identity (#431, `docs/design-agent-identity.md`) is for `v0.2.0`, on macOS only (owner decision O9). Merged: spike S1 and S1-T (#560, PR #576), the owner of a loopback connection (#561, PR #582), the bind slot and `PeerProcess` (#562, PR #586), the peer check in the bus with the binds of the drivers and R3 (`NO_PROXY`; #563, PR #597), the live checks L1 and L2 of the release (#565, PR #615), the member warning of the classes "in the tree" and "unknown" (#566, PR #617), and the documents (#564, PR #620). On macOS the bus serves a request with a valid token only from the CLI process of that member (PRD 9); no setting turns the check off (O6). On Windows and Linux the bus runs no peer check (`platform::PEER_CHECK_ON`), and the limit of v0.1.0 stays. The live runs of 30 December 2026 passed on macOS with claude 2.1.358 and codex-cli 0.177.4 (`docs/drivers.md`, "The runs of 30 December 2026"); that section also lists what they do not prove. After v0.2.0: S1 on Windows and with an npm install (#567), R2 (#568, O8), the member warning of the class "other" (#569), R1 on Windows and Linux (#570), and a member warning that stays until the next start (#618).
 
+The phone app and remote access (#486, `docs/design-phone.md`) are for `v0.2.0`. `docs/phone.md` is the developer guide: the parts, the commands and scripts, the build from source, the release, the owner steps with their result tables, and what is not verified. The pages for users are `site/guide/phone.md` and `site/guide/remote-access.md`. Merged: the issues 0.1 to 4.1 of `docs/design-phone-issues.md` and the spike S0 (#517 to #530), and #598, #599 and #604. Open: 4.2 (#531, PR #612: the builds, the signing, `mobile/scripts/` and `mobile.yml`), 4.3 (#532, PR #621: the scenario test), 5.1 (#533: the security review), 5.2 (#534: the guide), and the owner steps P0 (#535, the Android signing key) and P1 (#536, the session with real phones of design 21.4). Also open: #613 (the camera scan of the pairing code on the iPhone; until then the iPhone user types the code), #624 (PR #630: "Start at login" from the OS), #628 (fixed by PR #621), #631 and #632. The iPhone app is experimental, an `.ipa` with no signature (owner decision of 29 December 2026). Nothing of the phone app ran on a real phone, and no test contacts a public relay or the lookup service (`docs/design-phone.md`, section 24). The release waits for the steps 1 to 12 of P1.
+
 The Linux preview of 0.1.0 needed no step of the owner: it ships with no start on a real Linux desktop (owner decision of 28 December 2026; `docs/design-m4.md`, section 11.5, "Not verified on Linux").
 
 The core runs several rooms of Claude Code and Codex agents: the store, the hub, the supervisor, both drivers, the bus tools of PRD 9 for agents and the moderator (not `permission_prompt`: `docs/design-m3.md`, decision 2), routing and guardrails, worktrees, process cleanup, adopted sessions, the permission presets and the approvals tray, compaction, restart with handoff, Edit and Stop turn. The React UI has the New room wizard, templates, the members panel, the view "Agents" with the full output of each agent (`docs/design-agent-view.md`, sections 3 and 4; owner decision of 28 December 2026, #489), the approvals tray and the settings group "Defaults for new agents".
@@ -97,6 +99,10 @@ Run each task through its pnpm script, from any directory: `pnpm --dir <worktree
 | Build the Rust core | `pnpm --dir <worktree> build:rust` |
 | Make a migration file | `pnpm --dir <worktree> migration:new <name>` |
 | Write the snapshot of the phone protocol | `pnpm --dir <worktree> remote:snapshot [-- --compatible]` |
+| The phone UI for the Tauri dev server of the phone app | `pnpm --dir <worktree> phone:ui` (port 1520) |
+| Tests of the phone crate `mobile/src-tauri` on the host, with and without the mock computer | `pnpm --dir <worktree> phone:test` |
+| Clippy of the phone crate | `pnpm --dir <worktree> phone:lint` |
+| Format the phone crate, or check its format | `pnpm --dir <worktree> phone:fmt`, `pnpm --dir <worktree> phone:fmt:check` |
 | Write and check the third-party notices (#605; `bundle` and the release builds run it). Each run checks the crates of the three release targets, so the first run on a machine that built only for its own target needs the network one time | `pnpm --dir <worktree> notices [-- --target <Rust target>]` |
 
 `check` (`scripts/check.mjs`) runs in this order:
@@ -294,10 +300,12 @@ src-tauri/src/
   logging.rs    tracing setup
   command_list.rs  the one list of Tauri commands
   shell_line.rs  the split of a shell line for "Always allow" (#499); no provider name
-  remote/       remote access for the phone app (phone issue 0.2 makes it)
-  background/   tray, close, start at login, stay awake (phone issue 0.2 makes it)
+  remote/       remote access for the phone app: the endpoint, the key store, remote.json, pairing, the bridge
+                and the event lanes of each phone (docs/design-phone.md, section 4.1)
+  background/   tray, close, start at login, stay awake (docs/design-phone.md, section 13)
 src/            React UI
-mobile/         the phone app, not in the workspace (phone issue 3.1 makes it)
+mobile/         the phone app, not in the workspace: src-tauri/ (its own Cargo.lock; the build of the phone
+                UI goes to mobile/dist/) and scripts/ (PR #612); docs/phone.md gives the commands
 ```
 
 ## Vocabulary
@@ -323,6 +331,10 @@ The two that get confused: the **moderator** is an LLM agent the user configures
 - Only `update/source.rs` sends a request of the updater: it is the only file of `src-tauri/src/` that names the crate `tauri_plugin_updater`, and the only one that names `reqwest` outside test code (`tests/architecture.rs` checks both), and only the update service calls it. The webview gets no permission of the plugin, no command takes a URL, a path or a version to install from the UI, and no bus tool reaches the updater. With the switch "Check for updates" off, or in a build with no `plugins.updater`, the app sends no update request. The app installs only a package with a signature of the owner's key for a newer version, and never weakens a setting of the plugin (`docs/design-updater.md`, sections 3, 4 and 5).
 - The app does not log the environment it passes to child processes. Message bodies and tool inputs are logged only at debug level.
 - No module of `hub/`, `supervisor/`, `drivers/`, `bus_mcp/`, `store/`, `worktree/`, `catalog/` and `export/` uses remote access (`crate::remote`, `crate::background`, `aichatrooms_remote`), so no bus tool and no agent path reaches it. `tests/architecture.rs` checks it (`docs/design-phone.md`, sections 4.2 and 9.6).
+- Pairing and turning remote access on happen only at the computer, in a panel of the OS that the core opens itself; no command, bus tool, argument, variable or link answers it. A paired phone can only take rights away (`docs/design-phone.md`, sections 8.2 and 8.4).
+- The webview of the phone has the strict content security policy of the desktop and no permission of a plugin (barcode, biometric, notification): only the phone Rust calls them, and only the phone Rust writes the text of the prompt of a risky action (`docs/design-phone.md`, sections 16.1 and 19.4).
+- The phone never logs a message body, the arguments of a call, a secret or a QR text, at any level. The desktop never logs a secret or a QR text, at any level, and shows at most the short form of a public key above debug level (`docs/design-phone.md`, sections 10 and 19.4).
+- A layout rule of the phone goes into a `<name>.phone.css` file and starts with `[data-form="phone"]`, never with a width (`docs/design-phone.md`, section 14.1; `src/phone/phoneCss.test.ts`).
 - Agents run on the user's subscription login. The app never requires an API key. The core removes API-key environment variables from agent processes by default. An API key is used only when the user turned on "Use my API key" for that provider, and only when the provider has no subscription login. When the user turns it off, no new turn runs on the key (`docs/design-m4.md`, section 6.3, decision 1). A missing key is an error only when there is also no login. A login that the user must renew is a separate state with its own message (PRD 5, "Agent process environment", (e)).
 - Never launch Claude with `--bare` (PRD 6.2).
 - An agent reaches the bus MCP server and no other MCP server, on each preset. Claude Code: `--strict-mcp-config` on each start. Codex: disable each configured server by name and set `features.apps: false`, then check that only the bus started (PRD 12).
@@ -371,6 +383,7 @@ The rules of M5 (`docs/design-m5.md`):
 - M5 (`docs/design-m5.md`, sections 19.1 and 19.2): the property test also covers gated sends, each decision, a moderator that cannot run, a replace of the moderator and a crash at each point. It proves that no delivery of a message of an agent to another agent exists without an allow, a redirect or an action of the human, that each message at the gate ends decided, that each redirect and each refusal has its decision notice, and that a session that was replaced changes nothing. `tests/hub_property.rs` has one model of the gate: issue 4.1 of M5 builds it for the M1 to M4 models, and issue 5.2 extends it. Do not add a second one. A `FakeProvider` moderator allows each message by default, so a test of another subject does not script the gate.
 - The properties in `tests::property` of `supervisor/machine/mod.rs` (the supervisor state machine) run 10 000 cases each, about 1 s in CI. For a long local run, set `MACHINE_PROPERTY_CASES=<count>`, for example `MACHINE_PROPERTY_CASES=200000 pnpm --dir <worktree> test:rust --lib supervisor::machine::tests::property`. Do not lower the default in a commit: the rare interleavings come only at a high count.
 - Tests against real CLIs run only when `AICHATROOMS_LIVE_TESTS=1`.
+- No test and no run of an agent contacts a public relay, the lookup service of `iroh` or another computer. An endpoint in a test uses 127.0.0.1 only, with no relay and no lookup. The exceptions start their own relay server inside the test process, on 127.0.0.1: the spike `spikes/remote-filter/` and `src-tauri/tests/remote_relay_filter.rs`. Only the owner steps use a real network (`docs/design-phone-issues.md`, common rules).
 - Driver parser tests replay recorded CLI output from `src-tauri/tests/fixtures/`. A missing fixture for a tested CLI version fails the test.
 
 ## Writing style

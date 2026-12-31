@@ -114,6 +114,13 @@ See [The log files](./data-and-privacy#logs). A debug log holds private data: re
 - A replace keeps no record of the earlier model and prompt of the moderator. The members panel and the export show only its settings of now.
 - The moderator is not a security boundary. See [What the moderator can and cannot do](../guide/moderated-rooms#what-the-moderator-can-and-cannot-do).
 
+### The phone app and remote access {#phone}
+
+- Nothing of the phone app ran on a real phone, on mobile data or through a public relay before the release. Remote access is a preview with no promise. See [The phone app](../guide/phone#limits).
+- A paired phone can do almost all that you can do at the computer. On Windows and Linux, a program that runs as your user can turn on remote access and let in a device of its choice. See [Before you turn it on](../guide/remote-access#before).
+- A relay sees your IP address and when you use the app. A relay that does not follow its protocol can show all the IP addresses of the computer to a device of its choice. See [Relays](../guide/remote-access#relays).
+- After an update on macOS, the phone can wait until somebody types the password at the computer. See [Updates and remote access](../guide/remote-access#updates).
+
 ### The view "Agents"
 
 The view shows only what the app stores. See [What the view cannot show](../guide/chat-and-agents#what-the-view-cannot-show).
