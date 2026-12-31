@@ -1511,9 +1511,19 @@ describe("the phone in ci.yml", () => {
     expect(phone).toContain("    needs: phone_changes");
     expect(phone).toContain("    if: needs.phone_changes.outputs.phone == 'true'");
     const text = phone.join("\n");
-    for (const script of ["pnpm phone:fmt:check", "pnpm phone:lint", "pnpm phone:test"]) {
+    for (const script of [
+      "pnpm phone:fmt:check",
+      "pnpm phone:lint",
+      "pnpm phone:test",
+      // The licence notices of each release target (#611), after the install.
+      "node scripts/third-party-notices.mjs --check all",
+    ]) {
       expect(text).toContain(`run: ${script}`);
     }
+    expect(text.indexOf("run: pnpm install --frozen-lockfile")).toBeGreaterThan(0);
+    expect(text.indexOf("run: pnpm install --frozen-lockfile")).toBeLessThan(
+      text.indexOf("--check all"),
+    );
     expect(text).toContain("workspaces: mobile/src-tauri");
     expect(ciJobs.get("phone_changes")).toContain("    timeout-minutes: 5");
   });
@@ -1538,6 +1548,9 @@ describe("the phone in ci.yml", () => {
     ["rust-toolchain.toml", true],
     ["package.json", true],
     [".github/workflows/ci.yml", true],
+    ["scripts/notices/allow.json", true],
+    ["scripts/third-party-notices.mjs", true],
+    ["scripts/third-party-notices.test.mjs", false],
     ["src/App.tsx", false],
     ["src-tauri/src/lib.rs", false],
     ["src-tauri/remoteX/a.rs", false],
@@ -1693,6 +1706,48 @@ describe("mobile.yml", () => {
     expect(mobileJobs.get("ios_release").join("\n")).toContain(
       'mobile/scripts/check-ipa.sh mobile/src-tauri/gen/apple/build "" "$version"',
     );
+  });
+
+  test("each phone release build writes the notices of its target, then builds with the overlay (#611)", () => {
+    const builds = [
+      [job("android"), "aarch64-linux-android", "android build"],
+      [mobileJobs.get("android_release"), "aarch64-linux-android", "android build"],
+      [job("ios"), "aarch64-apple-ios", "ios build"],
+      [mobileJobs.get("ios_release"), "aarch64-apple-ios", "ios build"],
+    ];
+    for (const [lines, target, build] of builds) {
+      const all = lines.join("\n");
+      const notices = all.indexOf(
+        `node "$GITHUB_WORKSPACE/scripts/third-party-notices.mjs" --target ${target}\n`,
+      );
+      const tauri = all.indexOf(`"$tauri" ${build} `);
+      expect(notices, target).toBeGreaterThan(0);
+      expect(tauri, target).toBeGreaterThan(notices);
+      expect(all.slice(tauri).split("\n")[0]).toContain(
+        "--config src-tauri/tauri.notices.conf.json",
+      );
+    }
+    // The Android release builds check the Android libraries before the build:
+    // the init script goes into init.d before `tauri android build`.
+    for (const lines of [job("android"), mobileJobs.get("android_release")]) {
+      const all = lines.join("\n");
+      const init = all.indexOf(
+        'cp "$GITHUB_WORKSPACE/mobile/scripts/android-libraries.init.gradle" "$HOME/.gradle/init.d/"\n',
+      );
+      expect(init).toBeGreaterThan(all.indexOf('mkdir -p "$HOME/.gradle/init.d"\n'));
+      expect(all.indexOf('"$tauri" android build ')).toBeGreaterThan(init);
+    }
+    // The debug builds of mobile.yml have no notices: no release ships them.
+    for (const name of ["android", "ios"]) {
+      expect(mobileJobs.get(name).join("\n"), name).not.toContain("tauri.notices.conf.json");
+      expect(mobileJobs.get(name).join("\n"), name).not.toContain("android-libraries.init.gradle");
+    }
+    const overlay = JSON.parse(
+      readFileSync(join(root, "mobile", "src-tauri", "tauri.notices.conf.json"), "utf8"),
+    );
+    expect(overlay.bundle.resources).toEqual({
+      "target/third-party-notices/THIRD-PARTY-NOTICES.txt": "THIRD-PARTY-NOTICES.txt",
+    });
   });
 
   test("each iOS build makes its Xcode project with ios-init.sh (libresolv)", () => {

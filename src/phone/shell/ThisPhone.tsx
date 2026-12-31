@@ -1,7 +1,8 @@
 // The settings group "This phone" (docs/design-phone.md, sections 7.5, 8.4,
 // 16.1 and 17; phone issue 4.1): the computer, the app lock, the notices with
 // their limit and "Show room and agent names", the other phones, remote
-// access, the version and the log, and "Start again on this phone".
+// access, the version, the log and the third-party notices (#611), and
+// "Start again on this phone".
 //
 // It reads the state of the phone from the shell (`PhoneShellContext`): the
 // UI holds no source of truth, and each switch shows what the phone Rust
@@ -9,6 +10,7 @@
 
 import { type JSX, useEffect, useId, useState } from "react";
 import { NOTIFICATION_TOGGLES } from "../../features/settings/NotificationsGroup";
+import { NoticesButton } from "../../features/settings/ThirdPartyNotices";
 import { type PhoneShell, useAction, usePhoneShell } from "./context";
 import { StartAgain } from "./screens";
 import {
@@ -383,6 +385,9 @@ function AboutPart(props: { shell: PhoneShell }): JSX.Element {
     <section className="panel" aria-label="About">
       <h2>About</h2>
       <p>Version of the phone app: {view.version}</p>
+      {/* The notices of the phone app (#611): the text that its build put in
+          the program, from the phone Rust. No file permission. */}
+      <NoticesButton load={api.thirdPartyNotices} />
       {computerVersion !== null && newerPhoneAppExists(view.version, computerVersion) && (
         <p>{NEWER_PHONE_APP}</p>
       )}

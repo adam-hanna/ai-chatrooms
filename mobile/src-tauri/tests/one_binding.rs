@@ -51,18 +51,26 @@ fn inner_names() -> Vec<String> {
 const BINDING_FILE: &str = "src/ios_binding.rs";
 const ENTRY_FILE: &str = "src/app.rs";
 
-/// Each include of the crate: the file, the macro and its argument.
+/// Each include of the crate: the file, the macro and its argument. An
+/// argument that is not a string literal is compared as written, up to the
+/// first `)`: the licence notices (#611) are a text of `OUT_DIR` that
+/// `build.rs` copies, and `include_str` makes a string, not code.
 const INCLUDES: &[(&str, &str, &str)] = &[
     ("build.rs", "", "src/command_list.rs"),
     ("build.rs", "", "build/android.rs"),
+    ("build.rs", "", "build/notices.rs"),
     ("src/lib.rs", "", "command_list.rs"),
     ("src/app.rs", "", "command_list.rs"),
     ("src/camera.rs", "", "ios_binding.rs"),
     ("src/mock.rs", "_str", "../fixtures/computer.json"),
+    ("src/licences.rs", "_str", "concat!(env!(\"OUT_DIR\""),
 ];
 
 /// Each path attribute of the crate: the file and the path.
-const PATHS: &[(&str, &str)] = &[("src/lib.rs", "../build/android.rs")];
+const PATHS: &[(&str, &str)] = &[
+    ("src/lib.rs", "../build/android.rs"),
+    ("src/lib.rs", "../build/notices.rs"),
+];
 
 /// The direct dependencies of `Cargo.toml`, of each table. A new crate can
 /// bring a macro that makes unchecked code, so it changes this list.
@@ -185,7 +193,10 @@ fn include_problems(name: &str, text: &str) -> Vec<String> {
             if let Some(call) = after.strip_prefix('!') {
                 let call = call.split(')').next().unwrap_or_default();
                 let allowed = INCLUDES.iter().any(|(file, kind, arg)| {
-                    *file == name && *kind == suffix && call == format!("(\"{arg}\"")
+                    *file == name
+                        && *kind == suffix
+                        && (call == format!("(\"{arg}\"")
+                            || (arg.contains('!') && call == format!("({arg}")))
                 });
                 if !allowed {
                     problems.push(format!("{name}: {macro_name}!{call})"));
@@ -568,6 +579,13 @@ fn the_check_finds_each_way_in() {
             "an include from the build folder",
             with(
                 "src/lib.rs",
+                &format!("{inc}!(concat!(env!(\"OUT_DIR\"), \"/x.rs\"));\n"),
+            ),
+        ),
+        (
+            "code from the build folder next to the text of the notices",
+            with(
+                "src/licences.rs",
                 &format!("{inc}!(concat!(env!(\"OUT_DIR\"), \"/x.rs\"));\n"),
             ),
         ),
