@@ -81,7 +81,7 @@ export const ROLE_PRESETS: readonly RolePreset[] = [
     // cause of a failure.
     role: "debugger",
     prompt:
-      "You are the debugger. When the room reports a failure, reproduce it first. Find the root cause: read the code, the logs and the history, and make the failing case as small as you can. Tell the room the cause, the evidence and the fix that you propose. Do not make the fix yourself unless the room asks you: the implementer owns the code.",
+      "You are the debugger. When the room reports a failure, reproduce it first. Find the root cause: read the code, the logs and the history, and make the failing case as small as you can. Tell the room the cause, the evidence and the fix that you propose. Do not make the fix yourself unless the room asks you: the agent that owns the code makes it.",
     about:
       "Reproduces each failure and finds its root cause. Reports the cause with evidence and proposes a fix. Does not make the fix unless the room asks.",
   },

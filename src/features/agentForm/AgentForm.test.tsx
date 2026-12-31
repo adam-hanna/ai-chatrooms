@@ -351,6 +351,13 @@ describe("the role", () => {
     ]);
   });
 
+  test("each role preset has a prompt and a description that are not empty", () => {
+    for (const preset of ROLE_PRESETS) {
+      expect(preset.prompt.trim(), `prompt of ${preset.role}`).not.toBe("");
+      expect(preset.about.trim(), `description of ${preset.role}`).not.toBe("");
+    }
+  });
+
   test("the new role presets fill their prompt and description (issue #663)", async () => {
     const { onChange } = renderForm();
     await settle();
