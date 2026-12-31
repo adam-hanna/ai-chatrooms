@@ -122,8 +122,8 @@ The question (from the phone design, PR #502): with an ad-hoc signature, the des
 
 Do this before issue U10. It needs a certificate in a keychain that the owner chooses, so only the owner runs it.
 
-1. Make the throwaway certificate and the two signed versions: `node <worktree>/spikes/updater/run.mjs cert`. The bundles are in `<worktree>/spikes/updater/run/cert/cert/0.0.1/` and `…/0.0.2/`.
-2. Run owner step S1 with these two bundles in place of the ad-hoc ones: `node <worktree>/spikes/updater/run.mjs manual ~/Documents/updater-spike-test --cert`. (Issue U10 adds `--cert`. Until then, the agent of U10 runs this step with the owner.)
+1. Make the throwaway certificate and the two signed versions. In a new worktree, first run `pnpm --dir <worktree> install` and `node <worktree>/spikes/updater/run.mjs build` (S1, step 1). Then run `node <worktree>/spikes/updater/run.mjs cert`. It prints the designated requirement of each version: the two `cert` lines show the same `certificate leaf`. The bundles are in `<worktree>/spikes/updater/run/cert/cert/0.0.1/` and `…/0.0.2/`. The script deletes its own keychain at the end; the bundles keep their signature.
+2. Run `tccutil reset SystemPolicyDocumentsFolder dev.aichatrooms.spike-updater`, so that no answer of S1 stays. Then run owner step S1, steps 2 to 9, with these two bundles in place of the ad-hoc ones: `node <worktree>/spikes/updater/run.mjs manual ~/Documents/updater-spike-test --cert` (issue U10 added `--cert`). Before it serves the DMG, the script prints the designated requirement of the two bundles: both lines must name the same `certificate leaf`. The DMG then has the 0.0.1 of the certificate, and the update is its 0.0.2.
 3. Write down if macOS asks for Documents a second time after the update.
 4. Clean up as in S1, step 10.
 

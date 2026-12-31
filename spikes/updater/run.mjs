@@ -2,8 +2,9 @@
 //
 //   node spikes/updater/run.mjs build         keys, versions 0.0.1 and 0.0.2, packages
 //   node spikes/updater/run.mjs cases [name]  the cases that need no person
-//   node spikes/updater/run.mjs manual [<protected folder>]
-//                                             serves a DMG with 0.0.1 for a person
+//   node spikes/updater/run.mjs manual [<protected folder>] [--cert]
+//                                             serves a DMG with 0.0.1 for a person;
+//                                             --cert: the bundles of `cert` (step S5)
 //   node spikes/updater/run.mjs cert          one self-made certificate and a keychain of
 //                                             its own (section 2.5); run after build
 //
@@ -243,20 +244,39 @@ if (command === "build") {
   server.close();
 } else if (command === "manual") {
   // A real download in a browser and a real drag in Finder. The steps are in
-  // docs/design-updater.md, section 2.4.
+  // docs/design-updater.md, section 2.4. With `--cert` (owner step S5, section
+  // 2.6) the DMG and the update are the two bundles that `run.mjs cert` signed
+  // with its self-made certificate, in place of the ad-hoc ones of `build`.
+  const withCert = rest.includes("--cert");
+  const folders = rest.filter((arg) => arg !== "--cert");
+  const source = withCert ? join(run, "cert", "cert", "0.0.1") : join(run, "0.0.1");
+  const manifestName = withCert ? "cert-good" : "good";
+  const needed = [join(source, APP), join(www, `${manifestName}.json`)];
+  if (withCert) needed.push(join(run, "cert", "cert", "0.0.2", APP), join(www, "cert_0.0.2.app.tar.gz"));
+  const missing = needed.filter((file) => !existsSync(file));
+  if (missing.length > 0) {
+    console.error(`Missing: ${missing.join(", ")}. Run \`run.mjs build\`${withCert ? ", then `run.mjs cert`" : ""} first.`);
+    process.exit(1);
+  }
   const log = join(run, "manual.jsonl");
   rmSync(log, { force: true });
-  const readFolder = rest[0] && resolve(rest[0]);
-  const config = { log, endpoint: `${base}/good.json`, update: true, liveSeconds: 5, readFolder };
+  const readFolder = folders[0] && resolve(folders[0]);
+  const config = { log, endpoint: `${base}/${manifestName}.json`, update: true, liveSeconds: 5, readFolder };
   writeFileSync(join(run, "manual.json"), JSON.stringify(config));
+  if (withCert) {
+    // Only a read of the signature: no keychain and no identity.
+    for (const version of ["0.0.1", "0.0.2"]) {
+      console.log(`${version}: ${describe(join(run, "cert", "cert", version, APP)).requirement}`);
+    }
+  }
   const image = join(www, "spike.dmg");
   rmSync(image, { force: true });
-  sh("hdiutil", ["create", "-quiet", "-volname", "Updater Spike 485", "-srcfolder", join(run, "0.0.1"), image]);
+  sh("hdiutil", ["create", "-quiet", "-volname", "Updater Spike 485", "-srcfolder", source, image]);
   await serve();
   console.log(`Open ${base}/spike.dmg in your browser. The log is ${log}. Press Control-C at the end.`);
 } else if (command === "cert") {
   await cert();
 } else {
-  console.error("run.mjs build | cases [name ...] | manual [<protected folder>] | cert");
+  console.error("run.mjs build | cases [name ...] | manual [<protected folder>] [--cert] | cert");
   process.exitCode = 2;
 }
