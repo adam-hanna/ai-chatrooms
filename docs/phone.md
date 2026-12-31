@@ -130,7 +130,7 @@ The release steps are in `AGENTS.md`, "Current state", and in `docs/design-updat
 
 ## Owner steps
 
-The owner steps that are still open for the phone and the release: P1 (#536, the session with real phones) below, and from the updater S3 (the update signing key and the commit of its public key), S4 (the proof with two pre-releases) and S5 with U10 (#513, the fixed macOS certificate, only with D10): `AGENTS.md`, "Current state", and `docs/design-updater.md`, section 13. P0 (#535, the Android signing key) is done; only the last row of its table waits for the first release run from a tag. The app needs no store, no registration and no Apple Developer account.
+The owner steps that are still open for the phone and the release: P1 (#536, the session with real phones) below, and from the updater S4 (the proof with two pre-releases) and S5 with U10 (#513, the fixed macOS certificate, only with D10): `AGENTS.md`, "Current state", and `docs/design-updater.md`, section 13. P0 (#535, the Android signing key) is done; only the last row of its table waits for the first release run from a tag. S3 (the update signing key and the commit of its public key) is done since 31 December 2026. The app needs no store, no registration and no Apple Developer account.
 
 ### P0: the Android signing key (#535)
 
@@ -155,7 +155,7 @@ keytool -list -v -keystore aichatrooms-release.jks -alias aichatrooms
 | The four secrets in `release-signing` | Set. The orchestrator read the four secret names in the environment through the GitHub API. The environment has the owner as required reviewer and permits only tags `v*`. A tag ruleset restricts the creation, the update and the deletion of tags `v*`. | 31 December 2026 |
 | A draft from a tag has a signed `.apk` | | |
 
-P0 is done with PR #659, which closes #535. The last row needs a release run from a tag. The first one is the pre-release `v0.2.0-rc.1` of the update proof (owner step S4, `docs/design-updater.md`, section 12.4; before S3, a run from a tag of 0.2.0 stops at the job `version`). Fill the last row then, with the name of the signed `.apk` in the draft and the date.
+P0 is done with PR #659, which closes #535. The last row needs a release run from a tag. The first one is the pre-release `v0.2.0-rc.1` of the update proof (owner step S4, `docs/design-updater.md`, section 12.4; S3 and the key commit of PR #661 are done, so such a run passes the job `version`). Fill the last row then, with the name of the signed `.apk` in the draft and the date.
 
 ### P1: the session with real phones (#536)
 
