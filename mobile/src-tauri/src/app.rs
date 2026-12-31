@@ -212,6 +212,15 @@ async fn phone_log(slot: State<'_, Slot>) -> Result<Vec<String>, PhoneError> {
     phone(&slot).await?.log_lines()
 }
 
+/// The licence notices of third-party code in this build (#611): the text
+/// that `build.rs` put in the program (`crate::licences`). It takes no
+/// argument and needs no started phone, so the webview gets no file or asset
+/// permission. A build with no notices file answers `not_found`.
+#[tauri::command]
+async fn phone_third_party_notices() -> Result<String, PhoneError> {
+    crate::licences::text_of(crate::licences::TEXT)
+}
+
 #[tauri::command]
 async fn phone_open(slot: State<'_, Slot>, computer: String) -> Result<(), PhoneError> {
     phone(&slot).await?.open_from_ui(&computer).await

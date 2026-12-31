@@ -4,17 +4,24 @@
 //
 // The script writes one text file, THIRD-PARTY-NOTICES.txt, with the name, the
 // version, the licence and the licence texts of each third-party package that
-// ships in the app:
+// ships in the app. It writes the file of the desktop app
+// (src-tauri/Cargo.toml), or the file of the phone app (mobile/src-tauri,
+// #611) for an Android or iOS target. The phone crate has its own lock file,
+// so the script reads it with its own `cargo metadata`.
 //
 // - The Rust crates in the program of the target (the host of `rustc` when no
 //   target is given): `cargo tree --target <target> -e normal,no-proc-macro`
 //   from the app crate, with the features that the release build uses. A build
 //   dependency and a procedural macro run only at build time, and their code is
 //   not in the program, so the list does not have them. `cargo metadata` gives
-//   the folder, the licence expression and the authors of each crate.
+//   the folder, the licence expression and the authors of each crate. The
+//   crates of the two workspaces (the desktop app, the shared crate
+//   src-tauri/remote and the phone app) are the app itself, and are not in
+//   the list.
 // - The npm packages in the user interface: the production dependencies of
 //   package.json, and each package that they need, from node_modules. Not the
-//   dev dependencies.
+//   dev dependencies. The phone UI is the same UI with the phone files of
+//   src/phone/ (vite.config.ts), so the phone file has the same list.
 // - The code of other projects that the app copies into its source, or that
 //   the build adds: the list scripts/notices/vendored.json, each one with its
 //   notice file.
@@ -62,11 +69,12 @@
 // expression, when a package has no licence text and no standard text exists
 // for a licence of its expression, when its expression is not on the allow
 // list scripts/notices/allow.json, or when a text of a subfolder has a licence
-// that is not allowed. It checks the three release targets each time, also
-// when it writes the file of one target, so that the bundle of the CI of a
-// pull request also finds a new licence of Windows or Linux. cargo thus needs
-// the source of each crate of the three targets: a machine that built only for
-// its own target needs the network one time.
+// that is not allowed. It checks each release target of the two apps each
+// time (the three desktop targets and the two phone targets), also when it
+// writes the file of one target, so that the bundle of the CI of a pull
+// request also finds a new licence of Windows, Linux, Android or iOS. cargo
+// thus needs the source of each crate of these targets: a machine that built
+// only for its own target needs the network one time.
 //
 // The file is the same for the same tree: it has no time, no path of the build
 // machine and no data of the person who builds it. The packages are sorted by
@@ -75,7 +83,12 @@
 // The release scripts and `pnpm bundle` run this script first, and then
 // `tauri build --config src-tauri/tauri.notices.conf.json`, which puts the file
 // in the resources of each package. The release smoke tests check the file
-// with `checkNoticesFile`.
+// with `checkNoticesFile`. The phone builds run it with the target of the
+// build, and then `tauri android build` or `tauri ios build` with
+// `--config src-tauri/tauri.notices.conf.json` of mobile/: the file goes into
+// the .apk and the .ipa, and the build script of the phone crate puts its
+// text in the program for the screen "This phone". mobile/scripts/check-apk.sh
+// and check-ipa.sh check both.
 
 import { spawnSync } from "node:child_process";
 import {
@@ -105,8 +118,46 @@ export const RELEASE_TARGETS = [
   "x86_64-unknown-linux-gnu",
 ];
 
+/** The release targets of the phone app (the jobs `android` and `ios` of release.yml). */
+export const PHONE_TARGETS = ["aarch64-linux-android", "aarch64-apple-ios"];
+
 /** The file that the release scripts and `pnpm bundle` give to Tauri. */
 export const DEFAULT_OUT = join("src-tauri", "target", "third-party-notices", NOTICES_FILE);
+
+/**
+ * The file of the phone builds. `mobile/src-tauri/tauri.notices.conf.json`
+ * gives it to Tauri, and `mobile/src-tauri/build.rs` reads it.
+ */
+export const PHONE_OUT = join("mobile", "src-tauri", "target", "third-party-notices", NOTICES_FILE);
+
+/**
+ * The two apps: the Cargo manifest of the app crate, the Tauri configuration
+ * (the product name), the default file, the release targets, and the words
+ * after the product name in the file.
+ */
+export const APPS = {
+  desktop: {
+    name: "desktop",
+    manifest: join("src-tauri", "Cargo.toml"),
+    config: join("src-tauri", "tauri.conf.json"),
+    out: DEFAULT_OUT,
+    targets: RELEASE_TARGETS,
+    suffix: "",
+  },
+  phone: {
+    name: "phone",
+    manifest: join("mobile", "src-tauri", "Cargo.toml"),
+    config: join("mobile", "src-tauri", "tauri.conf.json"),
+    out: PHONE_OUT,
+    targets: PHONE_TARGETS,
+    suffix: " phone app",
+  },
+};
+
+/** True for a Rust target of Android or iOS: its file is the file of the phone app. */
+export function isPhoneTarget(target) {
+  return /-(linux-android(eabi)?|apple-ios(-sim|-macabi)?)$/.test(target);
+}
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const DATA = join(root, "scripts", "notices");
@@ -125,7 +176,7 @@ const NOT_IN_PACKAGE = new Set([".git", "node_modules"]);
 
 /** The text that tells what to do when cargo cannot read a crate source. */
 export const FETCH_HINT =
-  "The script needs the source of each crate of the three release targets, also of the targets that this machine does not build. When a source is missing, run `pnpm notices` one time with the network: cargo then downloads the sources.";
+  "The script needs the source of each crate of the release targets of the desktop app and of the phone app, also of the targets that this machine does not build. When a source is missing, run `pnpm notices` one time with the network: cargo then downloads the sources.";
 
 /**
  * The bounds of one run. Over a bound the script fails, so that a large text
@@ -411,10 +462,12 @@ function comparePackages(a, b) {
 /**
  * The crates of the program from the output of `cargo tree --prefix none
  * --format {p}` and the JSON of `cargo metadata`. The members of the
- * workspace are the app itself and are not in the list.
+ * workspace are the app itself and are not in the list. `own` (the package
+ * IDs of each workspace of the repository) adds the crates of the other
+ * workspace: the phone app uses the shared crate of the desktop workspace.
  */
-export function cratesOf(treeOutput, metadata) {
-  const members = new Set(metadata.workspace_members);
+export function cratesOf(treeOutput, metadata, own = []) {
+  const members = new Set([...metadata.workspace_members, ...own]);
   const seen = new Set();
   const crates = [];
   for (const line of treeOutput.split(/\r?\n/)) {
@@ -861,12 +914,14 @@ export function renderNotices({ product, version, target, entries }) {
   const out = [
     `${FIRST_LINE}${product} ${version} (Rust target ${target})`,
     "",
-    `${product} contains code of the projects below. Each project keeps its own`,
-    "licence. The first part gives the name, the version and the licence of each",
-    "project. The second part gives the licence texts and the notices of the",
-    "projects. A project with no licence file in its package names its authors,",
-    "and has the standard text of its licence. A licence file in a subfolder of a",
-    "package is under its path in the package.",
+    // Wrapped here: the product name of the phone app is longer.
+    wrap(
+      "",
+      `${product} contains code of the projects below. Each project keeps its own licence. The first part gives the name, the version and the licence of each project. The second part gives the licence texts and the notices of the projects. A project with no licence file in its package names its authors, and has the standard text of its licence. A licence file in a subfolder of a package is under its path in the package.`.split(
+        " ",
+      ),
+      "",
+    ).trimStart(),
     "",
   ];
   for (const section of sections) {
@@ -962,11 +1017,18 @@ export function rustcInfo(text) {
 }
 
 /**
- * The targets that one run checks: the target of the file first, then each
- * other release target. Each run checks each release target.
+ * The builds that one run checks, as `{ app, target }`: the target of the
+ * file first, then each other release target of the desktop app and of the
+ * phone app. Each run checks each release target of both apps.
  */
 export function targetsToCheck(target) {
-  return [target, ...RELEASE_TARGETS.filter((other) => other !== target)];
+  const first = { app: isPhoneTarget(target) ? "phone" : "desktop", target };
+  const others = Object.values(APPS).flatMap((app) =>
+    app.targets
+      .filter((other) => other !== target)
+      .map((other) => ({ app: app.name, target: other })),
+  );
+  return [first, ...others];
 }
 
 /**
@@ -1055,18 +1117,27 @@ export function main(argv, env = process.env) {
     });
     const rustc = rustcInfo(run("rustc", ["-vV"]));
     const target = values.target ?? rustc.host;
-    const out = resolve(root, values.out ?? DEFAULT_OUT);
-    const manifest = join("src-tauri", "Cargo.toml");
-    const metadata = JSON.parse(
-      run(
-        "cargo",
-        ["metadata", "--format-version", "1", "--locked", "--manifest-path", manifest],
-        FETCH_HINT,
-      ),
-    );
-    const app = metadata.packages.find((p) => p.id === metadata.resolve?.root);
-    if (app === undefined) throw new NoticesError("cargo metadata names no root package");
-    const tauri = JSON.parse(readFileSync(join(root, "src-tauri", "tauri.conf.json"), "utf8"));
+    const targets = targetsToCheck(target);
+    const written = APPS[targets[0].app];
+    const out = resolve(root, values.out ?? written.out);
+    // The metadata of each app: the phone crate has its own lock file.
+    const apps = {};
+    for (const each of Object.values(APPS)) {
+      const metadata = JSON.parse(
+        run(
+          "cargo",
+          ["metadata", "--format-version", "1", "--locked", "--manifest-path", each.manifest],
+          FETCH_HINT,
+        ),
+      );
+      const pkg = metadata.packages.find((p) => p.id === metadata.resolve?.root);
+      if (pkg === undefined) {
+        throw new NoticesError(`cargo metadata of ${each.manifest} names no root package`);
+      }
+      apps[each.name] = { ...each, metadata, pkg };
+    }
+    const own = Object.values(apps).flatMap((each) => each.metadata.workspace_members);
+    const tauri = JSON.parse(readFileSync(join(root, written.config), "utf8"));
     const allow = JSON.parse(readFileSync(join(DATA, "allow.json"), "utf8"));
     const vendored = JSON.parse(readFileSync(join(DATA, "vendored.json"), "utf8"));
     const skip = JSON.parse(readFileSync(join(DATA, "skip.json"), "utf8")).folders;
@@ -1079,36 +1150,38 @@ export function main(argv, env = process.env) {
       vendored: vendored.files,
     });
 
-    const targets = targetsToCheck(target);
-    const problems = new Set();
+    // Each problem with the targets that have it: a crate of one system names
+    // its system.
+    const problems = new Map();
     const waiting = new Set();
     const used = new Set();
     const notes = new Set();
     const usedRules = new Set();
     const usedAccepts = new Set();
     const cache = new Map();
-    let written;
-    for (const each of targets) {
+    let result0;
+    for (const [index, each] of targets.entries()) {
+      const app = apps[each.app];
       const tree = run(
         "cargo",
-        cargoTreeArgs(manifest, `${app.name}@${app.version}`, each),
+        cargoTreeArgs(app.manifest, `${app.pkg.name}@${app.pkg.version}`, each.target),
         FETCH_HINT,
       );
-      const crates = cratesOf(tree, metadata);
+      const crates = cratesOf(tree, app.metadata, own);
       const result = checkPackages([...crates, ...shared], allow, standardTexts, {
         skip,
         accept,
         cache,
       });
-      for (const problem of result.problems) problems.add(problem);
+      for (const problem of result.problems) {
+        problems.set(problem, [...(problems.get(problem) ?? []), each.target]);
+      }
       for (const line of result.waiting) waiting.add(line);
       for (const expression of result.used) used.add(expression);
       for (const line of result.notes) notes.add(line);
       for (const rule of result.usedRules) usedRules.add(rule);
       for (const entry of result.usedAccepts) usedAccepts.add(entry);
-      if (each === target) {
-        written = { entries: result.entries, crates: crates.length };
-      }
+      if (index === 0) result0 = result;
     }
     const warnings = [...notes];
     const listed = [...allow.allowed, ...(allow.waitForOwner ?? []).map((e) => e.expression)];
@@ -1136,15 +1209,15 @@ export function main(argv, env = process.env) {
       console.log(line);
     }
     if (problems.size > 0) {
-      for (const problem of problems) log(`FAIL: ${problem}`);
+      for (const [problem, where] of problems) log(`FAIL: ${problem} (${where.join(", ")})`);
       return 1;
     }
 
     const text = renderNotices({
-      product: tauri.productName,
-      version: app.version,
+      product: `${tauri.productName}${written.suffix}`,
+      version: apps[written.name].pkg.version,
       target,
-      entries: written.entries,
+      entries: result0.entries,
     });
     const tooLarge = sizeProblem(text);
     if (tooLarge !== undefined) throw new NoticesError(tooLarge);
@@ -1154,9 +1227,12 @@ export function main(argv, env = process.env) {
     mkdirSync(dirname(out), { recursive: true });
     writeFileSync(out, text);
     const counts = SECTIONS.map(
-      (s) => `${written.entries.filter((e) => e.kind === s.kind).length} ${s.what}`,
+      (s) => `${result0.entries.filter((e) => e.kind === s.kind).length} ${s.what}`,
     );
-    log(`wrote ${NOTICES_FILE} for ${target}: ${counts.join(", ")}; checked ${targets.join(", ")}`);
+    const checked = targets.map((each) => `${each.target} (${each.app})`).join(", ");
+    log(
+      `wrote ${NOTICES_FILE} of the ${written.name} app for ${target}: ${counts.join(", ")}; checked ${checked}`,
+    );
     return 0;
   } catch (error) {
     if (error instanceof NoticesError || error?.code?.startsWith?.("ERR_PARSE_ARGS")) {

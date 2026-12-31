@@ -7,9 +7,11 @@
 #
 # The .apk must have the package name of the phone app, the version name
 # <version> (the version of tauri.conf.json, which is the version of the
-# desktop app: scripts/release-version.mjs), no `debuggable` flag, and the
-# library of the app for arm64. It uses aapt2 of the newest build-tools of the
-# Android SDK.
+# desktop app: scripts/release-version.mjs), no `debuggable` flag, the
+# library of the app for arm64, and one THIRD-PARTY-NOTICES.txt of the target
+# aarch64-linux-android whose whole text is in that library (#611,
+# scripts/check-phone-notices.mjs; it needs node). It uses aapt2 of the newest
+# build-tools of the Android SDK.
 set -euo pipefail
 trap 'echo "check-apk: line $LINENO exited $?: $BASH_COMMAND" >&2' ERR
 
@@ -54,3 +56,20 @@ if ! grep -q 'lib/arm64-v8a/' <<< "$listing"; then
   exit 1
 fi
 echo "check-apk: $package, version $found, not debuggable, with the library for arm64"
+
+# The licence notices (#611): the file of mobile/src-tauri/tauri.notices.conf.json
+# in the .apk, and its text in the library, for the screen "This phone".
+notices=$(grep -E '[[:space:]][^[:space:]]*THIRD-PARTY-NOTICES\.txt$' <<< "$listing" | awk '{print $NF}' || true)
+if [ -z "$notices" ] || [ "$(wc -l <<< "$notices")" -ne 1 ]; then
+  echo "check-apk: the .apk does not hold exactly one THIRD-PARTY-NOTICES.txt (found: ${notices:-none})" >&2
+  exit 1
+fi
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+library=lib/arm64-v8a/libaichatrooms_phone.so
+unzip -q "$apk" "$notices" "$library" -d "$work"
+if ! node "$(dirname "$0")/../../scripts/check-phone-notices.mjs" "$work/$notices" "$work/$library" aarch64-linux-android; then
+  echo "check-apk: the licence notices of the .apk fail their check" >&2
+  exit 1
+fi
+echo "check-apk: the licence notices are at $notices and in $library"

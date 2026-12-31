@@ -25,6 +25,7 @@
     "allow-phone-settings-set",
     "allow-phone-start-again",
     "allow-phone-state",
+    "allow-phone-third-party-notices",
     "allow-phone-turn-off",
     "allow-phone-unlock",
     "allow-remote-call"

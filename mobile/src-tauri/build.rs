@@ -1,6 +1,7 @@
 //! Build script of the phone app: the Tauri context, the permission of each
-//! command of `src/command_list.rs`, and the change of the Android project
-//! for "no backup" (docs/design-phone.md, section 20.1).
+//! command of `src/command_list.rs`, the change of the Android project for
+//! "no backup" (docs/design-phone.md, section 20.1), and the text of the
+//! licence notices in the program (#611, `build/notices.rs`).
 
 /// Makes `COMMANDS` from the list in `src/command_list.rs`.
 macro_rules! command_list {
@@ -16,6 +17,59 @@ include!("src/command_list.rs");
 
 mod android {
     include!("build/android.rs");
+}
+
+mod notices {
+    include!("build/notices.rs");
+}
+
+/// Copies the notices file of the target into `OUT_DIR`, for
+/// `src/licences.rs`. Only an Android or iOS build reads the file; each other
+/// build gets an empty text. A phone build with no file also gets an empty
+/// text, and says so: the screen then says that the build has no notices,
+/// and `check-apk.sh` and `check-ipa.sh` fail on such a package. The file of
+/// another target fails the build.
+#[allow(
+    clippy::panic,
+    reason = "A build script reports a failure with a panic."
+)]
+fn third_party_notices() {
+    let out = std::path::PathBuf::from(
+        std::env::var_os("OUT_DIR").unwrap_or_else(|| panic!("cargo gives no OUT_DIR")),
+    )
+    .join(notices::OUT_NAME);
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let mut text = String::new();
+    if notices::is_phone_os(&target_os) {
+        let crate_dir = std::path::PathBuf::from(
+            std::env::var_os("CARGO_MANIFEST_DIR")
+                .unwrap_or_else(|| panic!("cargo gives no CARGO_MANIFEST_DIR")),
+        );
+        let source = crate_dir.join(notices::FILE);
+        println!("cargo:rerun-if-changed={}", source.display());
+        match std::fs::read_to_string(&source) {
+            Ok(found) => {
+                let target = std::env::var("TARGET").unwrap_or_default();
+                if let Err(why) = notices::check(&found, &target) {
+                    panic!("{why}");
+                }
+                text = found;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                println!(
+                    "cargo:warning=no file {} (pnpm notices -- --target <target>): this build has no third-party notices",
+                    notices::FILE
+                );
+            }
+            Err(error) => panic!("cannot read {}: {error}", notices::FILE),
+        }
+    }
+    // Only a changed file is written, so that the crate does not build again
+    // for nothing.
+    if std::fs::read_to_string(&out).ok().as_deref() != Some(text.as_str()) {
+        std::fs::write(&out, &text)
+            .unwrap_or_else(|error| panic!("cannot write the notices text: {error}"));
+    }
 }
 
 /// Changes the manifest of the Android project, when this build is for it.
@@ -77,9 +131,11 @@ fn android_no_backup() {
 )]
 fn main() {
     println!("cargo:rerun-if-changed=src/command_list.rs");
+    println!("cargo:rerun-if-changed=build/notices.rs");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
         android_no_backup();
     }
+    third_party_notices();
     tauri_build::try_build(
         tauri_build::Attributes::new()
             .app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)),

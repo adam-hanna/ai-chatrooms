@@ -43,6 +43,15 @@
     },
     {
       "kind": "crate",
+      "name": "cesu8",
+      "version": "1.1.0",
+      "path": "COPYRIGHT-RUST.txt",
+      "licence": "Apache-2.0 OR MIT",
+      "mentions": ["BSD-3-Clause", "Zlib"],
+      "reason": "The phone app on Android (#611; jni -> cesu8). The COPYRIGHT file of the Rust project of 2014. README.md, \"License\": the crate adapts code of src/libcore/str.rs of Rust, under the terms of that file, and its new code has the same terms. The Rust project is under Apache-2.0 or MIT (the start of the file). The other licences of the file are for the third-party parts of the Rust repository of that time (the Valgrind headers, an Inno Setup file under the LGPL 3, miniz, LLVM, compiler-rt, the FFI code, Hoedown, libbacktrace, jemalloc). The crate holds none of them: its only source files are src/lib.rs and src/unicode.rs. The text stays in the notices."
+    },
+    {
+      "kind": "crate",
       "name": "crossbeam-channel",
       "version": "0.5.17",
       "path": "LICENSE-THIRD-PARTY",
@@ -143,6 +152,14 @@
       "path": "COPYING",
       "licence": "Unlicense OR MIT",
       "reason": "A header with no licence text: \"This project is dual-licensed under the Unlicense and MIT licenses. You may use this code under the terms of either license.\" The texts of both licences are in the package."
+    },
+    {
+      "kind": "crate",
+      "name": "memchr",
+      "version": "2.8.4",
+      "path": "COPYING",
+      "licence": "Unlicense OR MIT",
+      "reason": "The phone app (#611). The same header as in 2.8.3, with no licence text: \"This project is dual-licensed under the Unlicense and MIT licenses. You may use this code under the terms of either license.\" The texts of both licences are in the package."
     },
     {
       "kind": "crate",

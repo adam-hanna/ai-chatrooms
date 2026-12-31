@@ -9,7 +9,9 @@
 # Payload/<app>.app with its Info.plist, with the identifier of the phone app
 # and the iPhone platform, and with no provisioning profile: the user signs
 # the app with their own Apple ID, and a profile in the file would hold
-# account data. With <version> (an empty <copy to> copies nothing), the app
+# account data. The app must hold one THIRD-PARTY-NOTICES.txt of the target
+# aarch64-apple-ios whose whole text is in its program (#611,
+# scripts/check-phone-notices.mjs; it needs node). With <version> (an empty <copy to> copies nothing), the app
 # must have that version, with no pre-release part: iOS allows only
 # MAJOR.MINOR.PATCH in CFBundleShortVersionString, so the Tauri CLI drops
 # the "-rc.1" of 0.2.0-rc.1.
@@ -64,6 +66,17 @@ if [ -n "$expected" ] && [ "$version" != "${expected%%-*}" ]; then
   exit 1
 fi
 echo "check-ipa: $(basename "$app"), $identifier, version $version, for the iPhone, no provisioning profile"
+# The licence notices (#611): the file of mobile/src-tauri/tauri.notices.conf.json
+# in the app, and its text in the program, for the screen "This phone".
+notices=()
+while IFS= read -r found; do notices+=("$found"); done < <(find "$app" -type f -name THIRD-PARTY-NOTICES.txt)
+program=$app/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")
+if [ "${#notices[@]}" -ne 1 ] ||
+  ! node "$(dirname "$0")/../../scripts/check-phone-notices.mjs" "${notices[0]}" "$program" aarch64-apple-ios; then
+  echo "check-ipa: the app does not hold exactly one THIRD-PARTY-NOTICES.txt (found ${#notices[@]}) with its text in the program" >&2
+  exit 1
+fi
+echo "check-ipa: the licence notices are at ${notices[0]#"$work/"} and in the program"
 # Information only: the signature state of the app.
 codesign -dv "$app" 2>&1 | sed 's/^/check-ipa: codesign: /' || true
 

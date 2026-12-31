@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import {
+  APPS,
   authorName,
   cargoTreeArgs,
   checkNoticesFile,
@@ -21,6 +22,7 @@ import {
   FETCH_HINT,
   FIRST_LINE,
   isLicenceName,
+  isPhoneTarget,
   LIMITS,
   licenceFiles,
   licenceIds,
@@ -28,6 +30,8 @@ import {
   normalizeExpression,
   npmPackagesOf,
   ownerLines,
+  PHONE_OUT,
+  PHONE_TARGETS,
   pathInText,
   RELEASE_TARGETS,
   renderNotices,
@@ -722,17 +726,89 @@ describe("the parts of the run", () => {
     ]);
   });
 
-  test("each run checks each release target, the target of the file first", () => {
+  test("each run checks each release target of both apps, the target of the file first", () => {
     expect(RELEASE_TARGETS).toEqual([
       "aarch64-apple-darwin",
       "x86_64-pc-windows-msvc",
       "x86_64-unknown-linux-gnu",
     ]);
-    for (const target of [...RELEASE_TARGETS, "aarch64-unknown-linux-gnu"]) {
-      const targets = targetsToCheck(target);
-      expect(targets[0]).toBe(target);
-      expect([...targets].sort()).toEqual([...new Set([target, ...RELEASE_TARGETS])].sort());
+    // The targets of the jobs `android` and `ios` of release.yml (#611).
+    expect(PHONE_TARGETS).toEqual(["aarch64-linux-android", "aarch64-apple-ios"]);
+    const all = [
+      ...RELEASE_TARGETS.map((target) => `desktop ${target}`),
+      ...PHONE_TARGETS.map((target) => `phone ${target}`),
+    ];
+    const debugTargets = ["x86_64-linux-android", "aarch64-apple-ios-sim"];
+    for (const target of [
+      ...RELEASE_TARGETS,
+      ...PHONE_TARGETS,
+      ...debugTargets,
+      "aarch64-unknown-linux-gnu",
+    ]) {
+      const targets = targetsToCheck(target).map((each) => `${each.app} ${each.target}`);
+      const app = isPhoneTarget(target) ? "phone" : "desktop";
+      expect(targets[0]).toBe(`${app} ${target}`);
+      expect([...targets].sort()).toEqual([...new Set([`${app} ${target}`, ...all])].sort());
     }
+  });
+
+  test("an Android or iOS target writes the file of the phone app (#611)", () => {
+    for (const target of [...PHONE_TARGETS, "x86_64-linux-android", "aarch64-apple-ios-sim"]) {
+      expect(isPhoneTarget(target), target).toBe(true);
+    }
+    for (const target of [
+      ...RELEASE_TARGETS,
+      "aarch64-unknown-linux-gnu",
+      "aarch64-apple-darwin",
+    ]) {
+      expect(isPhoneTarget(target), target).toBe(false);
+    }
+    expect(APPS.phone.manifest).toBe(join("mobile", "src-tauri", "Cargo.toml"));
+    expect(APPS.phone.out).toBe(PHONE_OUT);
+    expect(APPS.phone.targets).toBe(PHONE_TARGETS);
+    expect(APPS.desktop.targets).toBe(RELEASE_TARGETS);
+    // The phone crate is its own workspace: its file has a lock file of its own.
+    const manifest = readFileSync(join(root, APPS.phone.manifest), "utf8");
+    expect(manifest).toMatch(/^\[workspace\]$/m);
+    expect(readFileSync(join(root, "mobile", "src-tauri", "Cargo.lock"), "utf8")).toContain(
+      'name = "aichatrooms-phone"',
+    );
+    // The overlay of the phone builds gives PHONE_OUT to Tauri.
+    const overlay = JSON.parse(
+      readFileSync(join(root, "mobile", "src-tauri", "tauri.notices.conf.json"), "utf8"),
+    );
+    expect(
+      Object.keys(overlay.bundle.resources).map((path) => join("mobile", "src-tauri", path)),
+    ).toEqual([PHONE_OUT]);
+  });
+
+  test("the crates of the other workspace of the repository are the app itself (#611)", () => {
+    const shared = crate("shared", "0.1.0", "MIT", {}, { id: "path+shared@0.1.0" });
+    const other = crate("other", "1.0.0", "MIT");
+    const metadata = metadataOf([shared, other]);
+    const output = "app v1.0.0\nshared v0.1.0 (/repo/shared)\nother v1.0.0";
+    expect(cratesOf(output, metadata).map((c) => c.name)).toEqual(["other", "shared"]);
+    expect(cratesOf(output, metadata, ["path+shared@0.1.0"]).map((c) => c.name)).toEqual(["other"]);
+  });
+
+  test("the phone file names the phone app in its first line, in lines of 80 characters", () => {
+    const text = renderNotices({
+      product: "AI Chatrooms phone app",
+      version: "1.0.0",
+      target: "aarch64-linux-android",
+      entries: [],
+    });
+    expect(text.split("\n")[0]).toBe(
+      `${FIRST_LINE}AI Chatrooms phone app 1.0.0 (Rust target aarch64-linux-android)`,
+    );
+    const intro = text.split("\n\n")[1];
+    expect(intro.startsWith("AI Chatrooms phone app contains code of the projects below.")).toBe(
+      true,
+    );
+    for (const line of intro.split("\n")) expect(line.length).toBeLessThanOrEqual(80);
+    expect(intro.replace(/\n/g, " ")).toContain(
+      "A licence file in a subfolder of a package is under its path in the package.",
+    );
   });
 
   test("a package that waits for the owner is also a warning of GitHub Actions", () => {

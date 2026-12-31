@@ -1003,7 +1003,10 @@ jobs:
           export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
           tauri="$GITHUB_WORKSPACE/node_modules/.bin/tauri"
           "$tauri" android init --ci
-          "$tauri" android build --apk --target aarch64 --ci
+          # The licence notices (#611): the file of the target, then the
+          # overlay that puts it in the .apk.
+          node "$GITHUB_WORKSPACE/scripts/third-party-notices.mjs" --target aarch64-linux-android
+          "$tauri" android build --apk --target aarch64 --ci --config src-tauri/tauri.notices.conf.json
 
       - name: Make the release file
         id: files
@@ -1102,7 +1105,10 @@ jobs:
           set -euo pipefail
           tauri="$GITHUB_WORKSPACE/node_modules/.bin/tauri"
           scripts/ios-init.sh "$tauri"
-          "$tauri" ios build --target aarch64 --no-sign --ci
+          # The licence notices (#611): the file of the target, then the
+          # overlay that puts it in the .ipa.
+          node "$GITHUB_WORKSPACE/scripts/third-party-notices.mjs" --target aarch64-apple-ios
+          "$tauri" ios build --target aarch64 --no-sign --ci --config src-tauri/tauri.notices.conf.json
 
       # mobile/scripts/check-ipa.sh checks the .ipa (one Payload/<app>.app,
       # the identifier, the iPhone platform, no provisioning profile) and

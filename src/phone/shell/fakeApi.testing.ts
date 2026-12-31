@@ -34,6 +34,9 @@ export const OTHER_COMPUTER: ComputerView = {
 export const NOTICE_LIMIT_TEXT =
   "You get notifications only while the app runs. iPhone stops the app a short time after you leave it. Android can stop it too.";
 
+/** The answer of `phone_third_party_notices`: a long text, so that a test sees that it comes whole. */
+export const NOTICES_TEXT = `Third-party notices of AI Chatrooms phone app 1.2.3 (Rust target aarch64-linux-android)\n\n${"tokio 1.0.0\n  Licence: MIT\n".repeat(400)}The last line of the notices.`;
+
 export const SETTINGS: PhoneSettings = {
   lock: true,
   showNames: false,
@@ -129,6 +132,7 @@ export function fakePhoneApi(first: PhoneView = openView()) {
     }),
     setSettings: fn<"setSettings">(answer("setSettings", () => SETTINGS)),
     log: fn<"log">(answer("log", () => ["line one", "line two"])),
+    thirdPartyNotices: fn<"thirdPartyNotices">(answer("thirdPartyNotices", () => NOTICES_TEXT)),
     open: fn<"open">((_computer: string) => {
       order.push("open");
       return Promise.resolve();

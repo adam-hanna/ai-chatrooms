@@ -1667,6 +1667,37 @@ describe("mobile.yml", () => {
     );
   });
 
+  test("each phone release build writes the notices of its target, then builds with the overlay (#611)", () => {
+    const builds = [
+      [job("android"), "aarch64-linux-android", "android build"],
+      [mobileJobs.get("android_release"), "aarch64-linux-android", "android build"],
+      [job("ios"), "aarch64-apple-ios", "ios build"],
+      [mobileJobs.get("ios_release"), "aarch64-apple-ios", "ios build"],
+    ];
+    for (const [lines, target, build] of builds) {
+      const all = lines.join("\n");
+      const notices = all.indexOf(
+        `node "$GITHUB_WORKSPACE/scripts/third-party-notices.mjs" --target ${target}\n`,
+      );
+      const tauri = all.indexOf(`"$tauri" ${build} `);
+      expect(notices, target).toBeGreaterThan(0);
+      expect(tauri, target).toBeGreaterThan(notices);
+      expect(all.slice(tauri).split("\n")[0]).toContain(
+        "--config src-tauri/tauri.notices.conf.json",
+      );
+    }
+    // The debug builds of mobile.yml have no notices: no release ships them.
+    for (const name of ["android", "ios"]) {
+      expect(mobileJobs.get(name).join("\n"), name).not.toContain("tauri.notices.conf.json");
+    }
+    const overlay = JSON.parse(
+      readFileSync(join(root, "mobile", "src-tauri", "tauri.notices.conf.json"), "utf8"),
+    );
+    expect(overlay.bundle.resources).toEqual({
+      "target/third-party-notices/THIRD-PARTY-NOTICES.txt": "THIRD-PARTY-NOTICES.txt",
+    });
+  });
+
   test("each iOS build makes its Xcode project with ios-init.sh (libresolv)", () => {
     for (const text of [mobileJobs.get("ios"), mobileJobs.get("ios_release"), job("ios")]) {
       const all = text.join("\n");
