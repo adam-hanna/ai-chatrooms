@@ -2,7 +2,7 @@
 
 The app tells the user when a new release exists. One button downloads it, installs it and starts the app again. The owner chose this on 28 December 2026 (option (B) of `docs/design-m4.md`, section 11.4) for the release `v0.2.0`.
 
-Status: decided by the owner on 29 December 2026 (section 15). Issue U1 (#504) put the contracts of section 4 in the code, with stubs, and the switch of section 5.2. Issue U3 (#506) built `update/source.rs`, `update/place.rs`, `platform::can_write`, `platform::start_app_image`, `platform::others_can_change` and the fake update server (sections 3, 5.3, 6 and 12.2). Issue U2 (#505) built the database copy (section 8). Issue U4 (#507) built the hold on new work (section 7.1). Issue U5 (#508) built the update service, `update.json`, the install, the restart and the wait for the lock (sections 5, 6.4 and 7); the additions of U5 to the contracts are in section 4.3. Issue U6 (#509, PR #575) built the release workflow and the scripts of section 10, but the key commit (section 16, U6): #509 stays open for that commit after owner step S3. Issue U7 (#510, PR #578) built the UI (section 9). Issue U9 (#512) wrote the documents. Open: U8 (#511, the update smoke test) and U10 (#513, the fixed macOS certificate), and the owner steps S3, S4 and S5. The issues of section 16 record what they built in their own entries. Section 15 has the decisions of the owner. Section 16 has the issues. The code blocks are the contract between these issues: change one only together with this document.
+Status: decided by the owner on 29 December 2026 (section 15). Issue U1 (#504) put the contracts of section 4 in the code, with stubs, and the switch of section 5.2. Issue U3 (#506) built `update/source.rs`, `update/place.rs`, `platform::can_write`, `platform::start_app_image`, `platform::others_can_change` and the fake update server (sections 3, 5.3, 6 and 12.2). Issue U2 (#505) built the database copy (section 8). Issue U4 (#507) built the hold on new work (section 7.1). Issue U5 (#508) built the update service, `update.json`, the install, the restart and the wait for the lock (sections 5, 6.4 and 7); the additions of U5 to the contracts are in section 4.3. Issue U6 (#509, PR #575) built the release workflow and the scripts of section 10, but the key commit (section 16, U6): #509 stays open for that commit after owner step S3. Issue U7 (#510, PR #578) built the UI (section 9). Issue U9 (#512) wrote the documents. Issue U10 (#513) built the jobs of the fixed macOS certificate (sections 6.5 and 10.2, "As built (U10)"); #513 stays open for the commit of the certificate after owner step S6. Open: U8 (#511, the update smoke test), and the owner steps S3, S4, S5 and S6. The issues of section 16 record what they built in their own entries. Section 15 has the decisions of the owner. Section 16 has the issues. The code blocks are the contract between these issues: change one only together with this document.
 
 `vibe-code` (`app/src-tauri/src/update.rs`, commit `1cf7236`) is the starting point. Section 14 lists what is different here.
 
@@ -16,7 +16,7 @@ Status: decided by the owner on 29 December 2026 (section 15). Issue U1 (#504) p
 - macOS, Windows and the AppImage update themselves. The `.deb` opens the release page.
 - Only a package with a signature of the owner's key, for a newer version, is installed. The key is a secret of a protected GitHub environment (owner decision of 29 December 2026). Only a release from a tag `v*` gets a signature, in one job with no checkout.
 - When remote access is on, the app restarts only after a click at the computer.
-- Proposed (D10): one self-made certificate signs each macOS release, so that macOS keeps the folder permissions and the keychain access of the app after an update. A second spike shows that it keeps the keychain access (section 2.5).
+- Decided (D10): one self-made certificate signs each macOS release, so that macOS keeps the folder permissions and the keychain access of the app after an update. A second spike shows that it keeps the keychain access (section 2.5).
 
 ## 2. The macOS spike (29 December 2026)
 
@@ -609,13 +609,14 @@ This is against two rules of `AGENTS.md`: "Child processes die with the core" an
 
 U5 tests it: after a fake install, `child_processes` has no row for the restart process, and a startup sweep leaves a stand-in process alive.
 
-### 6.5 The fixed macOS certificate (proposed, D10)
+### 6.5 The fixed macOS certificate (D10)
 
 One self-made code-signing certificate signs the app of each macOS release, in place of the ad-hoc signature. The designated requirement then stays the same from version to version (section 2.5). macOS keeps the keychain access of the app, and probably its folder permissions (owner step S5).
 
 - **The certificate:** RSA, made one time by the owner, valid for 20 years, extended key usage `codeSigning`. Its common name is "AI Chatrooms Release Signing". A new certificate gives a new requirement, so the owner keeps the same one. It is not trusted by macOS, and the owner adds no trust to it.
 - **The key** is a second secret of the environment `release-signing` (`MACOS_CERT_P12`, base64, and `MACOS_CERT_PASSWORD`). It has the same rules as the update signing key (section 10.2). The reason: with this key a person can make a program that macOS takes for AI Chatrooms, with its folder permissions and its keychain items.
-- **The job** `macos-sign` (section 10.2) signs the app on a macOS runner. The build job stays without a secret.
+- **The job** `macos_sign` (section 10.2) signs the app on a macOS runner. The build job stays without a secret.
+- **Until owner step S6** (section 13), the environment has no certificate and the commit has no `src-tauri/macos-release-cert.pem`. A release then keeps the ad-hoc signature, and the workflow says so in a warning (section 10.2, "As built (U10)").
 - **The first version:** best `v0.2.0`, because each user installs it by hand. Each later change between ad-hoc and the certificate costs one more round of questions.
 - **What it does not do:** Gatekeeper still blocks the first start of a downloaded copy. The app is not notarized. The certificate gives no protection against a changed package: the update signature does that.
 
@@ -928,7 +929,7 @@ Then the three update files get a signature, `latest.json` is written, and both 
 2. Push the tag `v<version>` on the merged commit. The tag ruleset lets only the owner do this.
 3. Start the run from the tag: `gh workflow run release.yml --ref v<version> -f draft_release=true`.
 
-The first job `version` of #503 accepts this run: the version has no published release, and the run is from its tag. The condition `startsWith(github.ref, 'refs/tags/v')` of the jobs `sign` and `macos-sign` holds for it. A run from `develop` makes a draft with no update signature and no `latest.json`: use it only for a look. If such a draft is published, no app sees it as an update, and no app sees an update until the next release from a tag.
+The first job `version` of #503 accepts this run: the version has no published release, and the run is from its tag. The condition `startsWith(github.ref, 'refs/tags/v')` of the jobs `sign` and `macos_sign` holds for it. A run from `develop` makes a draft with no update signature and no `latest.json`: use it only for a look. If such a draft is published, no app sees it as an update, and no app sees an update until the next release from a tag.
 
 `scripts/write-latest-json.mjs` writes `latest.json` from the version, the notes file and the three `.sig` files. It uses no key. `scripts/verify-update-files.mjs` checks the result (section 10.5).
 
@@ -954,9 +955,9 @@ The owner decided on 29 December 2026 that the key is a GitHub secret. The alter
 
   Each change must be one that the owner knows. With no change, approve. `mobile/scripts/sign-apk.sh` and `mobile/scripts/android-cert.sha256` are in the command because the job `sign_apk` runs `sign-apk.sh` with the Android signing key and reads `android-cert.sha256` (`docs/design-phone.md`, section 20.2).
 
-**The job `macos-sign`** (only with D10). `needs: [macos]`, `runs-on: macos-15`, `permissions: {}`, `environment: release-signing`, only for a tag `v*`. It downloads the app of the job `macos` (an archive that keeps the bundle), creates a keychain of its own with a random password, imports the certificate, signs the app with `/usr/bin/codesign --force --options runtime` and the entitlements of the commit, deletes the keychain, checks the signature and the designated requirement, makes the DMG with `/usr/bin/hdiutil` and the macOS update file with `tar`, and gives their names and SHA-256 as outputs. It has the rules 1 to 6 of the job `sign` below. Its key step runs `/usr/bin/security` and `/usr/bin/codesign` by absolute path. A job `macos-verify` with no secret then starts the signed app with the smoke test of today. The job `sign` takes the macOS update file of `macos-sign`.
+**The job `macos_sign`** (D10). `needs: [macos]`, `runs-on: macos-15`, `permissions: {}`, `environment: release-signing`, only for a tag `v*`. It downloads the app of the job `macos` (an archive that keeps the bundle), creates a keychain of its own with a random password, imports the certificate, signs the app with `/usr/bin/codesign --force --options runtime` and the entitlements of the commit, deletes the keychain, checks the signature and the designated requirement, makes the DMG with `/usr/bin/hdiutil` and the macOS update file with `tar`, and gives their names and SHA-256 as outputs. It has the rules 1 to 6 of the job `sign` below. Its key step runs `/usr/bin/security` and `/usr/bin/codesign` by absolute path. A job `macos_verify` with no secret then starts the signed app with the smoke test of today. The job `sign` takes the macOS update file of `macos_sign`.
 
-**The job `sign`.** `needs: [macos, windows, linux]` (and `macos-sign` with D10), `permissions: {}`, `environment: release-signing`, and the `if` of the job `release` plus `startsWith(github.ref, 'refs/tags/v')`. It has no checkout, no npm and no cargo. It runs three pinned third-party programs: the action that downloads artifacts and the action that uploads them, each pinned by its commit hash, and the checked `cargo-tauri` binary. It has these rules:
+**The job `sign`.** `needs: [macos, windows, linux]` (and `macos_sign` and `macos_verify` with D10), `permissions: {}`, `environment: release-signing`, and the `if` of the job `release` plus `startsWith(github.ref, 'refs/tags/v')`. It has no checkout, no npm and no cargo. It runs three pinned third-party programs: the action that downloads artifacts and the action that uploads them, each pinned by its commit hash, and the checked `cargo-tauri` binary. It has these rules:
 
 1. Each value from another job (the file names, the hashes, the version) goes into a step only through `env:`. No `${{ needs.*.outputs.* }}` is in a `run:` script of this job. Each step checks each value against a strict pattern before use: a file name of the form of the three update files, 64 lowercase hex characters, a version of the form `MAJOR.MINOR.PATCH` with an optional `-rc.N`.
 2. The notes come as a file in an artifact, with a size limit, not as a job output.
@@ -976,7 +977,30 @@ As built (U6):
 - **The job `sign_proof`** (no permission, no environment, no secret) has the steps of `sign`, but its step "Make a throwaway key" makes a key with the checked CLI and a random password, masks both in the log, and gives them to the key step in place of the secrets. Only a run with the input `signing_proof` on and `draft_release` off, not from a tag, starts it. `verify` then checks its files with the throwaway public key (an output of `sign_proof`), only when `sign` did not pass. `attest` and `release` never run with it: a proof run makes no attestation, because an attestation is public and the workflow cannot delete it. A proof run thus leaves only the artifacts of the run, which expire after 7 days. A run with `signing_proof` on and `draft_release` on, or from a tag, ignores `signing_proof` and tells so in a notice of the job `version`. It is the proof of the acceptance of U6, and of each later change of the steps of `sign`: `gh workflow run release.yml --ref <branch> -f draft_release=false -f signing_proof=true`. `scripts/release-workflow.test.mjs` checks that the two jobs have the same steps but the key, and the rules 1, 5 and 6 and the pins. The same proof run also starts the job `sign_apk_proof`: the steps of `sign_apk` (the Android signing of the phone app, `docs/design-phone.md`, section 20.2), with no environment, and with a throwaway key store and its certificate SHA-256 that its step "Make a throwaway Android key" makes in a temporary folder, in place of the four Android secrets and of `mobile/scripts/android-cert.sha256` of the commit. No release and no attestation takes its `.apk`. The test checks that `sign_apk` and `sign_apk_proof` have the same steps but the key.
 - In a proof run with no notes file, `verify` writes a fixed text. In a run from a tag, a missing notes file fails `verify` too.
 
-GitHub skips a job when a job in its `needs` was skipped, so `attest` and `release` need an explicit condition: the build jobs passed, and `macos-sign`, `sign` and `verify` passed or were skipped. A failure of one of them must stop `attest` and `release`. As built (U6), both also need `sign_proof` skipped. `scripts/release-workflow.test.mjs` pins each condition as a whole and computes the jobs of each kind of run from them.
+GitHub skips a job when a job in its `needs` was skipped, so `attest` and `release` need an explicit condition: the build jobs passed, and `macos_sign`, `macos_verify`, `sign` and `verify` passed or were skipped. A failure of one of them must stop `attest` and `release`. As built (U6), both also need `sign_proof` skipped; as built (U10), also `macos_sign_proof`, and `macos_verify` passed when `macos_sign` passed. `scripts/release-workflow.test.mjs` pins each condition as a whole and computes the jobs of each kind of run from them.
+
+As built (U10, issue #513):
+
+- **The names.** `macos_sign`, `macos_sign_proof` and `macos_verify`, with `_` as the other jobs of the file (`sign_apk`, `sign_proof`). The test of the conditions reads `needs.<job>` as one word.
+- **The condition of `macos_sign`:** `inputs.draft_release && startsWith(github.ref, 'refs/tags/v')`, as `sign_apk`. It does not depend on the updater configuration. `needs: [version, macos]`.
+- **The four states.** The key step decides from the two secrets and the file `src-tauri/macos-release-cert.pem` of the commit, as `sign_apk` decides from the Android key and `android-cert.sha256`:
+
+  | Secrets | `macos-release-cert.pem` | Result |
+  | --- | --- | --- |
+  | None | No | `signed` "false" and a warning. The release has the ad-hoc app of the job `macos` (the state before S6) |
+  | Both | Yes | The app has the certificate signature |
+  | Both | No | The job fails with a fixed text |
+  | None | Yes | The job fails with a fixed text |
+
+  One of the two secrets alone, a password that ends with a line end, a file that holds no certificate, and a Developer ID of the job `macos` together with the certificate also fail the job.
+- **The key step.** The two secret values go into shell variables that are not exported, before the step starts a program, so no program gets a secret variable. The identity is the SHA-1 of the certificate of the commit, so codesign uses no other identity, and a `.p12` of another certificate fails. One difference from rule 5 of `sign`: `security import` takes the password of a PKCS #12 file only as an argument. So `/usr/bin/openssl` (the LibreSSL of macOS) reads the secret file with the password in its environment (`-passin env:`), and writes a copy with a random one-time password, through two pipes, with no key in clear on the disk. The keychain has a random password too. Both random passwords are arguments of `/usr/bin/security`, but they protect only files of this step, in `$RUNNER_TEMP/macos-sign`, which the trap deletes. The secret file itself (encrypted) is in that folder during the step, as the Android key store of `sign_apk`. codesign runs with `--timestamp=none` (no request to the time server of Apple) and with no entitlement: the app has none, and the job `macos` checks it.
+- **The keychain is deleted in each case:** by the trap of the key step (also after a failure of codesign; the test runs this case), and again by the step "Delete the keychain" with `if: always()`, which also checks the search list of keychains.
+- **The check of the designated requirement** is `identifier "<identifier of tauri.conf.json>" and certificate leaf = H"<SHA-1 of the certificate in DER form>"`. `macos_sign` checks it for each bundle that it signed, and `macos_verify` checks it again from its own checkout, for the app in the DMG and in the update file. Section 16 puts this check "in `verify`": it is in `macos_verify`, because the job `verify` runs on Linux, which has no `codesign`, and runs only when `sign` runs. `sign` and `sign_proof` need `macos_verify`, so no file gets an update signature before this check passed (T2).
+- **The files.** The artifact `release-macos-signed` has the two names of `release-macos`. When `macos_sign` gives `signed` "true", `sign`, `verify`, `attest` and `release` download it and compare it with the hashes of `macos_sign`; else they take the files of the job `macos`, as before. `hdiutil create -fs HFS+ -format UDZO` makes the DMG from a folder with the app and a link to `/Applications`. It has no background picture and no window layout, as the DMG of Tauri has.
+- **`macos_verify`** runs when one of the two signing jobs passed. When nothing was signed, it gives a notice and passes, so `sign` still runs in a release from a tag before S6. Else it checks the hashes, the designated requirement, the version and the link to `/Applications`, and runs `scripts/release-smoke.mjs` on the app of the DMG.
+- **The proof** (`macos_sign_proof`, no environment, the input `signing_proof`, as `sign_proof`). Its step "Make a throwaway certificate" runs the two commands of section 13 with each `openssl` of the runner (the one of `PATH`, then `/usr/bin/openssl`), with only `-passout env:PROOF_PASSWORD` added, and signs with the certificate of the first. It also makes a second build: a copy of the app with the version 9.9.9 in its `Info.plist`, so its code (and its CDHash) differs. The key step signs both. The check step fails when the two CDHashes are the same, and shows the one designated requirement of both in a notice. `macos_verify` takes the SHA-1 of the throwaway certificate (the output `certificate_sha1`) only when `macos_sign` did not pass. `scripts/release-workflow.test.mjs` checks the same steps but the key, the commands of section 13, the conditions, each state of the table above, and the success path and a failure of codesign with stand-ins for `security` and `codesign` (the test uses no keychain).
+- **The approval.** A release from a tag waits at `macos_sign` too, after the macOS build: one more approval in the environment `release-signing` (D4).
+- **Not checked before the proof run:** codesign with a self-made certificate on the runner, `security` on the runner, a sparse checkout of a file that the commit does not have, and the DMG of `hdiutil` on the runner.
 
 ### 10.3 What the jobs cost and risk
 
@@ -1154,7 +1178,7 @@ Do this in your own terminal, with AI Chatrooms and each other tool that runs ag
 
 **The certificate of D10 (S6, only with D10)**
 
-1. `mkdir -m 700 ~/aichatrooms-keys` and, in it:
+1. `mkdir -m 700 ~/aichatrooms-keys && cd ~/aichatrooms-keys`, then:
 
    ```sh
    openssl req -x509 -newkey rsa:3072 -nodes -keyout cert.key -out cert.pem -days 7300 \
@@ -1164,12 +1188,14 @@ Do this in your own terminal, with AI Chatrooms and each other tool that runs ag
      -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1
    ```
 
-   The second command asks for a new password: make it in your password manager.
+   The second command asks for a new password: make it in your password manager. The commands work with the `openssl` of macOS (LibreSSL 3.3.6) and with OpenSSL 3 of Homebrew: an agent ran both on throwaway files on 31 December 2026 (LibreSSL 3.3.6 and OpenSSL 3.6.4), and the proof run of U10 runs them on the macOS runner (section 10.2, "As built (U10)").
 2. Back up `cert.p12` as in step 4 above, apart from its password.
 3. `base64 -i cert.p12 | gh secret set MACOS_CERT_P12 --env release-signing --repo adam-hanna/ai-chatrooms`, then `gh secret set MACOS_CERT_PASSWORD --env release-signing --repo adam-hanna/ai-chatrooms`.
-4. Send `cert.pem` (public) to the agent of U10. Delete `~/aichatrooms-keys`.
+4. Send `cert.pem` (public) to the agent of U10. The agent commits it as `src-tauri/macos-release-cert.pem`. Delete `~/aichatrooms-keys`.
 
-**At each release:** raise the version with a PR, push the tag `v<version>` on the merged commit, and start the run with `gh workflow run release.yml --ref v<version> -f draft_release=true` (section 10.1). When the run waits at `sign`, compare the workflow files (section 10.2), then open the run and click **Review deployments**, **Approve**.
+The secrets of step 3 and the commit of step 4 go together: with only one of them, a release from a tag fails at the job `macos_sign` (section 10.2, "As built (U10)"). So do both before the next release run. Until then, a release keeps the ad-hoc signature, with a warning.
+
+**At each release:** raise the version with a PR, push the tag `v<version>` on the merged commit, and start the run with `gh workflow run release.yml --ref v<version> -f draft_release=true` (section 10.1). When the run waits at `sign`, compare the workflow files (section 10.2), then open the run and click **Review deployments**, **Approve**. The run also waits at `macos_sign` (after the macOS build) and at `sign_apk`: approve them the same way.
 
 ## 14. Differences from vibe-code
 
@@ -1340,9 +1366,10 @@ These are drafts. They are not on GitHub. Common rules for each issue:
 
 ### U10 The fixed macOS certificate (only with D10)
 
-- **Goal.** Section 6.5 and the job `macos-sign` of section 10.2.
+- **Goal.** Section 6.5 and the job `macos_sign` of section 10.2.
 - **Read first.** Sections 2.5, 2.6, 6.5, 10.2 and 11 (T14); `spikes/updater/run.mjs` (`cert`).
-- **Build.** `--cert` for `run.mjs manual` (for S5); the jobs `macos-sign` and `macos-verify`; the change of `sign` to take the macOS update file of `macos-sign`; a check in `verify` that the designated requirement of the app names the certificate of the commit (`src-tauri/macos-release-cert.pem`, public).
+- **Build.** `--cert` for `run.mjs manual` (for S5); the jobs `macos_sign` and `macos_verify`; the change of `sign` to take the macOS update file of `macos_sign`; a check in `verify` that the designated requirement of the app names the certificate of the commit (`src-tauri/macos-release-cert.pem`, public).
 - **Owns.** `.github/workflows/release.yml`, `src-tauri/macos-release-cert.pem`, `spikes/updater/run.mjs`, `scripts/release-smoke*.mjs` (only to start the signed app).
-- **Acceptance.** Before the merge, one run on the branch signs with a throwaway certificate made in the job, with no environment, and shows the same designated requirement for two builds. The rules 1 to 6 of the job `sign` hold for `macos-sign`. The keychain of the job is deleted in each case, also after a failure.
+- **Acceptance.** Before the merge, one run on the branch signs with a throwaway certificate made in the job, with no environment, and shows the same designated requirement for two builds. The rules 1 to 6 of the job `sign` hold for `macos_sign`. The keychain of the job is deleted in each case, also after a failure.
+- **Built (U10), but the certificate commit.** `run.mjs manual --cert` (section 2.6); the jobs `macos_sign`, `macos_sign_proof` and `macos_verify`; the macOS files of `macos_sign` in `sign`, `verify`, `attest` and `release`; the text of the draft for a certificate signature; `site/install.md`. The details and the differences from this entry are in section 10.2, "As built (U10)": the names with `_`, and the check of the designated requirement in `macos_verify`, not in `verify`. `scripts/release-smoke.mjs` needed no change. **Left for after S6:** the commit of `src-tauri/macos-release-cert.pem` (the `cert.pem` of the owner); #513 stays open for it. Owner step S5 is not done yet, so `spikes/updater/` stays.
 - **Wave 4, size M, high risk. Live: no.** It changes `release.yml` after U6, so it waits for U6.

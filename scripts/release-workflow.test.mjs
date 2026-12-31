@@ -365,9 +365,11 @@ describe("the job sign_proof", () => {
         "$1<the key>",
       );
     const sign = stepsOf(job("sign")).map(placeholder);
+    // sign_proof takes the macOS files of macos_sign_proof where sign takes
+    // those of macos_sign.
     const proofSteps = stepsOf(proof)
       .filter((step) => nameOf(step) !== "Make a throwaway key")
-      .map(placeholder);
+      .map((step) => placeholder(step).replaceAll("needs.macos_sign_proof.", "needs.macos_sign."));
     expect(proofSteps).toEqual(sign);
     const key = stepsOf(proof).find((step) => nameOf(step) === "Sign the three update files");
     expect(key).toContain("TAURI_SIGNING_PRIVATE_KEY: ${{ steps.throwaway.outputs.key }}");
@@ -421,6 +423,468 @@ describe("the job sign_proof", () => {
     expect(script).toContain('echo "::add-mask::$key"');
     expect(script.indexOf('::add-mask::$key"')).toBeLessThan(script.indexOf('echo "key=$key"'));
   });
+});
+
+// The fixed macOS certificate (docs/design-updater.md, sections 6.5 and 10.2;
+// issue U10, #513). The tests never use a keychain: the step "Sign the app"
+// runs with stand-ins for /usr/bin/security and /usr/bin/codesign that only
+// write their arguments to a log.
+describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
+  const sign = job("macos_sign");
+  const proof = job("macos_sign_proof");
+  const stepNamed = (lines, title) => {
+    const step = stepsOf(lines).find((one) => nameOf(one) === title);
+    expect(step, title).toBeDefined();
+    return step;
+  };
+  const keyScript = (lines = sign) => runScripts(stepNamed(lines, "Sign the app"))[0];
+  const codeLines = (script) =>
+    script
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line !== "" && !line.startsWith("#"));
+
+  test("macos_sign: no permission, the environment release-signing, only for a draft from a tag v*", () => {
+    expect(sign).toContain("    permissions: {}");
+    expect(sign).toContain("    environment: release-signing");
+    expect(sign).toContain("    needs: [version, macos]");
+    expect(sign).toContain("    runs-on: macos-15");
+    expect(conditionOf(sign)).toBe("inputs.draft_release && startsWith(github.ref, 'refs/tags/v')");
+  });
+
+  test("only the step Sign the app of macos_sign names a secret, and only the two certificate secrets", () => {
+    const withKey = allSteps.filter(({ step }) => /secrets\.MACOS_CERT_/.test(step));
+    expect(withKey.map(({ job: name, step }) => `${name}: ${nameOf(step)}`)).toEqual([
+      "macos_sign: Sign the app",
+    ]);
+    const secrets = sign.join("\n").match(/secrets\.\w+/g) ?? [];
+    expect(secrets).toEqual(["secrets.MACOS_CERT_P12", "secrets.MACOS_CERT_PASSWORD"]);
+  });
+
+  test("macos_sign: no npm, no cargo, no build code, and a checkout of the certificate and tauri.conf.json only", () => {
+    const text = sign.join("\n");
+    for (const forbidden of [
+      /setup-node/,
+      /pnpm/,
+      /\bnpm\b/,
+      /\bnpx\b/,
+      /\bnode\b/,
+      /\bcargo\b/,
+      /rustup/,
+      /release-smoke/,
+    ]) {
+      expect(text).not.toMatch(forbidden);
+    }
+    const checkouts = stepsOf(sign).filter((step) => step.includes("actions/checkout@"));
+    expect(checkouts).toHaveLength(1);
+    expect(checkouts[0]).toContain("          persist-credentials: false");
+    expect(checkouts[0]).toContain(
+      [
+        "          sparse-checkout: |",
+        "            /src-tauri/macos-release-cert.pem",
+        "            /src-tauri/tauri.conf.json",
+        "          sparse-checkout-cone-mode: false",
+      ].join("\n"),
+    );
+    for (const name of ["macos_sign", "macos_sign_proof", "macos_verify"]) {
+      expect(job(name).join("\n"), name).not.toMatch(/GITHUB_PATH|GITHUB_ENV/);
+    }
+  });
+
+  test("macos_sign_proof: no environment, no secret, no permission, and the steps of macos_sign but the key", () => {
+    const text = proof.join("\n");
+    expect(text).not.toMatch(/environment:|secrets\./);
+    expect(proof).toContain("    permissions: {}");
+    expect(proof).toContain("    needs: [version, macos]");
+    expect(conditionOf(proof)).toBe(
+      "inputs.signing_proof && !inputs.draft_release && !startsWith(github.ref, 'refs/tags/')",
+    );
+    const placeholder = (step) =>
+      step.replace(/^( +MACOS_CERT_(?:P12|PASSWORD): )\$\{\{ .* \}\}$/gm, "$1<the key>");
+    const proofSteps = stepsOf(proof)
+      .filter((step) => nameOf(step) !== "Make a throwaway certificate")
+      .map(placeholder);
+    expect(proofSteps).toEqual(stepsOf(sign).map(placeholder));
+    const key = stepNamed(proof, "Sign the app");
+    expect(key).toContain("MACOS_CERT_P12: ${{ steps.throwaway.outputs.p12 }}");
+    expect(key).toContain("MACOS_CERT_PASSWORD: ${{ steps.throwaway.outputs.password }}");
+    // The throwaway step comes before the key step.
+    const names = stepsOf(proof).map(nameOf);
+    expect(names.indexOf("Make a throwaway certificate")).toBe(names.indexOf("Sign the app") - 1);
+  });
+
+  test("the throwaway certificate is made with the commands of owner step S6 (section 13)", () => {
+    const fence = /\*\*The certificate of D10[^\n]*\*\*\n[\s\S]*?```sh\n([\s\S]*?)```/.exec(design);
+    expect(fence).not.toBeNull();
+    const flatten = (text) =>
+      text
+        .replace(/\\\n\s*/g, "")
+        .split("\n")
+        .map((line) => line.trim())
+        .filter(Boolean);
+    const commands = flatten(fence[1]);
+    expect(commands).toHaveLength(2);
+    const script = flatten(runScripts(stepNamed(proof, "Make a throwaway certificate"))[0]).join(
+      "\n",
+    );
+    const asStep = (command) => command.replace(/^openssl /, '"$tool" ');
+    expect(script).toContain(asStep(commands[0]));
+    expect(script).toContain(`${asStep(commands[1])} -passout env:PROOF_PASSWORD`);
+    expect(commands[0]).toContain("rsa:3072");
+    expect(commands[0]).toContain("-days 7300");
+    expect(commands[0]).toContain('-subj "/CN=AI Chatrooms Release Signing"');
+  });
+
+  test("the key step moves the secrets into shell variables before a program starts, and gives the password only to openssl", () => {
+    const lines = codeLines(keyScript());
+    const first = lines.findIndex((line) => line.startsWith("p12="));
+    expect(lines.slice(first, first + 3)).toEqual([
+      "p12=${MACOS_CERT_P12:-}",
+      "password=${MACOS_CERT_PASSWORD:-}",
+      "unset MACOS_CERT_P12 MACOS_CERT_PASSWORD",
+    ]);
+    // Before the unset: only `set`, the function fail and the reads.
+    expect(lines.slice(0, first)).toEqual([
+      "set -euo pipefail",
+      "fail() {",
+      'echo "::error::$1"',
+      "exit 1",
+      "}",
+    ]);
+    expect(lines.filter((line) => /\$\{?MACOS_CERT_/.test(line))).toEqual([
+      "p12=${MACOS_CERT_P12:-}",
+      "password=${MACOS_CERT_PASSWORD:-}",
+    ]);
+    // The password is in a test, or in the environment of /usr/bin/openssl.
+    for (const line of lines.filter((one) => one.includes("$password"))) {
+      expect(line).toMatch(
+        /^(?:if \[ -z "\$p12" \] && \[ -z "\$password" \]; then|if \[ -z "\$password" \]; then|case "\$password" in|(?:if ! |-(?:inkey|in) <\()?MACOS_CERT_PASSWORD="\$password" \/usr\/bin\/openssl pkcs12 .*)$/,
+      );
+    }
+    const script = keyScript();
+    // `env:` is the form of openssl for a password in the environment.
+    expect(script).not.toMatch(/set -x|printenv|\benv\b(?!:)|\$\{#/);
+    expect(script).not.toMatch(/-P "\$password"|pass:/);
+  });
+
+  test("the key step runs each program by its absolute path", () => {
+    const script = codeLines(keyScript())
+      .filter((line) => !/^(?:fail|echo) "/.test(line))
+      .join("\n");
+    for (const tool of ["security", "codesign", "openssl", "base64", "shasum", "tr", "cut"]) {
+      const uses = [
+        ...script.matchAll(new RegExp(`(?:^|[\\s|(])([^\\s(]*\\b${tool})(?=\\s|$)`, "gm")),
+      ].map((m) => m[1]);
+      expect(uses.length, tool).toBeGreaterThan(0);
+      for (const program of uses) {
+        expect(program, tool).toBe(`/usr/bin/${tool}`);
+      }
+    }
+  });
+
+  test("the keychain is deleted in each case: a trap in the key step, and a step with if: always()", () => {
+    const lines = codeLines(keyScript());
+    const trap = lines.indexOf("trap cleanup EXIT");
+    const create = lines.findIndex((line) => line.includes("security create-keychain"));
+    expect(trap).toBeGreaterThan(-1);
+    expect(trap).toBeLessThan(create);
+    expect(lines).toContain('/usr/bin/security delete-keychain "$keychain" || true');
+    for (const lines of [sign, proof]) {
+      const names = stepsOf(lines).map(nameOf);
+      expect(names.indexOf("Delete the keychain")).toBe(names.indexOf("Sign the app") + 1);
+      const step = stepNamed(lines, "Delete the keychain");
+      expect(step).toContain("        if: always()");
+      expect(step).toContain('/usr/bin/security delete-keychain "$keychain" || true');
+    }
+  });
+
+  test("macos_verify: no secret, contents read, and the certificate of the commit unless a proof run", () => {
+    const verify = job("macos_verify");
+    const text = verify.join("\n");
+    expect(text).not.toMatch(/environment:|secrets\./);
+    expect(verify).toContain("    permissions:");
+    expect(verify).toContain("      contents: read");
+    expect(verify).toContain("    needs: [version, macos_sign, macos_sign_proof]");
+    expect(text).toContain(
+      "PROOF: ${{ needs.macos_sign.result != 'success' && needs.macos_sign_proof.result == 'success' }}",
+    );
+    const script = runScripts(
+      stepNamed(verify, "Check the designated requirement and run the smoke test"),
+    )[0];
+    expect(script).toContain("src-tauri/macos-release-cert.pem");
+    expect(script).toContain(
+      'expected="identifier \\"$identifier\\" and certificate leaf = H\\"$sha1\\""',
+    );
+    expect(script).toContain('node scripts/release-smoke.mjs "$mount/$product.app"');
+  });
+
+  test("an update signature comes only after macos_verify, and the jobs after it take the signed files", () => {
+    expect(job("sign")).toContain(
+      "    needs: [version, macos, windows, linux, macos_sign, macos_verify]",
+    );
+    expect(job("sign_proof")).toContain(
+      "    needs: [version, macos, windows, linux, macos_sign_proof, macos_verify]",
+    );
+    for (const name of ["sign", "sign_proof", "verify", "attest", "release"]) {
+      const text = job(name).join("\n");
+      expect(text, name).not.toContain("          name: release-macos\n");
+      expect(text, name).toMatch(/&& 'release-macos-signed' \|\| 'release-macos' \}\}/);
+      // Each hash of the macos job is only the fallback of the hash of the
+      // signing job.
+      for (const match of text.matchAll(/^ {10}(DMG|UPDATE)_SHA256: (.*)$/gm)) {
+        expect(match[2], `${name}: ${match[1]}`).toMatch(
+          /^\$\{\{ .*needs\.macos_sign(?:_proof)?\.outputs\.signed == 'true' && needs\.macos_sign(?:_proof)?\.outputs\.(?:dmg|update)_sha256\)? \|\| needs\.macos\.outputs\.(?:dmg|update)_sha256 \}\}$/,
+        );
+      }
+    }
+  });
+
+  test("the draft text of a certificate signature still asks for Open Anyway", () => {
+    const step = stepNamed(job("release"), "Make the draft release");
+    expect(step).toContain(
+      "          MACOS_CERT: ${{ needs.macos_sign.outputs.signed == 'true' }}",
+    );
+    const line = runScripts(step)[0]
+      .split("\n")
+      .find((one) => one.includes("release certificate of this repository"));
+    expect(line).toContain('\\"Open Anyway\\"');
+    expect(line).toContain("Apple did not notarize the app");
+  });
+
+  // The step "Sign the app" in bash, with stand-ins for security and
+  // codesign. Each stand-in writes its arguments and the count of
+  // MACOS_CERT_ variables in its environment to the log.
+  function runKey({ p12 = "", password = "", pem, developerId = "false", codesignFails = false }) {
+    const folder = mkdtempSync(join(tmpdir(), "macos-sign-"));
+    try {
+      const stubs = join(folder, "stubs");
+      const log = join(folder, "log");
+      mkdirSync(stubs);
+      mkdirSync(join(folder, "runner"));
+      mkdirSync(join(folder, "bundles", "app", "AI Chatrooms.app"), { recursive: true });
+      const head = [
+        "#!/bin/bash",
+        `echo "$(basename "$0") $* [secret variables: $(env | grep -c '^MACOS_CERT_' || true)]" >> "${log}"`,
+      ];
+      writeFileSync(
+        join(stubs, "security"),
+        [
+          ...head,
+          'case "$1" in',
+          '  create-keychain) : > "${@: -1}" ;;',
+          '  delete-keychain) rm -f "$2" ;;',
+          "esac",
+          "",
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      writeFileSync(
+        join(stubs, "codesign"),
+        [...head, codesignFails ? "exit 1" : "exit 0", ""].join("\n"),
+        {
+          mode: 0o755,
+        },
+      );
+      if (pem !== undefined) {
+        mkdirSync(join(folder, "repo", "src-tauri"), { recursive: true });
+        writeFileSync(join(folder, "repo", "src-tauri", "macos-release-cert.pem"), pem);
+      }
+      const script = keyScript()
+        .replaceAll("/usr/bin/security", join(stubs, "security"))
+        .replaceAll("/usr/bin/codesign --", `${join(stubs, "codesign")} --`);
+      const result = spawnSync("bash", ["-eo", "pipefail", "-c", script], {
+        cwd: folder,
+        encoding: "utf8",
+        env: {
+          PATH: process.env.PATH,
+          RUNNER_TEMP: join(folder, "runner"),
+          GITHUB_OUTPUT: join(folder, "output"),
+          MACOS_CERT_P12: p12,
+          MACOS_CERT_PASSWORD: password,
+          DEVELOPER_ID: developerId,
+          PRODUCT: "AI Chatrooms",
+        },
+      });
+      const read = (name) => {
+        try {
+          return readFileSync(join(folder, name), "utf8");
+        } catch {
+          return "";
+        }
+      };
+      return {
+        ...result,
+        log: read("log"),
+        output: read("output"),
+        left: spawnSync("ls", ["-A", join(folder, "runner")], { encoding: "utf8" }).stdout.trim(),
+      };
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  }
+
+  const onBash = test.skipIf(process.platform === "win32");
+  const PEM = "-----BEGIN CERTIFICATE-----\nnot a real certificate\n-----END CERTIFICATE-----\n";
+
+  onBash("no secret and no certificate file: the ad-hoc app, with a warning", () => {
+    const result = runKey({});
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(result.output).toBe("signed=false\n");
+    expect(result.stdout).toContain(
+      "::warning::The environment release-signing has no macOS certificate",
+    );
+    expect(result.log).toBe("");
+  });
+
+  onBash.each([
+    [
+      "a certificate file and no secret",
+      { pem: PEM },
+      "The commit has src-tauri/macos-release-cert.pem",
+    ],
+    [
+      "the secrets and no certificate file",
+      { p12: "cDEy", password: "pw" },
+      "but the commit has no src-tauri/macos-release-cert.pem",
+    ],
+    ["the file and no password", { pem: PEM, p12: "cDEy" }, "MACOS_CERT_PASSWORD is empty"],
+    ["the file and no p12", { pem: PEM, password: "pw" }, "MACOS_CERT_P12 is empty"],
+    [
+      "a password with a line end",
+      { pem: PEM, p12: "cDEy", password: "pw\n" },
+      "MACOS_CERT_PASSWORD ends with a line end",
+    ],
+    [
+      "a Developer ID and the certificate",
+      { pem: PEM, p12: "cDEy", password: "pw", developerId: "true" },
+      "Keep one of them",
+    ],
+    ["a developer_id that is not true or false", { developerId: "yes" }, "no developer_id"],
+  ])("%s: the step fails with a fixed text and makes no keychain", (_, options, text) => {
+    const result = runKey(options);
+    expect(result.status).not.toBe(0);
+    expect(result.stdout).toContain("::error::");
+    expect(result.stdout).toContain(text);
+    expect(result.output).toBe("");
+    expect(result.log).toBe("");
+  });
+
+  // Only on macOS: the step decodes with /usr/bin/base64 -D of macOS. The
+  // certificate is made by the throwaway step itself, with the commands of
+  // section 13 and each openssl of this computer.
+  const onMac = test.runIf(process.platform === "darwin");
+  function throwaway() {
+    const folder = mkdtempSync(join(tmpdir(), "macos-proof-"));
+    try {
+      const app = join(folder, "bundles", "app", "AI Chatrooms.app", "Contents");
+      mkdirSync(app, { recursive: true });
+      writeFileSync(
+        join(app, "Info.plist"),
+        '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>0.2.0</string><key>CFBundleVersion</key><string>0.2.0</string></dict></plist>\n',
+      );
+      const temp = join(folder, "tmp");
+      mkdirSync(temp);
+      const result = spawnSync(
+        "bash",
+        ["-eo", "pipefail", "-c", runScripts(stepNamed(proof, "Make a throwaway certificate"))[0]],
+        {
+          cwd: folder,
+          encoding: "utf8",
+          env: {
+            PATH: process.env.PATH,
+            TMPDIR: temp,
+            GITHUB_OUTPUT: join(folder, "output"),
+            PRODUCT: "AI Chatrooms",
+          },
+        },
+      );
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+      const outputs = Object.fromEntries(
+        readFileSync(join(folder, "output"), "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]),
+      );
+      const pem = readFileSync(join(folder, "repo", "src-tauri", "macos-release-cert.pem"), "utf8");
+      const second = spawnSync(
+        "/usr/libexec/PlistBuddy",
+        [
+          "-c",
+          "Print :CFBundleShortVersionString",
+          join(folder, "bundles", "second", "AI Chatrooms.app", "Contents", "Info.plist"),
+        ],
+        { encoding: "utf8" },
+      ).stdout.trim();
+      const left = spawnSync("ls", ["-A", temp], { encoding: "utf8" }).stdout.trim();
+      return { result, outputs, pem, second, left };
+    } finally {
+      rmSync(folder, { recursive: true, force: true });
+    }
+  }
+
+  onMac(
+    "the proof: a throwaway certificate, then the key step signs and deletes its keychain",
+    () => {
+      const made = throwaway();
+      expect(made.result.stdout).toContain("Code Signing");
+      expect(made.result.stdout).toContain("3072 bit");
+      expect(made.second).toBe("9.9.9");
+      expect(made.left, "the temp folder of the step").toBe("");
+      const { p12, password, sha1 } = made.outputs;
+      expect(sha1).toMatch(/^[0-9a-f]{40}$/);
+      expect(made.result.stdout).toContain(`::add-mask::${password}`);
+      expect(made.result.stdout).toContain(`::add-mask::${p12}`);
+      const der = spawnSync("/usr/bin/openssl", ["x509", "-outform", "der"], {
+        input: made.pem,
+      }).stdout;
+      expect(createHash("sha1").update(der).digest("hex")).toBe(sha1);
+
+      const signed = runKey({ p12, password, pem: made.pem });
+      expect(signed.status, signed.stdout + signed.stderr).toBe(0);
+      expect(signed.output).toBe("signed=true\n");
+      const calls = signed.log.trim().split("\n");
+      const keychain = /^security create-keychain -p [0-9a-f]{64} (\S+release\.keychain-db) /.exec(
+        calls[0],
+      )?.[1];
+      expect(keychain, signed.log).toBeDefined();
+      expect(calls.map((line) => line.split(" ").slice(0, 2).join(" "))).toEqual([
+        "security create-keychain",
+        "security set-keychain-settings",
+        "security unlock-keychain",
+        "security import",
+        "security set-key-partition-list",
+        "codesign --force",
+        "security delete-keychain",
+      ]);
+      expect(calls[3]).toMatch(/ -f pkcs12 -P [0-9a-f]{64} -T \/usr\/bin\/codesign /);
+      expect(calls[5]).toContain(
+        `codesign --force --options runtime --timestamp=none --keychain ${keychain} --sign ${sha1} bundles/app/AI Chatrooms.app`,
+      );
+      // No program got a secret variable or a secret value as an argument.
+      for (const line of calls) {
+        expect(line).toMatch(/\[secret variables: 0\]$/);
+        expect(line).not.toContain(password);
+        expect(line).not.toContain(p12.slice(0, 40));
+      }
+      expect(signed.stdout).not.toContain(password);
+      expect(signed.left, "the folder of the keychain").toBe("");
+
+      // A failure of codesign: the trap still deletes the keychain.
+      const failed = runKey({ p12, password, pem: made.pem, codesignFails: true });
+      expect(failed.status).not.toBe(0);
+      expect(failed.log).toMatch(
+        /^security delete-keychain \S+\/runner\/macos-sign\/release\.keychain-db /m,
+      );
+      expect(failed.left).toBe("");
+
+      // A wrong password: a fixed text, and no keychain.
+      const wrong = runKey({ p12, password: "another password", pem: made.pem });
+      expect(wrong.status).not.toBe(0);
+      expect(wrong.stdout).toContain("::error::/usr/bin/openssl cannot read MACOS_CERT_P12");
+      expect(wrong.log).toBe("");
+      expect(wrong.left).toBe("");
+    },
+  );
 });
 
 // The build jobs run the checks of CI (`pnpm check:ci`), so each one needs
@@ -718,6 +1182,15 @@ describe("the whole workflow", () => {
   });
 
   test("the conditions of verify, attest and release are the ones of the design", () => {
+    expect(conditionOf(job("macos_sign"))).toBe(
+      "inputs.draft_release && startsWith(github.ref, 'refs/tags/v')",
+    );
+    expect(conditionOf(job("macos_sign_proof"))).toBe(
+      "inputs.signing_proof && !inputs.draft_release && !startsWith(github.ref, 'refs/tags/')",
+    );
+    expect(conditionOf(job("macos_verify"))).toBe(
+      "(needs.macos_sign.result == 'success' || needs.macos_sign_proof.result == 'success') && !cancelled()",
+    );
     expect(conditionOf(job("verify"))).toBe(
       "(needs.sign.result == 'success' || needs.sign_proof.result == 'success') && !cancelled()",
     );
@@ -726,6 +1199,10 @@ describe("the whole workflow", () => {
       "needs.windows.result == 'success' && needs.linux.result == 'success' &&",
       "needs.android.result == 'success' && needs.ios.result == 'success' &&",
       "(needs.sign_apk.result == 'success' || needs.sign_apk.result == 'skipped') &&",
+      "(needs.macos_sign.result == 'success' || needs.macos_sign.result == 'skipped') &&",
+      "(needs.macos_verify.result == 'success' || needs.macos_verify.result == 'skipped') &&",
+      "(needs.macos_sign.result != 'success' || needs.macos_verify.result == 'success') &&",
+      "needs.macos_sign_proof.result == 'skipped' &&",
     ];
     const signed = [
       "(needs.sign.result == 'success' || needs.sign.result == 'skipped') &&",
@@ -753,7 +1230,18 @@ describe("the whole workflow", () => {
   // Each kind of run, with the jobs after the builds that run in it. The
   // builds pass. A job with no status function in its condition (`sign`,
   // `sign_proof`) runs only when each job of its `needs` passed, as in GitHub.
-  const ORDER = ["sign_apk", "sign_apk_proof", "sign", "sign_proof", "verify", "attest", "release"];
+  const ORDER = [
+    "sign_apk",
+    "sign_apk_proof",
+    "macos_sign",
+    "macos_sign_proof",
+    "macos_verify",
+    "sign",
+    "sign_proof",
+    "verify",
+    "attest",
+    "release",
+  ];
   // The output `sign` of the job `version`: the script of its step "Check the
   // updater configuration", run with a stand-in for the configuration check.
   const updaterStep = stepsOf(job("version")).find(
@@ -781,7 +1269,9 @@ describe("the whole workflow", () => {
       rmSync(folder, { recursive: true, force: true });
     }
   }
-  function simulate({ ref, draft, proof, configured = false, fail = [] }) {
+  // `certificate`: the environment and the commit have the macOS certificate
+  // (owner step S6), so macos_sign gives `signed` "true".
+  function simulate({ ref, draft, proof, configured = false, certificate = true, fail = [] }) {
     const run = {
       ref,
       inputs: { draft_release: draft, signing_proof: proof },
@@ -793,7 +1283,11 @@ describe("the whole workflow", () => {
         android: "success",
         ios: "success",
       },
-      outputs: { version: { sign: versionSign({ ref, draft, proof, configured }) } },
+      outputs: {
+        version: { sign: versionSign({ ref, draft, proof, configured }) },
+        macos_sign: { signed: String(certificate) },
+        macos_sign_proof: { signed: "true" },
+      },
     };
     for (const name of ORDER) {
       const lines = job(name);
@@ -824,12 +1318,17 @@ describe("the whole workflow", () => {
     [
       "a tag with the updater configured",
       { ref: tag, draft: true, configured: true },
-      ["sign_apk", "sign", "verify", "attest", "release"],
+      ["sign_apk", "macos_sign", "macos_verify", "sign", "verify", "attest", "release"],
+    ],
+    [
+      "a tag with the updater and no macOS certificate yet",
+      { ref: tag, draft: true, configured: true, certificate: false },
+      ["sign_apk", "macos_sign", "macos_verify", "sign", "verify", "attest", "release"],
     ],
     [
       "a tag with no updater",
       { ref: "refs/tags/v0.1.1", draft: true },
-      ["sign_apk", "attest", "release"],
+      ["sign_apk", "macos_sign", "macos_verify", "attest", "release"],
     ],
     ["a tag with draft off", { ref: tag, draft: false, configured: true }, ["attest"]],
     [
@@ -845,12 +1344,12 @@ describe("the whole workflow", () => {
     [
       "a proof run from a branch",
       { ref: branch, draft: false, proof: true },
-      ["sign_apk_proof", "sign_proof", "verify"],
+      ["sign_apk_proof", "macos_sign_proof", "macos_verify", "sign_proof", "verify"],
     ],
     [
       "a proof run from develop",
       { ref: develop, draft: false, proof: true },
-      ["sign_apk_proof", "sign_proof", "verify"],
+      ["sign_apk_proof", "macos_sign_proof", "macos_verify", "sign_proof", "verify"],
     ],
   ])("the jobs of a run: %s", (_, run, expected) => {
     expect(simulate({ proof: false, ...run })).toEqual(expected);
@@ -858,13 +1357,32 @@ describe("the whole workflow", () => {
 
   onBash("a failure of a signing job or of verify stops attest and release", () => {
     const signed = { ref: tag, draft: true, proof: false, configured: true };
-    expect(simulate({ ...signed, fail: ["sign"] })).toEqual(["sign_apk"]);
-    expect(simulate({ ...signed, fail: ["verify"] })).toEqual(["sign_apk", "sign"]);
-    expect(simulate({ ...signed, fail: ["sign_apk"] })).toEqual(["sign", "verify"]);
+    const mac = ["macos_sign", "macos_verify"];
+    expect(simulate({ ...signed, fail: ["sign"] })).toEqual(["sign_apk", ...mac]);
+    expect(simulate({ ...signed, fail: ["verify"] })).toEqual(["sign_apk", ...mac, "sign"]);
+    expect(simulate({ ...signed, fail: ["sign_apk"] })).toEqual([...mac, "sign", "verify"]);
+    // No update signature and no draft after a failure of the macOS
+    // certificate jobs (issue #513).
+    expect(simulate({ ...signed, fail: ["macos_sign"] })).toEqual(["sign_apk"]);
+    expect(simulate({ ...signed, fail: ["macos_verify"] })).toEqual(["sign_apk", "macos_sign"]);
     const proof = { ref: branch, draft: false, proof: true };
-    expect(simulate({ ...proof, fail: ["sign_proof"] })).toEqual(["sign_apk_proof"]);
-    expect(simulate({ ...proof, fail: ["verify"] })).toEqual(["sign_apk_proof", "sign_proof"]);
-    expect(simulate({ ...proof, fail: ["sign_apk_proof"] })).toEqual(["sign_proof", "verify"]);
+    const macProof = ["macos_sign_proof", "macos_verify"];
+    expect(simulate({ ...proof, fail: ["sign_proof"] })).toEqual(["sign_apk_proof", ...macProof]);
+    expect(simulate({ ...proof, fail: ["verify"] })).toEqual([
+      "sign_apk_proof",
+      ...macProof,
+      "sign_proof",
+    ]);
+    expect(simulate({ ...proof, fail: ["sign_apk_proof"] })).toEqual([
+      ...macProof,
+      "sign_proof",
+      "verify",
+    ]);
+    expect(simulate({ ...proof, fail: ["macos_sign_proof"] })).toEqual(["sign_apk_proof"]);
+    expect(simulate({ ...proof, fail: ["macos_verify"] })).toEqual([
+      "sign_apk_proof",
+      "macos_sign_proof",
+    ]);
   });
 
   test("only the known lines read a secret, and nothing reads all secrets", () => {
@@ -873,14 +1391,14 @@ describe("the whole workflow", () => {
     expect(withSecrets.length).toBeGreaterThan(0);
     for (const expression of withSecrets) {
       expect(expression).toMatch(
-        /^secrets\.(?:APPLE_(?:CERTIFICATE|CERTIFICATE_PASSWORD|SIGNING_IDENTITY|ID|PASSWORD|TEAM_ID)(?: != '')?|TAURI_SIGNING_PRIVATE_KEY(?:_PASSWORD)?|ANDROID_(?:KEYSTORE|KEYSTORE_PASSWORD|KEY_ALIAS|KEY_PASSWORD))$/,
+        /^secrets\.(?:APPLE_(?:CERTIFICATE|CERTIFICATE_PASSWORD|SIGNING_IDENTITY|ID|PASSWORD|TEAM_ID)(?: != '')?|TAURI_SIGNING_PRIVATE_KEY(?:_PASSWORD)?|MACOS_CERT_(?:P12|PASSWORD)|ANDROID_(?:KEYSTORE|KEYSTORE_PASSWORD|KEY_ALIAS|KEY_PASSWORD))$/,
       );
     }
     for (const [name, lines] of jobs) {
       for (const line of lines.filter((one) => /^\s+(?:- )?if:/.test(one))) {
         expect(line, name).not.toMatch(/\bsecrets\b/);
       }
-      if (name !== "macos" && name !== "sign" && name !== "sign_apk") {
+      if (name !== "macos" && name !== "sign" && name !== "sign_apk" && name !== "macos_sign") {
         expect(lines.join("\n"), name).not.toMatch(/\bsecrets\s*[.[)]|\(\s*secrets\b/);
       }
     }
@@ -921,6 +1439,9 @@ describe("the whole workflow", () => {
     for (const name of [
       "sign_apk",
       "sign_apk_proof",
+      "macos_sign",
+      "macos_sign_proof",
+      "macos_verify",
       "sign",
       "sign_proof",
       "verify",
@@ -1357,6 +1878,9 @@ describe.runIf(process.platform !== "win32")("each check of a hash fails on a wr
   }
 
   const checkSteps = [
+    ["macos_sign", "Check the values and the files against the job that made them"],
+    ["macos_sign_proof", "Check the values and the files against the job that made them"],
+    ["macos_verify", "Check the files against the job that made them"],
     ["sign", "Check the values and the files against the jobs that made them"],
     ["sign_proof", "Check the values and the files against the jobs that made them"],
     ["verify", "Check the files against the jobs that made them"],
@@ -1371,6 +1895,9 @@ describe.runIf(process.platform !== "win32")("each check of a hash fails on a wr
   // The files that each step must check. A change that removes the variable
   // and its check together fails here.
   const checked = {
+    macos_sign: ["DMG", "UPDATE"],
+    macos_sign_proof: ["DMG", "UPDATE"],
+    macos_verify: ["DMG", "UPDATE"],
     sign: ["APPIMAGE", "DEB", "DMG", "INSTALLER", "UPDATE"],
     sign_proof: ["APPIMAGE", "DEB", "DMG", "INSTALLER", "UPDATE"],
     verify: ["APPIMAGE", "INSTALLER", "LINUX_SIG", "MACOS_SIG", "UPDATE", "WINDOWS_SIG"],
