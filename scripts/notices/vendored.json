@@ -4,6 +4,7 @@
       "name": "Camera code of the barcode scanner plugin of Tauri",
       "license": "Apache-2.0 OR MIT",
       "version": "2.5.3",
+      "targets": ["aarch64-linux-android"],
       "source": "mobile/plugins/scan/android/src/main/java/ScanPlugin.kt",
       "origin": "https://github.com/tauri-apps/plugins-workspace (plugins/barcode-scanner/android/src/main/java/BarcodeScannerPlugin.kt)",
       "notice": "scripts/notices/vendored/tauri-plugin-barcode-scanner.txt",

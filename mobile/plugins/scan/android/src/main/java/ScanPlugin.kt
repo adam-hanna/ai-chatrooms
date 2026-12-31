@@ -7,10 +7,12 @@
 // https://github.com/tauri-apps/plugins-workspace). Changed for AI Chatrooms
 // (#647, 31 December 2026): the decode of each frame uses ZXing core and not
 // ML Kit, the scan reads QR codes only and covers the whole screen, a cancel
-// or a new scan stops a camera that has not started yet, the frames go to a
-// thread of their own, and the commands that the app does not use are gone
-// (vibrate, openAppSettings, the windowed mode, the front camera, the other
-// formats and the overlay). scripts/notices/vendored.json names this file.
+// or a new scan stops a camera that has not started yet, each frame and each
+// stop belongs to one scan, only a printable ASCII text goes to the app, the
+// copy of a frame is cleared, the frames go to a thread of their own, and the
+// commands that the app does not use are gone (vibrate, openAppSettings, the
+// windowed mode, the front camera, the other formats and the overlay).
+// scripts/notices/vendored.json names this file.
 
 package dev.aichatrooms.scan
 
@@ -61,8 +63,15 @@ private const val CAMERA = "camera"
  *
  * The camera shows over the whole screen (a CameraX preview over the
  * webview). Each frame goes to a thread of its own, where [QrDecoder] reads
- * its Y plane. The first code ends the scan. No log line holds the text of
- * a code (section 19.4).
+ * its Y plane. The first code ends the scan, as on iOS: a code that is not a
+ * pairing code goes to the app, which says so. Only a printable ASCII text
+ * goes to the app ([QrDecoder.answerText]). No log line holds the text of a
+ * code (section 19.4).
+ *
+ * Each scan has its own number. A frame answers only the open scan of its
+ * number, and a stop that a frame or a cancel posts closes the camera only
+ * while no newer scan started, so nothing of an old scan reaches the next
+ * one.
  */
 @TauriPlugin(
     permissions = [
@@ -72,13 +81,17 @@ private const val CAMERA = "camera"
 class ScanPlugin(private val activity: Activity) : Plugin(activity) {
     private var webView: WebView? = null
 
-    // The open `scan` call. Each thread takes it with getAndSet, so only one
-    // answer goes to it.
-    private val pending = AtomicReference<Invoke?>(null)
+    /** One `scan` call and the number of its camera session. */
+    private class Scan(val id: Int, val invoke: Invoke)
+
+    // The open scan. A thread answers it only after it took this object with
+    // compareAndSet (or getAndSet), so only one answer goes to it, and only
+    // to the scan of its own number.
+    private val open = AtomicReference<Scan?>(null)
 
     // The number of the camera session. A cancel and each new scan raise it,
-    // so a camera that starts late, or a frame of an old session, does
-    // nothing.
+    // so a camera that starts late, a frame of an old session or the posted
+    // stop of an old scan does nothing.
     private val session = AtomicInteger(0)
 
     // Only on the UI thread.
@@ -121,42 +134,51 @@ class ScanPlugin(private val activity: Activity) : Plugin(activity) {
     fun scan(invoke: Invoke) {
         // The Rust of the phone runs one scan at a time. A second call still
         // gets an answer for the first one, never silence.
-        pending.getAndSet(invoke)?.reject("replaced")
-        val mine = session.incrementAndGet()
+        val scan = Scan(session.incrementAndGet(), invoke)
+        open.getAndSet(scan)?.invoke?.reject("replaced")
         when {
             !activity.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY) ->
-                fail(invoke, "no camera")
+                fail(scan, "no camera")
             getPermissionState(CAMERA) != PermissionState.GRANTED ->
-                fail(invoke, "no permission to use the camera")
-            else -> activity.runOnUiThread { start(invoke, mine) }
+                fail(scan, "no permission to use the camera")
+            else -> activity.runOnUiThread { start(scan) }
         }
     }
 
     @Command
     fun cancel(invoke: Invoke) {
-        pending.getAndSet(null)?.reject("cancelled")
-        session.incrementAndGet()
-        activity.runOnUiThread { stop() }
+        open.getAndSet(null)?.invoke?.reject("cancelled")
+        stopUnlessNewer(session.incrementAndGet())
         invoke.resolve()
     }
 
-    /** Rejects `invoke` when it is still the open scan, and closes the camera. */
-    private fun fail(invoke: Invoke, reason: String) {
-        if (pending.compareAndSet(invoke, null)) {
-            invoke.reject(reason)
+    /** Rejects `scan` when it is still the open scan, and closes its camera. */
+    private fun fail(scan: Scan, reason: String) {
+        if (open.compareAndSet(scan, null)) {
+            scan.invoke.reject(reason)
         }
-        activity.runOnUiThread { stop() }
+        stopUnlessNewer(scan.id)
     }
 
-    /** On the UI thread: shows the preview and starts the camera for session `mine`. */
-    private fun start(invoke: Invoke, mine: Int) {
+    /** Closes the camera on the UI thread, unless a scan newer than `mine` started. */
+    private fun stopUnlessNewer(mine: Int) {
+        activity.runOnUiThread {
+            if (session.get() == mine) {
+                stop()
+            }
+        }
+    }
+
+    /** On the UI thread: shows the preview and starts the camera for `scan`. */
+    private fun start(scan: Scan) {
         stop()
+        val mine = scan.id
         if (session.get() != mine) {
             return
         }
         val parent = webView?.parent as? ViewGroup
         if (parent == null) {
-            fail(invoke, "the window has no view for the camera")
+            fail(scan, "the window has no view for the camera")
             return
         }
         val view = PreviewView(activity)
@@ -179,7 +201,7 @@ class ScanPlugin(private val activity: Activity) : Plugin(activity) {
                     bind(provider, view, mine)
                 } catch (e: Exception) {
                     Logger.error("phone: the camera did not start: ${e.javaClass.simpleName}")
-                    fail(invoke, "the camera did not start")
+                    fail(scan, "the camera did not start")
                 }
             },
             ContextCompat.getMainExecutor(activity),
@@ -208,7 +230,7 @@ class ScanPlugin(private val activity: Activity) : Plugin(activity) {
     /** On the thread of the frames: reads one frame of session `mine`. */
     private fun analyze(image: ImageProxy, mine: Int) {
         try {
-            if (session.get() != mine || pending.get() == null) {
+            if (open.get()?.id != mine) {
                 return
             }
             if (image.format != ImageFormat.YUV_420_888) {
@@ -219,16 +241,20 @@ class ScanPlugin(private val activity: Activity) : Plugin(activity) {
                 return
             }
             val text = decoder.decode(plane.buffer, image.width, image.height, plane.rowStride) ?: return
-            if (session.get() != mine) {
+            // Only the open scan of this frame's own number gets the answer.
+            val scan = open.get()
+            if (scan == null || scan.id != mine || !open.compareAndSet(scan, null)) {
                 return
             }
-            val invoke = pending.getAndSet(null) ?: return
+            decoder.clear()
             val answer = JSObject()
-            answer.put("content", text)
+            answer.put("content", QrDecoder.answerText(text))
             answer.put("format", "QR_CODE")
             activity.runOnUiThread {
-                stop()
-                invoke.resolve(answer)
+                if (session.get() == mine) {
+                    stop()
+                }
+                scan.invoke.resolve(answer)
             }
         } catch (e: Exception) {
             // The class name only: the message could hold data of the frame.
@@ -238,11 +264,16 @@ class ScanPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    /** On the UI thread: closes the camera and removes the preview. */
+    /**
+     * On the UI thread: closes the camera and removes the preview. The copy
+     * of the last frame is cleared on the thread of the frames, after the
+     * frame that it may still read.
+     */
     private fun stop() {
         cameraProvider?.unbindAll()
         cameraProvider = null
         previewView?.let { view -> (view.parent as? ViewGroup)?.removeView(view) }
         previewView = null
+        frames.execute { decoder.clear() }
     }
 }

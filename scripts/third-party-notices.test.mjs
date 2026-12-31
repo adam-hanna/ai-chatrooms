@@ -57,6 +57,7 @@ import {
   rustcInfo,
   rustStdEntry,
   sharedEntries,
+  sharedFor,
   sizeProblem,
   targetsToCheck,
   vendoredOf,
@@ -693,6 +694,28 @@ describe("the data of the repository", () => {
   test("each vendored entry names a file of the repository", () => {
     const vendored = JSON.parse(readFileSync(join(data, "vendored.json"), "utf8"));
     expect(() => vendoredOf(root, vendored.files)).not.toThrow();
+  });
+
+  test("the copied Kotlin of the scan is only in the notices of the Android program (#647)", () => {
+    const vendored = JSON.parse(readFileSync(join(data, "vendored.json"), "utf8"));
+    const entries = vendoredOf(root, vendored.files);
+    const kotlin = "mobile/plugins/scan/android/src/main/java/ScanPlugin.kt";
+    const sources = (target) => sharedFor(entries, target).map((entry) => entry.source);
+    expect(sources("aarch64-linux-android")).toContain(kotlin);
+    for (const target of [...RELEASE_TARGETS, "aarch64-apple-ios"]) {
+      expect(sources(target), target).not.toContain(kotlin);
+      // Each other copied code is in each program.
+      expect(sources(target), target).toHaveLength(entries.length - 1);
+    }
+    // Other shared entries pass for each target.
+    const npm = { kind: "npm", name: "a", targets: ["x"] };
+    expect(sharedFor([npm], "aarch64-apple-darwin")).toEqual([npm]);
+    // targets must be a list of Rust targets.
+    for (const targets of [[], "aarch64-linux-android", [""], [1]]) {
+      expect(() => vendoredOf(root, [{ ...vendored.files[0], targets }])).toThrow(
+        /targets that are not a list of Rust targets/,
+      );
+    }
   });
 
   test("the notice of the QR encoder is the notice in the comment of qr.ts", () => {

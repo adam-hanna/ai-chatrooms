@@ -64,6 +64,9 @@ export const TESTS = [
   "readsTheCodeWhenTheRowStrideIsTheWidth",
   "aFrameWithNoCodeGivesNothingAndTheNextFrameIsRead",
   "theRowStrideMattersForTheFramesOfTheTest",
+  "readsAnInvertedCodeOnEachFourthFrame",
+  "theCopyOfAFrameIsClearedAfterItsDecodeAndReleasedAtTheEnd",
+  "onlyAPrintableAsciiTextGoesToTheApp",
 ];
 
 /** A classpath with fewer libraries is not a real output of Gradle. */
