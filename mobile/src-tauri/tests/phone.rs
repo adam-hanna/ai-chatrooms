@@ -2122,6 +2122,109 @@ async fn the_time_away_counts_from_the_question() {
     assert!(rig.phone.is_locked(), "the return locks");
 }
 
+/// Issue 5.1: the lock rule also applies when the wall clock of the phone
+/// changes during the time away.
+#[tokio::test]
+async fn the_time_away_also_counts_when_the_wall_clock_changes() {
+    // Ten minutes away, and the wall clock goes back by nine.
+    let (rig, clock) = camera_rig().await;
+    rig.phone.suspended().await;
+    clock.advance(Duration::from_secs(10 * 60));
+    clock.shift_wall(-9 * 60_000);
+    rig.phone.resumed().await;
+    assert!(rig.phone.is_locked(), "ten minutes on the monotonic clock");
+
+    // The phone sleeps: only the wall clock goes on.
+    let (rig, clock) = camera_rig().await;
+    rig.phone.suspended().await;
+    clock.shift_wall(6 * 60_000);
+    rig.phone.resumed().await;
+    assert!(rig.phone.is_locked(), "six minutes on the wall clock");
+
+    // One minute away with a small step of the network time: no lock.
+    let (rig, clock) = camera_rig().await;
+    rig.phone.suspended().await;
+    clock.advance(Duration::from_secs(60));
+    clock.shift_wall(-5_000);
+    rig.phone.resumed().await;
+    assert!(!rig.phone.is_locked());
+}
+
+/// Design 19.4 (issue 5.1): the phone never logs a message body, the
+/// arguments of a call, a secret or a QR text, at any level.
+#[tokio::test]
+async fn no_log_line_of_the_phone_holds_content_arguments_or_the_pairing_text() {
+    use tracing_subscriber::layer::SubscriberExt;
+    // With one dispatcher only, `tracing-core` caches the interest of a call
+    // site from the thread that reaches it first: often a thread of another
+    // test with no subscriber, so the call site would never log. A second
+    // dispatcher for the life of the process makes it ask each dispatcher
+    // (the same rule as `logging::capture` of the desktop crate).
+    static KEEPER: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    KEEPER.get_or_init(|| tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()));
+    let buffer = LogBuffer::default();
+    let _logs =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(buffer.layer()));
+    tracing::callsite::rebuild_interest_cache();
+    let rig = rig(Plan {
+        paired: false,
+        answers: vec![Proof::Given],
+        ..Plan::default()
+    })
+    .await;
+    let text = rig.computer.pairing_text();
+    let secret = hex::encode(
+        &aichatrooms_remote::pairing::PairingText::parse(&text)
+            .unwrap()
+            .secret,
+    );
+    rig.phone.pair_begin(&text).await.unwrap();
+    rig.phone.pair_finish().await.unwrap();
+    rig.connected().await;
+    rig.phone
+        .remote_call("read_messages", json!({ "roomId": "r1" }))
+        .await
+        .unwrap();
+    rig.phone
+        .remote_call(
+            "post_message",
+            json!({
+                "roomId": "r1",
+                "draft": { "to": ["a"], "body": format!("typed {MARKER}"), "kind": null, "replyTo": null, "urgent": false },
+            }),
+        )
+        .await
+        .unwrap();
+    rig.phone
+        .remote_call("delete_room", json!({ "roomId": format!("r-{MARKER}") }))
+        .await
+        .unwrap();
+    rig.computer.push(Push::Event {
+        seq: 1,
+        name: "message://appended".to_owned(),
+        payload: json!({ "body": MARKER }),
+    });
+    let ui = rig.ui.clone();
+    until("the event", || {
+        ui.names().contains(&"message://appended".to_owned())
+    })
+    .await;
+    settle().await;
+    let lines = buffer.lines();
+    assert!(
+        lines.iter().any(|line| line.contains("aichatrooms_phone")),
+        "the capture saw lines of the phone: {lines:?}"
+    );
+    for line in &lines {
+        assert!(!line.contains(MARKER), "a line holds content: {line}");
+        assert!(!line.contains(&secret), "a line holds the secret: {line}");
+        assert!(
+            !line.contains(&text),
+            "a line holds the pairing text: {line}"
+        );
+    }
+}
+
 /// What the test camera does in a step of the scan.
 #[derive(Clone, Copy)]
 enum Step {

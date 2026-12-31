@@ -678,6 +678,14 @@ impl Phone {
         unlocked
     }
 
+    /// Now, on both clocks, for the time away of the lock.
+    fn moment(&self) -> crate::lock::Moment {
+        crate::lock::Moment {
+            wall_ms: self.clock.now_ms(),
+            mono_ms: self.clock.monotonic_ms(),
+        }
+    }
+
     /// The app goes to the background: the first step, with no wait. While
     /// the app lock is on, the UI gets `phone://cover` before anything else,
     /// so that the screenshot of the app switcher shows the cover (design
@@ -686,7 +694,7 @@ impl Phone {
         let lock_on = self.settings.load().settings.lock;
         let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
         self.away_count.fetch_add(1, Ordering::SeqCst);
-        self.lock.suspended(self.clock.now_ms());
+        self.lock.suspended(self.moment());
         if lock_on {
             self.ui
                 .emit(ui::PHONE_COVER, &serde_json::json!({ "cover": true }));
@@ -746,7 +754,7 @@ impl Phone {
             if self.away_count.load(Ordering::SeqCst) != mark {
                 return None;
             }
-            let locked = self.lock.resumed(self.clock.now_ms(), lock_on);
+            let locked = self.lock.resumed(self.moment(), lock_on);
             if locked {
                 self.ui.emit(ui::PHONE_LOCKED, &Value::Null);
             }
