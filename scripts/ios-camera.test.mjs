@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
+import { INPUTS_LINE, inputsHash } from "./third-party-notices.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const script = join(root, "mobile", "scripts", "check-ipa.sh");
@@ -87,6 +88,8 @@ function appPlist(camera) {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <key>CFBundleExecutable</key>
+  <string>AI Chatrooms</string>
   <key>CFBundleIdentifier</key>
   <string>dev.aichatrooms.phone</string>
   <key>CFBundleShortVersionString</key>
@@ -98,13 +101,32 @@ ${entry}</dict>
 `;
 }
 
+// The licence notices of the app (#611): check-ipa.sh also checks them, so
+// the test app holds a notices file and a program with its whole text.
+const NOTICES = [
+  "Third-party notices of AI Chatrooms phone app 0.2.0 (Rust target aarch64-apple-ios)",
+  "",
+  `${INPUTS_LINE}${inputsHash()}`,
+  "",
+  "Rust crates in the program: 1",
+  "The Rust standard library in the program: 1",
+  "npm packages in the user interface: 1",
+  "",
+  "tokio 1.0.0",
+  "  Licence: MIT",
+  "",
+].join("\n");
+
 /** Makes an .ipa with the Info.plist `plist` and runs check-ipa.sh on it. */
-function checkIpa(plist) {
+function checkIpa(plist, notices = NOTICES) {
   const folder = mkdtempSync(join(tmpdir(), "check-ipa-"));
   try {
     const app = join(folder, "stage", "Payload", "AI Chatrooms.app");
     mkdirSync(app, { recursive: true });
     writeFileSync(join(app, "Info.plist"), plist);
+    mkdirSync(join(app, "assets"));
+    if (notices !== null) writeFileSync(join(app, "assets", "THIRD-PARTY-NOTICES.txt"), notices);
+    writeFileSync(join(app, "AI Chatrooms"), `\0${NOTICES}\0`);
     const build = join(folder, "build");
     mkdirSync(build);
     const zip = spawnSync("zip", ["-qr", join(build, "app.ipa"), "Payload"], {
@@ -125,6 +147,15 @@ describe.runIf(process.platform === "darwin")("check-ipa.sh on an .ipa", () => {
     const result = checkIpa(appPlist(cameraText));
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).toContain("with the camera text");
+    expect(result.stdout).toContain(
+      "check-ipa: the licence notices are at Payload/AI Chatrooms.app/assets/THIRD-PARTY-NOTICES.txt and in the program",
+    );
+  });
+
+  test("fails with the camera text but no notices file (#611)", () => {
+    const result = checkIpa(appPlist(cameraText), null);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("does not hold exactly one THIRD-PARTY-NOTICES.txt");
   });
 
   test.each([
