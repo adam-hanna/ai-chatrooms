@@ -44,10 +44,7 @@ on:
   # file of src/ counts. PR #612 had a temporary trigger here (each PR that
   # changed this file or mobile/scripts/), only for the proof runs of the PR.
   pull_request:
-    # TEMPORARY: develop, for the proof runs of fix round 1 of PR #612. On a
-    # PR into develop only the jobs ios and android_release run. The last
-    # commit removes it.
-    branches: [main, develop]
+    branches: [main]
     paths:
       - .github/workflows/mobile.yml
       - mobile/**
@@ -80,7 +77,6 @@ env:
 jobs:
   android:
     name: Android emulator (debug build, mock computer)
-    if: github.base_ref != 'develop' # TEMPORARY, PR #612
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -320,7 +316,6 @@ jobs:
 
   ios_release:
     name: iPhone release build (unsigned .ipa)
-    if: github.base_ref != 'develop' # TEMPORARY, PR #612
     runs-on: macos-15
     timeout-minutes: 60
     permissions:
