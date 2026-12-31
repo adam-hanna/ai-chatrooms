@@ -13,6 +13,7 @@ import {
   type FakePhone,
   fakePhoneApi,
   NOTICE_LIMIT_TEXT,
+  NOTICES_TEXT,
   OWN_SHORT_KEY,
   openView,
   pending,
@@ -261,6 +262,30 @@ describe("This phone", () => {
     const about = part("About");
     await click("Show the log", about);
     expect(about.getByText(/line one\s+line two/)).toBeTruthy();
+  });
+
+  test("the third-party notices: the whole text of the phone Rust in a dialog (#611)", async () => {
+    const { phone } = renderGroup();
+    const about = part("About");
+    await click("Third-party notices", about);
+    expect(phone.api.thirdPartyNotices).toHaveBeenCalledOnce();
+    const dialog = within(screen.getByRole("dialog", { name: "Third-party notices" }));
+    expect(dialog.getByLabelText("Notices").textContent).toBe(NOTICES_TEXT);
+    await click("Close", dialog);
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  test("the third-party notices: a build with no file shows the error of the phone Rust", async () => {
+    const phone = fakePhoneApi();
+    phone.api.thirdPartyNotices.mockRejectedValueOnce({
+      kind: "not_found",
+      message: "this build has no file with the third-party notices; each release package has one",
+    });
+    renderGroup(openView(), phone);
+    await click("Third-party notices", part("About"));
+    const alert = within(screen.getByRole("dialog")).getByRole("alert");
+    expect(alert.textContent).toMatch(/^The notices could not be read: /);
+    expect(alert.textContent).toContain("each release package has one");
   });
 
   test("Start again on this phone is in the group", async () => {
