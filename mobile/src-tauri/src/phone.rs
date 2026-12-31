@@ -61,6 +61,7 @@ use crate::lock::{self, Lock};
 use crate::notices::{self, Notice, Notifier};
 use crate::plog::LogBuffer;
 use crate::proof::{self, Reads};
+use crate::scan::{Limits, ScanHost, ScanState, Scanner};
 use crate::settings::{Patch, PhoneSettings, SettingsFile};
 use crate::ui::{self, Ui};
 
@@ -142,8 +143,8 @@ pub const PAIRING_STOPPED: &str = "pairing_stopped";
 pub const PAIRING_STOPPED_TEXT: &str = "You stopped the pairing, so this phone did not save the computer. If the computer lists this phone, remove it there.";
 
 /// This build can read a pairing QR code with the camera (`phone_scan`).
-/// Only Android: the iOS camera needs `unsafe` code to load (design 24).
-pub const CAN_SCAN: bool = cfg!(target_os = "android");
+/// Android and iOS (`src/camera.rs`); a computer has no camera plugin.
+pub const CAN_SCAN: bool = cfg!(any(target_os = "android", target_os = "ios"));
 
 /// The folder in the data folder where a pairing in flight writes its
 /// computer, before the phone moves it into the list ([`Phone::pair_finish`]).
@@ -232,7 +233,7 @@ pub struct PhoneView {
     pub device_lock: DeviceLock,
     pub mock_computer: bool,
     /// This build can read a pairing QR code with the camera
-    /// (`phone_scan`): only Android in this version. The UI shows the
+    /// (`phone_scan`): Android and iOS. The UI shows the
     /// button of the camera only when it is `true` (phone issue 4.1).
     pub can_scan: bool,
     /// The short key of this phone (`pairing::short_key` of its device
@@ -567,6 +568,46 @@ impl Phone {
         proof
     }
 
+    /// Reads a pairing QR code with the camera `scanner` of `state` (#613;
+    /// design 8.1). The camera starts only when the app is unlocked and in
+    /// front after the permission step, and a code that comes while the app
+    /// is locked does not go to the webview.
+    ///
+    /// # Errors
+    ///
+    /// Locked, or the error of the scan.
+    pub async fn scan_code(
+        self: &Arc<Self>,
+        state: &ScanState,
+        scanner: &dyn Scanner,
+        limits: Limits,
+    ) -> Result<String, PhoneError> {
+        let since = self.ticket()?;
+        let host = ScanAt {
+            phone: self,
+            mark: self.coming_back(),
+        };
+        let result = state.scan(scanner, limits, &host).await;
+        self.release(since, result, PhoneError::locked())
+    }
+
+    /// A sheet of the OS that the app opened got its answer: the camera
+    /// question of a scan (#613), with the mark `mark` taken before the
+    /// question. Call it only when the OS showed the question: the user can
+    /// answer a question only while the app is in front (iOS: a tap;
+    /// Android: the answer comes at the return to the app). iOS may send no
+    /// return event after a system sheet. So when exactly one "going away"
+    /// came since `mark` and no return took it, the answer applies the
+    /// return rule of the lock ([`Phone::resumed_from`]): a time away of
+    /// [`crate::lock::LOCK_AFTER`] or more locks, then the cover goes. The
+    /// answer proves nothing about who holds the phone, so it never ends a
+    /// time away with no check, as the proof of the app's own prompt does.
+    /// `true` when the rule ran: then tell the computer
+    /// ([`Phone::tell_interest`]).
+    pub fn sheet_answered(&self, mark: u64) -> bool {
+        self.returned_at(mark + 1).is_some()
+    }
+
     /// The prompt with the proof ended, and the "going away" `mark` was the
     /// prompt itself: the app is in front again. `true` when this ended a
     /// time away.
@@ -682,6 +723,20 @@ impl Phone {
     /// `mark`, this call changes nothing: a late "cover off" never comes
     /// after a newer "cover on", and the time away stays for the next one.
     pub async fn resumed_from(&self, mark: u64) {
+        if self.returned_at(mark).is_none() {
+            return;
+        }
+        self.say_interest().await;
+        if let Some(link) = self.link().await {
+            link.poke();
+        }
+    }
+
+    /// The return rule of the lock, for a return at the mark `mark`: lock
+    /// after [`crate::lock::LOCK_AFTER`] away, then the cover goes. `None`
+    /// when the app went away again after `mark` (nothing changes), else
+    /// `Some(true)` when this locked the app.
+    fn returned_at(&self, mark: u64) -> Option<bool> {
         let lock_on = self.settings.load().settings.lock;
         // No status decides: it can be stale. With the lock on, the time away
         // locks, and the prompt of the unlock asks the OS fresh (a phone with
@@ -689,7 +744,7 @@ impl Phone {
         let locked = {
             let _held = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
             if self.away_count.load(Ordering::SeqCst) != mark {
-                return;
+                return None;
             }
             let locked = self.lock.resumed(self.clock.now_ms(), lock_on);
             if locked {
@@ -707,10 +762,7 @@ impl Phone {
         // Again at each return: Android can make the window of the activity
         // again, with no flag.
         self.ui.hide_snapshots(lock_on);
-        self.say_interest().await;
-        if let Some(link) = self.link().await {
-            link.poke();
-        }
+        Some(locked)
     }
 
     /// Turns the app lock on, or off with the proof.
@@ -1228,33 +1280,33 @@ impl Phone {
     /// Locked, no pairing, or the pairing failed.
     pub async fn pair_finish(self: &Arc<Self>) -> Result<ComputerView, PhoneError> {
         let since = self.ticket()?;
-        let challenged = self
-            .inner
-            .lock()
-            .await
-            .pairing
-            .take()
-            .ok_or_else(|| PhoneError::invalid("No pairing is open."))?;
-        // The client writes the computer into a list of its own folder, not
-        // into the list of the phone: the phone moves it under `gate` only
-        // when no "Start again" ran (V3-P2-1).
-        let number = self.pairings.fetch_add(1, Ordering::SeqCst);
-        let staging_dir = self.data_dir.join(PAIRING_DIR).join(number.to_string());
-        remove_dir(&staging_dir)?;
-        std::fs::create_dir_all(&staging_dir).map_err(|error| {
-            PhoneError::io(format!("The pairing folder was not made: {}", error.kind()))
-        })?;
-        let staging = PairedList::in_dir(&staging_dir);
-        let clock = self.clock.clone();
-        let (ended_tx, ended) = tokio::sync::watch::channel(false);
         let stopped = Arc::new(AtomicBool::new(false));
-        let task = tokio::spawn(async move {
-            let result = challenged.finish(&staging, &*clock).await;
-            let _ = ended_tx.send(true);
-            result
-        });
-        {
+        // One hold of the state from the take of `pairing` until `finishing`
+        // is stored, so that a "Back" always finds one of them (review of
+        // PR #609, round 5, P3).
+        let (task, staging_dir) = {
             let mut inner = self.inner.lock().await;
+            let challenged = inner
+                .pairing
+                .take()
+                .ok_or_else(|| PhoneError::invalid("No pairing is open."))?;
+            // The client writes the computer into a list of its own folder,
+            // not into the list of the phone: the phone moves it under `gate`
+            // only when no "Start again" ran (V3-P2-1).
+            let number = self.pairings.fetch_add(1, Ordering::SeqCst);
+            let staging_dir = self.data_dir.join(PAIRING_DIR).join(number.to_string());
+            remove_dir(&staging_dir)?;
+            std::fs::create_dir_all(&staging_dir).map_err(|error| {
+                PhoneError::io(format!("The pairing folder was not made: {}", error.kind()))
+            })?;
+            let staging = PairedList::in_dir(&staging_dir);
+            let clock = self.clock.clone();
+            let (ended_tx, ended) = tokio::sync::watch::channel(false);
+            let task = tokio::spawn(async move {
+                let result = challenged.finish(&staging, &*clock).await;
+                let _ = ended_tx.send(true);
+                result
+            });
             if !self.same_epoch(since) {
                 task.abort();
                 return Err(started_again());
@@ -1264,7 +1316,8 @@ impl Phone {
                 stopped: stopped.clone(),
                 ended,
             });
-        }
+            (task, staging_dir)
+        };
         let id = task.id();
         let joined = task.await;
         {
@@ -1554,6 +1607,36 @@ impl Phone {
             }
         }
         self.emit_content(ui::PHONE_COMPUTERS, &Value::Null);
+    }
+}
+
+/// The app around the permission step of a scan that started at the mark
+/// `mark` ([`Phone::scan_code`]).
+struct ScanAt<'a> {
+    phone: &'a Arc<Phone>,
+    mark: u64,
+}
+
+impl ScanHost for ScanAt<'_> {
+    /// Only when the OS showed the camera question (`asked`) does the
+    /// answer apply the return rule of the lock ([`Phone::sheet_answered`]).
+    /// With no question, a "going away" since `mark` is a real one: the
+    /// answer changes nothing.
+    fn answered(&self, asked: bool) {
+        if asked && self.phone.sheet_answered(self.mark) {
+            let phone = self.phone.clone();
+            tokio::spawn(async move { phone.tell_interest().await });
+        }
+    }
+
+    /// The app is unlocked and in front.
+    fn may_start(&self) -> bool {
+        let _held = self
+            .phone
+            .gate
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        !self.phone.lock.is_locked() && self.phone.lock.is_front()
     }
 }
 
