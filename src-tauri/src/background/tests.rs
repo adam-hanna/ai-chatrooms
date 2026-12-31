@@ -1,12 +1,11 @@
 //! The tests of `background/` with a fake of each call of the OS: no test
-//! makes a tray icon, a login entry, a sleep lock or a panel of the machine
+//! makes a tray icon, a sleep lock or a panel of the machine
 //! (phone issue 2.3, acceptance).
 
 use std::sync::atomic::AtomicUsize;
 
 use aichatrooms_remote::view::Reason;
 
-use super::autostart::tests::FakeLoginItem;
 use super::awake::tests::Recorder;
 use super::*;
 
@@ -105,10 +104,6 @@ impl Panels for FakePanels {
 
 struct FakeApp {
     remote: Mutex<RemoteSeen>,
-    off_marked: Mutex<Option<bool>>,
-    mark_reads: AtomicUsize,
-    /// Each moment of the loop reads the remote state one time first.
-    remote_reads: AtomicUsize,
     rooms: Mutex<Result<usize, String>>,
     /// The read of the agents never ends.
     rooms_hang: bool,
@@ -123,9 +118,6 @@ impl FakeApp {
     fn new(remote: RemoteSeen) -> Self {
         Self {
             remote: Mutex::new(remote),
-            off_marked: Mutex::new(Some(false)),
-            mark_reads: AtomicUsize::new(0),
-            remote_reads: AtomicUsize::new(0),
             rooms: Mutex::new(Ok(0)),
             rooms_hang: false,
             holds_exit: false,
@@ -138,14 +130,6 @@ impl FakeApp {
     fn calls(&self) -> Vec<&'static str> {
         self.calls.lock().unwrap().clone()
     }
-
-    fn mark_reads(&self) -> usize {
-        self.mark_reads.load(Ordering::SeqCst)
-    }
-
-    fn remote_reads(&self) -> usize {
-        self.remote_reads.load(Ordering::SeqCst)
-    }
 }
 
 #[async_trait]
@@ -155,17 +139,11 @@ impl AppParts for FakeApp {
     }
 
     fn remote(&self) -> RemoteSeen {
-        self.remote_reads.fetch_add(1, Ordering::SeqCst);
         self.remote.lock().unwrap().clone()
     }
 
     fn update_hold(&self) -> bool {
         false
-    }
-
-    fn off_marked(&self) -> Option<bool> {
-        self.mark_reads.fetch_add(1, Ordering::SeqCst);
-        *self.off_marked.lock().unwrap()
     }
 
     fn holds_exit(&self) -> bool {
@@ -205,7 +183,6 @@ struct Rig {
     background: Arc<Background>,
     window: Arc<FakeWindow>,
     tray: Arc<FakeTray>,
-    login: FakeLoginItem,
     awake: Recorder,
     panels: Arc<FakePanels>,
     app: Arc<FakeApp>,
@@ -248,7 +225,6 @@ fn rig(options: RigOptions) -> Rig {
         panic_at: options.tray_panics_at,
         ..FakeTray::default()
     });
-    let login = FakeLoginItem::default();
     let awake = Recorder::default();
     let panels = Arc::new(FakePanels {
         answer: options.answer,
@@ -264,7 +240,6 @@ fn rig(options: RigOptions) -> Rig {
         os: options.os,
         window: Arc::clone(&window) as Arc<dyn WindowOs>,
         tray: Arc::clone(&tray) as Arc<dyn TrayOs>,
-        login: Arc::new(login.clone()),
         awake: Awake::new(Box::new(awake.clone())),
         panels: Arc::clone(&panels) as Arc<dyn Panels>,
         app: Arc::clone(&app) as Arc<dyn AppParts>,
@@ -276,7 +251,6 @@ fn rig(options: RigOptions) -> Rig {
         background: Arc::new(Background::new(os, hidden)),
         window,
         tray,
-        login,
         awake,
         panels,
         app,
@@ -287,16 +261,14 @@ fn rig(options: RigOptions) -> Rig {
 fn view(state: RemoteState) -> RemoteSeen {
     RemoteSeen::View {
         state,
-        start_at_login: false,
         stay_awake: StayAwake::WhileAgentsWork,
         phones: 0,
     }
 }
 
-fn view_with(state: RemoteState, start_at_login: bool, stay_awake: StayAwake) -> RemoteSeen {
+fn view_with(state: RemoteState, stay_awake: StayAwake) -> RemoteSeen {
     RemoteSeen::View {
         state,
-        start_at_login,
         stay_awake,
         phones: 0,
     }
@@ -318,7 +290,6 @@ impl Rig {
             closes: self.background.engine().closes(),
             core,
             remote: self.app.remote(),
-            off_marked: self.app.off_marked().unwrap_or(false),
             window_shown: self.window.shown(),
             agents_work,
             update_hold: false,
@@ -333,10 +304,6 @@ impl Rig {
 
     fn step(&self) {
         self.step_at(Duration::from_secs(1), CorePhase::Ready, None);
-    }
-
-    fn login_calls(&self) -> Vec<&'static str> {
-        self.login.calls.lock().unwrap().clone()
     }
 
     fn tray_shows(&self) -> Vec<TrayView> {
@@ -583,25 +550,20 @@ async fn quit_during_an_install_keeps_remote_access() {
 }
 
 /// After a quit, the module acts no more: the stop of remote access does
-/// not show the window, change the login item, or keep the sleep lock.
+/// not show the window or keep the sleep lock.
 #[tokio::test]
-async fn a_quit_keeps_the_login_item_and_releases_the_lock() {
+async fn a_quit_releases_the_lock() {
     let rig = rig(RigOptions {
-        remote: view_with(RemoteState::On, true, StayAwake::WhileRemoteAccessIsOn),
+        remote: view_with(RemoteState::On, StayAwake::WhileRemoteAccessIsOn),
         ..RigOptions::default()
     });
     assert_eq!(rig.background.close_requested(), CloseAction::Hide);
     rig.step();
-    assert!(*rig.login.enabled.lock().unwrap());
     rig.awake.wait_for(1);
     rig.background.quit_now().await;
     // The stop closes the place of the service.
     rig.set_remote(RemoteSeen::Closed);
     rig.step();
-    assert!(
-        *rig.login.enabled.lock().unwrap(),
-        "remote access comes back at the next start as the user left it"
-    );
     assert_eq!(rig.window.calls(), ["hide"], "no window during the quit");
     assert_eq!(rig.awake.wait_for(2)[..2], ["take", "release"]);
 }
@@ -794,7 +756,6 @@ fn the_tray_shows_the_count_of_connected_phones_and_goes_with_remote_access() {
     rig.step();
     rig.set_remote(RemoteSeen::View {
         state: RemoteState::On,
-        start_at_login: false,
         stay_awake: StayAwake::Never,
         phones: 2,
     });
@@ -856,90 +817,9 @@ async fn turn_off_runs_in_a_task_and_the_tray_follows_the_core() {
 }
 
 // ---------------------------------------------------------------------------
-// Start at login
-
-/// The login item follows the live state: on with "start at login", off
-/// when remote access is off (also by the mark "off"), and no change while
-/// it starts or failed.
-#[test]
-fn the_login_item_follows_the_live_state() {
-    let rig = rig(RigOptions {
-        remote: view_with(RemoteState::Starting, true, StayAwake::Never),
-        ..RigOptions::default()
-    });
-    *rig.login.enabled.lock().unwrap() = true;
-    rig.step();
-    assert!(rig.login_calls().is_empty(), "starting: no change");
-    rig.set_remote(view_with(
-        RemoteState::Failed {
-            reason: Reason::KeyStoreLocked,
-        },
-        false,
-        StayAwake::Never,
-    ));
-    rig.step();
-    assert!(rig.login_calls().is_empty(), "failed: no change");
-    rig.set_remote(view_with(RemoteState::On, true, StayAwake::Never));
-    rig.step();
-    rig.step();
-    assert_eq!(
-        rig.login_calls(),
-        ["is_enabled", "enable"],
-        "one write that names this program, at the change only"
-    );
-    rig.set_remote(view_with(RemoteState::On, false, StayAwake::Never));
-    rig.step();
-    assert!(!*rig.login.enabled.lock().unwrap());
-    rig.set_remote(view_with(RemoteState::On, true, StayAwake::Never));
-    rig.step();
-    assert!(*rig.login.enabled.lock().unwrap());
-    // Off: the claim of the file does not keep the login item.
-    rig.set_remote(view_with(RemoteState::Off, true, StayAwake::Never));
-    rig.step();
-    assert!(!*rig.login.enabled.lock().unwrap());
-}
-
-/// A start with the mark "off" removes a login item that stayed.
-#[test]
-fn a_start_with_the_mark_off_removes_the_login_item() {
-    let rig = rig(RigOptions {
-        hidden: true,
-        ..RigOptions::default()
-    });
-    *rig.login.enabled.lock().unwrap() = true;
-    *rig.app.off_marked.lock().unwrap() = Some(true);
-    // The mark: the service starts off, whatever the file claims.
-    rig.set_remote(view_with(RemoteState::Off, false, StayAwake::Never));
-    rig.step();
-    assert!(!*rig.login.enabled.lock().unwrap());
-    assert_eq!(rig.window.calls(), ["show"]);
-}
-
-/// An `off` at the start with no mark can be a slow read of the settings
-/// (`remote::SETTINGS_LIMIT`): the login item stays. A later `off` after
-/// `on` is a choice of the user: the login item goes (review of PR #601,
-/// P2-1).
-#[test]
-fn an_off_at_the_start_with_no_mark_keeps_the_login_item() {
-    let rig = rig(RigOptions {
-        hidden: true,
-        ..RigOptions::default()
-    });
-    *rig.login.enabled.lock().unwrap() = true;
-    rig.set_remote(view_with(RemoteState::Off, false, StayAwake::Never));
-    rig.step();
-    rig.step();
-    assert!(rig.login_calls().is_empty(), "no read and no write");
-    assert!(*rig.login.enabled.lock().unwrap());
-    // The window shows: remote access is off.
-    assert_eq!(rig.window.calls(), ["show"]);
-    // The user turns it on, then off.
-    rig.set_remote(view_with(RemoteState::Starting, false, StayAwake::Never));
-    rig.step();
-    rig.set_remote(view_with(RemoteState::Off, false, StayAwake::Never));
-    rig.step();
-    assert!(!*rig.login.enabled.lock().unwrap());
-}
+// The facts of the engine. The engine has no login item: only a change of
+// the user in the service of remote access writes it (`remote::login`,
+// issue #624).
 
 fn engine_facts(remote: RemoteSeen) -> Facts {
     Facts {
@@ -947,32 +827,10 @@ fn engine_facts(remote: RemoteSeen) -> Facts {
         closes: 0,
         core: CorePhase::Ready,
         remote,
-        off_marked: false,
         window_shown: true,
         agents_work: None,
         update_hold: false,
     }
-}
-
-/// While the updater holds new work, the login item does not change: the
-/// stop of the update is not a choice of the user.
-#[test]
-fn the_login_item_does_not_change_during_an_update() {
-    let mut engine = Engine::default();
-    assert_eq!(
-        engine.step(&engine_facts(view(RemoteState::On))).login_item,
-        Some(false)
-    );
-    let facts = Facts {
-        update_hold: true,
-        ..engine_facts(view(RemoteState::Off))
-    };
-    assert_eq!(engine.step(&facts).login_item, None);
-    let facts = Facts {
-        update_hold: false,
-        ..facts
-    };
-    assert_eq!(engine.step(&facts).login_item, Some(false));
 }
 
 // ---------------------------------------------------------------------------
@@ -981,7 +839,7 @@ fn the_login_item_does_not_change_during_an_update() {
 #[test]
 fn the_sleep_lock_follows_remote_access_and_the_setting() {
     let rig = rig(RigOptions {
-        remote: view_with(RemoteState::On, false, StayAwake::WhileRemoteAccessIsOn),
+        remote: view_with(RemoteState::On, StayAwake::WhileRemoteAccessIsOn),
         ..RigOptions::default()
     });
     rig.step();
@@ -990,7 +848,6 @@ fn the_sleep_lock_follows_remote_access_and_the_setting() {
     // A phone turned it off.
     rig.set_remote(view_with(
         RemoteState::Off,
-        false,
         StayAwake::WhileRemoteAccessIsOn,
     ));
     rig.step();
@@ -998,7 +855,7 @@ fn the_sleep_lock_follows_remote_access_and_the_setting() {
     // A failed start, and "Never": no lock.
     rig.set_remote(failed(Reason::EndpointFailed));
     rig.step();
-    rig.set_remote(view_with(RemoteState::On, false, StayAwake::Never));
+    rig.set_remote(view_with(RemoteState::On, StayAwake::Never));
     rig.step();
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(rig.awake.names(), ["take", "release"]);
@@ -1009,7 +866,7 @@ fn the_sleep_lock_follows_remote_access_and_the_setting() {
 #[test]
 fn while_agents_work_the_lock_holds_two_minutes_after_the_last_turn() {
     let rig = rig(RigOptions {
-        remote: view_with(RemoteState::On, false, StayAwake::WhileAgentsWork),
+        remote: view_with(RemoteState::On, StayAwake::WhileAgentsWork),
         ..RigOptions::default()
     });
     rig.step_at(Duration::from_secs(1), CorePhase::Ready, Some(false));
@@ -1027,7 +884,7 @@ fn while_agents_work_the_lock_holds_two_minutes_after_the_last_turn() {
 #[test]
 fn the_end_of_the_app_releases_the_lock() {
     let rig = rig(RigOptions {
-        remote: view_with(RemoteState::On, true, StayAwake::WhileRemoteAccessIsOn),
+        remote: view_with(RemoteState::On, StayAwake::WhileRemoteAccessIsOn),
         ..RigOptions::default()
     });
     rig.background.close_requested();
@@ -1038,7 +895,6 @@ fn the_end_of_the_app_releases_the_lock() {
     rig.step();
     assert_eq!(rig.awake.wait_for(2)[..2], ["take", "release"]);
     assert_eq!(rig.window.calls(), ["hide"]);
-    assert!(*rig.login.enabled.lock().unwrap());
 }
 
 // ---------------------------------------------------------------------------
@@ -1094,11 +950,11 @@ fn a_close_during_a_moment_of_the_loop_keeps_the_way_back() {
 }
 
 /// A moment whose facts were read before a close changes nothing at all:
-/// not the window, not the tray, not the login item, not the lock.
+/// not the window, not the tray, not the lock.
 #[test]
 fn old_facts_change_nothing() {
     let mut engine = Engine::default();
-    let on = view_with(RemoteState::On, true, StayAwake::WhileRemoteAccessIsOn);
+    let on = view_with(RemoteState::On, StayAwake::WhileRemoteAccessIsOn);
     let first = engine.step(&engine_facts(on.clone()));
     engine.went_away(Away::Hide);
     let old = Facts {
@@ -1216,7 +1072,7 @@ fn a_window_that_the_updater_shows_after_an_install_stays() {
 #[tokio::test]
 async fn a_fault_of_the_loop_releases_the_lock_and_shows_the_window() {
     let rig = rig(RigOptions {
-        remote: view_with(RemoteState::On, false, StayAwake::WhileRemoteAccessIsOn),
+        remote: view_with(RemoteState::On, StayAwake::WhileRemoteAccessIsOn),
         tray_panics_at: Some(2),
         ..RigOptions::default()
     });
@@ -1229,7 +1085,6 @@ async fn a_fault_of_the_loop_releases_the_lock_and_shows_the_window() {
     // A new count of phones: the second show of the tray panics.
     rig.set_remote(RemoteSeen::View {
         state: RemoteState::On,
-        start_at_login: false,
         stay_awake: StayAwake::WhileRemoteAccessIsOn,
         phones: 1,
     });
@@ -1335,98 +1190,6 @@ fn a_close_counts_itself_after_the_window_went_away() {
         assert_eq!(*seen.lock().unwrap(), [before], "{os}");
         assert_eq!(rig.background.engine().closes(), before + 1, "{os}");
     }
-}
-
-/// Wakes the loop until it ran `count` more moments: each moment reads the
-/// remote state one time first, so the second read after a change proves
-/// that one whole moment saw the change. No fixed time: a slow runner only
-/// takes longer.
-async fn moments(rig: &Arc<Rig>, count: usize) {
-    let rig = Arc::clone(rig);
-    tokio::task::spawn_blocking(move || {
-        let target = rig.app.remote_reads() + count;
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while rig.app.remote_reads() < target {
-            assert!(Instant::now() < deadline, "the loop did not run");
-            rig.background.wake();
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    })
-    .await
-    .unwrap();
-}
-
-/// A read of the mark "off" that fails changes nothing for the login item
-/// (verify 2, P3-1). Only a mark that exists removes it at the start.
-#[tokio::test]
-async fn a_failed_read_of_the_mark_keeps_the_login_item() {
-    let rig = Arc::new(rig(RigOptions {
-        remote: view(RemoteState::Off),
-        ..RigOptions::default()
-    }));
-    *rig.login.enabled.lock().unwrap() = true;
-    *rig.app.off_marked.lock().unwrap() = None;
-    let task = tokio::spawn(Arc::clone(&rig.background).run());
-    moments(&rig, 3).await;
-    assert!(rig.app.mark_reads() >= 1);
-    assert!(*rig.login.enabled.lock().unwrap());
-    assert!(rig.login_calls().is_empty());
-    rig.background.end();
-    task.await.unwrap();
-}
-
-/// The loop reads the mark one time for each period of `off`, not at each
-/// moment (verify 2, P3-1). It waits for counts of moments, not for a time
-/// (verify 3, P3-B).
-#[tokio::test]
-async fn the_loop_reads_the_mark_once_for_each_period_of_off() {
-    let rig = Arc::new(rig(RigOptions {
-        remote: view(RemoteState::Off),
-        ..RigOptions::default()
-    }));
-    let task = tokio::spawn(Arc::clone(&rig.background).run());
-    moments(&rig, 5).await;
-    assert_eq!(rig.app.mark_reads(), 1, "one read while off");
-    // On, then off again: a new period, one more read.
-    rig.set_remote(view(RemoteState::On));
-    moments(&rig, 2).await;
-    rig.set_remote(view(RemoteState::Off));
-    moments(&rig, 5).await;
-    assert_eq!(rig.app.mark_reads(), 2);
-    rig.background.end();
-    task.await.unwrap();
-}
-
-/// The probe of verify 3 (P3-A): `failed`, then a "Turn off", whose state
-/// `off` comes before its mark. The loop reads "no mark" at the first
-/// moment of `off`, but the `failed` of this run already makes the `off` a
-/// choice of the user: the login item goes, with no wait for the mark.
-#[tokio::test]
-async fn a_turn_off_after_a_failed_start_removes_the_login_item() {
-    let rig = Arc::new(rig(RigOptions {
-        remote: view_with(
-            RemoteState::Failed {
-                reason: Reason::KeyStoreLocked,
-            },
-            true,
-            StayAwake::Never,
-        ),
-        ..RigOptions::default()
-    }));
-    *rig.login.enabled.lock().unwrap() = true;
-    let task = tokio::spawn(Arc::clone(&rig.background).run());
-    moments(&rig, 2).await;
-    assert!(rig.login_calls().is_empty(), "failed: no change");
-    // "Turn off": the state first, the mark a moment later.
-    rig.set_remote(view_with(RemoteState::Off, false, StayAwake::Never));
-    moments(&rig, 2).await;
-    assert_eq!(rig.app.mark_reads(), 1);
-    assert!(!*rig.login.enabled.lock().unwrap());
-    *rig.app.off_marked.lock().unwrap() = Some(true);
-    moments(&rig, 3).await;
-    assert_eq!(rig.login_calls(), ["is_enabled", "disable"], "one removal");
-    rig.background.end();
-    task.await.unwrap();
 }
 
 /// The tray's "Turn off" waits for its answer at most

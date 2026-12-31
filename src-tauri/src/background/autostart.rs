@@ -1,40 +1,29 @@
 //! Start at login (`docs/design-phone.md`, section 13.2).
 //!
 //! The login item of the OS starts the app with `--hidden`
-//! ([`super::close::HIDDEN_ARG`]). It follows the live state of remote
-//! access ([`login_item_wanted`]):
+//! ([`super::close::HIDDEN_ARG`]).
 //!
-//! - **On**: the login item is there exactly when the checked settings say
-//!   "start at login".
-//! - **Off, when the app knows it**: no login item. The app knows it after
-//!   remote access was `on` or `starting` in this run (a "Turn off" from the
-//!   page or from a phone), and when the mark "off" exists (section 9.2).
-//! - **Off at the start with no mark**: no change. The service also starts
-//!   `off` when the read of the settings takes longer than
-//!   `remote::SETTINGS_LIMIT`, and a start at login is the time when the
-//!   disk is slowest (review of PR #601, P2-1).
-//! - **Starting** and **failed**: no change. A failed read of the key store
-//!   is not a choice of the user, so the login item stays as it is; the
-//!   settings in the file are not checked then. The same holds while the
-//!   updater stops the app (`super`), and after the start of a quit: remote
-//!   access then comes back at the next start as the user left it.
+//! **The OS is the record (issue #624).** The page shows what the OS says,
+//! not what the app wrote: the service of remote access reads the login
+//! item when the page reads its state and after each change
+//! (`crate::remote::login`). On macOS and Linux the plugin reads only that
+//! the file of the entry exists (issue #631).
 //!
-//! **When the app writes.** `super::Background` calls [`sync`] only when the
-//! wish of this list changes in a run: at the first `on` of a start, and at
-//! a later change (`on` with another "start at login", a known `off`). It
-//! does not write at each moment of its loop. [`sync`] writes the entry
-//! again on each wish "there", so the entry names the program of this
-//! copy of the app; it removes the entry only when the OS has one. So the
-//! app adds back an entry that the user removed in the OS at the next such
-//! change: issue #599 makes the page show what the OS says, and stops that.
+//! **Only a change of the user writes.** The app writes the login item only
+//! for a change of the user: the switch "Start at login", and each "Turn
+//! off" and "Reset", from the computer or from a phone (the switch turns off
+//! with remote access). No start of the app, no "Turn on", no other
+//! setting, no update and no read writes it. So the app never adds again an item that the user removed. This
+//! module has no rule of its own: it reads and writes when the service asks.
 //!
 //! **Only through [`LoginItem`].** The real one is the plugin
 //! `tauri-plugin-autostart`, with its calls from Rust only: the webview
 //! gets no permission of it. On macOS it writes a launch agent in
 //! `~/Library/LaunchAgents`, on Linux a file in `~/.config/autostart` that
 //! names the AppImage file when the app runs as one, and on Windows a value
-//! in the `Run` key of the user. It starts no program. The tests give a
-//! fake, so no test writes a login entry of the machine.
+//! in the `Run` key of the user. It starts no program. Each call runs on
+//! the thread of [`LoginWorker`], with the time limit [`LIMIT`]. The tests
+//! give a fake, so no test writes a login entry of the machine.
 
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -42,8 +31,6 @@ use std::time::Duration;
 
 use tauri::{AppHandle, Runtime};
 use tauri_plugin_autostart::ManagerExt as _;
-
-use aichatrooms_remote::view::RemoteState;
 
 use super::close::HIDDEN_ARG;
 
@@ -63,20 +50,6 @@ pub fn plugin<R: Runtime>(product: &str) -> tauri::plugin::TauriPlugin<R> {
         .args([HIDDEN_ARG])
         .app_name(name)
         .build()
-}
-
-/// The login item that the state of remote access wants. `None`: no change.
-/// `known_off`: an `off` is a choice of the user (see the module).
-pub fn login_item_wanted(
-    state: &RemoteState,
-    start_at_login: bool,
-    known_off: bool,
-) -> Option<bool> {
-    match state {
-        RemoteState::On => Some(start_at_login),
-        RemoteState::Off if known_off => Some(false),
-        RemoteState::Off | RemoteState::Starting | RemoteState::Failed { .. } => None,
-    }
 }
 
 /// The login item of the OS for this app.
@@ -101,11 +74,12 @@ pub trait LoginItem: Send + Sync {
     fn disable(&self) -> Result<(), String>;
 }
 
-/// Makes the OS agree with `wanted`. For "there" it writes the entry each
-/// time, so that the entry names the program of this copy of the app (an
-/// app that moved, or another build); the OS only checks that an entry
-/// exists. For "not there" it removes an entry only when the OS has one.
-/// Returns `true` when the OS had another state.
+/// Makes the OS agree with `wanted`. Only a change of the user calls it
+/// (see the module). For "there" it writes the entry each time, so that the
+/// entry names the program of this copy of the app (an app that moved, or
+/// another build); the OS only checks that an entry exists. For "not
+/// there" it removes an entry only when the OS has one. Returns `true` when
+/// the OS had another state.
 ///
 /// # Errors
 ///
@@ -120,34 +94,66 @@ pub fn sync(item: &dyn LoginItem, wanted: bool) -> Result<bool, String> {
     Ok(was != wanted)
 }
 
-/// The longest wait of the loop for a write of the login item. A later
-/// answer is only logged, and the loop goes on (review of PR #601, P3-2).
-pub const WRITE_LIMIT: Duration = Duration::from_secs(2);
+/// The longest wait for one answer of the OS about the login item. A later
+/// answer is only logged (review of PR #601, P3-2).
+pub const LIMIT: Duration = Duration::from_secs(2);
 
-/// A wish for the thread of the login item, with the channel of its answer.
-type Wish = (bool, Sender<Result<bool, String>>);
+/// Why a call of the login item gave no value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoginFault {
+    /// No answer in [`LIMIT`], or the thread of the login item ended. A
+    /// write can still end later on the thread.
+    NoAnswer,
+    /// The OS answered with an error.
+    Os(String),
+}
 
-/// The thread of the login item: each [`sync`] runs on it, in the order of
-/// the wishes, so a slow answer of the OS never holds the loop longer than
-/// [`WRITE_LIMIT`].
+impl std::fmt::Display for LoginFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoAnswer => f.write_str("the OS did not answer in time"),
+            Self::Os(text) => f.write_str(text),
+        }
+    }
+}
+
+/// One job for the thread of the login item.
+enum Job {
+    /// What the OS says now.
+    Read(Sender<Result<bool, String>>),
+    /// [`sync`] with this wish.
+    Write(bool, Sender<Result<bool, String>>),
+}
+
+/// The thread of the login item: each read and each [`sync`] runs on it, in
+/// order, so a slow answer of the OS never holds a caller longer than
+/// [`LIMIT`], and a read never comes between the read and the write of one
+/// [`sync`].
 pub struct LoginWorker {
-    tx: Mutex<Option<Sender<Wish>>>,
+    tx: Mutex<Option<Sender<Job>>>,
     item: Arc<dyn LoginItem>,
 }
 
 impl LoginWorker {
     /// Starts the thread for `item`. When the thread does not start, each
-    /// wish runs on the caller.
+    /// job runs on the caller.
     pub fn new(item: Arc<dyn LoginItem>) -> Self {
-        let (tx, rx) = channel::<Wish>();
+        let (tx, rx) = channel::<Job>();
         let worker = Arc::clone(&item);
         let started = std::thread::Builder::new()
             .name("login-item".to_owned())
             .spawn(move || {
-                while let Ok((wanted, reply)) = rx.recv() {
-                    let result = sync(worker.as_ref(), wanted);
-                    if let Err(std::sync::mpsc::SendError(late)) = reply.send(result) {
-                        log_result(wanted, &late, true);
+                while let Ok(job) = rx.recv() {
+                    match job {
+                        Job::Read(reply) => {
+                            let _ = reply.send(worker.is_enabled());
+                        }
+                        Job::Write(wanted, reply) => {
+                            let result = sync(worker.as_ref(), wanted);
+                            if let Err(std::sync::mpsc::SendError(late)) = reply.send(result) {
+                                log_write(wanted, &late, true);
+                            }
+                        }
                     }
                 }
             });
@@ -164,37 +170,59 @@ impl LoginWorker {
         }
     }
 
-    /// Makes the OS agree with `wanted`, and waits at most [`WRITE_LIMIT`]
-    /// for the answer. Each answer goes to the log.
-    pub fn apply(&self, wanted: bool) {
+    /// What the OS says now, in at most [`LIMIT`].
+    ///
+    /// # Errors
+    ///
+    /// [`LoginFault`].
+    pub fn read(&self) -> Result<bool, LoginFault> {
+        self.run(Job::Read, || self.item.is_enabled())
+    }
+
+    /// Makes the OS agree with `wanted` ([`sync`]), in at most [`LIMIT`].
+    /// Each answer goes to the log, also a late one. Returns `true` when
+    /// the OS had another state.
+    ///
+    /// # Errors
+    ///
+    /// [`LoginFault`]: after [`LoginFault::NoAnswer`] the write can still
+    /// end on the thread.
+    pub fn write(&self, wanted: bool) -> Result<bool, LoginFault> {
+        let result = self.run(
+            |reply| Job::Write(wanted, reply),
+            || sync(self.item.as_ref(), wanted),
+        );
+        log_write(wanted, &result, false);
+        result
+    }
+
+    fn run(
+        &self,
+        job: impl FnOnce(Sender<Result<bool, String>>) -> Job,
+        here: impl FnOnce() -> Result<bool, String>,
+    ) -> Result<bool, LoginFault> {
         let sender = self
             .tx
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let Some(sender) = sender else {
-            log_result(wanted, &sync(self.item.as_ref(), wanted), false);
-            return;
+            return here().map_err(LoginFault::Os);
         };
         let (reply, answer) = channel();
-        if sender.send((wanted, reply)).is_err() {
-            log_result(wanted, &sync(self.item.as_ref(), wanted), false);
-            return;
+        if sender.send(job(reply)).is_err() {
+            return here().map_err(LoginFault::Os);
         }
-        match answer.recv_timeout(WRITE_LIMIT) {
-            Ok(result) => log_result(wanted, &result, false),
-            Err(RecvTimeoutError::Timeout) => tracing::warn!(
-                on = wanted,
-                "the OS did not answer the write of the login item in time; the app goes on"
-            ),
-            Err(RecvTimeoutError::Disconnected) => {
-                tracing::warn!(on = wanted, "the thread of the login item ended");
+        match answer.recv_timeout(LIMIT) {
+            Ok(result) => result.map_err(LoginFault::Os),
+            Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                Err(LoginFault::NoAnswer)
             }
         }
     }
 }
 
-fn log_result(on: bool, result: &Result<bool, String>, late: bool) {
+fn log_write<E: std::fmt::Display>(on: bool, result: &Result<bool, E>, late: bool) {
     match result {
         Ok(true) => tracing::info!(on, late, "the login item of the app changed"),
         Ok(false) => {}
@@ -232,8 +260,6 @@ impl<R: Runtime> LoginItem for PluginLoginItem<R> {
 pub(crate) mod tests {
     use std::time::Instant;
 
-    use aichatrooms_remote::view::Reason;
-
     use super::*;
 
     /// A login item in memory: no test writes a login entry of the machine.
@@ -242,6 +268,8 @@ pub(crate) mod tests {
         pub(crate) enabled: Arc<Mutex<bool>>,
         pub(crate) calls: Arc<Mutex<Vec<&'static str>>>,
         pub(crate) fail: bool,
+        /// The OS does not answer a read.
+        pub(crate) fail_read: bool,
         /// A slow OS: each write waits this long.
         pub(crate) delay: Option<Duration>,
     }
@@ -257,6 +285,9 @@ pub(crate) mod tests {
     impl LoginItem for FakeLoginItem {
         fn is_enabled(&self) -> Result<bool, String> {
             self.calls.lock().unwrap().push("is_enabled");
+            if self.fail_read {
+                return Err("no answer".to_owned());
+            }
             Ok(*self.enabled.lock().unwrap())
         }
 
@@ -279,36 +310,6 @@ pub(crate) mod tests {
             *self.enabled.lock().unwrap() = false;
             Ok(())
         }
-    }
-
-    #[test]
-    fn the_login_item_follows_the_live_state_of_remote_access() {
-        for known_off in [false, true] {
-            assert_eq!(
-                login_item_wanted(&RemoteState::On, true, known_off),
-                Some(true)
-            );
-            assert_eq!(
-                login_item_wanted(&RemoteState::On, false, known_off),
-                Some(false)
-            );
-            assert_eq!(
-                login_item_wanted(&RemoteState::Starting, true, known_off),
-                None
-            );
-            let failed = RemoteState::Failed {
-                reason: Reason::KeyStoreLocked,
-            };
-            assert_eq!(login_item_wanted(&failed, false, known_off), None);
-        }
-        // A known off, also with the mark "off": no login item, also when the
-        // claim of the file said "start at login".
-        assert_eq!(
-            login_item_wanted(&RemoteState::Off, true, true),
-            Some(false)
-        );
-        // An off that can be a slow read of the settings: no change.
-        assert_eq!(login_item_wanted(&RemoteState::Off, true, false), None);
     }
 
     #[test]
@@ -339,30 +340,60 @@ pub(crate) mod tests {
         assert_eq!(sync(&refusing, true), Err("refused".to_owned()));
     }
 
-    /// A slow write of the OS holds the caller at most [`WRITE_LIMIT`]; the
-    /// write still ends on the thread, and the next wish comes after it.
+    /// A slow write of the OS holds the caller at most [`LIMIT`]; the write
+    /// still ends on the thread, and a read waits for it, so a read never
+    /// comes between the read and the write of one [`sync`].
     #[test]
     fn a_slow_write_holds_the_caller_at_most_the_limit() {
         let item = FakeLoginItem {
-            delay: Some(WRITE_LIMIT * 2),
+            delay: Some(LIMIT * 2),
             ..FakeLoginItem::default()
         };
         let worker = LoginWorker::new(Arc::new(item.clone()));
         let start = Instant::now();
-        worker.apply(true);
+        assert_eq!(worker.write(true), Err(LoginFault::NoAnswer));
         let waited = start.elapsed();
-        assert!(waited >= WRITE_LIMIT, "{waited:?}");
-        assert!(waited < WRITE_LIMIT * 2, "{waited:?}");
+        assert!(waited >= LIMIT, "{waited:?}");
+        assert!(waited < LIMIT * 2, "{waited:?}");
         assert!(!*item.enabled.lock().unwrap(), "the write still runs");
-        let deadline = Instant::now() + WRITE_LIMIT * 4;
-        while !*item.enabled.lock().unwrap() {
+        // The read comes after the write on the thread.
+        let deadline = Instant::now() + LIMIT * 4;
+        loop {
+            if worker.read() == Ok(true) {
+                break;
+            }
             assert!(Instant::now() < deadline, "the write never ended");
             std::thread::sleep(Duration::from_millis(10));
         }
         // A fast answer comes back at once.
         let fast = FakeLoginItem::default();
         let worker = LoginWorker::new(Arc::new(fast.clone()));
-        worker.apply(true);
-        assert!(*fast.enabled.lock().unwrap());
+        assert_eq!(worker.write(true), Ok(true));
+        assert_eq!(worker.read(), Ok(true));
+        assert_eq!(worker.write(false), Ok(true));
+        assert_eq!(worker.read(), Ok(false));
+        assert_eq!(
+            *fast.calls.lock().unwrap(),
+            [
+                "is_enabled",
+                "enable",
+                "is_enabled",
+                "is_enabled",
+                "disable",
+                "is_enabled"
+            ]
+        );
+    }
+
+    /// An OS that does not answer a read: the worker gives its text.
+    #[test]
+    fn a_read_that_fails_gives_the_text_of_the_os() {
+        let item = FakeLoginItem {
+            fail_read: true,
+            ..FakeLoginItem::default()
+        };
+        let worker = LoginWorker::new(Arc::new(item.clone()));
+        assert_eq!(worker.read(), Err(LoginFault::Os("no answer".to_owned())));
+        assert_eq!(*item.calls.lock().unwrap(), ["is_enabled"]);
     }
 }

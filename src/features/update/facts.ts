@@ -3,9 +3,10 @@
 //
 // - `system`, `UpdateOffer.path` and `Broken.previousApp`: fields of the
 //   core (U5, section 4.1).
-// - `remote`: the state of remote access from `get_remote_access`, read at
-//   the start, at each `remote://changed` and at each `core://resync` (phone
-//   issue 2.2; `useRemoteState`): `on`, `off` or `unknown`. The core enforces
+// - `remote`: the state of remote access (phone issue 2.2; `useRemoteState`):
+//   `on`, `off` or `unknown`. `get_remote_access` gives it at the start and
+//   at each `core://resync`; each `remote://changed` gives it in its payload,
+//   with no read. The core enforces
 //   the rule of section 7.6 itself (issue #604): the update service reads
 //   the same handle of remote access, and refuses `confirm_update(when_idle)`
 //   while remote access is on or starting. The dialog follows the rule: it
@@ -81,9 +82,13 @@ export type RemoteSource = {
   listen(changed: (view?: RemoteAccessView) => void): Promise<() => void>;
 };
 
-/** The events after which the state of remote access is read again. */
+/**
+ * The events after which the state of remote access is read again: only
+ * `core://resync`. A `remote://changed` holds the view in its payload, so
+ * it needs no read (`remoteChangeOf`).
+ */
 export function readsRemoteAgain(name: string): boolean {
-  return name === EVENTS.remoteChanged || name === EVENTS.coreResync;
+  return name === EVENTS.coreResync;
 }
 
 /**
@@ -148,16 +153,20 @@ export function useRemoteState(enabled: boolean, source: RemoteSource = remoteSo
         },
       );
     };
+    // Listen first, then read (the rule at the top of `events.rs`): the
+    // first read starts when the listen call ends, so no change between
+    // the read and the listener is lost. A failed listen still reads.
     source.listen(changed).then(
       (stop) => {
         if (live) unlisten = stop;
         else stop();
+        if (live) read();
       },
       () => {
         // With no events, the first read still gives the state.
+        if (live) read();
       },
     );
-    read();
     return () => {
       live = false;
       unlisten?.();
