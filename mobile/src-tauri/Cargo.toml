@@ -13,11 +13,12 @@ publish = false
 # section 4.1): this crate has its own lock file and its own build folder
 # (`mobile/src-tauri/target`), so the desktop build and `pnpm check` do not
 # get slower. The table makes Cargo stop here and not look for a workspace
-# above this folder. Its one other member is the local insets plugin of
-# Android (docs/design-phone.md, section 14.1): it shares this lock file and
-# this build folder, and the scripts phone:* lint and format it.
+# above this folder. Its other members are the local plugins of Android: the
+# insets (docs/design-phone.md, section 14.1) and the camera scan (section
+# 8.1, #647). They share this lock file and this build folder, and the
+# scripts phone:* lint, test and format them.
 [workspace]
-members = ["../plugins/insets"]
+members = ["../plugins/insets", "../plugins/scan"]
 
 [lib]
 # Tauri loads a mobile app as a library: a `cdylib` on Android and a
@@ -80,10 +81,6 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 tauri-plugin-biometric = "~2.5.0"
 # The key store of the phone, behind one API (sections 9.3 and 9.4).
 keyring-core = "1.1.1"
-# The camera, for the pairing code (section 8.1). On iOS its Swift class
-# loads through the macro in `src/ios_binding.rs` (owner decision of
-# 30 December 2026, #613).
-tauri-plugin-barcode-scanner = "~2.5.3"
 
 # Android: an AES key in the Android Keystore wraps the device key, as in
 # `vibe-code` (section 9.4; not verified, section 24).
@@ -97,10 +94,19 @@ jni = "0.21.1"
 # keyboard (docs/design-phone.md, section 14.1). A local plugin with a Kotlin
 # listener and no command.
 tauri-plugin-aichatrooms-insets = { path = "../plugins/insets" }
+# The camera, for the pairing code (section 8.1): CameraX and the open-source
+# decoder ZXing core, with no Google Play services and no ML Kit (#647, owner
+# decision of 31 December 2026). A local plugin with no Rust command.
+tauri-plugin-aichatrooms-scan = { path = "../plugins/scan" }
 
 # iOS: the data protection Keychain, with "this device only" (section 20.1).
 [target.'cfg(target_os = "ios")'.dependencies]
 apple-native-keyring-store = { version = "1.0.3", features = ["protected"] }
+# The camera, for the pairing code (section 8.1). Its Swift class uses the
+# camera code of iOS (AVFoundation) and loads through the macro in
+# `src/ios_binding.rs` (owner decision of 30 December 2026, #613). Only iOS:
+# its Android library decodes with ML Kit (#647).
+tauri-plugin-barcode-scanner = "~2.5.3"
 
 [dev-dependencies]
 # The key store in memory and the clock of the tests of the shared crate.
@@ -144,7 +150,8 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
-# The Swift packages of Tauri and of the three plugins with iOS code. swift-rs
+# The Swift packages of Tauri and of the three plugins with iOS code (the
+# barcode plugin only on iOS). swift-rs
 # builds a Swift package with `swift build -c debug` only when Cargo gives the
 # build script of its crate DEBUG=true, and `package."*"` above gives
 # DEBUG=false. In the Swift release configuration the `Logger` of Tauri drops

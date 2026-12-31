@@ -992,6 +992,38 @@ describe("the phone app in the release", () => {
     expect(job("ios").join("\n")).toContain("run: pnpm phone:test");
   });
 
+  // #647: each Android release build fails when a library of Google Play
+  // services or ML Kit is on the classpath, and runs the decode test of the
+  // scan plugin, after the build and before the .apk goes anywhere.
+  test("each Android release build checks its libraries and tests the decoder of the scan", () => {
+    const UPLOAD = "Upload the list of the Android libraries";
+    const checks = (lines, next) => {
+      const steps = stepsOf(lines);
+      const names = steps.map(nameOf);
+      const build = names.findIndex((name) => name.startsWith("Build the release .apk"));
+      const at = (prefix) => names.findIndex((name) => name.startsWith(prefix));
+      const libraries = at("Check the Android libraries");
+      const decoder = at("Test the decoder of the camera scan");
+      expect(build).toBeGreaterThan(-1);
+      expect(libraries).toBeGreaterThan(build);
+      // Between the build and the check, only the upload of the list of the
+      // Android libraries (#611), which runs also after a failure.
+      expect(names.slice(build + 1, libraries).filter((name) => name !== UPLOAD)).toEqual([]);
+      expect(decoder).toBe(libraries + 1);
+      expect(at(next)).toBeGreaterThan(decoder);
+      for (const step of [steps[libraries], steps[decoder]]) {
+        expect(step).not.toMatch(/continue-on-error|if:/);
+      }
+      return [runScripts(steps[libraries])[0], runScripts(steps[decoder])[0]];
+    };
+    const release = checks(job("android"), "Make the release file");
+    expect(release).toEqual([
+      "node mobile/scripts/scan-checks.mjs libraries mobile/src-tauri/gen/android",
+      "node mobile/scripts/scan-checks.mjs decoder-test mobile/src-tauri/gen/android",
+    ]);
+    expect(checks(mobileJobs.get("android_release"), "Check the .apk")).toEqual(release);
+  });
+
   test("the targets come from rustup target add, not from rust-toolchain.toml", () => {
     const toolchain = readFileSync(join(root, "rust-toolchain.toml"), "utf8");
     expect(toolchain).not.toMatch(/targets|android|ios/);
