@@ -722,7 +722,9 @@ function otherTargetsText(allow, pkg, expression, target) {
 
 /**
  * The line of the phone file with the SHA-256 of its inputs (#611): the lock
- * files, package.json, the data of scripts/notices/ and this script. The
+ * files, package.json, the manifest of the phone crate, rust-toolchain.toml
+ * (the version of the Rust standard library), the data of scripts/notices/
+ * and the two scripts. The
  * package check (scripts/check-phone-notices.mjs) compares it with the
  * inputs of the tree, so an old file of the same target fails.
  */
@@ -730,7 +732,8 @@ export const INPUTS_LINE = "Inputs: sha256:";
 
 /** The inputs of the phone file, relative to `base`, with `/`, sorted. */
 export function phoneInputFiles(base = root) {
-  const files = ["mobile/src-tauri/Cargo.lock", "package.json", "pnpm-lock.yaml"];
+  const files = ["mobile/src-tauri/Cargo.lock", "mobile/src-tauri/Cargo.toml", "package.json"];
+  files.push("pnpm-lock.yaml", "rust-toolchain.toml");
   files.push("scripts/android-libraries.mjs", "scripts/third-party-notices.mjs");
   const walk = (folder) => {
     for (const name of readdirSync(join(base, folder), { withFileTypes: true })) {

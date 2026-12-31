@@ -73,3 +73,14 @@ if ! node "$check" "$work/$notices" "$work/$library" aarch64-linux-android; then
   exit 1
 fi
 echo "check-apk: the licence notices are at $notices and in $library"
+
+# The Android libraries (#611): the init script of the release build
+# (android-libraries.init.gradle) wrote the resolved classpath before the
+# build, and it is still the reviewed list. No list means that the check did
+# not run in this build.
+libraries=$(dirname "$0")/../src-tauri/target/android-libraries.txt
+if [ ! -s "$libraries" ] || [ "$libraries" -nt "$apk" ]; then
+  echo "check-apk: no list of the Android libraries from before the .apk at $libraries: the build did not run android-libraries.init.gradle" >&2
+  exit 1
+fi
+node "$(dirname "$0")/../../scripts/android-libraries.mjs" --check "$libraries"

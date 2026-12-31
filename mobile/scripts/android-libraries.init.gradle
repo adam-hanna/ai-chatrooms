@@ -29,9 +29,27 @@ gradle.projectsEvaluated { g ->
     def out = new File(repo, "mobile/src-tauri/target/android-libraries.txt").path
     def script = new File(repo, "scripts/android-libraries.mjs").path
     def root = configuration.incoming.resolutionResult.rootComponent
+    // A local .jar or .aar (files(...), fileTree(...)) is no component of the
+    // resolution result, so the list cannot name it. Each such dependency of
+    // a configuration that can feed the program (implementation, api,
+    // runtimeOnly, also of a variant) of each project fails the build.
+    def fileDependencies = []
+    g.rootProject.allprojects.each { project ->
+        project.configurations.each { declared ->
+            def name = declared.name
+            if (name ==~ /(?i)(test|androidTest|testFixtures).*/) return
+            if (!(name ==~ /(?i).*(implementation|api|runtimeOnly)/)) return
+            declared.dependencies.withType(org.gradle.api.artifacts.FileCollectionDependency).each { dependency ->
+                fileDependencies.add("${project.path} ${name}: ${dependency.files.files*.name.join(', ')}".toString())
+            }
+        }
+    }
     def task = app.tasks.register("aichatroomsAndroidLibraries") {
         outputs.upToDateWhen { false }
         doLast {
+            if (!fileDependencies.isEmpty()) {
+                throw new GradleException("android-libraries: a file dependency has no reviewed entry (give the library as a Maven dependency, or extend scripts/android-libraries.mjs):\n" + fileDependencies.join("\n"))
+            }
             def found = new TreeSet<String>()
             def seen = new HashSet<Object>()
             def queue = new ArrayDeque<Object>()

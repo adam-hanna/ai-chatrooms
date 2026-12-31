@@ -67,7 +67,7 @@ export function checkPhoneNotices(notices, program, target, inputs = inputsHash(
     return `the notices file has no line "${INPUTS_LINE}<SHA-256>": run pnpm notices -- --target ${target} again`;
   }
   if (made !== inputs) {
-    return `the notices file is made from other inputs (${made}), not from the inputs of this tree (${inputs}: the lock files, package.json, scripts/notices/): run pnpm notices -- --target ${target} again`;
+    return `the notices file is made from other inputs (${made}), not from the inputs of this tree (${inputs}: the lock files, the phone manifest, rust-toolchain.toml, package.json, scripts/notices/): run pnpm notices -- --target ${target} again`;
   }
   if (isAndroidTarget(target) && !/^Android libraries in the program: [1-9]\d*$/m.test(words)) {
     return "the notices file of an Android target lists no Android libraries";

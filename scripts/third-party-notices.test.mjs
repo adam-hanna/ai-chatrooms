@@ -472,10 +472,12 @@ describe("the text", () => {
 describe("the data of the repository", () => {
   const data = join(root, "scripts", "notices");
   const allow = JSON.parse(readFileSync(join(data, "allow.json"), "utf8"));
-  // The MPL-2.0 crates of the Android phone app (#611), allowed by name.
+  // The MPL-2.0 crates of the Android phone app (#611), allowed by name
+  // (owner decision of 2026-12-31). A fourth MPL-2.0 crate goes to the owner.
   const ANDROID_MPL = ["cssparser", "dtoa-short", "selectors"];
   // The libraries of Google under their own terms in the Android program
-  // (#611), allowed by name: they wait for the word of the owner.
+  // (#611), allowed by name until #647 removes them: the owner decided on
+  // 2026-12-31 that the Android scan gets an open-source decoder.
   const GOOGLE_TERMS = [
     ["com.google.android.gms:play-services-base", "LicenseRef-Android-SDK-License"],
     ["com.google.android.gms:play-services-basement", "LicenseRef-Android-SDK-License"],
@@ -599,7 +601,7 @@ describe("the data of the repository", () => {
         each.isDirectory() ? walk(`${folder}/${each.name}`) : [`${folder}/${each.name}`],
       );
     expect(walk("android").sort()).toEqual([...named].sort());
-    // Each licence is on the allow list, or waits for the owner by name.
+    // Each licence is on the allow list, or allowed by name.
     const texts = Object.fromEntries(
       readdirSync(join(data, "texts")).map((name) => [
         name.slice(0, -4),
@@ -618,6 +620,15 @@ describe("the data of the repository", () => {
           `Android library ${l.group}:${l.name} ${l.version} has the licence "${l.licence}", which is not on the allow list scripts/notices/allow.json`,
       ),
     );
+    // Code of another project that the POM does not name (review of the class
+    // packages of the .apk): androidx.webkit holds Chromium under BSD-3-Clause.
+    const webkit = reviewed.libraries.find((l) => l.group === "androidx.webkit");
+    expect(webkit.licence).toBe("Apache-2.0 AND BSD-3-Clause");
+    expect(webkit.files).toEqual(["android/chromium-LICENSE.txt"]);
+    expect(readFileSync(join(data, "android/chromium-LICENSE.txt"), "utf8")).toMatch(
+      /Copyright \d{4} The Chromium Authors[\s\S]*Neither the name of Google LLC/,
+    );
+    expect(reviewed.about.join(" ")).toContain("Also read the class packages of the .apk");
     // Only the libraries of Google under their own terms are not under an open-source licence.
     expect(
       [...new Set(reviewed.libraries.map((l) => l.licence))].filter((l) =>
@@ -654,13 +665,13 @@ describe("the data of the repository", () => {
       expect(allow.allowed).not.toContain(entry.expression);
     }
     // Each licence that is allowed for one package names the decision of the
-    // owner. The three Android crates of #611 wait for the word of the owner.
+    // owner. The libraries of Google of #611 are temporary until #647.
     for (const entry of allow.allowedFor) {
       expect(allow.allowed).not.toContain(entry.expression);
       const decision = ANDROID_MPL.includes(entry.name)
-        ? /^owner decision of \d{4}-\d{2}-\d{2}$|^waits for the owner \(asked on 2026-12-30\)$/
+        ? /^owner decision of 2026-12-31$/
         : GOOGLE_TERMS.some(([name]) => name === entry.name)
-          ? /^owner decision of \d{4}-\d{2}-\d{2}$|^waits for the owner \(asked on 2026-12-31\)$/
+          ? /^temporary until #647: owner decision of 2026-12-31, the Android scan gets an open-source decoder$/
           : /^owner decision of \d{4}-\d{2}-\d{2}$/;
       expect(entry.decision).toMatch(decision);
       expect(entry.reason.length).toBeGreaterThan(20);
@@ -1133,8 +1144,10 @@ describe("the parts of the run", () => {
     const files = phoneInputFiles();
     for (const file of [
       "mobile/src-tauri/Cargo.lock",
+      "mobile/src-tauri/Cargo.toml",
       "package.json",
       "pnpm-lock.yaml",
+      "rust-toolchain.toml",
       "scripts/third-party-notices.mjs",
       "scripts/android-libraries.mjs",
       "scripts/notices/allow.json",
@@ -1153,8 +1166,16 @@ describe("the parts of the run", () => {
         writeFileSync(join(copy, file), readFileSync(join(root, file)));
       }
       expect(inputsHash(copy)).toBe(inputsHash());
-      writeFileSync(join(copy, "mobile/src-tauri/Cargo.lock"), "changed");
-      expect(inputsHash(copy)).not.toBe(inputsHash());
+      // Each input counts, also the toolchain and the manifest (review round 2).
+      for (const file of [
+        "mobile/src-tauri/Cargo.lock",
+        "rust-toolchain.toml",
+        "mobile/src-tauri/Cargo.toml",
+      ]) {
+        writeFileSync(join(copy, file), "changed");
+        expect(inputsHash(copy), file).not.toBe(inputsHash());
+        writeFileSync(join(copy, file), readFileSync(join(root, file)));
+      }
     } finally {
       rmSync(copy, { recursive: true, force: true });
     }

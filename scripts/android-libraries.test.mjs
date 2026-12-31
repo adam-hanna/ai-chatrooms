@@ -97,5 +97,22 @@ describe("the Android libraries of the build and the reviewed list", () => {
     expect(text).toContain('app.tasks.named("preBuild").configure { dependsOn(task) }');
     expect(text).toContain('"scripts/android-libraries.mjs"');
     expect(text).toContain('"mobile/src-tauri/target/android-libraries.txt"');
+    // A local .jar or .aar is no component of the resolution result: each one
+    // of each project fails the build (review of PR #644, round 2).
+    expect(text).toContain("g.rootProject.allprojects.each");
+    expect(text).toContain("withType(org.gradle.api.artifacts.FileCollectionDependency)");
+    expect(text).toContain("(implementation|api|runtimeOnly)");
+    expect(text).toMatch(
+      /doLast \{\n\s+if \(!fileDependencies\.isEmpty\(\)\) \{\n\s+throw new GradleException/,
+    );
+  });
+
+  test("check-apk.sh needs the list of the libraries from before the .apk, and checks it", () => {
+    const text = readFileSync(join(root, "mobile", "scripts", "check-apk.sh"), "utf8");
+    expect(text).toContain('libraries=$(dirname "$0")/../src-tauri/target/android-libraries.txt');
+    expect(text).toContain('if [ ! -s "$libraries" ] || [ "$libraries" -nt "$apk" ]; then');
+    expect(text).toMatch(
+      /\nnode "\$\(dirname "\$0"\)\/\.\.\/\.\.\/scripts\/android-libraries\.mjs" --check "\$libraries"\n/,
+    );
   });
 });

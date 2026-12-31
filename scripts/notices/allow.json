@@ -1,7 +1,7 @@
 {
   "about": [
     "The licence expressions of the third-party packages that may ship in the app (scripts/third-party-notices.mjs, #605).",
-    "An expression is the text of the package data, with the old Cargo form A/B written as A OR B. The list holds each expression of the tree of 30 December 2026 and no other. Two expressions are for the Android libraries of the phone app (#611; scripts/notices/android-libraries.json): Apache-2.0 AND BSD-3-Clause (androidx.camera:camera-core, with libyuv) and Apache-2.0 AND BSD-2-Clause AND MIT (jackson-core, with FastDoubleParser). Unicode-DFS-2016 is the licence of a text in a subfolder (regex-syntax, src/unicode_tables/LICENSE-UNICODE): a licence of a subfolder text that the package data does not name must be in the list by itself.",
+    "An expression is the text of the package data, with the old Cargo form A/B written as A OR B. The list holds each expression of the tree of 30 December 2026 and no other. Two expressions are for the Android libraries of the phone app (#611; scripts/notices/android-libraries.json): Apache-2.0 AND BSD-3-Clause (androidx.camera:camera-core, with libyuv; androidx.webkit, with code of Chromium) and Apache-2.0 AND BSD-2-Clause AND MIT (jackson-core, with FastDoubleParser). Unicode-DFS-2016 is the licence of a text in a subfolder (regex-syntax, src/unicode_tables/LICENSE-UNICODE): a licence of a subfolder text that the package data does not name must be in the list by itself.",
     "Add an expression only with a review. Do not add a copyleft licence (GPL, AGPL, LGPL, MPL) without the word of the owner.",
     "waitForOwner: each expression that waits for a decision of the owner. The script accepts it, and prints each package with it on each run.",
     "allowedFor: a licence that the owner allowed for one package by name (kind and name, each version). Another package with the same licence is not allowed by it: it fails until a person reviews it and asks the owner. An entry with targets allows the licence only in the program of those Rust targets (#611): the package fails on each other target. An Android library has the kind maven and the name group:name (scripts/notices/android-libraries.json).",
@@ -53,7 +53,7 @@
       "name": "cssparser",
       "expression": "MPL-2.0",
       "targets": ["aarch64-linux-android"],
-      "decision": "waits for the owner (asked on 2026-12-30)",
+      "decision": "owner decision of 2026-12-31",
       "reason": "The program of the Android phone app only (#611; wry -> dom_query -> selectors and cssparser, cssparser -> dtoa-short); no desktop target and not iOS. The code is not changed. The MPL-2.0 asks that the source of its files is available and that the licence text goes with the binary: the notices give the Source line (its repository and its page of the exact version on crates.io) and the licence text (its LICENSE file)."
     },
     {
@@ -61,7 +61,7 @@
       "name": "dtoa-short",
       "expression": "MPL-2.0",
       "targets": ["aarch64-linux-android"],
-      "decision": "waits for the owner (asked on 2026-12-30)",
+      "decision": "owner decision of 2026-12-31",
       "reason": "The program of the Android phone app only (#611; wry -> dom_query -> selectors and cssparser, cssparser -> dtoa-short); no desktop target and not iOS. The code is not changed. The MPL-2.0 asks that the source of its files is available and that the licence text goes with the binary: the notices give the Source line (its repository and its page of the exact version on crates.io) and the licence text (its LICENSE file)."
     },
     {
@@ -69,7 +69,7 @@
       "name": "selectors",
       "expression": "MPL-2.0",
       "targets": ["aarch64-linux-android"],
-      "decision": "waits for the owner (asked on 2026-12-30)",
+      "decision": "owner decision of 2026-12-31",
       "reason": "The program of the Android phone app only (#611; wry -> dom_query -> selectors and cssparser, cssparser -> dtoa-short); no desktop target and not iOS. The code is not changed. The MPL-2.0 asks that the source of its files is available and that the licence text goes with the binary: the notices give the Source line (its repository and its page of the exact version on crates.io) and the licence text. The crate has no licence file: the notices give the standard text scripts/notices/texts/MPL-2.0.txt (the text of Mozilla, the same as the LICENSE.txt of option-ext 0.2.0)."
     },
     {
@@ -77,7 +77,7 @@
       "name": "com.google.android.gms:play-services-base",
       "expression": "LicenseRef-Android-SDK-License",
       "targets": ["aarch64-linux-android"],
-      "decision": "waits for the owner (asked on 2026-12-31)",
+      "decision": "temporary until #647: owner decision of 2026-12-31, the Android scan gets an open-source decoder",
       "reason": "A library of Google Play services in the program of the Android phone app only (#611; tauri-plugin-barcode-scanner -> play-services-mlkit-barcode-scanning -> this library). Its POM names the Android Software Development Kit License (https://developer.android.com/studio/terms.html), not an open-source licence. The notices name it, link the terms, and give the third_party_licenses.txt parts of its aar."
     },
     {
@@ -85,7 +85,7 @@
       "name": "com.google.android.gms:play-services-basement",
       "expression": "LicenseRef-Android-SDK-License",
       "targets": ["aarch64-linux-android"],
-      "decision": "waits for the owner (asked on 2026-12-31)",
+      "decision": "temporary until #647: owner decision of 2026-12-31, the Android scan gets an open-source decoder",
       "reason": "A library of Google Play services in the program of the Android phone app only (#611; tauri-plugin-barcode-scanner -> play-services-mlkit-barcode-scanning -> this library). Its POM names the Android Software Development Kit License (https://developer.android.com/studio/terms.html), not an open-source licence. The notices name it, link the terms, and give the third_party_licenses.txt parts of its aar."
     },
     {
@@ -93,7 +93,7 @@
       "name": "com.google.android.gms:play-services-tasks",
       "expression": "LicenseRef-Android-SDK-License",
       "targets": ["aarch64-linux-android"],
-      "decision": "waits for the owner (asked on 2026-12-31)",
+      "decision": "temporary until #647: owner decision of 2026-12-31, the Android scan gets an open-source decoder",
       "reason": "A library of Google Play services in the program of the Android phone app only (#611; tauri-plugin-barcode-scanner -> play-services-mlkit-barcode-scanning -> this library). Its POM names the Android Software Development Kit License (https://developer.android.com/studio/terms.html), not an open-source licence. The notices name it, link the terms, and give the third_party_licenses.txt parts of its aar."
     },
     {
@@ -101,7 +101,7 @@
       "name": "com.google.android.odml:image",
       "expression": "LicenseRef-Android-SDK-License",
       "targets": ["aarch64-linux-android"],
-      "decision": "waits for the owner (asked on 2026-12-31)",
+      "decision": "temporary until #647: owner decision of 2026-12-31, the Android scan gets an open-source decoder",
       "reason": "A library of Google Play services in the program of the Android phone app only (#611; tauri-plugin-barcode-scanner -> play-services-mlkit-barcode-scanning -> this library). Its POM names the Android Software Development Kit License (https://developer.android.com/studio/terms.html), not an open-source licence. The notices name it, link the terms, and give the third_party_licenses.txt parts of its aar."
     },
     {
@@ -109,7 +109,7 @@
       "name": "com.google.android.gms:play-services-mlkit-barcode-scanning",
       "expression": "LicenseRef-ML-Kit-Terms",
       "targets": ["aarch64-linux-android"],
-      "decision": "waits for the owner (asked on 2026-12-31)",
+      "decision": "temporary until #647: owner decision of 2026-12-31, the Android scan gets an open-source decoder",
       "reason": "A library of ML Kit in the program of the Android phone app only (#611; the decoder of tauri-plugin-barcode-scanner, the camera scan of the pairing code). Its POM names the ML Kit Terms of Service (https://developers.google.com/ml-kit/terms), not an open-source licence: no reverse engineering, and the app must tell its users about the metrics that ML Kit sends to Google (docs/design-phone.md, section 19.5). The notices name it, link the terms and the data page, and give the third_party_licenses.txt parts of its aar."
     },
     {
@@ -117,7 +117,7 @@
       "name": "com.google.mlkit:barcode-scanning-common",
       "expression": "LicenseRef-ML-Kit-Terms",
       "targets": ["aarch64-linux-android"],
-      "decision": "waits for the owner (asked on 2026-12-31)",
+      "decision": "temporary until #647: owner decision of 2026-12-31, the Android scan gets an open-source decoder",
       "reason": "A library of ML Kit in the program of the Android phone app only (#611; the decoder of tauri-plugin-barcode-scanner, the camera scan of the pairing code). Its POM names the ML Kit Terms of Service (https://developers.google.com/ml-kit/terms), not an open-source licence: no reverse engineering, and the app must tell its users about the metrics that ML Kit sends to Google (docs/design-phone.md, section 19.5). The notices name it, link the terms and the data page, and give the third_party_licenses.txt parts of its aar."
     },
     {
@@ -125,7 +125,7 @@
       "name": "com.google.mlkit:common",
       "expression": "LicenseRef-ML-Kit-Terms",
       "targets": ["aarch64-linux-android"],
-      "decision": "waits for the owner (asked on 2026-12-31)",
+      "decision": "temporary until #647: owner decision of 2026-12-31, the Android scan gets an open-source decoder",
       "reason": "A library of ML Kit in the program of the Android phone app only (#611; the decoder of tauri-plugin-barcode-scanner, the camera scan of the pairing code). Its POM names the ML Kit Terms of Service (https://developers.google.com/ml-kit/terms), not an open-source licence: no reverse engineering, and the app must tell its users about the metrics that ML Kit sends to Google (docs/design-phone.md, section 19.5). The notices name it, link the terms and the data page, and give the third_party_licenses.txt parts of its aar."
     },
     {
@@ -133,7 +133,7 @@
       "name": "com.google.mlkit:vision-common",
       "expression": "LicenseRef-ML-Kit-Terms",
       "targets": ["aarch64-linux-android"],
-      "decision": "waits for the owner (asked on 2026-12-31)",
+      "decision": "temporary until #647: owner decision of 2026-12-31, the Android scan gets an open-source decoder",
       "reason": "A library of ML Kit in the program of the Android phone app only (#611; the decoder of tauri-plugin-barcode-scanner, the camera scan of the pairing code). Its POM names the ML Kit Terms of Service (https://developers.google.com/ml-kit/terms), not an open-source licence: no reverse engineering, and the app must tell its users about the metrics that ML Kit sends to Google (docs/design-phone.md, section 19.5). The notices name it, link the terms and the data page, and give the third_party_licenses.txt parts of its aar."
     },
     {
@@ -141,7 +141,7 @@
       "name": "com.google.mlkit:vision-interfaces",
       "expression": "LicenseRef-ML-Kit-Terms",
       "targets": ["aarch64-linux-android"],
-      "decision": "waits for the owner (asked on 2026-12-31)",
+      "decision": "temporary until #647: owner decision of 2026-12-31, the Android scan gets an open-source decoder",
       "reason": "A library of ML Kit in the program of the Android phone app only (#611; the decoder of tauri-plugin-barcode-scanner, the camera scan of the pairing code). Its POM names the ML Kit Terms of Service (https://developers.google.com/ml-kit/terms), not an open-source licence: no reverse engineering, and the app must tell its users about the metrics that ML Kit sends to Google (docs/design-phone.md, section 19.5). The notices name it, link the terms and the data page, and give the third_party_licenses.txt parts of its aar."
     }
   ],

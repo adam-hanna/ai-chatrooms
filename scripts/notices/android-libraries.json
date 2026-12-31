@@ -3,6 +3,7 @@
     "The Maven libraries of the release .apk (#611; scripts/android-libraries.mjs, docs/design-phone.md, section 20.1). Gradle compiles the Java and Kotlin libraries of Tauri, of each plugin and of the app template into the .apk.",
     "The list is the resolved release runtime classpath of the app module (universalReleaseRuntimeClasspath), with the versions that Gradle selected: mobile/scripts/android-libraries.init.gradle writes it in the release jobs and fails the build on each difference with this file. The first list came from the mobile.yml run 52964800710 of 31 December 2026, with the POM and the jar or aar of each library.",
     "Each entry: the coordinates, the licence (an SPDX expression, from the POM; a person checked it), pom (the licence names of the POM), standardTexts (the standard texts of scripts/notices/texts/ or of licenceTexts to add; by default each licence of the expression), files (the NOTICE and licence files of the jar or aar that are not the standard text, and the parts of third_party_licenses.txt of the libraries of Google; under scripts/notices/), and note.",
+    "A POM can leave out code of other projects that the jar or aar holds. Also read the class packages of the .apk (dexdump of the release .apk): each package with a readable name must map to a listed library, to Tauri or to the app. Give the licence of such code in the expression and its text in files (androidx.webkit holds code of Chromium under BSD-3-Clause).",
     "Licences that are not on the allow list of scripts/notices/allow.json need an entry of allowedFor (kind maven, name group:name). Add or change an entry only with a review of the POM and of the jar or aar."
   ],
   "licenceTexts": {
@@ -513,8 +514,11 @@
       "group": "androidx.webkit",
       "name": "webkit",
       "version": "1.14.0",
-      "licence": "Apache-2.0",
-      "pom": "The Apache Software License, Version 2.0"
+      "licence": "Apache-2.0 AND BSD-3-Clause",
+      "standardTexts": ["Apache-2.0"],
+      "files": ["android/chromium-LICENSE.txt"],
+      "pom": "The Apache Software License, Version 2.0",
+      "note": "The POM names Apache-2.0. The aar also holds code of Chromium (the package org.chromium.support_lib_boundary, 47 source files in the sources jar, each with the header \"Use of this source code is governed by a BSD-style license\"): the text is the LICENSE file of Chromium (BSD-3-Clause). The review of the POM did not see it; the class list of the .apk did (review of PR #644, round 2)."
     },
     {
       "group": "com.fasterxml.jackson.core",
