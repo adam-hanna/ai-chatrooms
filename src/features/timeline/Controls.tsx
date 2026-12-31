@@ -9,6 +9,7 @@ import type { MemberView } from "../../bindings/MemberView";
 import type { MessageView } from "../../bindings/MessageView";
 import { errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
+import { ActionsOffNote, describedBy as joinIds, useActionsOff } from "../actionsOff/actionsOff";
 import { charCount, DELIVER_NONE_TEXT, NOTE_LIMIT, type Part, REASON_HINT } from "./describe";
 
 /** A line of parts. Each member name is isolated in a `bdi`. */
@@ -143,6 +144,8 @@ export function GateControls(props: GateControlsProps): JSX.Element {
   const [picked, setPicked] = useState<readonly string[]>([]);
   const [reason, setReason] = useState("");
   const call = useCall();
+  // Design 12 (issue #632): each decision is off while the phone has no connection.
+  const actionsOff = useActionsOff();
 
   const names = targets.map((member) => member.name);
   // Only the names that can still be named (a member can leave while the form is open).
@@ -158,6 +161,7 @@ export function GateControls(props: GateControlsProps): JSX.Element {
   }
 
   async function decide(decision: DecisionDraft): Promise<void> {
+    if (actionsOff.off) return;
     if (await call.run(() => onDecide(decision))) {
       setOpen(null);
       setPicked([]);
@@ -185,8 +189,8 @@ export function GateControls(props: GateControlsProps): JSX.Element {
           className="primary"
           aria-label={`Deliver message #${seq}`}
           aria-busy={call.busy && open === null}
-          aria-describedby={canDeliver ? undefined : `${id}-deliver`}
-          disabled={call.busy || !canDeliver}
+          aria-describedby={joinIds(canDeliver ? undefined : `${id}-deliver`, actionsOff.noteId)}
+          disabled={call.busy || !canDeliver || actionsOff.off}
           onClick={() => void decide({ action: "allow" })}
         >
           Deliver
@@ -270,7 +274,8 @@ export function GateControls(props: GateControlsProps): JSX.Element {
               type="submit"
               className="primary"
               aria-busy={call.busy}
-              disabled={open === "redirect" ? !canRedirect : !canDismiss}
+              aria-describedby={actionsOff.noteId}
+              disabled={(open === "redirect" ? !canRedirect : !canDismiss) || actionsOff.off}
             >
               {open === "redirect" ? "Redirect" : "Dismiss"}
             </button>
@@ -280,6 +285,7 @@ export function GateControls(props: GateControlsProps): JSX.Element {
           </div>
         </form>
       )}
+      <ActionsOffNote state={actionsOff} />
       <CallError id={errorId} error={call.error} />
     </div>
   );
@@ -293,6 +299,7 @@ export function ContinueControl(props: {
 }): JSX.Element {
   const id = useId();
   const call = useCall();
+  const actionsOff = useActionsOff();
   return (
     <div className="timeline-controls">
       <div className="timeline-control-buttons">
@@ -301,8 +308,8 @@ export function ContinueControl(props: {
           className="primary"
           aria-label={`Continue message #${props.seq}`}
           aria-busy={call.busy}
-          aria-describedby={call.error === null ? undefined : id}
-          disabled={call.busy}
+          aria-describedby={joinIds(call.error === null ? undefined : id, actionsOff.noteId)}
+          disabled={call.busy || actionsOff.off}
           onClick={() =>
             void finish(
               call.run(() => props.onContinue(props.seq)),
@@ -313,6 +320,7 @@ export function ContinueControl(props: {
           Continue
         </button>
       </div>
+      <ActionsOffNote state={actionsOff} />
       <CallError id={id} error={call.error} />
     </div>
   );
@@ -325,7 +333,8 @@ export function CloseControls(props: {
 }): JSX.Element {
   const id = useId();
   const call = useCall();
-  const describedBy = call.error === null ? undefined : id;
+  const actionsOff = useActionsOff();
+  const describedBy = joinIds(call.error === null ? undefined : id, actionsOff.noteId);
   return (
     <div className="timeline-controls">
       <div className="timeline-control-buttons">
@@ -333,7 +342,7 @@ export function CloseControls(props: {
           type="button"
           className="primary"
           aria-describedby={describedBy}
-          disabled={call.busy}
+          disabled={call.busy || actionsOff.off}
           onClick={() =>
             void finish(
               call.run(() => props.onAnswerClose(true)),
@@ -346,7 +355,7 @@ export function CloseControls(props: {
         <button
           type="button"
           aria-describedby={describedBy}
-          disabled={call.busy}
+          disabled={call.busy || actionsOff.off}
           onClick={() =>
             void finish(
               call.run(() => props.onAnswerClose(false)),
@@ -357,6 +366,7 @@ export function CloseControls(props: {
           Keep open
         </button>
       </div>
+      <ActionsOffNote state={actionsOff} />
       <CallError id={id} error={call.error} />
     </div>
   );

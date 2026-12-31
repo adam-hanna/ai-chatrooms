@@ -21,6 +21,7 @@ import { pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
 import type { SettingsDraft } from "../wizard/draft";
 import { ChangedLine } from "./ChangedLine";
 import "./settings.css";
+import { ActionsOffNote, useActionsOff } from "../actionsOff/actionsOff";
 
 /** The phone: why Back waits while the group saves. */
 export const ROOM_DEFAULTS_REASON = pageWriteReason("Saving the defaults for new rooms.");
@@ -68,9 +69,11 @@ export function RoomDefaultsGroup(props: RoomDefaultsGroupProps): JSX.Element {
   const found = checkSettings(draft);
   const errors = checked ? found.errors : {};
 
+  // Design 12 (issue #632): the write is off while the phone has no connection.
+  const actionsOff = useActionsOff();
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (busy) return;
+    if (busy || actionsOff.off) return;
     setChecked(true);
     setFailure(null);
     setStatus(null);
@@ -120,13 +123,19 @@ export function RoomDefaultsGroup(props: RoomDefaultsGroupProps): JSX.Element {
           </div>
           {changedElsewhere && <ChangedLine onUse={takeNewValues} />}
           <div className="settings-actions">
-            <button type="submit" className="primary" disabled={!dirty}>
+            <button
+              type="submit"
+              className="primary"
+              disabled={!dirty || actionsOff.off}
+              aria-describedby={actionsOff.noteId}
+            >
               {busy ? "Saving…" : "Save"}
             </button>
             <button type="button" disabled={!dirty} onClick={takeNewValues}>
               Undo changes
             </button>
           </div>
+          <ActionsOffNote state={actionsOff} />
         </fieldset>
       </form>
       <LateLine late={write.late} />

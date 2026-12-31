@@ -274,6 +274,53 @@
   }
 }
 
+/*
+ * A low, narrow screen: upright with the keyboard open (Android makes the
+ * page lower by the height of the keyboard, mobile/plugins/insets), or an
+ * upright split screen. The rules of a low screen above apply, but the line
+ * that stays in view has no place for the count of the requests: the count
+ * goes away from it, and the bar of all rooms shows over the room in its
+ * place (App.phone.css). That bar takes a part of the screen, so the height
+ * of the view comes from the slot of the room (a size container there), not
+ * from the screen. A long name stays on one line, and scrolls in it.
+ *
+ * While the text field of the composer has the focus (the keyboard is open),
+ * Send must be in view: Enter adds a line on a phone, so only Send sends
+ * (review of PR #635, verify round 3, P2-1). So the facts row, the switch and
+ * the signs of Chat go away, and the view fills the slot under the line that
+ * stays. The Filters row of the messages also goes away while no filter is on
+ * (verify round 4, P3-1: 48 px more for the messages); "Filters: on" stays,
+ * because it tells that messages are hidden. They come back when the field
+ * loses the focus.
+ *
+ * A WebView older than Chromium 105 has no :has() and no container units: it
+ * keeps the layout of a low screen for the view, with the bar of all rooms.
+ */
+@media (max-height: 520px) and (max-width: 480px) {
+  [data-form="phone"] .room-phone-top h1 {
+    overflow-x: auto;
+    overflow-y: hidden;
+    white-space: nowrap;
+  }
+
+  [data-form="phone"] .room-phone-top .room-phone-requests {
+    display: none;
+  }
+
+  [data-form="phone"] .room-phone .room-views {
+    height: calc(100cqh - var(--room-phone-side-line));
+  }
+
+  [data-form="phone"] .room-phone:has(.room-composer textarea:focus) .room-phone-facts,
+  [data-form="phone"] .room-phone:has(.room-composer textarea:focus) .room-switch,
+  [data-form="phone"] .room-phone:has(.room-composer textarea:focus) .room-phone-signs,
+  [data-form="phone"]
+    .room-phone:has(.room-composer textarea:focus)
+    .timeline-filter-bar:not(.timeline-filter-bar-on) {
+    display: none;
+  }
+}
+
 [data-form="phone"] .room-phone {
   /* The line that stays in view: a button of 44 px and its padding. */
   --room-phone-side-line: calc(44px + 2 * var(--space-1) + 1px);

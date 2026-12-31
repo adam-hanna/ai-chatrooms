@@ -15,6 +15,11 @@
 //! never says "no lock" on Android). When it gives no answer, the phone uses
 //! the status of the plugin, and the lock applies (it fails closed).
 //!
+//! The insets of the system bars, the display cutout and the keyboard are
+//! not in this file: the plugin `mobile/plugins/insets` sets them as the
+//! padding of the parent of the webview, from a listener of the insets
+//! (that needs a Kotlin class; JNI alone cannot make a listener).
+//!
 //! Not built here: no Android tools on the machine of issue 3.1. Issue 4.2
 //! does the first build, and a person checks the app switcher on a phone
 //! (section 21.4).

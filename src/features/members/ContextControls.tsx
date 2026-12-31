@@ -4,6 +4,7 @@
 import { type JSX, useEffect, useId, useRef, useState } from "react";
 import type { CapabilityView } from "../../bindings/CapabilityView";
 import type { MemberView } from "../../bindings/MemberView";
+import { ActionsOffNote, useActionsOff } from "../actionsOff/actionsOff";
 import { LateLine } from "../roomSettings/LateLine";
 import { pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
 import {
@@ -111,6 +112,8 @@ export function ContextActionsPart(
   const allowed = contextActions(member, capabilities, props.roomClosed);
   const [open, setOpen] = useState<Open>("none");
   const [busy, setBusy] = useState<string | null>(null);
+  // Design 12 (issue #632): Stop turn is off with no connection.
+  const actionsOff = useActionsOff();
   // The phone: an action keeps the page of the card for at most 30 s.
   const write = usePageWrite(busy !== null, pageWriteReason(`${busy ?? "The action"} runs.`), {
     key: `context:${member.id}`,
@@ -200,8 +203,11 @@ export function ContextActionsPart(
             type="button"
             className="member-stop"
             aria-label={`Stop the turn of ${member.name}`}
-            aria-disabled={busy !== null}
-            onClick={() => void run("Stop turn", () => onStopTurn(member.id))}
+            aria-disabled={busy !== null || actionsOff.off}
+            aria-describedby={actionsOff.noteId}
+            onClick={() => {
+              if (!actionsOff.off) void run("Stop turn", () => onStopTurn(member.id));
+            }}
           >
             {busy === "Stop turn" ? "Stopping…" : "Stop turn"}
           </button>
@@ -267,6 +273,7 @@ export function ContextActionsPart(
           </button>
         )}
       </div>
+      {showStop && <ActionsOffNote state={actionsOff} />}
       {shown === "compact" && onCompact !== undefined && (
         <CompactDialog
           member={member}
@@ -354,6 +361,7 @@ function CompactDialog(props: {
 }): JSX.Element {
   const id = useId();
   const off = props.busy || props.late === true;
+  const actionsOff = useActionsOff();
   const [keep, setKeep] = useState("");
   const field = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
@@ -365,7 +373,7 @@ function CompactDialog(props: {
       aria-label={`Compact the context of ${props.member.name}`}
       onSubmit={(event) => {
         event.preventDefault();
-        if (!off) {
+        if (!off && !actionsOff.off) {
           void props.onCompact(keep.trim().length === 0 ? null : keep);
         }
       }}
@@ -395,12 +403,18 @@ function CompactDialog(props: {
           {KEEP_NOTE}
         </p>
       )}
-      <button type="submit" className="member-confirm-yes" aria-disabled={off}>
+      <button
+        type="submit"
+        className="member-confirm-yes"
+        aria-disabled={off || actionsOff.off}
+        aria-describedby={actionsOff.noteId}
+      >
         {off ? "Working…" : "Compact"}
       </button>{" "}
       <button type="button" disabled={props.busy} onClick={props.onCancel}>
         Cancel
       </button>
+      <ActionsOffNote state={actionsOff} />
     </form>
   );
 }

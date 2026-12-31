@@ -10,10 +10,14 @@
 
 import { type JSX, useEffect } from "react";
 import { BackLayersContext } from "../features/roomSettings/Modal";
+import { markInsets } from "./insets";
 import { createBackStack } from "./nav";
 import { PhoneShell } from "./shell/PhoneShell";
 import "./phone.phone.css";
 import "./shell/shell.phone.css";
+
+// Before the first paint: who keeps the page clear of the system bars (insets.ts).
+markInsets(document.documentElement, navigator.userAgent);
 
 const backStack = createBackStack({ history: window.history, target: window });
 

@@ -4,7 +4,9 @@ name: Mobile
 # Four jobs in parallel:
 # - `android`: a debug build with the mock computer for an x86_64 emulator.
 #   It starts on the emulator, and the list of rooms and a room must draw
-#   (mobile/scripts/launch-android.sh), with a screenshot of each.
+#   (mobile/scripts/launch-android.sh), with a screenshot of each. Then
+#   mobile/scripts/android-screen-checks.sh checks the insets, the keyboard,
+#   Home, the turns, the dark mode and the cutout. On API 34 and 35.
 # - `ios`: a debug build with the mock computer for the iPhone simulator. It
 #   starts on the simulator, must connect to the mock computer (the system
 #   log of the simulator) and must draw the list of rooms (OCR of the
@@ -76,11 +78,20 @@ env:
 
 jobs:
   android:
-    name: Android emulator (debug build, mock computer)
+    name: Android emulator API ${{ matrix.api }} (debug build, mock computer)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # The build, the start and the checks of the screen
+    # (android-screen-checks.sh: the keyboard, Home, the turns, the dark
+    # mode and a second start under the cutout).
+    timeout-minutes: 75
     permissions:
       contents: read
+    # API 34: a System WebView with no env(safe-area-inset-*). API 35: edge
+    # to edge is the rule for the app (docs/design-phone.md, section 14.1).
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [34, 35]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -155,9 +166,14 @@ jobs:
           ROOM: ${{ steps.texts.outputs.room }}
           MESSAGE: ${{ steps.texts.outputs.message }}
         with:
-          api-level: 34
+          api-level: ${{ matrix.api }}
           arch: x86_64
-          target: google_apis
+          # No Google Play services: on API 34 Android stopped the app when a
+          # process of them ended (run 52899874145, "depends on provider
+          # ...FontsProvider in dying proc"). The page asks for no downloadable
+          # font, and the debug build with the mock computer needs no service
+          # of Google.
+          target: default
           disable-animations: true
           emulator-boot-timeout: 900
           script: mobile/scripts/launch-android.sh "$APK" launch-android "$ROOM" "$MESSAGE"
@@ -166,7 +182,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: android-launch
+          name: android-launch-api${{ matrix.api }}
           path: launch-android/
           if-no-files-found: ignore
           retention-days: 7

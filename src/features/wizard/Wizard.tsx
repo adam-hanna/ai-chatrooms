@@ -99,6 +99,7 @@ import { FolderBrowser } from "./FolderBrowser";
 import { type FolderApi, folderApi } from "./folderApi";
 import "./wizard.css";
 import "./wizard.phone.css";
+import { type ActionsOff, ActionsOffNote, useActionsOff } from "../actionsOff/actionsOff";
 import { ChangedLine, CLOSE_LINE, usePresetChange } from "../settings/ChangedLine";
 
 /** The hint of the moderator step (design-m5 15.1). */
@@ -322,6 +323,8 @@ export function Wizard(props: WizardProps): JSX.Element {
   const [busy, setBusy] = useState<null | "start" | "save">(null);
   const busyRef = useRef(false);
   const submitting = busy !== null;
+  // Design 12 (issue #632): Start is off while the phone has no connection.
+  const actionsOff = useActionsOff();
   // The phone: Start and Save as template keep the page for at most 30 s.
   const write = usePageWrite(
     submitting,
@@ -865,7 +868,7 @@ export function Wizard(props: WizardProps): JSX.Element {
 
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (busyRef.current) return;
+    if (busyRef.current || actionsOff.off) return;
     busyRef.current = true;
     setSubmitError(null);
     setHeld(false);
@@ -931,7 +934,7 @@ export function Wizard(props: WizardProps): JSX.Element {
 
   /** The "yes" of `CREATE_ANOTHER_QUESTION`: the create goes. */
   function createAnyway(spec: NewRoom): void {
-    if (busyRef.current) return;
+    if (busyRef.current || actionsOff.off) return;
     busyRef.current = true;
     setAskAnother(null);
     setBusy("start");
@@ -946,7 +949,7 @@ export function Wizard(props: WizardProps): JSX.Element {
   }
 
   function confirmCreate(spec: NewRoom): void {
-    if (busyRef.current) return;
+    if (busyRef.current || actionsOff.off) return;
     busyRef.current = true;
     setBusy("start");
     void create(spec, () => {
@@ -1433,7 +1436,8 @@ export function Wizard(props: WizardProps): JSX.Element {
                 ref={startButton}
                 type="submit"
                 className="primary"
-                disabled={submitting}
+                disabled={submitting || actionsOff.off}
+                aria-describedby={actionsOff.noteId}
                 onPointerDown={() => {
                   pressed.current = pathState;
                 }}
@@ -1441,6 +1445,7 @@ export function Wizard(props: WizardProps): JSX.Element {
                 {busy === "start" ? "Starting…" : "Start"}
               </button>
             </div>
+            <ActionsOffNote state={actionsOff} />
           </div>
         )}
       </form>
@@ -1463,6 +1468,7 @@ export function Wizard(props: WizardProps): JSX.Element {
           agentNames={confirmFullAuto.agents.map((agent) => agent.name)}
           busy={busy === "start" && write.holding}
           late={busy === "start" && write.late}
+          off={actionsOff}
           returnFocus={startButton}
           onConfirm={() => confirmCreate(confirmFullAuto)}
           onCancel={() => setConfirmFullAuto(null)}
@@ -1470,6 +1476,7 @@ export function Wizard(props: WizardProps): JSX.Element {
       )}
       {askAnother !== null && (
         <AnotherRoomQuestion
+          off={actionsOff}
           returnFocus={startButton}
           onYes={() => createAnyway(askAnother)}
           onNo={() => setAskAnother(null)}
@@ -1793,6 +1800,8 @@ function RepoState(props: { check: RepoCheck | null; repoPath: string }): JSX.El
  * sends nothing, so it has no write and no `busy`.
  */
 function AnotherRoomQuestion(props: {
+  /** Design 12 (issue #632): the phone has no connection. */
+  off: ActionsOff;
   returnFocus: RefObject<HTMLElement | null>;
   onYes: () => void;
   onNo: () => void;
@@ -1811,13 +1820,20 @@ function AnotherRoomQuestion(props: {
       <h2 id={`${id}-title`}>{CREATE_ANOTHER_QUESTION}</h2>
       <p id={`${id}-text`}>{CREATE_WAITING_TEXT}</p>
       <div className="room-actions-dialog-buttons">
-        <button type="button" className="primary" onClick={props.onYes}>
+        <button
+          type="button"
+          className="primary"
+          disabled={props.off.off}
+          aria-describedby={props.off.noteId}
+          onClick={props.onYes}
+        >
           Start another room
         </button>
         <button ref={no} type="button" onClick={props.onNo}>
           Do not start
         </button>
       </div>
+      <ActionsOffNote state={props.off} />
     </Modal>
   );
 }
