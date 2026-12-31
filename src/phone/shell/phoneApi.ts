@@ -23,6 +23,8 @@ export type PhoneApi = {
   setLock(on: boolean): Promise<PhoneSettings>;
   setSettings(patch: SettingsPatch): Promise<PhoneSettings>;
   log(): Promise<string[]>;
+  /** The licence notices of third-party code in the phone app (#611). */
+  thirdPartyNotices(): Promise<string>;
   open(computer: string): Promise<void>;
   retry(): Promise<void>;
   pairBegin(text: string): Promise<PairingView>;
@@ -54,6 +56,7 @@ export const phoneApi: PhoneApi = {
   setLock: (on) => call("phone_set_lock", { on }),
   setSettings: (patch) => call("phone_settings_set", { patch }),
   log: () => call("phone_log"),
+  thirdPartyNotices: () => call("phone_third_party_notices"),
   open: (computer) => call("phone_open", { computer }),
   retry: () => call("phone_retry"),
   pairBegin: (text) => call("phone_pair_begin", { text }),

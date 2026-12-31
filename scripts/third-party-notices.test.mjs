@@ -5,30 +5,53 @@
 // node_modules, but the last test, which checks the data files of the
 // repository.
 
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import {
+  APPS,
+  allowedByName,
+  androidEntries,
   authorName,
   cargoTreeArgs,
   checkNoticesFile,
   checkPackages,
+  checkTargets,
   classifyText,
   cleanText,
+  coveredApps,
   cratesOf,
+  entryApps,
   FETCH_HINT,
   FIRST_LINE,
+  INPUTS_LINE,
+  inputsHash,
+  isAndroidTarget,
   isLicenceName,
+  isPhoneTarget,
   LIMITS,
   licenceFiles,
   licenceIds,
+  lockPackages,
   longerThanKnown,
   normalizeExpression,
   npmPackagesOf,
   ownerLines,
+  PHONE_OUT,
+  PHONE_TARGETS,
   pathInText,
+  phoneInputFiles,
   RELEASE_TARGETS,
   renderNotices,
   rustcInfo,
@@ -38,6 +61,7 @@ import {
   targetsToCheck,
   vendoredOf,
   warningLines,
+  warnsFor,
 } from "./third-party-notices.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -448,12 +472,180 @@ describe("the text", () => {
 describe("the data of the repository", () => {
   const data = join(root, "scripts", "notices");
   const allow = JSON.parse(readFileSync(join(data, "allow.json"), "utf8"));
+  // The MPL-2.0 crates of the Android phone app (#611), allowed by name
+  // (owner decision of 2026-12-31). A fourth MPL-2.0 crate goes to the owner.
+  const ANDROID_MPL = ["cssparser", "dtoa-short", "selectors"];
+  // The libraries of Google under their own terms in the Android program
+  // (#611), allowed by name until #647 removes them: the owner decided on
+  // 2026-12-31 that the Android scan gets an open-source decoder.
+  const GOOGLE_TERMS = [
+    ["com.google.android.gms:play-services-base", "LicenseRef-Android-SDK-License"],
+    ["com.google.android.gms:play-services-basement", "LicenseRef-Android-SDK-License"],
+    ["com.google.android.gms:play-services-tasks", "LicenseRef-Android-SDK-License"],
+    ["com.google.android.odml:image", "LicenseRef-Android-SDK-License"],
+    ["com.google.android.gms:play-services-mlkit-barcode-scanning", "LicenseRef-ML-Kit-Terms"],
+    ["com.google.mlkit:barcode-scanning-common", "LicenseRef-ML-Kit-Terms"],
+    ["com.google.mlkit:common", "LicenseRef-ML-Kit-Terms"],
+    ["com.google.mlkit:vision-common", "LicenseRef-ML-Kit-Terms"],
+    ["com.google.mlkit:vision-interfaces", "LicenseRef-ML-Kit-Terms"],
+  ];
+
+  test("the terms of Google only for the nine Android libraries by name, and not on another target (#611)", () => {
+    const texts = { "LicenseRef-Android-SDK-License": "t", "LicenseRef-ML-Kit-Terms": "t" };
+    const library = (name, licence) => {
+      const [group, artifact] = name.split(":");
+      return { group, name: artifact, version: "9.9.9", licence };
+    };
+    const problemsOf = (libraries, target) =>
+      androidEntries({ libraries }, allow, texts, target).problems;
+    const nine = GOOGLE_TERMS.map(([name, licence]) => library(name, licence));
+    expect(problemsOf(nine, "aarch64-linux-android")).toEqual([]);
+    // Another target (the x86_64 emulator, iOS) fails each one.
+    for (const target of ["x86_64-linux-android", "aarch64-apple-ios"]) {
+      expect(problemsOf(nine, target)).toHaveLength(9);
+    }
+    // A tenth library under these terms fails, and so does one of the nine
+    // under the other terms of Google.
+    expect(
+      problemsOf(
+        [
+          library("com.google.mlkit:face-detection", "LicenseRef-ML-Kit-Terms"),
+          library(
+            "com.google.android.gms:play-services-location",
+            "LicenseRef-Android-SDK-License",
+          ),
+          library("com.google.mlkit:common", "LicenseRef-Android-SDK-License"),
+        ],
+        "aarch64-linux-android",
+      ),
+    ).toEqual([
+      'Android library com.google.mlkit:face-detection 9.9.9 has the licence "LicenseRef-ML-Kit-Terms", which is not on the allow list scripts/notices/allow.json',
+      'Android library com.google.android.gms:play-services-location 9.9.9 has the licence "LicenseRef-Android-SDK-License", which is not on the allow list scripts/notices/allow.json',
+      'Android library com.google.mlkit:common 9.9.9 has the licence "LicenseRef-Android-SDK-License", which is not on the allow list scripts/notices/allow.json',
+    ]);
+  });
+
+  test("MPL-2.0 only for option-ext and for the three Android crates, and not on another target (#611)", () => {
+    const texts = Object.fromEntries(
+      readdirSync(join(data, "texts")).map((name) => [
+        name.slice(0, -4),
+        cleanText(readFileSync(join(data, "texts", name), "utf8")),
+      ]),
+    );
+    const mplFile = { LICENSE: readFileSync(join(data, "texts", "MPL-2.0.txt"), "utf8") };
+    const problemsOf = (name, target, files = mplFile) => {
+      const pkg = crate(name, "9.9.9", "MPL-2.0", files, {
+        repository: `https://example.com/${name}`,
+      });
+      return checkPackages(cratesOf(`${name} v9.9.9`, metadataOf([pkg])), allow, texts, { target })
+        .problems;
+    };
+    for (const name of ANDROID_MPL) {
+      expect(problemsOf(name, "aarch64-linux-android"), name).toEqual([]);
+      for (const target of ["aarch64-apple-ios", ...RELEASE_TARGETS]) {
+        expect(problemsOf(name, target), `${name} ${target}`).toEqual([
+          `crate ${name} 9.9.9 has the licence "MPL-2.0", which is not on the allow list scripts/notices/allow.json (allowedFor allows it by name only for aarch64-linux-android, not for ${target})`,
+        ]);
+      }
+    }
+    for (const target of [...PHONE_TARGETS, ...RELEASE_TARGETS]) {
+      expect(problemsOf("option-ext", target), target).toEqual([]);
+      // A fourth MPL-2.0 crate fails on each target.
+      expect(problemsOf("fourth-mpl", target), target).toEqual([
+        'crate fourth-mpl 9.9.9 has the licence "MPL-2.0", which is not on the allow list scripts/notices/allow.json',
+      ]);
+    }
+    // selectors has no licence file: the standard text of Mozilla goes in
+    // the notices, with the Source line.
+    const selectors = crate(
+      "selectors",
+      "0.41.0",
+      "MPL-2.0",
+      {},
+      {
+        repository: "https://github.com/servo/stylo",
+      },
+    );
+    const { entries, problems } = checkPackages(
+      cratesOf("selectors v0.41.0", metadataOf([selectors])),
+      allow,
+      texts,
+      { target: "aarch64-linux-android" },
+    );
+    expect(problems).toEqual([]);
+    const text = renderNotices({ product: "P", version: "1", target: "t", entries });
+    expect(text).toContain(
+      "\nselectors 0.41.0\n  Licence: MPL-2.0\n  Source: https://github.com/servo/stylo\n          https://crates.io/crates/selectors/0.41.0\n",
+    );
+    expect(text).toContain("Mozilla Public License Version 2.0");
+    expect(text).toContain("8. Litigation");
+  });
+  test("the reviewed Android libraries: sorted, each file present and used, each licence allowed (#611)", () => {
+    const reviewed = JSON.parse(readFileSync(join(data, "android-libraries.json"), "utf8"));
+    const keys = reviewed.libraries.map((l) => `${l.group}:${l.name}:${l.version}`);
+    expect(keys).toEqual([...keys].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)));
+    expect(new Set(keys).size).toBe(keys.length);
+    const named = new Set();
+    for (const library of reviewed.libraries) {
+      expect(library.pom, keys).toBeTruthy();
+      expect(normalizeExpression(library.licence)).toBe(library.licence);
+      for (const path of library.files ?? []) {
+        expect(path.startsWith("android/"), path).toBe(true);
+        expect(existsSync(join(data, path)), path).toBe(true);
+        named.add(path);
+      }
+    }
+    // Each file of scripts/notices/android/ is the text of a library.
+    const walk = (folder) =>
+      readdirSync(join(data, folder), { withFileTypes: true }).flatMap((each) =>
+        each.isDirectory() ? walk(`${folder}/${each.name}`) : [`${folder}/${each.name}`],
+      );
+    expect(walk("android").sort()).toEqual([...named].sort());
+    // Each licence is on the allow list, or allowed by name.
+    const texts = Object.fromEntries(
+      readdirSync(join(data, "texts")).map((name) => [
+        name.slice(0, -4),
+        readFileSync(join(data, "texts", name), "utf8"),
+      ]),
+    );
+    const target = "aarch64-linux-android";
+    const waiting = reviewed.libraries.filter(
+      (l) =>
+        l.licence.startsWith("LicenseRef-") &&
+        !allowedByName(allow, { kind: "maven", name: `${l.group}:${l.name}` }, l.licence, target),
+    );
+    expect(androidEntries(reviewed, allow, texts, target).problems).toEqual(
+      waiting.map(
+        (l) =>
+          `Android library ${l.group}:${l.name} ${l.version} has the licence "${l.licence}", which is not on the allow list scripts/notices/allow.json`,
+      ),
+    );
+    // Code of another project that the POM does not name (review of the class
+    // packages of the .apk): androidx.webkit holds Chromium under BSD-3-Clause.
+    const webkit = reviewed.libraries.find((l) => l.group === "androidx.webkit");
+    expect(webkit.licence).toBe("Apache-2.0 AND BSD-3-Clause");
+    expect(webkit.files).toEqual(["android/chromium-LICENSE.txt"]);
+    expect(readFileSync(join(data, "android/chromium-LICENSE.txt"), "utf8")).toMatch(
+      /Copyright \d{4} The Chromium Authors[\s\S]*Neither the name of Google LLC/,
+    );
+    expect(reviewed.about.join(" ")).toContain("Also read the class packages of the .apk");
+    // Only the libraries of Google under their own terms are not under an open-source licence.
+    expect(
+      [...new Set(reviewed.libraries.map((l) => l.licence))].filter((l) =>
+        l.startsWith("LicenseRef-"),
+      ),
+    ).toEqual(["LicenseRef-Android-SDK-License", "LicenseRef-ML-Kit-Terms"]);
+  });
+
   // The licence IDs of each list of an allow file (allowed, allowedFor,
-  // waitForOwner) that are not on its list gpl3Compatible.
+  // waitForOwner) that are not on its list gpl3Compatible. An entry of
+  // allowedFor only for other targets than Linux is not in the AppImage.
   const notGpl3Compatible = (file) =>
     [
       ...file.allowed,
-      ...file.allowedFor.map((e) => e.expression),
+      ...file.allowedFor
+        .filter((e) => e.targets === undefined || e.targets.includes("x86_64-unknown-linux-gnu"))
+        .map((e) => e.expression),
       ...(file.waitForOwner ?? []).map((e) => e.expression),
     ]
       .flatMap(licenceIds)
@@ -472,14 +664,28 @@ describe("the data of the repository", () => {
     for (const entry of allow.waitForOwner) {
       expect(allow.allowed).not.toContain(entry.expression);
     }
-    // Each licence that is allowed for one package names the decision of the owner.
+    // Each licence that is allowed for one package names the decision of the
+    // owner. The libraries of Google of #611 are temporary until #647.
     for (const entry of allow.allowedFor) {
       expect(allow.allowed).not.toContain(entry.expression);
-      expect(entry.decision).toMatch(/^owner decision of \d{4}-\d{2}-\d{2}$/);
+      const decision = ANDROID_MPL.includes(entry.name)
+        ? /^owner decision of 2026-12-31$/
+        : GOOGLE_TERMS.some(([name]) => name === entry.name)
+          ? /^temporary until #647: owner decision of 2026-12-31, the Android scan gets an open-source decoder$/
+          : /^owner decision of \d{4}-\d{2}-\d{2}$/;
+      expect(entry.decision).toMatch(decision);
       expect(entry.reason.length).toBeGreaterThan(20);
     }
     expect(allow.allowedFor.map((e) => `${e.kind} ${e.name}: ${e.expression}`)).toEqual([
       "crate option-ext: MPL-2.0",
+      ...ANDROID_MPL.map((name) => `crate ${name}: MPL-2.0`),
+      ...GOOGLE_TERMS.map(([name, licence]) => `maven ${name}: ${licence}`),
+    ]);
+    // option-ext is in the program of each target; the three only on Android.
+    expect(allow.allowedFor.map((e) => [e.name, e.targets])).toEqual([
+      ["option-ext", undefined],
+      ...ANDROID_MPL.map((name) => [name, ["aarch64-linux-android"]]),
+      ...GOOGLE_TERMS.map(([name]) => [name, ["aarch64-linux-android"]]),
     ]);
     // Each licence that the app may ship is compatible with the GPL 3 (#607).
     expect(notGpl3Compatible(allow)).toEqual([]);
@@ -722,17 +928,329 @@ describe("the parts of the run", () => {
     ]);
   });
 
-  test("each run checks each release target, the target of the file first", () => {
+  test("a desktop file checks the desktop targets; a phone file only its target (#611)", () => {
     expect(RELEASE_TARGETS).toEqual([
       "aarch64-apple-darwin",
       "x86_64-pc-windows-msvc",
       "x86_64-unknown-linux-gnu",
     ]);
+    // The targets of the jobs `android` and `ios` of release.yml (#611).
+    expect(PHONE_TARGETS).toEqual(["aarch64-linux-android", "aarch64-apple-ios"]);
+    const desktop = RELEASE_TARGETS.map((target) => `desktop ${target}`);
     for (const target of [...RELEASE_TARGETS, "aarch64-unknown-linux-gnu"]) {
-      const targets = targetsToCheck(target);
-      expect(targets[0]).toBe(target);
-      expect([...targets].sort()).toEqual([...new Set([target, ...RELEASE_TARGETS])].sort());
+      const targets = targetsToCheck(target).map((each) => `${each.app} ${each.target}`);
+      expect(targets[0]).toBe(`desktop ${target}`);
+      expect([...targets].sort()).toEqual([...new Set([`desktop ${target}`, ...desktop])].sort());
     }
+    for (const target of [...PHONE_TARGETS, "x86_64-linux-android", "aarch64-apple-ios-sim"]) {
+      expect(targetsToCheck(target)).toEqual([{ app: "phone", target }]);
+    }
+  });
+
+  test("--check: each release target of one app or of both, and which apps a run covers", () => {
+    const names = (builds) => builds.map((each) => `${each.app} ${each.target}`);
+    expect(names(checkTargets("phone"))).toEqual(PHONE_TARGETS.map((t) => `phone ${t}`));
+    expect(names(checkTargets("desktop"))).toEqual(RELEASE_TARGETS.map((t) => `desktop ${t}`));
+    expect(names(checkTargets("all"))).toEqual([
+      ...RELEASE_TARGETS.map((t) => `desktop ${t}`),
+      ...PHONE_TARGETS.map((t) => `phone ${t}`),
+    ]);
+    expect(() => checkTargets("tablet")).toThrow(/desktop, phone or all/);
+    expect(coveredApps(checkTargets("all"))).toEqual(["desktop", "phone"]);
+    expect(coveredApps(checkTargets("phone"))).toEqual(["phone"]);
+    expect(coveredApps(targetsToCheck("x86_64-pc-windows-msvc"))).toEqual(["desktop"]);
+    // One phone target is not the whole phone app.
+    expect(coveredApps(targetsToCheck("aarch64-linux-android"))).toEqual([]);
+  });
+
+  test("an unused entry warns only from a run that checked each app that it is for", () => {
+    const locks = {
+      desktop: lockPackages(
+        '[[package]]\nname = "both"\nversion = "1.0.0"\n\n[[package]]\nname = "glib"\nversion = "0.22.0"\n',
+      ),
+      phone: lockPackages(
+        '[[package]]\nname = "both"\nversion = "1.0.0"\n\n[[package]]\nname = "jni"\nversion = "0.21.1"\nsource = "registry"\n',
+      ),
+    };
+    expect([...locks.phone].sort()).toEqual(["both", "both@1.0.0", "jni", "jni@0.21.1"]);
+    expect(entryApps("crate", "glib@0.22.0", locks)).toEqual(["desktop"]);
+    expect(entryApps("crate", "jni", locks)).toEqual(["phone"]);
+    expect(entryApps("crate", "both@1.0.0", locks)).toEqual(["desktop", "phone"]);
+    expect(entryApps("crate", "gone@1.0.0", locks)).toEqual([]);
+    expect(entryApps("npm", "react@19.0.0", locks)).toEqual(["desktop", "phone"]);
+    expect(entryApps("licence", "MIT", locks)).toEqual(["desktop", "phone"]);
+    expect(warnsFor(["desktop"], ["desktop"])).toBe(true);
+    expect(warnsFor(["phone"], ["desktop"])).toBe(false);
+    expect(warnsFor(["desktop", "phone"], ["desktop"])).toBe(false);
+    expect(warnsFor(["desktop", "phone"], ["desktop", "phone"])).toBe(true);
+    expect(warnsFor([], ["phone"])).toBe(true);
+    expect(warnsFor([], [])).toBe(false);
+  });
+
+  test("an allowedFor entry with targets allows its licence only in the program of those targets", () => {
+    const pkg = crate("mpl", "1.0.0", "MPL-2.0", { LICENSE: "Mozilla Public License Version 2.0" });
+    const allow = {
+      allowed: [],
+      waitForOwner: [],
+      allowedFor: [
+        { kind: "crate", name: "mpl", expression: "MPL-2.0", targets: ["aarch64-linux-android"] },
+      ],
+    };
+    const crates = cratesOf("mpl v1.0.0", metadataOf([pkg]));
+    const on = (target) => checkPackages(crates, allow, STANDARD, { target }).problems;
+    expect(on("aarch64-linux-android")).toEqual([]);
+    expect(on("aarch64-apple-ios")).toEqual([
+      'crate mpl 1.0.0 has the licence "MPL-2.0", which is not on the allow list scripts/notices/allow.json (allowedFor allows it by name only for aarch64-linux-android, not for aarch64-apple-ios)',
+    ]);
+    expect(on(undefined)).toHaveLength(1);
+    // With no targets, the entry allows it in each program.
+    const anyTarget = { ...allow, allowedFor: [{ ...allow.allowedFor[0], targets: undefined }] };
+    expect(checkPackages(crates, anyTarget, STANDARD, { target: "x" }).problems).toEqual([]);
+  });
+
+  test("the Android libraries: allowed licences, by-name entries, texts and NOTICE content (#611)", () => {
+    const allow = {
+      allowed: ["Apache-2.0"],
+      waitForOwner: [],
+      allowedFor: [
+        {
+          kind: "maven",
+          name: "com.example:terms",
+          expression: "LicenseRef-Example-Terms",
+          targets: ["aarch64-linux-android"],
+        },
+      ],
+    };
+    const reviewed = {
+      licenceTexts: { "LicenseRef-Example-Terms": "The Example terms: https://example.com/terms" },
+      libraries: [
+        { group: "androidx.core", name: "core", version: "1.9.0", licence: "Apache-2.0" },
+        {
+          group: "com.fasterxml.jackson.core",
+          name: "jackson-core",
+          version: "2.15.3",
+          licence: "Apache-2.0 AND MIT",
+          standardTexts: ["Apache-2.0"],
+          files: ["android/jackson-NOTICE.txt", "android/jackson-NOTICE.txt"],
+        },
+        {
+          group: "com.example",
+          name: "terms",
+          version: "1.0.0",
+          licence: "LicenseRef-Example-Terms",
+        },
+      ],
+    };
+    allow.allowed.push("Apache-2.0 AND MIT");
+    const files = {
+      "android/jackson-NOTICE.txt":
+        "# Jackson JSON processor\n\nJackson is a high-performance JSON processor.\n",
+    };
+    const readFile = (path) => {
+      if (files[path] === undefined) throw new Error("no such file");
+      return files[path];
+    };
+    const android = androidEntries(reviewed, allow, STANDARD, "aarch64-linux-android", readFile);
+    expect(android.problems).toEqual([]);
+    expect([...android.used].sort()).toEqual([
+      "Apache-2.0",
+      "Apache-2.0 AND MIT",
+      "maven com.example:terms: LicenseRef-Example-Terms",
+    ]);
+    expect(android.entries.map((e) => [e.name, e.version, e.texts.length])).toEqual([
+      ["androidx.core:core", "1.9.0", 1],
+      ["com.fasterxml.jackson.core:jackson-core", "2.15.3", 2],
+      ["com.example:terms", "1.0.0", 1],
+    ]);
+    const text = renderNotices({
+      product: "P",
+      version: "1",
+      target: "aarch64-linux-android",
+      entries: android.entries,
+    });
+    expect(text).toContain("Android libraries in the program: 3\n");
+    expect(text).toContain(
+      "\n== Android libraries in the program ==\n\nandroidx.core:core 1.9.0\n",
+    );
+    // The Apache text once, used by both Apache libraries; the NOTICE content.
+    expect(text.split("The standard Apache text.").length).toBe(2);
+    expect(text).toContain(
+      "Used by: library androidx.core:core 1.9.0,\n  library com.fasterxml.jackson.core:jackson-core 2.15.3\n\nThe standard Apache text.",
+    );
+    expect(text).toContain("Jackson is a high-performance JSON processor.");
+    expect(text).toContain("The Example terms: https://example.com/terms");
+    // The by-name entry is only for Android; an unknown licence and a missing text fail.
+    expect(
+      androidEntries(reviewed, allow, STANDARD, "aarch64-linux-android", () => {
+        throw new Error("no such file");
+      }).problems,
+    ).toEqual([
+      "Android library com.fasterxml.jackson.core:jackson-core 2.15.3: cannot read scripts/notices/android/jackson-NOTICE.txt: no such file",
+      "Android library com.fasterxml.jackson.core:jackson-core 2.15.3: cannot read scripts/notices/android/jackson-NOTICE.txt: no such file",
+    ]);
+    expect(
+      androidEntries(reviewed, allow, STANDARD, "x86_64-linux-android", readFile).problems,
+    ).toEqual([
+      'Android library com.example:terms 1.0.0 has the licence "LicenseRef-Example-Terms", which is not on the allow list scripts/notices/allow.json (allowedFor allows it by name only for aarch64-linux-android, not for x86_64-linux-android)',
+    ]);
+    const unknown = {
+      libraries: [{ group: "g", name: "n", version: "1", licence: "EPL-2.0" }],
+    };
+    expect(androidEntries(unknown, allow, STANDARD, "aarch64-linux-android").problems).toEqual([
+      'Android library g:n 1 has the licence "EPL-2.0", which is not on the allow list scripts/notices/allow.json',
+      "Android library g:n 1: no text of EPL-2.0 in scripts/notices/texts/ or in licenceTexts of scripts/notices/android-libraries.json",
+      "Android library g:n 1 has no licence text",
+    ]);
+    // Only an Android target has the section; another file has no such line.
+    expect(isAndroidTarget("aarch64-linux-android")).toBe(true);
+    expect(isAndroidTarget("x86_64-linux-android")).toBe(true);
+    expect(isAndroidTarget("aarch64-apple-ios")).toBe(false);
+    expect(isAndroidTarget("x86_64-unknown-linux-gnu")).toBe(false);
+    expect(renderNotices({ product: "P", version: "1", target: "t", entries: [] })).not.toContain(
+      "Android libraries",
+    );
+  });
+
+  test("a reviewed text entry can add the standard texts that the file refers to (#611)", () => {
+    const pkg = crate("cesu", "1.0.0", "Apache-2.0 OR MIT", {
+      "COPYRIGHT-RUST.txt": `Licensed under the Apache License, Version 2.0 or the MIT license.\n\n${MIT_FILE}`,
+    });
+    const crates = cratesOf("cesu v1.0.0", metadataOf([pkg]));
+    const entry = (standardTexts) => ({
+      kind: "crate",
+      name: "cesu",
+      version: "1.0.0",
+      path: "COPYRIGHT-RUST.txt",
+      licence: "Apache-2.0 OR MIT",
+      standardTexts,
+      reason: "A test.",
+    });
+    const allow = { allowed: ["Apache-2.0 OR MIT"], waitForOwner: [] };
+    const added = checkPackages(crates, allow, STANDARD, {
+      accept: [entry(["Apache-2.0", "MIT"])],
+    });
+    expect(added.problems).toEqual([]);
+    expect(added.entries[0].texts).toHaveLength(3);
+    expect(added.entries[0].texts.slice(1)).toEqual([STANDARD["Apache-2.0"], STANDARD.MIT]);
+    const plain = checkPackages(crates, allow, STANDARD, { accept: [entry(undefined)] });
+    expect(plain.entries[0].texts).toHaveLength(1);
+    const missing = checkPackages(crates, allow, STANDARD, { accept: [entry(["Zlib"])] });
+    expect(missing.problems).toEqual([
+      "crate cesu 1.0.0: its entry of scripts/notices/accept.json names the standard text Zlib, which scripts/notices/texts/ does not have",
+    ]);
+  });
+
+  test("the phone file has the SHA-256 of its inputs; the desktop file has none (#611)", () => {
+    const files = phoneInputFiles();
+    for (const file of [
+      "mobile/src-tauri/Cargo.lock",
+      "mobile/src-tauri/Cargo.toml",
+      "package.json",
+      "pnpm-lock.yaml",
+      "rust-toolchain.toml",
+      "scripts/third-party-notices.mjs",
+      "scripts/android-libraries.mjs",
+      "scripts/notices/allow.json",
+      "scripts/notices/android-libraries.json",
+      "scripts/notices/texts/Apache-2.0.txt",
+    ]) {
+      expect(files, file).toContain(file);
+    }
+    expect(files).toEqual([...files].sort());
+    expect(inputsHash()).toMatch(/^[0-9a-f]{64}$/);
+    // Another byte in one input gives another hash.
+    const copy = mkdtempSync(join(tmpdir(), "aichatrooms-inputs-"));
+    try {
+      for (const file of files) {
+        mkdirSync(dirname(join(copy, file)), { recursive: true });
+        writeFileSync(join(copy, file), readFileSync(join(root, file)));
+      }
+      expect(inputsHash(copy)).toBe(inputsHash());
+      // Each input counts, also the toolchain and the manifest (review round 2).
+      for (const file of [
+        "mobile/src-tauri/Cargo.lock",
+        "rust-toolchain.toml",
+        "mobile/src-tauri/Cargo.toml",
+      ]) {
+        writeFileSync(join(copy, file), "changed");
+        expect(inputsHash(copy), file).not.toBe(inputsHash());
+        writeFileSync(join(copy, file), readFileSync(join(root, file)));
+      }
+    } finally {
+      rmSync(copy, { recursive: true, force: true });
+    }
+    const hash = "a".repeat(64);
+    const phone = renderNotices({
+      product: "P",
+      version: "1",
+      target: "t",
+      entries: [],
+      inputs: hash,
+    });
+    expect(phone).toContain(`\n\n${INPUTS_LINE}${hash}\n\n`);
+    expect(`${INPUTS_LINE}${hash}`.length).toBeLessThanOrEqual(80);
+    expect(renderNotices({ product: "P", version: "1", target: "t", entries: [] })).not.toContain(
+      INPUTS_LINE,
+    );
+  });
+
+  test("an Android or iOS target writes the file of the phone app (#611)", () => {
+    for (const target of [...PHONE_TARGETS, "x86_64-linux-android", "aarch64-apple-ios-sim"]) {
+      expect(isPhoneTarget(target), target).toBe(true);
+    }
+    for (const target of [
+      ...RELEASE_TARGETS,
+      "aarch64-unknown-linux-gnu",
+      "aarch64-apple-darwin",
+    ]) {
+      expect(isPhoneTarget(target), target).toBe(false);
+    }
+    expect(APPS.phone.manifest).toBe(join("mobile", "src-tauri", "Cargo.toml"));
+    expect(APPS.phone.out).toBe(PHONE_OUT);
+    expect(APPS.phone.targets).toBe(PHONE_TARGETS);
+    expect(APPS.desktop.targets).toBe(RELEASE_TARGETS);
+    // The phone crate is its own workspace: its file has a lock file of its own.
+    const manifest = readFileSync(join(root, APPS.phone.manifest), "utf8");
+    expect(manifest).toMatch(/^\[workspace\]$/m);
+    expect(readFileSync(join(root, "mobile", "src-tauri", "Cargo.lock"), "utf8")).toContain(
+      'name = "aichatrooms-phone"',
+    );
+    // The overlay of the phone builds gives PHONE_OUT to Tauri.
+    const overlay = JSON.parse(
+      readFileSync(join(root, "mobile", "src-tauri", "tauri.notices.conf.json"), "utf8"),
+    );
+    expect(
+      Object.keys(overlay.bundle.resources).map((path) => join("mobile", "src-tauri", path)),
+    ).toEqual([PHONE_OUT]);
+  });
+
+  test("the crates of the other workspace of the repository are the app itself (#611)", () => {
+    const shared = crate("shared", "0.1.0", "MIT", {}, { id: "path+shared@0.1.0" });
+    const other = crate("other", "1.0.0", "MIT");
+    const metadata = metadataOf([shared, other]);
+    const output = "app v1.0.0\nshared v0.1.0 (/repo/shared)\nother v1.0.0";
+    expect(cratesOf(output, metadata).map((c) => c.name)).toEqual(["other", "shared"]);
+    expect(cratesOf(output, metadata, ["path+shared@0.1.0"]).map((c) => c.name)).toEqual(["other"]);
+  });
+
+  test("the phone file names the phone app in its first line, in lines of 80 characters", () => {
+    const text = renderNotices({
+      product: "AI Chatrooms phone app",
+      version: "1.0.0",
+      target: "aarch64-linux-android",
+      entries: [],
+    });
+    expect(text.split("\n")[0]).toBe(
+      `${FIRST_LINE}AI Chatrooms phone app 1.0.0 (Rust target aarch64-linux-android)`,
+    );
+    const intro = text.split("\n\n")[1];
+    expect(intro.startsWith("AI Chatrooms phone app contains code of the projects below.")).toBe(
+      true,
+    );
+    for (const line of intro.split("\n")) expect(line.length).toBeLessThanOrEqual(80);
+    expect(intro.replace(/\n/g, " ")).toContain(
+      "A licence file in a subfolder of a package is under its path in the package.",
+    );
   });
 
   test("a package that waits for the owner is also a warning of GitHub Actions", () => {
