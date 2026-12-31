@@ -37,12 +37,7 @@
     "Zlib",
     "Zlib OR Apache-2.0 OR MIT"
   ],
-  "waitForOwner": [
-    {
-      "expression": "MPL-2.0",
-      "reason": "TEMPORARY, for the proof runs of #611 only: cssparser, dtoa-short and selectors on Android."
-    }
-  ],
+  "waitForOwner": [],
   "allowedFor": [
     {
       "kind": "crate",
