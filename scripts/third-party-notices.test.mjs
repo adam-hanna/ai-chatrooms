@@ -16,9 +16,12 @@ import {
   cargoTreeArgs,
   checkNoticesFile,
   checkPackages,
+  checkTargets,
   classifyText,
   cleanText,
+  coveredApps,
   cratesOf,
+  entryApps,
   FETCH_HINT,
   FIRST_LINE,
   isLicenceName,
@@ -26,6 +29,7 @@ import {
   LIMITS,
   licenceFiles,
   licenceIds,
+  lockPackages,
   longerThanKnown,
   normalizeExpression,
   npmPackagesOf,
@@ -42,6 +46,7 @@ import {
   targetsToCheck,
   vendoredOf,
   warningLines,
+  warnsFor,
 } from "./third-party-notices.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -726,7 +731,7 @@ describe("the parts of the run", () => {
     ]);
   });
 
-  test("each run checks each release target of both apps, the target of the file first", () => {
+  test("a desktop file checks the desktop targets; a phone file only its target (#611)", () => {
     expect(RELEASE_TARGETS).toEqual([
       "aarch64-apple-darwin",
       "x86_64-pc-windows-msvc",
@@ -734,22 +739,76 @@ describe("the parts of the run", () => {
     ]);
     // The targets of the jobs `android` and `ios` of release.yml (#611).
     expect(PHONE_TARGETS).toEqual(["aarch64-linux-android", "aarch64-apple-ios"]);
-    const all = [
-      ...RELEASE_TARGETS.map((target) => `desktop ${target}`),
-      ...PHONE_TARGETS.map((target) => `phone ${target}`),
-    ];
-    const debugTargets = ["x86_64-linux-android", "aarch64-apple-ios-sim"];
-    for (const target of [
-      ...RELEASE_TARGETS,
-      ...PHONE_TARGETS,
-      ...debugTargets,
-      "aarch64-unknown-linux-gnu",
-    ]) {
+    const desktop = RELEASE_TARGETS.map((target) => `desktop ${target}`);
+    for (const target of [...RELEASE_TARGETS, "aarch64-unknown-linux-gnu"]) {
       const targets = targetsToCheck(target).map((each) => `${each.app} ${each.target}`);
-      const app = isPhoneTarget(target) ? "phone" : "desktop";
-      expect(targets[0]).toBe(`${app} ${target}`);
-      expect([...targets].sort()).toEqual([...new Set([`${app} ${target}`, ...all])].sort());
+      expect(targets[0]).toBe(`desktop ${target}`);
+      expect([...targets].sort()).toEqual([...new Set([`desktop ${target}`, ...desktop])].sort());
     }
+    for (const target of [...PHONE_TARGETS, "x86_64-linux-android", "aarch64-apple-ios-sim"]) {
+      expect(targetsToCheck(target)).toEqual([{ app: "phone", target }]);
+    }
+  });
+
+  test("--check: each release target of one app or of both, and which apps a run covers", () => {
+    const names = (builds) => builds.map((each) => `${each.app} ${each.target}`);
+    expect(names(checkTargets("phone"))).toEqual(PHONE_TARGETS.map((t) => `phone ${t}`));
+    expect(names(checkTargets("desktop"))).toEqual(RELEASE_TARGETS.map((t) => `desktop ${t}`));
+    expect(names(checkTargets("all"))).toEqual([
+      ...RELEASE_TARGETS.map((t) => `desktop ${t}`),
+      ...PHONE_TARGETS.map((t) => `phone ${t}`),
+    ]);
+    expect(() => checkTargets("tablet")).toThrow(/desktop, phone or all/);
+    expect(coveredApps(checkTargets("all"))).toEqual(["desktop", "phone"]);
+    expect(coveredApps(checkTargets("phone"))).toEqual(["phone"]);
+    expect(coveredApps(targetsToCheck("x86_64-pc-windows-msvc"))).toEqual(["desktop"]);
+    // One phone target is not the whole phone app.
+    expect(coveredApps(targetsToCheck("aarch64-linux-android"))).toEqual([]);
+  });
+
+  test("an unused entry warns only from a run that checked each app that it is for", () => {
+    const locks = {
+      desktop: lockPackages(
+        '[[package]]\nname = "both"\nversion = "1.0.0"\n\n[[package]]\nname = "glib"\nversion = "0.22.0"\n',
+      ),
+      phone: lockPackages(
+        '[[package]]\nname = "both"\nversion = "1.0.0"\n\n[[package]]\nname = "jni"\nversion = "0.21.1"\nsource = "registry"\n',
+      ),
+    };
+    expect([...locks.phone].sort()).toEqual(["both", "both@1.0.0", "jni", "jni@0.21.1"]);
+    expect(entryApps("crate", "glib@0.22.0", locks)).toEqual(["desktop"]);
+    expect(entryApps("crate", "jni", locks)).toEqual(["phone"]);
+    expect(entryApps("crate", "both@1.0.0", locks)).toEqual(["desktop", "phone"]);
+    expect(entryApps("crate", "gone@1.0.0", locks)).toEqual([]);
+    expect(entryApps("npm", "react@19.0.0", locks)).toEqual(["desktop", "phone"]);
+    expect(entryApps("licence", "MIT", locks)).toEqual(["desktop", "phone"]);
+    expect(warnsFor(["desktop"], ["desktop"])).toBe(true);
+    expect(warnsFor(["phone"], ["desktop"])).toBe(false);
+    expect(warnsFor(["desktop", "phone"], ["desktop"])).toBe(false);
+    expect(warnsFor(["desktop", "phone"], ["desktop", "phone"])).toBe(true);
+    expect(warnsFor([], ["phone"])).toBe(true);
+    expect(warnsFor([], [])).toBe(false);
+  });
+
+  test("an allowedFor entry with targets allows its licence only in the program of those targets", () => {
+    const pkg = crate("mpl", "1.0.0", "MPL-2.0", { LICENSE: "Mozilla Public License Version 2.0" });
+    const allow = {
+      allowed: [],
+      waitForOwner: [],
+      allowedFor: [
+        { kind: "crate", name: "mpl", expression: "MPL-2.0", targets: ["aarch64-linux-android"] },
+      ],
+    };
+    const crates = cratesOf("mpl v1.0.0", metadataOf([pkg]));
+    const on = (target) => checkPackages(crates, allow, STANDARD, { target }).problems;
+    expect(on("aarch64-linux-android")).toEqual([]);
+    expect(on("aarch64-apple-ios")).toEqual([
+      'crate mpl 1.0.0 has the licence "MPL-2.0", which is not on the allow list scripts/notices/allow.json (allowedFor allows it by name only for aarch64-linux-android, not for aarch64-apple-ios)',
+    ]);
+    expect(on(undefined)).toHaveLength(1);
+    // With no targets, the entry allows it in each program.
+    const anyTarget = { ...allow, allowedFor: [{ ...allow.allowedFor[0], targets: undefined }] };
+    expect(checkPackages(crates, anyTarget, STANDARD, { target: "x" }).problems).toEqual([]);
   });
 
   test("an Android or iOS target writes the file of the phone app (#611)", () => {

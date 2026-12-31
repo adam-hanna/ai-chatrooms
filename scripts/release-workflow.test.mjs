@@ -1483,9 +1483,19 @@ describe("the phone in ci.yml", () => {
     expect(phone).toContain("    needs: phone_changes");
     expect(phone).toContain("    if: needs.phone_changes.outputs.phone == 'true'");
     const text = phone.join("\n");
-    for (const script of ["pnpm phone:fmt:check", "pnpm phone:lint", "pnpm phone:test"]) {
+    for (const script of [
+      "pnpm phone:fmt:check",
+      "pnpm phone:lint",
+      "pnpm phone:test",
+      // The licence notices of both phone targets (#611), after the install.
+      "node scripts/third-party-notices.mjs --check phone",
+    ]) {
       expect(text).toContain(`run: ${script}`);
     }
+    expect(text.indexOf("run: pnpm install --frozen-lockfile")).toBeGreaterThan(0);
+    expect(text.indexOf("run: pnpm install --frozen-lockfile")).toBeLessThan(
+      text.indexOf("--check phone"),
+    );
     expect(text).toContain("workspaces: mobile/src-tauri");
     expect(ciJobs.get("phone_changes")).toContain("    timeout-minutes: 5");
   });
@@ -1510,6 +1520,9 @@ describe("the phone in ci.yml", () => {
     ["rust-toolchain.toml", true],
     ["package.json", true],
     [".github/workflows/ci.yml", true],
+    ["scripts/notices/allow.json", true],
+    ["scripts/third-party-notices.mjs", true],
+    ["scripts/third-party-notices.test.mjs", false],
     ["src/App.tsx", false],
     ["src-tauri/src/lib.rs", false],
     ["src-tauri/remoteX/a.rs", false],

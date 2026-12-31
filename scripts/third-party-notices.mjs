@@ -1,6 +1,7 @@
 // The licence notices of the third-party code that ships in the app (#605).
 //
-// Usage: `pnpm notices [--target <Rust target>] [--out <file>]`.
+// Usage: `pnpm notices [--target <Rust target>] [--out <file>]`, or
+// `pnpm notices --check <desktop|phone|all>` (checks, writes no file).
 //
 // The script writes one text file, THIRD-PARTY-NOTICES.txt, with the name, the
 // version, the licence and the licence texts of each third-party package that
@@ -69,12 +70,23 @@
 // expression, when a package has no licence text and no standard text exists
 // for a licence of its expression, when its expression is not on the allow
 // list scripts/notices/allow.json, or when a text of a subfolder has a licence
-// that is not allowed. It checks each release target of the two apps each
-// time (the three desktop targets and the two phone targets), also when it
-// writes the file of one target, so that the bundle of the CI of a pull
-// request also finds a new licence of Windows, Linux, Android or iOS. cargo
-// thus needs the source of each crate of these targets: a machine that built
-// only for its own target needs the network one time.
+// that is not allowed. The file of a desktop target checks the three desktop
+// targets, also when it writes the file of one target, so that the bundle of
+// the CI of a pull request also finds a new licence of Windows or Linux. The
+// file of a phone target checks only that target (#611). So a licence of one
+// app never stops the build of the other app. `--check <desktop|phone|all>`
+// checks each release target of the app (or of both) and writes no file:
+// the job `phone` of ci.yml runs `--check phone`, so that a pull request
+// that changes the phone sees a licence fault of the phone early. cargo thus
+// needs the source of each crate of these targets: a machine that built only
+// for its own target needs the network one time.
+//
+// A run that checks each release target of an app also warns about each
+// entry of the data files that no package of those targets uses, when the
+// entry is only for that app (a crate of the lock file of that app only, by
+// scripts/notices/*.json). An entry for both apps (an npm package, a licence
+// expression of allowed, a crate of both lock files) gets the warning only
+// from `--check all`.
 //
 // The file is the same for the same tree: it has no time, no path of the build
 // machine and no data of the person who builds it. The packages are sorted by
@@ -101,7 +113,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
@@ -678,7 +690,8 @@ function acceptedText(pkg, path, accept) {
 
 /**
  * Finds the licence texts of each package and checks each one against the
- * allow list. The options: `skip` (the rules of scripts/notices/skip.json),
+ * allow list. The options: `target` (the Rust target of the program, for an
+ * entry of `allowedFor` with `targets`), `skip` (the rules of scripts/notices/skip.json),
  * `accept` (the entries of scripts/notices/accept.json), `cache` (a Map that
  * keeps the files of each folder between two calls) and `limits`. Returns
  * `{ entries, problems, waiting, used, notes, usedRules, usedAccepts }`:
@@ -693,15 +706,29 @@ function acceptedText(pkg, path, accept) {
  * of accept.json names it. The licence of that entry then counts too.
  */
 export function checkPackages(packages, allow, standardTexts, options = {}) {
-  const { skip = [], accept = [], cache = new Map(), limits = LIMITS } = options;
+  const { skip = [], accept = [], cache = new Map(), limits = LIMITS, target } = options;
   const allowed = new Set(allow.allowed);
   const waitFor = new Set((allow.waitForOwner ?? []).map((entry) => entry.expression));
   // A licence that the owner allowed for one package by name: another
-  // package with the same licence is still not on the list.
-  const allowedFor = (pkg, expression) =>
-    (allow.allowedFor ?? []).some(
+  // package with the same licence is still not on the list. An entry with
+  // `targets` allows it only in the program of those Rust targets.
+  const byName = (pkg, expression) =>
+    (allow.allowedFor ?? []).filter(
       (each) => each.kind === pkg.kind && each.name === pkg.name && each.expression === expression,
     );
+  const allowedFor = (pkg, expression) =>
+    byName(pkg, expression).some(
+      (each) =>
+        each.targets === undefined || (target !== undefined && each.targets.includes(target)),
+    );
+  // The words of a problem for a licence that an entry allows by name only
+  // for other targets.
+  const otherTargets = (pkg, expression) => {
+    const targets = byName(pkg, expression).flatMap((each) => each.targets ?? []);
+    return targets.length === 0
+      ? ""
+      : ` (allowedFor allows it by name only for ${targets.join(", ")}, not for ${target ?? "this build"})`;
+  };
   const problems = [];
   const waiting = [];
   const used = new Set();
@@ -723,7 +750,7 @@ export function checkPackages(packages, allow, standardTexts, options = {}) {
       waiting.push(`${label}: ${expression}`);
     } else if (!allowed.has(expression)) {
       problems.push(
-        `${label} has the licence "${expression}", which is not on the allow list scripts/notices/allow.json`,
+        `${label} has the licence "${expression}", which is not on the allow list scripts/notices/allow.json${otherTargets(pkg, expression)}`,
       );
     }
     let files = pkg.files;
@@ -807,7 +834,7 @@ export function checkPackages(packages, allow, standardTexts, options = {}) {
           waiting.push(`${label}: ${id} in ${file.name}`);
         } else if (!allowed.has(id)) {
           problems.push(
-            `${label} has the licence ${id} in ${file.name}; its package data does not name it, and the allow list scripts/notices/allow.json does not have it by itself`,
+            `${label} has the licence ${id} in ${file.name}; its package data does not name it, and the allow list scripts/notices/allow.json does not have it by itself${otherTargets(pkg, id)}`,
           );
         }
       }
@@ -1017,18 +1044,74 @@ export function rustcInfo(text) {
 }
 
 /**
- * The builds that one run checks, as `{ app, target }`: the target of the
- * file first, then each other release target of the desktop app and of the
- * phone app. Each run checks each release target of both apps.
+ * The builds that the run for the file of `target` checks, as
+ * `{ app, target }`, the target of the file first. A desktop target also
+ * checks the other desktop release targets. A phone target checks only
+ * itself (#611): a licence of one app never stops the build of the other.
  */
 export function targetsToCheck(target) {
-  const first = { app: isPhoneTarget(target) ? "phone" : "desktop", target };
-  const others = Object.values(APPS).flatMap((app) =>
-    app.targets
-      .filter((other) => other !== target)
-      .map((other) => ({ app: app.name, target: other })),
-  );
-  return [first, ...others];
+  if (isPhoneTarget(target)) return [{ app: "phone", target }];
+  return [
+    { app: "desktop", target },
+    ...RELEASE_TARGETS.filter((other) => other !== target).map((other) => ({
+      app: "desktop",
+      target: other,
+    })),
+  ];
+}
+
+/** The builds of `--check <desktop|phone|all>`: each release target of the app, or of both. */
+export function checkTargets(which) {
+  const apps = which === "all" ? Object.values(APPS) : [APPS[which]];
+  if (apps.some((app) => app === undefined)) {
+    throw new NoticesError(`--check takes desktop, phone or all, not "${which}"`);
+  }
+  return apps.flatMap((app) => app.targets.map((target) => ({ app: app.name, target })));
+}
+
+/** The apps whose release targets are each in `builds`. */
+export function coveredApps(builds) {
+  return Object.values(APPS)
+    .filter((app) =>
+      app.targets.every((target) =>
+        builds.some((each) => each.app === app.name && each.target === target),
+      ),
+    )
+    .map((app) => app.name);
+}
+
+/** The packages of the text of a Cargo.lock: a Set of `name` and of `name@version`. */
+export function lockPackages(text) {
+  const found = new Set();
+  for (const block of text.split(/^\[\[package\]\]$/m).slice(1)) {
+    const name = /^name = "([^"]+)"$/m.exec(block)?.[1];
+    const version = /^version = "([^"]+)"$/m.exec(block)?.[1];
+    if (name !== undefined) {
+      found.add(name);
+      if (version !== undefined) found.add(`${name}@${version}`);
+    }
+  }
+  return found;
+}
+
+/**
+ * The apps that an entry of the data files is for: an npm package and a
+ * licence expression are for both, a crate for each app whose lock file has
+ * it (`locks`: app name -> `lockPackages`). `key` is `name@version`, or the
+ * name for an entry of each version.
+ */
+export function entryApps(kind, key, locks) {
+  if (kind !== "crate") return Object.keys(APPS);
+  return Object.keys(APPS).filter((app) => locks[app]?.has(key));
+}
+
+/**
+ * True when the run warns about an unused entry for `apps`: the run checked
+ * each release target of each such app. An entry for no app (a crate of no
+ * lock file) gets the warning from each run that checked one whole app.
+ */
+export function warnsFor(apps, covered) {
+  return apps.length === 0 ? covered.length > 0 : apps.every((app) => covered.includes(app));
 }
 
 /**
@@ -1112,17 +1195,23 @@ export function main(argv, env = process.env) {
   try {
     const { values } = parseArgs({
       args: argv.filter((arg) => arg !== "--"),
-      options: { target: { type: "string" }, out: { type: "string" } },
+      options: { target: { type: "string" }, out: { type: "string" }, check: { type: "string" } },
       strict: true,
     });
+    if (values.check !== undefined && (values.target !== undefined || values.out !== undefined)) {
+      throw new NoticesError("--check writes no file: give no --target and no --out with it");
+    }
     const rustc = rustcInfo(run("rustc", ["-vV"]));
     const target = values.target ?? rustc.host;
-    const targets = targetsToCheck(target);
-    const written = APPS[targets[0].app];
-    const out = resolve(root, values.out ?? written.out);
-    // The metadata of each app: the phone crate has its own lock file.
+    const targets =
+      values.check === undefined ? targetsToCheck(target) : checkTargets(values.check);
+    const written = values.check === undefined ? APPS[targets[0].app] : undefined;
+    // The metadata of each app that the run checks: the phone crate has its
+    // own lock file.
     const apps = {};
-    for (const each of Object.values(APPS)) {
+    for (const each of Object.values(APPS).filter((app) =>
+      targets.some((build) => build.app === app.name),
+    )) {
       const metadata = JSON.parse(
         run(
           "cargo",
@@ -1136,8 +1225,22 @@ export function main(argv, env = process.env) {
       }
       apps[each.name] = { ...each, metadata, pkg };
     }
-    const own = Object.values(apps).flatMap((each) => each.metadata.workspace_members);
-    const tauri = JSON.parse(readFileSync(join(root, written.config), "utf8"));
+    // The crates of the repository itself (the members of each workspace and
+    // the path crates in the repository, such as the shared crate of the
+    // phone app) are not listed.
+    const own = Object.values(apps).flatMap((each) =>
+      each.metadata.packages
+        .filter((p) => p.source == null && !relative(root, p.manifest_path).startsWith(".."))
+        .map((p) => p.id),
+    );
+    // The lock files say which app an entry of the data files is for.
+    const locks = Object.fromEntries(
+      Object.values(APPS).map((app) => [
+        app.name,
+        lockPackages(readFileSync(join(root, dirname(app.manifest), "Cargo.lock"), "utf8")),
+      ]),
+    );
+    const covered = coveredApps(targets);
     const allow = JSON.parse(readFileSync(join(DATA, "allow.json"), "utf8"));
     const vendored = JSON.parse(readFileSync(join(DATA, "vendored.json"), "utf8"));
     const skip = JSON.parse(readFileSync(join(DATA, "skip.json"), "utf8")).folders;
@@ -1172,6 +1275,7 @@ export function main(argv, env = process.env) {
         skip,
         accept,
         cache,
+        target: each.target,
       });
       for (const problem of result.problems) {
         problems.set(problem, [...(problems.get(problem) ?? []), each.target]);
@@ -1185,22 +1289,30 @@ export function main(argv, env = process.env) {
     }
     const warnings = [...notes];
     const listed = [...allow.allowed, ...(allow.waitForOwner ?? []).map((e) => e.expression)];
-    for (const expression of listed.filter((e) => !used.has(e))) {
+    const warns = (kind, key) => warnsFor(entryApps(kind, key, locks), covered);
+    for (const expression of listed.filter((e) => !used.has(e) && warns("licence", e))) {
       warnings.push(`no package has the listed licence "${expression}": remove it from allow.json`);
     }
     for (const each of allow.allowedFor ?? []) {
-      if (!used.has(`${each.kind} ${each.name}: ${each.expression}`)) {
+      if (
+        !used.has(`${each.kind} ${each.name}: ${each.expression}`) &&
+        warns(each.kind, each.name)
+      ) {
         warnings.push(
           `no ${each.kind} ${each.name} has the licence "${each.expression}": remove its allowedFor entry from allow.json`,
         );
       }
     }
-    for (const rule of skip.filter((r) => !usedRules.has(r))) {
+    for (const rule of skip.filter(
+      (r) => !usedRules.has(r) && warns(r.kind, `${r.name}@${r.version}`),
+    )) {
       warnings.push(
         `no package is ${rule.kind} ${rule.name} ${rule.version}: remove its rule from skip.json`,
       );
     }
-    for (const entry of accept.filter((e) => !usedAccepts.has(e))) {
+    for (const entry of accept.filter(
+      (e) => !usedAccepts.has(e) && warns(e.kind, `${e.name}@${e.version}`),
+    )) {
       warnings.push(
         `no package has the text ${entry.path} of ${entry.kind} ${entry.name} ${entry.version}: remove its entry from accept.json`,
       );
@@ -1212,6 +1324,13 @@ export function main(argv, env = process.env) {
       for (const [problem, where] of problems) log(`FAIL: ${problem} (${where.join(", ")})`);
       return 1;
     }
+    const checked = targets.map((each) => `${each.target} (${each.app})`).join(", ");
+    if (written === undefined) {
+      log(`checked ${checked}; wrote no file (--check)`);
+      return 0;
+    }
+    const tauri = JSON.parse(readFileSync(join(root, written.config), "utf8"));
+    const out = resolve(root, values.out ?? written.out);
 
     const text = renderNotices({
       product: `${tauri.productName}${written.suffix}`,
@@ -1229,7 +1348,6 @@ export function main(argv, env = process.env) {
     const counts = SECTIONS.map(
       (s) => `${result0.entries.filter((e) => e.kind === s.kind).length} ${s.what}`,
     );
-    const checked = targets.map((each) => `${each.target} (${each.app})`).join(", ");
     log(
       `wrote ${NOTICES_FILE} of the ${written.name} app for ${target}: ${counts.join(", ")}; checked ${checked}`,
     );
