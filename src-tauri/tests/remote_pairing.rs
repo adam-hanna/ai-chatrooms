@@ -401,7 +401,10 @@ async fn the_phone_goes_away_while_the_panel_is_open_and_a_late_allow_pairs_noth
     })
     .await;
     assert!(rig.service.view().phones.is_empty());
-    assert!(rig.service.pairing_public_key().is_none());
+    // The late task tells first and ends the window after that, so the end
+    // can come a little after the tell (it failed at times under load).
+    wait_until(|| rig.service.pairing_public_key().is_none()).await;
+    assert!(rig.service.view().phones.is_empty());
 }
 
 #[tokio::test]
