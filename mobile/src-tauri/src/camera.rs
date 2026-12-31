@@ -3,7 +3,8 @@
 //! the webview gets no permission of a camera plugin (section 19.4).
 //!
 //! This small plugin loads the native class of each phone itself and calls
-//! its commands `requestPermissions`, `scan` and `cancel` from Rust. Both
+//! its commands `checkPermissions`, `requestPermissions`, `scan` and
+//! `cancel` from Rust. Both
 //! classes take the same commands and give the same answers.
 //!
 //! - Android: the class of the local plugin `mobile/plugins/scan` (#647,

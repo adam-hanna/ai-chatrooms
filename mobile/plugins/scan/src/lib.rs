@@ -11,6 +11,9 @@
 //! `tauri-plugin-barcode-scanner` that it replaces, so `src/camera.rs` of
 //! the phone crate calls it in the same way:
 //!
+//! - `checkPermissions` (from the `Plugin` class of Tauri): the state of the
+//!   camera permission, with no question. The answer has `camera`:
+//!   `"granted"`, `"denied"`, `"prompt"` or `"prompt-with-rationale"`.
 //! - `requestPermissions`: asks for the camera. The answer has `camera`:
 //!   `"granted"` or `"denied"`.
 //! - `scan`: reads one QR code. The answer has `content`, the text of the

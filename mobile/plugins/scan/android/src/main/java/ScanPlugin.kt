@@ -53,9 +53,9 @@ private const val CAMERA = "camera"
  * (section 19.4).
  *
  * The commands and their answers are those of the class of the barcode
- * plugin that this class replaces: `requestPermissions` (`camera`:
- * "granted" or "denied"), `scan` (`content`: the text of the code) and
- * `cancel`. The Rust of the phone keeps the rules of a scan
+ * plugin that this class replaces: `checkPermissions` (from the `Plugin`
+ * class of Tauri), `requestPermissions` (`camera`: "granted" or
+ * "denied"), `scan` (`content`: the text of the code) and `cancel`. The Rust of the phone keeps the rules of a scan
  * (`mobile/src-tauri/src/scan.rs`): one at a time, the time limit, and the
  * end when the app goes away or the user goes back.
  *
