@@ -2037,12 +2037,9 @@ async fn camera_rig() -> (Rig, Arc<ManualClock>) {
     (rig, clock)
 }
 
-/// Verify round 3 of PR #643, P0: the camera question, then a real trip to
-/// the background with no second "going away" (Android: the activity is
-/// already paused), then the answer before the return event (Android gives
-/// the answer before `onResume`). The answer to the camera question applies
-/// the return rule of the lock: the app locks, and the return after it
-/// keeps the lock.
+/// Verify round 3 of PR #643, P0: the answer to the camera question
+/// applies the return rule of the lock. A long time away locks at the
+/// answer, and the return event after it keeps the lock.
 #[tokio::test]
 async fn the_answer_after_a_long_time_away_locks_before_the_return() {
     let (rig, clock) = camera_rig().await;
@@ -2099,18 +2096,16 @@ async fn a_short_question_takes_the_cover_off_and_a_later_trip_still_locks() {
     assert!(rig.phone.is_locked(), "six minutes away lock");
 }
 
-/// The camera question for two minutes, then a real trip to the background
-/// of four minutes with no second "going away" (Android), then the answer
-/// at the return: the time away counts from the question, so it locks. A
-/// second "going away" during the question (not the question alone) makes
-/// the answer change nothing, and the time away stays for the return.
+/// The time away counts from the "going away" of the question, also when
+/// no other event came before the answer. A second "going away" during the
+/// question makes the answer change nothing, and the time away stays for
+/// the return.
 #[tokio::test]
 async fn the_time_away_counts_from_the_question() {
     let (rig, clock) = camera_rig().await;
     let mark = rig.phone.coming_back();
     rig.phone.going_away();
     clock.advance(Duration::from_secs(2 * 60));
-    // Home: no event. Four minutes later the user opens the app.
     clock.advance(Duration::from_secs(4 * 60));
     assert!(rig.phone.sheet_answered(mark));
     assert!(rig.phone.is_locked(), "six minutes since the question lock");
