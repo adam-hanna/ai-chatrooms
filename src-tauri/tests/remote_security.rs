@@ -26,6 +26,9 @@
 //!   and its removal have one line at the level info, with the short key of
 //!   the phone and no other data of it
 //!   (`each_change_of_a_phone_has_an_info_line_with_its_short_key`).
+//! - Section 9.7: a change of the list writes the counter entry of the key
+//!   store and never the device key
+//!   (`a_change_of_the_list_never_writes_the_device_key`).
 //!
 //! The real core with a `FakeProvider`, the real remote service on
 //! 127.0.0.1 with no relay, the key store in memory, raw frames of a phone.
@@ -48,6 +51,7 @@ use ai_chatrooms::commands::read_messages_with;
 use ai_chatrooms::model::{PermissionPreset, RoomId};
 use ai_chatrooms::remote::bridge::{self, Hook, Step};
 use ai_chatrooms::remote::endpoint::loopback_builder;
+use aichatrooms_remote::identity::Entry;
 use aichatrooms_remote::view::RemoteState;
 use aichatrooms_remote::wire::{
     self, CALL_FRAME_MAX, CONTROL_FRAME_MAX, Call, CloseCode, Confirmation, FromComputer,
@@ -429,4 +433,21 @@ async fn each_change_of_a_phone_has_an_info_line_with_its_short_key() {
     assert!(!text.contains(&hex_of(&phone)), "no full key in the log");
     assert!(!text.contains(body), "no body in the log");
     assert!(!text.contains("Pixel"), "no name of the phone in the log");
+}
+
+#[tokio::test]
+async fn a_change_of_the_list_never_writes_the_device_key() {
+    let rig = Rig::start(Options::default()).await;
+    let device_writes = rig.key_store.writes(Entry::DeviceKey);
+    let file_writes = rig.key_store.writes(Entry::FileKey);
+    let phone = rig.add_phone("Pixel").await;
+    guard("the removal", rig.service.revoke_phone(&hex_of(&phone)))
+        .await
+        .unwrap();
+    assert!(
+        rig.key_store.writes(Entry::FileKey) >= file_writes + 2,
+        "each change of the list writes the counter"
+    );
+    assert_eq!(rig.key_store.writes(Entry::DeviceKey), device_writes);
+    rig.stop().await;
 }
