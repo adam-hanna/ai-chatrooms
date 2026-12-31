@@ -474,6 +474,54 @@ describe("the data of the repository", () => {
   const allow = JSON.parse(readFileSync(join(data, "allow.json"), "utf8"));
   // The MPL-2.0 crates of the Android phone app (#611), allowed by name.
   const ANDROID_MPL = ["cssparser", "dtoa-short", "selectors"];
+  // The libraries of Google under their own terms in the Android program
+  // (#611), allowed by name: they wait for the word of the owner.
+  const GOOGLE_TERMS = [
+    ["com.google.android.gms:play-services-base", "LicenseRef-Android-SDK-License"],
+    ["com.google.android.gms:play-services-basement", "LicenseRef-Android-SDK-License"],
+    ["com.google.android.gms:play-services-tasks", "LicenseRef-Android-SDK-License"],
+    ["com.google.android.odml:image", "LicenseRef-Android-SDK-License"],
+    ["com.google.android.gms:play-services-mlkit-barcode-scanning", "LicenseRef-ML-Kit-Terms"],
+    ["com.google.mlkit:barcode-scanning-common", "LicenseRef-ML-Kit-Terms"],
+    ["com.google.mlkit:common", "LicenseRef-ML-Kit-Terms"],
+    ["com.google.mlkit:vision-common", "LicenseRef-ML-Kit-Terms"],
+    ["com.google.mlkit:vision-interfaces", "LicenseRef-ML-Kit-Terms"],
+  ];
+
+  test("the terms of Google only for the nine Android libraries by name, and not on another target (#611)", () => {
+    const texts = { "LicenseRef-Android-SDK-License": "t", "LicenseRef-ML-Kit-Terms": "t" };
+    const library = (name, licence) => {
+      const [group, artifact] = name.split(":");
+      return { group, name: artifact, version: "9.9.9", licence };
+    };
+    const problemsOf = (libraries, target) =>
+      androidEntries({ libraries }, allow, texts, target).problems;
+    const nine = GOOGLE_TERMS.map(([name, licence]) => library(name, licence));
+    expect(problemsOf(nine, "aarch64-linux-android")).toEqual([]);
+    // Another target (the x86_64 emulator, iOS) fails each one.
+    for (const target of ["x86_64-linux-android", "aarch64-apple-ios"]) {
+      expect(problemsOf(nine, target)).toHaveLength(9);
+    }
+    // A tenth library under these terms fails, and so does one of the nine
+    // under the other terms of Google.
+    expect(
+      problemsOf(
+        [
+          library("com.google.mlkit:face-detection", "LicenseRef-ML-Kit-Terms"),
+          library(
+            "com.google.android.gms:play-services-location",
+            "LicenseRef-Android-SDK-License",
+          ),
+          library("com.google.mlkit:common", "LicenseRef-Android-SDK-License"),
+        ],
+        "aarch64-linux-android",
+      ),
+    ).toEqual([
+      'Android library com.google.mlkit:face-detection 9.9.9 has the licence "LicenseRef-ML-Kit-Terms", which is not on the allow list scripts/notices/allow.json',
+      'Android library com.google.android.gms:play-services-location 9.9.9 has the licence "LicenseRef-Android-SDK-License", which is not on the allow list scripts/notices/allow.json',
+      'Android library com.google.mlkit:common 9.9.9 has the licence "LicenseRef-Android-SDK-License", which is not on the allow list scripts/notices/allow.json',
+    ]);
+  });
 
   test("MPL-2.0 only for option-ext and for the three Android crates, and not on another target (#611)", () => {
     const texts = Object.fromEntries(
@@ -611,18 +659,22 @@ describe("the data of the repository", () => {
       expect(allow.allowed).not.toContain(entry.expression);
       const decision = ANDROID_MPL.includes(entry.name)
         ? /^owner decision of \d{4}-\d{2}-\d{2}$|^waits for the owner \(asked on 2026-12-30\)$/
-        : /^owner decision of \d{4}-\d{2}-\d{2}$/;
+        : GOOGLE_TERMS.some(([name]) => name === entry.name)
+          ? /^owner decision of \d{4}-\d{2}-\d{2}$|^waits for the owner \(asked on 2026-12-31\)$/
+          : /^owner decision of \d{4}-\d{2}-\d{2}$/;
       expect(entry.decision).toMatch(decision);
       expect(entry.reason.length).toBeGreaterThan(20);
     }
     expect(allow.allowedFor.map((e) => `${e.kind} ${e.name}: ${e.expression}`)).toEqual([
       "crate option-ext: MPL-2.0",
       ...ANDROID_MPL.map((name) => `crate ${name}: MPL-2.0`),
+      ...GOOGLE_TERMS.map(([name, licence]) => `maven ${name}: ${licence}`),
     ]);
     // option-ext is in the program of each target; the three only on Android.
     expect(allow.allowedFor.map((e) => [e.name, e.targets])).toEqual([
       ["option-ext", undefined],
       ...ANDROID_MPL.map((name) => [name, ["aarch64-linux-android"]]),
+      ...GOOGLE_TERMS.map(([name]) => [name, ["aarch64-linux-android"]]),
     ]);
     // Each licence that the app may ship is compatible with the GPL 3 (#607).
     expect(notGpl3Compatible(allow)).toEqual([]);
