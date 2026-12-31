@@ -5,7 +5,9 @@
 //! - [`close`]: the table of section 13.1, the argument `--hidden` and the
 //!   start with no window.
 //! - [`tray`]: the tray icon and its menu, and the question before a quit.
-//! - [`autostart`]: the login item of the OS.
+//! - [`autostart`]: the login item of the OS. This module does not write
+//!   it: only a change of the user in the service of remote access does
+//!   (issue #624).
 //! - [`awake`]: "Keep the computer awake".
 //!
 //! Each file has a pure rule and a thin call to the OS behind a trait.
@@ -15,7 +17,7 @@
 //! each `remote://changed` and each [`TICK`], so a state that changed with
 //! no event (a stop of the updater, an event lost in a full lane of the
 //! window) is seen too. The tests give fakes of each trait: no test makes a
-//! tray icon, a login entry, a sleep lock or a panel of the machine.
+//! tray icon, a sleep lock or a panel of the machine.
 //!
 //! **Live state, not claims.** The fields of `remote::RemoteSettings` are
 //! claims of the file that are not checked. This module never reads them:
@@ -29,8 +31,8 @@
 //! change, and remote access comes back at the next start as the user left
 //! it.
 //!
-//! **Core code only.** The tray, its menu, the panels and the login item are
-//! calls of the core. The main window gets no new permission
+//! **Core code only.** The tray, its menu and the panels are calls of the
+//! core. The main window gets no new permission
 //! (`tests/tauri_hardening.rs`). Platform code stays in `process/platform*`:
 //! this module gets the click on the icon in the Dock
 //! (`platform::dock_reopen`) and the check of the library of the tray
@@ -54,7 +56,6 @@ use async_trait::async_trait;
 use tauri::{App, AppHandle, Listener as _, Manager as _, RunEvent, Runtime, Window};
 use tauri_plugin_dialog::{DialogExt as _, MessageDialogButtons, MessageDialogKind};
 
-use self::autostart::{LoginItem, LoginWorker, PluginLoginItem};
 use self::awake::{Awake, KeepAwakeOs};
 use self::close::{Away, CloseStep, StartSeen, StartStep};
 use self::tray::{TauriTray, TrayOs, TrayView};
@@ -116,7 +117,6 @@ pub enum RemoteSeen {
     /// The state of the service.
     View {
         state: RemoteState,
-        start_at_login: bool,
         stay_awake: StayAwake,
         phones: usize,
     },
@@ -127,7 +127,6 @@ impl RemoteSeen {
     pub fn of(view: &RemoteAccessView) -> Self {
         Self::View {
             state: view.state.clone(),
-            start_at_login: view.start_at_login,
             stay_awake: view.stay_awake,
             phones: view.phones.iter().filter(|phone| phone.connected).count(),
         }
@@ -172,10 +171,6 @@ pub struct Facts {
     pub closes: u64,
     pub core: CorePhase,
     pub remote: RemoteSeen,
-    /// The mark "off" of remote access exists. The loop reads it one time
-    /// for each period of the state `off` ([`Background::run`]); a read that
-    /// fails is `false`, so it changes nothing for the login item.
-    pub off_marked: bool,
     /// The main window shows and is not minimized. A failed read is `false`.
     pub window_shown: bool,
     /// A member is in a turn now. `None`: not read this time.
@@ -197,8 +192,6 @@ pub struct Wanted {
     /// A one-time act of the window.
     pub window: Option<WindowAct>,
     pub tray: Option<TrayView>,
-    /// `None`: no change of the login item.
-    pub login_item: Option<bool>,
     pub awake: bool,
 }
 
@@ -210,14 +203,6 @@ pub struct Engine {
     /// The last wish with no act of the window: the answer to a moment with
     /// old facts.
     last: Wanted,
-    /// Remote access was `on`, `starting` or `failed` in this run. Only then
-    /// is a later `off` a choice of the user for the login item: an `off` at
-    /// the start can be a slow read of the settings (review of PR #601,
-    /// P2-1). The service is `failed` only after a start that the file asked
-    /// for, and it leaves `failed` for `off` only by a "Turn off" or a
-    /// "Reset"; "Turn off" sets `off` before it writes the mark, so the
-    /// mark alone would come too late (verify 3, P3-A).
-    seen_on: bool,
     /// The time of a start with `--hidden` that is not decided yet.
     start: Option<Instant>,
     /// The window is away by the app, and how.
@@ -250,17 +235,6 @@ impl Engine {
             // A close came after the reads: the facts are old. The close
             // woke the loop, so the next moment reads again.
             return self.last.clone();
-        }
-        if facts.remote.on()
-            || matches!(
-                facts.remote,
-                RemoteSeen::View {
-                    state: RemoteState::Failed { .. },
-                    ..
-                }
-            )
-        {
-            self.seen_on = true;
         }
         if facts.window_shown {
             // The user brought the window back (the Dock, a second start).
@@ -304,18 +278,6 @@ impl Engine {
             };
             tray::tray_view(remote_on, self.away.is_some(), phones)
         };
-        let login_item = match &facts.remote {
-            RemoteSeen::View {
-                state,
-                start_at_login,
-                ..
-            } if !facts.update_hold => autostart::login_item_wanted(
-                state,
-                *start_at_login,
-                self.seen_on || facts.off_marked,
-            ),
-            _ => None,
-        };
         if facts.agents_work == Some(true) {
             self.last_work = Some(facts.now);
         }
@@ -330,13 +292,11 @@ impl Engine {
         self.last = Wanted {
             window: None,
             tray: tray.clone(),
-            login_item,
             awake,
         };
         Wanted {
             window,
             tray,
-            login_item,
             awake,
         }
     }
@@ -413,10 +373,6 @@ pub trait AppParts: Send + Sync {
     fn product(&self) -> String;
     fn remote(&self) -> RemoteSeen;
     fn update_hold(&self) -> bool;
-    /// The mark "off" of remote access exists. `None` when the app cannot
-    /// tell (no data directory yet, or a failed read). It blocks: a read of
-    /// the file system.
-    fn off_marked(&self) -> Option<bool>;
     /// The updater holds back an exit (it installs).
     fn holds_exit(&self) -> bool;
     /// The count of rooms where a member is in a turn.
@@ -439,7 +395,6 @@ pub struct Os {
     pub os: &'static str,
     pub window: Arc<dyn WindowOs>,
     pub tray: Arc<dyn TrayOs>,
-    pub login: Arc<dyn LoginItem>,
     pub awake: Awake,
     pub panels: Arc<dyn Panels>,
     pub app: Arc<dyn AppParts>,
@@ -449,15 +404,12 @@ pub struct Os {
 #[derive(Debug, Default)]
 struct Applied {
     tray: Option<TrayView>,
-    login_item: Option<bool>,
     awake: bool,
 }
 
-/// The tray, the close, the start at login and the stay awake of one run of
-/// the app. The app keeps it as Tauri state.
+/// The tray, the close and the stay awake of one run of the app. The app keeps it as Tauri state.
 pub struct Background {
     engine: Mutex<Engine>,
-    login: LoginWorker,
     applied: Mutex<Applied>,
     core: Mutex<CorePhase>,
     notify: tokio::sync::Notify,
@@ -471,7 +423,6 @@ impl Background {
     pub fn new(os: Os, hidden: Option<(Instant, Away)>) -> Self {
         Self {
             engine: Mutex::new(Engine::new(hidden)),
-            login: LoginWorker::new(Arc::clone(&os.login)),
             applied: Mutex::new(Applied::default()),
             core: Mutex::new(CorePhase::Starting),
             notify: tokio::sync::Notify::new(),
@@ -536,13 +487,6 @@ impl Background {
                 }
             }
         }
-        if wanted.login_item.is_some() && wanted.login_item != applied.login_item {
-            applied.login_item = wanted.login_item;
-            if let Some(on) = wanted.login_item {
-                // At most `autostart::WRITE_LIMIT`; a later answer is logged.
-                self.login.apply(on);
-            }
-        }
         if wanted.awake != applied.awake {
             applied.awake = wanted.awake;
             self.os.awake.set(wanted.awake);
@@ -553,32 +497,15 @@ impl Background {
     ///
     /// A step ends the loop in two ways only: the app ends (the engine is
     /// `ending`), or the blocking task of the step does not complete: a
-    /// panic of a call of the OS (the tray, the window, the login item), or
+    /// panic of a call of the OS (the tray or the window), or
     /// the stop of the runtime at the exit. Then [`Background::loop_failed`]
     /// logs it, releases the sleep lock and shows the window.
-    ///
-    /// The mark "off" matters only for an `off` at the start of a run (the
-    /// login item, [`Engine`]). So the loop reads it one time for each
-    /// period of the state `off`, in the blocking task, and not at each
-    /// moment: `off` is the usual state of a user with no remote access.
     pub async fn run(self: Arc<Self>) {
         let mut last_read: Option<Instant> = None;
-        let mut mark: Option<bool> = None;
         loop {
             let now = Instant::now();
             let closes = self.engine().closes();
             let remote = self.os.app.remote();
-            let is_off = matches!(
-                remote,
-                RemoteSeen::View {
-                    state: RemoteState::Off,
-                    ..
-                }
-            );
-            if !is_off {
-                mark = None;
-            }
-            let known_mark = mark;
             let agents_work = if remote.reads_agents()
                 && last_read.is_none_or(|at| now - at >= AGENTS_POLL)
             {
@@ -598,40 +525,24 @@ impl Background {
             let core = self.core();
             let update_hold = self.os.app.update_hold();
             let stepped = tokio::task::spawn_blocking(move || {
-                let off_marked = match known_mark {
-                    Some(marked) => marked,
-                    None if is_off => this.os.app.off_marked().unwrap_or_else(|| {
-                        tracing::debug!(
-                            "the mark \"off\" cannot be read: no change of the login item"
-                        );
-                        false
-                    }),
-                    None => false,
-                };
                 let facts = Facts {
                     now,
                     closes,
                     core,
                     remote,
-                    off_marked,
                     window_shown: this.os.window.shown(),
                     agents_work,
                     update_hold,
                 };
                 this.step(&facts);
-                off_marked
             })
             .await;
             if self.engine().ending() {
                 return;
             }
-            match stepped {
-                Ok(off_marked) if is_off => mark = Some(off_marked),
-                Ok(_) => {}
-                Err(error) => {
-                    self.loop_failed(&error.to_string());
-                    return;
-                }
+            if let Err(error) = stepped {
+                self.loop_failed(&error.to_string());
+                return;
             }
             tokio::select! {
                 () = self.notify.notified() => {}
@@ -772,7 +683,7 @@ impl Background {
         self.os.app.exit();
     }
 
-    /// The app ends: no more act of the window, the tray or the login item,
+    /// The app ends: no more act of the window or the tray,
     /// and the sleep lock goes. The OS also ends the lock with the process.
     pub fn end(&self) {
         self.engine().end();
@@ -969,15 +880,6 @@ impl<R: Runtime> AppParts for TauriApp<R> {
             .is_some_and(|hold| hold.is_on())
     }
 
-    fn off_marked(&self) -> Option<bool> {
-        // Not `remote::settings::off_marked`, which fails closed for remote
-        // access itself: here a failed read must change nothing.
-        let dir = self.data_dir()?;
-        dir.join(crate::remote::settings::OFF_FILE)
-            .try_exists()
-            .ok()
-    }
-
     fn holds_exit(&self) -> bool {
         self.0
             .try_state::<UpdateService>()
@@ -1053,8 +955,9 @@ pub fn start_window(window: &dyn WindowOs, hidden: bool, away: Away) -> Option<A
     Some(away)
 }
 
-/// The setup of the app: the window by the argument `--hidden`, the tray,
-/// the login item and the stay awake (sections 13.1 to 13.3).
+/// The setup of the app: the window by the argument `--hidden`, the tray
+/// and the stay awake (sections 13.1 and 13.3). The login item of section
+/// 13.2 belongs to the service of remote access (`remote::login`).
 pub fn on_setup<R: Runtime>(app: &App<R>) {
     let handle = app.handle().clone();
     let os = std::env::consts::OS;
@@ -1069,7 +972,6 @@ pub fn on_setup<R: Runtime>(app: &App<R>) {
         os,
         window,
         tray: Arc::new(TauriTray::new(handle.clone())),
-        login: Arc::new(PluginLoginItem(handle.clone())),
         awake: Awake::new(Box::new(KeepAwakeOs::new(&product))),
         panels: Arc::new(TauriPanels(handle.clone())),
         app: Arc::new(TauriApp(handle.clone())),
