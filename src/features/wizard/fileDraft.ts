@@ -264,15 +264,18 @@ export function fileDraft(
  * of `fills` on that provider, checked as the agent form checks them
  * (`roleFill`). A model that the list does not have goes back to the default
  * of the CLI, and an effort stays only when the model has the level. An
- * agent that the user changed after the import keeps its values.
+ * agent that the user changed or removed after the import keeps its values.
+ * `dropped` holds the fill of each agent of the draft whose model the check
+ * took away: the note names only these ({@link roleModelNote}).
  */
 export function withRoleModels(
   draft: WizardDraft,
   fills: readonly RoleModelFill[],
   provider: string,
   list: ModelOption[] | null,
-): WizardDraft {
+): { draft: WizardDraft; dropped: RoleModelFill[] } {
   let changed = false;
+  const dropped: RoleModelFill[] = [];
   const agents = draft.agents.map((item) => {
     const fill = fills.find((entry) => entry.key === item.key && entry.provider === provider);
     const agent = item.agent;
@@ -287,25 +290,22 @@ export function withRoleModels(
     const result = roleFill(list, fill.fill, agent);
     if (result.model === agent.model && result.effort === agent.effort) return item;
     changed = true;
+    if (result.model !== agent.model) dropped.push(fill);
     return { ...item, agent: { ...agent, model: result.model, effort: result.effort } };
   });
-  return changed ? { ...draft, agents } : draft;
+  return { draft: changed ? { ...draft, agents } : draft, dropped };
 }
 
 /**
- * The note of {@link withRoleModels}: each agent on `provider` whose role
- * default gave a model that the list does not have, or a model with no list.
+ * The note of {@link withRoleModels}: each agent whose role model the check
+ * took away, because the list does not have it or could not be read.
  */
 export function roleModelNote(
-  fills: readonly RoleModelFill[],
-  provider: string,
+  dropped: readonly RoleModelFill[],
   list: ModelOption[] | null,
 ): NotePart[] {
   const parts: NotePart[] = [];
-  for (const entry of fills) {
-    const model = entry.fill.model;
-    if (entry.provider !== provider || model === null) continue;
-    if (list?.some((option) => option.id === model)) continue;
+  for (const entry of dropped) {
     parts.push(
       ' Agent "',
       { untrusted: entry.name },

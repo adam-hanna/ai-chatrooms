@@ -310,8 +310,12 @@ export function Wizard(props: WizardProps): JSX.Element {
   const [repoCheck, setRepoCheck] = useState<RepoCheck | null>(null);
   const repoRequest = useRef(0);
   // Counts each load of a template or a file: the model check of a file
-  // import applies only to the draft of that import.
+  // import applies only to the draft of that import. (A late answer also
+  // finds no agent of its import, because each load gives new keys.)
   const loadRun = useRef(0);
+  // The draft of the last render, for the model check of a file import.
+  const draftNow = useRef(draft);
+  draftNow.current = draft;
   // The check that runs, so that Start waits for it and does not start a second one.
   const running = useRef<{ target: string; promise: Promise<CheckOutcome> } | null>(null);
   const saveButton = useRef<HTMLButtonElement>(null);
@@ -821,6 +825,8 @@ export function Wizard(props: WizardProps): JSX.Element {
       const result = fileDraft(file, providers, props.defaults, props.roomDefaults, newKey);
       guardrailsChosen.current = result.guardrailsChosen;
       setDraft(result.draft);
+      // The model check can answer before the next render.
+      draftNow.current = result.draft;
       setStartRun((count) => count + 1);
       setChecked(false);
       setSubmitError(null);
@@ -851,8 +857,15 @@ export function Wizard(props: WizardProps): JSX.Element {
     }
     function apply(provider: string, list: Parameters<typeof withRoleModels>[3]): void {
       if (loadRun.current !== run) return;
-      setDraft((current) => withRoleModels(current, fills, provider, list));
-      const note = roleModelNote(fills, provider, list);
+      // The note names only the agents that the check changed in the draft.
+      const base = draftNow.current;
+      const result = withRoleModels(base, fills, provider, list);
+      if (result.draft === base) return;
+      draftNow.current = result.draft;
+      setDraft((current) =>
+        current === base ? result.draft : withRoleModels(current, fills, provider, list).draft,
+      );
+      const note = roleModelNote(result.dropped, list);
       if (note.length > 0) {
         setTemplateNote((current) => [...(current ?? []), ...note]);
       }

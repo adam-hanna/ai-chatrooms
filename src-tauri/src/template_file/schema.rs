@@ -517,9 +517,17 @@ pub fn is_network_path(text: &str) -> bool {
     {
         return true;
     }
-    first.is_some_and(|c| c.is_ascii_alphabetic())
-        && second == Some(':')
-        && !third.is_some_and(separator)
+    is_drive_relative(text)
+}
+
+/// True when `text` starts with a drive letter and a colon with no separator
+/// after them (`C:folder`, `C:`): a path relative to the current folder of a
+/// drive on Windows. By the text only, on each system.
+pub fn is_drive_relative(text: &str) -> bool {
+    let mut chars = text.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.next() == Some(':')
+        && !chars.next().is_some_and(|c| c == '/' || c == '\\')
 }
 
 /// True when a part of `text` has the name of a device of Windows
@@ -551,19 +559,26 @@ pub const DEVICE_NAME_REFUSAL: &str = "a path with no part that has the name of 
      template file must work on each system, so the app refuses such a path on each system. \
      Rename the folder, or leave out repoPath and choose the folder in the wizard";
 
+/// The refusal of a part with a drive after the first part of `repoPath`
+/// (section 7.1). It holds no value of the file.
+pub const DRIVE_PART_REFUSAL: &str = "a path with no drive (such as X:) after its first part; on \
+     Windows such a part makes the rest of the path relative to that drive, so the path would \
+     not be the one that the file writes";
+
 /// The repository path of the file (section 7), by its text only: the core
 /// opens no file and no folder for it. An absent or empty path stays. A
 /// relative path is joined to `folder`, and `.` and `..` are removed from
 /// each path by their text. A path with `~` at the start and a network path
 /// ([`is_network_path`]) are refused. A path with a device name
 /// ([`has_device_name`]) is refused, in the text of the file and in the
-/// joined path. Returns `true` when the path is outside `folder`: the note of
-/// the wizard names it.
+/// joined path. A joined path relative to a drive is refused: on Windows a
+/// later part `X:` gives one. Returns `true` when the path is outside
+/// `folder`: the note of the wizard names it.
 ///
 /// # Errors
 ///
-/// [`FileError::Field`] for a path with `~`, a network path or a path with a
-/// device name.
+/// [`FileError::Field`] for a path with `~`, a network path, a path with a
+/// device name or a joined path relative to a drive.
 pub fn resolve_repo_path(
     given: &mut Value,
     room: &mut NewRoom,
@@ -603,6 +618,16 @@ pub fn resolve_repo_path(
             DEVICE_NAME_REFUSAL.to_owned(),
         ));
     }
+    // On Windows a later part `X:` replaces the joined path with a path
+    // relative to a drive. On another system the joined path starts with a
+    // separator, so a `:` in a folder name is never refused here.
+    if is_drive_relative(&resolved) {
+        return Err(FileError::field(
+            FIELD,
+            lines,
+            DRIVE_PART_REFUSAL.to_owned(),
+        ));
+    }
     let outside = !joined.starts_with(lexical_join(folder, "."));
     room.repo_path.clone_from(&resolved);
     if let Some(slot) = given.get_mut(FIELD) {
@@ -630,11 +655,17 @@ pub fn lexical_join(folder: &Path, relative: &str) -> PathBuf {
 /// The repository path as the export writes it (section 7): relative to
 /// `folder` when `folder` is the repository or a folder in it. `None` when
 /// `folder` is outside the repository: the file then has no `repoPath`, so
-/// that it holds no path of this computer, and the wizard asks for it.
+/// that it holds no path of this computer, and the wizard asks for it. Also
+/// `None` when the repository path has a device name ([`has_device_name`]):
+/// the import refuses the joined path of such a file, so the file gets no
+/// `repoPath` and imports again.
 pub fn exported_repo_path(repo_path: &str, folder: &Path) -> Option<String> {
     let repo = Path::new(repo_path);
     if repo_path.is_empty() || !repo.is_absolute() {
         return Some(repo_path.to_owned());
+    }
+    if has_device_name(repo_path) {
+        return None;
     }
     let folder = lexical_join(folder, ".");
     let rest = folder.strip_prefix(repo).ok()?;

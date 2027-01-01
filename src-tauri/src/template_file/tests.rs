@@ -185,6 +185,36 @@ fn the_export_writes_a_path_in_the_repository_as_relative_and_no_other_path() {
     assert_eq!(schema::exported_repo_path("", &other), some(""));
 }
 
+/// A repository under a folder with a device name: the export writes no
+/// `repoPath`, so that the file imports again in each encoding (the import
+/// refuses the joined path of `".."` there).
+#[test]
+fn the_export_of_a_repository_under_a_device_name_has_no_path_and_imports_again() {
+    let base = missing_folder();
+    for part in ["aux", "con.d"] {
+        let repo = base.join(part).join("repo");
+        let folder = repo.join("templates");
+        let mut spec = read(
+            br#"{"name": "r", "agents": [{"name": "a", "provider": "p"}]}"#,
+            Format::Json,
+            &folder,
+        )
+        .unwrap()
+        .room;
+        spec.repo_path = repo.to_string_lossy().into_owned();
+        assert_eq!(schema::exported_repo_path(&spec.repo_path, &folder), None);
+        assert!(read_repo_path("..", &folder).is_err(), "{part}");
+        for format in Format::ALL {
+            let text = write("t", &spec, *format, &folder).unwrap();
+            assert!(!text.contains("repoPath"), "{format:?}\n{text}");
+            let file = read(text.as_bytes(), *format, &folder).unwrap();
+            assert_eq!(file.given.get("repoPath"), None, "{format:?}");
+            assert_eq!(file.room.repo_path, "", "{format:?}");
+        }
+    }
+    assert!(!base.exists());
+}
+
 #[test]
 fn an_unknown_key_in_an_error_is_cut_and_escaped() {
     let long = "k".repeat(200);
@@ -360,6 +390,55 @@ fn a_device_name_is_refused_with_its_own_text_also_in_the_joined_path() {
     )
     .unwrap_err();
     assert!(!error.to_string().contains("Windows device"), "{error}");
+}
+
+/// A drive after the first part: on Windows the join gives a path relative
+/// to that drive, which the import refuses with its own text. On another
+/// system the joined path starts with a separator, and a `:` in a folder
+/// name stays valid. The rule reads the text only.
+#[test]
+fn a_drive_after_the_first_part_is_refused_by_the_joined_text() {
+    for text in ["X:", "X:y", "c:repo", r"X:y\z"] {
+        assert!(schema::is_drive_relative(text), "{text:?}");
+    }
+    for text in [
+        r"C:\repo",
+        "C:/repo",
+        "/work/X:y",
+        "/work/a:b",
+        "repo",
+        "",
+        "1:x",
+        ":x",
+    ] {
+        assert!(!schema::is_drive_relative(text), "{text:?}");
+    }
+    let base = missing_folder();
+    let work = base.join("work");
+    for path in ["a/X:y", r"a\X:\b", "a/b:c"] {
+        let joined = schema::lexical_join(&work, path);
+        let drive = schema::is_drive_relative(&joined.to_string_lossy());
+        match read_repo_path(path, &work) {
+            Err(FileError::Field { field, reason, .. }) => {
+                assert_eq!(field, "repoPath");
+                assert!(drive, "{path:?} is refused: {reason}");
+                assert_eq!(reason, schema::DRIVE_PART_REFUSAL, "{path:?}");
+            }
+            Ok(file) => {
+                assert!(!drive, "{path:?} is accepted as {:?}", file.room.repo_path);
+                assert_eq!(file.room.repo_path, joined.to_string_lossy(), "{path:?}");
+            }
+            Err(other) => panic!("{path:?}: {other:?}"),
+        }
+    }
+    // A `:` in a folder name of an absolute POSIX path is valid where the
+    // system takes such a path as absolute.
+    let absolute = base.join("a:b").join("repo");
+    if absolute.is_absolute() && !cfg!(windows) {
+        let file = read_repo_path(&absolute.to_string_lossy(), &work).unwrap();
+        assert_eq!(file.room.repo_path, absolute.to_string_lossy());
+    }
+    assert!(!base.exists());
 }
 
 /// An absolute path loses its `.` and `..` parts by their text, as a

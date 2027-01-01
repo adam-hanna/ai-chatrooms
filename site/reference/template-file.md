@@ -140,7 +140,7 @@ An error shows the name of the field and no value of the file. A check of the na
 A file can name a folder outside its own folder. The import refuses:
 
 - a network path: a path that starts with two slashes or backslashes, such as `\\server\share`, `//server/share` or `\\?\UNC\server\share`, and a path that starts with `\??\`,
-- a path relative to a drive, such as `C:repo`,
+- a path relative to a drive, such as `C:repo`, and a path with a drive after its first part, such as `repos/X:y` (on Windows such a part makes the rest relative to that drive; on macOS and Linux a `:` in a folder name stays valid),
 - a path with the name of a Windows device in it, such as `NUL`, `CON`, `AUX`, `COM1` or `LPT1`, in any case and with or without an extension (`aux.git`, `con.d`). The import also checks the folder of the file with a relative path: `"."` from a file in a folder `aux` is refused. This error has its own text. Rename the folder, or leave out `repoPath` and choose the folder in the wizard.
 
 The rule is the same on each system, so that a template file works on each system. The import reads these rules from the text of the path only. An absolute path loses its `.` and `..` parts too, so `/work/a/../repo` becomes `/work/repo`.
@@ -149,4 +149,4 @@ The app does not open the path of a file before you act: after an import, it che
 
 ## The repository path in an export {#export-path}
 
-When you export a template into the repository folder of the template, or into a folder in it, the file gets a relative path (`"."`, `".."`). Then the file works in each clone of the repository. Else the file has no `repoPath`, so that it names no folder of your computer: the wizard asks for the path when you import the file.
+When you export a template into the repository folder of the template, or into a folder in it, the file gets a relative path (`"."`, `".."`). Then the file works in each clone of the repository. Else the file has no `repoPath`, so that it names no folder of your computer: the wizard asks for the path when you import the file. The file also has no `repoPath` when the repository path has a part with the name of a Windows device (such as `aux`), because the import refuses such a path.

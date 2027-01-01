@@ -1360,6 +1360,87 @@ describe("templates", () => {
     expect(own).toMatchObject({ model: "fast", effort: null });
   });
 
+  describe("a model list that comes late", () => {
+    const defaults: AgentDefaults = {
+      ...BUILT_IN_DEFAULTS,
+      roles: { reviewer: { provider: "a", model: "gone", effort: null } },
+    };
+    const reviewFile: TemplateFile = {
+      fileName: "review.toml",
+      templateName: null,
+      room: {
+        name: "review-pass",
+        brief: "Review the change.",
+        repoPath: "/repo",
+        agents: [{ name: "rev", role: "reviewer", provider: "a" }],
+      },
+      repoPathOutside: false,
+    };
+    /** `listModels` that holds each answer while `hold` is true. */
+    function heldLists() {
+      const held: ((list: ModelOption[]) => void)[] = [];
+      const state = { hold: false };
+      const listModels: WizardApi["listModels"] = () => {
+        if (!state.hold) return Promise.resolve({ models: MODELS, fromFallback: false });
+        const answer = deferred<{ models: ModelOption[]; fromFallback: boolean }>();
+        held.push((models) => answer.resolve({ models, fromFallback: false }));
+        return answer.promise;
+      };
+      const release = () => {
+        for (const resolve of held.splice(0)) resolve(MODELS);
+      };
+      return { state, listModels, release };
+    }
+    const GONE_NOTE = 'Agent "rev"';
+
+    test("after an edit of the user, the agent keeps the edit and the note does not name it", async () => {
+      const lists = heldLists();
+      const api = makeApi({
+        importTemplateFile: () => Promise.resolve(reviewFile),
+        listModels: lists.listModels,
+      });
+      const { onCreate } = renderWizard({ api, defaults });
+      await settle();
+      lists.state.hold = true;
+      await settle(() => fireEvent.click(screen.getByRole("button", { name: "Import template…" })));
+      lists.state.hold = false;
+      await settle(() =>
+        fireEvent.click(within(row("rev")).getByRole("button", { name: "Edit rev" })),
+      );
+      const box = dialog("Edit rev");
+      fireEvent.change(within(box).getByLabelText("Model"), { target: { value: "fast" } });
+      await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Done" })));
+      await settle(() => lists.release());
+      expect(row("rev").textContent).toContain("fast");
+      expect(screen.getByText(/The form has the values of the file/).textContent).not.toContain(
+        GONE_NOTE,
+      );
+      await start();
+      expect(lastSpec(onCreate).agents[0]).toMatchObject({ name: "rev", model: "fast" });
+    });
+
+    test("after a newer import, the answer of the old import changes nothing", async () => {
+      const lists = heldLists();
+      const files = [reviewFile, { ...reviewFile, fileName: "second.toml" }];
+      const api = makeApi({
+        importTemplateFile: () => Promise.resolve(files.shift() ?? null),
+        listModels: lists.listModels,
+      });
+      const { onCreate } = renderWizard({ api, defaults });
+      await settle();
+      lists.state.hold = true;
+      await settle(() => fireEvent.click(screen.getByRole("button", { name: "Import template…" })));
+      // The second import waits for its list too; only its answer counts.
+      await settle(() => fireEvent.click(screen.getByRole("button", { name: "Import template…" })));
+      await settle(() => lists.release());
+      const note = screen.getByText(/The form has the values of the file/).textContent ?? "";
+      expect(note).toContain('"second.toml"');
+      expect(note.split(GONE_NOTE)).toHaveLength(2);
+      await start();
+      expect(lastSpec(onCreate).agents[0]).toMatchObject({ name: "rev", model: null });
+    });
+  });
+
   test("a cancelled import changes nothing, and a failed import shows the error", async () => {
     const api = makeApi({
       importTemplateFile: vi

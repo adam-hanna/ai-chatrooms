@@ -299,34 +299,41 @@ describe("fileDraft", () => {
       { id: "fast", displayName: "Fast", isDefault: false, effortLevels: ["low"] },
     ];
     const checked = withRoleModels(result.draft, result.roleFills, "a", list);
-    expect(checked.agents.map((item) => [item.agent.model, item.agent.effort])).toEqual([
+    expect(checked.draft.agents.map((item) => [item.agent.model, item.agent.effort])).toEqual([
       [null, "high"],
       ["fast", null],
       [null, null],
     ]);
-    expect(noteText(roleModelNote(result.roleFills, "a", list))).toBe(
+    // Only "x" lost its model; "y" lost only its effort.
+    expect(checked.dropped.map((entry) => entry.name)).toEqual(["x"]);
+    expect(noteText(roleModelNote(checked.dropped, list))).toBe(
       ' Agent "x": The default model of this role is no longer offered. The form uses the default model of the CLI.',
     );
     // Another provider, and a second answer, change nothing.
-    expect(withRoleModels(result.draft, result.roleFills, "b", list)).toBe(result.draft);
-    expect(withRoleModels(checked, result.roleFills, "a", list)).toBe(checked);
+    expect(withRoleModels(result.draft, result.roleFills, "b", list)).toEqual({
+      draft: result.draft,
+      dropped: [],
+    });
+    expect(withRoleModels(checked.draft, result.roleFills, "a", list).draft).toBe(checked.draft);
     // No list: the model goes back to the default of the CLI, with the note of the form.
     const unread = withRoleModels(result.draft, result.roleFills, "a", null);
-    expect(unread.agents[0]?.agent).toMatchObject({ model: null, effort: "high" });
-    expect(noteText(roleModelNote(result.roleFills, "a", null))).toContain(
+    expect(unread.draft.agents[0]?.agent).toMatchObject({ model: null, effort: "high" });
+    expect(noteText(roleModelNote(unread.dropped, null))).toContain(
       "The model list could not be read",
     );
-    // An agent that the user changed after the import keeps its values.
+    // An agent that the user changed or removed after the import keeps its
+    // values, and the note does not name it.
     const edited = {
       ...result.draft,
       agents: result.draft.agents.map((item, index) =>
         index === 0 ? { ...item, agent: { ...item.agent, effort: "low" as const } } : item,
       ),
     };
-    expect(withRoleModels(edited, result.roleFills, "a", list).agents[0]?.agent).toMatchObject({
-      model: "gone",
-      effort: "low",
-    });
+    const afterEdit = withRoleModels(edited, result.roleFills, "a", list);
+    expect(afterEdit.draft.agents[0]?.agent).toMatchObject({ model: "gone", effort: "low" });
+    expect(afterEdit.dropped).toEqual([]);
+    const removed = { ...result.draft, agents: result.draft.agents.slice(1) };
+    expect(withRoleModels(removed, result.roleFills, "a", list).dropped).toEqual([]);
   });
 
   test("a role default with a provider that is not usable does not apply", () => {
