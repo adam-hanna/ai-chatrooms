@@ -250,4 +250,4 @@ Before the first release build with an `.apk`, about 15 minutes. Make a new key 
 
 ### P1 The session with real phones
 
-Design 21.4, about two hours, with an Android phone, an iPhone and the release build. Steps 1 and 13 need a Mac or a Windows computer with a signing tool. The release waits for steps 1 to 12. Write each result into `docs/phone.md`. Remove names, addresses, codes and IDs from the text and the screenshots first.
+Design 21.4, about two hours, with an Android phone, an iPhone and the release build. Steps 1 and 13 need a Mac or a Windows computer with a signing tool. The plan was that the release waits for steps 1 to 12. Owner decision of 1 January 2027 ("We can push this without testing phones"): `v0.2.0` does not wait for this session, and the session comes after the release (`docs/design-phone.md`, section 21.4). Write each result into `docs/phone.md`. Remove names, addresses, codes and IDs from the text and the screenshots first.

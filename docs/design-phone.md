@@ -1337,7 +1337,7 @@ Section 20.3. They prove that the app starts, that the web worker of the rendere
 
 ### 21.4 What a person must test on real phones
 
-One session with an Android phone and an iPhone before the release (owner step P1). Each step gets a result in `docs/phone.md`: passed, failed or not done.
+One session with an Android phone and an iPhone before the release (owner step P1). The plan was that the release waits for it; by the owner decision of 1 January 2027 at the end of this section, the session comes after `v0.2.0`. Each step gets a result in `docs/phone.md`: passed, failed or not done.
 
 1. Install the `.apk`. Sign and install the `.ipa` with a free Apple ID.
 2. Pair on Wi-Fi. Pair on mobile data. Refuse one pairing.
@@ -1355,6 +1355,8 @@ One session with an Android phone and an iPhone before the release (owner step P
 14. Start at login on macOS (issue #624, limit #631): turn the switch on, then turn "Allow in the Background" off for the app in System Settings, then look at the page. Record what the switch shows (today: on), and whether macOS shows a "background item added" notice at the turn on.
 
 Step 13 needs a week, so start with the iPhone. The release does not wait for step 13; the site page "The phone app" says "not verified" until it is done.
+
+Owner decision of 1 January 2027, in the words of the owner: "We can push this without testing phones". So `v0.2.0` does not wait for this session. The session (owner step P1, #536) stays open and comes after the release. The steps above stay as they are, and `docs/phone.md` keeps the result "not done" for each step until the session runs.
 
 ## 22. Changes of earlier contracts and of the PRD
 

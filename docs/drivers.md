@@ -6443,3 +6443,101 @@ The orchestrator ran L1 and then L2 on macOS, from the worktree of the branch at
 - A release build, and a start of the built app (the proof of the owner with the release candidates).
 - The learn step of a direct child: each connection came from the leader.
 - A resume of a session, and other versions of the CLIs.
+
+## The update proof before `v0.2.0` (#485)
+
+Owner step S4 of the in-app updater (`docs/design-updater.md`, section 12.4, decision D5): one true update between two published pre-releases, from `0.2.0-rc.1` to `0.2.0-rc.2`, with the real keys and the real files of GitHub. Only the endpoint differs from the update of a user. Section 12.4, step 9, says to write the result here.
+
+### The runs of 1 January 2027
+
+**Result: passed on macOS.** The owner statement of 1 January 2027: "all three tries passed, macos alone is sufficient." The owner decided on the same day that macOS alone is sufficient for `v0.2.0` (`docs/design-updater.md`, section 15). No person ran the tries on Windows or with the AppImage, and no person ran an update of the Windows or the Linux build between two published releases.
+
+The sources of the facts:
+
+- The two release runs and the two pre-releases on GitHub. They are public.
+- The app log of the throwaway data directory on the Mac of the owner. The orchestrator agent read it. The times are in UTC, on 1 January 2027.
+- What the orchestrator agent read on the Mac after the tries, with the word of the owner.
+- The statement of the owner. A fact that rests only on it says so.
+
+#### Who did what
+
+One-time owner decision of 1 January 2027, for `v0.2.0-rc.1` and `v0.2.0-rc.2`: the owner delegated to the orchestrator agent the push of the two tags, the start of the two runs, the three approvals of each run in the environment `release-signing`, and the publish of the two drafts as pre-releases. After the proof, on the same day, the owner made a second one-time decision for the release `v0.2.0` (`docs/design-updater.md`, section 15). The two decisions do not change the rules of the release steps (`AGENTS.md`, "Current state", steps 3, 5 and 9; `docs/design-updater.md`, sections 10.2 and 15): each later release needs a new word of the owner. Before the first approval of each run, the agent checked:
+
+- rc.1: the tree of the tag `v0.2.0-rc.1` is the same as the tree of the head of the branch of the proof run 53074494258. That run used throwaway keys, and each of its jobs passed.
+- rc.1: each commit since `v0.1.0` on the paths of the compare command (`docs/design-updater.md`, section 10.2) is the merge of a PR.
+- rc.2: `v0.2.0-rc.2` differs from `v0.2.0-rc.1` in six files only: five version files and `docs/releases/0.2.0-rc.2.md`.
+
+#### The two release runs
+
+| Pre-release | Tag and commit | Run of `release.yml` | Attempts | Published |
+| --- | --- | --- | --- | --- |
+| rc.1 | `v0.2.0-rc.1`, `eb146b9e` (the merge of PR #672) | 53086181571 | 2 | As a pre-release, 1 January 2027 |
+| rc.2 | `v0.2.0-rc.2`, `8f2ae5f9` (the merge of PR #673) | 53097092922 | 1 | As a pre-release, 1 January 2027 |
+
+- **rc.1, attempt 1.** Each build job passed but Linux. In the Linux job, the step "Run the smoke test on several distributions" gave `appimage-opensuse-tumbleweed: NOT TESTED: the packages of registry.opensuse.org/opensuse/tumbleweed:latest cannot be installed. This is not a fault of the app` after 551 s. 12 of 13 distributions passed, and the job failed. `macos_sign` (the first signature with the release certificate) and `macos_verify` passed in attempt 1.
+- **rc.1, attempt 2** (a rerun of the failed jobs only). The Linux job passed with 13 of 13 distributions. Then `sign_apk`, `sign`, `verify` ("Write and check latest.json"), `attest` and `release` passed. The rerun did not run `macos_sign` again, and it asked for no new approval for it.
+- **rc.2.** Each job passed at the first attempt.
+- **The order, in both runs.** `macos_sign` waited for its approval after the macOS build. `sign_apk` and `sign` waited together after all builds, `macos_sign` and `macos_verify`. So `sign` ran after `macos_sign` and `macos_verify`.
+- **The macOS signature** (the logs of `macos_sign` and `macos_verify`). Each app has `flags=0x10000(runtime)`, `Authority=AI Chatrooms Release Signing`, `TeamIdentifier=not set`, and the designated requirement `identifier "dev.aichatrooms.app" and certificate leaf = H"6d34f2e5…"`, the SHA-1 of `src-tauri/macos-release-cert.pem` (`docs/design-updater.md`, section 13). The two versions have different CDHashes (`25983043…` and `66dc4898…`) and the same designated requirement. `macos_verify` found the SHA-256 of `macos_sign` for the DMG and for the update file, read the version and the designated requirement of the app in both, and the smoke test passed on the app of the DMG. `SHA256SUMS` of each pre-release has the same SHA-256 for the DMG and the update file, so the release holds the files of `release-macos-signed`.
+- **The Android signature** (the log of `sign_apk`). "V3.0 Signer: certificate DN: CN=AI Chatrooms" and "sign-apk: signed/AI-Chatrooms_0.2.0-rc.1_android-arm64.apk is signed with the certificate 5c8753ca…41941f", and the same certificate for rc.2. That value is the one of `mobile/scripts/android-cert.sha256` (PR #659). These are the first `.apk` files with the release key (`docs/phone.md`, "P0").
+- **The pre-releases.** The draft of rc.1 had 13 files and the pre-release flag. Each published pre-release has 13 files: the DMG, the macOS update file and its `.sig`, the NSIS installer and its `.sig`, the AppImage and its `.sig`, the sources of the AppImage, the `.deb`, the `.apk`, the `.ipa`, `latest.json` and `SHA256SUMS`. After each publish, `releases/latest` still gave `v0.1.0`.
+- **`latest.json`.** Each published `latest.json` holds the three platforms (`darwin-aarch64-app`, `windows-x86_64-nsis`, `linux-x86_64-appimage`), the version of its tag, and the notes (555 characters).
+- **The version text.** `0.2.0-rc.N` built and passed the checks of each build job: the NSIS installer, the `.deb`, the AppImage, the macOS app, the Android `.apk` and the iPhone `.ipa`.
+- **`mobile.yml`.** The push of each tag started it (its trigger `push: tags: ["v*"]`). The run for `v0.2.0-rc.1` (53082095775) passed.
+
+**What the runs proved for the first time** (`docs/design-updater.md`, section 10.2, "Not proven until the first run from a tag"):
+
+- The job `macos_sign` with the real secrets of the environment and the committed `macos-release-cert.pem`, and its approval in `release-signing`.
+- The job `sign` with the real update key (owner step S3), after `macos_sign` and `macos_verify`.
+- The job `sign_apk` with the real Android key (owner step P0).
+- The attestation (`attest`) and the draft (`release`) with the files of `release-macos-signed`, and the pre-release flag of a version with a `-`.
+- The version text `0.2.0-rc.N` in each package (before: "Not tested" in `docs/design-updater.md`, section 12.4).
+
+#### The proof on the Mac of the owner
+
+- The machine: Apple silicon, macOS 27.2.1.
+- The install: the `.dmg` of the pre-release rc.1, through the browser, into `/Applications`.
+- The start: the `open --env ...` command of `docs/design-updater.md`, section 12.4, step 4, with the throwaway data directory and the endpoint of rc.2.
+- The room: two members, one agent and the moderator, both on Claude Code (CLI version 2.1.358, on the subscription login).
+
+The three tries, in order, with the lines of the app log:
+
+| Step | What the log shows |
+| --- | --- |
+| The start of rc.1 | 13:02:27: rc.1 starts. "the update endpoint comes from AICHATROOMS_UPDATE_ENDPOINT". The line "data directory" names the throwaway data directory with `source=Override`. 13:02:39: "a newer version is available version=0.2.0-rc.2 action=Install" |
+| Try 1: the network off during the download | 18:55:28 and 18:55:31: "the download of the update failed" (two clicks). The same rc.1 process went on, and its members ran turns from 18:56:04 to 18:56:11 |
+| Try 2: "Restart when they finish" | 18:56:12.28: "the hold on new work is on". 18:56:14.30: "the core stops for the install to=0.2.0-rc.2". 18:56:14.75: "the update is installed; the app starts again". 18:56:15.30: "the core starts version=0.2.0-rc.2", about 1 s after the stop of the core. The new start: the line "data directory" names the throwaway data directory with `source=Override`; "the last start installed an update"; "the database copy is made version=0.2.0-rc.2"; the startup sweep killed 0; "recovery is done reset_to_pending=0 failed=0 interrupted_turns=0"; each member started its agent with `resume=true` and the same session as before, and was idle in less than 1 s. No agent worked at the hold (the check of step 6 below) |
+| A new install of rc.1 | 18:56:40: the owner quits the app. The owner installs rc.1 again and starts it (18:57:11). rc.1 makes its own database copy at that start. 18:57:23: the offer |
+| Try 3: "Restart now" | One member was in the state running when the hold came on and the core stopped for the install (18:57:41.22). One `claude` process ended with code 143. 18:57:41.57: installed. 18:57:41.98: the rc.2 core starts. The new start: the line "data directory" names the throwaway data directory; "the last start installed an update"; a database copy for 0.2.0-rc.2; "recovery is done reset_to_pending=0 failed=0 interrupted_turns=0"; both members resumed the same sessions, and both ran turns after the update (running, then idle) |
+
+The whole log has 0 lines of the level ERROR and 4 lines of the level WARN. Each WARN line is "the version of the CLI is not a tested version" (one for each start). After each update, the provider check gave `credential=subscription` for both CLIs.
+
+What the orchestrator agent read on the Mac after the tries, with the word of the owner: the installed app has the `CFBundleShortVersionString` `0.2.0-rc.2`. The only processes of the app were the rc.2 app, its watchdog and two `claude` children of it, and no process of rc.1 was left. `backups/` (mode 0700) held one file, `before-0.2.0-rc.2-20270101T185742Z.db` (mode 0600).
+
+The checks of section 12.4, step 6:
+
+| Check | Result | Source |
+| --- | --- | --- |
+| The question names the agent | Yes | The statement of the owner only (not in the log) |
+| "Restart when they finish" waits | Not shown | The owner chose "Restart when they finish", and the hold came on at 18:56:12.28, about 1 s after the last turn ended. The core stopped 2.02 s after the hold. The waiting step (`run_waiting`, `src-tauri/src/update/mod.rs`) goes on to the install only after two empty answers 2 s apart, and a first answer that names an agent adds at least 2 s more. So no agent worked when the hold came on, and the wait for a running turn did not run. The install and the restart as rc.2 followed |
+| The app starts again as rc.2 | Yes, in tries 2 and 3 | The log; the installed app has the version `0.2.0-rc.2` |
+| The line "data directory" of the new start names the throwaway folder | Yes, in tries 2 and 3 | The log |
+| The room goes on | Yes | The log: each member resumed the same session. After "Restart now", both members ran turns |
+| The settings show rc.2 | Yes | The statement of the owner only (not in the log) |
+| No process of rc.1 is left | Yes | The process list that the agent read |
+| The agent can still read its CLI login | Yes, for Claude Code | The log: `credential=subscription` after each update, and turns after the update |
+| A database copy for rc.2 exists | Yes | The log and `backups/` |
+
+Step 7 (one time "Restart now", one time the network off during the download) is tries 3 and 1.
+
+#### Not done, and the limits
+
+- Owner decision of 1 January 2027: macOS alone is sufficient for `v0.2.0`. So these parts of step 8 did not run: the same tries on Windows and with the AppImage, the `.deb` that must open the release page, and the optional cancel of the Windows installer. No person ran an update of the Windows or the Linux build between two published releases. A Windows user with UAC on (`docs/design-updater.md`, section 12.3) is thus still not covered.
+- Not tried: an install of the `.deb` of `0.2.0-rc.N` over `0.2.0` (`dpkg` sorts `0.2.0-rc.N` after `0.2.0`).
+- The wait of "Restart when they finish" for a running turn did not run in the proof: no agent worked when the hold came on (the check of step 6 above). The turns before try 2 lasted about 7 s (18:56:04 to 18:56:11), not the "task that takes some minutes" of step 5. The wait is covered only by the tests of `src-tauri/tests/update_service.rs`, for example `restart_when_they_finish_waits_for_two_empty_answers`, with a core that answers the hold from a script and no real agent. The hub side of the hold runs in `src-tauri/tests/update_hold.rs` with the real supervisor and `FakeProvider` agents.
+- Only by the statement of the owner: the text of the question (that it names the agent), and that the settings showed rc.2.
+- The record has no fact on the notification permission or the folder permissions of macOS after an update, or on a quit through the menu or the window during the install.
+- The update started from rc.1, a version with the release certificate. It was not an update from `v0.1.0` (the ad-hoc signature), and `v0.1.0` has no updater.
+- One Mac, one macOS version, one run of each try. The room had only Claude Code members, on a version of the CLI that is not a tested version.
+
+**What the proof settles.** On macOS, the updater works for a release build with the real update key, the release certificate and the real files of GitHub: the offer, a failed download that leaves the old version running, the hold with nobody at work, a stop of a running turn by "Restart now", the install, the restart in the new version with the same data directory, the database copy, the recovery and the resume of the sessions. This is the macOS part of the last line of "Done when" of #485, and the owner accepted macOS alone for `v0.2.0`. The steps that remain for the release are in `docs/design-updater.md`, section 12.4, step 9: raise the version to `0.2.0`, make the release from its tag, publish it, and delete the two pre-releases.
