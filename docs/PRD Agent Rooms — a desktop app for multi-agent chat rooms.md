@@ -327,7 +327,7 @@ Gemini CLI and the generic ACP driver are not part of the current scope. The own
 - The core stops each recorded child process before the install starts (the limit of `docs/design.md`, section 4.5 applies). After a failed install, the app starts again in the old version and shows the error. Two cases differ: when the update could not put the old app back, the window stays open and names its path; when the user closes the Windows installer, the user starts the app again.
 - The process that starts the app again after an update outlives the core: an exception to the process cleanup of this section, decided by the owner on 2026-12-29 (`docs/design-updater.md`, section 6.4). No other process of the app does.
 - At the first start of a new version, before its first migration, the core makes a private copy of the database. When it cannot make the copy, it does not migrate and does not start, and it says why. A start that did not complete keeps its copy. The core keeps the copy for 30 days.
-- (D10) One self-made certificate signs the app of each macOS release, so that macOS keeps the keychain access, and probably the folder permissions, of the app after an update. Gatekeeper still blocks the first start.
+- (D10) One self-made certificate signs the app of each macOS release, so that macOS keeps the keychain access and the folder permissions of the app after an update (spikes: `docs/design-updater.md`, sections 2.5 and 2.6). Gatekeeper still blocks the first start.
 
 ### Deferred: Windows and WSL
 

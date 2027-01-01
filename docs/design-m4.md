@@ -1012,7 +1012,7 @@ The release job starts the built app as the user would, with no shell environmen
 **Not verified** (`docs/design-updater.md`, sections 2.3, 12.3 and 12.4). The automated tests use a fake source and a fake update server on loopback (`tests/update_service.rs`, `tests/update_server.rs`). These points need a real release build:
 
 - On each system: a real install from the app and the restart in the new version, a quit during the install, and a restart in the old version after a failed install. The update smoke test (U8) and the proof before the release (an owner step) cover them. Neither ran.
-- macOS: the folder permissions and the keychain access after an update (owner step S5 for the fixed certificate), the read of the Claude Code login by a CLI after an update, and the notification permission after an update.
+- macOS: the folder permissions and the keychain access after an update (with the fixed certificate, the spike app kept both: `docs/design-updater.md`, sections 2.5 and 2.6; a release build is not verified), the read of the Claude Code login by a CLI after an update, and the notification permission after an update.
 - Windows: `docs/windows.md`, "The in-app updater" and "Not verified on Windows".
 - Linux: section 11.5, "Not verified on Linux".
 

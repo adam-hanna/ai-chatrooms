@@ -41,7 +41,9 @@ name: Release
 #   2. Push the tag `v<version>` on the merged commit.
 #   3. `gh workflow run release.yml --ref v<version> -f draft_release=true`.
 #   4. When the run waits at `sign`, compare the workflow files with the last
-#      signed release (section 10.2), then approve the deployment.
+#      signed release (section 10.2), then approve the deployment. The run
+#      also waits at `macos_sign` (after the macOS build) and at `sign_apk`:
+#      approve each of them.
 #
 # The jobs:
 # - `version` (contents: read) reads the version, and checks the tag, the
@@ -76,6 +78,31 @@ name: Release
 #   `sign_apk`, but makes a throwaway key and its android-cert.sha256 in the
 #   job in place of the secrets and the file of the commit. A run with
 #   `signing_proof` starts it, as `sign_proof`. No release takes its .apk.
+# - `macos_sign` (no permission, the environment `release-signing`, only for
+#   a draft from a tag v*) signs the app of the macos job with the fixed
+#   macOS certificate (docs/design-updater.md, sections 6.5 and 10.2;
+#   decision D10, issue #513) in a keychain of its own that it deletes in
+#   each case, checks that the designated requirement names the certificate
+#   src-tauri/macos-release-cert.pem of the commit, and makes the DMG and
+#   the update file of the signed app (`release-macos-signed`). Its checkout
+#   has only that certificate and tauri.conf.json, and it runs no build code.
+#   With no certificate secret and no certificate file, it gives `signed`
+#   "false" with a warning, and the release has the ad-hoc app of the macos
+#   job. A secret with no file, or a file with no secret, fails the job.
+# - `macos_sign_proof` (no permission, no environment) has the steps of
+#   `macos_sign`, but makes a throwaway certificate in the job with the
+#   commands of owner step S6 (section 13) in place of the secrets and the
+#   file of the commit, and signs a second build (a copy of the app with
+#   another version) too. A run with `signing_proof` starts it, as
+#   `sign_proof`. No release takes its files.
+# - `macos_verify` (contents: read, no secret) checks the signed files
+#   against the signing job, checks the designated requirement against the
+#   certificate of the commit (in a proof run: the throwaway certificate),
+#   and runs the smoke test on the app of the signed DMG. When nothing was
+#   signed, it only says so. `sign` and `sign_proof` need it, so an update
+#   signature comes only after this check. When `macos_sign` signed, `sign`,
+#   `verify`, `attest` and `release` take the macOS files of
+#   `release-macos-signed`, with the hashes of `macos_sign`.
 # - `sign` (no permission, the environment `release-signing`) runs no
 #   checkout, no npm and no cargo. It checks each value of another job against
 #   a strict pattern, checks the three update files against the outputs of the
@@ -118,12 +145,16 @@ name: Release
 # and `sign_proof` must be skipped (a proof run attests nothing and makes no
 # draft).
 #
-# Signing (decision 2 of docs/design-m4.md, section 18): ad hoc
-# (`signingIdentity: "-"` in src-tauri/tauri.conf.json). The ad-hoc signature
-# needs no secret. The build signs with a Developer ID and notarizes only when
-# all six APPLE_* secrets are set. No secret is set in v1. Only the Developer
-# ID build step gets the secret values. The workflow never exports an empty
-# secret: an empty APPLE_SIGNING_IDENTITY would replace "-".
+# Signing (decision 2 of docs/design-m4.md, section 18): the build signs ad
+# hoc (`signingIdentity: "-"` in src-tauri/tauri.conf.json). The ad-hoc
+# signature needs no secret. The build signs with a Developer ID and
+# notarizes only when all six APPLE_* secrets are set. No secret is set in
+# v1. Only the Developer ID build step gets the secret values. The workflow
+# never exports an empty secret: an empty APPLE_SIGNING_IDENTITY would
+# replace "-". Decision D10 (docs/design-updater.md, section 6.5): in a draft
+# from a tag v*, the job `macos_sign` signs the app again with the fixed
+# self-made certificate, when the owner set it (owner step S6). A Developer
+# ID and the certificate together fail `macos_sign`.
 #
 # The Windows installer has no signature: no code signing certificate
 # exists. Windows SmartScreen warns at the first start of the installer
@@ -141,8 +172,9 @@ name: Release
 # - A value of an input, a tag, a release note or another job goes into a
 #   `run:` script only through `env:`, never through `${{ }}` in the script.
 # - The rules 1 to 7 of the job `sign` (docs/design-updater.md, section 10.2)
-#   hold for `sign` and `sign_proof`. scripts/release-workflow.test.mjs checks
-#   them, and that the two jobs have the same steps but the key.
+#   hold for `sign` and `sign_proof`, and the rules 1 to 6 for `macos_sign`
+#   and `macos_sign_proof`. scripts/release-workflow.test.mjs checks them,
+#   and that each pair of jobs has the same steps but the key.
 
 on:
   # No `push: tags`: see the top of this file (issue #497).
@@ -153,7 +185,7 @@ on:
         type: boolean
         default: true
       signing_proof:
-        description: "Sign the update files and the Android .apk with throwaway keys made in the jobs (needs draft_release off; not from a tag). A proof run attests nothing."
+        description: "Sign the macOS app, the update files and the Android .apk with throwaway keys made in the jobs (needs draft_release off; not from a tag). A proof run attests nothing."
         type: boolean
         default: false
 
@@ -1468,6 +1500,1223 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  # docs/design-updater.md, sections 6.5 and 10.2 (issue U10, #513; decision
+  # D10): the one job with the key of the fixed macOS certificate. The key
+  # (MACOS_CERT_P12, base64, and MACOS_CERT_PASSWORD) is a secret of the
+  # environment `release-signing`, as the update signing key. The job signs
+  # the app of the macos job with /usr/bin/codesign, the hardened runtime and
+  # no entitlement (the app has none: the macos job checks it), checks the
+  # designated requirement, and makes the DMG and the update file of the
+  # signed app. The rules 1 to 6 of the job `sign` hold: each value of
+  # another job goes through `env:` and is checked; the files of the macos
+  # job are compared with its outputs; only the step "Sign the app" names a
+  # secret, and it runs each program by its absolute path; no step writes to
+  # GITHUB_PATH or GITHUB_ENV. The checkout has only the certificate and
+  # tauri.conf.json, and the job runs no npm, no cargo and no build code.
+  # The four states (section 13, "The certificate of D10"):
+  # - no secret and no src-tauri/macos-release-cert.pem: `signed` "false",
+  #   with a warning; the release has the ad-hoc app of the macos job;
+  # - the secrets and the file: the signed app;
+  # - the secrets and no file, or the file and no secrets: the job fails.
+  # Keep the steps the same as the steps of `macos_sign_proof`, but the key
+  # (scripts/release-workflow.test.mjs checks it).
+  macos_sign:
+    name: Sign the macOS app with the release certificate
+    needs: [version, macos]
+    if: >-
+      inputs.draft_release && startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions: {}
+    environment: release-signing
+    outputs:
+      signed: ${{ steps.sign.outputs.signed }}
+      dmg_name: ${{ steps.files.outputs.dmg_name }}
+      dmg_sha256: ${{ steps.files.outputs.dmg_sha256 }}
+      update_name: ${{ steps.files.outputs.update_name }}
+      update_sha256: ${{ steps.files.outputs.update_sha256 }}
+    steps:
+      - name: Download the macOS files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-macos
+          path: macos
+
+      - name: Check the values and the files against the job that made them
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          MACOS_VERSION: ${{ needs.macos.outputs.version }}
+          MACOS_TAG: ${{ needs.macos.outputs.tag }}
+          DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
+          DMG_SHA256: ${{ needs.macos.outputs.dmg_sha256 }}
+          UPDATE_NAME: ${{ needs.macos.outputs.update_name }}
+          UPDATE_SHA256: ${{ needs.macos.outputs.update_sha256 }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          # An error line holds no value of the macos job: only fixed text,
+          # the version of the job version, and hashes that passed the hash
+          # pattern.
+          pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$'
+          if ! [[ "$VERSION" =~ $pattern ]]; then
+            fail "The version of the job version is not MAJOR.MINOR.PATCH with an optional -rc.N"
+          fi
+          if [ "$MACOS_VERSION" != "$VERSION" ] || [ "$MACOS_TAG" != "v$VERSION" ]; then
+            fail "The macos job gives another version or tag than v$VERSION of the job version"
+          fi
+          check() {
+            local folder=$1 name=$2 sha256=$3 expected=$4 actual
+            if [ "$name" != "$expected" ]; then
+              fail "The $folder job gives another file name than $expected"
+            fi
+            if ! [[ "$sha256" =~ ^[0-9a-f]{64}$ ]]; then
+              fail "The $folder job gives no SHA-256 for $expected"
+            fi
+            actual=$(shasum -a 256 "$folder/$expected" | cut -d ' ' -f 1)
+            if [ "$actual" != "$sha256" ]; then
+              fail "$folder/$expected has the SHA-256 $actual, but the $folder job made $sha256"
+            fi
+            echo "$folder/$expected: SHA-256 $actual, the same as the output of the $folder job"
+          }
+          dmg="AI-Chatrooms_${VERSION}_aarch64.dmg"
+          update="AI-Chatrooms_${VERSION}_aarch64.app.tar.gz"
+          expected=$(printf '%s\n' "$dmg" "$update" | LC_ALL=C sort)
+          found=$(ls -A macos | LC_ALL=C sort)
+          if [ "$found" != "$expected" ]; then
+            fail "The artifact of the macos job must hold only: ${expected//$'\n'/ }. It holds other files."
+          fi
+          check macos "$DMG_NAME" "$DMG_SHA256" "$dmg"
+          check macos "$UPDATE_NAME" "$UPDATE_SHA256" "$update"
+
+      # The certificate of the commit (public; owner step S6) and the name and
+      # the identifier of the app. No other file of the repository.
+      - name: Check out the certificate and the app configuration
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          persist-credentials: false
+          sparse-checkout: |
+            /src-tauri/macos-release-cert.pem
+            /src-tauri/tauri.conf.json
+          sparse-checkout-cone-mode: false
+
+      # The app of the macos job, from its update file: an archive that keeps
+      # the bundle (docs/design-updater.md, section 10.2).
+      - name: Unpack the app
+        id: app
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$'
+          if ! [[ "$VERSION" =~ $pattern ]]; then
+            fail "The version of the job version is not MAJOR.MINOR.PATCH with an optional -rc.N"
+          fi
+          product=$(/usr/bin/plutil -extract productName raw -o - repo/src-tauri/tauri.conf.json)
+          identifier=$(/usr/bin/plutil -extract identifier raw -o - repo/src-tauri/tauri.conf.json)
+          if ! [[ "$product" =~ ^[A-Za-z0-9][A-Za-z0-9\ ]*$ ]] || ! [[ "$identifier" =~ ^[a-z0-9.-]+$ ]]; then
+            fail "src-tauri/tauri.conf.json has no productName or identifier of the expected form"
+          fi
+          mkdir -p bundles/app
+          /usr/bin/tar -xzf "macos/AI-Chatrooms_${VERSION}_aarch64.app.tar.gz" -C bundles/app
+          entries=$(ls -A bundles/app)
+          if [ "$entries" != "$product.app" ]; then
+            fail "The update file of the macos job must hold only $product.app"
+          fi
+          plist="bundles/app/$product.app/Contents/Info.plist"
+          shown=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")
+          bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")
+          if [ "$shown" != "$VERSION" ] || [ "$bundle_id" != "$identifier" ]; then
+            fail "The app of the macos job has another version than $VERSION or another identifier than $identifier"
+          fi
+          echo "The app of the macos job: $product.app, version $VERSION, identifier $identifier"
+          {
+            echo "product=$product"
+            echo "identifier=$identifier"
+          } >> "$GITHUB_OUTPUT"
+
+      # Rule 5: the one step with the key. The two secret values leave the
+      # environment before the step starts a program; the shell variables are
+      # not exported. The password reaches only /usr/bin/openssl, through its
+      # environment. Openssl reads the file and writes a copy for the import
+      # with a random one-time password (security import takes a password
+      # only as an argument). The keychain of the step has a random password
+      # too. Both protect only files of this step, in a folder of the step
+      # that the trap deletes, also after a failure; the step "Delete the
+      # keychain" deletes it again. The identity is the SHA-1 of the
+      # certificate of the commit, so codesign signs with no other one. The
+      # step saves the search list of keychains, adds its keychain to it for
+      # codesign, and puts the saved list back (also in the trap); the step
+      # "Delete the keychain" compares the list with the saved one. Each
+      # program runs by its absolute path, also the shell (/bin/bash, with no
+      # profile, no rc file, and -p: no BASH_ENV, ENV, SHELLOPTS or functions
+      # from the environment).
+      - name: Sign the app
+        id: sign
+        shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          DEVELOPER_ID: ${{ needs.macos.outputs.developer_id }}
+          PRODUCT: ${{ steps.app.outputs.product }}
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          p12=${MACOS_CERT_P12:-}
+          password=${MACOS_CERT_PASSWORD:-}
+          unset MACOS_CERT_P12 MACOS_CERT_PASSWORD
+          certificate=repo/src-tauri/macos-release-cert.pem
+          if [ "$DEVELOPER_ID" != true ] && [ "$DEVELOPER_ID" != false ]; then
+            fail "The macos job gives no developer_id of true or false"
+          fi
+          if [ -z "$p12" ] && [ -z "$password" ]; then
+            if [ -e "$certificate" ]; then
+              fail "The commit has src-tauri/macos-release-cert.pem, but the environment release-signing has no macOS certificate (MACOS_CERT_P12 and MACOS_CERT_PASSWORD; owner step S6, docs/design-updater.md, section 13)."
+            fi
+            if [ "$DEVELOPER_ID" = true ]; then
+              echo "The environment release-signing has no macOS certificate. The app keeps the Developer ID signature of the macos job."
+            else
+              echo "::warning::The environment release-signing has no macOS certificate, and the commit has no src-tauri/macos-release-cert.pem (owner step S6, docs/design-updater.md, section 13). The app keeps the ad-hoc signature of the macos job."
+            fi
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$p12" ]; then
+            fail "The key variable MACOS_CERT_P12 is empty, but MACOS_CERT_PASSWORD is set. Set both secrets in the environment release-signing (docs/design-updater.md, section 13)."
+          fi
+          if [ -z "$password" ]; then
+            fail "The key variable MACOS_CERT_PASSWORD is empty, but MACOS_CERT_P12 is set. Set both secrets in the environment release-signing (docs/design-updater.md, section 13)."
+          fi
+          case "$password" in
+            *$'\n' | *$'\r')
+              fail "The key variable MACOS_CERT_PASSWORD ends with a line end. Set the secret again, with no line end (docs/design-updater.md, section 13)."
+              ;;
+          esac
+          if [ ! -s "$certificate" ]; then
+            fail "The macOS certificate is set in the environment release-signing, but the commit has no src-tauri/macos-release-cert.pem (owner step S6, docs/design-updater.md, section 13)."
+          fi
+          if [ "$DEVELOPER_ID" = true ]; then
+            fail "The macos job signed the app with a Developer ID, and the environment release-signing has the macOS certificate too. Keep one of them: a second signature removes the notarization."
+          fi
+          sha1=$(/usr/bin/openssl x509 -in "$certificate" -outform der | /usr/bin/shasum -a 1 | /usr/bin/cut -d ' ' -f 1) ||
+            fail "src-tauri/macos-release-cert.pem holds no certificate in PEM form"
+          if ! [[ "$sha1" =~ ^[0-9a-f]{40}$ ]]; then
+            fail "src-tauri/macos-release-cert.pem holds no certificate in PEM form"
+          fi
+          # Exactly one Basic Constraints extension, CA:FALSE, and the extended
+          # key usage codeSigning. The OpenSSL 1.1.1 of Homebrew adds a second
+          # Basic Constraints (CA:TRUE) to the commands of owner step S6.
+          extensions=$(/usr/bin/openssl x509 -in "$certificate" -noout -text | /usr/bin/awk '
+            after_bc { gsub(/^ +| +$/, ""); bc = bc $0 ";"; after_bc = 0 }
+            after_eku { if ($0 ~ /Code Signing/) eku = 1; after_eku = 0 }
+            /X509v3 Basic Constraints/ { count++; after_bc = 1 }
+            /X509v3 Extended Key Usage/ { after_eku = 1 }
+            END { printf "%d %s %d", count, bc, eku }')
+          if [ "$extensions" != "1 CA:FALSE; 1" ]; then
+            fail "src-tauri/macos-release-cert.pem must have exactly one Basic Constraints extension, with CA:FALSE, and the extended key usage codeSigning (found: $extensions). Make the certificate again with /usr/bin/openssl (owner step S6, docs/design-updater.md, section 13)."
+          fi
+          folder="$RUNNER_TEMP/macos-sign"
+          keychain="$folder/release.keychain-db"
+          list_file="$RUNNER_TEMP/macos-sign-search-list.txt"
+          search_list() {
+            /usr/bin/security list-keychains -d user | /usr/bin/sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//'
+          }
+          # The search list of keychains before this step. The step "Delete
+          # the keychain" compares the list with this file.
+          saved=()
+          while IFS= read -r line; do
+            if [ -n "$line" ]; then
+              saved+=("$line")
+            fi
+          done < <(search_list)
+          search_list > "$list_file"
+          list_changed=false
+          cleanup() {
+            if [ "$list_changed" = true ]; then
+              /usr/bin/security list-keychains -d user -s ${saved[@]+"${saved[@]}"} || true
+            fi
+            if [ -e "$keychain" ]; then
+              /usr/bin/security delete-keychain "$keychain" || true
+            fi
+            /bin/rm -rf "$folder"
+          }
+          trap cleanup EXIT
+          /bin/rm -rf "$folder"
+          /bin/mkdir -m 700 "$folder"
+          keychain_password=$(/usr/bin/openssl rand -hex 32)
+          echo "::add-mask::$keychain_password"
+          import_password=$(/usr/bin/openssl rand -hex 32)
+          echo "::add-mask::$import_password"
+          printf '%s' "$p12" | /usr/bin/tr -d '\r\n' | /usr/bin/base64 -D > "$folder/release.p12"
+          p12=
+          if ! MACOS_CERT_PASSWORD="$password" /usr/bin/openssl pkcs12 -in "$folder/release.p12" \
+            -passin env:MACOS_CERT_PASSWORD -noout 2> /dev/null; then
+            fail "/usr/bin/openssl cannot read MACOS_CERT_P12 with MACOS_CERT_PASSWORD. Set both secrets again (docs/design-updater.md, section 13)."
+          fi
+          IMPORT_PASSWORD="$import_password" /usr/bin/openssl pkcs12 -export \
+            -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 \
+            -passout env:IMPORT_PASSWORD -out "$folder/import.p12" \
+            -inkey <(MACOS_CERT_PASSWORD="$password" /usr/bin/openssl pkcs12 -in "$folder/release.p12" \
+              -passin env:MACOS_CERT_PASSWORD -nocerts -nodes 2> /dev/null) \
+            -in <(MACOS_CERT_PASSWORD="$password" /usr/bin/openssl pkcs12 -in "$folder/release.p12" \
+              -passin env:MACOS_CERT_PASSWORD -nokeys 2> /dev/null)
+          password=
+          /bin/rm -f "$folder/release.p12"
+          /usr/bin/security create-keychain -p "$keychain_password" "$keychain"
+          /usr/bin/security set-keychain-settings -lut 1200 "$keychain"
+          /usr/bin/security unlock-keychain -p "$keychain_password" "$keychain"
+          /usr/bin/security import "$folder/import.p12" -k "$keychain" -f pkcs12 \
+            -P "$import_password" -T /usr/bin/codesign > /dev/null
+          /bin/rm -f "$folder/import.p12"
+          /usr/bin/security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
+            -k "$keychain_password" "$keychain" > /dev/null
+          # Facts for a failure of codesign, with no secret: the tool, the
+          # extensions of the certificate, the identities of the keychain of
+          # the step, and the search list.
+          echo "Diagnostics: /usr/bin/openssl is $(/usr/bin/openssl version)"
+          /usr/bin/openssl x509 -in "$certificate" -noout -text |
+            /usr/bin/grep -E -A1 'X509v3 (Key Usage|Extended Key Usage|Basic Constraints)' || true
+          echo "Diagnostics: the code-signing identities of the keychain of the step"
+          /usr/bin/security find-identity -p codesigning "$keychain" || true
+          echo "Diagnostics: the search list of keychains before the step adds its keychain"
+          search_list
+          # codesign --keychain takes the identity from this keychain, but it
+          # builds the certificate chain only from the search list (man
+          # codesign). The step puts its keychain on the list for codesign,
+          # and puts the saved list back after it (and in the trap).
+          list_changed=true
+          /usr/bin/security list-keychains -d user -s "$keychain" ${saved[@]+"${saved[@]}"}
+          echo "Diagnostics: the search list of keychains for codesign"
+          search_list
+          shopt -s nullglob
+          count=0
+          for bundle in bundles/*/"$PRODUCT.app"; do
+            /usr/bin/codesign --force --options runtime --timestamp=none \
+              --keychain "$keychain" --sign "$sha1" "$bundle"
+            count=$((count + 1))
+          done
+          if [ "$count" -eq 0 ]; then
+            fail "No app to sign in bundles/"
+          fi
+          /usr/bin/security list-keychains -d user -s ${saved[@]+"${saved[@]}"}
+          list_changed=false
+          /usr/bin/security delete-keychain "$keychain"
+          if [ -e "$keychain" ]; then
+            fail "The keychain of the step is still there after delete-keychain"
+          fi
+          if search_list | /usr/bin/grep -Fxq "$keychain"; then
+            fail "The keychain of the step is still on the search list after delete-keychain"
+          fi
+          echo "Signed $count app bundle(s) with the certificate of SHA-1 $sha1. The keychain of the step is deleted, and the search list is as before."
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      # The keychain of the job is deleted in each case, also after a failure
+      # or a cancel of the key step (issue #513, acceptance).
+      - name: Delete the keychain
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+          keychain="$RUNNER_TEMP/macos-sign/release.keychain-db"
+          list_file="$RUNNER_TEMP/macos-sign-search-list.txt"
+          search_list() {
+            /usr/bin/security list-keychains -d user | /usr/bin/sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//'
+          }
+          echo "The search list of keychains before this step:"
+          search_list || echo "(security list-keychains failed)"
+          if [ -e "$keychain" ]; then
+            /usr/bin/security delete-keychain "$keychain" || true
+          fi
+          /bin/rm -rf "$RUNNER_TEMP/macos-sign"
+          # The key step saved the search list before it changed it. Put the
+          # saved list back when the list is not the same.
+          if [ -f "$list_file" ] && [ "$(search_list)" != "$(/bin/cat "$list_file")" ]; then
+            saved=()
+            while IFS= read -r line; do
+              if [ -n "$line" ]; then
+                saved+=("$line")
+              fi
+            done < "$list_file"
+            /usr/bin/security list-keychains -d user -s ${saved[@]+"${saved[@]}"} || true
+          fi
+          echo "The search list of keychains after this step:"
+          search_list || echo "(security list-keychains failed)"
+          status=0
+          if ! search_list > /dev/null; then
+            echo "::error::security cannot read the search list of keychains"
+            status=1
+          fi
+          if [ -e "$keychain" ] || search_list | /usr/bin/grep -Fxq "$keychain"; then
+            echo "::error::The keychain of this job is still there"
+            status=1
+          fi
+          if [ -f "$list_file" ] && [ "$(search_list)" != "$(/bin/cat "$list_file")" ]; then
+            echo "::error::The search list of keychains is not the same as before the key step"
+            status=1
+          fi
+          /bin/rm -f "$list_file"
+          if [ "$status" -eq 0 ]; then
+            echo "No keychain of this job is left, and the search list is as before"
+          fi
+          exit "$status"
+
+      # The designated requirement names the identifier of the app and the
+      # certificate of the commit (docs/design-updater.md, section 2.5): the
+      # same for each build that this certificate signs.
+      - name: Check the signature and the designated requirement
+        if: steps.sign.outputs.signed == 'true'
+        shell: bash
+        env:
+          PRODUCT: ${{ steps.app.outputs.product }}
+          IDENTIFIER: ${{ steps.app.outputs.identifier }}
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          sha1=$(/usr/bin/openssl x509 -in repo/src-tauri/macos-release-cert.pem -outform der | /usr/bin/shasum -a 1 | cut -d ' ' -f 1)
+          expected="identifier \"$IDENTIFIER\" and certificate leaf = H\"$sha1\""
+          shopt -s nullglob
+          hashes=()
+          for bundle in bundles/*/"$PRODUCT.app"; do
+            /usr/bin/codesign --verify --deep --strict -R="$expected" "$bundle"
+            # Level 3: codesign prints CDHash= only from --verbose=3 (Authority=
+            # from 2; Signature= and the flags of CodeDirectory from 1).
+            details=$(/usr/bin/codesign --display --verbose=3 "$bundle" 2>&1)
+            printf '%s\n' "$details" | grep -E '^(Identifier=|Format=|CodeDirectory |Signature|Authority=|TeamIdentifier=|CDHash=)' || true
+            if printf '%s\n' "$details" | grep -q '^Signature=adhoc$'; then
+              fail "$bundle still has an ad-hoc signature"
+            fi
+            flags=$(printf '%s\n' "$details" | sed -n 's/^CodeDirectory .*flags=0x[0-9a-f]*(\([^)]*\)).*$/\1/p')
+            case ",$flags," in
+              *,runtime,*) ;;
+              *) fail "$bundle has no hardened runtime" ;;
+            esac
+            entitlements=$(/usr/bin/codesign --display --entitlements - --xml "$bundle")
+            if [ -n "$entitlements" ] && [ "$(printf '%s' "$entitlements" | /usr/bin/plutil -convert json -o - -)" != "{}" ]; then
+              fail "$bundle has entitlements"
+            fi
+            requirement=$(/usr/bin/codesign --display --requirements - "$bundle" 2>&1 | sed -n 's/^designated => //p')
+            if [ "$requirement" != "$expected" ]; then
+              fail "$bundle has another designated requirement than the certificate of the commit"
+            fi
+            cdhash=$(printf '%s\n' "$details" | sed -n 's/^CDHash=//p')
+            if ! [[ "$cdhash" =~ ^[0-9a-f]{40}$ ]]; then
+              fail "codesign gives no CDHash of 40 hex characters for $bundle"
+            fi
+            echo "$bundle: designated requirement: $requirement (CDHash $cdhash)"
+            hashes+=("$cdhash")
+          done
+          if [ "${#hashes[@]}" -gt 1 ]; then
+            if [ "$(printf '%s\n' "${hashes[@]}" | sort -u | wc -l | tr -d ' ')" != "${#hashes[@]}" ]; then
+              fail "Two builds have the same code: the proof needs builds that differ"
+            fi
+            echo "::notice::${#hashes[@]} builds with other code (CDHash ${hashes[*]}) have the same designated requirement: $expected"
+          fi
+
+      # The DMG and the update file of the signed app, with the names of the
+      # files of the macos job. The DMG has the app and a link to
+      # /Applications. The update file is made as in the macos job.
+      - name: Make the DMG and the update file
+        id: files
+        if: steps.sign.outputs.signed == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          PRODUCT: ${{ steps.app.outputs.product }}
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$'
+          if ! [[ "$VERSION" =~ $pattern ]]; then
+            fail "The version of the job version is not MAJOR.MINOR.PATCH with an optional -rc.N"
+          fi
+          app="bundles/app/$PRODUCT.app"
+          dmg="AI-Chatrooms_${VERSION}_aarch64.dmg"
+          update="AI-Chatrooms_${VERSION}_aarch64.app.tar.gz"
+          mkdir -p release-files
+          stage=$(mktemp -d)
+          /usr/bin/ditto "$app" "$stage/$PRODUCT.app"
+          ln -s /Applications "$stage/Applications"
+          # hdiutil sometimes answers "Resource busy" on a runner: try again.
+          for attempt in 1 2 3; do
+            if /usr/bin/hdiutil create -quiet -volname "$PRODUCT" -srcfolder "$stage" -fs HFS+ \
+              -format UDZO "release-files/$dmg"; then
+              break
+            fi
+            rm -f "release-files/$dmg"
+            if [ "$attempt" -eq 3 ]; then
+              fail "hdiutil cannot make the DMG"
+            fi
+            sleep 10
+          done
+          rm -rf "$stage"
+          /usr/bin/hdiutil verify -quiet "release-files/$dmg"
+          COPYFILE_DISABLE=1 /usr/bin/tar --no-mac-metadata -czf "release-files/$update" \
+            -C "$(dirname "$app")" "$PRODUCT.app"
+          if /usr/bin/tar -tzf "release-files/$update" | grep -Eq '(^|/)\._'; then
+            fail "The update file has AppleDouble files"
+          fi
+          unpacked=$(mktemp -d)
+          /usr/bin/tar -xzf "release-files/$update" -C "$unpacked"
+          /usr/bin/codesign --verify --deep --strict "$unpacked/$PRODUCT.app"
+          rm -rf "$unpacked"
+          {
+            echo "dmg_name=$dmg"
+            echo "dmg_sha256=$(shasum -a 256 "release-files/$dmg" | cut -d ' ' -f 1)"
+            echo "update_name=$update"
+            echo "update_sha256=$(shasum -a 256 "release-files/$update" | cut -d ' ' -f 1)"
+          } >> "$GITHUB_OUTPUT"
+          (cd release-files && shasum -a 256 "$dmg" "$update")
+
+      - name: Upload the signed macOS files
+        if: steps.sign.outputs.signed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos-signed
+          path: release-files/
+          if-no-files-found: error
+          retention-days: 7
+
+  # The proof of `macos_sign` (issue #513, acceptance): its steps, with a
+  # throwaway certificate made in this job by the commands of owner step S6,
+  # and with no environment. A run with `signing_proof` starts it, as
+  # `sign_proof`:
+  #   gh workflow run release.yml --ref <branch> -f draft_release=false -f signing_proof=true
+  # It signs two builds (the app and a copy with another version) and shows
+  # the same designated requirement for both. No release and no attestation
+  # takes its files.
+  macos_sign_proof:
+    name: Sign the macOS app with a throwaway certificate (proof, no environment)
+    needs: [version, macos]
+    if: >-
+      inputs.signing_proof && !inputs.draft_release &&
+      !startsWith(github.ref, 'refs/tags/')
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions: {}
+    outputs:
+      signed: ${{ steps.sign.outputs.signed }}
+      dmg_name: ${{ steps.files.outputs.dmg_name }}
+      dmg_sha256: ${{ steps.files.outputs.dmg_sha256 }}
+      update_name: ${{ steps.files.outputs.update_name }}
+      update_sha256: ${{ steps.files.outputs.update_sha256 }}
+      certificate_sha1: ${{ steps.throwaway.outputs.sha1 }}
+    steps:
+      - name: Download the macOS files
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-macos
+          path: macos
+
+      - name: Check the values and the files against the job that made them
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          MACOS_VERSION: ${{ needs.macos.outputs.version }}
+          MACOS_TAG: ${{ needs.macos.outputs.tag }}
+          DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
+          DMG_SHA256: ${{ needs.macos.outputs.dmg_sha256 }}
+          UPDATE_NAME: ${{ needs.macos.outputs.update_name }}
+          UPDATE_SHA256: ${{ needs.macos.outputs.update_sha256 }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          # An error line holds no value of the macos job: only fixed text,
+          # the version of the job version, and hashes that passed the hash
+          # pattern.
+          pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$'
+          if ! [[ "$VERSION" =~ $pattern ]]; then
+            fail "The version of the job version is not MAJOR.MINOR.PATCH with an optional -rc.N"
+          fi
+          if [ "$MACOS_VERSION" != "$VERSION" ] || [ "$MACOS_TAG" != "v$VERSION" ]; then
+            fail "The macos job gives another version or tag than v$VERSION of the job version"
+          fi
+          check() {
+            local folder=$1 name=$2 sha256=$3 expected=$4 actual
+            if [ "$name" != "$expected" ]; then
+              fail "The $folder job gives another file name than $expected"
+            fi
+            if ! [[ "$sha256" =~ ^[0-9a-f]{64}$ ]]; then
+              fail "The $folder job gives no SHA-256 for $expected"
+            fi
+            actual=$(shasum -a 256 "$folder/$expected" | cut -d ' ' -f 1)
+            if [ "$actual" != "$sha256" ]; then
+              fail "$folder/$expected has the SHA-256 $actual, but the $folder job made $sha256"
+            fi
+            echo "$folder/$expected: SHA-256 $actual, the same as the output of the $folder job"
+          }
+          dmg="AI-Chatrooms_${VERSION}_aarch64.dmg"
+          update="AI-Chatrooms_${VERSION}_aarch64.app.tar.gz"
+          expected=$(printf '%s\n' "$dmg" "$update" | LC_ALL=C sort)
+          found=$(ls -A macos | LC_ALL=C sort)
+          if [ "$found" != "$expected" ]; then
+            fail "The artifact of the macos job must hold only: ${expected//$'\n'/ }. It holds other files."
+          fi
+          check macos "$DMG_NAME" "$DMG_SHA256" "$dmg"
+          check macos "$UPDATE_NAME" "$UPDATE_SHA256" "$update"
+
+      # The certificate of the commit (public; owner step S6) and the name and
+      # the identifier of the app. No other file of the repository.
+      - name: Check out the certificate and the app configuration
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: repo
+          persist-credentials: false
+          sparse-checkout: |
+            /src-tauri/macos-release-cert.pem
+            /src-tauri/tauri.conf.json
+          sparse-checkout-cone-mode: false
+
+      # The app of the macos job, from its update file: an archive that keeps
+      # the bundle (docs/design-updater.md, section 10.2).
+      - name: Unpack the app
+        id: app
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$'
+          if ! [[ "$VERSION" =~ $pattern ]]; then
+            fail "The version of the job version is not MAJOR.MINOR.PATCH with an optional -rc.N"
+          fi
+          product=$(/usr/bin/plutil -extract productName raw -o - repo/src-tauri/tauri.conf.json)
+          identifier=$(/usr/bin/plutil -extract identifier raw -o - repo/src-tauri/tauri.conf.json)
+          if ! [[ "$product" =~ ^[A-Za-z0-9][A-Za-z0-9\ ]*$ ]] || ! [[ "$identifier" =~ ^[a-z0-9.-]+$ ]]; then
+            fail "src-tauri/tauri.conf.json has no productName or identifier of the expected form"
+          fi
+          mkdir -p bundles/app
+          /usr/bin/tar -xzf "macos/AI-Chatrooms_${VERSION}_aarch64.app.tar.gz" -C bundles/app
+          entries=$(ls -A bundles/app)
+          if [ "$entries" != "$product.app" ]; then
+            fail "The update file of the macos job must hold only $product.app"
+          fi
+          plist="bundles/app/$product.app/Contents/Info.plist"
+          shown=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")
+          bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")
+          if [ "$shown" != "$VERSION" ] || [ "$bundle_id" != "$identifier" ]; then
+            fail "The app of the macos job has another version than $VERSION or another identifier than $identifier"
+          fi
+          echo "The app of the macos job: $product.app, version $VERSION, identifier $identifier"
+          {
+            echo "product=$product"
+            echo "identifier=$identifier"
+          } >> "$GITHUB_OUTPUT"
+
+      # The proof only: a throwaway certificate, made with the commands of
+      # owner step S6 (docs/design-updater.md, section 13), so that this run
+      # also proves them. They run with /usr/bin/openssl (LibreSSL, as on each
+      # Mac), as in S6. The openssl of PATH on the runner is the OpenSSL 1.1.1
+      # of Homebrew: it adds a second Basic Constraints extension (CA:TRUE),
+      # and the step only prints its version. Only
+      # `-passout env:PROOF_PASSWORD` is added: the owner types the password at
+      # the prompt. The step checks the extensions as the key step does. The
+      # files stay in a temp folder that the step deletes. The log masks the
+      # password and the base64 file; they go to the key step as step outputs,
+      # in place of the secrets of `macos_sign`. The certificate goes into the
+      # checkout folder (never into a commit), in place of the file of the
+      # commit. The step also makes the second build of the acceptance of U10
+      # (section 16): a copy of the app with another version in its
+      # Info.plist, so that its code differs. The key step signs both.
+      - name: Make a throwaway certificate
+        id: throwaway
+        shell: bash
+        env:
+          PRODUCT: ${{ steps.app.outputs.product }}
+        run: |
+          set -euo pipefail
+          folder=$(mktemp -d)
+          trap 'rm -rf "$folder"' EXIT
+          PROOF_PASSWORD=$(/usr/bin/openssl rand -hex 32)
+          echo "::add-mask::$PROOF_PASSWORD"
+          export PROOF_PASSWORD
+          path_tool=$(command -v openssl || true)
+          if [ -n "$path_tool" ] && [ "$path_tool" != /usr/bin/openssl ]; then
+            echo "Information: the openssl of PATH is $path_tool ($("$path_tool" version)). The step does not use it."
+          fi
+          echo "== /usr/bin/openssl: $(/usr/bin/openssl version)"
+          (
+            cd "$folder"
+            /usr/bin/openssl req -x509 -newkey rsa:3072 -nodes -keyout cert.key -out cert.pem -days 7300 \
+              -subj "/CN=AI Chatrooms Release Signing" -addext "keyUsage=critical,digitalSignature" \
+              -addext "extendedKeyUsage=critical,codeSigning" -addext "basicConstraints=critical,CA:false"
+            /usr/bin/openssl pkcs12 -export -inkey cert.key -in cert.pem -out cert.p12 \
+              -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 -passout env:PROOF_PASSWORD
+          )
+          /usr/bin/openssl x509 -in "$folder/cert.pem" -noout -text |
+            grep -E 'Subject:|Not Before|Not After|Public-Key|X509v3 (Key Usage|Extended Key Usage|Basic Constraints)|Digital Signature|Code Signing|CA:'
+          # The check of the key step: exactly one Basic Constraints
+          # extension, CA:FALSE, and the extended key usage codeSigning.
+          extensions=$(/usr/bin/openssl x509 -in "$folder/cert.pem" -noout -text | /usr/bin/awk '
+            after_bc { gsub(/^ +| +$/, ""); bc = bc $0 ";"; after_bc = 0 }
+            after_eku { if ($0 ~ /Code Signing/) eku = 1; after_eku = 0 }
+            /X509v3 Basic Constraints/ { count++; after_bc = 1 }
+            /X509v3 Extended Key Usage/ { after_eku = 1 }
+            END { printf "%d %s %d", count, bc, eku }')
+          if [ "$extensions" != "1 CA:FALSE; 1" ]; then
+            echo "::error::The commands of owner step S6 made a certificate with other extensions than one Basic Constraints with CA:FALSE and the extended key usage codeSigning (found: $extensions)"
+            exit 1
+          fi
+          /usr/bin/openssl pkcs12 -in "$folder/cert.p12" -passin env:PROOF_PASSWORD -noout
+          mkdir -p repo/src-tauri
+          cp "$folder/cert.pem" repo/src-tauri/macos-release-cert.pem
+          sha1=$(/usr/bin/openssl x509 -in "$folder/cert.pem" -outform der | /usr/bin/shasum -a 1 | cut -d ' ' -f 1)
+          p12=$(/usr/bin/base64 < "$folder/cert.p12" | tr -d '\r\n')
+          echo "::add-mask::$p12"
+          rm -rf "$folder"
+          mkdir -p bundles/second
+          /usr/bin/ditto "bundles/app/$PRODUCT.app" "bundles/second/$PRODUCT.app"
+          for key in CFBundleShortVersionString CFBundleVersion; do
+            /usr/libexec/PlistBuddy -c "Set :$key 9.9.9" "bundles/second/$PRODUCT.app/Contents/Info.plist"
+          done
+          {
+            echo "p12=$p12"
+            echo "password=$PROOF_PASSWORD"
+            echo "sha1=$sha1"
+          } >> "$GITHUB_OUTPUT"
+          echo "The throwaway certificate: SHA-1 $sha1. The second build: version 9.9.9."
+
+      # Rule 5: the one step with the key. The two secret values leave the
+      # environment before the step starts a program; the shell variables are
+      # not exported. The password reaches only /usr/bin/openssl, through its
+      # environment. Openssl reads the file and writes a copy for the import
+      # with a random one-time password (security import takes a password
+      # only as an argument). The keychain of the step has a random password
+      # too. Both protect only files of this step, in a folder of the step
+      # that the trap deletes, also after a failure; the step "Delete the
+      # keychain" deletes it again. The identity is the SHA-1 of the
+      # certificate of the commit, so codesign signs with no other one. The
+      # step saves the search list of keychains, adds its keychain to it for
+      # codesign, and puts the saved list back (also in the trap); the step
+      # "Delete the keychain" compares the list with the saved one. Each
+      # program runs by its absolute path, also the shell (/bin/bash, with no
+      # profile, no rc file, and -p: no BASH_ENV, ENV, SHELLOPTS or functions
+      # from the environment).
+      - name: Sign the app
+        id: sign
+        shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
+        env:
+          MACOS_CERT_P12: ${{ steps.throwaway.outputs.p12 }}
+          MACOS_CERT_PASSWORD: ${{ steps.throwaway.outputs.password }}
+          DEVELOPER_ID: ${{ needs.macos.outputs.developer_id }}
+          PRODUCT: ${{ steps.app.outputs.product }}
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          p12=${MACOS_CERT_P12:-}
+          password=${MACOS_CERT_PASSWORD:-}
+          unset MACOS_CERT_P12 MACOS_CERT_PASSWORD
+          certificate=repo/src-tauri/macos-release-cert.pem
+          if [ "$DEVELOPER_ID" != true ] && [ "$DEVELOPER_ID" != false ]; then
+            fail "The macos job gives no developer_id of true or false"
+          fi
+          if [ -z "$p12" ] && [ -z "$password" ]; then
+            if [ -e "$certificate" ]; then
+              fail "The commit has src-tauri/macos-release-cert.pem, but the environment release-signing has no macOS certificate (MACOS_CERT_P12 and MACOS_CERT_PASSWORD; owner step S6, docs/design-updater.md, section 13)."
+            fi
+            if [ "$DEVELOPER_ID" = true ]; then
+              echo "The environment release-signing has no macOS certificate. The app keeps the Developer ID signature of the macos job."
+            else
+              echo "::warning::The environment release-signing has no macOS certificate, and the commit has no src-tauri/macos-release-cert.pem (owner step S6, docs/design-updater.md, section 13). The app keeps the ad-hoc signature of the macos job."
+            fi
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$p12" ]; then
+            fail "The key variable MACOS_CERT_P12 is empty, but MACOS_CERT_PASSWORD is set. Set both secrets in the environment release-signing (docs/design-updater.md, section 13)."
+          fi
+          if [ -z "$password" ]; then
+            fail "The key variable MACOS_CERT_PASSWORD is empty, but MACOS_CERT_P12 is set. Set both secrets in the environment release-signing (docs/design-updater.md, section 13)."
+          fi
+          case "$password" in
+            *$'\n' | *$'\r')
+              fail "The key variable MACOS_CERT_PASSWORD ends with a line end. Set the secret again, with no line end (docs/design-updater.md, section 13)."
+              ;;
+          esac
+          if [ ! -s "$certificate" ]; then
+            fail "The macOS certificate is set in the environment release-signing, but the commit has no src-tauri/macos-release-cert.pem (owner step S6, docs/design-updater.md, section 13)."
+          fi
+          if [ "$DEVELOPER_ID" = true ]; then
+            fail "The macos job signed the app with a Developer ID, and the environment release-signing has the macOS certificate too. Keep one of them: a second signature removes the notarization."
+          fi
+          sha1=$(/usr/bin/openssl x509 -in "$certificate" -outform der | /usr/bin/shasum -a 1 | /usr/bin/cut -d ' ' -f 1) ||
+            fail "src-tauri/macos-release-cert.pem holds no certificate in PEM form"
+          if ! [[ "$sha1" =~ ^[0-9a-f]{40}$ ]]; then
+            fail "src-tauri/macos-release-cert.pem holds no certificate in PEM form"
+          fi
+          # Exactly one Basic Constraints extension, CA:FALSE, and the extended
+          # key usage codeSigning. The OpenSSL 1.1.1 of Homebrew adds a second
+          # Basic Constraints (CA:TRUE) to the commands of owner step S6.
+          extensions=$(/usr/bin/openssl x509 -in "$certificate" -noout -text | /usr/bin/awk '
+            after_bc { gsub(/^ +| +$/, ""); bc = bc $0 ";"; after_bc = 0 }
+            after_eku { if ($0 ~ /Code Signing/) eku = 1; after_eku = 0 }
+            /X509v3 Basic Constraints/ { count++; after_bc = 1 }
+            /X509v3 Extended Key Usage/ { after_eku = 1 }
+            END { printf "%d %s %d", count, bc, eku }')
+          if [ "$extensions" != "1 CA:FALSE; 1" ]; then
+            fail "src-tauri/macos-release-cert.pem must have exactly one Basic Constraints extension, with CA:FALSE, and the extended key usage codeSigning (found: $extensions). Make the certificate again with /usr/bin/openssl (owner step S6, docs/design-updater.md, section 13)."
+          fi
+          folder="$RUNNER_TEMP/macos-sign"
+          keychain="$folder/release.keychain-db"
+          list_file="$RUNNER_TEMP/macos-sign-search-list.txt"
+          search_list() {
+            /usr/bin/security list-keychains -d user | /usr/bin/sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//'
+          }
+          # The search list of keychains before this step. The step "Delete
+          # the keychain" compares the list with this file.
+          saved=()
+          while IFS= read -r line; do
+            if [ -n "$line" ]; then
+              saved+=("$line")
+            fi
+          done < <(search_list)
+          search_list > "$list_file"
+          list_changed=false
+          cleanup() {
+            if [ "$list_changed" = true ]; then
+              /usr/bin/security list-keychains -d user -s ${saved[@]+"${saved[@]}"} || true
+            fi
+            if [ -e "$keychain" ]; then
+              /usr/bin/security delete-keychain "$keychain" || true
+            fi
+            /bin/rm -rf "$folder"
+          }
+          trap cleanup EXIT
+          /bin/rm -rf "$folder"
+          /bin/mkdir -m 700 "$folder"
+          keychain_password=$(/usr/bin/openssl rand -hex 32)
+          echo "::add-mask::$keychain_password"
+          import_password=$(/usr/bin/openssl rand -hex 32)
+          echo "::add-mask::$import_password"
+          printf '%s' "$p12" | /usr/bin/tr -d '\r\n' | /usr/bin/base64 -D > "$folder/release.p12"
+          p12=
+          if ! MACOS_CERT_PASSWORD="$password" /usr/bin/openssl pkcs12 -in "$folder/release.p12" \
+            -passin env:MACOS_CERT_PASSWORD -noout 2> /dev/null; then
+            fail "/usr/bin/openssl cannot read MACOS_CERT_P12 with MACOS_CERT_PASSWORD. Set both secrets again (docs/design-updater.md, section 13)."
+          fi
+          IMPORT_PASSWORD="$import_password" /usr/bin/openssl pkcs12 -export \
+            -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 \
+            -passout env:IMPORT_PASSWORD -out "$folder/import.p12" \
+            -inkey <(MACOS_CERT_PASSWORD="$password" /usr/bin/openssl pkcs12 -in "$folder/release.p12" \
+              -passin env:MACOS_CERT_PASSWORD -nocerts -nodes 2> /dev/null) \
+            -in <(MACOS_CERT_PASSWORD="$password" /usr/bin/openssl pkcs12 -in "$folder/release.p12" \
+              -passin env:MACOS_CERT_PASSWORD -nokeys 2> /dev/null)
+          password=
+          /bin/rm -f "$folder/release.p12"
+          /usr/bin/security create-keychain -p "$keychain_password" "$keychain"
+          /usr/bin/security set-keychain-settings -lut 1200 "$keychain"
+          /usr/bin/security unlock-keychain -p "$keychain_password" "$keychain"
+          /usr/bin/security import "$folder/import.p12" -k "$keychain" -f pkcs12 \
+            -P "$import_password" -T /usr/bin/codesign > /dev/null
+          /bin/rm -f "$folder/import.p12"
+          /usr/bin/security set-key-partition-list -S apple-tool:,apple:,codesign: -s \
+            -k "$keychain_password" "$keychain" > /dev/null
+          # Facts for a failure of codesign, with no secret: the tool, the
+          # extensions of the certificate, the identities of the keychain of
+          # the step, and the search list.
+          echo "Diagnostics: /usr/bin/openssl is $(/usr/bin/openssl version)"
+          /usr/bin/openssl x509 -in "$certificate" -noout -text |
+            /usr/bin/grep -E -A1 'X509v3 (Key Usage|Extended Key Usage|Basic Constraints)' || true
+          echo "Diagnostics: the code-signing identities of the keychain of the step"
+          /usr/bin/security find-identity -p codesigning "$keychain" || true
+          echo "Diagnostics: the search list of keychains before the step adds its keychain"
+          search_list
+          # codesign --keychain takes the identity from this keychain, but it
+          # builds the certificate chain only from the search list (man
+          # codesign). The step puts its keychain on the list for codesign,
+          # and puts the saved list back after it (and in the trap).
+          list_changed=true
+          /usr/bin/security list-keychains -d user -s "$keychain" ${saved[@]+"${saved[@]}"}
+          echo "Diagnostics: the search list of keychains for codesign"
+          search_list
+          shopt -s nullglob
+          count=0
+          for bundle in bundles/*/"$PRODUCT.app"; do
+            /usr/bin/codesign --force --options runtime --timestamp=none \
+              --keychain "$keychain" --sign "$sha1" "$bundle"
+            count=$((count + 1))
+          done
+          if [ "$count" -eq 0 ]; then
+            fail "No app to sign in bundles/"
+          fi
+          /usr/bin/security list-keychains -d user -s ${saved[@]+"${saved[@]}"}
+          list_changed=false
+          /usr/bin/security delete-keychain "$keychain"
+          if [ -e "$keychain" ]; then
+            fail "The keychain of the step is still there after delete-keychain"
+          fi
+          if search_list | /usr/bin/grep -Fxq "$keychain"; then
+            fail "The keychain of the step is still on the search list after delete-keychain"
+          fi
+          echo "Signed $count app bundle(s) with the certificate of SHA-1 $sha1. The keychain of the step is deleted, and the search list is as before."
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      # The keychain of the job is deleted in each case, also after a failure
+      # or a cancel of the key step (issue #513, acceptance).
+      - name: Delete the keychain
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+          keychain="$RUNNER_TEMP/macos-sign/release.keychain-db"
+          list_file="$RUNNER_TEMP/macos-sign-search-list.txt"
+          search_list() {
+            /usr/bin/security list-keychains -d user | /usr/bin/sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//'
+          }
+          echo "The search list of keychains before this step:"
+          search_list || echo "(security list-keychains failed)"
+          if [ -e "$keychain" ]; then
+            /usr/bin/security delete-keychain "$keychain" || true
+          fi
+          /bin/rm -rf "$RUNNER_TEMP/macos-sign"
+          # The key step saved the search list before it changed it. Put the
+          # saved list back when the list is not the same.
+          if [ -f "$list_file" ] && [ "$(search_list)" != "$(/bin/cat "$list_file")" ]; then
+            saved=()
+            while IFS= read -r line; do
+              if [ -n "$line" ]; then
+                saved+=("$line")
+              fi
+            done < "$list_file"
+            /usr/bin/security list-keychains -d user -s ${saved[@]+"${saved[@]}"} || true
+          fi
+          echo "The search list of keychains after this step:"
+          search_list || echo "(security list-keychains failed)"
+          status=0
+          if ! search_list > /dev/null; then
+            echo "::error::security cannot read the search list of keychains"
+            status=1
+          fi
+          if [ -e "$keychain" ] || search_list | /usr/bin/grep -Fxq "$keychain"; then
+            echo "::error::The keychain of this job is still there"
+            status=1
+          fi
+          if [ -f "$list_file" ] && [ "$(search_list)" != "$(/bin/cat "$list_file")" ]; then
+            echo "::error::The search list of keychains is not the same as before the key step"
+            status=1
+          fi
+          /bin/rm -f "$list_file"
+          if [ "$status" -eq 0 ]; then
+            echo "No keychain of this job is left, and the search list is as before"
+          fi
+          exit "$status"
+
+      # The designated requirement names the identifier of the app and the
+      # certificate of the commit (docs/design-updater.md, section 2.5): the
+      # same for each build that this certificate signs.
+      - name: Check the signature and the designated requirement
+        if: steps.sign.outputs.signed == 'true'
+        shell: bash
+        env:
+          PRODUCT: ${{ steps.app.outputs.product }}
+          IDENTIFIER: ${{ steps.app.outputs.identifier }}
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          sha1=$(/usr/bin/openssl x509 -in repo/src-tauri/macos-release-cert.pem -outform der | /usr/bin/shasum -a 1 | cut -d ' ' -f 1)
+          expected="identifier \"$IDENTIFIER\" and certificate leaf = H\"$sha1\""
+          shopt -s nullglob
+          hashes=()
+          for bundle in bundles/*/"$PRODUCT.app"; do
+            /usr/bin/codesign --verify --deep --strict -R="$expected" "$bundle"
+            # Level 3: codesign prints CDHash= only from --verbose=3 (Authority=
+            # from 2; Signature= and the flags of CodeDirectory from 1).
+            details=$(/usr/bin/codesign --display --verbose=3 "$bundle" 2>&1)
+            printf '%s\n' "$details" | grep -E '^(Identifier=|Format=|CodeDirectory |Signature|Authority=|TeamIdentifier=|CDHash=)' || true
+            if printf '%s\n' "$details" | grep -q '^Signature=adhoc$'; then
+              fail "$bundle still has an ad-hoc signature"
+            fi
+            flags=$(printf '%s\n' "$details" | sed -n 's/^CodeDirectory .*flags=0x[0-9a-f]*(\([^)]*\)).*$/\1/p')
+            case ",$flags," in
+              *,runtime,*) ;;
+              *) fail "$bundle has no hardened runtime" ;;
+            esac
+            entitlements=$(/usr/bin/codesign --display --entitlements - --xml "$bundle")
+            if [ -n "$entitlements" ] && [ "$(printf '%s' "$entitlements" | /usr/bin/plutil -convert json -o - -)" != "{}" ]; then
+              fail "$bundle has entitlements"
+            fi
+            requirement=$(/usr/bin/codesign --display --requirements - "$bundle" 2>&1 | sed -n 's/^designated => //p')
+            if [ "$requirement" != "$expected" ]; then
+              fail "$bundle has another designated requirement than the certificate of the commit"
+            fi
+            cdhash=$(printf '%s\n' "$details" | sed -n 's/^CDHash=//p')
+            if ! [[ "$cdhash" =~ ^[0-9a-f]{40}$ ]]; then
+              fail "codesign gives no CDHash of 40 hex characters for $bundle"
+            fi
+            echo "$bundle: designated requirement: $requirement (CDHash $cdhash)"
+            hashes+=("$cdhash")
+          done
+          if [ "${#hashes[@]}" -gt 1 ]; then
+            if [ "$(printf '%s\n' "${hashes[@]}" | sort -u | wc -l | tr -d ' ')" != "${#hashes[@]}" ]; then
+              fail "Two builds have the same code: the proof needs builds that differ"
+            fi
+            echo "::notice::${#hashes[@]} builds with other code (CDHash ${hashes[*]}) have the same designated requirement: $expected"
+          fi
+
+      # The DMG and the update file of the signed app, with the names of the
+      # files of the macos job. The DMG has the app and a link to
+      # /Applications. The update file is made as in the macos job.
+      - name: Make the DMG and the update file
+        id: files
+        if: steps.sign.outputs.signed == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          PRODUCT: ${{ steps.app.outputs.product }}
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$'
+          if ! [[ "$VERSION" =~ $pattern ]]; then
+            fail "The version of the job version is not MAJOR.MINOR.PATCH with an optional -rc.N"
+          fi
+          app="bundles/app/$PRODUCT.app"
+          dmg="AI-Chatrooms_${VERSION}_aarch64.dmg"
+          update="AI-Chatrooms_${VERSION}_aarch64.app.tar.gz"
+          mkdir -p release-files
+          stage=$(mktemp -d)
+          /usr/bin/ditto "$app" "$stage/$PRODUCT.app"
+          ln -s /Applications "$stage/Applications"
+          # hdiutil sometimes answers "Resource busy" on a runner: try again.
+          for attempt in 1 2 3; do
+            if /usr/bin/hdiutil create -quiet -volname "$PRODUCT" -srcfolder "$stage" -fs HFS+ \
+              -format UDZO "release-files/$dmg"; then
+              break
+            fi
+            rm -f "release-files/$dmg"
+            if [ "$attempt" -eq 3 ]; then
+              fail "hdiutil cannot make the DMG"
+            fi
+            sleep 10
+          done
+          rm -rf "$stage"
+          /usr/bin/hdiutil verify -quiet "release-files/$dmg"
+          COPYFILE_DISABLE=1 /usr/bin/tar --no-mac-metadata -czf "release-files/$update" \
+            -C "$(dirname "$app")" "$PRODUCT.app"
+          if /usr/bin/tar -tzf "release-files/$update" | grep -Eq '(^|/)\._'; then
+            fail "The update file has AppleDouble files"
+          fi
+          unpacked=$(mktemp -d)
+          /usr/bin/tar -xzf "release-files/$update" -C "$unpacked"
+          /usr/bin/codesign --verify --deep --strict "$unpacked/$PRODUCT.app"
+          rm -rf "$unpacked"
+          {
+            echo "dmg_name=$dmg"
+            echo "dmg_sha256=$(shasum -a 256 "release-files/$dmg" | cut -d ' ' -f 1)"
+            echo "update_name=$update"
+            echo "update_sha256=$(shasum -a 256 "release-files/$update" | cut -d ' ' -f 1)"
+          } >> "$GITHUB_OUTPUT"
+          (cd release-files && shasum -a 256 "$dmg" "$update")
+
+      - name: Upload the signed macOS files
+        if: steps.sign.outputs.signed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-macos-signed
+          path: release-files/
+          if-no-files-found: error
+          retention-days: 7
+
+  # docs/design-updater.md, section 10.2: no secret. It checks the signed
+  # DMG and update file against the signing job, checks that the designated
+  # requirement of the app names the certificate of the commit
+  # (src-tauri/macos-release-cert.pem; in a proof run the throwaway
+  # certificate of `macos_sign_proof`), and starts the app of the DMG with the
+  # smoke test of the macos job. When the signing job signed nothing (no
+  # certificate yet), it only says so: `sign` and `sign_proof` need it.
+  macos_verify:
+    name: Check and start the signed macOS app
+    needs: [version, macos_sign, macos_sign_proof]
+    # GitHub adds success() to a condition with no status function, and
+    # success() is false when a job anywhere in the chain of `needs` was
+    # skipped (run 53043025206: `sign_proof` was skipped because
+    # `macos_sign` was skipped). So the condition has `!cancelled()` and
+    # checks the result of each job of `needs` (docs/design-updater.md,
+    # section 10.2; scripts/release-workflow.test.mjs checks it).
+    if: >-
+      needs.version.result == 'success' &&
+      (needs.macos_sign.result == 'success' || needs.macos_sign_proof.result == 'success') &&
+      !cancelled()
+    runs-on: macos-15
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Tell if the app has the certificate signature
+        id: choose
+        shell: bash
+        env:
+          SIGNED: ${{ needs.macos_sign.outputs.signed == 'true' || needs.macos_sign_proof.outputs.signed == 'true' }}
+        run: |
+          if [ "$SIGNED" = true ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::The app has no certificate signature in this run (no certificate yet: owner step S6). The macos job checked the app with the ad-hoc signature."
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.choose.outputs.signed == 'true'
+        with:
+          # The token stays out of .git/config.
+          persist-credentials: false
+
+      # scripts/release-smoke.mjs uses only the modules of Node. No pnpm
+      # install.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: steps.choose.outputs.signed == 'true'
+        with:
+          node-version: 24
+
+      - name: Download the signed macOS files
+        if: steps.choose.outputs.signed == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-macos-signed
+          path: macos
+
+      - name: Check the files against the job that made them
+        if: steps.choose.outputs.signed == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          DMG_NAME: ${{ needs.macos_sign.outputs.dmg_name || needs.macos_sign_proof.outputs.dmg_name }}
+          DMG_SHA256: ${{ needs.macos_sign.outputs.dmg_sha256 || needs.macos_sign_proof.outputs.dmg_sha256 }}
+          UPDATE_NAME: ${{ needs.macos_sign.outputs.update_name || needs.macos_sign_proof.outputs.update_name }}
+          UPDATE_SHA256: ${{ needs.macos_sign.outputs.update_sha256 || needs.macos_sign_proof.outputs.update_sha256 }}
+        run: |
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          # An error line holds no value of another job: only fixed text, the
+          # version of the job version, and hashes that passed the hash
+          # pattern.
+          pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$'
+          if ! [[ "$VERSION" =~ $pattern ]]; then
+            fail "The version of the job version is not MAJOR.MINOR.PATCH with an optional -rc.N"
+          fi
+          check() {
+            local folder=$1 name=$2 sha256=$3 expected=$4 actual
+            if [ "$name" != "$expected" ]; then
+              fail "The signing job gives another file name than $expected"
+            fi
+            if ! [[ "$sha256" =~ ^[0-9a-f]{64}$ ]]; then
+              fail "The signing job gives no SHA-256 for $expected"
+            fi
+            actual=$(shasum -a 256 "$folder/$expected" | cut -d ' ' -f 1)
+            if [ "$actual" != "$sha256" ]; then
+              fail "$folder/$expected has the SHA-256 $actual, but the signing job made $sha256"
+            fi
+            echo "$folder/$expected: SHA-256 $actual, the same as the output of the signing job"
+          }
+          dmg="AI-Chatrooms_${VERSION}_aarch64.dmg"
+          update="AI-Chatrooms_${VERSION}_aarch64.app.tar.gz"
+          expected=$(printf '%s\n' "$dmg" "$update" | LC_ALL=C sort)
+          found=$(ls -A macos | LC_ALL=C sort)
+          if [ "$found" != "$expected" ]; then
+            fail "The artifact release-macos-signed must hold only: ${expected//$'\n'/ }. It holds other files."
+          fi
+          check macos "$DMG_NAME" "$DMG_SHA256" "$dmg"
+          check macos "$UPDATE_NAME" "$UPDATE_SHA256" "$update"
+
+      # The certificate of the commit, read from this checkout. Only when
+      # `macos_sign` did not pass and `macos_sign_proof` passed: the SHA-1 of
+      # the throwaway certificate.
+      - name: Check the designated requirement and run the smoke test
+        if: steps.choose.outputs.signed == 'true'
+        timeout-minutes: 10
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          PROOF: ${{ needs.macos_sign.result != 'success' && needs.macos_sign_proof.result == 'success' }}
+          PROOF_SHA1: ${{ needs.macos_sign_proof.outputs.certificate_sha1 }}
+        run: |
+          set -euo pipefail
+          fail() {
+            echo "::error::$1"
+            exit 1
+          }
+          pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.(0|[1-9][0-9]*))?$'
+          if ! [[ "$VERSION" =~ $pattern ]]; then
+            fail "The version of the job version is not MAJOR.MINOR.PATCH with an optional -rc.N"
+          fi
+          product=$(/usr/bin/plutil -extract productName raw -o - src-tauri/tauri.conf.json)
+          identifier=$(/usr/bin/plutil -extract identifier raw -o - src-tauri/tauri.conf.json)
+          if [ "$PROOF" = true ]; then
+            if ! [[ "$PROOF_SHA1" =~ ^[0-9a-f]{40}$ ]]; then
+              fail "The job macos_sign_proof gives no SHA-1 of its certificate"
+            fi
+            sha1="$PROOF_SHA1"
+            echo "The certificate: the throwaway certificate of the job macos_sign_proof (a proof run)"
+          else
+            if [ ! -s src-tauri/macos-release-cert.pem ]; then
+              fail "The app has a certificate signature, but the commit has no src-tauri/macos-release-cert.pem"
+            fi
+            sha1=$(/usr/bin/openssl x509 -in src-tauri/macos-release-cert.pem -outform der | /usr/bin/shasum -a 1 | cut -d ' ' -f 1)
+            echo "The certificate: src-tauri/macos-release-cert.pem of the commit"
+          fi
+          expected="identifier \"$identifier\" and certificate leaf = H\"$sha1\""
+          check_app() {
+            local app=$1 place=$2 requirement shown
+            /usr/bin/codesign --verify --deep --strict -R="$expected" "$app"
+            requirement=$(/usr/bin/codesign --display --requirements - "$app" 2>&1 | sed -n 's/^designated => //p')
+            if [ "$requirement" != "$expected" ]; then
+              fail "The app in $place has another designated requirement than the certificate"
+            fi
+            shown=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")
+            if [ "$shown" != "$VERSION" ]; then
+              fail "The app in $place has another version than $VERSION"
+            fi
+            echo "The app in $place: version $shown, designated requirement $requirement"
+          }
+          dmg="macos/AI-Chatrooms_${VERSION}_aarch64.dmg"
+          update="macos/AI-Chatrooms_${VERSION}_aarch64.app.tar.gz"
+          unpacked=$(mktemp -d)
+          /usr/bin/tar -xzf "$update" -C "$unpacked"
+          check_app "$unpacked/$product.app" "the update file"
+          rm -rf "$unpacked"
+          /usr/bin/hdiutil verify "$dmg"
+          mount=$(mktemp -d)
+          /usr/bin/hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mount" "$dmg" > /dev/null
+          trap '/usr/bin/hdiutil detach "$mount" -quiet || /usr/bin/hdiutil detach "$mount" -force -quiet' EXIT
+          if [ ! -L "$mount/Applications" ]; then
+            fail "The DMG has no link to /Applications"
+          fi
+          check_app "$mount/$product.app" "the DMG"
+          node scripts/release-smoke.mjs "$mount/$product.app"
+
   # docs/design-updater.md, section 10.2: the one job with the update signing
   # key. The key and its password are secrets of the environment
   # `release-signing`, which permits only tags v* and needs the approval of
@@ -1495,10 +2744,23 @@ jobs:
   # (scripts/release-workflow.test.mjs checks it).
   sign:
     name: Sign the update files
-    needs: [version, macos, windows, linux]
+    needs: [version, macos, windows, linux, macos_sign, macos_verify]
+    # GitHub adds success() to a condition with no status function, and
+    # success() is false when a job anywhere in the chain of `needs` was
+    # skipped (run 53043025206: `sign_proof` was skipped because
+    # `macos_sign` was skipped). So the condition has `!cancelled()` and
+    # checks the result of each job of `needs` (docs/design-updater.md,
+    # section 10.2; scripts/release-workflow.test.mjs checks it).
+    # In a run from a tag, `macos_sign` always runs and passes in each state
+    # that the release allows (with or without the certificate), and
+    # `macos_verify` passes after it. A failure of either one stops the job:
+    # it never signs the file of the macos job in place of the signed one.
     if: >-
-      needs.version.outputs.sign == 'true' && inputs.draft_release &&
-      startsWith(github.ref, 'refs/tags/v')
+      needs.version.result == 'success' && needs.version.outputs.sign == 'true' &&
+      inputs.draft_release && startsWith(github.ref, 'refs/tags/v') &&
+      needs.macos.result == 'success' && needs.windows.result == 'success' &&
+      needs.linux.result == 'success' && needs.macos_sign.result == 'success' &&
+      needs.macos_verify.result == 'success' && !cancelled()
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions: {}
@@ -1511,10 +2773,12 @@ jobs:
       linux_sig_name: ${{ steps.signatures.outputs.linux_name }}
       linux_sig_sha256: ${{ steps.signatures.outputs.linux_sha256 }}
     steps:
+      # The signed app of `macos_sign` when it signed (issue #513), else
+      # the files of the macos job. The names are the same; the hashes differ.
       - name: Download the macOS files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-macos
+          name: ${{ needs.macos_sign.outputs.signed == 'true' && 'release-macos-signed' || 'release-macos' }}
           path: macos
 
       - name: Download the installer
@@ -1537,10 +2801,10 @@ jobs:
           MACOS_TAG: ${{ needs.macos.outputs.tag }}
           WINDOWS_VERSION: ${{ needs.windows.outputs.version }}
           LINUX_VERSION: ${{ needs.linux.outputs.version }}
-          DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
-          DMG_SHA256: ${{ needs.macos.outputs.dmg_sha256 }}
-          UPDATE_NAME: ${{ needs.macos.outputs.update_name }}
-          UPDATE_SHA256: ${{ needs.macos.outputs.update_sha256 }}
+          DMG_NAME: ${{ needs.macos_sign.outputs.signed == 'true' && needs.macos_sign.outputs.dmg_name || needs.macos.outputs.dmg_name }}
+          DMG_SHA256: ${{ needs.macos_sign.outputs.signed == 'true' && needs.macos_sign.outputs.dmg_sha256 || needs.macos.outputs.dmg_sha256 }}
+          UPDATE_NAME: ${{ needs.macos_sign.outputs.signed == 'true' && needs.macos_sign.outputs.update_name || needs.macos.outputs.update_name }}
+          UPDATE_SHA256: ${{ needs.macos_sign.outputs.signed == 'true' && needs.macos_sign.outputs.update_sha256 || needs.macos.outputs.update_sha256 }}
           INSTALLER_NAME: ${{ needs.windows.outputs.installer_name }}
           INSTALLER_SHA256: ${{ needs.windows.outputs.installer_sha256 }}
           DEB_NAME: ${{ needs.linux.outputs.deb_name }}
@@ -1748,10 +3012,20 @@ jobs:
   # key.
   sign_proof:
     name: Sign with a throwaway key (proof, no environment)
-    needs: [version, macos, windows, linux]
+    needs: [version, macos, windows, linux, macos_sign_proof, macos_verify]
+    # GitHub adds success() to a condition with no status function, and
+    # success() is false when a job anywhere in the chain of `needs` was
+    # skipped (run 53043025206: `sign_proof` was skipped because
+    # `macos_sign` was skipped). So the condition has `!cancelled()` and
+    # checks the result of each job of `needs` (docs/design-updater.md,
+    # section 10.2; scripts/release-workflow.test.mjs checks it).
     if: >-
       inputs.signing_proof && !inputs.draft_release &&
-      !startsWith(github.ref, 'refs/tags/')
+      !startsWith(github.ref, 'refs/tags/') &&
+      needs.version.result == 'success' && needs.macos.result == 'success' &&
+      needs.windows.result == 'success' && needs.linux.result == 'success' &&
+      needs.macos_sign_proof.result == 'success' && needs.macos_verify.result == 'success' &&
+      !cancelled()
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions: {}
@@ -1764,10 +3038,12 @@ jobs:
       linux_sig_sha256: ${{ steps.signatures.outputs.linux_sha256 }}
       pubkey: ${{ steps.throwaway.outputs.pubkey }}
     steps:
+      # The signed app of `macos_sign_proof` when it signed (issue #513), else
+      # the files of the macos job. The names are the same; the hashes differ.
       - name: Download the macOS files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-macos
+          name: ${{ needs.macos_sign_proof.outputs.signed == 'true' && 'release-macos-signed' || 'release-macos' }}
           path: macos
 
       - name: Download the installer
@@ -1790,10 +3066,10 @@ jobs:
           MACOS_TAG: ${{ needs.macos.outputs.tag }}
           WINDOWS_VERSION: ${{ needs.windows.outputs.version }}
           LINUX_VERSION: ${{ needs.linux.outputs.version }}
-          DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
-          DMG_SHA256: ${{ needs.macos.outputs.dmg_sha256 }}
-          UPDATE_NAME: ${{ needs.macos.outputs.update_name }}
-          UPDATE_SHA256: ${{ needs.macos.outputs.update_sha256 }}
+          DMG_NAME: ${{ needs.macos_sign_proof.outputs.signed == 'true' && needs.macos_sign_proof.outputs.dmg_name || needs.macos.outputs.dmg_name }}
+          DMG_SHA256: ${{ needs.macos_sign_proof.outputs.signed == 'true' && needs.macos_sign_proof.outputs.dmg_sha256 || needs.macos.outputs.dmg_sha256 }}
+          UPDATE_NAME: ${{ needs.macos_sign_proof.outputs.signed == 'true' && needs.macos_sign_proof.outputs.update_name || needs.macos.outputs.update_name }}
+          UPDATE_SHA256: ${{ needs.macos_sign_proof.outputs.signed == 'true' && needs.macos_sign_proof.outputs.update_sha256 || needs.macos.outputs.update_sha256 }}
           INSTALLER_NAME: ${{ needs.windows.outputs.installer_name }}
           INSTALLER_SHA256: ${{ needs.windows.outputs.installer_sha256 }}
           DEB_NAME: ${{ needs.linux.outputs.deb_name }}
@@ -2028,8 +3304,18 @@ jobs:
   # file must exist.
   verify:
     name: Write and check latest.json
-    needs: [version, macos, windows, linux, sign, sign_proof]
+    needs: [version, macos, windows, linux, macos_sign, macos_sign_proof, sign, sign_proof]
+    # GitHub adds success() to a condition with no status function, and
+    # success() is false when a job anywhere in the chain of `needs` was
+    # skipped (run 53043025206: `sign_proof` was skipped because
+    # `macos_sign` was skipped). So the condition has `!cancelled()` and
+    # checks the result of each job of `needs` (docs/design-updater.md,
+    # section 10.2; scripts/release-workflow.test.mjs checks it).
     if: >-
+      needs.version.result == 'success' && needs.macos.result == 'success' &&
+      needs.windows.result == 'success' && needs.linux.result == 'success' &&
+      (needs.macos_sign.result == 'success' || needs.macos_sign.result == 'skipped') &&
+      (needs.macos_sign_proof.result == 'success' || needs.macos_sign_proof.result == 'skipped') &&
       (needs.sign.result == 'success' || needs.sign_proof.result == 'success') &&
       !cancelled()
     runs-on: ubuntu-24.04
@@ -2049,10 +3335,13 @@ jobs:
         with:
           node-version: 24
 
+      # The signed app of `macos_sign` or `macos_sign_proof` when it signed
+      # (issue #513), else the files of the macos job. The names are the
+      # same; the hashes differ.
       - name: Download the macOS files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-macos
+          name: ${{ (needs.macos_sign.outputs.signed == 'true' || needs.macos_sign_proof.outputs.signed == 'true') && 'release-macos-signed' || 'release-macos' }}
           path: macos
 
       - name: Download the installer
@@ -2079,8 +3368,8 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ needs.version.outputs.version }}
-          UPDATE_NAME: ${{ needs.macos.outputs.update_name }}
-          UPDATE_SHA256: ${{ needs.macos.outputs.update_sha256 }}
+          UPDATE_NAME: ${{ (needs.macos_sign.outputs.signed == 'true' && needs.macos_sign.outputs.update_name) || (needs.macos_sign_proof.outputs.signed == 'true' && needs.macos_sign_proof.outputs.update_name) || needs.macos.outputs.update_name }}
+          UPDATE_SHA256: ${{ (needs.macos_sign.outputs.signed == 'true' && needs.macos_sign.outputs.update_sha256) || (needs.macos_sign_proof.outputs.signed == 'true' && needs.macos_sign_proof.outputs.update_sha256) || needs.macos.outputs.update_sha256 }}
           INSTALLER_NAME: ${{ needs.windows.outputs.installer_name }}
           INSTALLER_SHA256: ${{ needs.windows.outputs.installer_sha256 }}
           APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
@@ -2195,7 +3484,7 @@ jobs:
   # `verify` when they run.
   attest:
     name: Attest the build provenance
-    needs: [version, macos, windows, linux, android, ios, sign_apk, sign, sign_proof, verify]
+    needs: [version, macos, windows, linux, android, ios, sign_apk, macos_sign, macos_sign_proof, macos_verify, sign, sign_proof, verify]
     # GitHub skips a job when a job in its `needs` was skipped, so the
     # condition is explicit (docs/design-updater.md, section 10.2): the build
     # jobs passed; `sign` and `verify` passed or were skipped; `verify`
@@ -2208,6 +3497,10 @@ jobs:
       needs.windows.result == 'success' && needs.linux.result == 'success' &&
       needs.android.result == 'success' && needs.ios.result == 'success' &&
       (needs.sign_apk.result == 'success' || needs.sign_apk.result == 'skipped') &&
+      (needs.macos_sign.result == 'success' || needs.macos_sign.result == 'skipped') &&
+      (needs.macos_verify.result == 'success' || needs.macos_verify.result == 'skipped') &&
+      (needs.macos_sign.result != 'success' || needs.macos_verify.result == 'success') &&
+      needs.macos_sign_proof.result == 'skipped' &&
       needs.sign_proof.result == 'skipped' &&
       (needs.sign.result == 'success' || needs.sign.result == 'skipped') &&
       (needs.verify.result == 'success' || needs.verify.result == 'skipped') &&
@@ -2223,10 +3516,12 @@ jobs:
       # The attestation in the attestations store of the repository.
       attestations: write
     steps:
+      # The signed app of `macos_sign` when it signed (issue #513), else
+      # the files of the macos job. The names are the same; the hashes differ.
       - name: Download the macOS files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-macos
+          name: ${{ needs.macos_sign.outputs.signed == 'true' && 'release-macos-signed' || 'release-macos' }}
           path: macos
 
       - name: Download the installer
@@ -2291,10 +3586,10 @@ jobs:
           LINUX_VERSION: ${{ needs.linux.outputs.version }}
           ANDROID_VERSION: ${{ needs.android.outputs.version }}
           IOS_VERSION: ${{ needs.ios.outputs.version }}
-          DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
-          DMG_SHA256: ${{ needs.macos.outputs.dmg_sha256 }}
-          UPDATE_NAME: ${{ needs.macos.outputs.update_name }}
-          UPDATE_SHA256: ${{ needs.macos.outputs.update_sha256 }}
+          DMG_NAME: ${{ needs.macos_sign.outputs.signed == 'true' && needs.macos_sign.outputs.dmg_name || needs.macos.outputs.dmg_name }}
+          DMG_SHA256: ${{ needs.macos_sign.outputs.signed == 'true' && needs.macos_sign.outputs.dmg_sha256 || needs.macos.outputs.dmg_sha256 }}
+          UPDATE_NAME: ${{ needs.macos_sign.outputs.signed == 'true' && needs.macos_sign.outputs.update_name || needs.macos.outputs.update_name }}
+          UPDATE_SHA256: ${{ needs.macos_sign.outputs.signed == 'true' && needs.macos_sign.outputs.update_sha256 || needs.macos.outputs.update_sha256 }}
           INSTALLER_NAME: ${{ needs.windows.outputs.installer_name }}
           INSTALLER_SHA256: ${{ needs.windows.outputs.installer_sha256 }}
           DEB_NAME: ${{ needs.linux.outputs.deb_name }}
@@ -2464,7 +3759,7 @@ jobs:
     # `draft_release` on. Never in a proof run. In a run whose job `version`
     # gives `sign` "true", only with the signatures of `sign` and the
     # latest.json of `verify` (docs/design-updater.md, section 10.2).
-    needs: [version, macos, windows, linux, android, ios, sign_apk, sign, sign_proof, verify, attest]
+    needs: [version, macos, windows, linux, android, ios, sign_apk, macos_sign, macos_sign_proof, macos_verify, sign, sign_proof, verify, attest]
     if: >-
       inputs.draft_release &&
       (github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' ||
@@ -2473,6 +3768,10 @@ jobs:
       needs.windows.result == 'success' && needs.linux.result == 'success' &&
       needs.android.result == 'success' && needs.ios.result == 'success' &&
       (needs.sign_apk.result == 'success' || needs.sign_apk.result == 'skipped') &&
+      (needs.macos_sign.result == 'success' || needs.macos_sign.result == 'skipped') &&
+      (needs.macos_verify.result == 'success' || needs.macos_verify.result == 'skipped') &&
+      (needs.macos_sign.result != 'success' || needs.macos_verify.result == 'success') &&
+      needs.macos_sign_proof.result == 'skipped' &&
       needs.attest.result == 'success' && needs.sign_proof.result == 'skipped' &&
       (needs.sign.result == 'success' || needs.sign.result == 'skipped') &&
       (needs.verify.result == 'success' || needs.verify.result == 'skipped') &&
@@ -2486,10 +3785,12 @@ jobs:
       # The draft release and its files.
       contents: write
     steps:
+      # The signed app of `macos_sign` when it signed (issue #513), else
+      # the files of the macos job. The names are the same; the hashes differ.
       - name: Download the macOS files
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: release-macos
+          name: ${{ needs.macos_sign.outputs.signed == 'true' && 'release-macos-signed' || 'release-macos' }}
           path: macos
 
       - name: Download the installer
@@ -2547,10 +3848,10 @@ jobs:
           LINUX_VERSION: ${{ needs.linux.outputs.version }}
           ANDROID_VERSION: ${{ needs.android.outputs.version }}
           IOS_VERSION: ${{ needs.ios.outputs.version }}
-          DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
-          DMG_SHA256: ${{ needs.macos.outputs.dmg_sha256 }}
-          UPDATE_NAME: ${{ needs.macos.outputs.update_name }}
-          UPDATE_SHA256: ${{ needs.macos.outputs.update_sha256 }}
+          DMG_NAME: ${{ needs.macos_sign.outputs.signed == 'true' && needs.macos_sign.outputs.dmg_name || needs.macos.outputs.dmg_name }}
+          DMG_SHA256: ${{ needs.macos_sign.outputs.signed == 'true' && needs.macos_sign.outputs.dmg_sha256 || needs.macos.outputs.dmg_sha256 }}
+          UPDATE_NAME: ${{ needs.macos_sign.outputs.signed == 'true' && needs.macos_sign.outputs.update_name || needs.macos.outputs.update_name }}
+          UPDATE_SHA256: ${{ needs.macos_sign.outputs.signed == 'true' && needs.macos_sign.outputs.update_sha256 || needs.macos.outputs.update_sha256 }}
           INSTALLER_NAME: ${{ needs.windows.outputs.installer_name }}
           INSTALLER_SHA256: ${{ needs.windows.outputs.installer_sha256 }}
           DEB_NAME: ${{ needs.linux.outputs.deb_name }}
@@ -2668,10 +3969,10 @@ jobs:
       - name: Make SHA256SUMS
         shell: bash
         env:
-          DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
-          DMG_SHA256: ${{ needs.macos.outputs.dmg_sha256 }}
-          UPDATE_NAME: ${{ needs.macos.outputs.update_name }}
-          UPDATE_SHA256: ${{ needs.macos.outputs.update_sha256 }}
+          DMG_NAME: ${{ needs.macos_sign.outputs.signed == 'true' && needs.macos_sign.outputs.dmg_name || needs.macos.outputs.dmg_name }}
+          DMG_SHA256: ${{ needs.macos_sign.outputs.signed == 'true' && needs.macos_sign.outputs.dmg_sha256 || needs.macos.outputs.dmg_sha256 }}
+          UPDATE_NAME: ${{ needs.macos_sign.outputs.signed == 'true' && needs.macos_sign.outputs.update_name || needs.macos.outputs.update_name }}
+          UPDATE_SHA256: ${{ needs.macos_sign.outputs.signed == 'true' && needs.macos_sign.outputs.update_sha256 || needs.macos.outputs.update_sha256 }}
           INSTALLER_NAME: ${{ needs.windows.outputs.installer_name }}
           INSTALLER_SHA256: ${{ needs.windows.outputs.installer_sha256 }}
           DEB_NAME: ${{ needs.linux.outputs.deb_name }}
@@ -2753,8 +4054,9 @@ jobs:
           TAG: v${{ needs.version.outputs.version }}
           VERSION: ${{ needs.version.outputs.version }}
           DEVELOPER_ID: ${{ needs.macos.outputs.developer_id }}
-          DMG_NAME: ${{ needs.macos.outputs.dmg_name }}
-          UPDATE_NAME: ${{ needs.macos.outputs.update_name }}
+          MACOS_CERT: ${{ needs.macos_sign.outputs.signed == 'true' }}
+          DMG_NAME: ${{ needs.macos_sign.outputs.signed == 'true' && needs.macos_sign.outputs.dmg_name || needs.macos.outputs.dmg_name }}
+          UPDATE_NAME: ${{ needs.macos_sign.outputs.signed == 'true' && needs.macos_sign.outputs.update_name || needs.macos.outputs.update_name }}
           INSTALLER_NAME: ${{ needs.windows.outputs.installer_name }}
           DEB_NAME: ${{ needs.linux.outputs.deb_name }}
           APPIMAGE_NAME: ${{ needs.linux.outputs.appimage_name }}
@@ -2770,6 +4072,10 @@ jobs:
         run: |
           if [ "$DEVELOPER_ID" = true ]; then
             signature="a Developer ID signature, notarized"
+          elif [ "$MACOS_CERT" = true ]; then
+            # docs/design-updater.md, section 6.5: Gatekeeper still blocks
+            # the first start.
+            signature="a signature of the release certificate of this repository. The owner made this certificate, not Apple: macOS does not trust it, and Apple did not notarize the app, so the first start needs \"Open Anyway\" (https://adam-hanna.github.io/ai-chatrooms/install#first-start). The certificate is the same for each release, so macOS sees a later version as the same app, for example for its keychain items"
           else
             signature="an ad-hoc signature. The first start needs \"Open Anyway\" (https://adam-hanna.github.io/ai-chatrooms/install#first-start)"
           fi
