@@ -16,7 +16,7 @@ The specification is `docs/PRD Agent Rooms — a desktop app for multi-agent cha
 
 Download the app from the [Releases](../../releases) page:
 
-- **macOS 15 or later on Apple silicon:** the DMG file. The app has an ad-hoc signature, so the first start needs **Open Anyway** in System Settings, Privacy & Security ([The first start](https://adam-hanna.github.io/ai-chatrooms/install#first-start)).
+- **macOS 15 or later on Apple silicon:** the DMG file. The app has an ad-hoc signature or, from version 0.2.0, a signature of the release certificate of this repository. macOS does not trust either one, so the first start needs **Open Anyway** in System Settings, Privacy & Security ([The first start](https://adam-hanna.github.io/ai-chatrooms/install#first-start)).
 - **Windows on x64 (preview):** the installer, with no signature. See below.
 - **Linux on x64 (preview):** a Debian package and an AppImage. See below.
 

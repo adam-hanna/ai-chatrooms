@@ -512,6 +512,13 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
     expect(pem.match(/-----END [A-Z0-9 ]+-----/g)).toEqual(["-----END CERTIFICATE-----"]);
     expect(pem).not.toMatch(/PRIVATE|ENCRYPTED/);
     const certificate = new X509Certificate(pem);
+    // The whole file is the PEM form of the certificate: one block, lines of
+    // 64 characters, LF, one final line end, and no other text.
+    const body = certificate.raw
+      .toString("base64")
+      .match(/.{1,64}/g)
+      .join("\n");
+    expect(pem).toBe(`-----BEGIN CERTIFICATE-----\n${body}\n-----END CERTIFICATE-----\n`);
     expect(certificate.subject).toBe("CN=AI Chatrooms Release Signing");
     expect(certificate.issuer).toBe(certificate.subject);
     expect(certificate.verify(certificate.publicKey), "self-signed").toBe(true);
