@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "AI Chatrooms",
   "identifier": "dev.aichatrooms.phone",
-  "version": "0.2.0-rc.1",
+  "version": "0.2.0-rc.2",
   "build": {
     "beforeDevCommand": "pnpm --dir .. phone:ui",
     "devUrl": "http://localhost:1520",
