@@ -1,6 +1,6 @@
 [package]
 name = "ai-chatrooms"
-version = "0.2.0-rc.2"
+version = "0.2.0"
 description = "The Rust core of the desktop app: hub, supervisor, drivers, bus MCP server and store."
 edition = "2024"
 license = "MIT"
