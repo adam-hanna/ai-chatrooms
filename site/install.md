@@ -57,7 +57,7 @@ If macOS says that the app "is damaged and can't be opened", the download is not
 
 When the working directory of an agent is in Documents, Desktop or Downloads, in iCloud Drive or on a removable volume, macOS asks for access to this folder for AI Chatrooms. Select **Allow**. To change the answer later, open System Settings, Privacy & Security, Files & Folders.
 
-The answer belongs to the signature of the app. An ad-hoc signature is different for each build. Thus after each update, macOS can ask again for each protected folder. The release certificate is the same for each release: after an update from one version with this signature to the next one, macOS is expected to keep the access of the app to its items in the keychain. A test with a keychain of its own showed this; it is not verified yet for the login keychain, or for the folder answers. For macOS, the first version with the certificate after a version with an ad-hoc signature has a new signature, so macOS can ask again one time.
+The answer belongs to the signature of the app. An ad-hoc signature is different for each build. Thus after each update, macOS can ask again for each protected folder. The release certificate is the same for each release. After an update from one version with this signature to the next one, macOS keeps the folder answers: a test app with a folder in Documents showed this. macOS is also expected to keep the access of the app to its items in the keychain. A test with a keychain of its own showed this; it is not verified yet for the login keychain. For macOS, the first version with the certificate after a version with an ad-hoc signature has a new signature, so macOS can ask again one time. A new certificate is also a new signature.
 
 ### Update {#update-macos}
 
