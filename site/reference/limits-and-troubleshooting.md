@@ -18,7 +18,7 @@ Do the steps of [The first start](../install#first-start). If macOS says that th
 
 ### macOS asks again for access to a folder
 
-The answer belongs to the signature of the app, and an ad-hoc signature is different for each build. After an update, select **Allow** again. See [Folder access](../install#folder-access).
+The answer belongs to the signature of the app, and an ad-hoc signature is different for each build. After an update, select **Allow** again. From version 0.2.0, a release has the signature of the release certificate, which is the same for each release: after an update from one such version to the next, macOS keeps the answer. See [Folder access](../install#folder-access).
 
 ### Windows blocks the installer
 

@@ -6,7 +6,7 @@
 // biome-ignore-all lint/suspicious/noTemplateCurlyInString: the tests read the GitHub expressions (`${{ }}`) of the workflow as text.
 
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, X509Certificate } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -457,6 +457,89 @@ describe("the jobs macos_sign, macos_sign_proof and macos_verify (U10)", () => {
       .split("\n")
       .map((line) => line.trim())
       .filter((line) => line !== "" && !line.startsWith("#"));
+
+  // The DER items from `start` to `end`: the tag and the place of the value of
+  // each one. The certificate check below needs no openssl, so it runs with
+  // Node alone on each system.
+  const derItems = (der, start = 0, end = der.length) => {
+    const items = [];
+    let at = start;
+    while (at < end) {
+      const tag = der[at];
+      let length = der[at + 1];
+      let head = 2;
+      if (length & 0x80) {
+        const count = length & 0x7f;
+        length = 0;
+        for (let index = 0; index < count; index++) {
+          length = length * 256 + der[at + 2 + index];
+        }
+        head += count;
+      }
+      items.push({ tag, start: at + head, end: at + head + length });
+      at += head + length;
+    }
+    expect(at, "the DER items end at the end of their parent").toBe(end);
+    return items;
+  };
+  // The extensions of a certificate: the OID (hex), the critical flag and the
+  // value (hex) of each one, in the order of the file.
+  const extensionsOf = (der) => {
+    const [certificate] = derItems(der);
+    const [tbs] = derItems(der, certificate.start, certificate.end);
+    const wrapper = derItems(der, tbs.start, tbs.end).find((item) => item.tag === 0xa3);
+    expect(wrapper, "the certificate has extensions").toBeDefined();
+    const [list] = derItems(der, wrapper.start, wrapper.end);
+    const hex = (item) => der.subarray(item.start, item.end).toString("hex");
+    return derItems(der, list.start, list.end).map((extension) => {
+      const parts = derItems(der, extension.start, extension.end);
+      return {
+        oid: hex(parts[0]),
+        critical: parts.length === 3 && parts[1].tag === 0x01 && hex(parts[1]) === "ff",
+        value: hex(parts.at(-1)),
+      };
+    });
+  };
+
+  // The public certificate of the owner (owner step S6, docs/design-updater.md,
+  // section 13): one certificate in PEM form, no private key, the extensions
+  // that the key step of macos_sign checks (exactly one Basic Constraints with
+  // CA:FALSE, and the extended key usage codeSigning), and the fingerprints
+  // that section 13 records.
+  test("src-tauri/macos-release-cert.pem is one certificate with the extensions that macos_sign checks", () => {
+    const pem = readFileSync(join(root, "src-tauri", "macos-release-cert.pem"), "utf8");
+    expect(pem.match(/-----BEGIN [A-Z0-9 ]+-----/g)).toEqual(["-----BEGIN CERTIFICATE-----"]);
+    expect(pem.match(/-----END [A-Z0-9 ]+-----/g)).toEqual(["-----END CERTIFICATE-----"]);
+    expect(pem).not.toMatch(/PRIVATE|ENCRYPTED/);
+    const certificate = new X509Certificate(pem);
+    // The whole file is the PEM form of the certificate: one block, lines of
+    // 64 characters, LF, one final line end, and no other text.
+    const body = certificate.raw
+      .toString("base64")
+      .match(/.{1,64}/g)
+      .join("\n");
+    expect(pem).toBe(`-----BEGIN CERTIFICATE-----\n${body}\n-----END CERTIFICATE-----\n`);
+    expect(certificate.subject).toBe("CN=AI Chatrooms Release Signing");
+    expect(certificate.issuer).toBe(certificate.subject);
+    expect(certificate.verify(certificate.publicKey), "self-signed").toBe(true);
+    expect(certificate.publicKey.asymmetricKeyType).toBe("rsa");
+    expect(certificate.publicKey.asymmetricKeyDetails.modulusLength).toBeGreaterThanOrEqual(3072);
+    expect(certificate.ca).toBe(false);
+    const extensions = extensionsOf(certificate.raw);
+    const named = (oid) => extensions.filter((extension) => extension.oid === oid);
+    // 2.5.29.19 Basic Constraints: one time, critical, an empty SEQUENCE
+    // (CA:FALSE, the default, so DER leaves it out).
+    expect(named("551d13")).toEqual([{ oid: "551d13", critical: true, value: "3000" }]);
+    // 2.5.29.37 Extended Key Usage: one time, critical, only codeSigning
+    // (1.3.6.1.5.5.7.3.3).
+    expect(named("551d25")).toEqual([
+      { oid: "551d25", critical: true, value: "300a06082b06010505070303" },
+    ]);
+    // 2.5.29.15 Key Usage: one time, critical, only digitalSignature.
+    expect(named("551d0f")).toEqual([{ oid: "551d0f", critical: true, value: "03020780" }]);
+    expect(design).toContain(`- SHA-1: \`${certificate.fingerprint}\``);
+    expect(design).toContain(`- SHA-256: \`${certificate.fingerprint256}\``);
+  });
 
   test("macos_sign: no permission, the environment release-signing, only for a draft from a tag v*", () => {
     expect(sign).toContain("    permissions: {}");
