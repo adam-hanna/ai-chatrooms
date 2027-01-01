@@ -69,7 +69,7 @@ use aichatrooms_remote::wire::{
 };
 use iroh::endpoint::presets;
 use iroh::{Endpoint, RelayMode, SecretKey};
-use remote_rig::{APP, PROVIDER, WAIT, guard, until};
+use remote_rig::{APP, PROVIDER, Ports, WAIT, guard, port_frees, until};
 use serde_json::{Value, json};
 use tokio::sync::{Semaphore, mpsc};
 
@@ -300,12 +300,18 @@ struct Scene {
     lanes: Option<LaneLimits>,
     /// The port of the endpoint on 127.0.0.1. The phone knows the address
     /// of the computer only from its plan (no lookup), so each start of the
-    /// endpoint (Turn on, a restart) binds the same port.
+    /// endpoint (Turn on, a restart) binds the same port. Before such a
+    /// start the scene waits until the port is free ([`port_frees`], issue
+    /// #667).
     port: Arc<AtomicU16>,
+    /// The guard of the ports of this program, taken before the first bind.
+    /// A scene that starts its endpoint again takes [`Ports::alone`], so no
+    /// other test takes its port while it is free.
+    _ports: Ports,
 }
 
 impl Scene {
-    async fn start(lanes: Option<LaneLimits>) -> Self {
+    async fn start(lanes: Option<LaneLimits>, ports: Ports) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");
         let home = dir.path().join("home");
@@ -347,6 +353,7 @@ impl Scene {
             gate,
             lanes,
             port,
+            _ports: ports,
         };
         scene.port.store(scene.addr().port(), Ordering::SeqCst);
         scene
@@ -405,6 +412,8 @@ impl Scene {
     async fn restart(&mut self) {
         assert!(stop_service(&self.service).await);
         let old_boot = self.service.boot_id().to_owned();
+        // The new service binds the same port (issue #667).
+        self.port_frees().await;
         self.service = Self::service(
             &self.core,
             &self.data,
@@ -418,6 +427,15 @@ impl Scene {
         .await;
         assert_eq!(self.service.settled(WAIT).await, RemoteState::On);
         assert_ne!(self.service.boot_id(), old_boot);
+    }
+
+    /// Waits until the port of the endpoint is free after its close.
+    async fn port_frees(&self) {
+        port_frees(SocketAddr::from((
+            [127, 0, 0, 1],
+            self.port.load(Ordering::SeqCst),
+        )))
+        .await;
     }
 
     fn addr(&self) -> SocketAddr {
@@ -956,7 +974,7 @@ fn names_in(page: &Value) -> Vec<String> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_scenario_the_whole_path_of_a_phone() {
-    let mut scene = Scene::start(None).await;
+    let mut scene = Scene::start(None, Ports::alone().await).await;
     scripts(&scene.fake);
     let project = scene.home.join("projects").join("billing");
     std::fs::create_dir_all(project.join("src")).unwrap();
@@ -1247,6 +1265,8 @@ async fn remote_scenario_the_whole_path_of_a_phone() {
         .unwrap_err();
     assert_eq!(error.kind, ai_chatrooms::error::ErrorKind::Conflict);
     assert_eq!(scene.service.state(), RemoteState::Off);
+    // The next Turn on binds the same port again (issue #667).
+    scene.port_frees().await;
     // The held change ends while remote access is off.
     scene.gate.release();
     scene
@@ -1427,7 +1447,7 @@ const SLOW_LANES: LaneLimits = LaneLimits {
 /// again it gets one `core://resync` and then the state of the room.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn remote_scenario_a_phone_on_a_slow_link() {
-    let scene = Scene::start(Some(SLOW_LANES)).await;
+    let scene = Scene::start(Some(SLOW_LANES), Ports::shared().await).await;
     let folder = scene.home.join("projects").join("slow");
     std::fs::create_dir_all(&folder).unwrap();
     let mut fast = scene.pair("Pixel").await;
