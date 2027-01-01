@@ -3,7 +3,7 @@ name = "aichatrooms-phone"
 # The version of the desktop app (docs/design-phone.md, section 20.1). A test
 # (`tests::the_version_is_the_version_of_the_desktop_app` in `src/lib.rs`)
 # compares it with `src-tauri/Cargo.toml`.
-version = "0.2.0-rc.1"
+version = "0.2.0-rc.2"
 description = "The phone app of AI Chatrooms: a second screen that reaches the running desktop app through remote access."
 edition = "2024"
 license = "MIT"
