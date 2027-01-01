@@ -146,8 +146,8 @@ use tokio::task::AbortHandle;
 use super::{
     AgentDriver, BusUrl, Capabilities, CompactionCause, CredentialState, Decision, DriverContext,
     DriverError, DriverEvent, DriverFactory, DriverResult, ErrorKind, LaunchConfig, ModelInfo,
-    ModelList, PermissionRequest, PlanStep, ProviderDescriptor, SessionSummary, StartCheck,
-    StopReason, TurnInput,
+    ModelList, PermissionRequest, PlanStep, ProviderDescriptor, SessionSummary, ShellRequest,
+    StartCheck, StopReason, TurnInput,
 };
 use crate::bus_mcp::{SERVER_NAME, ToolOutcome};
 use crate::catalog::ProviderEntry;
@@ -158,6 +158,34 @@ use crate::model::{
 };
 use crate::process::ProcessSpawner;
 use crate::state::{CoreToken, WeakCoreToken};
+
+/// New (#431): the one `PeerProcess` of the test process, sealed at once
+/// with nothing learned, so that only the test process itself passes the
+/// peer check of the bus (`docs/design-agent-identity.md`, section 7.2). One
+/// value for each test binary, so that each bind of it is the same `Arc` and
+/// a second bind of a slot changes nothing.
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_process_peer() -> Arc<super::PeerProcess> {
+    static ONE: std::sync::OnceLock<Arc<super::PeerProcess>> = std::sync::OnceLock::new();
+    Arc::clone(ONE.get_or_init(|| {
+        let process = super::PeerProcess::own_process();
+        process.seal();
+        process
+    }))
+}
+
+/// New (#431): binds the token of `url` to the test process
+/// ([`test_process_peer`]). The `FakeDriver` calls it at each `start` and
+/// `resume`. A test that calls the bus over HTTP with a token from `issue`
+/// calls it too.
+///
+/// # Errors
+///
+/// `DriverError::Protocol` when the slot holds another live process.
+#[cfg(any(test, feature = "test-support"))]
+pub fn bind_test_process(url: &BusUrl) -> DriverResult<()> {
+    url.peer().bind(test_process_peer())
+}
 
 /// The one model of the fake driver. `start` and `resume` refuse any other
 /// model with `DriverError::InvalidConfig`, as a real driver does for a model
@@ -417,6 +445,8 @@ pub enum FakeStep {
         input: serde_json::Value,
         key: String,
         note: Option<String>,
+        /// #499: the shell facts of a command request.
+        shell: Option<ShellRequest>,
     },
     /// M3. Sends `PermissionClosed`: the request ends with no answer (for
     /// example its tool call ended, or the CLI cancelled it).
@@ -775,6 +805,7 @@ impl FakeProvider {
             fallback_models: Vec::new(),
             texts: Default::default(),
             moderator_default: None,
+            remote_note: None,
         }
     }
 
@@ -1966,6 +1997,12 @@ impl FakeDriver {
             .bus_url
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(cfg.bus_url.clone());
+        // #431: a fake bus over HTTP runs in the test process, so the token
+        // is bound to the test process (`docs/design-agent-identity.md`,
+        // section 7.2, "FakeDriver"). A slot that a test bound to another
+        // live process keeps it: the bind then fails, and the test decides.
+        #[cfg(any(test, feature = "test-support"))]
+        let _ = bind_test_process(&cfg.bus_url);
         Ok(())
     }
 
@@ -2703,6 +2740,7 @@ async fn run_turn_steps(
                 input,
                 key,
                 note,
+                shell,
             } => {
                 let (answer, answered) = oneshot::channel();
                 let request = DriverEvent::PermissionRequest(Box::new(PermissionRequest {
@@ -2711,6 +2749,7 @@ async fn run_turn_steps(
                     input,
                     key,
                     note,
+                    shell,
                 }));
                 let sent = live
                     .send_with(|state| {

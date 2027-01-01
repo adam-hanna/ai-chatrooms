@@ -166,9 +166,11 @@ impl Signal {
             UiEvent::RoomDeleted(deleted) => Some(Self::RoomDeleted {
                 room: deleted.room_id.clone(),
             }),
-            UiEvent::MessageAppended(_) | UiEvent::Activity(_) | UiEvent::ProvidersChanged(_) => {
-                None
-            }
+            UiEvent::MessageAppended(_)
+            | UiEvent::Activity(_)
+            | UiEvent::ProvidersChanged(_)
+            | UiEvent::DataChanged(_)
+            | UiEvent::RemoteChanged(_) => None,
         }
     }
 
@@ -689,7 +691,8 @@ fn shown_name(name: &str) -> String {
 }
 
 /// The text of a merged notice (section 10, the table). It holds only the
-/// room name, the agent name, a count and the kind: never a body, an input,
+/// room name, the kind, and for some kinds the name of one agent, a count or
+/// the labels of the guardrails: never a body, an input,
 /// a path, a model output or a token. `agent` is the name of the one member
 /// of the notice, when the text names it.
 pub fn text(merged: &Merged, room: &str, agent: Option<&str>) -> String {
@@ -1380,6 +1383,9 @@ mod tests {
             tool: None,
             ok: None,
             stop: None,
+            whole: false,
+            skipped: None,
+            lost: None,
         });
         assert_eq!(Signal::from_event(&activity), None);
         let approval = UiEvent::ApprovalChanged(ApprovalView {
@@ -1397,6 +1403,8 @@ mod tests {
             remember: false,
             created_at: 0,
             answered_at: None,
+            choices: Vec::new(),
+            unsandboxed: false,
         });
         let signal = Signal::from_event(&approval).unwrap();
         assert!(!format!("{signal:?}").contains(marker));

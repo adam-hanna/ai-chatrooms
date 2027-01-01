@@ -1,5 +1,6 @@
 import {
   type JSX,
+  type ReactNode,
   type RefObject,
   useCallback,
   useEffect,
@@ -15,13 +16,17 @@ import type { MemberView } from "../../bindings/MemberView";
 import type { ModelOptions } from "../../bindings/ModelOptions";
 import type { NewMember } from "../../bindings/NewMember";
 import type { NewModerator } from "../../bindings/NewModerator";
+import type { PermissionPreset } from "../../bindings/PermissionPreset";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
 import type { RoomSummary } from "../../bindings/RoomSummary";
 import type { WorktreeStatus } from "../../bindings/WorktreeStatus";
+import { platform } from "../../core/platform";
 import { isRemoved, memberOrder } from "../../state/members";
 import type { MemberActivity } from "../../state/reducer";
 import type { RulesApi, SessionsApi } from "../agentForm/AgentForm";
+import { type PageGuard, PageGuardContext } from "../roomSettings/Modal";
+import { SubPage, useSubPageHost } from "../roomSettings/subPage";
 import { SaveTemplateDialog } from "../templates/SaveTemplateDialog";
 import { AddAgent } from "./AddAgent";
 import { AddModerator } from "./AddModerator";
@@ -29,10 +34,24 @@ import type { MemberM3Calls } from "./ContextControls";
 import { EditAgent } from "./EditAgent";
 import { canDeleteWorktree, DeleteWorktreeControl, FactRows, worktreeFacts } from "./MemberActions";
 import { MemberCard } from "./MemberCard";
-import { stateIsAnnounced, stateLabel } from "./memberText";
-import { FULL_AUTO_WARNING, UNKNOWN_PRESET_NOTE } from "./PresetWarningBadge";
+import { holdText, stateIsAnnounced, stateLabel, stateTone } from "./memberText";
+import {
+  badgeText,
+  badgeWarning,
+  FULL_AUTO_ENDING_NOTE,
+  FULL_AUTO_ENDING_TEXT,
+  FULL_AUTO_WARNING,
+  UNKNOWN_PRESET_NOTE,
+} from "./PresetWarningBadge";
 import { ProviderList } from "./ProviderList";
-import { roomWarnings } from "./presetWarning";
+import { memberWarning, roomWarnings } from "./presetWarning";
+import "./members.phone.css";
+
+/** The key of the sub page of the card of a member (the phone form). */
+export function cardPageKey(memberId: string): string {
+  return `member:${memberId}`;
+}
+
 import { useWorktreeStatus, type WorktreeRead } from "./useWorktreeStatus";
 import "./members.css";
 
@@ -71,6 +90,12 @@ import "./members.css";
  * and Add moderator open the agent dialog (a modal dialog, no inline form).
  * The cards show the basic data only, in the order of `memberOrder`: the
  * moderator, the other agents by join, the human, the removed members.
+ *
+ * The phone form (docs/design-phone.md, section 14.2, "Members panel"; phone
+ * issue 3.3): a list. A tap on an agent opens its card as a page of the
+ * shell (`SubPage`), with its actions and the full text of its safety badge.
+ * The card keeps its state in this panel. With no shell (a test of the panel
+ * alone) the desktop form shows.
  */
 /**
  * M5 (docs/design-m5.md, section 15.7): the props of the moderator dialog.
@@ -108,7 +133,14 @@ export function MembersPanel(
     onRestart?: ((memberId: string) => Promise<void>) | undefined;
     onStopTurn?: ((memberId: string) => Promise<void>) | undefined;
     onStartFresh?: ((memberId: string) => Promise<void>) | undefined;
-    onEdit?: ((memberId: string, settings: AgentSettings) => Promise<void>) | undefined;
+    /** `expectedPreset`: the preset that the Edit form loaded (phone issue 1.3). */
+    onEdit?:
+      | ((
+          memberId: string,
+          settings: AgentSettings,
+          expectedPreset: PermissionPreset,
+        ) => Promise<void>)
+      | undefined;
     /** The Edit dialog: the current settings of an agent, with its prompt (`get_member_settings`). */
     readSettings?: ((memberId: string) => Promise<AgentSettings>) | undefined;
     onOpenAgent?: ((memberId: string) => void) | undefined;
@@ -124,8 +156,12 @@ export function MembersPanel(
 ): JSX.Element {
   const { members, providers, activity, onRetry, room } = props;
   const headingId = useId();
+  // The phone form: a list, and the card of one member as a page.
+  const host = useSubPageHost();
+  const phoneList = platform.form === "phone" && host !== null;
+  const openCard = host?.openKey?.startsWith("member:") === true ? host.openKey : null;
   const { announcements, retry } = useStateAnnouncements(members, onRetry);
-  const warnings = new Set(roomWarnings(members));
+  const warnings = new Set(roomWarnings(members, room.fullAuto));
   const { reads, refresh } = useWorktreeStatus(members, props.worktreeStatus);
   const [open, setOpen] = useState<"none" | "add" | "template">("none");
   // The dialog of one member: Edit, or Replace of the moderator.
@@ -163,8 +199,12 @@ export function MembersPanel(
   const openDialog = useCallback((use: "edit" | "replace", memberId: string) => {
     const member = latestMembers.current.find((item) => item.id === memberId);
     const label = `${use === "edit" ? "Edit" : "Replace"} ${member?.name ?? ""}`;
+    // The phone: the card is in the page of the shell, outside this panel.
+    const selector = `button[aria-label="${CSS.escape(label)}"]`;
     dialogOpener.current =
-      root.current?.querySelector<HTMLElement>(`button[aria-label="${CSS.escape(label)}"]`) ?? null;
+      root.current?.querySelector<HTMLElement>(selector) ??
+      hostBody.current?.querySelector<HTMLElement>(selector) ??
+      null;
     setMemberDialog({ use, id: memberId });
   }, []);
   const openEdit = useCallback((memberId: string) => openDialog("edit", memberId), [openDialog]);
@@ -174,6 +214,15 @@ export function MembersPanel(
   );
   const latestMembers = useRef(members);
   latestMembers.current = members;
+  const hostBody = useRef<HTMLElement | null>(null);
+  hostBody.current = host?.body ?? null;
+  // The phone: the page of a card goes when its member goes (removed, or
+  // not in the room).
+  useEffect(() => {
+    if (host === null || openCard === null) return;
+    const member = members.find((item) => cardPageKey(item.id) === openCard);
+    if (member === undefined || isRemoved(member)) host.close(openCard);
+  }, [host, openCard, members]);
   const root = useRef<HTMLDivElement>(null);
   // "Add moderator" (design-m5 13.5): only a room that is not closed and has
   // no active moderator. `RoomView` opens it (the banner, issue 3.3).
@@ -189,7 +238,15 @@ export function MembersPanel(
     onRestart: props.onRestart,
     onStopTurn: props.onStopTurn,
     onStartFresh: props.onStartFresh,
-    onOpenAgent: props.onOpenAgent,
+    // The phone: Transcript shows the view "Agents" of the room under the
+    // page of the card, so the card page closes first.
+    onOpenAgent:
+      phoneList && props.onOpenAgent !== undefined
+        ? (memberId: string) => {
+            host?.close(cardPageKey(memberId));
+            props.onOpenAgent?.(memberId);
+          }
+        : props.onOpenAgent,
     onOpenEdit: canEdit ? openEdit : undefined,
   };
 
@@ -206,6 +263,36 @@ export function MembersPanel(
   function close(from: "add" | "template"): void {
     if (from === "template") back.current = templateButton;
     setOpen("none");
+  }
+
+  /** The card or the small row of one member. */
+  function renderRow(member: MemberView): JSX.Element {
+    return (
+      <MemberRow
+        member={member}
+        // The same object from `providers` and `activity` at each
+        // render, so that `memo` of the card works.
+        provider={providers.find((status) => status.id === member.provider)}
+        activity={activity[member.id]}
+        onRetry={retry}
+        roomFullAuto={room.fullAuto}
+        // The moderator has its own turn limit (design-m5 6.2, 16).
+        turnLimit={
+          member.isModerator
+            ? room.settings.moderatorTurnsPerHour
+            : room.settings.turnsPerAgentPerHour
+        }
+        worktree={reads[member.id]}
+        roomClosed={roomClosed}
+        onRemove={props.onRemove}
+        onDeleteWorktree={props.onDeleteWorktree}
+        onWorktreeChanged={refresh}
+        onFocusLost={focusHeading}
+        waiting={member.isModerator ? room.waiting : undefined}
+        onReplace={canEdit && props.onSetModerator !== undefined ? openReplace : undefined}
+        {...m3}
+      />
+    );
   }
 
   return (
@@ -250,28 +337,40 @@ export function MembersPanel(
           />
         )}
         {dialogShown !== null && props.onEdit !== undefined && props.readSettings !== undefined && (
-          <EditAgent
-            // A new member or use starts a new dialog.
-            key={`${dialogShown.use}-${dialogShown.member.id}`}
-            use={dialogShown.use}
-            member={dialogShown.member}
-            members={members}
-            providers={providers}
-            repo={props.repo}
-            roomHasModerator={room.hasModerator}
-            listModels={props.listModels}
-            defaults={props.defaults}
-            rules={props.rules}
-            readSettings={props.readSettings}
-            onEdit={props.onEdit}
-            onSetModerator={props.onSetModerator}
-            onClose={() => setMemberDialog(null)}
-            returnFocus={[dialogOpener, heading]}
-          />
+          // The phone: the dialog of a card holds the page of the card, not
+          // the room page under it (review of PR #608, decision 4).
+          <CardGuard
+            guard={
+              phoneList && host?.openKey === cardPageKey(dialogShown.member.id)
+                ? host.guard
+                : undefined
+            }
+          >
+            <EditAgent
+              // A new member or use starts a new dialog.
+              key={`${dialogShown.use}-${dialogShown.member.id}`}
+              use={dialogShown.use}
+              member={dialogShown.member}
+              members={members}
+              providers={providers}
+              repo={props.repo}
+              roomHasModerator={room.hasModerator}
+              roomFullAuto={room.fullAuto}
+              listModels={props.listModels}
+              defaults={props.defaults}
+              rules={props.rules}
+              readSettings={props.readSettings}
+              onEdit={props.onEdit}
+              onSetModerator={props.onSetModerator}
+              onClose={() => setMemberDialog(null)}
+              returnFocus={[dialogOpener, heading]}
+            />
+          </CardGuard>
         )}
         {addModeratorShown && props.onSetModerator !== undefined && (
           <AddModerator
             members={members}
+            roomId={room.id}
             providers={providers}
             listModels={props.listModels}
             defaults={props.defaults}
@@ -290,11 +389,22 @@ export function MembersPanel(
             onClose={() => close("template")}
           />
         )}
-        {(warnings.has("full_auto") || warnings.has("unknown")) && (
+        {warnings.size > 0 && (
           <div className="members-warning-note">
+            {room.fullAuto && (
+              <p>
+                <strong>This room is on Full auto.</strong> Each agent runs on Full auto, also an
+                agent that you add. The moderator stays on Ask.
+              </p>
+            )}
             {warnings.has("full_auto") && (
               <p>
                 <strong>Full auto:</strong> {FULL_AUTO_WARNING}
+              </p>
+            )}
+            {warnings.has("full_auto_ending") && (
+              <p>
+                <strong>{FULL_AUTO_ENDING_TEXT}:</strong> {FULL_AUTO_ENDING_NOTE}
               </p>
             )}
             {warnings.has("unknown") && (
@@ -312,31 +422,26 @@ export function MembersPanel(
           <ul className="members-list" role="list">
             {memberOrder(members).map((member) => (
               <li key={member.id}>
-                <MemberRow
-                  member={member}
-                  // The same object from `providers` and `activity` at each
-                  // render, so that `memo` of the card works.
-                  provider={providers.find((status) => status.id === member.provider)}
-                  activity={activity[member.id]}
-                  onRetry={retry}
-                  // The moderator has its own turn limit (design-m5 6.2, 16).
-                  turnLimit={
-                    member.isModerator
-                      ? room.settings.moderatorTurnsPerHour
-                      : room.settings.turnsPerAgentPerHour
-                  }
-                  worktree={reads[member.id]}
-                  roomClosed={roomClosed}
-                  onRemove={props.onRemove}
-                  onDeleteWorktree={props.onDeleteWorktree}
-                  onWorktreeChanged={refresh}
-                  onFocusLost={focusHeading}
-                  waiting={member.isModerator ? room.waiting : undefined}
-                  onReplace={
-                    canEdit && props.onSetModerator !== undefined ? openReplace : undefined
-                  }
-                  {...m3}
-                />
+                {phoneList && host !== null && hasCard(member) ? (
+                  <>
+                    <PhoneMemberRow
+                      member={member}
+                      roomFullAuto={room.fullAuto}
+                      turnLimit={
+                        member.isModerator
+                          ? room.settings.moderatorTurnsPerHour
+                          : room.settings.turnsPerAgentPerHour
+                      }
+                      onOpen={() => host.open(cardPageKey(member.id), member.name)}
+                    />
+                    <SubPage pageKey={cardPageKey(member.id)}>
+                      <CardWarning member={member} roomFullAuto={room.fullAuto} />
+                      {renderRow(member)}
+                    </SubPage>
+                  </>
+                ) : (
+                  renderRow(member)
+                )}
               </li>
             ))}
           </ul>
@@ -351,6 +456,57 @@ export function MembersPanel(
       </section>
       <ProviderList providers={providers} />
     </div>
+  );
+}
+
+/**
+ * The phone: one row of the list of members. A tap opens the card of the
+ * member as a page. The row says the state and the safety in words.
+ */
+function PhoneMemberRow(props: {
+  member: MemberView;
+  roomFullAuto: boolean;
+  turnLimit: number | null;
+  onOpen: () => void;
+}): JSX.Element {
+  const { member } = props;
+  const warning = memberWarning(member, props.roomFullAuto);
+  const state =
+    member.state === "held" ? holdText(member.hold, props.turnLimit) : stateLabel(member.state);
+  return (
+    <button
+      type="button"
+      className={`members-phone-row members-phone-row-${stateTone(member.state)}`}
+      onClick={props.onOpen}
+    >
+      <span className="members-phone-row-name members-untrusted" dir="auto">
+        {member.name}
+      </span>{" "}
+      <span className="members-phone-row-facts">
+        <span className="members-untrusted" dir="auto">
+          {member.isModerator ? "Moderator" : member.role.length > 0 ? member.role : "Agent"}
+        </span>
+        {" · "}
+        {state}
+        {warning !== null && (
+          <>
+            {" · "}
+            <strong className="members-phone-row-warning">{badgeText(warning)}</strong>
+          </>
+        )}
+      </span>
+    </button>
+  );
+}
+
+/** The phone: the full text of the safety badge of a card, on its page (no hover). */
+function CardWarning(props: { member: MemberView; roomFullAuto: boolean }): JSX.Element | null {
+  const warning = memberWarning(props.member, props.roomFullAuto);
+  if (warning === null) return null;
+  return (
+    <p className="members-warning-note members-card-warning">
+      <strong>{badgeText(warning)}:</strong> {badgeWarning(warning)}
+    </p>
   );
 }
 
@@ -385,6 +541,8 @@ function MemberRow(
     provider: ProviderStatus | undefined;
     activity: MemberActivity | undefined;
     onRetry: (memberId: string) => Promise<boolean>;
+    /** The room switch "Full auto for every agent" (#500). */
+    roomFullAuto: boolean;
     turnLimit: number | null;
     worktree: WorktreeRead | undefined;
     roomClosed: boolean;
@@ -416,6 +574,7 @@ function MemberRow(
           provider={props.provider}
           activity={props.activity}
           onRetry={props.onRetry}
+          roomFullAuto={props.roomFullAuto}
           turnLimit={props.turnLimit}
           worktree={props.worktree}
           roomClosed={props.roomClosed}
@@ -616,4 +775,15 @@ function useStateAnnouncements(
 /** A member that is not removed and has a card. */
 function hasCard(member: MemberView): boolean {
   return !isRemoved(member) && rowKind(member) === "card";
+}
+
+/** Gives its children the guard of the card page, when there is one. */
+function CardGuard(props: {
+  guard: PageGuard | null | undefined;
+  children: ReactNode;
+}): JSX.Element {
+  if (props.guard === undefined) return <>{props.children}</>;
+  return (
+    <PageGuardContext.Provider value={props.guard}>{props.children}</PageGuardContext.Provider>
+  );
 }

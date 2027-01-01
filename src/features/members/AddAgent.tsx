@@ -25,6 +25,7 @@ import {
 } from "../agentForm/AgentForm";
 import { otherPromptBytes } from "../agentForm/promptSize";
 import { agentErrors, hasErrors, trimAbout } from "../agentForm/validate";
+import { ChangedLine, CLOSE_LINE, usePresetChange } from "../settings/ChangedLine";
 import { emptyAgent, MAX_AGENTS } from "../wizard/draft";
 import { BUILT_IN_DEFAULTS, type ChangedDefaults, withDefaults, withPolicy } from "./agentSettings";
 
@@ -121,6 +122,10 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
   // The default fields that the user changed. The defaults that come after
   // the form opened apply to the other ones.
   const changed = useRef<ChangedDefaults>({ permissionPreset: false, compactThreshold: false });
+  // Phone issue 1.3: a new default preset while the form is open shows the
+  // line, also when the user changed nothing. A chosen field keeps its value;
+  // "OK" only closes the line.
+  const presetChange = usePresetChange(props.defaults);
 
   // The defaults or the git state of the room came (or changed) while the
   // form is open. The worktree follows the default only when the user did
@@ -155,7 +160,7 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
   const adoptProblem = props.sessions === undefined ? null : adoptError(adopt, room.repoPath);
   const blocked = hasErrors(errors) || catchUpProblem !== null || adoptProblem !== null || full;
 
-  async function submit(): Promise<void> {
+  async function submit(close: () => void): Promise<void> {
     setShowErrors(true);
     if (blocked) {
       return;
@@ -166,7 +171,7 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
       catchUp: catchUpOf(catchUp),
       adopt: props.sessions === undefined ? null : adoptOf(adopt),
     });
-    props.onClose();
+    close();
   }
 
   return (
@@ -177,6 +182,7 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
       roomPromptBytes={otherPromptBytes(members)}
       onSubmit={submit}
       onClose={props.onClose}
+      item={{ key: `agent-dialog:add:${room.id}:${agent.name.trim()}`, roomId: room.id }}
       returnFocus={props.returnFocus}
       failurePrefix="The agent was not added:"
       submitBlocked={blocked && showErrors}
@@ -185,6 +191,8 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
         providers,
         repo,
         roomHasModerator: room.hasModerator,
+        // #500: the new agent also runs on Full auto.
+        roomFullAuto: room.fullAuto,
         listModels: props.listModels,
         catchUp: { value: catchUp, moderatorPresent: room.hasModerator, onChange: setCatchUp },
         onChange: change,
@@ -201,6 +209,7 @@ export function AddAgent(props: AddAgentProps): JSX.Element {
         },
       }}
     >
+      {presetChange.changed && <ChangedLine button={CLOSE_LINE} onUse={presetChange.seen} />}
       {props.defaults === undefined && props.defaultsFailed === true && (
         <p className="hint">
           The defaults for new agents could not be read. The form uses the built-in defaults (Edit

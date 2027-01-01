@@ -51,11 +51,17 @@ import type { RoomEventView } from "../../bindings/RoomEventView";
 import type { TranscriptTurn } from "../../bindings/TranscriptTurn";
 import { errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
+import { platform } from "../../core/platform";
 import { visibleText } from "../approvals/inputView";
 import { Markdown } from "../markdown/Markdown";
 import { clockTime, ERROR_TEXT_LIMIT, firstChars } from "../members/memberText";
 import type { Part } from "../timeline/describe";
-import { type AgentViewApi, createHistoryController } from "./controller";
+import {
+  type AgentViewApi,
+  createHistoryController,
+  DESKTOP_PAGING,
+  PHONE_PAGING,
+} from "./controller";
 import { headKey, isLargeWindow, rowKey, stepBefore, unitsOf, windowStart } from "./historyWindow";
 import { BlockToggle, RowItem, TextBlock, ThinkingText, WholeResults } from "./RowItem";
 import { type HistoryState, type LiveTail, markLook, markParts, placeMarks } from "./state";
@@ -78,6 +84,8 @@ export const CLOCK_STEP_MS = 60_000;
 export const TEXTS = {
   newSession: "New session",
   jump: "Jump to newest",
+  /** #515: the core dropped live activities of this part (`state.ts`). */
+  liveGap: "Some of this live text did not arrive. The view asks for it again.",
   loadOlder: "Load older turns",
   loading: "Loading older turns",
   noTurns: "This agent has no turns yet.",
@@ -180,7 +188,12 @@ export function AgentHistory(props: {
   api: AgentViewApi;
 }): JSX.Element {
   const { member, active } = props;
-  const [controller] = useState(() => createHistoryController(member.id, props.api));
+  // The phone form: pages of 5 turns, and no whole result by itself
+  // (docs/design-phone.md, section 6.5).
+  const phone = platform.form === "phone";
+  const [controller] = useState(() =>
+    createHistoryController(member.id, props.api, phone ? PHONE_PAGING : DESKTOP_PAGING),
+  );
   useEffect(() => controller.start(), [controller]);
   // A resync that the core could not send waits for the next event, and a
   // quiet agent sends none. So read again when the window comes to the front.
@@ -291,7 +304,7 @@ export function AgentHistory(props: {
   /** Reads the whole results near the visible area. */
   const readNear = () => {
     const element = box.current;
-    if (!active || element === null || element.clientHeight === 0) return;
+    if (phone || !active || element === null || element.clientHeight === 0) return;
     wholeRows.want(nearRests(element));
   };
   const fill = () => {
@@ -600,20 +613,25 @@ function LiveTails(props: { name: string; tails: readonly LiveTail[] }): JSX.Ele
  * thinking summary has the form of its row.
  */
 function LivePart(props: { name: string; tail: LiveTail }): JSX.Element | null {
-  const { kind, text, sealedAt, skipped } = props.tail;
+  const { kind, text, sealedAt, skipped, gap } = props.tail;
   const live = sealedAt === null;
   const name = (
     <bdi className="agent-message-sender agent-untrusted">{visibleText(props.name)}</bdi>
   );
-  const note = skipped > 0 && (
-    <p className="agent-missing">
-      The first {skipped.toLocaleString("en-US")} characters of this live text do not show here. The
-      whole text shows when the agent ends this part.
-    </p>
+  const note = (
+    <>
+      {skipped > 0 && (
+        <p className="agent-missing">
+          The first {skipped.toLocaleString("en-US")} characters of this live text do not show here.
+          The whole text shows when the agent ends this part.
+        </p>
+      )}
+      {gap && <p className="agent-missing">{TEXTS.liveGap}</p>}
+    </>
   );
   if (kind === "thinking") {
     // No visible character: the store gets no row for it.
-    if (skipped === 0 && !/\S/.test(text)) return null;
+    if (skipped === 0 && !gap && !/\S/.test(text)) return null;
     return (
       <div className="agent-block agent-thinking agent-thinking-live" aria-live="off">
         <p className="agent-block-label">

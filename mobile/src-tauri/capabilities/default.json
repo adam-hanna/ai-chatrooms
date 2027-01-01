@@ -1,0 +1,33 @@
+{
+  "$schema": "../gen/schemas/mobile-schema.json",
+  "identifier": "default",
+  "description": "What the window of the phone app may do: the commands of src/command_list.rs and the events of Tauri. Each command of the computer goes through remote_call, and the Rust of the phone checks it with the surface of the shared crate. No plugin permission: only the Rust of the phone calls the biometric, notification and camera plugins (docs/design-phone.md, section 16.1). tests/tauri_hardening.rs of the desktop crate checks this file.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:event:allow-listen",
+    "core:event:allow-unlisten",
+    "allow-phone-interest",
+    "allow-phone-lock",
+    "allow-phone-log",
+    "allow-phone-network-changed",
+    "allow-phone-open",
+    "allow-phone-pair-begin",
+    "allow-phone-pair-cancel",
+    "allow-phone-pair-finish",
+    "allow-phone-remove-computer",
+    "allow-phone-remove-phone",
+    "allow-phone-rename-computer",
+    "allow-phone-retry",
+    "allow-phone-scan",
+    "allow-phone-set-lock",
+    "allow-phone-settings-set",
+    "allow-phone-start-again",
+    "allow-phone-state",
+    "allow-phone-third-party-notices",
+    "allow-phone-turn-off",
+    "allow-phone-unlock",
+    "allow-remote-call"
+  ]
+}

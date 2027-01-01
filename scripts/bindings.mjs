@@ -9,6 +9,10 @@
 //   so ts-rs writes into src-tauri/bindings/, which git ignores. A plain
 //   `cargo test` thus never changes the committed files.
 //
+// The script exports the types of both crates of the workspace (`--workspace`):
+// the core and the shared crate of remote access, `src-tauri/remote/`
+// (docs/design-phone.md, section 4.1).
+//
 // cargo test writes the file of each type with `ts(export)`, but it does not
 // remove the file of a type that no longer exists. Thus cargo writes into an
 // empty temporary directory. When cargo succeeds, the script removes each `.ts`
@@ -51,7 +55,15 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) {
 }
 const cargo = spawnSync(
   "cargo",
-  ["test", "--locked", "--manifest-path", "src-tauri/Cargo.toml", "--lib", "export_bindings"],
+  [
+    "test",
+    "--locked",
+    "--manifest-path",
+    "src-tauri/Cargo.toml",
+    "--workspace",
+    "--lib",
+    "export_bindings",
+  ],
   {
     cwd: root,
     stdio: "inherit",
@@ -78,7 +90,10 @@ if (cargo.status !== 0) {
 }
 
 for (const entry of readdirSync(bindings, { recursive: true })) {
-  if (String(entry).endsWith(".ts")) {
+  // The `.ts` file of each type, and the data file `RemoteSurface.json` of the
+  // surface (docs/design-phone.md, section 4.3), which a test of the crate
+  // `src-tauri/remote/` writes in the same run.
+  if (String(entry).endsWith(".ts") || String(entry).endsWith(".json")) {
     rmSync(`${bindings}${entry}`);
   }
 }

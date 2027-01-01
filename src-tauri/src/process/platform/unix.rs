@@ -256,6 +256,41 @@ pub fn canonicalize(path: impl AsRef<std::path::Path>) -> std::io::Result<std::p
     std::fs::canonicalize(path)
 }
 
+/// Tells if the system marks the entry as hidden. `meta` is the metadata of
+/// the entry itself (`symlink_metadata`, or a `DirEntry`). macOS: the flag
+/// `UF_HIDDEN` (`chflags hidden`, for example `~/Library`). Linux has no
+/// such mark: only a name with a dot hides a folder there.
+pub fn is_hidden_entry(meta: &std::fs::Metadata) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::macos::fs::MetadataExt as _;
+        /// `UF_HIDDEN` of `<sys/stat.h>`.
+        const UF_HIDDEN: u32 = 0x0000_8000;
+        meta.st_flags() & UF_HIDDEN != 0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Tells, by the text only, if the path is a network path or a device path
+/// that the folder browser must not open. A Unix path has no such form: a
+/// share has a local mount path, and the browser refuses each path outside
+/// the roots by its text.
+pub fn path_is_remote_or_device(path: &std::path::Path) -> bool {
+    let _ = path;
+    false
+}
+
+/// Tells, by the text only, if the target of a link is a network path or a
+/// device path. Always `false` on Unix, as [`path_is_remote_or_device`].
+pub fn link_target_is_remote_or_device(target: &std::path::Path) -> bool {
+    let _ = target;
+    false
+}
+
 #[cfg(any(test, feature = "test-support"))]
 /// The facts of a file that tell a change, beyond its size and its
 /// modification time: the change time of the inode in seconds and
@@ -600,6 +635,523 @@ fn children_with_parent(
         children
     } else {
         Vec::new()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #561 (#431): the owner of a loopback connection. Keep this block
+// together, so that a merge with other additions to this file stays simple.
+
+/// New (#431): the bus runs the peer check on macOS (owner decision O9 of
+/// `docs/design-agent-identity.md`, section 13). A rule of the build, never a
+/// setting.
+#[cfg(target_os = "macos")]
+pub const PEER_CHECK_ON: bool = true;
+
+/// New (#431): the bus runs no peer check on Linux in v0.2.0 (owner decision
+/// O9, `docs/design-agent-identity.md`, section 12). A rule of the build,
+/// never a setting.
+#[cfg(target_os = "linux")]
+pub const PEER_CHECK_ON: bool = false;
+
+/// The read of the sockets of one process for
+/// [`super::loopback_connection_owner`]. Linux has no form yet (issue 9 of
+/// `docs/design-agent-identity-issues.md`): `ErrorKind::Unsupported`.
+#[cfg(target_os = "linux")]
+pub(super) fn loopback_socket_held(
+    pid: u32,
+    client: std::net::SocketAddrV4,
+    server: std::net::SocketAddrV4,
+) -> std::io::Result<super::SocketRead> {
+    let _ = (pid, client, server);
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "this system has no peer check of the bus",
+    ))
+}
+
+/// The layout of `struct socket_fdinfo` of `<sys/proc_info.h>` (macOS SDK),
+/// down to the TCP part. `libc` declares `proc_fdinfo` and `vinfo_stat`, but
+/// not these. Each field is plain data: each bit pattern is a valid value.
+/// The assertions below compare each size and each offset that the code
+/// reads with the values that the C compiler gives for the SDK header
+/// (macOS 27 SDK, arm64; the types have fixed widths, so x86_64 is the
+/// same).
+#[cfg(target_os = "macos")]
+#[allow(
+    dead_code,
+    reason = "the fields give the layout of the C structs; the code reads only some"
+)]
+mod socket_info {
+    /// `struct proc_fileinfo`.
+    #[repr(C)]
+    pub struct ProcFileinfo {
+        pub fi_openflags: u32,
+        pub fi_status: u32,
+        pub fi_offset: libc::off_t,
+        pub fi_type: i32,
+        pub fi_guardflags: u32,
+    }
+
+    /// `struct sockbuf_info`.
+    #[repr(C)]
+    pub struct SockbufInfo {
+        pub sbi_cc: u32,
+        pub sbi_hiwat: u32,
+        pub sbi_mbcnt: u32,
+        pub sbi_mbmax: u32,
+        pub sbi_lowat: u32,
+        pub sbi_flags: libc::c_short,
+        pub sbi_timeo: libc::c_short,
+    }
+
+    /// The anonymous `insi_v6` part of `struct in_sockinfo`.
+    #[repr(C)]
+    pub struct InV6 {
+        pub in6_hlim: u8,
+        pub in6_cksum: libc::c_int,
+        pub in6_ifindex: libc::c_ushort,
+        pub in6_hops: libc::c_short,
+    }
+
+    /// `struct in_sockinfo`. `insi_faddr` and `insi_laddr` are a union of
+    /// `struct in4in6_addr` (12 bytes of padding, then the IPv4 address) and
+    /// `struct in6_addr`: 16 bytes each, in network byte order.
+    #[repr(C)]
+    pub struct InSockinfo {
+        /// The remote port, in network byte order in the low 16 bits.
+        pub insi_fport: libc::c_int,
+        /// The local port, in network byte order in the low 16 bits.
+        pub insi_lport: libc::c_int,
+        pub insi_gencnt: u64,
+        pub insi_flags: u32,
+        pub insi_flow: u32,
+        /// `INI_IPV4` and `INI_IPV6`.
+        pub insi_vflag: u8,
+        pub insi_ip_ttl: u8,
+        pub rfu_1: u32,
+        pub insi_faddr: [u8; 16],
+        pub insi_laddr: [u8; 16],
+        pub insi_v4: u8,
+        pub insi_v6: InV6,
+    }
+
+    /// `struct tcp_sockinfo`.
+    #[repr(C)]
+    pub struct TcpSockinfo {
+        pub tcpsi_ini: InSockinfo,
+        pub tcpsi_state: libc::c_int,
+        pub tcpsi_timer: [libc::c_int; 4],
+        pub tcpsi_mss: libc::c_int,
+        pub tcpsi_flags: u32,
+        pub rfu_1: u32,
+        pub tcpsi_tp: u64,
+    }
+
+    /// The union `soi_proto` of `struct socket_info`: 528 bytes (its largest
+    /// member is `struct un_sockinfo`), aligned to 8. Each member starts at
+    /// offset 0, so the TCP member is the first field here and the rest is
+    /// padding. With no Rust union, the read of the TCP part needs no
+    /// `unsafe`.
+    #[repr(C)]
+    pub struct SoiProto {
+        pub pri_tcp: TcpSockinfo,
+        pub rest: [u8; 528 - std::mem::size_of::<TcpSockinfo>()],
+    }
+
+    /// `struct socket_info`.
+    #[repr(C)]
+    pub struct SocketInfo {
+        pub soi_stat: libc::vinfo_stat,
+        pub soi_so: u64,
+        pub soi_pcb: u64,
+        pub soi_type: libc::c_int,
+        pub soi_protocol: libc::c_int,
+        pub soi_family: libc::c_int,
+        pub soi_options: libc::c_short,
+        pub soi_linger: libc::c_short,
+        pub soi_state: libc::c_short,
+        pub soi_qlen: libc::c_short,
+        pub soi_incqlen: libc::c_short,
+        pub soi_qlimit: libc::c_short,
+        pub soi_timeo: libc::c_short,
+        pub soi_error: libc::c_ushort,
+        pub soi_oobmark: u32,
+        pub soi_rcv: SockbufInfo,
+        pub soi_snd: SockbufInfo,
+        pub soi_kind: libc::c_int,
+        pub rfu_1: u32,
+        pub soi_proto: SoiProto,
+    }
+
+    /// `struct socket_fdinfo`: the answer of `PROC_PIDFDSOCKETINFO`.
+    #[repr(C)]
+    pub struct SocketFdinfo {
+        pub pfi: ProcFileinfo,
+        pub psi: SocketInfo,
+    }
+
+    /// `PROC_PIDFDSOCKETINFO` of `<sys/proc_info.h>`.
+    pub const PROC_PIDFDSOCKETINFO: libc::c_int = 3;
+    /// `SOCKINFO_TCP` of `<sys/proc_info.h>`.
+    pub const SOCKINFO_TCP: libc::c_int = 2;
+    /// `INI_IPV4` of `<sys/proc_info.h>`.
+    pub const INI_IPV4: u8 = 0x1;
+    /// `INI_IPV6` of `<sys/proc_info.h>`.
+    pub const INI_IPV6: u8 = 0x2;
+
+    // The values of the C compiler for the SDK header (`sizeof`, `offsetof`,
+    // `_Alignof`). A build with another layout fails here.
+    const _: () = {
+        use std::mem::{align_of, offset_of, size_of};
+        assert!(size_of::<libc::proc_fdinfo>() == 8);
+        assert!(size_of::<ProcFileinfo>() == 24);
+        assert!(size_of::<libc::vinfo_stat>() == 136);
+        assert!(size_of::<SockbufInfo>() == 24);
+        assert!(size_of::<InSockinfo>() == 80);
+        assert!(offset_of!(InSockinfo, insi_fport) == 0);
+        assert!(offset_of!(InSockinfo, insi_lport) == 4);
+        assert!(offset_of!(TcpSockinfo, tcpsi_ini) == 0);
+        assert!(offset_of!(SoiProto, pri_tcp) == 0);
+        assert!(offset_of!(InSockinfo, insi_vflag) == 24);
+        assert!(offset_of!(InSockinfo, insi_faddr) == 32);
+        assert!(offset_of!(InSockinfo, insi_laddr) == 48);
+        assert!(offset_of!(InSockinfo, insi_v4) == 64);
+        assert!(offset_of!(InSockinfo, insi_v6) == 68);
+        assert!(size_of::<TcpSockinfo>() == 120);
+        assert!(offset_of!(TcpSockinfo, tcpsi_state) == 80);
+        assert!(offset_of!(TcpSockinfo, tcpsi_tp) == 112);
+        assert!(size_of::<SoiProto>() == 528);
+        assert!(size_of::<SocketInfo>() == 768);
+        assert!(offset_of!(SocketInfo, soi_so) == 136);
+        assert!(offset_of!(SocketInfo, soi_type) == 152);
+        assert!(offset_of!(SocketInfo, soi_protocol) == 156);
+        assert!(offset_of!(SocketInfo, soi_family) == 160);
+        assert!(offset_of!(SocketInfo, soi_oobmark) == 180);
+        assert!(offset_of!(SocketInfo, soi_rcv) == 184);
+        assert!(offset_of!(SocketInfo, soi_kind) == 232);
+        assert!(offset_of!(SocketInfo, soi_proto) == 240);
+        assert!(align_of::<SocketInfo>() == 8);
+        assert!(size_of::<SocketFdinfo>() == 792);
+        assert!(offset_of!(SocketFdinfo, psi) == 24);
+        assert!(align_of::<SocketFdinfo>() == 8);
+    };
+}
+
+/// The most descriptors of one process that the lookup reads. The open file
+/// limit of the core is 10240 (`OPEN_FILE_TARGET`); a CLI has far fewer. A
+/// process with more gives an error.
+#[cfg(target_os = "macos")]
+const MAX_DESCRIPTORS: usize = 1 << 18;
+
+/// Sets `errno` of this thread to 0, so that a 0 from a `libproc` call can
+/// tell "no data" from an error.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn clear_errno() {
+    // SAFETY: `__error` returns the address of `errno` of the calling
+    // thread. It is valid and aligned for the life of the thread.
+    unsafe { *libc::__error() = 0 };
+}
+
+/// `errno` of this thread.
+#[cfg(target_os = "macos")]
+fn errno() -> i32 {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+/// The read of the sockets of one process for
+/// [`super::loopback_connection_owner`]: the descriptor list
+/// (`PROC_PIDLISTFDS`), then the socket info of each socket descriptor
+/// (`PROC_PIDFDSOCKETINFO`). The caller checks the identity before and after.
+#[cfg(target_os = "macos")]
+pub(super) fn loopback_socket_held(
+    pid: u32,
+    client: std::net::SocketAddrV4,
+    server: std::net::SocketAddrV4,
+) -> std::io::Result<super::SocketRead> {
+    let Some(raw) = libc::pid_t::try_from(pid).ok().filter(|pid| *pid > 0) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "no process can have this pid",
+        ));
+    };
+    let Some(descriptors) = descriptor_list(raw)? else {
+        return Ok(super::SocketRead::Gone);
+    };
+    let socket_type = u32::try_from(libc::PROX_FDTYPE_SOCKET).unwrap_or(u32::MAX);
+    for descriptor in descriptors
+        .iter()
+        .filter(|descriptor| descriptor.proc_fdtype == socket_type)
+    {
+        match socket_of(raw, descriptor.proc_fd)? {
+            SocketAnswer::Info(info) => {
+                if is_connection(&info, client, server)? {
+                    return Ok(super::SocketRead::Held);
+                }
+            }
+            SocketAnswer::Closed => {}
+            SocketAnswer::Gone => return Ok(super::SocketRead::Gone),
+        }
+    }
+    Ok(super::SocketRead::NotHeld)
+}
+
+/// The descriptors of `pid`, or `None` when no process has the pid.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn descriptor_list(pid: libc::pid_t) -> std::io::Result<Option<Vec<libc::proc_fdinfo>>> {
+    let entry = std::mem::size_of::<libc::proc_fdinfo>();
+    let mut capacity = 256usize;
+    loop {
+        let mut list: Vec<libc::proc_fdinfo> = Vec::with_capacity(capacity);
+        let bytes = libc::c_int::try_from(capacity.saturating_mul(entry))
+            .map_err(|_| std::io::Error::other("the descriptor list is too long"))?;
+        clear_errno();
+        // SAFETY: the buffer is the spare room of `list`: `capacity` entries
+        // of `proc_fdinfo` (`bytes` bytes), aligned for that type. The call
+        // writes at most `bytes` bytes and returns the count of bytes that it
+        // wrote, or 0 with `errno` on an error.
+        let written = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDLISTFDS,
+                0,
+                list.as_mut_ptr().cast::<libc::c_void>(),
+                bytes,
+            )
+        };
+        if written == 0 {
+            match errno() {
+                // A process with no descriptor.
+                0 => return Ok(Some(Vec::new())),
+                libc::ESRCH => return Ok(None),
+                code => return Err(std::io::Error::from_raw_os_error(code)),
+            }
+        }
+        let written = usize::try_from(written)
+            .ok()
+            .filter(|written| *written <= capacity * entry && written % entry == 0)
+            .ok_or_else(|| std::io::Error::other("the descriptor list has a wrong length"))?;
+        // A full buffer can hide more descriptors (the list grows between
+        // two calls): read again with more room.
+        if written == capacity * entry {
+            if capacity >= MAX_DESCRIPTORS {
+                return Err(std::io::Error::other(
+                    "the process has too many descriptors",
+                ));
+            }
+            capacity *= 4;
+            continue;
+        }
+        // SAFETY: the call wrote `written / entry` whole entries at the start
+        // of the buffer (checked above), and each bit pattern is a valid
+        // `proc_fdinfo` (two integers).
+        unsafe { list.set_len(written / entry) };
+        return Ok(Some(list));
+    }
+}
+
+/// The answer of one socket read.
+#[cfg(target_os = "macos")]
+enum SocketAnswer {
+    Info(Box<socket_info::SocketFdinfo>),
+    /// The descriptor is closed, or it is no socket any more.
+    Closed,
+    /// No process has the pid.
+    Gone,
+}
+
+/// The socket info of the descriptor `fd` of `pid`.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn socket_of(pid: libc::pid_t, fd: i32) -> std::io::Result<SocketAnswer> {
+    let size = std::mem::size_of::<socket_info::SocketFdinfo>();
+    let bytes = libc::c_int::try_from(size)
+        .map_err(|_| std::io::Error::other("the socket info is too large"))?;
+    // SAFETY: `SocketFdinfo` is plain data (integers and arrays of
+    // integers), so all zero bytes are a valid value.
+    let mut info: Box<socket_info::SocketFdinfo> = Box::new(unsafe { std::mem::zeroed() });
+    clear_errno();
+    // SAFETY: the buffer is one `SocketFdinfo` of `bytes` bytes, with the
+    // layout of `struct socket_fdinfo` (the assertions of `socket_info`).
+    // The call writes at most `bytes` bytes and returns the count of bytes
+    // that it wrote, or 0 with `errno` on an error.
+    let written = unsafe {
+        libc::proc_pidfdinfo(
+            pid,
+            fd,
+            socket_info::PROC_PIDFDSOCKETINFO,
+            (&raw mut *info).cast::<libc::c_void>(),
+            bytes,
+        )
+    };
+    if written == bytes {
+        return Ok(SocketAnswer::Info(info));
+    }
+    if written != 0 {
+        return Err(std::io::Error::other("the socket info has a wrong length"));
+    }
+    match errno() {
+        libc::EBADF | libc::ENOTSOCK => Ok(SocketAnswer::Closed),
+        libc::ESRCH => Ok(SocketAnswer::Gone),
+        0 => Err(std::io::Error::other("the socket info is empty")),
+        code => Err(std::io::Error::from_raw_os_error(code)),
+    }
+}
+
+/// True when `info` is a TCP socket of the IPv4 connection from `client` to
+/// `server`: the local address and port are `client`, the remote address
+/// and port are `server`, and the system reports an IPv4 connection.
+#[cfg(target_os = "macos")]
+fn is_connection(
+    info: &socket_info::SocketFdinfo,
+    client: std::net::SocketAddrV4,
+    server: std::net::SocketAddrV4,
+) -> std::io::Result<bool> {
+    let socket = &info.psi;
+    if socket.soi_kind != socket_info::SOCKINFO_TCP
+        || socket.soi_protocol != libc::IPPROTO_TCP
+        || (socket.soi_family != libc::AF_INET && socket.soi_family != libc::AF_INET6)
+    {
+        return Ok(false);
+    }
+    let ip = &socket.soi_proto.pri_tcp.tcpsi_ini;
+    // An IPv6 connection, or a socket of both families that is not
+    // connected: its addresses are no IPv4 pair.
+    if ip.insi_vflag & socket_info::INI_IPV4 == 0 || ip.insi_vflag & socket_info::INI_IPV6 != 0 {
+        return Ok(false);
+    }
+    Ok(ipv4_of(&ip.insi_laddr) == *client.ip()
+        && port_of(ip.insi_lport)? == client.port()
+        && ipv4_of(&ip.insi_faddr) == *server.ip()
+        && port_of(ip.insi_fport)? == server.port())
+}
+
+/// The IPv4 address of a `struct in4in6_addr`: its last 4 bytes.
+#[cfg(target_os = "macos")]
+fn ipv4_of(address: &[u8; 16]) -> std::net::Ipv4Addr {
+    std::net::Ipv4Addr::new(address[12], address[13], address[14], address[15])
+}
+
+/// A port of `struct in_sockinfo`: a value of 16 bits in network byte order.
+/// Another value is an error.
+#[cfg(target_os = "macos")]
+fn port_of(value: libc::c_int) -> std::io::Result<u16> {
+    u16::try_from(value)
+        .map(u16::from_be)
+        .map_err(|_| std::io::Error::other("the socket info has a wrong port"))
+}
+
+#[cfg(any(test, feature = "test-support"))]
+/// A child process of a test that holds the client end of a loopback
+/// connection and waits (#431), for the tests of
+/// [`super::loopback_connection_owner`]. The drop ends it through its own
+/// handle (its pid) and reaps it. The Windows form answers
+/// `ErrorKind::Unsupported` for each start.
+#[derive(Debug)]
+pub struct LoopbackChild {
+    child: std::process::Child,
+    identity: ProcessIdentity,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl LoopbackChild {
+    /// Starts `/usr/bin/nc`, which opens a connection to `listener` and
+    /// waits for its stdin, and accepts that connection. Returns the child
+    /// and the server end. The client address of the child is the
+    /// `peer_addr` of the server end.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the start, and `TimedOut` when no connection
+    /// comes in 10 s.
+    pub fn connect(
+        listener: &std::net::TcpListener,
+    ) -> std::io::Result<(Self, std::net::TcpStream)> {
+        let server = listener.local_addr()?;
+        let child = std::process::Command::new("/usr/bin/nc")
+            .arg("-n")
+            .arg(server.ip().to_string())
+            .arg(server.port().to_string())
+            .env_clear()
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        // A drop of `started` on an error below ends the child.
+        let mut started = Self::started(child)?;
+        listener.set_nonblocking(true)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let accepted = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break Ok(stream),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => break Err(error),
+            }
+            if started.child.try_wait()?.is_some() {
+                break Err(std::io::Error::other("nc ended before it connected"));
+            }
+            if std::time::Instant::now() >= deadline {
+                break Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "nc did not connect",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        listener.set_nonblocking(false)?;
+        let stream = accepted?;
+        stream.set_nonblocking(false)?;
+        Ok((started, stream))
+    }
+
+    /// Starts `/bin/sleep` with `stream` as its stdin, so that the child
+    /// holds the socket of `stream` and waits. A caller that keeps a clone
+    /// of `stream` (`try_clone`) also holds it: then two processes hold one
+    /// socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the start.
+    pub fn hold(stream: std::net::TcpStream) -> std::io::Result<Self> {
+        let child = std::process::Command::new("/bin/sleep")
+            .arg("600")
+            .env_clear()
+            .stdin(std::process::Stdio::from(OwnedFd::from(stream)))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        Self::started(child)
+    }
+
+    /// The identity of the child.
+    pub fn identity(&self) -> ProcessIdentity {
+        self.identity
+    }
+
+    fn started(mut child: std::process::Child) -> std::io::Result<Self> {
+        match facts(child.id()) {
+            Some(facts) => Ok(Self {
+                child,
+                identity: facts.identity(),
+            }),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                Err(std::io::Error::other("the child ended at once"))
+            }
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for LoopbackChild {
+    fn drop(&mut self) {
+        // The child of this test, through its own handle: the pid is not
+        // reaped before `wait`, so no other process can have it.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -1223,6 +1775,49 @@ pub fn git_stub_without_tools(stderr: &str) -> bool {
     false
 }
 
+// The tray of remote access (`docs/design-phone.md`, section 13.1; phone
+// issue 2.3).
+
+/// The libraries that the tray of Tauri loads on Linux, in its order
+/// (`libappindicator-sys` 0.10 with its default feature `backcompat`).
+#[cfg(target_os = "linux")]
+pub const TRAY_LIBRARIES: [&str; 4] = [
+    "libayatana-appindicator3.so.1",
+    "libappindicator3.so.1",
+    "libayatana-appindicator3.so",
+    "libappindicator3.so",
+];
+
+/// Tells if the tray can load its library. On Linux the tray of Tauri
+/// loads `libayatana-appindicator3` at run time and panics when no library
+/// of [`TRAY_LIBRARIES`] loads, so the app asks first, with the same search
+/// of the dynamic loader. The first library that loads stays loaded, as the
+/// tray then needs it. The answer of the first call holds for the run.
+#[cfg(target_os = "linux")]
+pub fn tray_library_loads() -> bool {
+    static LOADS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LOADS.get_or_init(|| TRAY_LIBRARIES.iter().any(|name| library_loads(name)))
+}
+
+/// `dlopen` of `name`. The handle stays open.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn library_loads(name: &str) -> bool {
+    let Ok(name) = std::ffi::CString::new(name) else {
+        return false;
+    };
+    // SAFETY: `name` is a valid C string for the call. The handle is not
+    // closed, so the library and each type it registered stay valid.
+    let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL) };
+    !handle.is_null()
+}
+
+/// Tells if the tray can load its library. macOS has its tray in the OS.
+#[cfg(target_os = "macos")]
+pub fn tray_library_loads() -> bool {
+    true
+}
+
 // File and byte helpers of `cli_env` (issue #58): the bytes of an `OsString`,
 // the check that a file is executable, and helpers of its tests. The block
 // of issue #68 below has the descriptor code of the watchdog pipe.
@@ -1481,6 +2076,686 @@ pub fn exit_signal_pipe() -> std::io::Result<std::fs::File> {
         }
     }
     Ok(std::fs::File::from(read))
+}
+
+/// The updater (`docs/design-updater.md`, section 6): `Ok(true)` when the
+/// user can write `path` (`access(W_OK)`), `Ok(false)` when the system
+/// refuses it (`EACCES` or `EPERM`). The call changes nothing.
+///
+/// # Errors
+///
+/// An error of the kind `ReadOnlyFilesystem` when `path` is on a read-only
+/// volume (`EROFS`: a mounted disk image, a translocated app). Another error
+/// of the system call, for example `NotFound`.
+#[allow(unsafe_code)]
+pub fn can_write(path: &std::path::Path) -> std::io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "the path has a NUL byte")
+    })?;
+    // SAFETY: `name` is a C string that lives until the call returns, and
+    // `access` only reads it.
+    if unsafe { libc::access(name.as_ptr(), libc::W_OK) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EACCES | libc::EPERM) => Ok(false),
+        _ => Err(error),
+    }
+}
+
+/// The updater (`docs/design-updater.md`, section 6, "Other accounts"): why
+/// an account other than the user of the core (and root) can change the
+/// entry `path` or put another entry at its name, or `None`. `path` is the
+/// entry that the update replaces or that the restart starts: the program
+/// in a macOS bundle, or the AppImage. The call reads the facts of the entry
+/// and of each folder above it (`lstat`, `statfs`, the access lists) and
+/// gives them to [`part_reason`], which holds the rules.
+///
+/// On macOS the call also reads the access control list of each part
+/// ([`mac_list_reason`], issue #572). The call changes nothing. Not checked:
+/// another account with the private group of the user as its primary group.
+///
+/// # Errors
+///
+/// `InvalidInput` for a path that is not absolute or that has `..`. The
+/// error of `lstat` or `statfs` for a part of the path.
+#[allow(unsafe_code)]
+pub fn others_can_change(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the path must be absolute, with no `..`",
+        ));
+    }
+    // SAFETY: `geteuid` has no precondition and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let account = Account {
+        me,
+        private_group: user_private_group(me),
+        mac: cfg!(target_os = "macos"),
+    };
+    for (depth, part) in path.ancestors().enumerate() {
+        let meta = std::fs::symlink_metadata(part)?;
+        let link = meta.file_type().is_symlink();
+        let facts = PartFacts {
+            depth,
+            link,
+            dir: meta.is_dir(),
+            owner: meta.uid(),
+            group: meta.gid(),
+            mode: meta.mode(),
+            // A link is refused before these facts count.
+            volume_keeps_owners: link || volume_keeps_owners(part)?,
+            access_list: !link && has_list(part, ListKind::Access),
+            default_list: !link && depth == 1 && has_list(part, ListKind::Default),
+        };
+        if let Some(reason) = part_reason(&facts, &account) {
+            return Ok(Some(format!("{}: {reason}", part.display())));
+        }
+        // A link returned a reason above, so `part` is not a link here.
+        #[cfg(target_os = "macos")]
+        if let Some(reason) = mac_list_reason(part, &facts, &account) {
+            return Ok(Some(format!("{}: {reason}", part.display())));
+        }
+    }
+    Ok(None)
+}
+
+/// The facts of one part of a path for [`part_reason`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PartFacts {
+    /// 0 for the entry, 1 for its folder, and so on.
+    depth: usize,
+    link: bool,
+    dir: bool,
+    owner: u32,
+    group: u32,
+    /// The mode bits of `lstat`.
+    mode: u32,
+    /// The volume keeps true owners ([`volume_keeps_owners`]).
+    volume_keeps_owners: bool,
+    /// A POSIX access control list (Linux).
+    access_list: bool,
+    /// A default access control list on the folder of the entry (Linux).
+    default_list: bool,
+}
+
+/// The account of the core for [`part_reason`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Account {
+    me: u32,
+    /// The private group of the user ([`user_private_group`]).
+    private_group: Option<u32>,
+    /// The rules of macOS: the group `admin` of a folder of root.
+    mac: bool,
+}
+
+/// The group `admin` of macOS. A test checks it against the group database.
+const MACOS_ADMIN_GROUP: u32 = 80;
+
+/// The rules of `others_can_change` for one part of the path, from its facts
+/// alone (no system call), so that a test gives each branch:
+///
+/// - No link: a link is a reason (the plugin and the restart use the name).
+/// - The volume keeps true owners. A macOS volume with "Ignore ownership" or
+///   a volume that is not local, and on Linux each file system that is not
+///   in the list of [`linux_type_keeps_owners`], show owners that prove
+///   nothing.
+/// - The entry belongs to the user. Each folder belongs to the user or to
+///   root.
+/// - No write for each account (`o+w`). A folder two or more levels above
+///   the entry may have it with the sticky bit: then other accounts cannot
+///   rename or remove the folder below, which belongs to the user or root.
+///   The folder of the entry never: the AppImage install frees the name for
+///   a moment, and a sticky folder lets each account make a new entry.
+/// - No write for the group (`g+w`), with the same sticky exception, unless
+///   the group has only the user (a private group of the user) or, on macOS,
+///   the group `admin` of a folder of root, such as `/Applications`: its
+///   members can act as root. With a Linux access control list, `g+w` is
+///   always a reason: the group bits are then the mask of the list.
+/// - The folder of the entry has no default access control list: the plugin
+///   writes the new AppImage as a new file there, and the new file would
+///   take that list.
+fn part_reason(part: &PartFacts, account: &Account) -> Option<String> {
+    if part.link {
+        return Some("a link".to_owned());
+    }
+    if !part.volume_keeps_owners {
+        return Some("a volume that does not keep the owners of its files".to_owned());
+    }
+    if !(part.owner == account.me || (part.depth > 0 && part.owner == 0)) {
+        return Some(format!("it belongs to the account {}", part.owner));
+    }
+    let sticky = part.depth >= 2 && part.dir && part.mode & 0o1000 != 0;
+    if part.mode & 0o002 != 0 && !sticky {
+        return Some("each account can write it".to_owned());
+    }
+    if part.mode & 0o020 != 0 && !sticky {
+        let admin = account.mac && part.group == MACOS_ADMIN_GROUP && part.owner == 0;
+        let private = account.private_group == Some(part.group);
+        if !(admin || private) || part.access_list {
+            return Some(format!("the group {} can write it", part.group));
+        }
+    }
+    if part.default_list {
+        return Some("it has a default access control list".to_owned());
+    }
+    None
+}
+
+/// `true` when the volume of `path` keeps true owners (the rule of
+/// [`part_reason`]).
+#[allow(unsafe_code)]
+fn volume_keeps_owners(path: &std::path::Path) -> std::io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "the path has a NUL byte")
+    })?;
+    // SAFETY: a `statfs` of zeros is a valid value of plain numbers.
+    let mut stats: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `name` ends with a NUL, and `stats` is a valid place for the
+    // answer.
+    if unsafe { libc::statfs(name.as_ptr(), &raw mut stats) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(mac_flags_keep_owners(stats.f_flags))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Ok(linux_type_keeps_owners(i128::from(stats.f_type)))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = stats;
+        Ok(false)
+    }
+}
+
+/// macOS: a local volume without "Ignore ownership on this volume". An
+/// external disk often has that setting, and then each account sees itself
+/// as the owner of each file. A network volume shows modes that do not tell
+/// who can change the files on the server.
+#[cfg(target_os = "macos")]
+fn mac_flags_keep_owners(flags: u32) -> bool {
+    let local = libc::MNT_LOCAL.cast_unsigned();
+    let ignore = libc::MNT_IGNORE_OWNERSHIP.cast_unsigned();
+    flags & local != 0 && flags & ignore == 0
+}
+
+/// Linux: only the local file systems that keep owners and modes. Each
+/// other type is refused, also FAT, exFAT, NTFS through FUSE, NFS, SMB and
+/// ZFS (the `libc` crate has no constant for it): a refusal that is not
+/// needed is better than a gap.
+#[cfg(target_os = "linux")]
+fn linux_type_keeps_owners(kind: i128) -> bool {
+    [
+        libc::EXT4_SUPER_MAGIC, // also ext2 and ext3
+        libc::BTRFS_SUPER_MAGIC,
+        libc::XFS_SUPER_MAGIC,
+        libc::F2FS_SUPER_MAGIC,
+        libc::BCACHEFS_SUPER_MAGIC,
+        libc::REISERFS_SUPER_MAGIC,
+        libc::NILFS_SUPER_MAGIC,
+        libc::TMPFS_MAGIC,
+        libc::OVERLAYFS_SUPER_MAGIC,
+        libc::ECRYPTFS_SUPER_MAGIC,
+    ]
+    .into_iter()
+    .any(|known| i128::from(known) == kind)
+}
+
+/// The private group of the account `me`: its primary group, when the group
+/// has the name of the account and lists no other member. `None` when the
+/// system does not tell it.
+#[allow(unsafe_code)]
+fn user_private_group(me: libc::uid_t) -> Option<libc::gid_t> {
+    let mut buffer = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: a `passwd` of zeros is a valid value: null pointers and zero
+    // numbers.
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut found: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: each pointer is valid for the call, and the buffer has
+    // `buffer.len()` bytes.
+    let code = unsafe {
+        libc::getpwuid_r(
+            me,
+            &raw mut entry,
+            buffer.as_mut_ptr(),
+            buffer.len(),
+            &raw mut found,
+        )
+    };
+    if code != 0 || found.is_null() || entry.pw_name.is_null() {
+        return None;
+    }
+    // SAFETY: `pw_name` is a C string in `buffer`, which lives here.
+    let name = unsafe { std::ffi::CStr::from_ptr(entry.pw_name) }
+        .to_bytes()
+        .to_vec();
+    let gid = entry.pw_gid;
+    let mut group_buffer = vec![0 as libc::c_char; 64 * 1024];
+    // SAFETY: as for `passwd`.
+    let mut group: libc::group = unsafe { std::mem::zeroed() };
+    let mut group_found: *mut libc::group = std::ptr::null_mut();
+    // SAFETY: as for `getpwuid_r`.
+    let code = unsafe {
+        libc::getgrgid_r(
+            gid,
+            &raw mut group,
+            group_buffer.as_mut_ptr(),
+            group_buffer.len(),
+            &raw mut group_found,
+        )
+    };
+    if code != 0 || group_found.is_null() || group.gr_name.is_null() {
+        return None;
+    }
+    // SAFETY: `gr_name` is a C string in `group_buffer`.
+    if unsafe { std::ffi::CStr::from_ptr(group.gr_name) }.to_bytes() != name.as_slice() {
+        return None;
+    }
+    if !group.gr_mem.is_null() {
+        let mut index = 0;
+        loop {
+            // SAFETY: `gr_mem` is an array of C strings that ends with a
+            // null pointer, in `group_buffer`.
+            let member = unsafe { *group.gr_mem.add(index) };
+            if member.is_null() {
+                break;
+            }
+            // SAFETY: as above.
+            if unsafe { std::ffi::CStr::from_ptr(member) }.to_bytes() != name.as_slice() {
+                return None;
+            }
+            index += 1;
+        }
+    }
+    Some(gid)
+}
+
+/// The two POSIX access control lists of Linux.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListKind {
+    /// The list of the file or folder itself.
+    Access,
+    /// The list that a new file in the folder takes.
+    Default,
+}
+
+/// `true` when `path` has the access control list `kind` (Linux), also when
+/// the system cannot tell. Each other system: `false`.
+#[allow(unsafe_code)]
+fn has_list(path: &std::path::Path, kind: ListKind) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return true;
+        };
+        let attribute = match kind {
+            ListKind::Access => c"system.posix_acl_access",
+            ListKind::Default => c"system.posix_acl_default",
+        };
+        // SAFETY: both strings end with a NUL and live until the call
+        // returns. A null buffer with size 0 asks only for the size.
+        let size =
+            unsafe { libc::lgetxattr(name.as_ptr(), attribute.as_ptr(), std::ptr::null_mut(), 0) };
+        if size >= 0 {
+            return true;
+        }
+        let error = std::io::Error::last_os_error();
+        // No list (`ENODATA`), or a file system with no lists.
+        !matches!(error.raw_os_error(), Some(libc::ENODATA | libc::ENOTSUP))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, kind);
+        false
+    }
+}
+
+/// macOS: the permissions of an access control list that let an account
+/// change an entry, or the entries of a folder (`sys/acl.h`): write and
+/// append data (on a folder: add a file, add a folder), delete, delete a
+/// child, write the attributes, write the extended attributes, write the
+/// list, and change the owner. The write bit of the mode also lets an
+/// account write the data and the extended attributes; the last four are
+/// powers of the owner.
+#[cfg(any(target_os = "macos", test))]
+const MAC_CHANGE_PERMISSIONS: u64 = (1 << 2) // ACL_WRITE_DATA, ACL_ADD_FILE
+    | (1 << 4) // ACL_DELETE
+    | (1 << 5) // ACL_APPEND_DATA, ACL_ADD_SUBDIRECTORY
+    | (1 << 6) // ACL_DELETE_CHILD
+    | (1 << 8) // ACL_WRITE_ATTRIBUTES
+    | (1 << 10) // ACL_WRITE_EXTATTRIBUTES
+    | (1 << 12) // ACL_WRITE_SECURITY
+    | (1 << 13); // ACL_CHANGE_OWNER
+
+/// macOS: who an entry of an access control list names.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListHolder {
+    Account(u32),
+    Group(u32),
+    /// The system cannot tell the account or the group of the entry.
+    Unknown,
+}
+
+/// macOS: one entry of an access control list, for [`mac_entry_reason`].
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MacEntry {
+    /// `false` only for a deny entry. A tag that the call does not know
+    /// counts as an allow entry.
+    allow: bool,
+    /// The permission bits of the entry.
+    permissions: u64,
+    holder: ListHolder,
+}
+
+/// macOS: why the entry `entry` of the access control list of `part` lets
+/// another account change it, or `None`. The rule for "another account" is
+/// the one of the group bits in [`part_reason`]: the user and root are not
+/// other accounts, and a group counts unless it is the private group of the
+/// user or the group `admin` of a folder of root. A deny entry only takes a
+/// right away, so it is never a reason. Two differences from the mode rule
+/// make the list rule stricter: the sticky bit does not help, and an entry
+/// that only a new entry inherits (`only_inherit`) counts too.
+#[cfg(any(target_os = "macos", test))]
+fn mac_entry_reason(entry: &MacEntry, part: &PartFacts, account: &Account) -> Option<String> {
+    if !entry.allow || entry.permissions & MAC_CHANGE_PERMISSIONS == 0 {
+        return None;
+    }
+    match entry.holder {
+        ListHolder::Account(id) if id == account.me || id == 0 => None,
+        ListHolder::Group(id)
+            if account.private_group == Some(id)
+                || (account.mac && id == MACOS_ADMIN_GROUP && part.owner == 0) =>
+        {
+            None
+        }
+        ListHolder::Account(id) => Some(format!(
+            "an access control list lets the account {id} change it"
+        )),
+        ListHolder::Group(id) => Some(format!(
+            "an access control list lets the group {id} change it"
+        )),
+        ListHolder::Unknown => {
+            Some("an access control list lets an unknown account change it".to_owned())
+        }
+    }
+}
+
+/// macOS: why the access control list of `part` lets another account
+/// change it ([`mac_entry_reason`]), or `None`. A list that the call cannot
+/// read is a reason, for each error but "no list": the safe answer.
+#[cfg(target_os = "macos")]
+fn mac_list_reason(part: &std::path::Path, facts: &PartFacts, account: &Account) -> Option<String> {
+    match mac_list(part) {
+        Ok(entries) => entries
+            .iter()
+            .find_map(|entry| mac_entry_reason(entry, facts, account)),
+        Err(error) => Some(format!("the access control list cannot be read ({error})")),
+    }
+}
+
+// The access control lists of macOS (`sys/acl.h`, `membership.h`). The
+// functions are in the system library; the `libc` crate does not have them.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+unsafe extern "C" {
+    fn acl_get_link_np(path: *const libc::c_char, kind: libc::c_int) -> *mut libc::c_void;
+    fn acl_get_entry(
+        list: *mut libc::c_void,
+        which: libc::c_int,
+        entry: *mut *mut libc::c_void,
+    ) -> libc::c_int;
+    fn acl_get_tag_type(entry: *mut libc::c_void, tag: *mut libc::c_int) -> libc::c_int;
+    fn acl_get_permset_mask_np(entry: *mut libc::c_void, mask: *mut u64) -> libc::c_int;
+    fn acl_get_qualifier(entry: *mut libc::c_void) -> *mut libc::c_void;
+    fn acl_free(object: *mut libc::c_void) -> libc::c_int;
+    fn mbr_uuid_to_id(uuid: *const u8, id: *mut libc::id_t, kind: *mut libc::c_int) -> libc::c_int;
+}
+
+/// An object of the list functions, freed with `acl_free`.
+#[cfg(target_os = "macos")]
+struct ListObject(*mut libc::c_void);
+
+#[cfg(target_os = "macos")]
+impl Drop for ListObject {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: the pointer came from `acl_get_link_np` or
+        // `acl_get_qualifier`, is not null, and is freed only here.
+        unsafe { acl_free(self.0) };
+    }
+}
+
+/// macOS: the entries of the extended access control list of `path`, with
+/// no link followed. An empty list when the entry has none (`ENOENT`).
+///
+/// # Errors
+///
+/// Each other error of the system.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn mac_list(path: &std::path::Path) -> std::io::Result<Vec<MacEntry>> {
+    use std::os::unix::ffi::OsStrExt;
+    const ACL_TYPE_EXTENDED: libc::c_int = 0x0100;
+    const ACL_FIRST_ENTRY: libc::c_int = 0;
+    const ACL_NEXT_ENTRY: libc::c_int = -1;
+    const ACL_EXTENDED_DENY: libc::c_int = 2;
+    const ID_TYPE_UID: libc::c_int = 0;
+    const ID_TYPE_GID: libc::c_int = 1;
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "the path has a NUL byte")
+    })?;
+    // SAFETY: `name` ends with a NUL and lives until the call returns.
+    let raw = unsafe { acl_get_link_np(name.as_ptr(), ACL_TYPE_EXTENDED) };
+    if raw.is_null() {
+        let error = std::io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::ENOENT) => Ok(Vec::new()),
+            _ => Err(error),
+        };
+    }
+    let list = ListObject(raw);
+    let mut entries = Vec::new();
+    let mut which = ACL_FIRST_ENTRY;
+    loop {
+        let mut entry: *mut libc::c_void = std::ptr::null_mut();
+        // SAFETY: `list.0` is a live list, and `entry` is a valid place
+        // for the answer. The entry lives as long as the list.
+        if unsafe { acl_get_entry(list.0, which, &raw mut entry) } != 0 {
+            let error = std::io::Error::last_os_error();
+            // `EINVAL` after the last entry.
+            return match error.raw_os_error() {
+                Some(libc::EINVAL) => Ok(entries),
+                _ => Err(error),
+            };
+        }
+        which = ACL_NEXT_ENTRY;
+        let mut tag: libc::c_int = 0;
+        let mut permissions: u64 = 0;
+        // SAFETY: `entry` is an entry of the live list, and each answer
+        // has a valid place.
+        let read = unsafe {
+            acl_get_tag_type(entry, &raw mut tag) == 0
+                && acl_get_permset_mask_np(entry, &raw mut permissions) == 0
+        };
+        if !read {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `entry` is an entry of the live list.
+        let qualifier = unsafe { acl_get_qualifier(entry) };
+        let holder = if qualifier.is_null() {
+            ListHolder::Unknown
+        } else {
+            let qualifier = ListObject(qualifier);
+            let mut id: libc::id_t = 0;
+            let mut kind: libc::c_int = -1;
+            // SAFETY: the qualifier of an extended entry is a `guid_t` of
+            // 16 bytes, which `mbr_uuid_to_id` reads as a `uuid_t`. It
+            // lives until the drop of `qualifier`.
+            let code =
+                unsafe { mbr_uuid_to_id(qualifier.0.cast::<u8>(), &raw mut id, &raw mut kind) };
+            match (code, kind) {
+                (0, ID_TYPE_UID) => ListHolder::Account(id),
+                (0, ID_TYPE_GID) => ListHolder::Group(id),
+                _ => ListHolder::Unknown,
+            }
+        };
+        entries.push(MacEntry {
+            allow: tag != ACL_EXTENDED_DENY,
+            permissions,
+            holder,
+        });
+    }
+}
+
+/// The most descriptors that [`start_detached`] marks close-on-exec one by
+/// one. The soft limit of open files can be "unlimited"; a loop to such a
+/// limit would not end.
+const MOST_DESCRIPTORS_TO_MARK: u64 = 1 << 20;
+
+/// The updater (`docs/design-updater.md`, sections 6.3 and 6.4): starts the
+/// new AppImage at `path` after the core stopped. The process outlives the
+/// core (owner decision D9): it has no record and no watchdog entry, and it
+/// leads a new session. It gets
+/// [`environment_for_programs`](super::environment_for_programs) and no
+/// other variable, the start folder of
+/// [`own_package_start_dir`](super::own_package_start_dir), no standard
+/// stream, and each descriptor from 3 up is close-on-exec. A thread waits
+/// for its end, so that a core that still runs leaves no zombie.
+///
+/// The call first checks `path` with [`others_can_change`], the rule of the
+/// place (section 6): it starts only a file that no other account can
+/// change.
+///
+/// # Errors
+///
+/// `InvalidInput` for a path that is not absolute; `PermissionDenied` when
+/// another account can change the file; else the error of the start.
+pub fn start_app_image(path: &std::path::Path) -> std::io::Result<()> {
+    if let Some(reason) = others_can_change(path)? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("the app does not start the AppImage: {reason}"),
+        ));
+    }
+    let env = super::environment_for_programs();
+    let dir = super::own_package_start_dir();
+    let mut child = start_detached(path, &env, dir.as_deref())?;
+    let reaper = std::thread::Builder::new()
+        .name("app-image-reaper".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    if let Err(error) = reaper {
+        tracing::warn!(%error, "no thread waits for the new AppImage");
+    }
+    Ok(())
+}
+
+/// Starts `path` with exactly the variables `env`, in `dir` when it is
+/// given, in a new session, with no standard stream and each descriptor from
+/// 3 up close-on-exec. The core of [`start_app_image`]; the tests give their
+/// own `env`.
+#[allow(unsafe_code)]
+fn start_detached(
+    path: &std::path::Path,
+    env: &BTreeMap<OsString, OsString>,
+    dir: Option<&std::path::Path>,
+) -> std::io::Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+    if !path.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the path of the AppImage is not absolute",
+        ));
+    }
+    let mut command = std::process::Command::new(path);
+    command
+        .env_clear()
+        .envs(env)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(dir) = dir {
+        command.current_dir(dir);
+    }
+    // Read the limit before the fork: the closure must call only
+    // async-signal-safe functions.
+    let last = open_file_soft_limit().min(MOST_DESCRIPTORS_TO_MARK);
+    // SAFETY: the closure runs in the child between `fork` and `exec`. It
+    // calls only `setsid`, `fcntl` and the system call `close_range`, which
+    // are async-signal-safe, and allocates nothing.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            mark_close_on_exec_from_3(last);
+            Ok(())
+        });
+    }
+    command.spawn()
+}
+
+/// The soft limit of open files of this process, or
+/// [`MOST_DESCRIPTORS_TO_MARK`] when the call fails.
+#[allow(unsafe_code)]
+fn open_file_soft_limit() -> u64 {
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid `rlimit` for the call to write.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } != 0 {
+        return MOST_DESCRIPTORS_TO_MARK;
+    }
+    limit.rlim_cur
+}
+
+/// Sets close-on-exec on each open descriptor from 3 to `last` (not
+/// included). Linux first tries one system call for all of them. Only
+/// async-signal-safe calls: it runs between `fork` and `exec`.
+#[allow(unsafe_code)]
+fn mark_close_on_exec_from_3(last: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `close_range` with `CLOSE_RANGE_CLOEXEC` closes nothing; it
+        // only sets the flag. A kernel before 5.11 answers an error, and the
+        // loop below then does the work.
+        let done = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                3_u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if done == 0 {
+            return;
+        }
+    }
+    let last = libc::c_int::try_from(last).unwrap_or(libc::c_int::MAX);
+    for fd in 3..last {
+        // SAFETY: `fcntl` on a descriptor number. A number that is not open
+        // gives `EBADF` and changes nothing.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2021,5 +3296,1196 @@ mod tests {
 
         assert!(signal_group(&root, root.pid, Signal::Kill));
         child.wait().await.unwrap();
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn can_write_tells_a_refusal_from_a_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(can_write(dir.path()).unwrap());
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(can_write(&file).unwrap());
+        let missing = can_write(&dir.path().join("missing")).unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+
+        // A folder with no write bit. The user root may write each folder,
+        // so the check of the refusal needs another user.
+        let closed = dir.path().join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        set_mode(&closed, 0o555).unwrap();
+        set_mode(&file, 0o444).unwrap();
+        // SAFETY: `geteuid` has no precondition.
+        let root = unsafe { libc::geteuid() } == 0;
+        if !root {
+            assert!(!can_write(&closed).unwrap());
+            assert!(!can_write(&file).unwrap());
+        }
+        // The check changed nothing.
+        assert_eq!(mode_of(&closed).unwrap() & 0o777, 0o555);
+        assert_eq!(std::fs::read(&file).unwrap(), b"x");
+        set_mode(&closed, 0o755).unwrap();
+    }
+
+    /// The lines of the file at `path`, when the stand-in wrote it.
+    fn wait_for_file(path: &std::path::Path) -> String {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                return text;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the stand-in wrote no {}",
+                path.display()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A stand-in AppImage: a script that writes its variables to `env.txt`
+    /// and then `open` or `closed` for the descriptor `fd` to `fd.txt`, in
+    /// `out`.
+    fn stand_in_app_image(out: &std::path::Path, fd: libc::c_int) -> std::path::PathBuf {
+        let script = out.join("New.AppImage");
+        let env = out.join("env.txt");
+        let result = out.join("fd.txt");
+        let partial = out.join("fd.partial");
+        let text = format!(
+            "#!/bin/sh\nenv > '{env}'\nif [ -e /dev/fd/{fd} ]; then echo open; else echo closed; fi > '{partial}'\nmv '{partial}' '{result}'\n",
+            env = env.display(),
+            partial = partial.display(),
+            result = result.display(),
+        );
+        std::fs::write(&script, text).unwrap();
+        set_mode(&script, 0o755).unwrap();
+        script
+    }
+
+    /// Issue U3, acceptance: the new AppImage gets no variable of the image
+    /// and no descriptor from 3 up (`docs/design-updater.md`, section 6.3).
+    #[test]
+    #[allow(unsafe_code)]
+    fn start_app_image_gives_no_variable_of_the_image_and_no_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        // A descriptor with no close-on-exec, as a runtime of an image can
+        // leave one. 200 is above the descriptors that a shell uses for its
+        // script and below the soft limit of each system (256 on macOS).
+        let held = std::fs::File::open(dir.path()).unwrap();
+        // SAFETY: `fcntl` with `F_DUPFD` on an open descriptor. The new
+        // descriptor has no close-on-exec; `OwnedFd` closes it at the end.
+        let leaked = unsafe {
+            let raw = libc::fcntl(held.as_raw_fd(), libc::F_DUPFD, 200);
+            assert!(raw >= 200, "{}", std::io::Error::last_os_error());
+            OwnedFd::from_raw_fd(raw)
+        };
+        let fd = leaked.as_raw_fd();
+
+        // The control: a plain start gives the descriptor to the child, so
+        // the stand-in can see it.
+        let control = dir.path().join("control");
+        std::fs::create_dir(&control).unwrap();
+        let script = stand_in_app_image(&control, fd);
+        let status = std::process::Command::new(&script).status().unwrap();
+        assert!(status.success());
+        assert_eq!(wait_for_file(&control.join("fd.txt")).trim(), "open");
+
+        // The environment of an app in an AppImage, and the changes that
+        // `environment_for_programs` makes for it.
+        let image = dir.path().join(".mount_AiChat");
+        std::fs::create_dir_all(image.join("usr/bin")).unwrap();
+        let exe = image.join("usr/bin/ai-chatrooms");
+        let image_text = image.display().to_string();
+        let vars: BTreeMap<OsString, OsString> = [
+            ("APPDIR", image_text.clone()),
+            ("APPIMAGE", "/home/user/AI-Chatrooms.AppImage".to_owned()),
+            ("ARGV0", "AI-Chatrooms.AppImage".to_owned()),
+            ("PATH", format!("{image_text}/usr/bin:/usr/bin:/bin")),
+            ("LD_LIBRARY_PATH", format!("{image_text}/usr/lib")),
+            ("KEEP_ME", "yes".to_owned()),
+        ]
+        .into_iter()
+        .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+        .collect();
+        let env =
+            super::super::environment_with_changes(vars.clone(), package_env_changes(&vars, &exe));
+
+        let started = dir.path().join("started");
+        std::fs::create_dir(&started).unwrap();
+        let script = stand_in_app_image(&started, fd);
+        let mut child = start_detached(&script, &env, Some(dir.path())).unwrap();
+        let fd_state = wait_for_file(&started.join("fd.txt"));
+        assert!(child.wait().unwrap().success());
+        assert_eq!(
+            fd_state.trim(),
+            "closed",
+            "the descriptor {fd} reached the new app"
+        );
+
+        let seen = std::fs::read_to_string(started.join("env.txt")).unwrap();
+        let names: Vec<&str> = seen
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(name, _)| name))
+            .collect();
+        for name in ["APPDIR", "APPIMAGE", "ARGV0", "LD_LIBRARY_PATH"] {
+            assert!(!names.contains(&name), "{name} reached the new app: {seen}");
+        }
+        assert!(seen.lines().any(|line| line == "KEEP_ME=yes"), "{seen}");
+        assert!(
+            seen.lines().any(|line| line == "PATH=/usr/bin:/bin"),
+            "{seen}"
+        );
+        assert!(!seen.contains(".mount_AiChat"), "{seen}");
+        // Only the variables of `env`: none of the test process.
+        if std::env::var_os("CARGO_MANIFEST_DIR").is_some() {
+            assert!(!names.contains(&"CARGO_MANIFEST_DIR"), "{seen}");
+        }
+        drop(leaked);
+    }
+
+    /// A new temporary folder and its path with no link (on macOS the
+    /// temporary folder is below the link `/var`).
+    fn real_temp_dir() -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(dir.path()).unwrap();
+        (dir, real)
+    }
+
+    #[test]
+    fn start_app_image_refuses_a_relative_path_and_starts_an_absolute_one() {
+        let error = start_app_image(std::path::Path::new("New.AppImage")).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+
+        let (_dir, real) = real_temp_dir();
+        let script = stand_in_app_image(&real, 200);
+        start_app_image(&script).unwrap();
+        // The reaper thread waits for the end of the stand-in.
+        assert!(!wait_for_file(&real.join("fd.txt")).is_empty());
+    }
+
+    /// Review of PR #542, P1-2: the restart starts only a file that the
+    /// rule of the place covers.
+    #[test]
+    fn start_app_image_refuses_a_file_that_other_accounts_can_change() {
+        let (_dir, real) = real_temp_dir();
+        let shared = real.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let script = stand_in_app_image(&shared, 200);
+        set_mode(&shared, 0o777).unwrap();
+        let error = start_app_image(&script).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(
+            error.to_string().contains("each account can write"),
+            "{error}"
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!shared.join("fd.txt").exists(), "the stand-in started");
+        set_mode(&shared, 0o755).unwrap();
+    }
+
+    /// Review of PR #542, P1-2: each rule of `others_can_change`.
+    #[test]
+    #[allow(unsafe_code)]
+    fn others_can_change_follows_each_rule() {
+        use std::os::unix::fs::MetadataExt;
+        let (_dir, real) = real_temp_dir();
+        // real (0700) / top / folder / file
+        let top = real.join("top");
+        let folder = top.join("folder");
+        std::fs::create_dir_all(&folder).unwrap();
+        set_mode(&top, 0o755).unwrap();
+        set_mode(&folder, 0o755).unwrap();
+        let file = folder.join("AI-Chatrooms.AppImage");
+        std::fs::write(&file, b"image").unwrap();
+        set_mode(&file, 0o755).unwrap();
+        let reason = |path: &std::path::Path| others_can_change(path).unwrap();
+
+        // A private place.
+        assert_eq!(reason(&file), None);
+
+        // Each account can write the file, or its folder.
+        set_mode(&file, 0o757).unwrap();
+        assert!(reason(&file).unwrap().contains("each account can write"));
+        set_mode(&file, 0o755).unwrap();
+        set_mode(&folder, 0o777).unwrap();
+        assert!(reason(&file).unwrap().contains("each account can write"));
+        // The sticky bit does not help on the folder of the entry.
+        set_mode(&folder, 0o1777).unwrap();
+        assert!(reason(&file).unwrap().contains("each account can write"));
+        set_mode(&folder, 0o755).unwrap();
+        // Two levels up, a sticky folder (such as /tmp) is permitted, and
+        // a folder with no sticky bit is not.
+        set_mode(&top, 0o1777).unwrap();
+        assert_eq!(reason(&file), None);
+        set_mode(&top, 0o777).unwrap();
+        assert!(reason(&file).unwrap().contains("each account can write"));
+        set_mode(&top, 0o755).unwrap();
+
+        // The group: permitted only for a private group of the user.
+        set_mode(&folder, 0o775).unwrap();
+        // SAFETY: `geteuid` has no precondition.
+        let me = unsafe { libc::geteuid() };
+        let gid = std::fs::metadata(&folder).unwrap().gid();
+        let private = user_private_group(me) == Some(gid) && !has_list(&folder, ListKind::Access);
+        assert_eq!(reason(&file).is_none(), private, "{:?}", reason(&file));
+        set_mode(&folder, 0o755).unwrap();
+
+        // A link: the entry itself, or a folder above it.
+        let link = folder.join("Link.AppImage");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(reason(&link).unwrap().contains("a link"));
+        let folder_link = real.join("folder-link");
+        std::os::unix::fs::symlink(&folder, &folder_link).unwrap();
+        assert!(
+            reason(&folder_link.join("AI-Chatrooms.AppImage"))
+                .unwrap()
+                .contains("a link")
+        );
+
+        // An entry of another account (root).
+        if me != 0 {
+            let other = std::path::Path::new("/usr/bin/env");
+            let shown = reason(other).unwrap();
+            assert!(shown.contains("belongs to the account 0"), "{shown}");
+        }
+
+        // A relative path, a path with `..`, a missing entry.
+        for bad in ["AI-Chatrooms.AppImage", "/usr/../usr/bin/env"] {
+            let error = others_can_change(std::path::Path::new(bad)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{bad}");
+        }
+        let missing = others_can_change(&folder.join("missing")).unwrap_err();
+        assert_eq!(missing.kind(), std::io::ErrorKind::NotFound);
+    }
+
+    /// Issue #572: the rule of an entry of a macOS access control list,
+    /// from its facts alone. "Another account" is the rule of the group
+    /// bits of `part_reason`.
+    #[test]
+    fn a_mac_list_entry_follows_the_rule_of_the_group_bits() {
+        let me = 501;
+        let account = Account {
+            me,
+            private_group: Some(20_501),
+            mac: true,
+        };
+        let folder = private_part(1, me);
+        let root_folder = PartFacts {
+            owner: 0,
+            ..private_part(2, me)
+        };
+        let entry = |allow, permissions, holder| MacEntry {
+            allow,
+            permissions,
+            holder,
+        };
+        let write = 1 << 2;
+        let reason = |entry: MacEntry, part: &PartFacts| mac_entry_reason(&entry, part, &account);
+
+        // Another account, another group, or an account that the system
+        // cannot tell: each permission that changes the entry is a reason.
+        for permission in [
+            1 << 2,
+            1 << 4,
+            1 << 5,
+            1 << 6,
+            1 << 8,
+            1 << 10,
+            1 << 12,
+            1 << 13,
+        ] {
+            let shown = reason(entry(true, permission, ListHolder::Account(502)), &folder);
+            assert!(shown.unwrap().contains("the account 502"), "{permission}");
+        }
+        let shown = reason(entry(true, write, ListHolder::Group(12)), &folder).unwrap();
+        assert!(shown.contains("the group 12"), "{shown}");
+        let shown = reason(entry(true, write, ListHolder::Unknown), &folder).unwrap();
+        assert!(shown.contains("unknown account"), "{shown}");
+
+        // A deny entry, and an entry that only reads, are never a reason.
+        assert_eq!(
+            reason(entry(false, u64::MAX, ListHolder::Group(12)), &folder),
+            None
+        );
+        let read_only = (1 << 1) | (1 << 3) | (1 << 7) | (1 << 9) | (1 << 11) | (1 << 20);
+        assert_eq!(
+            reason(entry(true, read_only, ListHolder::Group(12)), &folder),
+            None
+        );
+
+        // The user, root, the private group of the user, and `admin` on a
+        // folder of root are not other accounts. `admin` on a folder of the
+        // user is.
+        assert_eq!(
+            reason(entry(true, write, ListHolder::Account(me)), &folder),
+            None
+        );
+        assert_eq!(
+            reason(entry(true, write, ListHolder::Account(0)), &folder),
+            None
+        );
+        assert_eq!(
+            reason(entry(true, write, ListHolder::Group(20_501)), &folder),
+            None
+        );
+        let admin = entry(true, write, ListHolder::Group(MACOS_ADMIN_GROUP));
+        assert_eq!(reason(admin, &root_folder), None);
+        assert!(reason(admin, &folder).is_some());
+        // On Linux the exception of `admin` does not exist.
+        let linux = Account {
+            mac: false,
+            ..account
+        };
+        assert!(mac_entry_reason(&admin, &root_folder, &linux).is_some());
+    }
+
+    /// Review of PR #580, P3-2: a list that cannot be read is a reason (the
+    /// safe answer). A path with a NUL byte makes the read fail.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_list_that_cannot_be_read_is_a_reason() {
+        let account = Account {
+            me: 501,
+            private_group: None,
+            mac: true,
+        };
+        let bad = std::path::Path::new("/tmp/with\0nul");
+        assert!(mac_list(bad).is_err());
+        let shown = mac_list_reason(bad, &private_part(0, 501), &account).unwrap();
+        assert!(shown.contains("cannot be read"), "{shown}");
+    }
+
+    /// Issue #572: the macOS check reads the access control list of each
+    /// part of the path. The test sets each list with `/bin/chmod +a` on its
+    /// own temporary folder; `everyone` needs no other account.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn others_can_change_reads_the_mac_access_control_lists() {
+        let (_dir, real) = real_temp_dir();
+        let top = real.join("top");
+        let folder = top.join("AI Chatrooms.app");
+        std::fs::create_dir_all(&folder).unwrap();
+        set_mode(&top, 0o755).unwrap();
+        set_mode(&folder, 0o755).unwrap();
+        let file = folder.join("ai-chatrooms");
+        std::fs::write(&file, b"program").unwrap();
+        set_mode(&file, 0o755).unwrap();
+        let chmod = |args: &[&str], path: &std::path::Path| {
+            let status = std::process::Command::new("/bin/chmod")
+                .args(args)
+                .arg(path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "chmod {args:?}");
+        };
+        let reason = |path: &std::path::Path| others_can_change(path).unwrap();
+        // Review of PR #580, P3-3: a deny entry for `delete` also stops the
+        // owner, so the guard removes each list before the temporary folder
+        // goes, also when an assertion fails. It drops before `_dir`.
+        struct NoLists(Vec<std::path::PathBuf>);
+        impl Drop for NoLists {
+            fn drop(&mut self) {
+                for path in &self.0 {
+                    let _ = std::process::Command::new("/bin/chmod")
+                        .arg("-N")
+                        .arg(path)
+                        .status();
+                }
+            }
+        }
+        let _no_lists = NoLists(vec![file.clone(), folder.clone(), top.clone()]);
+
+        // No list.
+        assert!(mac_list(&file).unwrap().is_empty());
+        assert_eq!(reason(&file), None);
+
+        // A deny entry only, and an allow entry that only reads.
+        chmod(&["+a", "everyone deny delete"], &folder);
+        chmod(&["+a", "everyone allow read"], &file);
+        assert_eq!(mac_list(&folder).unwrap().len(), 1);
+        assert_eq!(reason(&file), None);
+
+        // An allow entry that lets each account write the program, or add
+        // an entry to a folder above it (two levels up too).
+        chmod(&["+a", "everyone allow write"], &file);
+        let shown = reason(&file).unwrap();
+        assert!(
+            shown.contains("access control list lets the group"),
+            "{shown}"
+        );
+        chmod(&["-N"], &file);
+        assert_eq!(reason(&file), None);
+        chmod(&["+a", "everyone allow add_file"], &folder);
+        let shown = reason(&file).unwrap();
+        assert!(shown.starts_with(&folder.display().to_string()), "{shown}");
+        chmod(&["-N"], &folder);
+        chmod(&["+a", "everyone allow delete_child"], &top);
+        let shown = reason(&file).unwrap();
+        assert!(shown.starts_with(&top.display().to_string()), "{shown}");
+        chmod(&["-N"], &top);
+        assert_eq!(reason(&file), None);
+
+        // An entry for the user itself is not another account.
+        let user = std::process::Command::new("/usr/bin/id")
+            .arg("-un")
+            .output()
+            .unwrap();
+        let user = String::from_utf8(user.stdout).unwrap();
+        chmod(&["+a", &format!("user:{} allow write", user.trim())], &file);
+        assert_eq!(reason(&file), None);
+    }
+
+    /// The facts of a private folder of the user at `depth`, for the tests
+    /// of `part_reason`.
+    fn private_part(depth: usize, me: u32) -> PartFacts {
+        PartFacts {
+            depth,
+            link: false,
+            dir: depth > 0,
+            owner: me,
+            group: 1000,
+            mode: if depth > 0 { 0o40755 } else { 0o100755 },
+            volume_keeps_owners: true,
+            access_list: false,
+            default_list: false,
+        }
+    }
+
+    /// Review round 2 of PR #542, P3: each branch of `part_reason`, with the
+    /// facts as input, so that a removed branch fails on each system.
+    #[test]
+    fn part_reason_follows_each_rule() {
+        let me = 1000;
+        let linux = Account {
+            me,
+            private_group: Some(1000),
+            mac: false,
+        };
+        let mac = Account {
+            me: 501,
+            private_group: None,
+            mac: true,
+        };
+        let pass = |part: PartFacts, account: &Account| {
+            assert_eq!(part_reason(&part, account), None, "{part:?} {account:?}");
+        };
+        let fail = |part: PartFacts, account: &Account, text: &str| {
+            let reason = part_reason(&part, account);
+            assert!(
+                reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains(text)),
+                "{part:?} {account:?}: {reason:?}"
+            );
+        };
+
+        // An Ubuntu home folder: `/home/user` 0750 and an AppImage folder of
+        // 0775 with the private group of the user, an AppImage of 0775.
+        pass(private_part(0, me), &linux);
+        pass(
+            PartFacts {
+                mode: 0o100775,
+                ..private_part(0, me)
+            },
+            &linux,
+        );
+        pass(
+            PartFacts {
+                mode: 0o40775,
+                ..private_part(1, me)
+            },
+            &linux,
+        );
+        pass(
+            PartFacts {
+                mode: 0o40750,
+                ..private_part(2, me)
+            },
+            &linux,
+        );
+        pass(
+            PartFacts {
+                owner: 0,
+                group: 0,
+                ..private_part(3, me)
+            },
+            &linux,
+        );
+        // The same group without the private group is a reason.
+        let no_private = Account {
+            private_group: None,
+            ..linux
+        };
+        fail(
+            PartFacts {
+                mode: 0o40775,
+                ..private_part(1, me)
+            },
+            &no_private,
+            "the group 1000",
+        );
+        fail(
+            PartFacts {
+                mode: 0o40775,
+                group: 27,
+                ..private_part(1, me)
+            },
+            &linux,
+            "the group 27",
+        );
+        // A Linux access list: `g+w` is the mask, so it is a reason.
+        fail(
+            PartFacts {
+                mode: 0o40775,
+                access_list: true,
+                ..private_part(1, me)
+            },
+            &linux,
+            "the group 1000",
+        );
+        // A list with no `g+w` is no reason.
+        pass(
+            PartFacts {
+                access_list: true,
+                ..private_part(1, me)
+            },
+            &linux,
+        );
+        // A default list on the folder of the entry.
+        fail(
+            PartFacts {
+                default_list: true,
+                ..private_part(1, me)
+            },
+            &linux,
+            "default access control list",
+        );
+
+        // macOS: `/Applications` is `root:admin 0775`, the bundle belongs
+        // to the user.
+        let applications = PartFacts {
+            owner: 0,
+            group: MACOS_ADMIN_GROUP,
+            mode: 0o40775,
+            ..private_part(4, 501)
+        };
+        pass(applications, &mac);
+        // The group `admin` only counts on macOS and on a folder of root.
+        fail(applications, &Account { mac: false, ..mac }, "the group 80");
+        fail(
+            PartFacts {
+                owner: 501,
+                ..applications
+            },
+            &mac,
+            "the group 80",
+        );
+
+        // The owner: the entry belongs to the user; a folder to the user
+        // or root.
+        fail(
+            PartFacts {
+                owner: 0,
+                ..private_part(0, me)
+            },
+            &linux,
+            "account 0",
+        );
+        fail(
+            PartFacts {
+                owner: 1001,
+                ..private_part(2, me)
+            },
+            &linux,
+            "account 1001",
+        );
+
+        // Each account can write: never on the entry or its folder, also
+        // with the sticky bit; two levels up only with the sticky bit.
+        fail(
+            PartFacts {
+                mode: 0o100757,
+                ..private_part(0, me)
+            },
+            &linux,
+            "each account",
+        );
+        fail(
+            PartFacts {
+                mode: 0o41777,
+                ..private_part(1, me)
+            },
+            &linux,
+            "each account",
+        );
+        pass(
+            PartFacts {
+                owner: 0,
+                mode: 0o41777,
+                ..private_part(2, me)
+            },
+            &linux,
+        );
+        fail(
+            PartFacts {
+                owner: 0,
+                mode: 0o40777,
+                ..private_part(2, me)
+            },
+            &linux,
+            "each account",
+        );
+        // The sticky exception also covers the group two levels up.
+        pass(
+            PartFacts {
+                owner: 0,
+                group: 27,
+                mode: 0o41775,
+                ..private_part(2, me)
+            },
+            &linux,
+        );
+
+        // A link, and a volume that does not keep owners.
+        fail(
+            PartFacts {
+                link: true,
+                ..private_part(1, me)
+            },
+            &linux,
+            "a link",
+        );
+        fail(
+            PartFacts {
+                volume_keeps_owners: false,
+                ..private_part(0, me)
+            },
+            &linux,
+            "does not keep the owners",
+        );
+    }
+
+    /// Review round 2 of PR #542, P2: the volume rule of macOS, with the
+    /// flags of `statfs` as input (a test cannot mount a volume).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_volume_flags_keep_owners_only_on_a_local_volume_with_owners() {
+        let local = libc::MNT_LOCAL.cast_unsigned();
+        let ignore = libc::MNT_IGNORE_OWNERSHIP.cast_unsigned();
+        assert!(mac_flags_keep_owners(local));
+        assert!(!mac_flags_keep_owners(local | ignore));
+        assert!(!mac_flags_keep_owners(0));
+        assert!(!mac_flags_keep_owners(ignore));
+        // The real temporary folder is on a local volume with owners.
+        let (_dir, real) = real_temp_dir();
+        assert!(volume_keeps_owners(&real).unwrap());
+    }
+
+    /// Review round 2 of PR #542, P2: the volume rule of Linux, with the
+    /// type of `statfs` as input.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_volume_types_keep_owners_only_for_known_local_types() {
+        for known in [
+            libc::EXT4_SUPER_MAGIC,
+            libc::BTRFS_SUPER_MAGIC,
+            libc::TMPFS_MAGIC,
+        ] {
+            assert!(linux_type_keeps_owners(i128::from(known)));
+        }
+        for other in [
+            libc::MSDOS_SUPER_MAGIC,
+            libc::NFS_SUPER_MAGIC,
+            libc::FUSE_SUPER_MAGIC,
+            libc::SMB_SUPER_MAGIC,
+            libc::ISOFS_SUPER_MAGIC,
+        ] {
+            assert!(!linux_type_keeps_owners(i128::from(other)));
+        }
+        let (_dir, real) = real_temp_dir();
+        assert!(
+            volume_keeps_owners(&real).unwrap(),
+            "the type of {}",
+            real.display()
+        );
+    }
+
+    /// The group `admin` of the group database is `MACOS_ADMIN_GROUP`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[allow(unsafe_code)]
+    fn the_macos_admin_group_is_80() {
+        let mut buffer = vec![0 as libc::c_char; 64 * 1024];
+        // SAFETY: a `group` of zeros is a valid value.
+        let mut group: libc::group = unsafe { std::mem::zeroed() };
+        let mut found: *mut libc::group = std::ptr::null_mut();
+        // SAFETY: each pointer is valid for the call.
+        let code = unsafe {
+            libc::getgrnam_r(
+                c"admin".as_ptr(),
+                &raw mut group,
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &raw mut found,
+            )
+        };
+        assert_eq!(code, 0);
+        assert!(!found.is_null());
+        assert_eq!(group.gr_gid, MACOS_ADMIN_GROUP);
+    }
+}
+
+/// Issue #561 (#431): the owner of a loopback connection on macOS
+/// (`docs/design-agent-identity.md`, section 11.1, "Platform"). Each test
+/// starts only its own children and ends them through their handles.
+#[cfg(test)]
+#[cfg(target_os = "macos")]
+mod loopback_owner {
+    use std::net::{
+        Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, TcpListener, TcpStream,
+    };
+    use std::time::{Duration, Instant};
+
+    use super::super::loopback_connection_owner as owner;
+    use super::*;
+
+    fn me() -> ProcessIdentity {
+        facts(std::process::id()).unwrap().identity()
+    }
+
+    fn v4(address: SocketAddr) -> SocketAddrV4 {
+        match address {
+            SocketAddr::V4(address) => address,
+            SocketAddr::V6(address) => panic!("not IPv4: {address}"),
+        }
+    }
+
+    fn listener() -> TcpListener {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
+    }
+
+    /// A connection of the test process: the client end, the server end,
+    /// and the two addresses of the client end (local, remote).
+    fn own_connection(
+        listener: &TcpListener,
+    ) -> (TcpStream, TcpStream, SocketAddrV4, SocketAddrV4) {
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let local = v4(client.local_addr().unwrap());
+        let remote = v4(client.peer_addr().unwrap());
+        (client, server, local, remote)
+    }
+
+    /// A child of the test that ended and was reaped: its identity is gone.
+    fn ended_identity() -> ProcessIdentity {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("600")
+            .spawn()
+            .unwrap();
+        let identity = facts(child.id()).unwrap().identity();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(check(&identity), IdentityCheck::Gone);
+        identity
+    }
+
+    /// Children of the test that only wait. The drop ends each one through
+    /// its handle.
+    struct Sleepers(Vec<std::process::Child>);
+
+    impl Sleepers {
+        fn start(count: usize) -> Self {
+            Self(
+                (0..count)
+                    .map(|_| {
+                        std::process::Command::new("/bin/sleep")
+                            .arg("600")
+                            .stdin(std::process::Stdio::null())
+                            .spawn()
+                            .unwrap()
+                    })
+                    .collect(),
+            )
+        }
+
+        fn identities(&self) -> Vec<ProcessIdentity> {
+            self.0
+                .iter()
+                .map(|child| facts(child.id()).unwrap().identity())
+                .collect()
+        }
+    }
+
+    impl Drop for Sleepers {
+        fn drop(&mut self) {
+            for child in &mut self.0 {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    #[test]
+    fn the_test_process_is_the_owner_of_its_own_connection() {
+        let listener = listener();
+        let (_client, _server, local, remote) = own_connection(&listener);
+        assert_eq!(owner(&[me()], local, remote).unwrap(), Some(me()));
+        // No candidate: no owner.
+        assert_eq!(owner(&[], local, remote).unwrap(), None);
+    }
+
+    #[test]
+    fn a_child_that_opened_the_connection_is_the_owner_and_the_parent_is_not() {
+        let listener = listener();
+        let (child, server) = LoopbackChild::connect(&listener).unwrap();
+        let client = v4(server.peer_addr().unwrap());
+        let bus = v4(listener.local_addr().unwrap());
+        assert_eq!(
+            owner(&[me(), child.identity()], client, bus).unwrap(),
+            Some(child.identity())
+        );
+        assert_eq!(
+            owner(&[child.identity(), me()], client, bus).unwrap(),
+            Some(child.identity())
+        );
+        // The test process holds only the server end: its local and remote
+        // addresses are the other way round, so it is not the owner.
+        assert_eq!(owner(&[me()], client, bus).unwrap(), None);
+    }
+
+    #[test]
+    fn a_closed_connection_has_no_owner() {
+        let listener = listener();
+        let (client, _server, local, remote) = own_connection(&listener);
+        drop(client);
+        assert_eq!(owner(&[me()], local, remote).unwrap(), None);
+
+        // A child that held the connection and ended.
+        let (child, server) = LoopbackChild::connect(&listener).unwrap();
+        let client = v4(server.peer_addr().unwrap());
+        let bus = v4(listener.local_addr().unwrap());
+        let identity = child.identity();
+        drop(child);
+        assert_eq!(check(&identity), IdentityCheck::Gone);
+        assert_eq!(owner(&[identity, me()], client, bus).unwrap(), None);
+    }
+
+    /// Spike S1, run 1: a candidate that ended between the list and the
+    /// lookup is skipped, and the others still decide.
+    #[test]
+    fn an_ended_candidate_is_skipped_and_the_others_decide() {
+        let listener = listener();
+        let (_client, _server, local, remote) = own_connection(&listener);
+        let ended = ended_identity();
+        assert_eq!(owner(&[ended, me()], local, remote).unwrap(), Some(me()));
+        assert_eq!(owner(&[me(), ended], local, remote).unwrap(), Some(me()));
+        assert_eq!(owner(&[ended], local, remote).unwrap(), None);
+    }
+
+    /// Section 7.6: a pid with another start time is another process. It is
+    /// never named, also when the process with the pid holds the socket.
+    #[test]
+    fn a_reused_pid_is_never_named() {
+        let listener = listener();
+        let (_client, _server, local, remote) = own_connection(&listener);
+        let mut wrong = me();
+        wrong.started_at_us += 1;
+        assert_eq!(check(&wrong), IdentityCheck::Reused);
+        assert_eq!(owner(&[wrong], local, remote).unwrap(), None);
+
+        let (child, server) = LoopbackChild::connect(&listener).unwrap();
+        let client = v4(server.peer_addr().unwrap());
+        let bus = v4(listener.local_addr().unwrap());
+        let mut wrong = child.identity();
+        wrong.started_at_us -= 1;
+        assert_eq!(owner(&[wrong], client, bus).unwrap(), None);
+        assert_eq!(
+            owner(&[wrong, child.identity()], client, bus).unwrap(),
+            Some(child.identity())
+        );
+    }
+
+    /// Both ends must match exactly: each wrong address or port, and a port
+    /// that nobody holds, gives no owner.
+    #[test]
+    fn a_wrong_address_or_port_gives_no_owner() {
+        let listener = listener();
+        let (_client, _server, local, remote) = own_connection(&listener);
+        let other_ip = Ipv4Addr::new(127, 0, 0, 2);
+        let cases = [
+            (SocketAddrV4::new(*local.ip(), local.port() ^ 1), remote),
+            (local, SocketAddrV4::new(*remote.ip(), remote.port() ^ 1)),
+            (SocketAddrV4::new(other_ip, local.port()), remote),
+            (local, SocketAddrV4::new(other_ip, remote.port())),
+            (remote, remote),
+            (local, local),
+        ];
+        for (client, server) in cases {
+            assert_eq!(
+                owner(&[me()], client, server).unwrap(),
+                None,
+                "{client} -> {server}"
+            );
+        }
+        // A port that nobody holds.
+        let free = v4(listener_port_nobody_holds());
+        assert_eq!(owner(&[me()], free, remote).unwrap(), None);
+        assert_eq!(owner(&[me()], local, free).unwrap(), None);
+    }
+
+    /// The bus binds `127.0.0.1` only: an address that is not loopback is
+    /// an error of the caller, never a lookup.
+    #[test]
+    fn an_address_that_is_not_loopback_is_an_error() {
+        let loopback = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 40_000);
+        let other = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 40_001);
+        for (client, server) in [(other, loopback), (loopback, other)] {
+            let error = owner(&[me()], client, server).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
+
+    /// A loopback address with a port that no socket holds now.
+    fn listener_port_nobody_holds() -> SocketAddr {
+        let spare = listener();
+        let address = spare.local_addr().unwrap();
+        drop(spare);
+        address
+    }
+
+    /// The bus binds `127.0.0.1` only. An IPv6 loopback connection with the
+    /// same ports is no IPv4 connection, so it never matches.
+    #[test]
+    fn an_ipv6_loopback_connection_never_matches() {
+        let listener = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_server, _) = listener.accept().unwrap();
+        let local = SocketAddrV4::new(Ipv4Addr::LOCALHOST, client.local_addr().unwrap().port());
+        let remote = SocketAddrV4::new(Ipv4Addr::LOCALHOST, client.peer_addr().unwrap().port());
+        assert_eq!(owner(&[me()], local, remote).unwrap(), None);
+    }
+
+    /// A socket of the IPv6 family that connects to the mapped form of
+    /// `127.0.0.1` makes an IPv4 connection (the system says so): it
+    /// matches, and the server sees an IPv4 peer.
+    #[test]
+    fn an_ipv4_connection_from_an_ipv6_socket_matches() {
+        let listener = listener();
+        let bus = v4(listener.local_addr().unwrap());
+        let mapped = SocketAddrV6::new(Ipv4Addr::LOCALHOST.to_ipv6_mapped(), bus.port(), 0, 0);
+        let _client = TcpStream::connect(mapped).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        let client = v4(server.peer_addr().unwrap());
+        assert_eq!(owner(&[me()], client, bus).unwrap(), Some(me()));
+    }
+
+    /// A socket that two candidates hold (a descriptor that a child
+    /// inherited) gives "cannot tell" (section 7.3), not the first match.
+    #[test]
+    fn a_socket_that_two_candidates_hold_cannot_tell() {
+        let listener = listener();
+        let (client, _server, local, remote) = own_connection(&listener);
+        let child = LoopbackChild::hold(client.try_clone().unwrap()).unwrap();
+        for candidates in [[me(), child.identity()], [child.identity(), me()]] {
+            let error = owner(&candidates, local, remote).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::Other, "{error}");
+        }
+        // Each one alone holds it.
+        assert_eq!(owner(&[me()], local, remote).unwrap(), Some(me()));
+        assert_eq!(
+            owner(&[child.identity()], local, remote).unwrap(),
+            Some(child.identity())
+        );
+        // When the test process closes its copy, the child alone holds it.
+        drop(client);
+        assert_eq!(
+            owner(&[me(), child.identity()], local, remote).unwrap(),
+            Some(child.identity())
+        );
+    }
+
+    #[test]
+    fn a_candidate_that_is_twice_in_the_list_counts_one_time() {
+        let listener = listener();
+        let (_client, _server, local, remote) = own_connection(&listener);
+        assert_eq!(owner(&[me(), me()], local, remote).unwrap(), Some(me()));
+    }
+
+    /// The socket info of the descriptor `fd` of the test process.
+    fn own_socket_info(fd: i32) -> Box<socket_info::SocketFdinfo> {
+        let pid = libc::pid_t::try_from(std::process::id()).unwrap();
+        match socket_of(pid, fd).unwrap() {
+            SocketAnswer::Info(info) => info,
+            SocketAnswer::Closed | SocketAnswer::Gone => panic!("no socket info"),
+        }
+    }
+
+    /// P2-1 of the review: only a TCP socket that the system reports as an
+    /// IPv4 connection matches. The test reads the real info of a
+    /// connection, changes one field at a time, and expects no match. The
+    /// addresses and the ports stay right, so only the rule of that field
+    /// can refuse it.
+    #[test]
+    fn only_a_tcp_socket_of_an_ipv4_connection_matches() {
+        let listener = listener();
+        let (client, _server, local, remote) = own_connection(&listener);
+        let fd = client.as_raw_fd();
+        assert!(is_connection(&own_socket_info(fd), local, remote).unwrap());
+        type Change = fn(&mut socket_info::SocketFdinfo);
+        let changes: [(&str, Change); 8] = [
+            ("kind: generic", |info| info.psi.soi_kind = 0),
+            ("kind: IP, not TCP", |info| info.psi.soi_kind = 1),
+            ("kind: Unix", |info| info.psi.soi_kind = 3),
+            ("protocol: UDP", |info| {
+                info.psi.soi_protocol = libc::IPPROTO_UDP;
+            }),
+            ("family: Unix", |info| info.psi.soi_family = libc::AF_UNIX),
+            ("vflag: IPv6", |info| {
+                info.psi.soi_proto.pri_tcp.tcpsi_ini.insi_vflag = socket_info::INI_IPV6;
+            }),
+            ("vflag: both", |info| {
+                info.psi.soi_proto.pri_tcp.tcpsi_ini.insi_vflag =
+                    socket_info::INI_IPV4 | socket_info::INI_IPV6;
+            }),
+            ("vflag: none", |info| {
+                info.psi.soi_proto.pri_tcp.tcpsi_ini.insi_vflag = 0;
+            }),
+        ];
+        for (name, change) in changes {
+            let mut info = own_socket_info(fd);
+            change(&mut info);
+            assert!(!is_connection(&info, local, remote).unwrap(), "{name}");
+        }
+    }
+
+    /// P2-1 of the review: a connected UDP socket can have the same local
+    /// and remote pair as a live TCP connection, and the system puts its IP
+    /// part at the same place. It is never a holder: the child that holds
+    /// the TCP connection is the one owner, not "cannot tell".
+    #[test]
+    fn a_udp_socket_with_the_same_pair_is_never_the_owner() {
+        let listener = listener();
+        // Another process can hold a UDP socket on the port of the TCP
+        // client by chance: then a new connection gives a new port. Only
+        // `AddrInUse` is tried again, at most 20 times.
+        const TRIES: usize = 20;
+        let mut found = None;
+        for _ in 0..TRIES {
+            let (client, server, local, remote) = own_connection(&listener);
+            match std::net::UdpSocket::bind(local) {
+                Ok(udp) => {
+                    found = Some((client, server, local, remote, udp));
+                    break;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+                Err(error) => panic!("bind of the UDP socket: {error}"),
+            }
+        }
+        let Some((client, _server, local, remote, udp)) = found else {
+            panic!("each of {TRIES} UDP ports of a new TCP connection was in use");
+        };
+        let child = LoopbackChild::hold(client).unwrap();
+        udp.connect(remote).unwrap();
+        assert_eq!(v4(udp.local_addr().unwrap()), local);
+        assert_eq!(v4(udp.peer_addr().unwrap()), remote);
+        assert_eq!(owner(&[me()], local, remote).unwrap(), None);
+        assert_eq!(
+            owner(&[me(), child.identity()], local, remote).unwrap(),
+            Some(child.identity())
+        );
+    }
+
+    /// P2-3 of the review: a holder with more descriptors than the first
+    /// buffer of the list (256 entries). Its socket is at descriptor 400,
+    /// behind about 320 others, so only the second read of the list finds
+    /// it. The child (`/bin/sh`, then `sleep`) opens its descriptors itself;
+    /// they end with it.
+    #[test]
+    fn a_holder_with_more_than_256_descriptors_is_found() {
+        let listener = listener();
+        let (client, _server, local, remote) = own_connection(&listener);
+        let script = "ulimit -n 1024 && exec 400<&0 0</dev/null && i=10 && \
+            while [ $i -lt 330 ]; do eval \"exec $i</dev/null\"; i=$((i+1)); done; \
+            exec /bin/sleep 600";
+        let child = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(script)
+            .env_clear()
+            .stdin(std::process::Stdio::from(OwnedFd::from(client)))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let child = LoopbackChild::started(child).unwrap();
+        let pid = libc::pid_t::try_from(child.identity().pid).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let list = descriptor_list(pid).unwrap().unwrap_or_default();
+            if list.len() > 300 && list.iter().any(|entry| entry.proc_fd == 400) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{} descriptors", list.len());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            owner(&[me(), child.identity()], local, remote).unwrap(),
+            Some(child.identity())
+        );
+        let list = descriptor_list(pid).unwrap().unwrap();
+        assert!(list.len() > 300, "{}", list.len());
+    }
+
+    /// A process of another user (`launchd`, pid 1, of the root user): the
+    /// system gives this user no facts of it, so it never passes `check`
+    /// and is never named. The bus then refuses (no owner). The identity of
+    /// the test has the start time 0, so `check` fails for each reason: the
+    /// test shows the skip of a candidate that does not pass `check`, not
+    /// the refusal of the system to read the descriptors of the process
+    /// (that needs an admin right; the fakes of `platform.rs` test the
+    /// error of a live candidate whose read fails).
+    #[test]
+    fn a_process_of_another_user_is_never_named() {
+        let listener = listener();
+        let (_client, _server, local, remote) = own_connection(&listener);
+        if std::process::id() == 1 || facts(1).is_some() {
+            return;
+        }
+        let launchd = ProcessIdentity {
+            pid: 1,
+            started_at_us: 0,
+        };
+        assert_eq!(owner(&[launchd], local, remote).unwrap(), None);
+        assert_eq!(owner(&[launchd, me()], local, remote).unwrap(), Some(me()));
+    }
+
+    /// The time of one lookup, with few and with many candidates. It prints
+    /// the median and the worst of 200 lookups (run with `--nocapture`).
+    #[test]
+    fn the_time_of_one_lookup() {
+        let listener = listener();
+        let (client, _server, local, remote) = own_connection(&listener);
+        let child = LoopbackChild::hold(client).unwrap();
+        let sleepers = Sleepers::start(64);
+        let few = vec![me(), child.identity()];
+        let mut many = sleepers.identities();
+        many.push(child.identity());
+        for (name, candidates) in [("few", few), ("many", many)] {
+            let mut times = Vec::with_capacity(200);
+            for _ in 0..200 {
+                let start = Instant::now();
+                let found = owner(&candidates, local, remote).unwrap();
+                times.push(start.elapsed());
+                assert_eq!(found, Some(child.identity()));
+            }
+            times.sort();
+            let median = times[times.len() / 2];
+            let worst = times[times.len() - 1];
+            println!(
+                "lookup with {} candidates ({name}): median {median:?}, worst {worst:?}",
+                candidates.len()
+            );
+            // `LOOKUP_LIMIT` of the bus (design section 7.4) is 1 s.
+            assert!(worst < Duration::from_secs(1), "{worst:?}");
+        }
     }
 }

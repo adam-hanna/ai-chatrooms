@@ -314,8 +314,8 @@ impl HubWriter {
         sqlx::query(
             "INSERT INTO rooms (id, name, brief, repo_path, state, settings_json, next_seq, \
                created_at, base_branch, pause_reason, quiet, read_seq, turns_used, roster_rev, \
-               brief_rev, close_proposal_seq, moderator_turns) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+               brief_rev, close_proposal_seq, moderator_turns, full_auto) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(room.id.as_str())
         .bind(&room.name)
@@ -334,6 +334,7 @@ impl HubWriter {
         .bind(i64::from(room.brief_rev))
         .bind(room.close_proposal)
         .bind(i64::from(room.moderator_turns))
+        .bind(room.full_auto)
         .execute(&mut *tx)
         .await
         .map_err(|error| {
@@ -665,6 +666,38 @@ impl HubWriter {
         .await?
         .ok_or_else(|| StoreError::NotFound(format!("room {room}")))?;
         rows::room_from_row(&row)
+    }
+
+    /// Issue #500 (`docs/design-m3.md`, section 19.3): writes the room
+    /// switch "Full auto for every agent". The hub compares the stored value
+    /// before it calls this. Returns the room.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the room does not exist.
+    pub async fn set_room_full_auto(
+        &mut self,
+        room: &RoomId,
+        on: bool,
+        event: &RoomEventKind,
+        at: UnixMillis,
+    ) -> StoreResult<(Room, RoomEvent)> {
+        // One transaction: the switch never changes with no row in the
+        // timeline and the export (review of PR #516).
+        let mut tx = rows::begin_write(&self.writer).await?;
+        let row = sqlx::query(concat!(
+            "UPDATE rooms SET full_auto = ? WHERE id = ? RETURNING ",
+            room_columns!()
+        ))
+        .bind(on)
+        .bind(room.as_str())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| StoreError::NotFound(format!("room {room}")))?;
+        let updated = rows::room_from_row(&row)?;
+        let written = insert_room_event(&mut tx, room, event, at).await?;
+        tx.commit().await?;
+        Ok((updated, written))
     }
 
     /// Writes the quiet flag of a room.
@@ -2796,6 +2829,7 @@ pub(super) mod testing {
 
     pub(in crate::store) fn room(name: &str) -> Room {
         Room {
+            full_auto: false,
             id: RoomId::new_v7(),
             name: name.to_owned(),
             brief: format!("the brief of {name}"),
@@ -3000,6 +3034,7 @@ mod tests {
         moderator.is_moderator = true;
         moderator.effort = Some(Effort::Max);
         moderator.status = MemberStatus {
+            process_preset: None,
             state: MemberState::Error,
             error: Some(MemberError {
                 kind: MemberErrorKind::ProviderNotFound,
@@ -3612,6 +3647,7 @@ mod tests {
         send(&mut writer, &room, &h, &[&waiting]).await;
 
         let busy = MemberStatus {
+            process_preset: None,
             state: MemberState::Error,
             error: Some(MemberError {
                 kind: MemberErrorKind::ProcessExited,
@@ -3704,6 +3740,7 @@ mod tests {
         let (_dir, store, mut writer, _room, a) = one_agent_with(0).await;
         let statuses = [
             MemberStatus {
+                process_preset: None,
                 state: MemberState::Error,
                 error: Some(MemberError {
                     kind: MemberErrorKind::LoginNeeded,
@@ -3715,6 +3752,7 @@ mod tests {
                 queued: None,
             },
             MemberStatus {
+                process_preset: None,
                 state: MemberState::Idle,
                 error: None,
                 route: Some(Route::ApiKey),
@@ -6747,6 +6785,8 @@ mod m4_tests {
                     input_json: "{}".into(),
                     match_key: "Bash:ls".into(),
                     note: None,
+                    shell_line: None,
+                    unsandboxed: false,
                 })
                 .await
                 .unwrap();
@@ -6906,6 +6946,8 @@ mod m4_tests {
                 input_json: serde_json::json!({ "command": marker }).to_string(),
                 match_key: "Bash:cat".into(),
                 note: None,
+                shell_line: None,
+                unsandboxed: false,
             })
             .await
             .unwrap();
@@ -7389,5 +7431,68 @@ mod m5_migration_tests {
             }
             store.close().await;
         }
+    }
+
+    /// #499: a rule row of `v0.1.0` (no `rule_starts`) stays an exact rule
+    /// after the migration of the prefix rules. The test lives here because
+    /// it writes the hub tables of an earlier version.
+    #[tokio::test]
+    async fn a_rule_of_the_earlier_shape_stays_exact_after_the_migration() {
+        use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+
+        use crate::model::{ApprovalRule, MemberId};
+        use crate::store::{DATABASE_FILE, MIGRATOR, Store};
+
+        let version = MIGRATOR
+            .iter()
+            .find(|migration| migration.description == "always allow prefix")
+            .map(|migration| migration.version)
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DATABASE_FILE);
+        {
+            let options = SqliteConnectOptions::new()
+                .filename(&path)
+                .journal_mode(SqliteJournalMode::Wal)
+                .foreign_keys(true)
+                .create_if_missing(true);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(options)
+                .await
+                .unwrap();
+            let before = sqlx::migrate::Migrator::with_migrations(
+                MIGRATOR
+                    .iter()
+                    .filter(|migration| migration.version < version)
+                    .cloned()
+                    .collect(),
+            );
+            before.run(&pool).await.unwrap();
+            for statement in [
+                "INSERT INTO rooms (id, name, state, settings_json, next_seq, created_at) \
+                 VALUES ('r', 'room', 'running', '{}', 1, 1)",
+                "INSERT INTO members (id, room_id, name, kind, role, provider, permission_preset, \
+                 state, status_json, joined_seq) VALUES ('a', 'r', 'impl', 'agent', 'r', 'p', \
+                 'ask', 'idle', '{}', 0)",
+                "INSERT INTO approvals (id, member_id, room_id, turn_id, permission_id, tool, \
+                 input_json, match_key, note, state, remember, created_at, answered_at) VALUES \
+                 ('rule', 'a', 'r', 't', 'p', 'Bash', '{\"command\":\"git commit -m x\"}', \
+                 'the key', NULL, 'allowed', 1, 1, 2)",
+            ] {
+                sqlx::query(statement).execute(&pool).await.unwrap();
+            }
+            pool.close().await;
+        }
+        let store = Store::open(&path).await.unwrap();
+        let rules = store.approval_rules(&MemberId::from("a")).await.unwrap();
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].rule_starts, None);
+        assert_eq!(rules[0].shell_line, None);
+        assert!(!rules[0].unsandboxed);
+        let rule = ApprovalRule::from_approval(&rules[0]);
+        assert_eq!(rule.starts, None);
+        assert_eq!(rule.match_key, "the key");
+        store.close().await;
     }
 }

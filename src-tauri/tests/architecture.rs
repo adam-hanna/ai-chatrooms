@@ -48,7 +48,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 /// The directories that must not name a provider. M4 adds `catalog`,
-/// `notify` and `export` (`docs/design-m4.md`, sections 2 and 5.1).
+/// `notify` and `export` (`docs/design-m4.md`, sections 2 and 5.1). Issue
+/// #665 adds `template_file` (`docs/design-template-files.md`).
 const PROVIDER_FREE: &[&str] = &[
     "hub",
     "supervisor",
@@ -59,12 +60,15 @@ const PROVIDER_FREE: &[&str] = &[
     "catalog",
     "notify",
     "export",
+    "template_file",
 ];
 
 /// M4: a provider-free directory that a later issue makes. The check reads
 /// it when it exists. When its issue merges, the directory moves to
-/// [`PROVIDER_FREE`]. Issue 4.1 moved `export`; no directory waits now.
-const PROVIDER_FREE_WHEN_PRESENT: &[&str] = &[];
+/// [`PROVIDER_FREE`]. Issue 4.1 moved `export`. The phone design adds
+/// `remote` and `background` (issue 0.2 of `docs/design-phone-issues.md`
+/// makes them).
+const PROVIDER_FREE_WHEN_PRESENT: &[&str] = &["remote", "background"];
 
 /// The only file that writes the hub tables.
 const HUB_WRITER_FILE: &str = "store/hub.rs";
@@ -217,6 +221,80 @@ static CFG_TEST_ATTRIBUTE: LazyLock<Regex> =
 /// A use of a test seam of `cli_env`: each use of the names.
 static TEST_SEAM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\b(?:for_fake_providers|check_cli)\b").unwrap());
+
+/// #431, issue #563 (`docs/design-agent-identity.md`, section 7.2): a bind
+/// of a bus token to a process, a seal and a new process record. Only the
+/// drivers of the CLIs and the fake driver do these, in code of the app.
+static PEER_BIND: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\.peer\(\)\s*\.bind\(|\bBusPeer::bind\(|\.seal\(\)|\bPeerProcess::new\(").unwrap()
+});
+
+/// #431, issue #563: the learn step and the mark of a refused bind slot.
+/// Only the bus does these, in code of the app.
+static PEER_LEARN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\.learn\(|\.mark_refused\(").unwrap());
+
+/// The files that may bind, seal and make a process record. `drivers/mod.rs`
+/// defines them.
+const PEER_BINDERS: &[&str] = &[
+    "drivers/claude/",
+    "drivers/codex/",
+    "drivers/fake.rs",
+    "drivers/mod.rs",
+];
+
+/// The files that may learn and mark. `drivers/mod.rs` defines them.
+const PEER_LEARNERS: &[&str] = &["bus_mcp/server.rs", "drivers/mod.rs"];
+
+/// Rule 5 (#431): each bind, seal, record, learn or mark outside the files
+/// that may do it, and each record that takes another identity than the one
+/// that `process/` recorded at the spawn (`ChildControl::identity`). Test
+/// code is free. `file` is the path relative to `src/`.
+fn peer_bind_uses(file: &str, source: &str) -> Vec<String> {
+    let code = lex(source).code;
+    if is_test_file(file, &code) {
+        return Vec::new();
+    }
+    let tests = test_regions(&code);
+    let in_code = |at: usize| !tests.iter().any(|region| region.contains(&at));
+    let allowed = |list: &[&str]| list.iter().any(|prefix| file.starts_with(prefix));
+    let mut found = Vec::new();
+    for hit in PEER_BIND
+        .find_iter(&code)
+        .filter(|hit| in_code(hit.start()))
+    {
+        let line = line_at(&code, hit.start());
+        if !allowed(PEER_BINDERS) {
+            found.push(format!("line {line}: {}", hit.as_str()));
+            continue;
+        }
+        // The record of a process takes only the identity of its spawn.
+        if hit.as_str().starts_with("PeerProcess::new") && file != "drivers/mod.rs" {
+            let open = hit.end() - 1;
+            let close = close_of(&code, open).unwrap_or(code.len());
+            let argument: String = code[open + 1..close.saturating_sub(1).max(open + 1)]
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            if !argument.ends_with("control.identity()") {
+                found.push(format!("line {line}: PeerProcess::new({argument})"));
+            }
+        }
+    }
+    if !allowed(PEER_LEARNERS) {
+        for hit in PEER_LEARN
+            .find_iter(&code)
+            .filter(|hit| in_code(hit.start()))
+        {
+            found.push(format!(
+                "line {}: {}",
+                line_at(&code, hit.start()),
+                hit.as_str()
+            ));
+        }
+    }
+    found
+}
 
 /// The line number (from 1) of a byte offset of `text`.
 fn line_at(text: &str, offset: usize) -> usize {
@@ -1014,6 +1092,84 @@ fn the_test_seams_of_cli_env_occur_only_in_test_code() {
 }
 
 #[test]
+fn only_the_drivers_bind_and_only_the_bus_learns() {
+    let files = rust_files(&src_dir());
+    let test_modules = test_module_files(&files).unwrap_or_else(|error| panic!("{error}"));
+    let mut errors = Vec::new();
+    for (file, source) in &files {
+        if test_modules.contains(file) {
+            continue;
+        }
+        for hit in peer_bind_uses(file, source) {
+            errors.push(format!("{file}: {hit}"));
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "a bind, a seal or a learn of the peer check in the wrong place \
+         (docs/design-agent-identity.md, section 7.2):\n{}",
+        errors.join("\n")
+    );
+}
+
+#[test]
+fn the_peer_bind_check_finds_each_form() {
+    let bind = "fn f(url: &BusUrl, p: Arc<PeerProcess>) { url.peer().bind(p); }";
+    let seal = "fn f(p: &PeerProcess) { p.seal(); }";
+    let new = "fn f(c: &ChildControl) { PeerProcess::new(c.identity()); }";
+    let learn = "fn f(p: &PeerProcess) { p.learn(o, &all); }";
+    let mark = "fn f(s: &BusPeer) { s.mark_refused(); }";
+    for code in [bind, seal, new, learn, mark] {
+        assert!(!peer_bind_uses("hub/mod.rs", code).is_empty(), "{code}");
+    }
+    // The drivers bind, seal and make records of the spawn identity.
+    for file in [
+        "drivers/claude/driver.rs",
+        "drivers/codex/server.rs",
+        "drivers/fake.rs",
+    ] {
+        for code in [bind, seal] {
+            assert!(peer_bind_uses(file, code).is_empty(), "{file}: {code}");
+        }
+        let spawn = "fn f(child: Child) { PeerProcess::new(child.control.identity()); }";
+        assert!(peer_bind_uses(file, spawn).is_empty(), "{file}");
+        let other = "fn f(id: ProcessIdentity) { PeerProcess::new(id); }";
+        assert_eq!(peer_bind_uses(file, other).len(), 1, "{file}");
+        // A driver does not learn or mark.
+        for code in [learn, mark] {
+            assert_eq!(peer_bind_uses(file, code).len(), 1, "{file}: {code}");
+        }
+    }
+    // The bus learns and marks, and does not bind.
+    for code in [learn, mark] {
+        assert!(
+            peer_bind_uses("bus_mcp/server.rs", code).is_empty(),
+            "{code}"
+        );
+    }
+    assert_eq!(peer_bind_uses("bus_mcp/server.rs", bind).len(), 1);
+    // Test code is free; a comment or a string is no use.
+    assert!(
+        peer_bind_uses(
+            "hub/mod.rs",
+            &format!("#[cfg(test)]\nmod tests {{ {bind} }}")
+        )
+        .is_empty()
+    );
+    assert!(peer_bind_uses("hub/mod.rs", "// url.peer().bind(p); p.seal();").is_empty());
+    assert!(peer_bind_uses("hub/mod.rs", "const T: &str = \"p.learn(o)\";").is_empty());
+    // `any(test, feature = ..)` holds in a build of the app: not test code.
+    assert_eq!(
+        peer_bind_uses(
+            "hub/mod.rs",
+            &format!("#[cfg(any(test, feature = \"test-support\"))]\n{seal}")
+        )
+        .len(),
+        1
+    );
+}
+
+#[test]
 fn only_process_platform_rs_reads_the_environment_for_a_program() {
     let files = rust_files(&src_dir());
     let mut errors = Vec::new();
@@ -1058,6 +1214,517 @@ fn the_crate_lint_denies_unsafe_code() {
         manifest.contains("unsafe_code = \"deny\""),
         "Cargo.toml sets the lint unsafe_code to deny"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The phone design (`docs/design-phone.md`, section 4.2)
+//
+// 6. `hub/`, `supervisor/`, `drivers/`, `bus_mcp/`, `store/`, `worktree/`,
+//    `catalog/`, `export/` and `template_file/` (#665) do not use
+//    `crate::remote`, `crate::background` or the shared crate
+//    `aichatrooms_remote`. So no bus tool and no agent path reaches remote
+//    access (section 9.6).
+// 7. `src/remote/` does not use `crate::store`, `crate::hub` or
+//    `crate::supervisor`, and does not call the accessors `store()`, `hub()`
+//    and `supervisors()` of `Core`: it calls the bodies of the commands
+//    (`commands::<name>_with(&core, ...)`), as the window does.
+// 8. The shared crate `remote/` names no provider, has no Tauri type and no
+//    type of `ai_chatrooms`, and forbids `unsafe`.
+
+/// Rule 6: the modules of the core that do not use remote access.
+const NO_REMOTE_ACCESS: &[&str] = &[
+    "hub",
+    "supervisor",
+    "drivers",
+    "bus_mcp",
+    "store",
+    "worktree",
+    "catalog",
+    "export",
+    "template_file",
+];
+
+/// Each path into a module of `names`, in the code (not in a comment or a
+/// string), as `line N: text`. It finds each form that reaches the module:
+/// - a path segment: `crate::remote`, `super::remote`, `super::super::remote`,
+///   `self::remote`, `remote::X` after a renamed import (`use crate as c;`
+///   then `c::remote::X`);
+/// - a name in a `use` item, also in nested groups and with `as`:
+///   `use crate::{model::{A, B}, remote::X};`, `use super::{remote as r};`;
+/// - a name in an `extern crate` item: `extern crate aichatrooms_remote as r;`;
+/// - a glob import of the root of the crate (`use crate::*;`,
+///   `use crate::{*, model};`): it brings each module of the root into scope
+///   under its bare name, so these modules never use it.
+///
+/// A module of the same name elsewhere also counts: the rule is "no such
+/// segment at all" in these modules, which is simple to check and to keep.
+fn module_uses(source: &str, names: &[&str]) -> Vec<String> {
+    let names = names.join("|");
+    let segment = Regex::new(&format!(r"\b(?:{names})\s*::|::\s*(?:{names})\b")).unwrap();
+    let use_item = Regex::new(r"\b(?:use|extern\s+crate)\b[^;]*;").unwrap();
+    let word = Regex::new(&format!(r"\b(?:{names})\b")).unwrap();
+    let code = lex(source).code;
+    let mut hits: Vec<(usize, String)> = segment
+        .find_iter(&code)
+        .map(|hit| (hit.start(), hit.as_str().to_owned()))
+        .collect();
+    hits.extend(root_globs(&code));
+    for item in use_item.find_iter(&code) {
+        for hit in word.find_iter(item.as_str()) {
+            hits.push((item.start() + hit.start(), item.as_str().to_owned()));
+        }
+    }
+    hits.sort();
+    hits.dedup_by_key(|(start, _)| *start);
+    hits.into_iter()
+        .map(|(start, text)| {
+            let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            format!("line {}: {text}", line_at(&code, start))
+        })
+        .collect()
+}
+
+/// Rule 7: the modules that `src/remote/` does not reach.
+const STORE_HUB_SUPERVISOR: &[&str] = &["store", "hub", "supervisor", "supervisors"];
+
+/// Rule 7: the accessors of `Core` that `src/remote/` may call. Each other
+/// accessor (`store`, `hub`, `supervisors`, `processes`, `bus`, `providers`,
+/// `git`, `notices`, `remote_access`, and each new one) is refused. `events`
+/// gives the event sink (design section 6.2), and `data_dir` only a path
+/// (`remote.json`, section 9.2). `fanout` gives the fan-out point of the
+/// events: the bridge of issue 2.1 in `src/remote/` adds the lanes of each
+/// phone to it as a target (section 6.2), and it reads nothing of the store,
+/// the hub or the supervisor (phone issue 0.2, review of PR #559, P2-4).
+/// `notices` stays refused: `state.rs` calls
+/// `core.notices().set_phone_notices(..)` with the hook of the bridge
+/// (section 17).
+const REMOTE_MAY_CALL: &[&str] = &["events", "data_dir", "fanout"];
+
+/// Rule 7: the accessors of `Core` in `src/state.rs`: each `pub fn` of
+/// `impl Core` that takes only `&self` and gives a reference
+/// (`-> &T` or `-> Option<&T>`).
+fn core_accessors() -> Vec<String> {
+    let source = fs::read_to_string(src_dir().join("state.rs")).unwrap();
+    let code = lex(&source).code;
+    let start = code
+        .find("\nimpl Core {")
+        .expect("state.rs has `impl Core {`");
+    let end = code[start + 1..]
+        .find("\n}")
+        .map_or(code.len(), |end| start + 1 + end);
+    let accessor =
+        Regex::new(r"\bpub\s+fn\s+(\w+)\s*\(\s*&\s*self\s*\)\s*->\s*(?:Option\s*<\s*)?&").unwrap();
+    accessor
+        .captures_iter(&code[start..end])
+        .map(|captures| captures[1].to_owned())
+        .collect()
+}
+
+/// Rule 7: each call of a refused accessor of `Core`, and each field of such
+/// a name: `core.store()`, `core.hub.send(x)`, `self.core.r#bus()`, and the
+/// path form `Core::processes(core)`. A field or a method of another type
+/// with such a name also counts: no such name in `src/remote/`. A macro that
+/// builds the call from its parts (`$c.$m()`) is not found.
+fn core_accessor_uses(source: &str, refused: &[String]) -> Vec<String> {
+    if refused.is_empty() {
+        return Vec::new();
+    }
+    let names = refused.join("|");
+    let accessor = Regex::new(&format!(r"(?:\.|\bCore\s*::)\s*(?:r#)?(?:{names})\b")).unwrap();
+    let code = lex(source).code;
+    accessor
+        .find_iter(&code)
+        .map(|hit| format!("line {}: {}", line_at(&code, hit.start()), hit.as_str()))
+        .collect()
+}
+
+/// Rule 7: the refused accessors of `Core`.
+fn refused_accessors() -> Vec<String> {
+    core_accessors()
+        .into_iter()
+        .filter(|name| !REMOTE_MAY_CALL.contains(&name.as_str()))
+        .collect()
+}
+
+/// Each glob import of the root of the crate: `use crate::*;`, or a `*` at
+/// the top level of the group of `use crate::{...};`. A glob in a deeper
+/// group (`use crate::{model::*, x};`) is a glob of that module. `super` is
+/// not resolved: what it names depends on the file and on each inline
+/// `mod`, so `use super::super::*;` is not found.
+fn root_globs(code: &str) -> Vec<(usize, String)> {
+    static ROOT_USE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\buse\s+(?:::\s*)?crate\s*::\s*([^;]*);").unwrap());
+    let mut out = Vec::new();
+    for captures in ROOT_USE.captures_iter(code) {
+        let (Some(item), Some(rest)) = (captures.get(0), captures.get(1)) else {
+            continue;
+        };
+        let rest = rest.as_str().trim();
+        let glob = if rest == "*" {
+            true
+        } else if let Some(group) = rest.strip_prefix('{').and_then(|g| g.strip_suffix('}')) {
+            // The items at depth 0 of the group.
+            let mut depth = 0usize;
+            let mut items = vec![String::new()];
+            for c in group.chars() {
+                match c {
+                    '{' => depth += 1,
+                    '}' => depth = depth.saturating_sub(1),
+                    ',' if depth == 0 => {
+                        items.push(String::new());
+                        continue;
+                    }
+                    _ => {}
+                }
+                if let Some(last) = items.last_mut() {
+                    last.push(c);
+                }
+            }
+            items.iter().any(|item| item.trim() == "*")
+        } else {
+            false
+        };
+        if glob {
+            out.push((item.start(), item.as_str().to_owned()));
+        }
+    }
+    out
+}
+
+/// Rule 6: each use of remote access in one file.
+fn remote_access_uses(source: &str) -> Vec<String> {
+    module_uses(source, &["remote", "background", "aichatrooms_remote"])
+}
+
+/// Rule 8: each name of Tauri or of the core in the code of the shared crate.
+fn core_or_tauri_names(source: &str) -> Vec<String> {
+    static NAMES: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\b(?:tauri\w*|ai_chatrooms)\b").unwrap());
+    let code = lex(source).code;
+    NAMES
+        .find_iter(&code)
+        .map(|hit| format!("line {}: {}", line_at(&code, hit.start()), hit.as_str()))
+        .collect()
+}
+
+/// The tables of a manifest, read with the `toml` crate: each form of a key
+/// (a dotted key, a quoted or a literal string) reads the same.
+fn manifest_table(manifest: &str) -> toml::Table {
+    manifest
+        .parse::<toml::Table>()
+        .unwrap_or_else(|error| panic!("the manifest does not read: {error}"))
+}
+
+/// Rule 8: the package name of each dependency of a manifest, in each table:
+/// `dependencies`, `dev-dependencies`, `build-dependencies` and the same
+/// tables under `target.<cfg>`. A renamed package (`x = { package = "tauri" }`)
+/// gives the key and the package. Returns `(table, package)`.
+fn manifest_packages(manifest: &str) -> Vec<(String, String)> {
+    const TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+    let root = manifest_table(manifest);
+    let mut tables: Vec<(String, &toml::Table)> = Vec::new();
+    for name in TABLES {
+        if let Some(table) = root.get(name).and_then(toml::Value::as_table) {
+            tables.push((name.to_owned(), table));
+        }
+    }
+    if let Some(targets) = root.get("target").and_then(toml::Value::as_table) {
+        for (target, value) in targets {
+            for name in TABLES {
+                if let Some(table) = value.get(name).and_then(toml::Value::as_table) {
+                    tables.push((format!("target.{target}.{name}"), table));
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (name, table) in tables {
+        for (key, value) in table {
+            out.push((name.clone(), key.clone()));
+            if let Some(package) = value.get("package").and_then(toml::Value::as_str) {
+                out.push((name.clone(), package.to_owned()));
+            }
+        }
+    }
+    out
+}
+
+/// Rule 8: `true` when the manifest forbids `unsafe` in its table
+/// `lints.rust`, as `unsafe_code = "forbid"` or with `level = "forbid"`.
+fn manifest_forbids_unsafe(manifest: &str) -> bool {
+    let root = manifest_table(manifest);
+    let level = root
+        .get("lints")
+        .and_then(|lints| lints.get("rust"))
+        .and_then(|rust| rust.get("unsafe_code"));
+    let level = match level {
+        Some(toml::Value::Table(table)) => table.get("level"),
+        other => other,
+    };
+    level.and_then(toml::Value::as_str) == Some("forbid")
+}
+
+/// The folder of the shared crate.
+fn shared_crate_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("remote")
+}
+
+#[test]
+fn the_core_modules_do_not_use_remote_access() {
+    let mut errors = Vec::new();
+    for dir in NO_REMOTE_ACCESS {
+        let files = rust_files(&src_dir().join(dir));
+        assert!(!files.is_empty(), "src/{dir} has Rust files");
+        for (file, source) in files {
+            for hit in remote_access_uses(&source) {
+                errors.push(format!("{file}: {hit}"));
+            }
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "a core module uses remote access (docs/design-phone.md, section 4.2):\n{}",
+        errors.join("\n")
+    );
+}
+
+#[test]
+fn remote_access_does_not_write_the_store_or_call_the_hub() {
+    let dir = src_dir().join("remote");
+    if !dir.is_dir() {
+        // Issue 0.2 of the phone design makes the module.
+        return;
+    }
+    let refused = refused_accessors();
+    let mut errors = Vec::new();
+    for (file, source) in rust_files(&dir) {
+        for hit in module_uses(&source, STORE_HUB_SUPERVISOR)
+            .into_iter()
+            .chain(core_accessor_uses(&source, &refused))
+        {
+            errors.push(format!("{file}: {hit}"));
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "src/remote/ calls the store, the hub, the supervisor or an accessor of Core that is \
+         not in REMOTE_MAY_CALL; call commands::<name>_with (docs/design-phone.md, section \
+         4.2). No module, field or method of src/remote/ has one of these names either:\n{}",
+        errors.join("\n")
+    );
+}
+
+#[test]
+fn the_shared_crate_names_no_provider_and_no_core_type() {
+    let dir = shared_crate_dir();
+    let files = rust_files_under(&dir.join("src"), &dir);
+    assert!(!files.is_empty(), "remote/src has Rust files");
+    let manifest = fs::read_to_string(dir.join("Cargo.toml")).unwrap();
+    let mut errors = Vec::new();
+    for (file, source) in files
+        .iter()
+        .chain([&("Cargo.toml".to_owned(), manifest.clone())])
+    {
+        for line in provider_names(source) {
+            errors.push(format!("{file}: a provider name: {}", line.trim()));
+        }
+    }
+    for (file, source) in &files {
+        for hit in core_or_tauri_names(source) {
+            errors.push(format!("{file}: {hit}"));
+        }
+    }
+    for (table, package) in manifest_packages(&manifest) {
+        let package = package.replace('_', "-");
+        if package.starts_with("tauri") || package == "ai-chatrooms" {
+            errors.push(format!("Cargo.toml: [{table}] has {package}"));
+        }
+    }
+    if !manifest_forbids_unsafe(&manifest) {
+        errors.push("Cargo.toml: set unsafe_code = \"forbid\" in [lints.rust]".to_owned());
+    }
+    assert!(
+        errors.is_empty(),
+        "the shared crate remote/ must stay free of providers, Tauri and the core \
+         (docs/design-phone.md, section 4.1):\n{}",
+        errors.join("\n")
+    );
+}
+
+#[test]
+fn the_remote_checks_find_each_form() {
+    // Rule 6: each form of a path into remote access is found.
+    for found in [
+        "use crate::remote::RemoteService;",
+        "use crate::{model, background::Tray};",
+        "use crate::{model::{A, B}, remote::X};",
+        "use crate::{commands::{a}, remote};",
+        "use super::remote::RemoteService;",
+        "use super::super::background::Tray;",
+        "use super::{remote as r};",
+        "use crate::remote as r;",
+        "use crate as c;\nfn f() { c::remote::start(); }",
+        "fn f() { crate :: remote::start(); }",
+        "fn f() { super::super::background::start(); }",
+        "fn f() { aichatrooms_remote::wire::PROTOCOL; }",
+        "use aichatrooms_remote as shared;",
+        "use ::aichatrooms_remote::wire;",
+        "extern crate aichatrooms_remote as ar;\nfn f() { ar::wire::PROTOCOL; }",
+        "use crate::*;\nfn f() { let _ = RemoteService::new(); }",
+        "use crate::{model, *};",
+    ] {
+        assert!(!remote_access_uses(found).is_empty(), "not found: {found}");
+    }
+    // And no other text.
+    for quiet in [
+        "// crate::remote and aichatrooms_remote in a comment",
+        "const TEXT: &str = \"crate::remote\";",
+        "use crate::remotes;",
+        "use crate::{model};",
+        "fn remote_id() {}",
+        "let background_color = 1;",
+        "use super::*;",
+        "use crate::model::*;",
+        "use crate::{model::*, commands};",
+        "use crate::{model::{A, *}};",
+        "extern crate std;",
+    ] {
+        assert!(remote_access_uses(quiet).is_empty(), "found: {quiet}");
+    }
+    // Rule 7, in both directions.
+    // The accessors come from `impl Core` in `src/state.rs`.
+    let refused = refused_accessors();
+    for name in [
+        "store",
+        "hub",
+        "supervisors",
+        "processes",
+        "bus",
+        "providers",
+        "git",
+        "notices",
+    ] {
+        assert!(refused.iter().any(|refused| refused == name), "{name}");
+    }
+    assert!(
+        !refused
+            .iter()
+            .any(|name| name == "events" || name == "data_dir")
+    );
+    let rule_7 = |source: &str| -> Vec<String> {
+        let mut hits = module_uses(source, STORE_HUB_SUPERVISOR);
+        hits.extend(core_accessor_uses(source, &refused));
+        hits
+    };
+    for found in [
+        "use crate::{store::Store, model};",
+        "use crate::{model::{A}, hub::Hub};",
+        "use super::super::store::Store;",
+        "use super::{supervisor as s};",
+        "fn f() { crate::hub::Hub::new(); }",
+        // The accessors of `Core`, as a method, a field and a path.
+        "fn f(core: &Core) { core.store().write(x); }",
+        "fn f(core: &Core) { core.hub().send(x); }",
+        "fn f(core: &Core) { core.supervisors().stop(x); }",
+        "fn f(core: &Core) { core.hub.send(x); }",
+        "fn f(core: &Core) { core . store . write(x); }",
+        "fn f(&self) { self.core.supervisors.stop(x); }",
+        "fn f(core: &Core) { let s = Core::store(core); }",
+        "fn f(core: &Core) { let s = Core::supervisors(core); }",
+        "fn f(core: &Core) { core.processes(); }",
+        "fn f(core: &Core) { core.bus(); }",
+        "fn f(core: &Core) { core.providers(); }",
+        "fn f(core: &Core) { core.git(); }",
+        "fn f(core: &Core) { core.r#store(); }",
+        "fn f(core: &Core) { Core::r#processes(core); }",
+    ] {
+        assert!(!rule_7(found).is_empty(), "not found: {found}");
+    }
+    for quiet in [
+        "use crate::commands::post_message_with;",
+        "fn f(core: &Core) { commands::post_message_with(core, args); }",
+        "fn f(core: &Core) { core.events().emit(x); }",
+        "fn f(core: &Core) { core.data_dir(); }",
+        "fn f(x: &Thing) { x.gitignore(); x.business(); }",
+        "use aichatrooms_remote::identity::KeyStore;",
+        "// crate::store and core.hub()",
+        "fn f(x: &Ledger) { x.stored(); x.hub_id; }",
+        "const TEXT: &str = \"core.store()\";",
+    ] {
+        assert!(rule_7(quiet).is_empty(), "found: {quiet}");
+    }
+    // Rule 8: the names of the core and of Tauri in code.
+    assert_eq!(
+        core_or_tauri_names("use tauri::AppHandle;\nfn f(_: ai_chatrooms::Core) {}").len(),
+        2
+    );
+    assert_eq!(core_or_tauri_names("use tauri_plugin_store::X;").len(), 1);
+    assert!(core_or_tauri_names("/// Not tauri.\nconst A: &str = \"ai_chatrooms\";").is_empty());
+    // Rule 8: each manifest form of a dependency.
+    let packages = |manifest: &str| -> Vec<String> {
+        manifest_packages(manifest)
+            .into_iter()
+            .map(|(_, package)| package)
+            .collect()
+    };
+    assert_eq!(packages("[dependencies]\ntauri = \"2\"\n"), ["tauri"]);
+    assert_eq!(
+        packages("[dependencies.tauri]\nversion = \"2\"\n"),
+        ["tauri"]
+    );
+    assert_eq!(
+        packages("[dependencies]\nx = { package = \"tauri\", version = \"2\" }\n"),
+        ["x", "tauri"]
+    );
+    assert_eq!(
+        packages("[dependencies.x]\npackage = \"ai-chatrooms\"\npath = \"..\"\n"),
+        ["x", "ai-chatrooms"]
+    );
+    assert_eq!(
+        packages("[build-dependencies]\ntauri-build = \"2\"\n"),
+        ["tauri-build"]
+    );
+    assert_eq!(
+        packages("[target.'cfg(unix)'.dependencies]\n\"tauri\" = \"2\"\n"),
+        ["tauri"]
+    );
+    assert_eq!(
+        packages("[package]\nname = \"tauri\"\n# tauri = \"2\"\n"),
+        Vec::<String>::new()
+    );
+    // Dotted keys and literal strings.
+    assert_eq!(
+        packages("[dependencies]\ntauri.version = \"2\"\n"),
+        ["tauri"]
+    );
+    assert_eq!(packages("[dependencies]\n'tauri' = \"2\"\n"), ["tauri"]);
+    assert_eq!(
+        packages("[dependencies]\nx = { package = 'tauri' }\n"),
+        ["x", "tauri"]
+    );
+    assert_eq!(packages("dependencies.tauri = \"2\"\n"), ["tauri"]);
+    assert_eq!(
+        packages("[dependencies]\nx = { package = \"a#b\" }\n"),
+        ["x", "a#b"]
+    );
+    assert!(manifest_forbids_unsafe(
+        "[lints.rust]\nunsafe_code = \"forbid\"\n"
+    ));
+    assert!(!manifest_forbids_unsafe(
+        "[lints.rust]\n# unsafe_code = \"forbid\"\n"
+    ));
+    assert!(!manifest_forbids_unsafe(
+        "[package]\nunsafe_code = \"forbid\"\n"
+    ));
+    assert!(!manifest_forbids_unsafe(
+        "[lints.rust]\nunsafe_code = \"deny\"\n"
+    ));
+    assert!(manifest_forbids_unsafe(
+        "lints.rust.unsafe_code = 'forbid'\n"
+    ));
+    assert!(manifest_forbids_unsafe(
+        "[lints.rust]\nunsafe_code = { level = \"forbid\", priority = 1 }\n"
+    ));
 }
 
 // The checkers themselves: each rule finds each form of a violation, and no
@@ -2316,5 +2983,64 @@ impl HubWriter { pub async fn decide_gate(&mut self) {} }
         gate_switch_hits(quiet).is_empty(),
         "{:?}",
         gate_switch_hits(quiet)
+    );
+}
+
+/// The updater (`docs/design-updater.md`, sections 4 and 12.1): only
+/// `update/source.rs` names the crate of the updater plugin, so only that
+/// file can send an update request. The check reads the whole text of each
+/// file of `src/`, also comments and strings.
+#[test]
+fn only_the_source_names_the_updater_plugin() {
+    let crate_name = ["tauri", "plugin", "updater"].join("_");
+    let source = "update/source.rs";
+    let mut hits = Vec::new();
+    let mut source_names_it = false;
+    for (file, text) in rust_files(&src_dir()) {
+        if !text.contains(&crate_name) {
+            continue;
+        }
+        if file == source {
+            source_names_it = true;
+        } else {
+            hits.push(file);
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "only {source} may name the updater plugin: {hits:?}"
+    );
+    assert!(source_names_it, "{source} gives the plugin");
+}
+
+/// Updater (`docs/design-updater.md`, section 4; review of PR #542, P3):
+/// `reqwest` is a direct dependency of the app only for the redirect rule
+/// of the source. Only `update/source.rs` names it in app code; test code
+/// may name it (the bus tests use it as a client).
+#[test]
+fn only_the_source_names_reqwest_in_app_code() {
+    let word = Regex::new(r"\breqwest\b").unwrap();
+    let source = "update/source.rs";
+    let files = rust_files(&src_dir());
+    let test_modules = test_module_files(&files).unwrap_or_else(|error| panic!("{error}"));
+    let mut hits = Vec::new();
+    for (file, text) in &files {
+        if file == source || test_modules.contains(file) {
+            continue;
+        }
+        let code = lex(text).code;
+        if is_test_file(file, &code) {
+            continue;
+        }
+        let tests = test_regions(&code);
+        for hit in word.find_iter(&code) {
+            if !tests.iter().any(|region| region.contains(&hit.start())) {
+                hits.push(format!("{file}: line {}", line_at(&code, hit.start())));
+            }
+        }
+    }
+    assert!(
+        hits.is_empty(),
+        "only {source} may name reqwest in app code: {hits:?}"
     );
 }

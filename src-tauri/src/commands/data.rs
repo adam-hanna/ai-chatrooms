@@ -2,7 +2,7 @@
 //! Delete room (`docs/design-m4.md`, sections 8 and 9; PRD 11.8, 12).
 //!
 //! No command takes a path from the UI to write or to show: the core opens
-//! the save panel itself (section 6.5), and "Show in Finder" takes only the
+//! the save panel itself (section 6.5), and "Show in file manager" takes only the
 //! name of a known folder. The webview gets no dialog or opener permission.
 //!
 //! Each command waits for the core and calls a plain function `<name>_with`
@@ -27,7 +27,7 @@ use crate::model::{
     DataInfo, ExportFormat, ExportReceipt, MemberId, RoomId, RoomState, UnixMillis,
 };
 use crate::state::{Core, CoreState, SCRATCH_DIR};
-use crate::store::DATABASE_FILE;
+use crate::store::{DATABASE_FILE, copy};
 
 /// The longest time that Delete room waits for the child processes of the
 /// members after `forget_room` (the drop of a driver stops its process in a
@@ -80,14 +80,79 @@ pub async fn get_data_info_with(core: &Core) -> Result<DataInfo, CommandError> {
             }
         }
     }
+    // The updater (`docs/design-updater.md`, section 8.3): the database
+    // copies, newest first.
+    // A failed list keeps the rest of the data info: the path, "Show in
+    // Finder" and Export room stay usable. A copy that cannot be read does
+    // not fail the list: it has no base version (issue #574).
+    let (copies, copies_error) = match copy::list_copies(dir).await {
+        Ok(copies) => (copies, None),
+        Err(error) => {
+            tracing::warn!(command = COMMAND, %error, "cannot list the database copies");
+            (Vec::new(), Some(copy::io_reason(&error)))
+        }
+    };
     Ok(DataInfo {
         database_path: database.to_string_lossy().into_owned(),
         log_dir: dir.join(LOG_DIR).to_string_lossy().into_owned(),
         database_bytes: bytes,
+        copies,
+        copies_error,
     })
 }
 
-/// Shows an item in the file manager ("Show in Finder"). The app uses the
+/// The updater: deletes each database copy (`docs/design-updater.md`,
+/// section 8.3). It takes no name and no path.
+///
+/// # Errors
+///
+/// Returns a [`CommandError`].
+#[tauri::command]
+pub async fn delete_database_copies(core: State<'_, CoreState>) -> Result<(), CommandError> {
+    delete_database_copies_with(&*ready(&core, "delete_database_copies").await?).await
+}
+
+/// The body of [`delete_database_copies`].
+///
+/// # Errors
+///
+/// Returns a [`CommandError`]: `unavailable` for a core with no data
+/// directory, `io` when a copy could not be deleted (the others are
+/// deleted).
+pub async fn delete_database_copies_with(core: &Core) -> Result<(), CommandError> {
+    const COMMAND: &str = "delete_database_copies";
+    tracing::debug!(command = COMMAND, "command");
+    let dir = core
+        .data_dir()
+        .ok_or_else(|| CommandError::unavailable(NO_DATA_DIR))?;
+    delete_copies_of(COMMAND, dir, "a database copy could not be deleted").await
+}
+
+/// Deletes each database copy in `dir`, off the async runtime. An error
+/// gives `io` with the text `failed`; the log gets the reason.
+async fn delete_copies_of(
+    command: &'static str,
+    dir: &Path,
+    failed: &'static str,
+) -> Result<(), CommandError> {
+    let dir = dir.to_path_buf();
+    match tokio::task::spawn_blocking(move || copy::delete_copies(&dir)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => {
+            tracing::warn!(command, %error, "the database copies could not be deleted");
+            Err(CommandError::new(
+                ErrorKind::Io,
+                format!("{failed}: {}", copy::io_reason(&error)),
+            ))
+        }
+        Err(error) => {
+            tracing::warn!(command, %error, "the delete of the database copies stopped");
+            Err(CommandError::new(ErrorKind::Internal, failed))
+        }
+    }
+}
+
+/// Shows an item in the file manager ("Show in file manager"). The app uses the
 /// Rust side of the opener plugin ([`OpenerReveal`]). Tests use a stand-in.
 pub trait Reveal: Send + Sync {
     /// Shows `path` selected in its folder. It can block.
@@ -107,7 +172,7 @@ impl Reveal for OpenerReveal {
     }
 }
 
-/// "Show in Finder" for the database or the log folder. `which` is
+/// "Show in file manager" for the database or the log folder. `which` is
 /// `"database"` or `"logs"`. The core uses the Rust side of the opener
 /// plugin; the webview gets no opener permission (section 9).
 ///
@@ -339,8 +404,9 @@ fn now() -> UnixMillis {
         })
 }
 
-/// Deletes a closed room (section 8.3): `SupervisorHandle::forget_room`,
-/// then `HubCommand::DeleteRoom`, then the scratch folders of its members.
+/// Deletes a closed room (section 8.3): the database copies of the
+/// updater, `SupervisorHandle::forget_room`, then `HubCommand::DeleteRoom`,
+/// then the scratch folders of its members.
 ///
 /// # Errors
 ///
@@ -354,6 +420,13 @@ pub async fn delete_room(core: State<'_, CoreState>, room_id: RoomId) -> Result<
 ///
 /// 1. The room must be `closed`, else `InvalidRoomState` before any step:
 ///    `forget_room` stops actors, so a running room is never forgotten.
+///
+///    The updater (`docs/design-updater.md`, section 8.3): then each
+///    database copy is deleted, before any other step. A copy holds the text
+///    of the room, and the app promises that the text of a deleted room does
+///    not stay. After a crash between this step and the hub, the room stays
+///    and the copies are gone: the promise holds. When a copy cannot be
+///    deleted, the delete stops here, and nothing of the room changed.
 /// 2. `forget_room` with each member of the room, also the removed ones. An
 ///    error stops the delete before the hub: no row goes while an actor of
 ///    the room can still run.
@@ -386,6 +459,14 @@ pub async fn delete_room_with(core: &Core, room_id: RoomId) -> Result<(), Comman
             COMMAND,
             HubError::InvalidRoomState { state: room.state },
         ));
+    }
+    if let Some(dir) = core.data_dir() {
+        delete_copies_of(
+            COMMAND,
+            dir,
+            "the database copies could not be deleted, so the room was not deleted",
+        )
+        .await?;
     }
     let members: Vec<MemberId> = core
         .store()
@@ -485,5 +566,137 @@ async fn remove_scratch(root: PathBuf, members: Vec<MemberId>) {
     .await;
     if let Err(error) = result {
         tracing::warn!(%error, "the removal of the scratch folders stopped");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::cli_env::ProviderOptions;
+    use crate::events::RecordingSink;
+    use crate::model::Room;
+    use crate::state::CoreConfig;
+    use crate::store::Store;
+    use crate::store::copy::BACKUPS_DIR;
+
+    /// The schema of the app and the closed rooms `rooms`, each with no
+    /// member, then a start of the core. The start makes a database copy: the
+    /// database has no key `app.lastStartedVersion` (`docs/design-updater.md`,
+    /// section 8.1).
+    async fn core_with_closed_rooms(data: &Path, rooms: &[&str]) -> Core {
+        let store = Store::open(&data.join(DATABASE_FILE)).await.unwrap();
+        let mut writer = store.take_hub_writer().unwrap();
+        for room in rooms {
+            let row = Room {
+                id: RoomId::from(*room),
+                name: format!("name of {room}"),
+                brief: String::new(),
+                repo_path: Some("/repo".to_owned()),
+                state: RoomState::Closed,
+                next_seq: 1,
+                created_at: 1_000,
+                base_branch: None,
+                settings: Default::default(),
+                pause_reason: None,
+                quiet: false,
+                read_seq: 0,
+                turns_used: 0,
+                roster_rev: 0,
+                brief_rev: 0,
+                close_proposal: None,
+                moderator_turns: 0,
+                full_auto: false,
+            };
+            writer.create_room(&row, &[]).await.unwrap();
+        }
+        drop(writer);
+        store.close().await;
+        let config = CoreConfig::new(
+            "test",
+            "9.8.7",
+            data,
+            Vec::new(),
+            Arc::new(RecordingSink::default()),
+            ProviderOptions::for_fake_providers(BTreeMap::new(), &[]),
+        );
+        Core::start_with(config).await.unwrap()
+    }
+
+    /// The updater (`docs/design-updater.md`, section 8.3): the data info
+    /// lists the copies, "Delete" deletes them, and Delete room deletes them
+    /// before the room. When a copy cannot be deleted, the room stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn delete_room_deletes_the_database_copies_before_the_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let core = core_with_closed_rooms(&data, &["r-1", "r-2"]).await;
+
+        let info = get_data_info_with(&core).await.unwrap();
+        assert_eq!(info.copies.len(), 1, "{:?}", info.copies);
+        assert_eq!(
+            info.copies[0].target_version,
+            crate::store::APP_VERSION,
+            "the copy belongs to the version of the binary"
+        );
+
+        delete_room_with(&core, RoomId::from("r-1")).await.unwrap();
+        assert!(get_data_info_with(&core).await.unwrap().copies.is_empty());
+        assert!(
+            core.store()
+                .room(&RoomId::from("r-1"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // A copy that cannot be deleted (here: `backups/` is a file, which the
+        // core never reads as the folder) stops the delete before any step.
+        std::fs::remove_dir_all(data.join(BACKUPS_DIR)).unwrap();
+        std::fs::write(data.join(BACKUPS_DIR), b"not a folder").unwrap();
+        let error = delete_room_with(&core, RoomId::from("r-2"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Io);
+        assert!(
+            error.message.contains("the room was not deleted")
+                && error.message.contains(copy::LINKED_BACKUPS),
+            "{}",
+            error.message
+        );
+        assert!(
+            core.store()
+                .room(&RoomId::from("r-2"))
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let error = delete_database_copies_with(&core).await.unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Io);
+        assert!(
+            error.message.contains(copy::LINKED_BACKUPS),
+            "{}",
+            error.message
+        );
+        // The data info keeps the paths, and names only the copies part.
+        let info = get_data_info_with(&core).await.unwrap();
+        assert!(info.database_bytes > 0);
+        assert!(info.copies.is_empty());
+        assert_eq!(info.copies_error.as_deref(), Some(copy::LINKED_BACKUPS));
+
+        // With no copy, "Delete" and Delete room work.
+        std::fs::remove_file(data.join(BACKUPS_DIR)).unwrap();
+        delete_database_copies_with(&core).await.unwrap();
+        delete_room_with(&core, RoomId::from("r-2")).await.unwrap();
+        assert!(
+            core.store()
+                .room(&RoomId::from("r-2"))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        core.shutdown().await;
     }
 }

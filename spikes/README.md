@@ -16,6 +16,8 @@ Each spike writes its result in `docs/drivers.md`.
 | `finder` | Spike for issue #33: the app bundle `SpikeFinder.app` and its binary `spike-finder`. It shows what a child of a GUI-launched app gets. See "Run the Finder launch spike (#33)" below. |
 | `cleanup` | Spike binary `spike-cleanup` for issue #18. It tests how the child processes of the core die when the core exits or crashes, and it shows the startup sweep. See "Run the process cleanup spike (#18)" below. |
 
+`updater/` is not a crate of this workspace. It is the spike for issue #485: an app with an ad-hoc signature that updates itself on macOS. `docs/design-updater.md`, section 2, has the results and the owner step. Run it with `node spikes/updater/run.mjs`; `cert` runs the second spike, with a self-made certificate and a keychain of its own. It writes only into `spikes/updater/run/`, `target/` and `gen/`, and git ignores them.
+
 ## Before you start
 
 1. Install Rust 1.88 or later. With Homebrew: `brew install rustup`, then `rustup default stable`. Homebrew does not put rustup on `PATH`. Add `/opt/homebrew/opt/rustup/bin` to `PATH`.
@@ -947,3 +949,34 @@ cargo run -p spike-route -- codex-app --turn --empty-config
 Note: with Codex 0.158.0, the step with `OPENAI_API_KEY` does not fail. Codex ignores the variable, and the turn runs on your subscription. A `codex-app --turn` step with a key variable does the same.
 
 Run `cargo run -p spike-route` with no step to see all options. Do not add `--bare` to a Claude step, except to record again that bare mode cannot use the subscription login (PRD 6.2).
+
+## Run the remote filter spike (#518)
+
+Spike S0 of the phone design (`docs/design-phone.md`, section 8.5). It shows if a device that the computer refuses on a relay path can learn a direct IP address of the computer. The result is in section 8.5 of the design.
+
+`remote-filter/` is not a crate of the `spikes/` workspace. It is a workspace of its own, with its own `Cargo.lock`, so that `spikes/Cargo.lock` does not get the `iroh` crates. It pins `iroh` and `iroh-relay` to 1.7.0. It starts no CLI and needs no login.
+
+One process starts a relay server of `iroh-relay` and two `iroh` endpoints, A (the computer) and B (the device). Each socket binds to 127.0.0.1. The endpoints use `RelayMode::Custom` with the local relay only, no address lookup and no port mapper, and a DNS resolver with only a closed port on 127.0.0.1. The program makes no connection to a public relay, to a lookup service or to another computer. Each key is random and lives in memory. The program prints no secret key and no endpoint ID.
+
+From the root of the repository:
+
+```sh
+# Each case, 3 rounds (about 90 s):
+cargo run --manifest-path spikes/remote-filter/Cargo.toml
+
+# 5 rounds of the named cases:
+cargo run --manifest-path spikes/remote-filter/Cargo.toml -- 5 filter-ignore filter-accept
+```
+
+The cases:
+
+| Case | What A does with B |
+| --- | --- |
+| `filter-ignore` | `RouterBuilder::incoming_filter` returns `Ignore` for B on the relay path. |
+| `filter-ignore-classic-kx` | The same, but B offers no post-quantum key exchange. The filter can then read the ALPN of B. |
+| `filter-reject` | The filter returns `Reject` for B. |
+| `filter-accept` | The control: the filter accepts B. B must learn the direct address of A, else the spike proves nothing. |
+| `after-handshake` | No filter. `EndpointHooks::after_handshake` rejects B. |
+| `relay-lies` | The effect of a relay that lies: a relay client with the key of P (a key in the list of A) carries the packets of B, which has its own key, to A and back (`src/liar.rs`, a custom transport). The filter accepts P, and `after_handshake` allows only P. |
+
+For each round, the program prints each direct address of A that B learned, from each source: `Connection::paths`, `Connection::path_events`, `Endpoint::remote_info`, the trace event `iroh::_events::qnt::init`, the QUIC frames `ADD_IPV4_ADDRESS` that B got, and the source of each datagram that B got over IP. It also prints the bytes that A sent through the relay, and what the filter saw. The trace of each round, with "A" and "B" in place of the IDs, goes to `spikes/remote-filter/target/trace/` (git ignores `target/`).

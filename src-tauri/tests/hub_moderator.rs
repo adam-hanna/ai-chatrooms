@@ -29,7 +29,7 @@ use ai_chatrooms::model::{
     AgentSettings, ApprovalState, CatchUp, CatchUpKind, DecisionDraft, Delivery, DeliveryState,
     InputId, MAX_ROSTER_PROMPT_BYTES, MODERATOR_ROLE, Member, MemberId, MemberKind, MemberState,
     MemberStatus, MessageDraft, ModeratorSettings, NewAgent, NewApproval, NewMember, NewModerator,
-    NewRoom, PermissionId, PermissionPreset, ProviderId, Room, RoomAction, RoomEventKind,
+    NewRoom, NewRule, PermissionId, PermissionPreset, ProviderId, Room, RoomAction, RoomEventKind,
     RoomSettings, RoomState, RoutingState, Seq, SessionId, SessionOrigin, UnixMillis,
 };
 use ai_chatrooms::store::{DATABASE_FILE, HubWriter, InputOutcome, Store};
@@ -210,6 +210,7 @@ fn draft(to: &[&str], body: &str) -> MessageDraft {
 
 fn spec(dir: &Path, agents: Vec<NewAgent>, moderator: Option<NewModerator>) -> NewRoom {
     NewRoom {
+        full_auto: false,
         name: "room".into(),
         brief: String::new(),
         repo_path: dir.to_string_lossy().into_owned(),
@@ -1290,11 +1291,18 @@ async fn earlier_with_moderator() -> (Earlier, Seq, std::path::PathBuf) {
             input_json: "{}".into(),
             match_key: "Bash:ls".into(),
             note: None,
+            shell_line: None,
+            unsandboxed: false,
         })
         .await
         .unwrap();
     supervisor
-        .answer_approval(&approval.id, ApprovalState::Allowed, true, None)
+        .answer_approval(
+            &approval.id,
+            ApprovalState::Allowed,
+            Some(&NewRule::Exact),
+            None,
+        )
         .await
         .unwrap();
     // The M2 rule 4: a message of an agent to nobody waits for the moderator.
@@ -1594,7 +1602,11 @@ async fn the_edit_rules_of_the_moderator() {
             "the preset of the moderator is always Ask",
         ),
     ] {
-        match h.hub.edit_member(lead.id.clone(), settings).await {
+        match h
+            .hub
+            .edit_member(lead.id.clone(), settings, lead.launch_preset())
+            .await
+        {
             Err(HubError::InvalidArguments(got)) => assert_eq!(got, text),
             other => panic!("{other:?}"),
         }
@@ -1606,7 +1618,7 @@ async fn the_edit_rules_of_the_moderator() {
         ..stored
     };
     h.hub
-        .edit_member(lead.id.clone(), edited.clone())
+        .edit_member(lead.id.clone(), edited.clone(), lead.launch_preset())
         .await
         .unwrap();
     let row = h.member(LEAD).await;
@@ -1661,7 +1673,10 @@ async fn the_prompt_limit_at_each_command() {
         prompt: "p".repeat(PROMPT),
         ..a.agent_settings()
     };
-    h.hub.edit_member(a.id.clone(), to_a).await.unwrap();
+    h.hub
+        .edit_member(a.id.clone(), to_a, a.launch_preset())
+        .await
+        .unwrap();
     let used = PROMPT + "keep order".len();
     let free = MAX_ROSTER_PROMPT_BYTES - used;
 
@@ -1691,8 +1706,15 @@ async fn the_prompt_limit_at_each_command() {
         prompt: "p".repeat(free - 10 + by),
         ..b.agent_settings()
     };
-    too_large(h.hub.edit_member(b.id.clone(), grow(11)).await);
-    h.hub.edit_member(b.id.clone(), grow(10)).await.unwrap();
+    too_large(
+        h.hub
+            .edit_member(b.id.clone(), grow(11), b.launch_preset())
+            .await,
+    );
+    h.hub
+        .edit_member(b.id.clone(), grow(10), b.launch_preset())
+        .await
+        .unwrap();
     // The room is at the limit. SetModerator: the old prompt of the
     // moderator does not count.
     too_large(h.set(moderator(LEAD, "fake", "keep order!")).await);
@@ -1709,13 +1731,17 @@ async fn the_prompt_limit_at_each_command() {
         prompt: "p".repeat(free - 1),
         ..b.agent_settings()
     };
-    h.hub.edit_member(b.id.clone(), shorter).await.unwrap();
+    h.hub
+        .edit_member(b.id.clone(), shorter, b.launch_preset())
+        .await
+        .unwrap();
+    let a = h.member("a").await;
     let other_model = AgentSettings {
         model: Some("fast".into()),
-        ..h.member("a").await.agent_settings()
+        ..a.agent_settings()
     };
     h.hub
-        .edit_member(h.id("a").await, other_model)
+        .edit_member(a.id.clone(), other_model, a.launch_preset())
         .await
         .unwrap();
 }

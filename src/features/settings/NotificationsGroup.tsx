@@ -5,9 +5,17 @@
 
 import { type JSX, useId, useState } from "react";
 import type { NotificationSettings } from "../../bindings/NotificationSettings";
+import { COMMANDS } from "../../core/commands";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
+import { platform } from "../../core/platform";
+import { LateLine } from "../roomSettings/LateLine";
+import { pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
 import "./settings.css";
+import { ActionsOffNote, describedBy as joinIds, useActionsOff } from "../actionsOff/actionsOff";
+
+/** The phone: why Back waits while a switch saves. */
+export const NOTIFICATIONS_REASON = pageWriteReason("Saving the setting.");
 
 export type NotificationsGroupProps = {
   settings: NotificationSettings;
@@ -34,7 +42,7 @@ export const NOTIFICATION_TOGGLES: readonly { key: Toggle; label: string; hint: 
   {
     key: "guardrail",
     label: "A guardrail holds a message",
-    hint: "The depth cap, the turn limit or the turn budget held work.",
+    hint: "The depth cap, the turn limit or the turn budget held work, or a message waits for your decision.",
   },
   {
     key: "quiet",
@@ -48,31 +56,48 @@ export const NOTIFICATION_TOGGLES: readonly { key: Toggle; label: string; hint: 
   },
 ];
 
-/** What the group tells about the notices (design-m4 10.1 and 10.2). */
+/**
+ * What the group tells about the notices (design-m4 10.1 and 10.2). #541:
+ * the text of a notice is `notify::rules::text` of the core: the room name
+ * and the kind, and for some kinds the name of one agent, a count, or the
+ * names of the guardrails.
+ */
 export const NOTIFICATIONS_HINT =
-  "The app shows a notice only when its window is not in front. A notice comes about 10 seconds after the event, and the events of a room in that time give one notice. A notice holds only the room name, the agent name and the kind: no message, path or tool input.";
+  "The app shows a notice only when its window is not in front. A notice comes about 10 seconds after the event, and the events of a room in that time give one notice. A notice holds the room name and the kind of the event. For some kinds it also holds the name of one agent, a count of requests, agents or messages, or the names of the guardrails that held work. A notice holds no message, path or tool input.";
 
-/** The answer of a sent test notice. The core cannot see a denial of macOS. */
+/**
+ * The answer of a sent test notice. The core cannot see each denial of the
+ * system (a denial of macOS is silent). #541: the text names no system,
+ * because the UI does not know the system.
+ */
 export const TEST_SENT =
-  "The app sent a test notification. If nothing shows, turn on notifications for the app in the macOS notification settings.";
+  "The app sent a test notification. If nothing shows, turn on notifications for the app in the notification settings of your system.";
 
 export function NotificationsGroup(props: NotificationsGroupProps): JSX.Element {
   const id = useId();
   const [saving, setSaving] = useState<Toggle | null>(null);
+  const write = usePageWrite(saving !== null, NOTIFICATIONS_REASON, {
+    key: "settings:notifications",
+    what: "The notification settings were not saved",
+  });
   const [saveError, setSaveError] = useState<CoreError | null>(null);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<
     { kind: "sent" } | { kind: "failed"; error: CoreError } | null
   >(null);
 
+  // Design 12 (issue #632): each switch is off while the phone has no connection.
+  const actionsOff = useActionsOff();
   async function change(key: Toggle, on: boolean): Promise<void> {
-    if (saving !== null) return;
+    if (saving !== null || actionsOff.off) return;
     setSaving(key);
     setSaveError(null);
     try {
       await props.onSave({ ...props.settings, [key]: on });
+      write.succeeded();
     } catch (reason: unknown) {
       setSaveError(toCoreError(reason));
+      write.failed(reason);
     } finally {
       setSaving(null);
     }
@@ -106,8 +131,8 @@ export function NotificationsGroup(props: NotificationsGroupProps): JSX.Element 
             <input
               type="checkbox"
               checked={props.settings[toggle.key]}
-              aria-disabled={saving !== null}
-              aria-describedby={`${id}-${toggle.key}-hint`}
+              aria-disabled={saving !== null || actionsOff.off}
+              aria-describedby={joinIds(`${id}-${toggle.key}-hint`, actionsOff.noteId)}
               onChange={(event) => void change(toggle.key, event.target.checked)}
             />
             {toggle.label}
@@ -117,17 +142,22 @@ export function NotificationsGroup(props: NotificationsGroupProps): JSX.Element 
           </p>
         </div>
       ))}
+      <ActionsOffNote state={actionsOff} />
       <div aria-live="polite">{saving !== null && <p className="hint">Saving…</p>}</div>
+      <LateLine late={write.late} />
       {saveError !== null && (
         <p className="field-error" role="alert">
           The setting was not saved: {errorText(saveError)}
         </p>
       )}
-      <div className="settings-actions">
-        <button type="button" aria-disabled={testing} onClick={() => void test()}>
-          {testing ? "Sending…" : "Send a test notification"}
-        </button>
-      </div>
+      {/* The phone (phone issue 3.3): the test shows a notification of the computer. */}
+      {platform.canRun(COMMANDS.sendTestNotification) && (
+        <div className="settings-actions">
+          <button type="button" aria-disabled={testing} onClick={() => void test()}>
+            {testing ? "Sending…" : "Send a test notification"}
+          </button>
+        </div>
+      )}
       <div aria-live="polite">
         {testResult?.kind === "sent" && <p className="hint">{TEST_SENT}</p>}
       </div>

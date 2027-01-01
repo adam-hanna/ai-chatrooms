@@ -27,7 +27,7 @@ use ai_chatrooms::model::{
     SessionId, SessionOrigin, StopReason, TurnEventKind, TurnId, TurnTrigger,
 };
 use ai_chatrooms::process::ProcessManager;
-use ai_chatrooms::state::{Core, CoreParts, CoreState};
+use ai_chatrooms::state::{Core, CoreParts, CoreState, UpdateHold};
 use ai_chatrooms::store::{self, NewTurn, Store};
 use ai_chatrooms::supervisor::supervisor_channel;
 use serde_json::{Value, json};
@@ -54,6 +54,9 @@ const TURN_R: &str = "t-r";
 fn app() -> App<MockRuntime> {
     mock_builder()
         .manage(CoreState::new())
+        // The hold of the updater (`docs/design-updater.md`, section 7.1), as
+        // `lib.rs` manages it: commands read it.
+        .manage(UpdateHold::default())
         .invoke_handler(commands::handler())
         .build(tauri::generate_context!(test = true))
         .unwrap()
@@ -99,6 +102,7 @@ fn message(error: &Value) -> &str {
 
 fn room_row() -> Room {
     Room {
+        full_auto: false,
         id: RoomId::from(ROOM),
         name: "billing".into(),
         brief: "Fix the bill.".into(),

@@ -25,4 +25,27 @@ ok: boolean | null,
 /**
  * The stop reason of `TurnCompleted`.
  */
-stop: StopReason | null, };
+stop: StopReason | null, 
+/**
+ * #493: `text` is the text of the open part from its start, up to the
+ * last activity before this one. It repeats that text: a reader puts it
+ * in the place of the live text that it has. Only `send_open_part` gives
+ * it (`docs/design-agent-view.md`, section 4.2).
+ */
+whole: boolean, 
+/**
+ * #493: with `whole`, the count of the first characters of the part
+ * that are not in `text` (UTF-16 code units, as a string of the UI counts
+ * them). The core sends at most the last [`OPEN_PART_MAX_BYTES`] of a
+ * part. Absent: `text` is the part from its start.
+ */
+skipped?: number, 
+/**
+ * #515: the activity lane of the core was full, and it dropped this
+ * many activity events of the member here. This event takes the place
+ * of the last one of them: it has its kind, its turn and its other
+ * fields, but no `text` and no `whole`. A reader that shows live text
+ * asks for the open part again (`docs/design-agent-view.md`, section
+ * 4.2). Only the event sink sets it. Absent: no event was dropped.
+ */
+lost?: number, };

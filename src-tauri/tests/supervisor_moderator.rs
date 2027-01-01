@@ -39,14 +39,14 @@ use ai_chatrooms::drivers::fake::{
     FakeCall, FakeControl, FakeProvider, FakeResume, FakeScript, FakeStep, FakeTurn,
 };
 use ai_chatrooms::drivers::{
-    BusUrl, Capabilities, Decision, DriverFactory, LaunchConfig, PermissionRequest,
+    BusUrl, Capabilities, Decision, DriverFactory, LaunchConfig, PermissionRequest, ShellRequest,
 };
 use ai_chatrooms::events::{EventSink, UiEvent};
 use ai_chatrooms::hub::SupervisorLink;
 use ai_chatrooms::model::{
     ApprovalState, CatchUp, DeliveryState, MemberId, MemberState, MessageDraft, ModeratorSettings,
-    NewAgent, NewApproval, NewMember, NewModerator, NewRoom, PermissionId, PermissionPreset,
-    ProviderId, RepoTrust, RoomAction, RoomId, RoomSettings, TurnEventKind,
+    NewAgent, NewApproval, NewMember, NewModerator, NewRoom, NewRule, PermissionId,
+    PermissionPreset, ProviderId, RepoTrust, RoomAction, RoomId, RoomSettings, TurnEventKind,
 };
 use ai_chatrooms::state::{CORE_SHUTDOWN_LIMIT, Core, CoreConfig, SCRATCH_DIR};
 use ai_chatrooms::store::DATABASE_FILE;
@@ -182,6 +182,7 @@ impl Harness {
     /// member `lead` is the moderator.
     async fn room(&self, core: &Core, names: &[&str]) -> (RoomId, HashMap<String, MemberId>) {
         let spec = NewRoom {
+            full_auto: false,
             name: "moderated".to_owned(),
             brief: "The brief.".to_owned(),
             repo_path: self.repo.to_string_lossy().into_owned(),
@@ -446,6 +447,10 @@ fn request(id: &str, command: &str) -> PermissionRequest {
         input: json!({ "command": command }),
         key: json!({ "command": command, "tool": "Bash" }).to_string(),
         note: None,
+        shell: Some(ShellRequest {
+            line: Some(command.to_owned()),
+            unsandboxed: false,
+        }),
     }
 }
 
@@ -457,6 +462,7 @@ fn ask(id: &str, command: &str) -> FakeStep {
         input,
         key,
         note,
+        shell,
     } = request(id, command);
     FakeStep::PermissionRequest {
         id,
@@ -464,6 +470,7 @@ fn ask(id: &str, command: &str) -> FakeStep {
         input,
         key,
         note,
+        shell,
     }
 }
 
@@ -681,6 +688,7 @@ async fn set_moderator_refuses_an_unknown_provider_and_an_empty_model() {
 
     // The same model rule at a create.
     let mut spec = NewRoom {
+        full_auto: false,
         name: "second".to_owned(),
         brief: String::new(),
         repo_path: h.repo.to_string_lossy().into_owned(),
@@ -782,9 +790,10 @@ async fn an_edit_of_the_moderator_keeps_ask() {
     // An Edit with the stored Full auto, and one that sets Full auto.
     for prompt in ["the-new-prompt-of-lead.", "the-third-prompt-of-lead."] {
         let mut settings = get_member_settings_with(&core, lead.clone()).await.unwrap();
+        let loaded = settings.permission_preset;
         settings.prompt = prompt.to_owned();
         settings.permission_preset = PermissionPreset::FullAuto;
-        edit_member_with(&core, lead.clone(), settings)
+        edit_member_with(&core, lead.clone(), settings, loaded)
             .await
             .unwrap();
         // Stop turn goes through the inbox after `Edited`: its reply tells
@@ -841,11 +850,18 @@ async fn each_request_of_the_moderator_is_denied_at_once_with_no_tray_row() {
             input_json: json!({ "command": "touch note.txt" }).to_string(),
             match_key: request("p0", "touch note.txt").key,
             note: None,
+            shell_line: None,
+            unsandboxed: false,
         })
         .await
         .unwrap();
     supervisor
-        .answer_approval(&rule.id, ApprovalState::Allowed, true, None)
+        .answer_approval(
+            &rule.id,
+            ApprovalState::Allowed,
+            Some(&NewRule::Exact),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(core.store().approval_rules(&lead).await.unwrap().len(), 1);
@@ -1066,7 +1082,8 @@ async fn edit_prompt(core: &Core, member: &MemberId, prompt: &str) {
         .unwrap();
     settings.prompt = prompt.to_owned();
     settings.about = NEW_ABOUT.to_owned();
-    edit_member_with(core, member.clone(), settings)
+    let loaded = settings.permission_preset;
+    edit_member_with(core, member.clone(), settings, loaded)
         .await
         .unwrap();
 }

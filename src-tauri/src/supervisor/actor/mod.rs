@@ -154,8 +154,8 @@ use crate::hub::{Claim, HubHandle, ItemRouting, RosterEntry, TurnItem};
 use crate::model::{
     ActivityEvent, ActivityKind, CatchUpKind, ContextRevs, FirstTurnKind, HoldReason, InputId,
     Member, MemberError, MemberErrorKind, MemberId, MemberKind, MemberState, MemberStatus,
-    PermissionPreset, ProviderId, RepoTrust, Room, RoomId, Route, SessionId, SessionOrigin,
-    SessionRowId, StopReason, TurnEventKind, TurnId, TurnTrigger, UnixMillis,
+    OPEN_PART_MAX_BYTES, PermissionPreset, ProviderId, RepoTrust, Room, RoomId, Route, SessionId,
+    SessionOrigin, SessionRowId, StopReason, TurnEventKind, TurnId, TurnTrigger, UnixMillis,
 };
 use crate::process::{ProcessError, ProcessSpawner};
 use crate::state::CoreToken;
@@ -481,6 +481,31 @@ impl WorkspaceLocks {
     }
 }
 
+/// #431, issue #566: the member warning of a refusal of the bus of the
+/// class "in the tree" (`docs/design-agent-identity.md`, section 7.5).
+pub(crate) const PEER_WARNING_IN_TREE: &str = "The bus refused a request with the identity of \
+    this agent from another process of its CLI or of its commands, so a tool call of the agent \
+    failed. If the agent cannot reach the room, start it again. If this comes again after a CLI \
+    update, report it with the version of the CLI.";
+
+/// #431, issue #566: the member warning of a refusal of the bus of the
+/// class "unknown" (`docs/design-agent-identity.md`, section 7.5).
+pub(crate) const PEER_WARNING_UNKNOWN: &str = "The app could not confirm that a request with \
+    the identity of this agent comes from its CLI, so a tool call of the agent failed. If the \
+    agent cannot reach the room, start it again. If this comes again, check your security \
+    software and the proxy setting of your system.";
+
+/// #566: the text of the member warning of a class; `None` for the class
+/// "other" (issue 8b).
+fn peer_warning_text(owner: crate::bus_mcp::RefusedOwner) -> Option<&'static str> {
+    use crate::bus_mcp::RefusedOwner;
+    match owner {
+        RefusedOwner::InTree => Some(PEER_WARNING_IN_TREE),
+        RefusedOwner::Unknown => Some(PEER_WARNING_UNKNOWN),
+        RefusedOwner::Other => None,
+    }
+}
+
 /// The one place that issues a bus URL. On `Err` the agent does not start,
 /// and the member goes to `error`.
 fn issue_bus_url(bus: &dyn BusEndpoints, member: &MemberRef) -> Result<BusUrl, DriverError> {
@@ -779,6 +804,14 @@ struct Actor {
     poison_exit: Option<usize>,
     /// A launch issued a bus token that no revoke has ended.
     bus_issued: bool,
+    /// #566: the member warning of a refusal of the bus came for the
+    /// current bus token. Each launch (a new token) clears it.
+    peer_warned: bool,
+    /// #566 (review of PR #617, P3-1): the bus URL of the current launch,
+    /// for the refused mark of its bind slot only. `None` from the next
+    /// launch until its job gives the new URL back, and after the revoke.
+    /// Never in a log: `Debug` prints `<bus url>`.
+    launch_bus: Option<BusUrl>,
     /// The open session row and its vendor session, when the actor knows
     /// them.
     session_row: Option<(SessionRowId, SessionId)>,
@@ -856,11 +889,16 @@ fn answer_with_no_machine(command: MemberCommand) -> Option<MemberCommand> {
         MemberCommand::Answer { reply, .. }
         | MemberCommand::Context { reply, .. }
         | MemberCommand::StopTurn { reply, .. }
-        | MemberCommand::StartFresh { reply } => {
+        | MemberCommand::StartFresh { reply }
+        | MemberCommand::SendOpenPart { reply } => {
             let _ = reply.send(Err(SupervisorError::NotRunning));
             None
         }
-        MemberCommand::RulesChanged | MemberCommand::Edited | MemberCommand::Urgent => None,
+        // No machine runs: no driver, so no bus token (#566).
+        MemberCommand::RulesChanged
+        | MemberCommand::Edited
+        | MemberCommand::Urgent
+        | MemberCommand::PeerRefused(_) => None,
         // M4 (`docs/design-m4.md`, section 6.3): no driver, no key route.
         MemberCommand::ReleaseKeyRoute { reply, .. } => {
             let _ = reply.send(());
@@ -871,6 +909,15 @@ fn answer_with_no_machine(command: MemberCommand) -> Option<MemberCommand> {
         | MemberCommand::Retry
         | MemberCommand::Stop { .. }) => Some(command),
     }
+}
+
+/// Tells if the step of `input` takes the front of `command_replies`: the
+/// inputs of the commands with a reply (`on_m3_command`).
+fn takes_command_reply(input: &Input) -> bool {
+    matches!(
+        input,
+        Input::Answer { .. } | Input::Context { .. } | Input::StopTurn(_) | Input::StartFresh
+    )
 }
 
 /// The setup of the machine from the rows that the actor read
@@ -939,7 +986,7 @@ pub(crate) async fn run_actor(
                 }
             }
             Ok(Some(mut loaded)) => {
-                loaded.member = launch_row(loaded.member);
+                loaded.member = launch_row(loaded.member, loaded.room.full_auto);
                 break loaded;
             }
             Ok(None) => {
@@ -1053,6 +1100,8 @@ pub(crate) async fn run_actor(
         events: None,
         pending: None,
         bus_issued: false,
+        peer_warned: false,
+        launch_bus: None,
         session_row,
         poisoned: false,
         poison_exit: None,
@@ -1146,6 +1195,38 @@ impl Actor {
     }
 
     async fn run(mut self) -> ActorExit {
+        let exit = self.run_steps().await;
+        self.refuse_left_answers();
+        exit
+    }
+
+    /// #593: the actor ends (a Close of the room, a Remove, the shutdown).
+    /// An answer of the human that no step took gets `NotAnswerable`, "this
+    /// request ended before the answer", and not the `Stopped` of a dropped
+    /// reply: the stop closed the request, and the agent gets no answer. The
+    /// inbox closes first, so a later command of the manager comes back to
+    /// it (`refuse`). Each other command that waits keeps the behaviour of a
+    /// dropped reply.
+    fn refuse_left_answers(&mut self) {
+        let mut replies = std::mem::take(&mut self.command_replies);
+        for input in self.ready.drain(..) {
+            if !takes_command_reply(&input) {
+                continue;
+            }
+            let reply = replies.pop_front();
+            if let (Input::Answer { .. }, Some(reply)) = (input, reply) {
+                let _ = reply.send(Err(SupervisorError::NotAnswerable));
+            }
+        }
+        self.inbox.close();
+        while let Ok(command) = self.inbox.try_recv() {
+            if let MemberCommand::Answer { reply, .. } = command {
+                let _ = reply.send(Err(SupervisorError::NotAnswerable));
+            }
+        }
+    }
+
+    async fn run_steps(&mut self) -> ActorExit {
         self.ready.push_back(Input::Begin);
         loop {
             loop {
@@ -1341,27 +1422,38 @@ impl Actor {
                 self.command_replies.push_back(reply);
                 self.ready.push_back(Input::StartFresh);
             }
+            // #493: no input of the machine. It changes no state.
+            MemberCommand::SendOpenPart { reply } => {
+                self.send_open_part();
+                let _ = reply.send(Ok(()));
+            }
             MemberCommand::RulesChanged => {
                 let rules = approval::rules(&self.ctx.store, &self.member).await;
                 self.ready.push_back(Input::RulesChanged(rules));
             }
-            MemberCommand::Edited => match self.ctx.store.member(&self.member.id).await {
-                // The next launch uses the new row (section 10.1).
-                Ok(Some(row)) => {
-                    let row = launch_row(row);
-                    let settings = row.agent_settings();
-                    self.member = row;
-                    self.ready.push_back(Input::Edited(settings));
+            // Issue #500: an Edit of the member and a change of the room
+            // switch both come as `Edited`. The actor reads both again.
+            MemberCommand::Edited => {
+                match read_launch_row(&self.ctx.store, &self.member.id, &self.member.room_id).await
+                {
+                    // The next launch uses the new row (section 10.1).
+                    Ok(Some(row)) => {
+                        let settings = row.agent_settings();
+                        self.member = row;
+                        self.ready.push_back(Input::Edited(settings));
+                    }
+                    Ok(None) => {
+                        tracing::debug!(member = %self.id(), "an edit of a member that is gone")
+                    }
+                    Err(error) => {
+                        tracing::warn!(member = %self.id(), %error, "cannot read the edited member; the edit applies at the next start");
+                    }
                 }
-                Ok(None) => {
-                    tracing::debug!(member = %self.id(), "an edit of a member that is gone")
-                }
-                Err(error) => {
-                    tracing::warn!(member = %self.id(), %error, "cannot read the edited member; the edit applies at the next start");
-                }
-            },
+            }
             // M4 (`docs/design-m4.md`, sections 6.3 and 7.6).
             MemberCommand::Urgent => self.ready.push_back(Input::Urgent),
+            // #566: no input of the machine. It changes no state.
+            MemberCommand::PeerRefused(owner) => self.peer_refused(owner).await,
             MemberCommand::ReleaseKeyRoute { provider, reply } => {
                 if self.member.provider.as_ref() == Some(&provider) {
                     self.release_replies.push_back(reply);
@@ -1381,23 +1473,49 @@ impl Actor {
     }
 
     async fn step(&mut self, input: Input) {
-        let reply = matches!(
-            input,
-            Input::Answer { .. } | Input::Context { .. } | Input::StopTurn(_) | Input::StartFresh
-        )
-        .then(|| self.command_replies.pop_front())
-        .flatten();
+        let reply = takes_command_reply(&input)
+            .then(|| self.command_replies.pop_front())
+            .flatten();
         // M4 (section 6.3): the answer comes after the step that set the flag.
         let release = matches!(input, Input::ReleaseKeyRoute)
             .then(|| self.release_replies.pop_front())
             .flatten();
+        // #577: only the step of the human answer gives a failed record to
+        // its reply. Another step (Stop turn) keeps its own reply.
+        let answering = matches!(input, Input::Answer { .. });
+        self.approval_hooks.failed_record = None;
+        self.approval_hooks.answering = answering;
         let effects = step(&mut self.machine, input);
         let mut answer = Ok(());
         for effect in effects {
             match effect {
                 Effect::Reply(result) => answer = result,
+                // #577: a failed record of the human answer: no decision
+                // row and no `running` status (`ApprovalHooks::skips`).
+                other if self.approval_hooks.skips(&other) => {}
                 other => self.perform(other).await,
             }
+        }
+        self.approval_hooks.answering = false;
+        // #577: the store did not write the answer of the human. The machine
+        // opens the request again in this step, before the reply, so that
+        // the next answer of the human finds it open. The human is the
+        // retry: no back-off.
+        if let Some(effect) = self.approval_hooks.reopen.take() {
+            for effect in step(&mut self.machine, Input::EffectFailed(effect)) {
+                match effect {
+                    Effect::Reply(_) => {
+                        tracing::error!(member = %self.id(), "a reply of the reopen of a request is ignored");
+                    }
+                    other => self.perform(other).await,
+                }
+            }
+        }
+        if let Some(error) = self.approval_hooks.failed_record.take()
+            && answering
+            && answer.is_ok()
+        {
+            answer = Err(error);
         }
         if let Some(reply) = reply {
             let _ = reply.send(answer);
@@ -1639,8 +1757,15 @@ impl Actor {
             Effect::MeasureCompaction(after) => context::measure(self, after).await,
             Effect::ResetSeen => context::reset_seen(self).await,
             Effect::EndSessionWithNote { vendor, note } => {
-                self.forget_owed_mark(&vendor);
                 let result = self.end_session_with_note(&vendor, &note).await;
+                // The owed mark of this session ends with its row. A failed
+                // write ends nothing: the machine keeps the session (section
+                // 8.6), so its row still gets the mark when its `OpenSession`
+                // succeeds (issue #547). Else the row stays not ready, and the
+                // next start sends the handoff note again.
+                if result.is_ok() {
+                    self.forget_owed_mark(&vendor);
+                }
                 self.ready.push_back(Input::HandoffEnded(result));
             }
             Effect::PromptHandoff(input) => {
@@ -1971,6 +2096,11 @@ impl Actor {
         let resume = matches!(call, LaunchCall::Resume(_));
         tracing::info!(member = %self.id(), resume, "the member starts its agent");
         self.bus_issued = true;
+        // A new bus token: its first refusal after the seal can warn again.
+        // A refusal of the old token finds no slot until the job gives the
+        // new URL back, and then a slot with no mark.
+        self.peer_warned = false;
+        self.launch_bus = None;
         let job = LaunchJob {
             ctx: self.ctx.clone(),
             member: self.member.clone(),
@@ -2008,6 +2138,8 @@ impl Actor {
         } = prepared;
         self.card_revs = card_revs;
         self.launch_replace_count = replace_count;
+        // #566: a clone shares the bind slot of the new token.
+        self.launch_bus = Some(cfg.bus_url.clone());
         let slot: DriverSlot = Arc::new(tokio::sync::Mutex::new(driver));
         self.driver = Some(Arc::clone(&slot));
         self.poisoned = false;
@@ -2182,7 +2314,40 @@ impl Actor {
         }
     }
 
+    /// #431, issue #566 (`docs/design-agent-identity.md`, section 7.5): the
+    /// first refusal of the bus after the seal with the class `InTree` or
+    /// `Unknown` for the current bus token gives one member warning with
+    /// the text of its class. A later one, also of the other class, gives
+    /// none until a new token. With no token (revoked, or no launch yet)
+    /// there is none. The warning changes no state of the member.
+    ///
+    /// `BusEvent` names only the member, so an event of an old token can
+    /// come after the next launch (from the channel of the bus, the inbox or
+    /// a forward task, also of the actor before a Replace). The bus marks
+    /// the bind slot of the token for these two classes before it sends the
+    /// event (`finish_refusal`), and a new token has a new slot with no
+    /// mark. So the actor warns only when the slot of the current launch has
+    /// the mark: an old event gives no warning and does not use up the one
+    /// warning of the new token. The read takes the short lock of the slot,
+    /// which the bus never holds over an `await`.
+    async fn peer_refused(&mut self, owner: crate::bus_mcp::RefusedOwner) {
+        let Some(text) = peer_warning_text(owner) else {
+            return;
+        };
+        let marked = self
+            .launch_bus
+            .as_ref()
+            .is_some_and(|url| url.peer().refused());
+        if !self.bus_issued || !marked || self.peer_warned {
+            tracing::debug!(member = %self.id(), "no member warning for this bus refusal");
+            return;
+        }
+        self.peer_warned = true;
+        self.perform(Effect::MemberWarning(text.to_owned())).await;
+    }
+
     fn revoke(&mut self) {
+        self.launch_bus = None;
         if self.bus_issued {
             self.ctx.bus.revoke(&self.member.id);
             self.bus_issued = false;
@@ -2805,7 +2970,53 @@ impl Actor {
             tool: activity.tool,
             ok: activity.ok,
             stop: activity.stop,
+            whole: activity.whole,
+            skipped: activity.skipped,
+            lost: None,
         }));
+    }
+
+    /// #493 (`docs/design-agent-view.md`, section 4.2): sends the open part of
+    /// the agent from its start, as one activity with `whole`. The joined text
+    /// that waits is not in it: that text goes out later, as at each time. So
+    /// `whole` and the activities after it give each character one time.
+    fn send_open_part(&mut self) {
+        let (kind, (turn, text)) = match (&self.text, &self.thinking) {
+            (Some(open), _) => (ActivityKind::Text, open),
+            (None, Some(open)) => (ActivityKind::Thinking, open),
+            (None, None) => return,
+        };
+        // The text that waits is the end of the open part.
+        let waits = self
+            .activity
+            .as_ref()
+            .filter(|open| open.kind == kind && open.turn == *turn)
+            .map_or(0, |open| open.text.len());
+        let sent = text
+            .len()
+            .checked_sub(waits)
+            .and_then(|end| text.get(..end))
+            .unwrap_or_default();
+        if sent.is_empty() {
+            return;
+        }
+        // At most the last `OPEN_PART_MAX_BYTES`, cut at a character. The
+        // redaction comes first, so that the cut cannot split a token.
+        let sent = self.ctx.bus.redact(sent);
+        let mut start = sent.len().saturating_sub(OPEN_PART_MAX_BYTES);
+        while !sent.is_char_boundary(start) {
+            start += 1;
+        }
+        let (cut, kept) = sent.split_at(start);
+        let skipped = (!cut.is_empty())
+            .then(|| u32::try_from(cut.encode_utf16().count()).unwrap_or(u32::MAX));
+        let activity = Activity {
+            text: Some(kept.to_owned()),
+            whole: true,
+            skipped,
+            ..Activity::default()
+        };
+        self.send_activity(Some(turn.clone()), kind, activity);
     }
 }
 
@@ -2842,6 +3053,9 @@ struct Activity {
     tool: Option<String>,
     ok: Option<bool>,
     stop: Option<StopReason>,
+    whole: bool,
+    /// #493: with `whole`, the count of the first characters that are cut.
+    skipped: Option<u32>,
 }
 
 /// The work of a launch before `start` or `resume`.
@@ -2866,15 +3080,35 @@ pub(super) fn moderator_launch(member: &Member) -> bool {
     member.is_moderator
 }
 
-/// The member row as the actor keeps it. With the launch rule of the
-/// moderator, the preset is Ask, whatever the row holds (a moderator of an
-/// earlier version can have another preset): the machine, the launch and
-/// each Edit then see Ask (`docs/design-m5.md`, section 10.1).
-pub(super) fn launch_row(mut row: Member) -> Member {
-    if moderator_launch(&row) {
-        row.permission_preset = Some(PermissionPreset::Ask);
-    }
+/// The member row as the actor keeps it: its preset is the effective preset
+/// ([`Member::effective_preset`]). With the launch rule of the moderator,
+/// the preset is Ask, whatever the row holds (a moderator of an earlier
+/// version can have another preset; `docs/design-m5.md`, section 10.1).
+/// Issue #500 (`docs/design-m3.md`, section 19.2): with the room switch on
+/// (`room_full_auto`), each other agent has Full auto. The machine, the
+/// launch, each Edit and the "Always allow" rules then see the preset that
+/// the agent runs with. The stored row keeps its own preset.
+pub(super) fn launch_row(mut row: Member, room_full_auto: bool) -> Member {
+    row.permission_preset = Some(row.effective_preset(room_full_auto));
     row
+}
+
+/// The member row and the room switch, read again, as [`launch_row`] makes
+/// them. `Ok(None)`: the member or its room is gone. The hub writes the row
+/// or the switch before it signals the actor (`member_edited`), so this read
+/// sees the new values.
+pub(super) async fn read_launch_row(
+    store: &crate::store::Store,
+    member: &MemberId,
+    room: &RoomId,
+) -> Result<Option<Member>, crate::store::StoreError> {
+    let Some(row) = store.member(member).await? else {
+        return Ok(None);
+    };
+    let Some(room) = store.room(room).await? else {
+        return Ok(None);
+    };
+    Ok(Some(launch_row(row, room.full_auto)))
 }
 
 /// The empty working directory of a moderator: `<scratch dir>/moderator`,
@@ -3119,7 +3353,9 @@ impl LaunchJob {
             PermissionPreset::Ask
         } else {
             // Issue #361: a row with no preset gets "Edit in worktree",
-            // never Full auto (PRD 6.4).
+            // never Full auto (PRD 6.4). Issue #500: the row of the actor
+            // holds the effective preset, with the room switch
+            // (`launch_row`), as the machine has it.
             self.member.launch_preset()
         };
         let cfg = LaunchConfig {
@@ -3428,6 +3664,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(&repo).unwrap();
         let repo = repo.to_string_lossy().into_owned();
         let room = Room {
+            full_auto: false,
             id: crate::model::RoomId::from("room"),
             name: "room".into(),
             brief: String::new(),
@@ -3503,6 +3740,8 @@ pub(crate) mod tests {
             poisoned: false,
             poison_exit: None,
             bus_issued: false,
+            peer_warned: false,
+            launch_bus: None,
             session_row: None,
             last_prompt: None,
             turn_logs: VecDeque::new(),
@@ -3530,6 +3769,208 @@ pub(crate) mod tests {
             session_hooks: session::SessionHooks::default(),
         };
         (dir, hub_rx, actor, fake)
+    }
+
+    /// #431, issue #566 (`docs/design-agent-identity.md`, section 7.5): the
+    /// member warnings of the refusals of the bus after the seal. The class
+    /// `Other` gives none. The first `InTree` or `Unknown` for the current
+    /// bus token gives one warning with the text of its class, also after an
+    /// `Other`; a later one, also of the other class, gives none. A new
+    /// launch (a new token) can warn again, and a revoked token gives none.
+    /// No warning changes the state of the member, also of the moderator:
+    /// no input of the machine, and only the one activity of each warning.
+    #[tokio::test]
+    async fn a_peer_refusal_warns_once_for_each_bus_token() {
+        use crate::bus_mcp::RefusedOwner;
+        for moderator in [false, true] {
+            let (_dir, _hub, mut actor, _fake) = test_actor().await;
+            actor.member.is_moderator = moderator;
+            let sink = Arc::new(crate::events::RecordingSink::new());
+            actor.ctx.events = Arc::clone(&sink) as Arc<dyn EventSink>;
+            let before = (actor.machine.status(), actor.member.status.clone());
+            // A launch issued the token, and the bus marked its slot (the
+            // classes "in the tree" and "unknown" mark it before the event).
+            actor.bus_issued = true;
+            let old = BusUrl::new("http://127.0.0.1:1/mcp/old".to_owned());
+            old.peer().mark_refused();
+            actor.launch_bus = Some(old);
+            let mut warnings = Vec::new();
+            for (owner, expected) in [
+                (RefusedOwner::Other, None),
+                (RefusedOwner::InTree, Some(PEER_WARNING_IN_TREE)),
+                (RefusedOwner::Unknown, None),
+                (RefusedOwner::InTree, None),
+                (RefusedOwner::Other, None),
+            ] {
+                actor.on_m3_command(MemberCommand::PeerRefused(owner)).await;
+                warnings.extend(expected);
+                // Each step gives its warning or none at once.
+                assert_eq!(sink.events().len(), warnings.len(), "{owner:?}");
+            }
+            // A new launch: a new token. An event of the old token before
+            // the job gives the new URL back, and one after it (a new slot
+            // with no mark), give no warning and use up nothing.
+            actor.begin_prepare(LaunchCall::Start);
+            actor.pending = None;
+            actor
+                .on_m3_command(MemberCommand::PeerRefused(RefusedOwner::InTree))
+                .await;
+            let new = BusUrl::new("http://127.0.0.1:1/mcp/new".to_owned());
+            actor.launch_bus = Some(new.clone());
+            actor
+                .on_m3_command(MemberCommand::PeerRefused(RefusedOwner::InTree))
+                .await;
+            assert_eq!(sink.events().len(), warnings.len(), "an old event");
+            // A real refusal of the new token warns.
+            new.peer().mark_refused();
+            actor
+                .on_m3_command(MemberCommand::PeerRefused(RefusedOwner::Unknown))
+                .await;
+            warnings.push(PEER_WARNING_UNKNOWN);
+            assert_eq!(sink.events().len(), warnings.len(), "the new token");
+            actor
+                .on_m3_command(MemberCommand::PeerRefused(RefusedOwner::InTree))
+                .await;
+            // The token is revoked: no warning, also with the mark.
+            actor.revoke();
+            actor.peer_warned = false;
+            actor.launch_bus = Some(new);
+            actor
+                .on_m3_command(MemberCommand::PeerRefused(RefusedOwner::InTree))
+                .await;
+
+            let events = sink.take();
+            let texts: Vec<&str> = events
+                .iter()
+                .map(|event| match event {
+                    UiEvent::Activity(activity) => {
+                        assert_eq!(activity.kind, ActivityKind::Error);
+                        assert_eq!(activity.turn_id, None);
+                        assert_eq!(activity.member_id, actor.member.id);
+                        activity.text.as_deref().unwrap()
+                    }
+                    other => panic!("no other event: {other:?}"),
+                })
+                .collect();
+            assert_eq!(texts, warnings, "moderator {moderator}");
+            assert!(actor.ready.is_empty(), "no input of the machine");
+            assert_eq!(
+                (actor.machine.status(), actor.member.status.clone()),
+                before,
+                "moderator {moderator}"
+            );
+        }
+    }
+
+    /// #566 (review of PR #617, P3-1): the actor reads the mark of the bind
+    /// slot of the bus URL that the launch gave the driver. No mark gives no
+    /// warning; the mark of that slot gives one.
+    #[tokio::test]
+    async fn the_warning_reads_the_slot_of_the_bus_url_of_the_launch() {
+        use crate::bus_mcp::RefusedOwner;
+        let (_dir, _hub, mut actor, _fake) = test_actor().await;
+        store_room(&mut actor).await;
+        let sink = Arc::new(crate::events::RecordingSink::new());
+        actor.ctx.events = Arc::clone(&sink) as Arc<dyn EventSink>;
+        actor.begin_prepare(LaunchCall::Start);
+        let Some(Pending::Launch(launch)) = actor.pending.take() else {
+            panic!("the launch is pending");
+        };
+        let LaunchStep::Ready(prepared) = launch.await else {
+            panic!("the launch is ready");
+        };
+        // A clone shares the slot of the URL that the driver gets.
+        let url = prepared.cfg.bus_url.clone();
+        actor.on_launch(LaunchStep::Ready(prepared)).await;
+        actor
+            .on_m3_command(MemberCommand::PeerRefused(RefusedOwner::InTree))
+            .await;
+        assert!(sink.events().is_empty(), "no mark, no warning");
+        url.peer().mark_refused();
+        actor
+            .on_m3_command(MemberCommand::PeerRefused(RefusedOwner::InTree))
+            .await;
+        let events = sink.take();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [UiEvent::Activity(activity)]
+                    if activity.text.as_deref() == Some(PEER_WARNING_IN_TREE)
+            ),
+            "{events:?}"
+        );
+    }
+
+    /// #566: the texts name no CLI and hold the next step of design 7.5.
+    #[test]
+    fn the_peer_warnings_name_the_next_step() {
+        for text in [PEER_WARNING_IN_TREE, PEER_WARNING_UNKNOWN] {
+            assert!(text.contains("start it again"), "{text}");
+            assert!(!text.contains("  "), "{text}");
+        }
+        assert!(PEER_WARNING_IN_TREE.ends_with("report it with the version of the CLI."));
+        assert!(PEER_WARNING_UNKNOWN.ends_with("the proxy setting of your system."));
+    }
+
+    /// #593 (review of PR #602, P3-2): at the end of the actor, only an
+    /// answer gets `NotAnswerable`, in `ready` and in the inbox. Each other
+    /// command keeps a dropped reply (`Stopped` for its caller). A command
+    /// after the end comes back to its sender: the inbox is closed.
+    #[tokio::test]
+    async fn the_end_of_the_actor_answers_only_the_answers_that_wait() {
+        let (_dir, _hub, mut actor, _fake) = test_actor().await;
+        let (sender, inbox) = mpsc::channel(4);
+        actor.inbox = inbox;
+        let answer = || crate::model::ApprovalAnswer::AllowOnce;
+        let context = || Input::Context {
+            request: crate::model::ContextRequest::Restart,
+            trigger: crate::model::ContextTrigger::Human,
+        };
+        // In `ready`: a Context, then an Answer, each with its reply in order.
+        let (context_reply, context_ready) = oneshot::channel();
+        let (answer_reply, answer_ready) = oneshot::channel();
+        actor.ready.push_back(context());
+        actor.command_replies.push_back(context_reply);
+        actor.ready.push_back(Input::Answer {
+            approval: crate::model::ApprovalId::from("a1"),
+            answer: answer(),
+        });
+        actor.command_replies.push_back(answer_reply);
+        // In the inbox: an Answer, then a Stop turn.
+        let (inbox_answer_reply, inbox_answer) = oneshot::channel();
+        let (inbox_stop_reply, inbox_stop) = oneshot::channel();
+        sender
+            .try_send(MemberCommand::Answer {
+                approval: crate::model::ApprovalId::from("a2"),
+                answer: answer(),
+                reply: inbox_answer_reply,
+            })
+            .unwrap();
+        sender
+            .try_send(MemberCommand::StopTurn {
+                by: crate::model::StopBy::Human,
+                reply: inbox_stop_reply,
+            })
+            .unwrap();
+
+        actor.refuse_left_answers();
+
+        assert_eq!(
+            answer_ready.await.unwrap(),
+            Err(SupervisorError::NotAnswerable)
+        );
+        assert_eq!(
+            inbox_answer.await.unwrap(),
+            Err(SupervisorError::NotAnswerable)
+        );
+        assert!(context_ready.await.is_err(), "the Context reply is dropped");
+        assert!(inbox_stop.await.is_err(), "the Stop turn reply is dropped");
+        assert!(actor.ready.is_empty());
+        assert!(actor.command_replies.is_empty());
+        assert!(matches!(
+            sender.try_send(MemberCommand::Urgent),
+            Err(mpsc::error::TrySendError::Closed(_))
+        ));
     }
 
     /// The guard of `begin_prompt`: a poisoned driver gets no `prompt`, and
@@ -3704,6 +4145,68 @@ pub(crate) mod tests {
         ));
     }
 
+    /// Issue #547: an `EndSessionWithNote` that finds no open row (the
+    /// `OpenSession` of the session waits for its retry) writes nothing and
+    /// keeps the owed mark. The machine keeps the session, so its row opens
+    /// ready, and the next start sends no handoff note again.
+    #[tokio::test]
+    async fn a_failed_end_with_a_note_keeps_the_owed_mark() {
+        let (_dir, _hub, mut actor, _fake) = test_actor().await;
+        let mut writer = actor.ctx.store.take_hub_writer().unwrap();
+        writer
+            .create_room(&actor.room, std::slice::from_ref(&actor.member))
+            .await
+            .unwrap();
+        let v1 = SessionId::from("v1");
+        actor
+            .perform(Effect::MarkReady { vendor: v1.clone() })
+            .await;
+        actor
+            .perform(Effect::EndSessionWithNote {
+                vendor: v1.clone(),
+                note: "the note".to_owned(),
+            })
+            .await;
+        assert!(matches!(
+            actor.ready.pop_front(),
+            Some(Input::HandoffEnded(Err(StoreError::NotFound(_))))
+        ));
+        assert!(actor.ready_owed.contains(&v1));
+        actor
+            .perform(Effect::OpenSession {
+                vendor: v1.clone(),
+                route: Route::Subscription,
+                origin: SessionOrigin::Restarted,
+            })
+            .await;
+        assert!(actor.ready_owed.is_empty());
+        let facts = actor
+            .supervisor_store
+            .start_facts(&actor.member.id)
+            .await
+            .unwrap();
+        assert!(facts.open_session.unwrap().ready);
+        // Now the row is open: the write succeeds and ends the row.
+        actor
+            .perform(Effect::EndSessionWithNote {
+                vendor: v1.clone(),
+                note: "the note".to_owned(),
+            })
+            .await;
+        assert!(matches!(
+            actor.ready.pop_front(),
+            Some(Input::HandoffEnded(Ok(())))
+        ));
+        assert!(actor.session_row.is_none());
+        let facts = actor
+            .supervisor_store
+            .start_facts(&actor.member.id)
+            .await
+            .unwrap();
+        assert!(facts.open_session.is_none());
+        assert_eq!(facts.handoff_note.as_deref(), Some("the note"));
+    }
+
     /// Issue #306: `EndSession` ends only the open row of its vendor ID. A
     /// late end of an older session is a success that writes nothing.
     #[tokio::test]
@@ -3856,7 +4359,7 @@ pub(crate) mod tests {
             let mut member = actor.member.clone();
             member.is_moderator = is_moderator;
             member.permission_preset = Some(PermissionPreset::FullAuto);
-            let member = launch_row(member);
+            let member = launch_row(member, false);
             let loaded = Loaded {
                 member,
                 room: actor.room.clone(),
@@ -4109,6 +4612,7 @@ pub(crate) mod tests {
         std::fs::create_dir_all(other.join("sub")).unwrap();
         let text = |path: &std::path::Path| path.to_str().unwrap().to_owned();
         let room = Room {
+            full_auto: false,
             id: crate::model::RoomId::from("room"),
             name: "room".into(),
             brief: String::new(),
@@ -4225,7 +4729,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         actor.member.model = None;
-        actor.member = launch_row(actor.member.clone());
+        actor.member = launch_row(actor.member.clone(), false);
         session::edited_before_batch(&mut actor).await;
         let edits: Vec<_> = actor
             .ready
@@ -4263,11 +4767,18 @@ pub(crate) mod tests {
                 input_json: "{}".to_owned(),
                 match_key: "ls".to_owned(),
                 note: None,
+                shell_line: None,
+                unsandboxed: false,
             })
             .await
             .unwrap();
         supervisor
-            .answer_approval(&row.id, crate::model::ApprovalState::Allowed, true, None)
+            .answer_approval(
+                &row.id,
+                crate::model::ApprovalState::Allowed,
+                Some(&crate::model::NewRule::Exact),
+                None,
+            )
             .await
             .unwrap();
         let mut moderator = actor.member.clone();

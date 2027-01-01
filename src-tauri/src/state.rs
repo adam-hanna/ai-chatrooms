@@ -28,27 +28,35 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::bus_mcp::BusServer;
+use crate::bus_mcp::{BUS_EVENT_CAPACITY, BusServer};
 use crate::catalog::{self, Catalog, CatalogError, ProviderEntry};
 use crate::cli_env::{ProviderOptions, ProviderService};
 use crate::commands::AppInfo;
 use crate::data_dir::{self, Build};
 use crate::drivers::DriverFactory;
 use crate::error::{Error, Result};
-use crate::events::{self, EventSink, TauriSink};
-use crate::hub::{HubHandle, HubOptions, SupervisorLink, spawn_hub_with};
+use crate::events::{self, DataChanged, DataPart, EventSink, FanoutSink, TauriSink, UiEvent};
+use crate::hub::{HubError, HubHandle, HubOptions, HubStart, SupervisorLink, spawn_hub_with_start};
 use crate::instance::{
     self, Claim, FOCUS_FILE, FocusServer, InstanceError, InstanceLock, LOCK_FILE,
 };
 use crate::logging::shown_path;
-use crate::model::{MemberId, ProviderId};
+use crate::model::{InstallResult, MemberId, ProviderId, UpdateSettings, WorkingMember};
 use crate::notify::{
-    Desktop, NoNotices, Notices, Notifier, NotifierOptions, StartState, TauriDesktop,
+    Desktop, NoNotices, NoticeKind, Notices, Notifier, NotifierOptions, PhoneNotice, PhoneNotices,
+    StartState, TauriDesktop,
 };
 use crate::process::{ProcessManager, ProcessSpawner, QUIT_GRACE, platform};
+use crate::remote::{self, RemoteAccess, RemoteService, RemoteSettings};
+use crate::store::copy::Removed;
 use crate::store::{DATABASE_FILE, Store};
-use crate::supervisor::manager::{SupervisorOptions, spawn_supervisor_with};
+use crate::supervisor::manager::{SupervisorOptions, spawn_supervisor_with_bus_events};
 use crate::supervisor::{SupervisorDeps, SupervisorError, SupervisorHandle, supervisor_channel};
+use crate::update::place::PackageType;
+use crate::update::{
+    self, AppLife, HoldError, REMOTE_STOP_LIMIT, StopError, UpdateCore, UpdateService,
+    WATCHDOG_END_LIMIT, record,
+};
 use crate::worktree::Git;
 
 /// The limit of [`Core::shutdown`] (`docs/design.md`, section 4.4).
@@ -56,11 +64,21 @@ pub const CORE_SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 
 /// The time of the shutdown that the steps after the supervisor keep: the
 /// stop of the bus, of the hub and of the store.
-const SHUTDOWN_RESERVE: Duration = Duration::from_millis(500);
+pub const SHUTDOWN_RESERVE: Duration = Duration::from_millis(500);
 
 /// The time of the shutdown that the close of the store keeps: the wait for
 /// the tasks of the core ends this early.
-const STORE_RESERVE: Duration = Duration::from_millis(200);
+pub const STORE_RESERVE: Duration = Duration::from_millis(200);
+
+/// What [`Core::shutdown`] did. The app ignores it; a test reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShutdownReport {
+    /// Each step ended in its time.
+    pub in_time: bool,
+    /// The time to the limit of the shutdown when the close of the store
+    /// started: at least about [`STORE_RESERVE`] (issue #488).
+    pub store_time_left: Duration,
+}
 
 /// The limit of the wait for the startup scan of the supervisor manager.
 const SUPERVISOR_SCAN_LIMIT: Duration = Duration::from_secs(10);
@@ -96,7 +114,7 @@ pub struct Core {
     weak: WeakCoreToken,
     /// `true` when [`Core::shutdown`] is done. The lock makes a second call
     /// wait for the first one.
-    shut_down: tokio::sync::Mutex<bool>,
+    shut_down: tokio::sync::Mutex<Option<ShutdownReport>>,
     /// The single-instance lock of the data directory (`instance.rs`).
     /// `abort` releases it, as the end of the process does. `shutdown`
     /// releases it only when each step ended in time.
@@ -110,6 +128,14 @@ pub struct Core {
     /// M4 (section 10): the notices that a command sends itself. Issue 4.2
     /// gives the real ones in `start`.
     notices: Arc<dyn Notices>,
+    /// Phone issue 0.2 (`docs/design-phone.md`, section 6.2): the fan-out
+    /// point of the events, behind the notifier. `None` in tests of the
+    /// commands that do not give one.
+    fanout: Option<Arc<FanoutSink>>,
+    /// Phone issue 0.2: the handle of remote access (a clone of the Tauri
+    /// state). `shutdown` and `abort` stop it first
+    /// (`docs/design-phone.md`, section 13.1). `None`: no remote access.
+    remote: Option<RemoteAccess>,
 }
 
 /// The work that `Core::abort` has not done yet.
@@ -193,6 +219,13 @@ pub struct CoreParts {
     pub data_dir: Option<PathBuf>,
     /// M4 (section 10): [`NoNotices`] until issue 4.2 gives the notifier.
     pub notices: Arc<dyn Notices>,
+    /// Phone issue 0.2: the fan-out point of the events (`docs/design-phone.md`,
+    /// section 6.2). `Core::start_with` gives it. `None` in tests of the
+    /// commands.
+    pub fanout: Option<Arc<FanoutSink>>,
+    /// Phone issue 0.2: the handle of remote access. `None`: no remote
+    /// access.
+    pub remote: Option<RemoteAccess>,
     /// The tasks of the core: the hub task, the supervisor manager task, and
     /// each other task that the core starts. `Core::abort` aborts them. A task
     /// that starts tasks of its own keeps them in a `JoinSet` (the manager
@@ -231,8 +264,27 @@ impl CoreParts {
             git: None,
             data_dir: None,
             notices: Arc::new(NoNotices),
+            fanout: None,
+            remote: None,
             tasks: Vec::new(),
         }
+    }
+
+    /// Phone issue 0.2: adds the fan-out point of the events
+    /// (`docs/design-phone.md`, section 6.2). It must be the sink of
+    /// `events`, or the sink that `events` wraps.
+    #[must_use]
+    pub fn with_fanout(mut self, fanout: Arc<FanoutSink>) -> Self {
+        self.fanout = Some(fanout);
+        self
+    }
+
+    /// Phone issue 0.2: the handle of remote access, which `shutdown` and
+    /// `abort` stop first.
+    #[must_use]
+    pub fn with_remote_access(mut self, remote: RemoteAccess) -> Self {
+        self.remote = Some(remote);
+        self
     }
 
     /// M4: adds the data directory (`docs/design-m4.md`, section 9).
@@ -336,6 +388,18 @@ pub struct CoreConfig {
     pub desktop: Option<Arc<dyn Desktop>>,
     /// The limits of the notifier. The default: the limits of section 10.
     pub notifier_options: NotifierOptions,
+    /// The updater (`docs/design-updater.md`, section 7.5): the facts of the
+    /// start of the hub. `after_update` is `true` only at the first start
+    /// after an install.
+    pub hub_start: HubStart,
+    /// Phone issue 0.2: the handle of remote access (`docs/design-phone.md`,
+    /// section 5.4). `None`: no remote access (the tests).
+    pub remote: Option<RemoteAccess>,
+    /// #431, issue #563 (tests only): the bus runs the peer check with this
+    /// lookup on each system (`BusServer::start_with_lookup`). `None`: the
+    /// bus of the product (`BusServer::start`).
+    #[cfg(any(test, feature = "test-support"))]
+    pub bus_peer_lookup: Option<Arc<dyn crate::bus_mcp::PeerLookup>>,
 }
 
 impl fmt::Debug for CoreConfig {
@@ -347,6 +411,7 @@ impl fmt::Debug for CoreConfig {
             .field("factories", &self.factories.len())
             .field("processes", &self.processes)
             .field("notices", &self.desktop.is_some())
+            .field("remote", &self.remote.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -374,7 +439,36 @@ impl CoreConfig {
             focus_server: None,
             desktop: None,
             notifier_options: NotifierOptions::default(),
+            hub_start: HubStart::default(),
+            remote: None,
+            #[cfg(any(test, feature = "test-support"))]
+            bus_peer_lookup: None,
         }
+    }
+
+    /// #431, issue #563 (tests only): the bus runs the peer check with
+    /// `lookup`, also where the product runs no check.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn with_bus_peer_lookup(mut self, lookup: Arc<dyn crate::bus_mcp::PeerLookup>) -> Self {
+        self.bus_peer_lookup = Some(lookup);
+        self
+    }
+
+    /// The updater (section 7.5): the facts of the start of the hub, from
+    /// `update.json`.
+    #[must_use]
+    pub fn with_hub_start(mut self, start: HubStart) -> Self {
+        self.hub_start = start;
+        self
+    }
+
+    /// Phone issue 0.2: the handle of remote access. The core stops it
+    /// first in `shutdown` and `abort`.
+    #[must_use]
+    pub fn with_remote_access(mut self, remote: RemoteAccess) -> Self {
+        self.remote = Some(remote);
+        self
     }
 
     /// M4: the notices of section 10 on `desktop`.
@@ -473,7 +567,13 @@ impl Core {
             focus_server,
             desktop,
             notifier_options,
+            hub_start,
+            remote,
+            #[cfg(any(test, feature = "test-support"))]
+            bus_peer_lookup,
         } = config;
+        #[cfg(not(any(test, feature = "test-support")))]
+        let bus_peer_lookup = None;
         // An app that Finder starts runs in `/`: each path is absolute.
         if !data_dir.is_absolute() {
             if let Some(focus) = &focus_server {
@@ -539,6 +639,8 @@ impl Core {
                 processes,
                 supervisor,
                 desktop.map(|desktop| (desktop, notifier_options)),
+                hub_start,
+                bus_peer_lookup,
             )
             .await
             {
@@ -551,7 +653,8 @@ impl Core {
         }
         .await;
         match started {
-            Ok(core) => {
+            Ok(mut core) => {
+                core.remote = remote;
                 *core
                     .instance
                     .lock()
@@ -587,6 +690,8 @@ impl Core {
         processes: ProcessMode,
         supervisor: SupervisorOptions,
         notifier: Option<(Arc<dyn Desktop>, NotifierOptions)>,
+        hub_start: HubStart,
+        bus_peer_lookup: Option<Arc<dyn crate::bus_mcp::PeerLookup>>,
     ) -> Result<Self> {
         // 2. The process manager and the sweep, before any agent starts.
         let manager = match &processes {
@@ -635,6 +740,12 @@ impl Core {
         );
         let scratch_root = data_dir.join(SCRATCH_DIR);
         prepare_scratch_root(&scratch_root).await?;
+
+        // Phone issue 0.2 (`docs/design-phone.md`, section 6.2): the sink of
+        // the window goes behind the fan-out point. Its only target is the
+        // window until remote access adds the lanes of a phone.
+        let fanout = Arc::new(FanoutSink::new(events));
+        let events: Arc<dyn EventSink> = Arc::clone(&fanout) as Arc<dyn EventSink>;
 
         // M4 (`docs/design-m4.md`, section 10): the notifier wraps the sink
         // of the core, after the recovery and before the first event, so
@@ -685,7 +796,9 @@ impl Core {
         // The app gives the system clock to both. A test that gives a manual
         // wall clock thus moves the time limit of the gate (PRD 7.3) and the
         // windows of PRD 7.5 (issue 5.1 of M5, `tests/m5_scenario.rs`).
-        let (hub, hub_task) = spawn_hub_with(
+        // The updater (`docs/design-updater.md`, section 7.5): `hub_start`
+        // tells the hub if this is the first start after an install.
+        let (hub, hub_task) = spawn_hub_with_start(
             writer,
             store.clone(),
             link,
@@ -693,6 +806,7 @@ impl Core {
             HubOptions {
                 clock: Arc::clone(&supervisor.wall),
             },
+            hub_start,
         );
         // M5 (`docs/design-m5.md`, section 13.6, "When"): the hub upgrades
         // each room before it answers its first command. The manager starts
@@ -704,7 +818,18 @@ impl Core {
         }
 
         // 7. The bus, then the supervisor manager with the bus.
-        let bus = match BusServer::start(hub.clone(), store.clone()).await {
+        #[cfg(any(test, feature = "test-support"))]
+        let started = match bus_peer_lookup {
+            Some(lookup) => BusServer::start_with_lookup(hub.clone(), store.clone(), lookup).await,
+            None => BusServer::start(hub.clone(), store.clone()).await,
+        };
+        #[cfg(not(any(test, feature = "test-support")))]
+        let started = {
+            // Only a test gives a lookup.
+            let _: Option<Arc<dyn crate::bus_mcp::PeerLookup>> = bus_peer_lookup;
+            BusServer::start(hub.clone(), store.clone()).await
+        };
+        let bus = match started {
             Ok(bus) => bus,
             Err(error) => {
                 hub.shutdown().await;
@@ -713,6 +838,10 @@ impl Core {
             }
         };
         tracing::info!(port = bus.port(), "the bus listens on loopback");
+        // #431, issue #563: the bus sends each refusal of its peer check to
+        // the supervisor manager, with `try_send` only.
+        let (bus_events, bus_events_rx) = tokio::sync::mpsc::channel(BUS_EVENT_CAPACITY);
+        bus.send_events_to(bus_events);
         let parts = CoreParts::new(
             name,
             version,
@@ -727,6 +856,7 @@ impl Core {
         .with_git(Arc::clone(&git))
         .with_data_dir(data_dir)
         .with_notices(notices)
+        .with_fanout(fanout)
         .with_task(hub_task);
         let parts = match notifier_task {
             Some(task) => parts.with_task(task),
@@ -743,7 +873,8 @@ impl Core {
             core_token: parts.token(),
             git,
         };
-        let manager_task = spawn_supervisor_with(supervisor_rx, deps, supervisor);
+        let manager_task =
+            spawn_supervisor_with_bus_events(supervisor_rx, deps, supervisor, bus_events_rx);
         let core = Self::from_parts(parts.with_task(manager_task));
 
         // 8. and 9. The manager reads the rooms and starts the actors before
@@ -775,11 +906,13 @@ impl Core {
                 own: Some(parts.token),
                 liveness: Some(parts.liveness),
             }),
-            shut_down: tokio::sync::Mutex::new(false),
+            shut_down: tokio::sync::Mutex::new(None),
             instance: std::sync::Mutex::new(None),
             focus: std::sync::Mutex::new(None),
             data_dir: parts.data_dir,
             notices: parts.notices,
+            fanout: parts.fanout,
+            remote: parts.remote,
         }
     }
 
@@ -794,8 +927,12 @@ impl Core {
     ///    closes (SQLite merges the WAL file).
     ///
     /// A step that does not end in the time that is left is given up, and the
-    /// next step runs. It is safe to call two times: the second call returns
-    /// when the first one is done.
+    /// next step runs. A close of the store that was given up goes on until the
+    /// process ends (issue #488). It is safe to call two times: the second call returns
+    /// when the first one is done, with the same report.
+    ///
+    /// Phone issue 0.2 (`docs/design-phone.md`, section 13.1): before each
+    /// other step, remote access stops, in at most [`remote::STOP_LIMIT`].
     ///
     /// Before step 1, the focus server stops and its file goes: a second
     /// start of the app now gets no answer and shows a status. After step 3,
@@ -804,20 +941,28 @@ impl Core {
     /// can still use the data directory, so the lock stays until `abort`, a
     /// drop of the core or the end of the process. The app exits directly after the shutdown,
     /// so this costs nothing (issue #167).
-    pub async fn shutdown(&self) {
+    pub async fn shutdown(&self) -> ShutdownReport {
         let mut done = self.shut_down.lock().await;
-        if *done {
-            return;
+        if let Some(report) = *done {
+            return report;
         }
         let deadline = Instant::now() + CORE_SHUTDOWN_LIMIT;
         let reserve = deadline.checked_sub(SHUTDOWN_RESERVE).unwrap_or(deadline);
         tracing::info!("the core stops");
+        let mut in_time = true;
+        // Phone issue 0.2 (`docs/design-phone.md`, section 13.1): remote
+        // access stops first, so that no phone calls a command while the
+        // core stops.
+        if let Some(remote) = &self.remote
+            && !remote.stop().await
+        {
+            in_time = false;
+        }
         self.close_focus();
         // M4 (`docs/design-m4.md`, section 10): the notifier stops first.
         // Its task ends now, so that step 3 does not wait for it, and the
         // stops of the agents give no notice.
         self.notices.close();
-        let mut in_time = true;
 
         // 1. The supervisor and its actors.
         if tokio::time::timeout_at(reserve, self.supervisors.shutdown())
@@ -878,14 +1023,37 @@ impl Core {
                 }
             }
         }
-        if tokio::time::timeout_at(deadline, self.store.close())
-            .await
-            .is_err()
-        {
-            tracing::warn!("the store did not close in time");
-            in_time = false;
-        } else {
-            tracing::info!("the store is closed");
+        // A task of its own, so that a close that is given up goes on: the
+        // last merge of the WAL file can take longer than the time that is
+        // left on a slow disk (issue #488). No data depends on it. When the
+        // process ends first, the next start reads the WAL file.
+        let store = self.store.clone();
+        let begin = Instant::now();
+        let store_time_left = deadline.saturating_duration_since(begin);
+        let closing = tokio::spawn(async move {
+            store.close().await;
+            if Instant::now() > deadline {
+                // The shutdown gave up the wait: this line tells if the close
+                // ended before the process.
+                tracing::info!(
+                    took_ms = begin.elapsed().as_millis(),
+                    "the store is closed, after the limit of the shutdown"
+                );
+            }
+        });
+        match tokio::time::timeout_at(deadline, closing).await {
+            Ok(Ok(())) => tracing::info!("the store is closed"),
+            Ok(Err(error)) => {
+                tracing::warn!(%error, "the close of the store failed");
+                in_time = false;
+            }
+            Err(_) => {
+                tracing::warn!(
+                    left_ms = store_time_left.as_millis(),
+                    "the store did not close in time; the close goes on"
+                );
+                in_time = false;
+            }
         }
         if in_time {
             self.release_instance();
@@ -894,7 +1062,18 @@ impl Core {
                 "a shutdown step did not end in time: the data directory stays locked until the core is dropped or the process ends"
             );
         }
-        *done = true;
+        let report = ShutdownReport {
+            in_time,
+            store_time_left,
+        };
+        *done = Some(report);
+        report
+    }
+
+    /// Phone issue 0.2: the handle of remote access, when the core has
+    /// one.
+    pub fn remote_access(&self) -> Option<&RemoteAccess> {
+        self.remote.as_ref()
     }
 
     /// Stops the focus server and removes its file (`instance.rs`). The lock
@@ -959,6 +1138,10 @@ impl Core {
     /// cancelled (a time limit) loses nothing: the next call continues the
     /// work. A call after the work is done returns at once.
     ///
+    /// Phone issue 0.2: before each other step, remote access stops, as it
+    /// ends with the process at a real kill (`docs/design-phone.md`,
+    /// section 13.1).
+    ///
     /// What `abort` does not stop:
     ///
     /// - Child processes. After a real kill the watchdog and the startup sweep
@@ -974,6 +1157,10 @@ impl Core {
     /// time limit shows it. Do not call `abort` from a task of the core: the
     /// call aborts its own task and does not complete.
     pub async fn abort(&self) {
+        // Phone issue 0.2: as after a real kill, no phone connection stays.
+        if let Some(remote) = &self.remote {
+            remote.stop().await;
+        }
         let mut stop = self.stop.lock().await;
         for task in &stop.tasks {
             task.abort();
@@ -1068,6 +1255,21 @@ impl Core {
         &self.notices
     }
 
+    /// Phone issue 0.2: the fan-out point of the events
+    /// (`docs/design-phone.md`, section 6.2). Remote access adds the lanes
+    /// of each phone to it. `None` in tests of the commands that do not
+    /// give one.
+    pub fn fanout(&self) -> Option<&Arc<FanoutSink>> {
+        self.fanout.as_ref()
+    }
+
+    /// Phone issue 0.2 (`docs/design-phone.md`, section 11.1): sends
+    /// `data://changed` for `part`. A command calls it after its write
+    /// succeeded, never after a write that failed.
+    pub fn data_changed(&self, part: DataPart) {
+        self.events.emit(UiEvent::DataChanged(DataChanged { part }));
+    }
+
     /// Returns the process manager, when the core has one.
     pub fn processes(&self) -> Option<&Arc<ProcessManager>> {
         self.processes.as_ref()
@@ -1158,6 +1360,230 @@ impl CoreState {
     }
 }
 
+/// The hold on new work of the updater (`docs/design-updater.md`, section
+/// 7.1): one value, in memory only. A restart clears it.
+///
+/// The app keeps one as Tauri state (`lib.rs`), next to [`CoreState`]: it
+/// lives longer than the core, and the update service sets it. The service
+/// sets it before it sends `HubCommand::SetUpdateHold { on: true }`, and
+/// clears it after `SetUpdateHold { on: false }`. The commands that start
+/// work with no claim read it (`State<'_, UpdateHold>`) and refuse while it
+/// is on. The moderator tools `compact` and `restart` reach the hub
+/// (`HubCommand::ModeratorControl`), which refuses them by its own flag.
+#[derive(Debug, Clone, Default)]
+pub struct UpdateHold(Arc<std::sync::atomic::AtomicBool>);
+
+impl UpdateHold {
+    /// `true` while the hold is on.
+    pub fn is_on(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Turns the hold on or off. Each clone sees the change.
+    pub fn set(&self, on: bool) {
+        self.0.store(on, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The parts of the core that the update service uses
+/// (`docs/design-updater.md`, section 4): the switch in the store, the hold
+/// of the hub, and the data directory for `update.json`.
+#[async_trait::async_trait]
+impl UpdateCore for Core {
+    async fn update_settings(&self) -> std::result::Result<UpdateSettings, String> {
+        self.store
+            .update_settings()
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn save_update_settings(
+        &self,
+        settings: &UpdateSettings,
+    ) -> std::result::Result<(), String> {
+        self.store
+            .set_update_settings(settings)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn set_update_hold(
+        &self,
+        on: bool,
+    ) -> std::result::Result<Vec<WorkingMember>, HoldError> {
+        self.hub
+            .set_update_hold(on)
+            .await
+            .map_err(|error| match error {
+                HubError::Stopped => HoldError::Stopped,
+                other => HoldError::Failed(other.to_string()),
+            })
+    }
+
+    fn data_dir(&self) -> Option<PathBuf> {
+        self.data_dir.clone()
+    }
+}
+
+/// The limits of [`stop_core_for_update`] (`docs/design-updater.md`,
+/// section 7.2, steps 3 and 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StopLimits {
+    /// The stop of remote access: 500 ms.
+    pub remote: Duration,
+    /// `Core::shutdown`: it keeps its own limit of 5 s; this outer limit
+    /// adds 1 s for the close of the store.
+    pub shutdown: Duration,
+    /// The end of the watchdog: 3 s.
+    pub watchdog: Duration,
+}
+
+impl Default for StopLimits {
+    fn default() -> Self {
+        Self {
+            remote: REMOTE_STOP_LIMIT,
+            shutdown: CORE_SHUTDOWN_LIMIT + Duration::from_secs(1),
+            watchdog: WATCHDOG_END_LIMIT,
+        }
+    }
+}
+
+/// The updater (`docs/design-updater.md`, section 7.2, steps 3 and 4): stops
+/// remote access with the reason "update", runs [`Core::shutdown`], ends the
+/// watchdog, and reads the process list. After `Ok` no recorded child lives,
+/// and the install can replace the program files.
+///
+/// A late stop of remote access and a late step inside the shutdown are a
+/// warning only: the check of the children decides.
+///
+/// # Errors
+///
+/// [`StopError::ShutdownLate`] when the shutdown did not return in time,
+/// [`StopError::WatchdogLate`] when the watchdog did not end in time, and
+/// [`StopError::ChildrenAlive`] when a recorded child still lives.
+pub async fn stop_core_for_update(
+    core: &Core,
+    remote: &dyn update::RemoteAccess,
+    limits: StopLimits,
+) -> std::result::Result<(), StopError> {
+    if tokio::time::timeout(limits.remote, remote.stop_for_update())
+        .await
+        .is_err()
+    {
+        tracing::warn!("remote access did not stop in time; the core stops");
+    }
+    let report = tokio::time::timeout(limits.shutdown, core.shutdown())
+        .await
+        .map_err(|_| StopError::ShutdownLate)?;
+    if !report.in_time {
+        tracing::warn!("a step of the shutdown was late; the app checks the child processes");
+    }
+    let Some(processes) = core.processes() else {
+        return Ok(());
+    };
+    if let Err(error) = processes.end_watchdog(limits.watchdog).await {
+        tracing::error!(%error, "the watchdog did not end");
+        return Err(StopError::WatchdogLate);
+    }
+    let processes = Arc::clone(processes);
+    let alive = tokio::task::spawn_blocking(move || processes.recorded_alive())
+        .await
+        .map_err(|error| StopError::Other(error.to_string()))?;
+    if alive > 0 {
+        return Err(StopError::ChildrenAlive { count: alive });
+    }
+    Ok(())
+}
+
+/// The path of an AppImage that the app starts at `RunEvent::Exit`
+/// (`docs/design-updater.md`, section 6.3). Tauri state of the app.
+#[derive(Debug, Default)]
+pub struct RestartAtExit(std::sync::Mutex<Option<PathBuf>>);
+
+impl RestartAtExit {
+    /// Keeps `path` for the end of the app.
+    pub fn set(&self, path: PathBuf) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(path);
+    }
+
+    /// The kept path, one time.
+    pub fn take(&self) -> Option<PathBuf> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
+/// The real [`AppLife`] of the app (`docs/design-updater.md`, sections 6.4
+/// and 7.3).
+pub struct TauriLife<R: Runtime> {
+    app: AppHandle<R>,
+    remote: Arc<dyn update::RemoteAccess>,
+    package: PackageType,
+    /// The AppImage that the restart starts: `executable_path` of the
+    /// source settings, the path that the install wrote.
+    app_image: Option<PathBuf>,
+    limits: StopLimits,
+}
+
+impl<R: Runtime> TauriLife<R> {
+    /// The life of this app. `executable` is `SourceSettings::executable_path`.
+    pub fn new(
+        app: AppHandle<R>,
+        remote: Arc<dyn update::RemoteAccess>,
+        package: PackageType,
+        executable: Option<PathBuf>,
+    ) -> Self {
+        let app_image = if package == PackageType::AppImage {
+            executable
+        } else {
+            None
+        };
+        Self {
+            app,
+            remote,
+            package,
+            app_image,
+            limits: StopLimits::default(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl<R: Runtime> AppLife for TauriLife<R> {
+    async fn stop_core(&self) -> std::result::Result<(), StopError> {
+        let core = self
+            .app
+            .try_state::<CoreState>()
+            .and_then(|state| state.current())
+            .ok_or_else(|| StopError::Other("the core is not running".to_owned()))?;
+        stop_core_for_update(&core, self.remote.as_ref(), self.limits).await
+    }
+
+    /// macOS, and Windows after a failed install: `request_restart` (Tauri
+    /// starts the app at its exit). AppImage: the app starts the file itself
+    /// at `RunEvent::Exit` (`lib.rs`), with `platform::start_app_image`.
+    fn restart(&self) {
+        if self.package != PackageType::AppImage {
+            tracing::info!("the app starts again");
+            self.app.request_restart();
+            return;
+        }
+        match (&self.app_image, self.app.try_state::<RestartAtExit>()) {
+            (Some(path), Some(slot)) => {
+                tracing::info!("the app starts the AppImage again at its exit");
+                slot.set(path.clone());
+            }
+            _ => tracing::error!("no AppImage to start again; the app only exits"),
+        }
+        self.app.exit(0);
+    }
+}
+
 /// Runs `startup` in its own task. If the task panics before it sets the
 /// status, the status becomes failed, so that commands do not wait forever.
 pub async fn run_guarded<R, F>(app: AppHandle<R>, startup: F)
@@ -1210,8 +1636,20 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
     // window of the first copy to the front and exits (issue #78). When the
     // first copy does not answer (it stops, or it is busy), this copy shows a
     // status and opens nothing (issue #167).
+    // The updater (`docs/design-updater.md`, section 7.4): read
+    // `update.json` before the lock and before the database. After an
+    // install the old copy can still end: wait for its lock.
+    let version = app.package_info().version.to_string();
+    let lock_wait = {
+        let (dir, version) = (dir.clone(), version.clone());
+        tokio::task::spawn_blocking(move || UpdateAtStart::lock_wait(&dir, &version))
+            .await
+            .unwrap_or_default()
+    };
     let window_app = app.clone();
-    let (lock, focus) = match instance::claim(&dir, move || focus_main_window(&window_app)).await {
+    let claimed =
+        instance::claim_with_wait(&dir, move || focus_main_window(&window_app), lock_wait).await;
+    let (lock, focus) = match claimed {
         Ok(Claim::First { lock, focus }) => (lock, focus),
         Ok(Claim::Second { focused: true }) => {
             app.exit(0);
@@ -1226,6 +1664,21 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
     // section 12). Only the first copy gets here: a second copy never writes
     // to the file of the first copy.
     crate::logging::attach_file(&dir);
+    // `update.json` under the lock (section 7.4).
+    let update_start = {
+        let (dir, version) = (dir.clone(), version.clone());
+        tokio::task::spawn_blocking(move || UpdateAtStart::under_lock(&dir, &version))
+            .await
+            .unwrap_or_default()
+    };
+    if let Some(result) = update_start.result() {
+        // The text of a failure can hold a path: debug level only.
+        tracing::info!("the last start installed an update");
+        tracing::debug!(?result, "the last update");
+    }
+    if let Some(service) = app.try_state::<UpdateService>() {
+        service.set_last_install(update_start.result());
+    }
     // The watchdog is this binary with `--watchdog` (`main.rs`).
     let executable = match std::env::current_exe() {
         Ok(executable) => executable,
@@ -1235,6 +1688,9 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
         Ok(catalog) => catalog,
         Err(error) => return fail(app, &Error::Catalog(error)),
     };
+    // Phone issue 0.2 (`docs/design-phone.md`, section 9.1): the settings of
+    // remote access come from `remote.json`, before the core is known.
+    let remote_settings = read_remote_settings(&dir).await;
     let factories = match app_factories(&catalog) {
         Ok(factories) => factories,
         Err(error) => return fail(app, &Error::Catalog(error)),
@@ -1250,12 +1706,118 @@ pub async fn start<R: Runtime>(app: &AppHandle<R>, providers: ProviderOptions) {
     )
     .with_watchdog(executable)
     .with_instance_lock(lock)
-    .with_notifier(Arc::new(TauriDesktop::new(app.clone())));
+    .with_notifier(Arc::new(TauriDesktop::new(app.clone())))
+    .with_hub_start(update_start.hub_start());
     let config = match focus {
         Some(focus) => config.with_focus_server(focus),
         None => config,
     };
-    launch(app, config).await;
+    // The handle of remote access is Tauri state of `lib.rs`. With no
+    // handle (an app that does not manage it), no remote access starts.
+    let remote = app
+        .try_state::<RemoteAccess>()
+        .map(|access| (access.inner().clone(), remote_settings));
+    let config = match &remote {
+        Some((access, _)) => config.with_remote_access(access.clone()),
+        None => config,
+    };
+    let record_dir = config.data_dir.clone();
+    launch_with_remote(app, config, remote).await;
+    let ready = app
+        .try_state::<CoreState>()
+        .and_then(|state| state.current())
+        .is_some();
+    if ready {
+        let focus = update_start.focus_window();
+        let _ = tokio::task::spawn_blocking(move || {
+            update_start.after_complete_start(&record_dir);
+        })
+        .await;
+        if focus {
+            // macOS opens the window of the new version behind the other
+            // windows (section 7.3).
+            focus_main_window(app);
+        }
+    }
+}
+
+/// The steps of `update.json` at a start (`docs/design-updater.md`, section
+/// 7.4). `state::start` and the tests run the same code (review of PR #579).
+#[derive(Debug, Clone, Default)]
+pub struct UpdateAtStart {
+    record: Option<record::InstallRecord>,
+    facts: record::StartFacts,
+}
+
+impl UpdateAtStart {
+    /// Before the lock of the data directory: the wait for the lock
+    /// (section 7.3). It reads the file and changes nothing, because a
+    /// second copy of the app never changes the files of the first copy.
+    pub fn lock_wait(data_dir: &Path, version: &str) -> Duration {
+        let record = record::read(data_dir);
+        if record::start_facts(record.as_ref(), version).wait_for_lock {
+            record::LOCK_WAIT_AFTER_UPDATE
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    /// Under the lock of the data directory: reads the record again (the
+    /// old process can have written it since the first read), deletes a
+    /// damaged file, and marks the record of the first start after an
+    /// install as seen, so that a second start (after a crash of this one)
+    /// is a normal start (section 7.1).
+    pub fn under_lock(data_dir: &Path, version: &str) -> Self {
+        let record = record::read_and_clean(data_dir);
+        let facts = record::start_facts(record.as_ref(), version);
+        if let Some(seen) = record.as_ref().filter(|_| facts.after_update) {
+            record::mark_seen(data_dir, seen);
+        }
+        Self { record, facts }
+    }
+
+    /// The start of the hub: `after_update` only at the first start after
+    /// an install of this app.
+    pub fn hub_start(&self) -> HubStart {
+        HubStart {
+            after_update: self.facts.after_update,
+        }
+    }
+
+    /// The result of the last install for the UI.
+    pub fn result(&self) -> Option<InstallResult> {
+        self.facts.result.clone()
+    }
+
+    /// The window comes to the front at the first start after an install
+    /// (section 7.3).
+    pub fn focus_window(&self) -> bool {
+        self.facts.after_update && self.facts.result.is_some()
+    }
+
+    /// After a complete start: deletes the record. The result stays in the
+    /// memory of the update service until the user closes it.
+    pub fn after_complete_start(&self, data_dir: &Path) {
+        if self.record.is_some() {
+            record::delete(data_dir);
+        }
+    }
+}
+
+/// Reads the settings of remote access ([`remote::settings`]) in at most
+/// [`remote::SETTINGS_LIMIT`]. A read that does not end in time means
+/// "off": a failure of remote access never stops the start of the core
+/// (`docs/design-phone.md`, section 4.2).
+async fn read_remote_settings(data_dir: &Path) -> RemoteSettings {
+    match tokio::time::timeout(remote::SETTINGS_LIMIT, remote::settings(data_dir)).await {
+        Ok(settings) => settings,
+        Err(_) => {
+            tracing::warn!(
+                "the settings of remote access were not read in time; remote access stays off"
+            );
+            RemoteSettings::OFF
+        }
+    }
 }
 
 /// The factory of each provider of the build, each with its catalog entry
@@ -1339,8 +1901,20 @@ pub async fn start_in<R: Runtime>(app: &AppHandle<R>, data_dir: &Path, providers
 
 /// Starts the core of `config`, sets the status in [`CoreState`], and on
 /// success sends `core://ready` (step 10 of `docs/design.md`, section 4.4).
-/// A failed step sets the failed status with its reason.
+/// A failed step sets the failed status with its reason. It starts no
+/// remote access: only [`start`] does that.
 pub async fn launch<R: Runtime>(app: &AppHandle<R>, config: CoreConfig) {
+    launch_with_remote(app, config, None).await;
+}
+
+/// [`launch`], then, with `remote`, the start of remote access after the
+/// core is ready (`docs/design-phone.md`, section 4.2). A failure of remote
+/// access never fails the start of the core.
+async fn launch_with_remote<R: Runtime>(
+    app: &AppHandle<R>,
+    config: CoreConfig,
+    remote: Option<(RemoteAccess, RemoteSettings)>,
+) {
     let core = match Core::start_with(config).await {
         Ok(core) => Arc::new(core),
         Err(error) => return fail(app, &error),
@@ -1359,7 +1933,19 @@ pub async fn launch<R: Runtime>(app: &AppHandle<R>, config: CoreConfig) {
         core.shutdown().await;
         return;
     };
-    state.set_ready(core);
+    // The updater (`docs/design-updater.md`, sections 8.1 and 8.3): the
+    // start is complete. The key `app.lastStartedVersion`, then the removal
+    // of the older database copies. A failure is only logged.
+    match core.store().complete_start().await {
+        Ok(removed) if removed != Removed::default() => {
+            tracing::info!(?removed, "older database copies are removed");
+        }
+        Ok(_) => {}
+        Err(error) => {
+            tracing::warn!(%error, "the end of the start could not clean the database copies")
+        }
+    }
+    state.set_ready(Arc::clone(&core));
     // The smoke test of the release reads the pid from this line
     // (`docs/design-m4.md`, section 11.3).
     tracing::info!(
@@ -1370,6 +1956,82 @@ pub async fn launch<R: Runtime>(app: &AppHandle<R>, config: CoreConfig) {
 
     if let Err(error) = events::emit_core_ready(app, &info) {
         tracing::error!(%error, "cannot send the core ready event");
+    }
+    // Phone issue 0.2: remote access starts after the core is ready.
+    if let Some((access, settings)) = remote {
+        // Issue 2.1: the bridge reads the update hold of the app before the
+        // commands that start new work (`docs/design-updater.md`, 7.1).
+        let hold = app
+            .try_state::<UpdateHold>()
+            .map(|hold| hold.inner().clone())
+            .unwrap_or_default();
+        start_remote(&core, &access, settings, hold).await;
+    }
+    // The updater starts after `core://ready` (`docs/design-updater.md`,
+    // section 4). It does not start when the start of the core failed.
+    if let Some(service) = app.try_state::<UpdateService>() {
+        service.start(core as Arc<dyn UpdateCore>).await;
+    }
+}
+
+/// Starts remote access in its place `access`, and gives the notifier its
+/// hook for the phones. `false` when the core stops already: then remote
+/// access stops at once and the notifier gets no hook.
+async fn start_remote(
+    core: &Arc<Core>,
+    access: &RemoteAccess,
+    settings: RemoteSettings,
+    hold: UpdateHold,
+) -> bool {
+    // Issue #598: the warning of section 19.3 names the CLIs by the texts
+    // `remoteNote` of the catalog; `src/remote/` never reads the catalog.
+    let notes = core.providers().catalog().remote_notes();
+    let service = RemoteService::start(core, settings, hold, notes);
+    let hook = Arc::new(PhoneNoticeHook(Arc::downgrade(&service)));
+    match access.attach(service) {
+        Err(service) => {
+            remote::stop_service(&service).await;
+            false
+        }
+        Ok(()) => {
+            // Issue 2.1 (`docs/design-phone.md`, section 17, the first way):
+            // `state.rs` sets the hook of the notifier; `src/remote/` never
+            // gets the `Notices` object.
+            core.notices().set_phone_notices(Some(hook));
+            true
+        }
+    }
+}
+
+/// Phone issue 2.1 (`docs/design-phone.md`, section 17): the hook of the
+/// notifier for the phones. The notifier applies each rule of the desktop
+/// (also the switches and "quiet") before it calls the hook, so a phone
+/// never gets a kind that the computer turned off. It holds the service
+/// only weakly and never waits.
+struct PhoneNoticeHook(std::sync::Weak<RemoteService>);
+
+impl PhoneNotices for PhoneNoticeHook {
+    fn notice(&self, notice: &PhoneNotice) {
+        if let Some(service) = self.0.upgrade() {
+            service.phone_notice(
+                notice_kind_text(notice.kind),
+                notice.room.as_str(),
+                &notice.room_name,
+                notice.member_name.as_deref(),
+                notice.count,
+            );
+        }
+    }
+}
+
+/// The text of a notice kind in the frame `Notice` (`kind`, section 7.2).
+fn notice_kind_text(kind: NoticeKind) -> &'static str {
+    match kind {
+        NoticeKind::Approval => "approval",
+        NoticeKind::AgentError => "agent_error",
+        NoticeKind::Guardrail => "guardrail",
+        NoticeKind::Quiet => "quiet",
+        NoticeKind::ApiKeyRoute => "api_key_route",
     }
 }
 
@@ -1838,6 +2500,116 @@ mod tests {
         (store, providers, events)
     }
 
+    /// Phone issue 0.2 (`docs/design-phone.md`, section 13.1): `shutdown`
+    /// takes remote access from its handle and closes the place, so that a
+    /// service that comes later is given back. A stub cannot show "first";
+    /// issue 1.1 tests the order with a real service.
+    #[tokio::test]
+    async fn the_shutdown_stops_remote_access_and_closes_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = base(dir.path()).await;
+        let access = RemoteAccess::default();
+        let core = Arc::new(Core::from_parts(
+            parts(&base).with_remote_access(access.clone()),
+        ));
+        assert!(core.remote_access().is_some());
+        access
+            .attach(RemoteService::start(
+                &core,
+                RemoteSettings::OFF,
+                UpdateHold::default(),
+                Vec::new(),
+            ))
+            .unwrap();
+        assert!(access.service().is_some());
+        core.shutdown().await;
+        assert!(access.service().is_none());
+        assert!(
+            access
+                .attach(RemoteService::start(
+                    &core,
+                    RemoteSettings::OFF,
+                    UpdateHold::default(),
+                    Vec::new()
+                ))
+                .is_err()
+        );
+    }
+
+    /// Round 1 review of PR #600 (mutation R19): the start of remote access
+    /// gives the notifier its hook for the phones, and a core that stops
+    /// already gives none.
+    #[tokio::test]
+    async fn the_start_of_remote_access_gives_the_notifier_its_phone_hook() {
+        #[derive(Default)]
+        struct Recording(std::sync::Mutex<Vec<bool>>);
+        #[async_trait::async_trait]
+        impl Notices for Recording {
+            async fn send_test(&self) -> std::result::Result<(), crate::notify::NotifyError> {
+                Ok(())
+            }
+            fn set_phone_notices(&self, phones: Option<Arc<dyn PhoneNotices>>) {
+                self.0.lock().unwrap().push(phones.is_some());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let base = base(dir.path()).await;
+        let recording = Arc::new(Recording::default());
+        let access = RemoteAccess::default();
+        let core = Arc::new(Core::from_parts(
+            parts(&base)
+                .with_remote_access(access.clone())
+                .with_notices(Arc::clone(&recording) as Arc<dyn Notices>),
+        ));
+        assert!(start_remote(&core, &access, RemoteSettings::OFF, UpdateHold::default()).await);
+        assert_eq!(*recording.0.lock().unwrap(), vec![true]);
+        core.shutdown().await;
+        // After the shutdown the place is closed: no hook.
+        assert!(!start_remote(&core, &access, RemoteSettings::OFF, UpdateHold::default()).await);
+        assert_eq!(
+            recording
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|set| **set)
+                .count(),
+            1
+        );
+    }
+
+    /// Phone issue 0.2: `abort`, the test form of a kill, also stops remote
+    /// access, as a kill ends it with the process.
+    #[tokio::test]
+    async fn abort_stops_remote_access_and_closes_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = base(dir.path()).await;
+        let access = RemoteAccess::default();
+        let core = Arc::new(Core::from_parts(
+            parts(&base).with_remote_access(access.clone()),
+        ));
+        access
+            .attach(RemoteService::start(
+                &core,
+                RemoteSettings::OFF,
+                UpdateHold::default(),
+                Vec::new(),
+            ))
+            .unwrap();
+        core.abort().await;
+        assert!(access.service().is_none());
+        assert!(
+            access
+                .attach(RemoteService::start(
+                    &core,
+                    RemoteSettings::OFF,
+                    UpdateHold::default(),
+                    Vec::new()
+                ))
+                .is_err()
+        );
+    }
+
     fn parts(base: &(Store, Arc<ProviderService>, Arc<dyn EventSink>)) -> CoreParts {
         let (hub, _rx) = HubHandle::channel(1);
         let (supervisors, _rx) = supervisor_channel();
@@ -2018,5 +2790,23 @@ mod tests {
                 "round {round}: a caller returned early"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod update_hold_tests {
+    use super::UpdateHold;
+
+    /// `docs/design-updater.md`, section 7.1: off at the start, and each
+    /// clone sees a change.
+    #[test]
+    fn the_hold_is_off_at_the_start_and_shared_by_its_clones() {
+        let hold = UpdateHold::default();
+        let clone = hold.clone();
+        assert!(!hold.is_on());
+        hold.set(true);
+        assert!(clone.is_on());
+        clone.set(false);
+        assert!(!hold.is_on());
     }
 }

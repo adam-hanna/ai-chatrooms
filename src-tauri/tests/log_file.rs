@@ -306,7 +306,8 @@ fn a_second_copy_writes_no_file() {
         assert_eq!(found.len(), 1, "{needle}: {found:?}");
         found[0]
     };
-    let claim = at("instance::claim(");
+    // The updater (issue U5) waits for the lock after an install.
+    let claim = at("instance::claim_with_wait(");
     let first = at("Ok(Claim::First { lock, focus }) => (lock, focus),");
     let focused = at("Ok(Claim::Second { focused: true }) => {");
     let not_focused = at("Ok(Claim::Second { focused: false }) => {");
@@ -314,6 +315,15 @@ fn a_second_copy_writes_no_file() {
     let attach = at("logging::attach_file(&dir);");
     assert!(claim < first && first < focused && focused < not_focused && not_focused < failed);
     assert!(failed < attach, "attach_file comes after the claim");
+    // The updater (review of PR #579, P3-5): the read of `update.json`
+    // before the claim changes nothing; the steps that write or delete it
+    // come after the arms of a second copy.
+    assert!(at("UpdateAtStart::lock_wait(") < claim);
+    assert!(failed < at("UpdateAtStart::under_lock("));
+    // The hub of the start gets the facts of the last install (issue #585):
+    // its "after an update" start comes from the record that `under_lock`
+    // read, not from a fixed value.
+    assert!(at("UpdateAtStart::under_lock(") < at(".with_hub_start(update_start.hub_start())"));
     // Both arms of a second copy end the start.
     for arm in [&body[focused..not_focused], &body[not_focused..failed]] {
         assert!(arm.contains("return"), "{arm}");
@@ -435,6 +445,7 @@ async fn one_turn_logged(rust_log: &str) -> String {
     let snapshot = core
         .hub()
         .create_room(NewRoom {
+            full_auto: false,
             name: "room".into(),
             brief: String::new(),
             repo_path: repo.to_string_lossy().into_owned(),

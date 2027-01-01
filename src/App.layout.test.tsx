@@ -179,6 +179,7 @@ const AGENT_API: AgentViewApi = {
   readTurn: () => Promise.resolve(turn("t1")),
   readTurnRow: () => Promise.resolve(row(0, "plan", {})),
   readRoomEvents: () => Promise.resolve([]),
+  sendOpenPart: () => Promise.resolve(),
 };
 
 /** Starts the app on a fake core, and shows the room `ROOM_ID`. */
@@ -186,6 +187,9 @@ async function startRoom(room: RoomSummary, members: MemberView[]) {
   const core = new FakeCore();
   const view = render(<App api={core.api} agentApi={AGENT_API} />);
   await settle(() => core.listen());
+  // Phone issue 1.3: a person is at the window (an input in the last 2
+  // minutes), so the shown room is marked read.
+  fireEvent.pointerDown(window);
   await waitForCall(core, "listRooms");
   await settle(() => {
     core.resolve("appInfo", INFO);
@@ -402,5 +406,192 @@ describe("the composer in the app (issue #441)", () => {
     expect(container.querySelector(".room-members")).toBe(members);
     expect(container.querySelector(".timeline-scroll")).toBe(timeline);
     expect(screen.getByText("To: impl.")).not.toBeNull();
+  });
+});
+
+/** The rules inside each `@media (max-height: 520px)` block: a phone on its side. */
+function sideRules(): Rule[] {
+  return Object.entries(CSS).flatMap(([file, text]) => {
+    const plain = text.replace(/\/\*[\s\S]*?\*\//g, "");
+    const found: Rule[] = [];
+    let at = plain.indexOf("@media (max-height: 520px)");
+    while (at !== -1) {
+      const open = plain.indexOf("{", at);
+      let depth = 1;
+      let end = open + 1;
+      while (depth > 0 && end < plain.length) {
+        if (plain[end] === "{") depth += 1;
+        if (plain[end] === "}") depth -= 1;
+        end += 1;
+      }
+      const inner = plain.slice(open + 1, end - 1);
+      for (const rule of RULES.filter((item) => item.file === file)) {
+        if (inner.includes(`${rule.selector}`) && !found.includes(rule)) found.push(rule);
+      }
+      at = plain.indexOf("@media (max-height: 520px)", end);
+    }
+    return found;
+  });
+}
+
+/** The weight of a selector: its classes, attributes and pseudo-classes. */
+function weight(selector: string): number {
+  return (selector.match(/[.[]|:(?!:)/g) ?? []).length;
+}
+
+function sets(rule: Rule, values: string[]): boolean {
+  return ["overflow", "overflow-x", "overflow-y"].some((property) =>
+    values.some((value) => (rule.body.get(property) ?? "").split(/\s+/).includes(value)),
+  );
+}
+
+// The pages of the phone (review of PR #594, P2-A): a page under another page
+// stays mounted (App.tsx, `PageSlot`). On a phone on its side the page of a
+// room scrolls as a whole. When the shell scrolled, the list under the room
+// made the page scroll into a blank area, and lost its own scroll place.
+describe("the pages of the phone: a hidden page never adds to the height of the screen", () => {
+  const slotRules = RULES.filter((rule) => lastClasses(rule.selector)?.includes("phone-slot"));
+
+  test("the shell never scrolls: each page scrolls in its own slot", () => {
+    const shell = RULES.filter((rule) => lastClasses(rule.selector)?.includes("phone-app"));
+    expect(shell.length).toBeGreaterThan(0);
+    for (const rule of shell) {
+      expect(sets(rule, ["auto", "scroll", "visible"]), rule.selector).toBe(false);
+    }
+  });
+
+  test("a page slot always clips or scrolls its content", () => {
+    expect(slotRules.length).toBeGreaterThan(0);
+    for (const rule of slotRules) {
+      expect(sets(rule, ["visible"]), rule.selector).toBe(false);
+    }
+  });
+
+  test("on its side the slot of a room is the scroller", () => {
+    const side = sideRules();
+    expect(side.map((rule) => rule.selector)).toContain(
+      '[data-form="phone"] .phone-slot.phone-slot-room',
+    );
+    const room = side.find((rule) => rule.selector.endsWith(".phone-slot.phone-slot-room"));
+    expect(room?.body.get("overflow-y")).toBe("auto");
+  });
+
+  test("on its side the slot of a page of forms is the scroller (phone issue 3.3)", () => {
+    const side = sideRules();
+    expect(side.map((rule) => rule.selector)).toContain(
+      '[data-form="phone"] .phone-slot.phone-slot-page',
+    );
+    const page = side.find((rule) => rule.selector.endsWith(".phone-slot.phone-slot-page"));
+    expect(page?.body.get("overflow-y")).toBe("auto");
+  });
+
+  test("the rule of a hidden slot outweighs each other rule of a slot", () => {
+    const hidden = slotRules.filter((rule) =>
+      lastClasses(rule.selector)?.includes("phone-slot-under"),
+    );
+    expect(hidden).toHaveLength(1);
+    const under = hidden[0];
+    if (under === undefined) throw new Error("no rule of a hidden slot");
+    expect(under.body.get("overflow")).toBe("hidden");
+    expect(under.body.get("position")).toBe("absolute");
+    for (const rule of slotRules) {
+      if (rule === under || !sets(rule, ["auto", "scroll", "hidden", "visible"])) continue;
+      expect(weight(rule.selector), rule.selector).toBeLessThan(weight(under.selector));
+    }
+  });
+});
+
+/** The rules inside each `@media` block of one file whose query is `query`. */
+function mediaRules(file: string, query: string): Rule[] {
+  const text = (CSS[file] ?? "").replace(/\/\*[\s\S]*?\*\//g, "");
+  const found: Rule[] = [];
+  let at = text.indexOf(`@media ${query} {`);
+  while (at !== -1) {
+    const open = text.indexOf("{", at);
+    let depth = 1;
+    let end = open + 1;
+    while (depth > 0 && end < text.length) {
+      if (text[end] === "{") depth += 1;
+      if (text[end] === "}") depth -= 1;
+      end += 1;
+    }
+    const inner = text.slice(open + 1, end - 1);
+    for (const match of inner.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      const body = new Map(
+        (match[2] ?? "")
+          .split(";")
+          .map((line) => line.trim())
+          .filter((line) => line.includes(":"))
+          .map(
+            (line) =>
+              [
+                line.slice(0, line.indexOf(":")).trim(),
+                line.slice(line.indexOf(":") + 1).trim(),
+              ] as const,
+          ),
+      );
+      for (const selector of (match[1] ?? "").split(",")) {
+        if (selector.trim().length > 0)
+          found.push({ file, selector: selector.trim().replace(/\s+/g, " "), body });
+      }
+    }
+    at = text.indexOf(`@media ${query} {`, end);
+  }
+  return found;
+}
+
+// Upright with the keyboard open, a phone 360 CSS px wide has a page of 520 px
+// or less, so the rules of a low screen apply. Enter adds a line on a phone,
+// so only Send sends, and Send must be in view (review of PR #635, verify
+// round 3, P2-1). A headless Chrome check (the PR) measured Send in view at
+// 320 x 357, 360 x 496 and 360 x 468, and no change at 384 x 522 and wider.
+describe("the keyboard on a low, narrow phone screen", () => {
+  const query = "(max-height: 520px) and (max-width: 480px)";
+  const room = mediaRules("/src/features/room/room.phone.css", query);
+  const shell = mediaRules("/src/App.phone.css", query);
+  const focus = ":has(.room-composer textarea:focus)";
+
+  test("only the focus of the text field hides the facts, the switch and the signs", () => {
+    for (const name of ["room-phone-facts", "room-switch", "room-phone-signs"]) {
+      const hides = room.filter(
+        (rule) => lastClasses(rule.selector)?.includes(name) && rule.body.get("display") === "none",
+      );
+      expect(hides.length, name).toBe(1);
+      for (const rule of hides) expect(rule.selector, name).toContain(focus);
+    }
+  });
+
+  // Verify round 4, P3-1: 48 px more for the messages while typing. "Filters: on" stays.
+  test("only the focus of the text field hides the Filters row, and only with no filter on", () => {
+    const hides = room.filter(
+      (rule) =>
+        /\.timeline-filter-bar(?![\w-])/.test(rule.selector) && rule.body.get("display") === "none",
+    );
+    expect(hides.map((rule) => rule.selector.replace(/\s+/g, " ").trim())).toEqual([
+      `[data-form="phone"] .room-phone${focus} .timeline-filter-bar:not(.timeline-filter-bar-on)`,
+    ]);
+  });
+
+  test("the view fills the slot of the room, and the slot is a size container", () => {
+    const views = room.filter((rule) => lastClasses(rule.selector)?.includes("room-views"));
+    expect(views.map((rule) => rule.body.get("height"))).toEqual([
+      "calc(100cqh - var(--room-phone-side-line))",
+    ]);
+    const slot = shell.filter((rule) => lastClasses(rule.selector)?.includes("phone-slot-room"));
+    expect(slot.map((rule) => rule.body.get("container-type"))).toEqual(["size"]);
+  });
+
+  test("the count of the requests leaves the line of the room only for the bar of all rooms", () => {
+    const count = room.filter((rule) =>
+      lastClasses(rule.selector)?.includes("room-phone-requests"),
+    );
+    expect(count.map((rule) => rule.body.get("display"))).toEqual(["none"]);
+    const bar = shell.filter((rule) => lastClasses(rule.selector)?.includes("phone-approvals-bar"));
+    expect(bar.map((rule) => rule.body.get("display"))).toEqual(["block"]);
+    // The bar of the narrow block comes after the rule of a low screen that hides it, with the same weight.
+    const text = CSS["/src/App.phone.css"] ?? "";
+    expect(text.lastIndexOf(`@media ${query}`)).toBeGreaterThan(
+      text.indexOf("@media (max-height: 520px) {"),
+    );
   });
 });

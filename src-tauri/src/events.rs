@@ -10,24 +10,33 @@
 //! must have a command that returns the same state. The UI listens first and then
 //! calls the command.
 //!
-//! The core sends each event except `core://ready` through [`EventSink`]. The
+//! The core sends each event except `core://ready` and `update://changed`
+//! through [`EventSink`]. `update://changed` must also go out while the core
+//! stops (`docs/design-updater.md`, section 4.2), so it uses
+//! `AppHandle::emit` ([`emit_update_changed`]). The
 //! hub, the supervisor and `cli_env` hold an `Arc<dyn EventSink>`. The app gives
-//! them a [`TauriSink`]. Tests give them a [`RecordingSink`].
+//! them a [`TauriSink`] behind a [`FanoutSink`] (`docs/design-phone.md`,
+//! section 6.2). Tests give them a [`RecordingSink`].
 
 use std::collections::VecDeque;
+use std::fmt;
 use std::marker::PhantomData;
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Runtime};
 
+use aichatrooms_remote::surface::phone_may_get;
+use aichatrooms_remote::view::RemoteAccessView;
+
 use crate::commands::AppInfo;
 use crate::error::Result;
 use crate::model::{
     ActivityEvent, ApprovalView, MemberView, MessageView, ProviderStatus, RoomDeleted,
-    RoomEventView, RoomSummary,
+    RoomEventView, RoomSummary, UpdateStatus,
 };
 
 // The event names. One on each line, in alphabetical order of the name.
@@ -41,6 +50,11 @@ pub const CORE_READY: &str = "core://ready";
 /// enough, or Tauri could not send them. The UI must read each snapshot
 /// again. The payload is [`CoreResync`].
 pub const CORE_RESYNC: &str = "core://resync";
+/// Phone issue 0.2 (`docs/design-phone.md`, section 11.1): a command wrote a
+/// part of the data that has no event of its own, for example the defaults
+/// for new agents. The payload is [`DataChanged`]. It holds no value: a
+/// screen that shows the part reads it again with its command.
+pub const DATA_CHANGED: &str = "data://changed";
 /// A driver event of a turn. The payload is [`ActivityEvent`]. It is the only
 /// event with no command that returns the same state: it is a live view. A
 /// lost activity event loses only live text. `get_room` gives the state of
@@ -54,6 +68,11 @@ pub const MEMBER_CHANGED: &str = "member://changed";
 pub const MESSAGE_APPENDED: &str = "message://appended";
 /// A refresh of the providers ended. The payload is a list of [`ProviderStatus`].
 pub const PROVIDERS_CHANGED: &str = "providers://changed";
+/// Phone issue 0.2 (`docs/design-phone.md`, section 5.3): the state of remote
+/// access changed. The payload is the full [`RemoteAccessView`]. The command
+/// `get_remote_access` returns the same state. Desktop only: it holds the
+/// live pairing code, so [`FanoutSink`] gives it to no phone.
+pub const REMOTE_CHANGED: &str = "remote://changed";
 /// A room is made, or its state, settings, brief, quiet flag, needs-routing
 /// count, read `seq` or close proposal changed. The payload is
 /// [`RoomSummary`].
@@ -66,6 +85,12 @@ pub const ROOM_DELETED: &str = "room://deleted";
 /// payload is [`RoomEventView`]. The command `read_room_events` returns the
 /// same state.
 pub const ROOM_EVENT: &str = "room://event";
+/// The updater: its state changed (`docs/design-updater.md`, section 4.2).
+/// The payload is the full [`UpdateStatus`]. The command
+/// `get_update_status` returns the same state. It goes out with
+/// [`emit_update_changed`], not through [`EventSink`]. Desktop only: no
+/// phone gets it.
+pub const UPDATE_CHANGED: &str = "update://changed";
 
 /// Sends the [`CORE_READY`] event to all windows.
 ///
@@ -77,6 +102,17 @@ pub fn emit_core_ready<R: Runtime>(app: &AppHandle<R>, info: &AppInfo) -> Result
     Ok(())
 }
 
+/// Sends the [`UPDATE_CHANGED`] event to all windows. It needs no core, so
+/// it also works while the core stops.
+///
+/// # Errors
+///
+/// Returns an error when Tauri cannot send the event.
+pub fn emit_update_changed<R: Runtime>(app: &AppHandle<R>, status: &UpdateStatus) -> Result<()> {
+    app.emit(UPDATE_CHANGED, status)?;
+    Ok(())
+}
+
 /// The payload of [`CORE_RESYNC`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(test, derive(ts_rs::TS), ts(export))]
@@ -85,6 +121,40 @@ pub struct CoreResync {
     /// The count of state events that the core did not send since the last
     /// `core://resync`.
     pub lost: u32,
+}
+
+/// The part of the data that a [`DATA_CHANGED`] event names
+/// (`docs/design-phone.md`, section 11.1). Each part has its read command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "snake_case")]
+pub enum DataPart {
+    /// `get_agent_defaults`. `set_agent_defaults` changes it.
+    AgentDefaults,
+    /// `get_room_defaults`. `set_room_defaults` changes it.
+    RoomDefaults,
+    /// `get_notification_settings`. `set_notification_settings` changes it.
+    Notifications,
+    /// `get_provider_settings`. `set_provider_settings` and
+    /// `set_api_key_fallback` change it.
+    Providers,
+    /// `get_repo_trust`. `set_repo_trust` changes it.
+    RepoTrust,
+    /// `list_approval_rules`. "Always allow" in `answer_approval` and
+    /// `revoke_approval_rule` change it.
+    ApprovalRules,
+    /// `list_templates`. `save_template` and `delete_template` change it.
+    Templates,
+    /// `worktree_status`. `delete_worktree` changes it.
+    Worktrees,
+}
+
+/// The payload of [`DATA_CHANGED`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct DataChanged {
+    pub part: DataPart,
 }
 
 /// An event of the core for the UI, except `core://ready` and
@@ -101,6 +171,10 @@ pub enum UiEvent {
     ApprovalChanged(ApprovalView),
     /// M4 (`docs/design-m4.md`, section 3.4).
     RoomDeleted(RoomDeleted),
+    /// Phone issue 0.2 (`docs/design-phone.md`, section 11.1).
+    DataChanged(DataChanged),
+    /// Phone issue 0.2 (`docs/design-phone.md`, section 5.3). Desktop only.
+    RemoteChanged(Box<RemoteAccessView>),
 }
 
 impl UiEvent {
@@ -115,6 +189,8 @@ impl UiEvent {
             Self::RoomEvent(_) => ROOM_EVENT,
             Self::ApprovalChanged(_) => APPROVAL_CHANGED,
             Self::RoomDeleted(_) => ROOM_DELETED,
+            Self::DataChanged(_) => DATA_CHANGED,
+            Self::RemoteChanged(_) => REMOTE_CHANGED,
         }
     }
 
@@ -130,6 +206,233 @@ impl UiEvent {
 /// when it sees a gap or gets `core://resync` (design 8.2 and 8.3).
 pub trait EventSink: Send + Sync {
     fn emit(&self, event: UiEvent);
+}
+
+/// The fan-out point of the events (`docs/design-phone.md`, section 6.2).
+///
+/// It holds one target for the window (the [`TauriSink`] of the app) and a
+/// list of other targets: the lanes of each connected phone (issue 2.1).
+/// `emit` takes one lock, gives the event to the window and to each other
+/// target, and returns. It does no other work under the lock and never
+/// waits, so each screen sees the same order and a slow phone never delays
+/// the window, the hub or another phone. Each target must therefore keep
+/// the rule of [`EventSink::emit`]: it never waits. Two more rules hold for
+/// each target, because its `emit` runs under the lock:
+///
+/// - It never calls back into the same `FanoutSink` (`emit`, `add_target`,
+///   `remove_target`, `target_count`): the lock is not reentrant, so the
+///   thread would lock itself.
+/// - It never panics: a panic under the lock goes into the caller of
+///   `emit`, for example the task of the hub.
+///
+/// The `lost` mark of the activity lane (`ActivityEvent::lost`) is not a
+/// part of an event that `emit` gets: each lane sets it when it drops an
+/// activity event. So `FanoutSink` passes each activity event as it is, and
+/// the lanes of a phone (issue 2.1) set their own mark.
+///
+/// An add or a remove of a target takes the same lock, so a new target gets
+/// each event that `emit` starts after the add, and no event before it.
+///
+/// The window gets each event. Another target gets only an event that the
+/// surface lets a phone get ([`phone_may_get`]): never `remote://changed`,
+/// which holds the live pairing code. The target of a phone applies the
+/// rule of the open room itself (section 6.3).
+///
+/// Issue 2.1 adds a second kind of target, [`PhoneTarget`] (the lanes of a
+/// phone). `emit` makes one [`PhoneEvent`] before the lock, only when a
+/// phone target is there, and gives each phone an `Arc` of it under the
+/// lock: the JSON of a large message body is made one time, and no copy is
+/// made for each phone.
+pub struct FanoutSink {
+    targets: Mutex<Targets>,
+    /// The count of phone targets. `emit` reads it before the lock, so that
+    /// it makes the [`PhoneEvent`] outside the lock, and only when a phone
+    /// is there.
+    phones: AtomicUsize,
+}
+
+/// The targets of a [`FanoutSink`].
+struct Targets {
+    window: Arc<dyn EventSink>,
+    others: Vec<(TargetId, Arc<dyn EventSink>)>,
+    /// Issue 2.1: the second kind of target, the lanes of a phone. Each one
+    /// gets the same shared [`PhoneEvent`].
+    phones: Vec<(TargetId, Arc<dyn PhoneTarget>)>,
+    next: u64,
+}
+
+/// The ID of a target that [`FanoutSink::add_target`] or
+/// [`FanoutSink::add_phone`] added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TargetId(u64);
+
+/// Phone issue 2.1 (`docs/design-phone.md`, section 6.2): one event for each
+/// phone, made one time for all phones and outside the lock of
+/// [`FanoutSink::emit`]. Each phone target gets an `Arc` of it, so a large
+/// message body is never copied once for each phone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PhoneEvent {
+    /// A state event, with the JSON of its payload as the window gets it.
+    State {
+        name: &'static str,
+        payload: Box<str>,
+    },
+    /// A `member://activity` event. The lanes of a phone apply the rule of
+    /// the open room and the join of live texts to it, and write its JSON
+    /// at the send.
+    Activity(ActivityEvent),
+    /// A state event whose payload did not serialize. A phone gets a
+    /// `core://resync` in its place.
+    Unwritable { name: &'static str },
+}
+
+impl PhoneEvent {
+    /// The event for the phones. The caller checks [`phone_may_get`] first:
+    /// `remote://changed` never gets here.
+    pub fn of(event: &UiEvent) -> Self {
+        if let UiEvent::Activity(activity) = event {
+            return Self::Activity(activity.clone());
+        }
+        let name = event.name();
+        match payload_json(event) {
+            Ok(payload) => Self::State {
+                name,
+                payload: payload.into_boxed_str(),
+            },
+            Err(error) => {
+                tracing::warn!(event = name, %error, "an event for the phones did not serialize");
+                Self::Unwritable { name }
+            }
+        }
+    }
+
+    /// The event name.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::State { name, .. } | Self::Unwritable { name } => name,
+            Self::Activity(_) => MEMBER_ACTIVITY,
+        }
+    }
+}
+
+/// The JSON of the payload of `event`, as the window gets it.
+///
+/// # Errors
+///
+/// The error of `serde_json`.
+pub fn payload_json(event: &UiEvent) -> serde_json::Result<String> {
+    match event {
+        UiEvent::RoomChanged(room) => serde_json::to_string(room),
+        UiEvent::MemberChanged(member) => serde_json::to_string(member),
+        UiEvent::MessageAppended(message) => serde_json::to_string(message),
+        UiEvent::Activity(activity) => serde_json::to_string(activity),
+        UiEvent::ProvidersChanged(providers) => serde_json::to_string(providers),
+        UiEvent::RoomEvent(event) => serde_json::to_string(event),
+        UiEvent::ApprovalChanged(approval) => serde_json::to_string(approval),
+        UiEvent::RoomDeleted(deleted) => serde_json::to_string(deleted),
+        UiEvent::DataChanged(changed) => serde_json::to_string(changed),
+        UiEvent::RemoteChanged(view) => serde_json::to_string(view),
+    }
+}
+
+/// Phone issue 2.1: the lanes of one phone, as a target of [`FanoutSink`].
+/// `push` runs under the lock of `emit`, so it keeps the rules of a target:
+/// it never waits, never calls back into the same `FanoutSink`, and never
+/// panics.
+pub trait PhoneTarget: Send + Sync {
+    fn push(&self, event: &Arc<PhoneEvent>);
+}
+
+impl FanoutSink {
+    /// A fan-out point with the window as its only target.
+    pub fn new(window: Arc<dyn EventSink>) -> Self {
+        Self {
+            targets: Mutex::new(Targets {
+                window,
+                others: Vec::new(),
+                phones: Vec::new(),
+                next: 0,
+            }),
+            phones: AtomicUsize::new(0),
+        }
+    }
+
+    /// Adds a target, under the lock of `emit`. It gets each event that
+    /// `emit` starts after this call.
+    pub fn add_target(&self, target: Arc<dyn EventSink>) -> TargetId {
+        let mut targets = self.lock();
+        let id = TargetId(targets.next);
+        targets.next += 1;
+        targets.others.push((id, target));
+        id
+    }
+
+    /// Phone issue 2.1: adds the lanes of a phone, under the lock of `emit`.
+    /// They get each event that `emit` starts after this call and that a
+    /// phone may get ([`phone_may_get`]).
+    pub fn add_phone(&self, target: Arc<dyn PhoneTarget>) -> TargetId {
+        let mut targets = self.lock();
+        let id = TargetId(targets.next);
+        targets.next += 1;
+        targets.phones.push((id, target));
+        self.phones.store(targets.phones.len(), Ordering::SeqCst);
+        id
+    }
+
+    /// Removes a target of either kind, under the lock of `emit`. It gets no
+    /// event that `emit` starts after this call. `false` when the target is
+    /// not there.
+    pub fn remove_target(&self, id: TargetId) -> bool {
+        let mut targets = self.lock();
+        let before = targets.others.len() + targets.phones.len();
+        targets.others.retain(|(target, _)| *target != id);
+        targets.phones.retain(|(target, _)| *target != id);
+        self.phones.store(targets.phones.len(), Ordering::SeqCst);
+        targets.others.len() + targets.phones.len() != before
+    }
+
+    /// The count of targets other than the window, of both kinds.
+    pub fn target_count(&self) -> usize {
+        let targets = self.lock();
+        targets.others.len() + targets.phones.len()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Targets> {
+        self.targets.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl fmt::Debug for FanoutSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FanoutSink")
+            .field("targets", &self.target_count())
+            .finish_non_exhaustive()
+    }
+}
+
+impl EventSink for FanoutSink {
+    fn emit(&self, event: UiEvent) {
+        let for_phones = phone_may_get(event.name());
+        // The serialization for the phones runs before the lock, one time
+        // for all phones. A phone that comes between this read and the lock
+        // does not get the event: its `emit` started before the add.
+        let shared = (for_phones && self.phones.load(Ordering::SeqCst) > 0)
+            .then(|| Arc::new(PhoneEvent::of(&event)));
+        let targets = self.lock();
+        if let Some(shared) = &shared {
+            for (_, phone) in &targets.phones {
+                phone.push(shared);
+            }
+        }
+        if targets.others.is_empty() || !for_phones {
+            targets.window.emit(event);
+            return;
+        }
+        targets.window.emit(event.clone());
+        for (_, target) in &targets.others {
+            target.emit(event.clone());
+        }
+    }
 }
 
 /// The sink of the app: it sends each event to the webview.
@@ -150,6 +453,12 @@ pub trait EventSink: Send + Sync {
 /// - Activity events wait in a lane of [`CAPACITY`]`.activity` events. When
 ///   the lane is full, the oldest activity event is dropped. Activity never
 ///   pushes out a state event.
+/// - #515: a dropped activity event leaves a mark of its member: the event
+///   with no text, with the count of the dropped events of that member in
+///   `lost`, at the place of the last one of them. Each member has at most
+///   one mark that waits, so the marks need no limit, and they are never
+///   dropped. The UI thus knows that its live text of that member has a gap
+///   (`docs/design-agent-view.md`, section 4.2).
 ///
 /// The log gets one warning when a stall starts and one line with the count
 /// when it ends. It holds the event name, never the payload.
@@ -214,6 +523,8 @@ fn send_to_webview<R: Runtime>(app: &AppHandle<R>, outgoing: &Outgoing) -> tauri
         Outgoing::Event(UiEvent::RoomEvent(event)) => app.emit(name, event),
         Outgoing::Event(UiEvent::ApprovalChanged(approval)) => app.emit(name, approval),
         Outgoing::Event(UiEvent::RoomDeleted(deleted)) => app.emit(name, deleted),
+        Outgoing::Event(UiEvent::DataChanged(changed)) => app.emit(name, changed),
+        Outgoing::Event(UiEvent::RemoteChanged(view)) => app.emit(name, view),
         Outgoing::Resync(resync) => app.emit(name, resync),
     }
 }
@@ -228,9 +539,15 @@ struct Capacity {
 /// The lanes of a [`TauriSink`]. A webview that is slow for a few seconds
 /// loses no state event.
 const CAPACITY: Capacity = Capacity {
-    state: 1024,
-    activity: 256,
+    state: STATE_LANE,
+    activity: ACTIVITY_LANE,
 };
+
+/// The entries of the state lane of the window, and of each phone
+/// (`docs/design-phone.md`, section 6.3).
+pub const STATE_LANE: usize = 1024;
+/// The entries of the activity lane of the window, and of each phone.
+pub const ACTIVITY_LANE: usize = 256;
 
 /// A log line that a change of the lanes asks for. The lanes hold no logger,
 /// so that a test can read their decisions.
@@ -264,6 +581,9 @@ struct Lanes {
     next_order: u64,
     state: VecDeque<(u64, UiEvent)>,
     activity: VecDeque<(u64, UiEvent)>,
+    /// #515: the marks of the dropped activity events, at most one for each
+    /// member, oldest first (see [`Lanes::mark_lost`]).
+    marks: VecDeque<(u64, ActivityEvent)>,
     /// The resync that is due: its place in the order (the place of the last
     /// lost state event), and the count of lost state events.
     resync: Option<(u64, u64)>,
@@ -284,6 +604,7 @@ impl Lanes {
             next_order: 0,
             state: VecDeque::new(),
             activity: VecDeque::new(),
+            marks: VecDeque::new(),
             resync: None,
             owed: 0,
             activity_dropped: 0,
@@ -306,19 +627,41 @@ impl Lanes {
             self.state.push_back((order, event));
             return None;
         }
-        let mut notice = None;
-        if self.activity.len() >= self.capacity.activity {
-            // The oldest live text goes. The newest stays.
-            self.activity.pop_front();
-            self.activity_dropped += 1;
-            if self.activity_dropped == 1 {
-                notice = Some(Notice::ActivityStallStarted);
+        let mut dropped = None;
+        if self.capacity.activity == 0 {
+            dropped = Some((order, event));
+        } else {
+            if self.activity.len() >= self.capacity.activity {
+                // The oldest live text goes. The newest stays.
+                dropped = self.activity.pop_front();
             }
-        }
-        if self.capacity.activity > 0 {
             self.activity.push_back((order, event));
         }
-        notice
+        let (at, dropped) = dropped?;
+        if let UiEvent::Activity(activity) = dropped {
+            self.mark_lost(at, activity);
+        }
+        self.activity_dropped += 1;
+        (self.activity_dropped == 1).then_some(Notice::ActivityStallStarted)
+    }
+
+    /// #515: the activity event at `order` is dropped. The mark of its member
+    /// takes its place: the event with no text and with the count of each
+    /// dropped event of that member since its last mark went out. Drops come
+    /// in the order of push, so `order` is newer than each mark, and the
+    /// list stays in order.
+    fn mark_lost(&mut self, order: u64, mut event: ActivityEvent) {
+        let earlier = self
+            .marks
+            .iter()
+            .position(|(_, mark)| mark.member_id == event.member_id)
+            .and_then(|index| self.marks.remove(index))
+            .map_or(0, |(_, mark)| mark.lost.unwrap_or(0));
+        event.text = None;
+        event.whole = false;
+        event.skipped = None;
+        event.lost = Some(earlier.saturating_add(1));
+        self.marks.push_back((order, event));
     }
 
     /// The new state event at `order` does not fit in its lane. The resync
@@ -353,7 +696,10 @@ impl Lanes {
             Outgoing::Resync(resync) => self.owed += u64::from(resync.lost),
             Outgoing::Event(_) => {}
         }
-        let waits = !self.state.is_empty() || !self.activity.is_empty() || self.resync.is_some();
+        let waits = !self.state.is_empty()
+            || !self.activity.is_empty()
+            || !self.marks.is_empty()
+            || self.resync.is_some();
         if self.owed > 0 && waits {
             let order = self.next_order;
             self.next_order += 1;
@@ -377,8 +723,12 @@ impl Lanes {
     fn take(&mut self) -> Option<Taken> {
         let state = self.state.front().map(|(order, _)| *order);
         let activity = self.activity.front().map(|(order, _)| *order);
+        let mark = self.marks.front().map(|(order, _)| *order);
         let resync = self.resync.map(|(order, _)| order);
-        let first = [state, activity, resync].into_iter().flatten().min()?;
+        let first = [state, activity, mark, resync]
+            .into_iter()
+            .flatten()
+            .min()?;
         if resync == Some(first) {
             let (_, lost) = self.resync.take()?;
             let lost = u32::try_from(lost).unwrap_or(u32::MAX);
@@ -394,9 +744,13 @@ impl Lanes {
                 notice: None,
             });
         }
-        let (_, event) = self.activity.pop_front()?;
+        let event = if mark == Some(first) {
+            UiEvent::Activity(self.marks.pop_front()?.1)
+        } else {
+            self.activity.pop_front()?.1
+        };
         let mut notice = None;
-        if self.activity.is_empty() && self.activity_dropped > 0 {
+        if self.activity.is_empty() && self.marks.is_empty() && self.activity_dropped > 0 {
             notice = Some(Notice::ActivityStallEnded {
                 dropped: self.activity_dropped,
             });
@@ -622,6 +976,8 @@ mod tests {
 
     fn room() -> RoomSummary {
         RoomSummary {
+            full_auto_ending: false,
+            full_auto: false,
             id: RoomId::from("r"),
             name: "n".into(),
             brief: String::new(),
@@ -692,6 +1048,9 @@ mod tests {
             tool: None,
             ok: None,
             stop: None,
+            whole: false,
+            skipped: None,
+            lost: None,
         })
     }
 
@@ -700,9 +1059,10 @@ mod tests {
     fn label(outgoing: &Outgoing) -> String {
         match outgoing {
             Outgoing::Event(UiEvent::RoomChanged(room)) => format!("s{}", room.last_seq),
-            Outgoing::Event(UiEvent::Activity(activity)) => {
-                format!("a{}", activity.text.as_deref().unwrap_or_default())
-            }
+            Outgoing::Event(UiEvent::Activity(activity)) => match activity.lost {
+                Some(lost) => format!("{}:lost{lost}", activity.member_id.as_str()),
+                None => format!("a{}", activity.text.as_deref().unwrap_or_default()),
+            },
             Outgoing::Event(other) => panic!("unexpected event {}", other.name()),
             Outgoing::Resync(resync) => format!("resync{}", resync.lost),
         }
@@ -772,7 +1132,8 @@ mod tests {
             taken.push(label(&item.outgoing));
             ended.extend(item.notice);
         }
-        assert_eq!(taken, ["s1", "a49", "a50", "s2"]);
+        // #515: the 48 dropped events leave one mark, at the place of a48.
+        assert_eq!(taken, ["s1", "m:lost48", "a49", "a50", "s2"]);
         assert_eq!(ended, [Notice::ActivityStallEnded { dropped: 48 }]);
 
         // The count starts again at the next stall.
@@ -783,6 +1144,102 @@ mod tests {
             .filter_map(|item| item.notice)
             .collect();
         assert_eq!(ended, [Notice::ActivityStallEnded { dropped: 1 }]);
+    }
+
+    /// An activity event of `member` with a kind and a text.
+    fn activity_of(member: &str, kind: ActivityKind, text: &str) -> UiEvent {
+        UiEvent::Activity(ActivityEvent {
+            room_id: RoomId::from("r"),
+            member_id: MemberId::from(member),
+            turn_id: Some(crate::model::TurnId::from("t")),
+            kind,
+            text: Some(text.to_owned()),
+            tool: None,
+            ok: None,
+            stop: None,
+            whole: true,
+            skipped: Some(3),
+            lost: None,
+        })
+    }
+
+    /// #515: a full activity lane leaves one mark for each member, at the
+    /// place of its last dropped event, with the count of its dropped events.
+    /// The mark has the kind and the turn of that event, and no text. The
+    /// marks are never dropped, also when the core pushes on.
+    #[test]
+    fn a_dropped_activity_leaves_a_mark_of_its_member_with_the_count() {
+        let mut lanes = Lanes::new(SMALL);
+        lanes.push(activity_of("x", ActivityKind::Text, "x1"));
+        lanes.push(activity_of("y", ActivityKind::Text, "y1"));
+        // x1 goes, then y1, then x2.
+        lanes.push(activity_of("x", ActivityKind::Text, "x2"));
+        lanes.push(activity_of("x", ActivityKind::ToolCall, "x3"));
+        lanes.push(activity_of("z", ActivityKind::Text, "z1"));
+        lanes.push(activity_of("z", ActivityKind::Text, "z2"));
+        // x2 and x3 are dropped too. The lane holds z1 and z2.
+        let taken: Vec<Outgoing> = std::iter::from_fn(|| lanes.take())
+            .map(|item| item.outgoing)
+            .collect();
+        let labels: Vec<String> = taken.iter().map(label).collect();
+        assert_eq!(labels, ["y:lost1", "x:lost3", "az1", "az2"]);
+        let Outgoing::Event(UiEvent::Activity(mark)) = &taken[1] else {
+            panic!("not an activity");
+        };
+        assert_eq!(
+            mark.kind,
+            ActivityKind::ToolCall,
+            "the kind of the last dropped event"
+        );
+        assert_eq!(mark.turn_id, Some(crate::model::TurnId::from("t")));
+        assert_eq!(
+            (mark.text.as_deref(), mark.whole, mark.skipped),
+            (None, false, None)
+        );
+
+        // A mark that went out starts a new count.
+        lanes.push(activity_of("x", ActivityKind::Text, "x4"));
+        lanes.push(activity_of("x", ActivityKind::Text, "x5"));
+        lanes.push(activity_of("x", ActivityKind::Text, "x6"));
+        assert_eq!(drain(&mut lanes), ["x:lost1", "ax5", "ax6"]);
+    }
+
+    /// #515: a long stall of many members, with a slow UI: each activity
+    /// event arrives, or a mark of its member counts it, and the marks keep
+    /// the order of push among the state events. Each member has at most one
+    /// mark that waits.
+    #[test]
+    fn each_activity_event_arrives_or_a_mark_counts_it() {
+        let mut lanes = Lanes::new(SMALL);
+        let mut labels = Vec::new();
+        for n in 0..1000 {
+            let member = format!("m{}", n % 5);
+            lanes.push(activity_of(&member, ActivityKind::Text, &n.to_string()));
+            if n % 100 == 50 {
+                lanes.push(state(n));
+            }
+            assert!(lanes.marks.len() <= 5);
+            // The UI takes one item for each 7 pushes.
+            if n % 7 == 0 {
+                labels.extend(lanes.take().map(|item| label(&item.outgoing)));
+            }
+        }
+        labels.extend(drain(&mut lanes));
+        let arrived = labels.iter().filter(|label| label.starts_with('a')).count();
+        let lost: usize = labels
+            .iter()
+            .filter_map(|label| label.split(":lost").nth(1))
+            .map(|count| count.parse::<usize>().unwrap())
+            .sum();
+        assert!(lost > 500, "{labels:?}");
+        assert_eq!(arrived + lost, 1000);
+        // Each state event arrives, in the order of push.
+        let states: Vec<&String> = labels
+            .iter()
+            .filter(|label| label.starts_with('s'))
+            .collect();
+        assert_eq!(states.len(), 10);
+        assert_eq!(labels.last().map(String::as_str), Some("a999"));
     }
 
     #[test]
@@ -1028,7 +1485,8 @@ mod tests {
         queue.push(state(0));
         inside_rx.recv_timeout(LIMIT).unwrap();
         // The thread waits in the send of s0. No push waits: s1 to s3 fill
-        // the lane, s4 and s5 are lost, a1 is dropped for a3.
+        // the lane, s4 and s5 are lost, a1 is dropped for a3 and leaves a
+        // mark in its place (#515).
         for event in [state(1), activity(1), state(2), activity(2), state(3)] {
             queue.push(event);
         }
@@ -1036,10 +1494,13 @@ mod tests {
             queue.push(event);
         }
         gate_tx.send(()).unwrap();
-        let sent: Vec<String> = (0..7)
+        let sent: Vec<String> = (0..8)
             .map(|_| sent_rx.recv_timeout(LIMIT).unwrap())
             .collect();
-        assert_eq!(sent, ["s0", "s1", "s2", "a2", "s3", "a3", "resync2"]);
+        assert_eq!(
+            sent,
+            ["s0", "s1", "m:lost1", "s2", "a2", "s3", "a3", "resync2"]
+        );
         queue.push(state(6));
         assert_eq!(sent_rx.recv_timeout(LIMIT).unwrap(), "s6");
     }
@@ -1121,6 +1582,121 @@ mod tests {
         );
         drop(queue);
         assert!(notice_rx.recv_timeout(LIMIT).is_err());
+    }
+
+    /// The view of remote access that is off.
+    fn remote_off() -> UiEvent {
+        UiEvent::RemoteChanged(Box::new(RemoteAccessView {
+            state: aichatrooms_remote::view::RemoteState::Off,
+            checked: false,
+            system_warning: None,
+            start_at_login: false,
+            start_at_login_unknown: false,
+            stay_awake: aichatrooms_remote::view::StayAwake::default(),
+            own_relay: None,
+            phones: Vec::new(),
+            pairing: None,
+        }))
+    }
+
+    fn data(part: DataPart) -> UiEvent {
+        UiEvent::DataChanged(DataChanged { part })
+    }
+
+    fn names(sink: &RecordingSink) -> Vec<&'static str> {
+        sink.events().iter().map(UiEvent::name).collect()
+    }
+
+    #[test]
+    fn the_fanout_gives_the_window_each_event_in_the_order_of_emit() {
+        let window = Arc::new(RecordingSink::new());
+        let fanout = FanoutSink::new(window.clone());
+        let events = [
+            state(1),
+            activity(1),
+            data(DataPart::Templates),
+            remote_off(),
+            state(2),
+        ];
+        for event in events.clone() {
+            fanout.emit(event);
+        }
+        // With no other target, the window gets the same events as the sink
+        // of today, in the same order.
+        assert_eq!(window.events(), events);
+        assert_eq!(fanout.target_count(), 0);
+    }
+
+    #[test]
+    fn a_target_gets_only_what_a_phone_may_get_and_the_window_order_does_not_change() {
+        let window = Arc::new(RecordingSink::new());
+        let fanout = FanoutSink::new(window.clone());
+        let phone = Arc::new(RecordingSink::new());
+        fanout.emit(state(0));
+        let id = fanout.add_target(phone.clone());
+        let events = [
+            state(1),
+            remote_off(),
+            activity(1),
+            data(DataPart::AgentDefaults),
+            state(2),
+        ];
+        for event in events.clone() {
+            fanout.emit(event);
+        }
+        let mut expected_window = vec![state(0)];
+        expected_window.extend(events);
+        assert_eq!(window.events(), expected_window);
+        // No event before the add, and never remote://changed.
+        assert_eq!(
+            names(&phone),
+            [ROOM_CHANGED, MEMBER_ACTIVITY, DATA_CHANGED, ROOM_CHANGED]
+        );
+
+        assert!(fanout.remove_target(id));
+        assert!(!fanout.remove_target(id));
+        fanout.emit(state(3));
+        assert_eq!(phone.events().len(), 4, "no event after the remove");
+        assert_eq!(window.events().len(), 7);
+    }
+
+    #[test]
+    fn two_targets_and_the_window_see_one_order_also_from_many_threads() {
+        let window = Arc::new(RecordingSink::new());
+        let fanout = Arc::new(FanoutSink::new(window.clone()));
+        let first = Arc::new(RecordingSink::new());
+        let second = Arc::new(RecordingSink::new());
+        fanout.add_target(first.clone());
+        fanout.add_target(second.clone());
+        let threads: Vec<_> = (0..4)
+            .map(|worker| {
+                let fanout = Arc::clone(&fanout);
+                thread::spawn(move || {
+                    for n in 0..200 {
+                        fanout.emit(state(worker * 1000 + n));
+                    }
+                })
+            })
+            .collect();
+        for handle in threads {
+            handle.join().unwrap();
+        }
+        let window = window.events();
+        assert_eq!(window.len(), 800);
+        assert_eq!(first.events(), window);
+        assert_eq!(second.events(), window);
+    }
+
+    #[test]
+    fn the_data_payload_names_the_part_in_snake_case() {
+        let json = serde_json::to_value(DataChanged {
+            part: DataPart::ApprovalRules,
+        })
+        .unwrap();
+        assert_eq!(json, serde_json::json!({ "part": "approval_rules" }));
+        assert_eq!(data(DataPart::Worktrees).name(), DATA_CHANGED);
+        assert_eq!(remote_off().name(), REMOTE_CHANGED);
+        assert!(data(DataPart::Providers).is_state());
     }
 
     #[test]

@@ -1,0 +1,13 @@
+/* Each screenshot has a light and a dark version. Show the version that
+   matches the theme of the site. */
+.dark img.shot-light,
+html:not(.dark) img.shot-dark {
+  display: none;
+}
+
+img.shot-light,
+img.shot-dark {
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 8px;
+  margin: 16px 0 4px;
+}

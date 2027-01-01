@@ -120,6 +120,7 @@ impl Harness {
 
     async fn room(&self, core: &Core) -> (RoomId, MemberId) {
         let spec = NewRoom {
+            full_auto: false,
             name: "steer".to_owned(),
             brief: "The brief.".to_owned(),
             repo_path: self.repo.to_string_lossy().into_owned(),
@@ -343,7 +344,7 @@ async fn a_steer_into_a_running_turn_ends_both_deliveries_in_one_counted_turn() 
     assert_eq!(h.prompts(&member).len(), 2, "the first turn and the task");
     wait_state(&h.sink, &core, &room, MemberState::Idle).await;
     // The `steered` row of section 7.7, with no marker.
-    let turns = read_transcript_with(&core, member.clone(), None, None)
+    let turns = read_transcript_with(&core, member.clone(), None, None, None)
         .await
         .unwrap();
     let turn = turns
@@ -475,7 +476,7 @@ async fn a_held_steer_runs_as_the_next_turn_with_its_text() {
     assert_eq!(h.prompts(&member).len(), 2, "no prompt for the held turn");
     assert_eq!(counted_turns(&core, &member).await, counted + 1);
     wait_state(&h.sink, &core, &room, MemberState::Idle).await;
-    let turns = read_transcript_with(&core, member.clone(), None, None)
+    let turns = read_transcript_with(&core, member.clone(), None, None, None)
         .await
         .unwrap();
     let held = turns
@@ -749,7 +750,7 @@ async fn turn_counted(data: &Path, turn: &TurnId) -> bool {
 
 /// The ID of the late held turn: the turn whose input is the steered text.
 async fn late_turn_id(core: &Core, member: &MemberId) -> TurnId {
-    read_transcript_with(core, member.clone(), None, None)
+    read_transcript_with(core, member.clone(), None, None, None)
         .await
         .unwrap()
         .into_iter()
@@ -953,6 +954,7 @@ async fn an_urgent_message_waits_for_an_open_request() {
                 input: serde_json::json!({ "command": "make" }),
                 key: "Bash(make)".to_owned(),
                 note: None,
+                shell: None,
             },
             FakeStep::Wait("t1".into()),
         ])],

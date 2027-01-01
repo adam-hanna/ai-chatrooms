@@ -396,7 +396,10 @@ impl Store {
         -> StoreResult<Vec<(TurnRow, Vec<TurnEventRow>)>>;
     // store/settings.rs
     pub async fn agent_defaults(&self) -> StoreResult<AgentDefaults>;
-    pub async fn set_agent_defaults(&self, defaults: &AgentDefaults) -> StoreResult<()>;
+    // Phone issue 1.3 (docs/design-phone.md, section 11.2): `Ok(false)` and
+    // no write when the stored preset is not `expected_preset`.
+    pub async fn set_agent_defaults(&self, defaults: &AgentDefaults, expected_preset: PermissionPreset)
+        -> StoreResult<bool>;
 }
 ```
 
@@ -551,7 +554,7 @@ pub trait SupervisorLink {     // M1, M2 methods, then (each returns at once):
 }
 ```
 
-`SupervisorError` gets `NotRunning` (Stop turn with no turn, `invalid`), `NotAnswerable` (an approval that is not open, `invalid`) and `Unsupported(&'static str)` (the capability is off, `invalid`). `AnswerApproval` finds the member from the store row, then sends `Answer` to its actor. `ListSessions` and `DescribeSession` run as the model list does (design-m2 6.6): one task in the `JoinSet` of the manager, with a driver of the member ID `sessions:<provider id>`, `Limits::start`, no cache. The task removes each session whose vendor ID is in `Store::vendor_sessions` and cuts `firstPrompt` to 200 characters.
+`SupervisorError` gets `NotRunning` (Stop turn with no turn, `invalid`), `NotAnswerable` (an approval that is not open, `invalid`) and `Unsupported(&'static str)` (the capability is off, `invalid`). Issue #577 adds `NotRecorded { rule }` (`database`): the store did not write the answer of the human, so the agent got no answer and, with "Always allow" (`rule`), no rule exists. Its text ends with "The request is still open: answer it again." `AnswerApproval` finds the member from the store row, then sends `Answer` to its actor. An `Answer` that reaches no actor, or that the actor did not take before it ended (a Close of the room, a Remove), gets `NotAnswerable`, "this request ended before the answer", and not `Stopped` or `UnknownMember`: the stop closed the request, and the agent gets no answer (#593). `ListSessions` and `DescribeSession` run as the model list does (design-m2 6.6): one task in the `JoinSet` of the manager, with a driver of the member ID `sessions:<provider id>`, `Limits::start`, no cache. The task removes each session whose vendor ID is in `Store::vendor_sessions` and cuts `firstPrompt` to 200 characters.
 
 ### 6.2 Member states (PRD 8.1)
 
@@ -685,7 +688,7 @@ The state before the first open request is `running` or `starting` (a first turn
 | `needs_approval` | another `PermissionRequest`, no rule | `needs_approval` | as above (several requests can be open) |
 | `compacting` (the handoff request turn) | `PermissionRequest` | `compacting` | `AnswerPermission(Deny("Do not call a tool now. Reply with the handoff note only."), record: None)`, `Transcript`. No tray row |
 | `needs_approval` | `ApprovalOpened(Err)` | as before | `AnswerPermission(Deny("The app could not record this request."), record: None)` |
-| `needs_approval` | `Answer` of an open request | `resume_state` when no request stays open, else `needs_approval` | `AnswerPermission` with the record, `SetStatus`, `Transcript`. Always allow: the rule goes into the machine |
+| `needs_approval` | `Answer` of an open request | `resume_state` when no request stays open, else `needs_approval` | `AnswerPermission` with the record, `SetStatus`, `Transcript`. Always allow: the rule goes into the machine after the store wrote it (`RulesChanged`). #577: when the store does not write the record, the actor gives the effect back to the machine in the same step, with no back-off, and the request is open again (`needs_approval`) before the reply. The actor does not perform the `PermissionLog` of that answer and the `SetStatus` of the step: the transcript gets a decision row only for the answer that the store wrote, and the member does not show `running` between. The reply is then `NotRecorded`; after a store `Conflict` it is `NotAnswerable`, with no reopen |
 | `needs_approval` | `PermissionClosed` | as above | `CloseApprovals(Some(id))` |
 | `needs_approval` | `StopTurn` | `needs_approval` | Section 10.2 |
 | `needs_approval` | `TurnCompleted`, `Exited`, `Stop`, `Shutdown` | the M1 and M2 rows | `CloseApprovals(None)` first |
@@ -848,7 +851,10 @@ For a member in `error`, the user can click Start fresh (or Retry, M1). `StartFr
 
 ```rust
 pub enum HubCommand {   // M1, M2 values, then:
-    EditMember { member: MemberId, settings: AgentSettings, reply: Reply<MemberView> },
+    // `expected_preset`: phone issue 1.3 (docs/design-phone.md, section 11.2).
+    // A stored preset that differs gives `HubError::Changed` and no write.
+    EditMember { member: MemberId, settings: AgentSettings, expected_preset: PermissionPreset,
+                 reply: Reply<MemberView> },
     RequestCompact { caller: MemberId, target: String, reply: Reply<ContextAction> },  // the bus
     ResetSeen { member: MemberId, card: ContextRevs, reply: Reply<()> },
     MemberEvent { member: MemberId, kind: RoomEventKind, reply: Reply<RoomEvent> },
@@ -966,13 +972,13 @@ The reference parser of the tests (design 4.2) learns the `[you]` and `[keep]` f
 | `restart_member` | `{ memberId }` | `null` (handoff) | context |
 | `stop_turn` | `{ memberId }` | `null` | members |
 | `start_fresh` | `{ memberId }` | `null` | members |
-| `edit_member` | `{ memberId, settings: AgentSettings }` | `MemberView` | members |
-| `get_member_settings` | `{ memberId }` | `AgentSettings` (the current values, with the prompt; no stored preset gives `full_auto`, decision 8) | members |
+| `edit_member` | `{ memberId, settings: AgentSettings, expectedPreset: PermissionPreset }` (phone issue 1.3: another stored preset gives `conflict` and no write) | `MemberView` | members |
+| `get_member_settings` | `{ memberId }` | `AgentSettings` (the current values, with the prompt; no stored preset gives `edit_worktree`, the preset of its launch, issue #361) | members |
 | `list_sessions` | `{ roomId, provider }` | `SessionOption[]` | sessions |
 | `describe_session` | `{ provider, sessionId }` | `SessionOption` | sessions |
 | `read_transcript` | `{ memberId, beforeTurnId: string \| null, limit: number \| null }` | `TranscriptTurn[]` (at most 50 turns) | transcript |
 | `get_agent_defaults` | none | `AgentDefaults` | settings |
-| `set_agent_defaults` | `{ defaults: AgentDefaults }` | `AgentDefaults` | settings |
+| `set_agent_defaults` | `{ defaults: AgentDefaults, expectedPreset: PermissionPreset }` (phone issue 1.3: another stored preset gives `conflict` and no write) | `AgentDefaults` | settings |
 
 `get_member_settings` (added in PR #301, review of #282): `edit_member` replaces each setting, also the prompt, but `MemberView` has no prompt. `member://changed` sends the view at each status change (the meter, 8.1), so the prompt does not go into the view. The Edit dialog reads the current settings with this command before the form can save. A change of the role to a preset role in the dialog keeps the prompt; "Use the preset prompt" replaces it only on request.
 
@@ -1163,7 +1169,7 @@ About 11 real turns. Together with 14.2, M3 needs about 30 to 35 real turns.
 
 - **State of the hooks.** Each hook file of `machine/` keeps its state in a part struct (`ApprovalPart`, `ContextPart`, `SessionPart`, `ControlPart`), with `new(&MachineSetup)`. The parts are fields of `Machine`. The issue of a hook file adds its fields to its part only, and edits no line of `machine/mod.rs`.
 - **The constructor.** `Machine::with_setup(MachineSetup, ids)` takes the start facts, the agent settings, the capabilities and the rules. `Machine::new(open_session, ids)` stays and calls it, so the M1 and M2 tests do not change.
-- **Replies.** A command with a reply gets `Effect::Reply(Result<(), SupervisorError>)` from its step. The actor keeps the replies of the commands in a queue and sends each one at the end of its step; a step with no `Reply` answers `Ok(())`. A stopped member, or a command before `Begin`, answers `NotRunning`. New `SupervisorError` values: `NotRunning`, `NotAnswerable`, `Unsupported(&'static str)` (kind `invalid`).
+- **Replies.** A command with a reply gets `Effect::Reply(Result<(), SupervisorError>)` from its step. The actor keeps the replies of the commands in a queue and sends each one at the end of its step; a step with no `Reply` answers `Ok(())`, with one exception (#577): the step of `Answer` whose record the store did not write answers `NotRecorded` (`database`), or `NotAnswerable` after a store `Conflict`, also with no `Reply` effect. Only the step of `Answer` gives a failed record to its reply: Stop turn keeps its own reply, and its failed `denied` record goes through the back-off. A stopped member, or a command before `Begin`, answers `NotRunning`. New `SupervisorError` values: `NotRunning`, `NotAnswerable`, `Unsupported(&'static str)` (kind `invalid`).
 - **More hooks.** `on_input_turn_end` (the end of a delivery turn, for 8.3), `keep_text` (the `[keep]` text of the next turn, 11.5), `on_handoff_turn_end(turn, stop, text)`, `on_approval_effect_failed` and `on_context_effect_failed`. The calls `Call::Compact`, `Call::Apply` and `Call::EndHandoff` keep the one-call rule of the M1 call state.
 - **The handoff text.** The machine joins the `TextDelta` of the handoff request turn, at most `MAX_HANDOFF_NOTE_BYTES` (32 KB), cut at a char boundary. The input of this turn never gets `FinishInputs`.
 - **`ResetSeen`** has no payload: the actor keeps the revisions of its card (`card_revs`, from `render_instructions`, which now returns them with the text).
@@ -1190,7 +1196,7 @@ About 11 real turns. Together with 14.2, M3 needs about 30 to 35 real turns.
   - P2-B: a failed `Interrupt` gives `EffectFailed(Interrupt)` to `on_interrupt_failed` of `control.rs`, with no backoff (sections 5.1, 6.3, 10.2). A `Timeout` does not mean "not sent"; a repeat is harmless; a `StopTurn` in "stop asked" sends `Interrupt` again.
   - P2-C: an actor test of `EndSessionWithNote` (another vendor ID, the right one, no open row).
   - P3-A: `end_session_with_note` refuses a row that ended with no note (`NotFound`), so the store keeps the rule "a note only in a row that ended in a handoff" by itself.
-  - P3-B: the actor clears `ready_owed` when it starts `EndSession` or `EndSessionWithNote`, not at its success.
+  - P3-B: the actor clears `ready_owed` when it starts `EndSession`, not at its success. The machine sends a failed `EndSession` again until the row ends. Issue #547 changes the rule for `EndSessionWithNote`: the actor clears the mark only at its success. A failed write ends no row, and the machine keeps the session (section 8.6), so its row still gets the mark when its `OpenSession` succeeds (section 6.5).
   - P3-C: a manager test of the order of `forwarding`.
   - P3-D: the doc comment of `restart_with_handoff` says that it can call `on_handoff_end_failed` in the same call stack.
 - **The live checks of #271** (`docs/drivers.md`, "M3 live checks (#271)") replace the "not tested" marks of 5.2 and 5.3 for C1 to C6, C8, C9 and turn 2 of C7. Changes from them: the Claude meter (5.2, "Context": the `maxTokens` window, the request at most one time after a turn, its reply lists never logged), the Codex `availableDecisions` and the error with HTTP 429 (5.3), the stream facts of both CLIs, and the C7 fallback after `turn/interrupt` (5.3). Two parts of C7 stay open (14.3).
@@ -1229,7 +1235,7 @@ The owner accepted decisions 1 to 10 as recommended on 2026-12-10, with the chan
 | 2 | The bus tool `permission_prompt` | (a) Build it in M3 as the epic says. (b) Do not build it: it serves only the fallback with one process for each turn, and the control route works. | **(b)** | 16 item 1 |
 | 3 | The settings page (#52) | (a) The group "Defaults for new agents" in M3, the rest in M4. (b) All in M4; M3 hard-codes Edit in worktree. | **(a)**. M3 makes the preset choice real, so the default must be editable. | 12 |
 | 4 | Codex presets with the retired `untrusted` and the read-only `.git` | Ask: (a) `on-request` + `read-only`; (b) keep `untrusted` while the CLI accepts it; (b2) `granular` (experimental in the schema; C1 checks it). Edit in worktree: (c) make the git common folder writable from the sandbox; (d) no change: a commit asks. | **(a)**: Ask on Codex changes its meaning (an edit asks; a command that writes is blocked with no request unless the model asks; section 16, item 4). **(d)** for M3. (c) is refused: the common folder holds `config` and `hooks/`, so a sandboxed agent could set `core.hooksPath` or `core.fsmonitor`, or write a hook, and the next git command outside the sandbox (of the app, of the human, of an agent on Full auto) runs that program: an escape from the sandbox. Possible later work, not M3: roots narrowed to `objects/`, `refs/`, `logs/` and `worktrees/<name>/` of the common folder, with its own live check that `config`, `hooks/` and `info/` stay read-only. | 5.3, 14.3 |
-| 5 | The match of "Always allow" | (a) Exact match of the driver key (PRD, proposed). (b) Also a prefix rule for shell commands (for example `git commit`). | **(a)** in M3. A prefix rule on a shell line is not safe without the parser of the CLI (`a && b`), and the Codex prefix rule writes the configuration of the user. Edit in worktree thus asks for each commit on both CLIs (C2, C3). | 7.2 |
+| 5 | The match of "Always allow" | (a) Exact match of the driver key (PRD, proposed). (b) Also a prefix rule for shell commands (for example `git commit`). | **(a)** in M3. A prefix rule on a shell line is not safe without the parser of the CLI (`a && b`), and the Codex prefix rule writes the configuration of the user. Edit in worktree thus asks for each commit on both CLIs (C2, C3). **v0.2.0 (#499):** (b) is added for shell lines by `docs/design-always-allow.md`: a strict splitter in the app, a rule for each command of a line, and the app keeps the rule (never the Codex prefix rule). (a) stays for each other request. | 7.2 |
 | 6 | Edit of a running agent | (a) Model, effort, preset, policy, role, prompt; the moderator flag in M4. (b) Also a change of the moderator (needs a restart of two agents and the routing hand-over). (c) Model and effort only (PRD 13 text). | **(a)**. Role and prompt use the #210 path at small cost. | 10.1 |
 | 7 | A `can_use_tool` request that is too large (#263) | (a) Deny it by its `request_id` with a message. (b) Keep it lost (the turn waits until the human stops it). | **(a)** | 5.2 |
 | 8 | Agents of M1 and M2 rooms on Full auto | (a) They keep Full auto, and each room with such an agent gets one notice in the timeline (`FullAutoNotice`: "these agents run on Full auto because an earlier version had no other preset; use Edit to change it"). (b) A migration sets them to the default preset. | **(a)**. A silent change of a running agent's permissions is worse than a notice; the user never chose this preset, so the notice tells them once. | 3.4, 4.1 |
@@ -1268,3 +1274,156 @@ File ownership check (each wave): wave 0: 0.1 owns the code and the design files
 Open M3 issues: #263 closes with 1.2. #52 closes with 4.2 (decision 3).
 
 **Usage estimate** (the M2 basis: S ≈ 1.2 %, M ≈ 2.3 %, L ≈ 4 % of the weekly usage, with reviews): 5 L, 10 M, 2 S ≈ 45 %, plus the two live runs (about 4 to 6 %) ≈ **49 to 53 %** over two weeks. This design pass took about 4 %.
+
+## 19. The room switch "Full auto for every agent" (#500, v0.2.0)
+
+Owner decisions of 29 December 2026 (issue #500):
+
+- One switch puts each agent of a room on Full auto, also an agent that the user adds later.
+- The user confirms one time. The text names the agents and gives the Full auto warning of today.
+- Off gives each agent its earlier preset. An agent that the user added while the switch was on gets the default preset of the settings.
+- The moderator does not change: Ask, each request denied, decided by `is_moderator` (PRD 6.4).
+- A template holds the switch.
+- No agent can turn the switch on: no bus tool, also none of the moderator.
+
+This section adds to sections 7.1 and 10.1. It changes no earlier rule. PRD 6.4, 11.1, 11.2, 11.6 and 12 have the matching text.
+
+### 19.1 Data model
+
+Migration `20261229191228_room_full_auto.sql`:
+
+```sql
+ALTER TABLE rooms ADD COLUMN full_auto INTEGER NOT NULL DEFAULT 0 CHECK (full_auto IN (0, 1));
+```
+
+```rust
+// model/rows.rs
+pub struct Room { /* … */ pub full_auto: bool }
+
+impl Member {
+    /// The preset that the agent runs on: Ask for the moderator, Full auto
+    /// for an agent of a room with the switch on, else `launch_preset()`.
+    pub fn effective_preset(&self, room_full_auto: bool) -> PermissionPreset;
+}
+
+// model/rows.rs (section 19.4)
+pub struct MemberStatus { /* … */ #[serde(default)] pub process_preset: Option<PermissionPreset> }
+
+// model/view.rs
+pub struct RoomSummary {
+    /* … */
+    #[serde(default)] pub full_auto: bool,
+    #[serde(default)] pub full_auto_ending: bool, // section 19.4
+}
+pub struct MemberView { /* … */ #[serde(default)] pub process_preset: Option<PermissionPreset> }
+pub struct NewRoom { /* … */ #[serde(default)] pub full_auto: bool }
+
+// model/events.rs
+RoomEventKind::FullAutoSwitched { on: bool, members: Vec<MemberId> } // "full_auto_switched"
+
+// error.rs
+ErrorKind::Conflict // "conflict"; HubError::Changed maps to it
+```
+
+- The switch is one column of the room. The row of an agent keeps its own `permission_preset`: the switch never writes it. So off needs no saved copy of the earlier presets. Each agent runs on its own preset again.
+- An agent that the user adds while the switch is on stores the preset of its form. The form starts with the default preset of the settings (section 12), and the user can change it. At off the agent runs on that preset.
+- The moderator row keeps Ask. `effective_preset` gives Ask for `is_moderator`, before it reads the switch.
+- A room of M1 or M2 has the switch off (the default of the column). The migration changes no member row. The Full auto notice of decision 8 stays as it is.
+- `NewRoom.full_auto` and `RoomSummary.full_auto` have `serde(default)`: a template of an earlier version reads as off.
+- `members` of `FullAutoSwitched` are the active agents that the switch changed (not the moderator, not a removed agent). The list can be empty.
+
+### 19.2 Each reader of the preset
+
+| Reader | Value | Note |
+| --- | --- | --- |
+| `Member::launch_preset`, `agent_settings` | Own preset | The Edit form (`get_member_settings`), the hub checks of an edit, `room_spec` of a template. Unchanged |
+| Supervisor `launch_row` (start), `read_launch_row` (`MemberCommand::Edited`, `edited_before_batch`) | Effective preset | The actor keeps a row with `permission_preset = effective_preset(room.full_auto)`. So the machine settings, the `LaunchConfig` of each start and each resume, the change of the preset at idle and the "Always allow" rules all see the effective preset |
+| Drivers (`LaunchConfig.permission_preset`) | Effective preset | No change. Each driver maps Full auto on each start and each resume (PRD 6.2), with the trust of the repository (section 19.10) |
+| Approvals (`approval::rules`, `deny_requests`) | Effective preset; `is_moderator` | On Full auto the CLI asks for nothing. The moderator is denied by `is_moderator` |
+| Roster, protocol card, turn input | None | They hold no preset |
+| Export (JSON) | Both | `room.fullAuto`; `members[].permissionPreset` is the own preset, `members[].effectivePreset` the preset that the agent runs on (`null` for the human and for a removed member, which does not run) |
+| Export (Markdown) | Both | The room line "Full auto for every agent: on/off". The preset cell `full_auto (room switch; own preset ask)` for an active agent that is not the moderator; the own preset for the moderator and for a removed member. A meaning text for `full_auto_switched` |
+| `MemberView.permission_preset` | Own preset | Unchanged. The UI computes the effective preset with the same rule (`effectivePreset` in `presetWarning.ts`) |
+| `MemberView.process_preset`, `RoomSummary.full_auto_ending` | Preset of the live process | The supervisor reports it (section 19.4) |
+| UI: the warning badges (`memberWarning`, `roomWarnings`) | Effective preset, and the preset of the live process | Member card, the note of the members panel, the room header, the sender badge of the timeline |
+| UI: agent form | Own preset | The select shows the own preset. A note says that the room switch overrides it (section 19.9) |
+| UI: settings, "Defaults for new agents" | Default | Unchanged |
+
+### 19.3 The command
+
+```rust
+#[tauri::command]
+pub async fn set_room_full_auto(room_id: RoomId, on: bool, expected: bool)
+    -> Result<RoomSummary, CommandError>;
+
+HubCommand::SetRoomFullAuto { room, on, expected, reply: Reply<RoomSummary> }
+```
+
+- A command of its own, apart from `update_room`. So its arguments show by themselves that the switch goes on (`docs/design-phone.md`, section 16.3), and no other change of the room settings asks a confirmation.
+- `expected` is the value of the switch that the form loaded. The hub compares it with the stored value in the same task, before the write. When they differ, the hub writes nothing and returns `HubError::Changed`: the kind `conflict` with "This changed in the meantime. Look at the new values and try again." (the same text as `docs/design-phone.md`, section 11.2; it names no device, because the conflict also comes on one desktop, for example after a click on a switch that showed an old value). The compare of `expectedPreset` for `edit_member` and `set_agent_defaults` is not in this issue: phone issue 1.3 owns it.
+- A running or paused room only. A closed room refuses it, as `update_room`.
+- The same value as the stored one: no write, no event, the summary.
+- Else, in the hub task: the write and the room event `FullAutoSwitched` in one transaction (the switch never changes with no row in the timeline and the export), then `room://changed`, and then the signal `member_edited` for each active agent that is not the moderator. This is the path of `edit_member` (section 10.1). The hub writes and signals; it never waits for the supervisor.
+- The bus has no tool for it. The only callers of `HubHandle::set_room_full_auto` are the command and the hub task (a test checks it).
+
+### 19.4 A running turn
+
+The switch applies as an Edit of the preset does (section 10.1): at the next step to idle (`due_apply_step`).
+
+- A turn that runs ends on the preset it started with. Its delivery ends as usual.
+- Codex changes the preset live (`set_permission_preset`).
+- Claude Code returns `RestartNeeded` for a change to or from Full auto. The supervisor then stops the process and resumes the same session, so the context stays.
+- An agent that is idle applies it at once. An agent that is stopped starts on the effective preset.
+
+The UI must not show an agent as safe while its process still runs with the checks off (review of PR #516). So the supervisor, the source of truth for the process, reports the preset of the live process:
+
+- `MemberStatus.process_preset` (and `MemberView.processPreset`): the preset of the last launch, or of the last live change that the driver applied. `None` while the member is stopped or in error. The supervisor sends a status when it changes, and the hub sends `room://changed` for it.
+- `RoomSummary.fullAutoEnding`: an active agent has the process preset Full auto, and its effective preset is another one. The hub computes it from the stored rows. It never waits for the supervisor.
+- The UI rule (`memberWarning`): an agent with no warning from its effective preset, but with the process preset Full auto, gets the warning `full_auto_ending`, with the badge "Full auto until this turn ends". The member card, the note of the members panel, the room header and the sender badge of the timeline show it. The room list shows "Full auto until this turn ends" while `fullAutoEnding` is true and the switch is off.
+- The same rule covers an Edit of one agent from Full auto to another preset during a turn.
+- The room settings show under the switch, while it is on: "Off: an agent that runs a turn now keeps Full auto until that turn ends."
+
+### 19.5 A waiting request
+
+The switch answers no request. A request that waits in the approvals tray when the switch goes on stays there for the answer of the user. The new preset applies after that turn ends. This is the rule of an Edit of one agent today. **For the owner:** an alternative is that the switch allows each waiting request of the room. This design does not do that, because the user did not see these requests at the confirmation.
+
+### 19.6 A restart of the app
+
+The switch is in the room row. At the start of an actor `load` reads the room, so each agent starts on the effective preset again.
+
+### 19.7 `create_room` and the wizard
+
+- `NewRoom.full_auto` goes to the room row in the transaction of the create. Each agent starts on the effective preset. Each agent keeps the preset of its form as its own preset.
+- The wizard has the switch in the agents step. The rows of the agents and the warning box show Full auto at once.
+- Start asks the one confirmation when the switch is on: the names of the agents, "The moderator stays on Ask." and the Full auto warning. Cancel creates nothing and keeps the form.
+- Enter in a field of the wizard does not start the room while the Full auto warning above Start shows (an agent on Full auto, or the switch on), because the warning can be out of view: Enter moves the view and the focus to the warning, and only Start starts the room (#593, decision of the coordinator of 30 December 2026). With no warning, Enter starts the room as a click on Start does.
+
+### 19.8 Templates
+
+- A template stores `NewRoom`, so it holds the switch. `room_spec` (the command `room_template`) copies `room.full_auto`.
+- The save of a template asks no confirmation. The confirmation comes at Start of the room that uses the template (section 19.7).
+
+### 19.9 The UI
+
+- **The room settings** have the switch under the form, with its own command. On asks one confirmation in a modal dialog (`Modal`): the names of the agents, the Full auto warning, and what happens to a running turn and to a waiting request. Cancel has the focus. Off needs no confirmation. A `conflict` shows its text under the switch, and the switch shows the stored value.
+- **The words "Full auto"**, not only a colour: next to the room name in the list of rooms, in the room header (the badge of the switch takes the place of the agents' badge), and the warning badge on the card of each agent and in the timeline. The moderator has no badge.
+- **After off**, while the process of an agent still has Full auto: "Full auto until this turn ends" at the same places (section 19.4). Under the switch, while it is on, a text says that off waits for a running turn.
+- **The members panel** says: "This room is on Full auto. Each agent runs on Full auto, also an agent that you add. The moderator stays on Ask."
+- **The new-agent form** says: "This room is on Full auto. The new agent also runs on Full auto." The agent dialog of the wizard says it too, while the switch of the wizard is on. The preset select names the note in its `aria-describedby`.
+- **The Edit form** shows the own preset of the agent and says that the room switch overrides it. A change of the own preset then needs no restart note.
+- The timeline shows `full_auto_switched` with the warning style.
+- No inline style (strict CSP). The colours come from the theme variables, so light and dark work.
+
+### 19.10 What does not change
+
+- The trust of a repository (`docs/design-m4.md`, section 20): an agent on Full auto from the switch gets the same trust as on Full auto from its form.
+- The MCP isolation and the helper-agent rule (PRD 12) apply on each preset.
+- The moderator: no worktree, Ask, each request denied by `is_moderator`.
+- The agents of M1 and M2 rooms keep their Full auto rows (decision 8).
+
+### 19.11 Tests
+
+- `tests/room_full_auto.rs` (FakeProvider, with a Claude-like agent that returns `RestartNeeded` and a Codex-like agent that changes live): on and off, a stale `expected` gives `conflict` and writes nothing, a restart of the app, a new agent while on and after off, a room made with the switch on, a running turn (on and off, with the process preset and `full_auto_ending`), a waiting request, the template round trip, no bus tool. A helper gives the preset in force at a prompt (the last live change, else the last launch, before that prompt). The new-agent, running-turn and waiting-request tests run on both kinds of agent.
+- Unit tests: `Member::effective_preset`, the `NewRoom` JSON of an earlier version, `ErrorKind::Conflict`, both export formats.
+- The drivers: the existing tests of each preset on start and resume, with the trust, cover the effective preset (`claude_driver.rs`, `codex_driver.rs`).
+- Frontend: the switch and its dialog, the wizard confirmation and the template, the labels in the room list, the room header, the member card and the agent form, the timeline text.

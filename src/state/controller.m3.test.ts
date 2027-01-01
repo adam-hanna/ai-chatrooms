@@ -136,7 +136,7 @@ describe("approvals", () => {
     const { core, controller } = await started();
     core.resolve("listApprovals", [approval("a"), approval("b", { createdAt: 101 })]);
     await flush();
-    const answered = controller.answerApproval("a", { kind: "always_allow" });
+    const answered = controller.answerApproval("a", { kind: "always_allow", choice: "exact" });
     core.reject("answerApproval", {
       kind: "invalid",
       message: "this request ended before the answer",
@@ -166,11 +166,24 @@ describe("settings and the new calls", () => {
   test("Save writes the defaults and keeps the saved value", async () => {
     const { core, controller } = await started();
     const saved = { ...AGENT_DEFAULTS, permissionPreset: "ask" as const };
-    const done = controller.saveAgentDefaults(saved);
-    expect(core.calls("setAgentDefaults")).toEqual([[saved]]);
+    const done = controller.saveAgentDefaults(saved, AGENT_DEFAULTS.permissionPreset);
+    expect(core.calls("setAgentDefaults")).toEqual([[saved, AGENT_DEFAULTS.permissionPreset]]);
     core.resolve("setAgentDefaults", saved);
     await done;
     expect(controller.getState().agentDefaults).toEqual(saved);
+  });
+
+  test("a save that the core refuses with conflict reads the defaults again (phone issue 1.3)", async () => {
+    const { core, controller } = await started();
+    const elsewhere = { ...AGENT_DEFAULTS, permissionPreset: "ask" as const };
+    const stale = { ...AGENT_DEFAULTS, permissionPreset: "full_auto" as const };
+    core.manual("getAgentDefaults");
+    const done = controller.saveAgentDefaults(stale, AGENT_DEFAULTS.permissionPreset);
+    core.reject("setAgentDefaults", { kind: "conflict", message: "changed" });
+    await flush();
+    core.resolve("getAgentDefaults", elsewhere);
+    await expect(done).rejects.toEqual(new CoreError("conflict", "changed"));
+    expect(controller.getState().agentDefaults).toEqual(elsewhere);
   });
 
   test("each member call goes to its command and rejects with a CoreError", async () => {

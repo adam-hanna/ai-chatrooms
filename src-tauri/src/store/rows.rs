@@ -31,7 +31,7 @@ macro_rules! room_columns {
     () => {
         "id, name, brief, repo_path, state, next_seq, created_at, base_branch, settings_json, \
          pause_reason, quiet, read_seq, turns_used, roster_rev, brief_rev, close_proposal_seq, \
-         moderator_turns"
+         moderator_turns, full_auto"
     };
 }
 
@@ -50,7 +50,8 @@ macro_rules! member_columns {
 macro_rules! approval_columns {
     () => {
         "id, member_id, room_id, turn_id, permission_id, tool, input_json, match_key, note, \
-         state, remember, reason, created_at, answered_at, revoked_at"
+         state, remember, reason, created_at, answered_at, revoked_at, shell_line, unsandboxed, \
+         rule_starts"
     };
 }
 
@@ -124,6 +125,9 @@ struct StatusJson {
     /// M3. An M1 or M2 row has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     queued: Option<QueuedContext>,
+    /// Issue #500. A row of an earlier version has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    process_preset: Option<crate::model::PermissionPreset>,
 }
 
 /// The time now, in milliseconds since the Unix epoch. A clock before the
@@ -279,6 +283,7 @@ pub(super) fn status_json(status: &MemberStatus) -> StoreResult<String> {
             hold: status.hold,
             context: status.context,
             queued: status.queued,
+            process_preset: status.process_preset,
         },
         "status_json",
     )
@@ -309,6 +314,7 @@ pub(super) fn room_from_row(row: &SqliteRow) -> StoreResult<Room> {
         brief_rev: get_u32(row, "brief_rev")?,
         close_proposal: get_opt_i64(row, "close_proposal_seq")?,
         moderator_turns: get_u32(row, "moderator_turns")?,
+        full_auto: get::<bool>(row, "full_auto")?,
     })
 }
 
@@ -344,6 +350,7 @@ pub(super) fn member_from_row(row: &SqliteRow) -> StoreResult<Member> {
             hold: status.hold,
             context: status.context,
             queued: status.queued,
+            process_preset: status.process_preset,
         },
         joined_seq: get_i64(row, "joined_seq")?,
         removed_at: get_opt_i64(row, "removed_at")?,
@@ -378,6 +385,11 @@ pub(super) fn approval_from_row(row: &SqliteRow) -> StoreResult<Approval> {
         created_at: get_i64(row, "created_at")?,
         answered_at: get_opt_i64(row, "answered_at")?,
         revoked_at: get_opt_i64(row, "revoked_at")?,
+        shell_line: get_opt_text(row, "shell_line")?,
+        unsandboxed: get::<bool>(row, "unsandboxed")?,
+        rule_starts: get_opt_text(row, "rule_starts")?
+            .map(|text| parse_json(&text, "rule_starts"))
+            .transpose()?,
     })
 }
 
@@ -503,6 +515,7 @@ mod tests {
     #[test]
     fn status_json_keeps_the_error_and_the_route() {
         let status = MemberStatus {
+            process_preset: None,
             state: MemberState::Error,
             error: Some(MemberError {
                 kind: MemberErrorKind::LoginNeeded,

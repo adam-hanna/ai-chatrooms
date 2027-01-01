@@ -54,15 +54,27 @@ fn fake_time(unix: Duration, factor: u32) -> Duration {
 /// tests with a short limit and a late answer of the fake.
 const SLOW_FAKE: u32 = 4;
 
-/// The value of `FAKE_CODEX_SLOW` for `unix` seconds. On Windows it is longer
-/// with the factor of the request limits, so that the late answer comes at
-/// the same point between the limits.
-fn slow_seconds(unix: u32) -> String {
+/// The factor of the tests with a short request limit and a late answer of
+/// the fake. The limit is also the limit of each request that the fake must
+/// answer, so it must be long enough for a loaded machine (issue #496).
+fn slow_factor() -> u32 {
     if platform::UNIX_PROCESSES {
-        unix.to_string()
+        2
     } else {
-        (unix * SLOW_FAKE).to_string()
+        SLOW_FAKE
     }
+}
+
+/// A request limit of such a test: `millis` with the factor.
+fn slow_limit(millis: u64) -> Duration {
+    Duration::from_millis(millis) * slow_factor()
+}
+
+/// The value of `FAKE_CODEX_SLOW` for `base` seconds, with the factor of
+/// [`slow_limit`], so that the late answer comes at the same point between
+/// the limits.
+fn slow_seconds(base: u32) -> String {
+    (base * slow_factor()).to_string()
 }
 
 /// The most tests that run a fake CLI at the same time on Windows. The shell
@@ -788,6 +800,119 @@ async fn each_start_and_resume_disables_each_server_and_sends_the_full_settings(
 
 /// The scenario variables of the fake, and the test of the error.
 type FailCase = (Vec<(&'static str, &'static str)>, fn(&DriverError) -> bool);
+
+/// #431, issue #563 (`docs/design-agent-identity.md`, sections 7.2 and
+/// 7.7): each thread binds its token to the one shared process before
+/// `thread/start`, and the first start check that passes seals the record
+/// of the process. R3: the process gets the loopback names in `NO_PROXY` and
+/// `no_proxy`.
+#[tokio::test]
+async fn each_thread_binds_its_token_to_the_shared_process_and_the_check_seals_it() {
+    let harness = Harness::new(&[]).await;
+    let (mut a, mut a_events) = harness.driver().await;
+    let a_cfg = harness.config();
+    a.start(&a_cfg).await.unwrap();
+    assert!(matches!(
+        a_events.try_recv().unwrap(),
+        DriverEvent::SessionReady { .. }
+    ));
+    let (mut b, mut b_events) = harness.driver().await;
+    let b_cfg = harness.config();
+    b.start(&b_cfg).await.unwrap();
+    assert!(matches!(
+        b_events.try_recv().unwrap(),
+        DriverEvent::SessionReady { .. }
+    ));
+    let server = identity_of(harness.manager_pids()[0]);
+    let a_bound = a_cfg.bus_url.peer().bound().expect("a bind");
+    let b_bound = b_cfg.bus_url.peer().bound().expect("a bind");
+    assert!(
+        Arc::ptr_eq(&a_bound, &b_bound),
+        "one record for the process"
+    );
+    assert_eq!(a_bound.leader(), server);
+    assert!(a_bound.is_sealed());
+    // R3: the shared process has the loopback names.
+    let environment = std::fs::read_to_string(harness.dir.path().join("no_proxy")).unwrap();
+    assert_eq!(environment.trim(), expected_no_proxy(), "R3");
+    a.shutdown().await.unwrap();
+    b.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+/// #431, design 11.1 (review of PR #597, P2-2, M15): the slot of each
+/// thread is bound before the driver writes its `thread/start`.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_bind_comes_before_the_thread_start() {
+    let harness = Harness::new(&[]).await;
+    let cfg = harness.config();
+    let relay = StdinRelay::new(
+        Arc::clone(&harness.manager) as Arc<dyn ProcessSpawner>,
+        &cfg.bus_url,
+        "\"method\":\"thread/start\"",
+    );
+    let (mut ctx, mut events) = harness.context();
+    ctx.spawner = Arc::clone(&relay) as Arc<dyn ProcessSpawner>;
+    let mut driver = harness.factory.create(ctx).await.unwrap();
+    driver.start(&cfg).await.unwrap();
+    assert!(matches!(
+        events.try_recv().unwrap(),
+        DriverEvent::SessionReady { .. }
+    ));
+    assert_eq!(relay.seen(), [true]);
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
+
+/// R3: the line `"<NO_PROXY> <no_proxy>"` that a fake CLI writes when the
+/// user has no value, derived from the system (`<unset>` for a name that
+/// the system does not have apart: on Windows the two names are one
+/// variable, and the shell of the fake sees only `NO_PROXY`).
+fn expected_no_proxy() -> String {
+    let set = ai_chatrooms::drivers::loopback_no_proxy(&AgentEnv::from_vars(BTreeMap::new()));
+    let value_of = |name: &str| {
+        set.iter()
+            .find(|(known, _)| known == name)
+            .map_or_else(|| "<unset>".to_owned(), |(_, value)| value.clone())
+    };
+    format!("{} {}", value_of("NO_PROXY"), value_of("no_proxy"))
+}
+
+/// #431 (`docs/design-agent-identity.md`, section 7.5): a failed bus check
+/// does not seal, and it names the cause and the next step only when the
+/// bus refused a request of the process for this token (the mark).
+#[tokio::test]
+async fn a_failed_bus_check_names_the_cause_only_with_the_mark() {
+    let harness = Harness::new(&[("FAKE_CODEX_MCP", "nobus")]).await;
+    let (mut driver, _events) = harness.driver().await;
+    let cfg = harness.config();
+    let cause = ai_chatrooms::bus_mcp::PEER_REFUSED_CAUSE;
+    let message_of = |error: DriverError| match error {
+        DriverError::StartCheck {
+            check: StartCheck::BusConnection,
+            message,
+        } => message,
+        other => panic!("{other:?}"),
+    };
+    let first = message_of(driver.start(&cfg).await.unwrap_err());
+    assert!(!first.contains(cause), "{first}");
+    let bound = cfg
+        .bus_url
+        .peer()
+        .bound()
+        .expect("the bind before thread/start");
+    assert!(!bound.is_sealed(), "a failed check does not seal");
+    // The bus refused a request of the process for this token. The next
+    // start binds the same record, which keeps the mark.
+    cfg.bus_url.peer().mark_refused();
+    let second = message_of(driver.start(&cfg).await.unwrap_err());
+    assert!(second.ends_with(cause), "{second}");
+    assert_eq!(second.matches(cause).count(), 1);
+    assert!(!second.contains(TOKEN));
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+}
 
 #[tokio::test]
 async fn start_fails_closed_for_each_failed_check() {
@@ -2092,8 +2217,8 @@ async fn a_server_request_gets_an_error_answer() {
 #[tokio::test]
 async fn a_silent_server_gives_a_timeout_for_each_request() {
     let short = CodexOptions {
-        request_timeout: fake_time(Duration::from_secs(1), SLOW_FAKE),
-        thread_timeout: fake_time(Duration::from_secs(1), SLOW_FAKE),
+        request_timeout: slow_limit(1000),
+        thread_timeout: slow_limit(1000),
         ..options()
     };
     // No answer to `initialize`: `create` fails, and the process stops.
@@ -2368,9 +2493,9 @@ async fn a_drop_interrupts_the_turn_of_the_driver_started_or_not() {
 /// and it gets `turn/interrupt` at its `turn/started`.
 #[tokio::test]
 async fn a_turn_whose_result_comes_after_the_limit_is_interrupted_after_a_drop() {
-    // The fake answers `slow` after 3 s.
+    // The fake answers `slow` after two times the limit.
     let short = CodexOptions {
-        request_timeout: fake_time(Duration::from_millis(1500), SLOW_FAKE),
+        request_timeout: slow_limit(1500),
         ..options()
     };
     let harness = Harness::with_options(&[("FAKE_CODEX_SLOW", &slow_seconds(3))], short).await;
@@ -2587,10 +2712,11 @@ async fn a_member_resumes_its_thread_on_the_same_process_after_shutdown_and_drop
 /// steer the late turn, and the supervisor sees only its own turn.
 #[tokio::test]
 async fn a_late_turn_after_a_prompt_timeout_is_interrupted_and_not_delivered() {
-    // The fake answers `slow` after 2 s: in the guard, which ends 1.5 s
-    // after the `Timeout`.
+    // The fake answers `slow` in the guard, which ends one limit after the
+    // `Timeout`. The times of this test and of the next ones are times
+    // `slow_factor`.
     let short = CodexOptions {
-        request_timeout: fake_time(Duration::from_millis(1500), SLOW_FAKE),
+        request_timeout: slow_limit(1500),
         ..options()
     };
     let harness = Harness::with_options(&[("FAKE_CODEX_SLOW", &slow_seconds(2))], short).await;
@@ -2634,9 +2760,9 @@ async fn a_late_turn_after_a_prompt_timeout_is_interrupted_and_not_delivered() {
 /// `late_wait`, `prompt` returns `TurnRunning` and sends no `turn/start`.
 #[tokio::test]
 async fn a_prompt_waits_for_the_late_guard_at_most_late_wait() {
-    // The late result comes 4 s after the request; the wait is 500 ms.
+    // The late result comes long after the `Timeout`; the wait is 500 ms.
     let short = CodexOptions {
-        request_timeout: fake_time(Duration::from_millis(1500), SLOW_FAKE),
+        request_timeout: slow_limit(1500),
         late_wait: Duration::from_millis(500),
         ..options()
     };
@@ -2665,72 +2791,82 @@ async fn a_prompt_waits_for_the_late_guard_at_most_late_wait() {
 /// `turn/start` result, with a driver that stays and with a dropped driver.
 /// Each one gets `turn/interrupt`, its events never reach the supervisor,
 /// and `prompt` works again when it ended.
+///
+/// `startfirst`: `turn/started` and a delta at once, the result after 3 s
+/// (times `slow_factor`).
 #[tokio::test]
-async fn a_late_turn_in_each_order_is_interrupted_and_never_delivered() {
-    // `startfirst`: `turn/started` and a delta at once, the result after
-    // 3 s. `startlate`: after 3 s, `turn/started` and a delta, then the
-    // result. The limit of `prompt` is 1.5 s.
+async fn a_late_turn_that_starts_first_is_interrupted_and_never_delivered() {
+    late_turn("startfirst").await;
+}
+
+/// `startlate`: after 3 s (times `slow_factor`), `turn/started` and a delta,
+/// then the result.
+#[tokio::test]
+async fn a_late_turn_that_starts_late_is_interrupted_and_never_delivered() {
+    late_turn("startlate").await;
+}
+
+async fn late_turn(scenario: &str) {
+    // The limit of `prompt` is 1.5 s, times `slow_factor`.
     let short = CodexOptions {
-        request_timeout: fake_time(Duration::from_millis(1500), SLOW_FAKE),
+        request_timeout: slow_limit(1500),
         ..options()
     };
     let slow = slow_seconds(3);
     let vars = [("FAKE_CODEX_SLOW", slow.as_str())];
-    for scenario in ["startfirst", "startlate"] {
-        // The driver stays.
-        let harness = Harness::with_options(&vars, short.clone()).await;
-        let (mut driver, mut events, _) = started(&harness).await;
-        assert!(matches!(
-            driver.prompt(input(scenario)).await,
-            Err(DriverError::Timeout(_))
-        ));
-        harness.wait_interrupted(1).await;
-        let deadline = Instant::now() + fake_time(LIMIT, SLOW_FAKE);
-        let (late_input, turn_id) = loop {
-            let next_input = input("hello");
-            let id = next_input.id.clone();
-            match driver.prompt(next_input).await {
-                Ok(turn_id) => break (id, turn_id),
-                Err(DriverError::TurnRunning) => {
-                    assert!(Instant::now() < deadline, "{scenario}: TurnRunning stays");
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-                Err(error) => panic!("{scenario}: {error:?}"),
+    // The driver stays.
+    let harness = Harness::with_options(&vars, short.clone()).await;
+    let (mut driver, mut events, _) = started(&harness).await;
+    assert!(matches!(
+        driver.prompt(input(scenario)).await,
+        Err(DriverError::Timeout(_))
+    ));
+    harness.wait_interrupted(1).await;
+    let deadline = Instant::now() + fake_time(LIMIT, SLOW_FAKE);
+    let (late_input, turn_id) = loop {
+        let next_input = input("hello");
+        let id = next_input.id.clone();
+        match driver.prompt(next_input).await {
+            Ok(turn_id) => break (id, turn_id),
+            Err(DriverError::TurnRunning) => {
+                assert!(Instant::now() < deadline, "{scenario}: TurnRunning stays");
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
-        };
-        let got = until(&mut events, is_completed).await;
-        for event in &got {
-            match event {
-                DriverEvent::TurnStarted { turn_id: started } => {
-                    assert_eq!(*started, turn_id, "{scenario}: a late TurnStarted");
-                }
-                DriverEvent::TextDelta { text } => {
-                    assert!(!text.contains("EARLY"), "{scenario}: a late delta");
-                }
-                _ => {}
-            }
+            Err(error) => panic!("{scenario}: {error:?}"),
         }
-        assert_eq!(
-            completed_of(&got),
-            (turn_id, StopReason::Completed, vec![late_input])
-        );
-        driver.shutdown().await.unwrap();
-        harness.assert_clean().await;
-
-        // The supervisor drops the call, then the driver.
-        let harness = Harness::with_options(&vars, short.clone()).await;
-        let (mut keeper, _keeper_events, _) = started(&harness).await;
-        let (mut driver, _events, _) = started(&harness).await;
-        assert!(
-            tokio::time::timeout(Duration::from_millis(300), driver.prompt(input(scenario)))
-                .await
-                .is_err()
-        );
-        drop(driver);
-        harness.wait_interrupted(1).await;
-        keeper.shutdown().await.unwrap();
-        harness.assert_clean().await;
+    };
+    let got = until(&mut events, is_completed).await;
+    for event in &got {
+        match event {
+            DriverEvent::TurnStarted { turn_id: started } => {
+                assert_eq!(*started, turn_id, "{scenario}: a late TurnStarted");
+            }
+            DriverEvent::TextDelta { text } => {
+                assert!(!text.contains("EARLY"), "{scenario}: a late delta");
+            }
+            _ => {}
+        }
     }
+    assert_eq!(
+        completed_of(&got),
+        (turn_id, StopReason::Completed, vec![late_input])
+    );
+    driver.shutdown().await.unwrap();
+    harness.assert_clean().await;
+
+    // The supervisor drops the call, then the driver.
+    let harness = Harness::with_options(&vars, short.clone()).await;
+    let (mut keeper, _keeper_events, _) = started(&harness).await;
+    let (mut driver, _events, _) = started(&harness).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), driver.prompt(input(scenario)))
+            .await
+            .is_err()
+    );
+    drop(driver);
+    harness.wait_interrupted(1).await;
+    keeper.shutdown().await.unwrap();
+    harness.assert_clean().await;
 }
 
 /// From the review of PR #151: the process exits after `turn/started` and
@@ -2775,9 +2911,9 @@ async fn an_exit_before_the_turn_start_result_still_starts_and_ends_the_turn() {
 async fn the_guard_of_a_late_turn_ends_with_the_turn() {
     // The late result comes 4 s after the request, 2 s after the limit of
     // `prompt`. Its turn is interrupted at once; a guard that waited for its
-    // limit would hold 2 s more.
+    // limit would hold 2 s more (each time is times `slow_factor`).
     let short = CodexOptions {
-        request_timeout: fake_time(Duration::from_secs(2), SLOW_FAKE),
+        request_timeout: slow_limit(2000),
         ..options()
     };
     let harness = Harness::with_options(&[("FAKE_CODEX_SLOW", &slow_seconds(4))], short).await;
@@ -2793,7 +2929,7 @@ async fn the_guard_of_a_late_turn_ends_with_the_turn() {
             Ok(_) => break,
             Err(DriverError::TurnRunning) => {
                 assert!(
-                    after.elapsed() < fake_time(Duration::from_millis(1500), SLOW_FAKE),
+                    after.elapsed() < slow_limit(1500),
                     "the guard waited for its limit"
                 );
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -2850,10 +2986,11 @@ async fn a_late_turn_reaches_no_new_driver_that_resumed_its_thread() {
     // The fake answers `slowresume` after 2 s. The interrupt at the late
     // result fails (the turn did not start, #10). The turn starts after the
     // first `thread/unsubscribe` of the thread, so only the interrupt at a
-    // later check of the unload can end it. The limit of each request is 1.5 s, so the requests of the new
+    // later check of the unload can end it. The limit of each request is 1.5 s (times
+    // `slow_factor`), so the requests of the new
     // driver that wait behind the late result end in time.
     let short = CodexOptions {
-        request_timeout: fake_time(Duration::from_millis(1500), SLOW_FAKE),
+        request_timeout: slow_limit(1500),
         ..options()
     };
     let harness = Harness::with_options(&[("FAKE_CODEX_SLOW", &slow_seconds(2))], short).await;
@@ -2944,8 +3081,8 @@ async fn a_server_request_gets_its_answer_after_a_mebibyte_of_writes() {
 /// driver resumes the same thread on the same process.
 #[tokio::test]
 async fn a_resume_ends_at_its_start_limit_and_closes_its_thread() {
-    // 1.5 s on Unix. The keeper must start in this time.
-    let start_timeout = fake_time(Duration::from_millis(1500), 4);
+    // The keeper must start in this time, also on a loaded machine (#496).
+    let start_timeout = fake_time(Duration::from_secs(3), 2);
     let limits = CodexOptions {
         request_timeout: Duration::from_secs(10),
         thread_timeout: Duration::from_secs(10),
@@ -2963,7 +3100,7 @@ async fn a_resume_ends_at_its_start_limit_and_closes_its_thread() {
         matches!(error, DriverError::Timeout(limit) if limit == start_timeout),
         "{error:?}"
     );
-    // Before the limit of one request (10 s): 5 s on Unix.
+    // Before the limit of one request (10 s).
     assert!(
         begin.elapsed() < start_timeout + Duration::from_millis(3500),
         "{:?}",
@@ -3145,7 +3282,7 @@ async fn an_open_that_fails_leaves_no_binding_and_no_stale_status() {
 #[tokio::test]
 async fn a_detached_interrupt_ends_at_its_limit_and_a_drop_needs_no_runtime() {
     let short = CodexOptions {
-        request_timeout: fake_time(Duration::from_secs(2), SLOW_FAKE),
+        request_timeout: slow_limit(2000),
         ..options()
     };
     let harness = Harness::with_options(&[("FAKE_CODEX_SILENT", "turn/interrupt")], short).await;
@@ -3238,15 +3375,20 @@ async fn credential_state_reads_each_output_of_login_status() {
 /// procedure, and no child is left.
 #[tokio::test]
 async fn the_credential_check_is_a_recorded_child_of_the_spawner() {
-    let options = CodexOptions {
-        credential_timeout: fake_time(Duration::from_millis(300), 10),
-        ..options()
-    };
-    for (login, expected) in [
-        ("none", CredentialState::LoginNeeded),
-        ("hang", CredentialState::Unknown),
+    // Only the CLI that never answers has a short limit. The CLI that must
+    // answer has the long limit, so the test does not depend on the speed of
+    // the machine (issue #496).
+    let short = Duration::from_millis(300);
+    for (login, limit, expected) in [
+        ("none", LIMIT, CredentialState::LoginNeeded),
+        ("hang", short, CredentialState::Unknown),
     ] {
-        let harness = Harness::with_options(&[("FAKE_CODEX_LOGIN", login)], options.clone()).await;
+        let options = CodexOptions {
+            credential_timeout: limit,
+            ..options()
+        };
+        let harness = Harness::with_options(&[("FAKE_CODEX_LOGIN", login)], options).await;
+        let begin = Instant::now();
         let spawner = RecordingSpawner::new(Arc::clone(&harness.manager));
         let state = harness
             .factory
@@ -3258,6 +3400,14 @@ async fn the_credential_check_is_a_recorded_child_of_the_spawner() {
         assert_eq!(specs[0].owner, "provider:codex");
         assert_eq!(specs[0].args, ["login", "status"]);
         assert_eq!(specs[0].cwd, Path::new("/"));
+        if login == "hang" {
+            // The limit ended the check, not an early end of the CLI (which
+            // sleeps for 30 s).
+            let waited = begin.elapsed();
+            assert!(waited >= short, "{waited:?}");
+            assert!(waited < Duration::from_secs(20), "{waited:?}");
+        }
+        // The stop procedure stopped the CLI.
         assert!(harness.manager.live_children().is_empty(), "{login}");
     }
 }
@@ -4551,4 +4701,83 @@ async fn a_steer_in_the_stop_window_counts_no_attempt_and_uses_no_restart() {
         driver.shutdown().await.unwrap();
     }
     harness.assert_clean().await;
+}
+
+/// #431 (review of PR #597, P2-2): a spawner that puts a relay in front of
+/// the stdin of the child. For each line with `marker` that the driver
+/// writes, the relay records if the token of `url` is bound, before the
+/// child gets the line. So a bind that comes after the answer of the child
+/// is seen as "not bound". Unix only (a pipe of the test process).
+#[cfg(unix)]
+struct StdinRelay {
+    inner: Arc<dyn ProcessSpawner>,
+    url: BusUrl,
+    marker: &'static str,
+    seen: Arc<std::sync::Mutex<Vec<bool>>>,
+}
+
+#[cfg(unix)]
+impl StdinRelay {
+    fn new(inner: Arc<dyn ProcessSpawner>, url: &BusUrl, marker: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            url: url.clone(),
+            marker,
+            seen: Arc::default(),
+        })
+    }
+
+    /// For each line with the marker so far: the token was bound.
+    fn seen(&self) -> Vec<bool> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl ProcessSpawner for StdinRelay {
+    async fn spawn(&self, spec: ChildSpec) -> Result<ManagedChild, ProcessError> {
+        use std::io::{BufRead as _, Write as _};
+        let ManagedChild {
+            stdin,
+            stdout,
+            stderr,
+            control,
+        } = self.inner.spawn(spec).await?;
+        let mut real = std::fs::File::from(stdin.into_owned_fd().unwrap());
+        let (reader, writer) = std::io::pipe().unwrap();
+        let stdin = tokio::process::ChildStdin::from_std(std::process::ChildStdin::from(
+            std::os::fd::OwnedFd::from(writer),
+        ))
+        .unwrap();
+        let (url, marker, seen) = (self.url.clone(), self.marker, Arc::clone(&self.seen));
+        std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(reader);
+            let mut line = Vec::new();
+            while matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+                if String::from_utf8_lossy(&line).contains(marker) {
+                    seen.lock().unwrap().push(url.peer().bound().is_some());
+                }
+                // The fd of tokio can be in the non-blocking mode.
+                let mut rest = &line[..];
+                while !rest.is_empty() {
+                    match real.write(rest) {
+                        Ok(0) => return,
+                        Ok(n) => rest = &rest[n..],
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(_) => return,
+                    }
+                }
+                line.clear();
+            }
+        });
+        Ok(ManagedChild {
+            stdin,
+            stdout,
+            stderr,
+            control,
+        })
+    }
 }

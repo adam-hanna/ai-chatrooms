@@ -26,6 +26,7 @@ import type { RoomSettings } from "../bindings/RoomSettings";
 import type { RoomSnapshot } from "../bindings/RoomSnapshot";
 import type { RoomSummary } from "../bindings/RoomSummary";
 import type { TemplateSummary } from "../bindings/TemplateSummary";
+import type { UpdateStatus } from "../bindings/UpdateStatus";
 import { shortenHomePaths } from "../core/coreText";
 import type { CoreError } from "../core/errors";
 import type { CoreEvent } from "../core/events";
@@ -155,6 +156,19 @@ export type UiState = {
    * it or starts the next change.
    */
   providerChange: ProviderChangeState;
+  /**
+   * The state of the updater (docs/design-updater.md, section 4.1).
+   * `get_update_status` gives it, and `update://changed` replaces it in
+   * full. `null` until the first value.
+   */
+  update: UpdateStatus | null;
+  /**
+   * Phone issue 1.3 (docs/design-phone.md, section 11.2): another screen
+   * deleted the room that this screen showed. The UI says "This room was
+   * deleted." until the user dismisses it or chooses a room or a view.
+   * `null`: no such room.
+   */
+  roomDeleted: { roomId: string; name: string } | null;
 };
 
 /** The kind of one change of the provider settings (issue 5.1). */
@@ -240,7 +254,13 @@ export type Action =
       error: CoreError | null;
     }
   /** The user dismisses the result of a provider. */
-  | { type: "providerChangeDismiss"; provider: string };
+  | { type: "providerChangeDismiss"; provider: string }
+  /** The result of `get_update_status`: it replaces the state of the updater. */
+  | { type: "update"; status: UpdateStatus }
+  /** Another screen deleted the room that showed (phone issue 1.3). */
+  | { type: "roomDeleted"; roomId: string; name: string }
+  /** The user read "This room was deleted.". */
+  | { type: "dismissRoomDeleted" };
 
 /** One value of an M4 settings read, with its name. */
 export type SettingsValue = {
@@ -282,6 +302,8 @@ export const initialState: UiState = {
     dataInfo: null,
   },
   providerChange: { running: null, results: {} },
+  update: null,
+  roomDeleted: null,
 };
 
 export function reduce(state: UiState, action: Action): UiState {
@@ -302,9 +324,9 @@ export function reduce(state: UiState, action: Action): UiState {
         action.keepOlderFrom ?? null,
       );
     case "select":
-      return reduceSelect(state, action.roomId);
+      return withoutDeleted(reduceSelect(state, action.roomId));
     case "view":
-      return state.view === action.view ? state : { ...state, view: action.view };
+      return state.view === action.view ? state : withoutDeleted({ ...state, view: action.view });
     case "templates":
       return { ...withReadError(state, "templates", null), templates: action.templates };
     case "messages":
@@ -357,7 +379,18 @@ export function reduce(state: UiState, action: Action): UiState {
       const { [action.provider]: _gone, ...results } = state.providerChange.results;
       return { ...state, providerChange: { ...state.providerChange, results } };
     }
+    case "update":
+      return { ...state, update: action.status };
+    case "roomDeleted":
+      return { ...state, roomDeleted: { roomId: action.roomId, name: action.name } };
+    case "dismissRoomDeleted":
+      return withoutDeleted(state);
   }
+}
+
+/** The state with no `roomDeleted`: the user chose a room or a view. */
+function withoutDeleted(state: UiState): UiState {
+  return state.roomDeleted === null ? state : { ...state, roomDeleted: null };
 }
 
 function withSettingsError(state: UiState, read: SettingsRead, error: CoreError | null): UiState {
@@ -669,6 +702,14 @@ function reduceEvent(state: UiState, event: CoreEvent): UiState {
       return reduceApprovalChanged(state, event.payload);
     case "room://deleted":
       return reduceRoomDeleted(state, event.payload.roomId);
+    case "update://changed":
+      return { ...state, update: event.payload };
+    case "data://changed":
+    case "remote://changed":
+      // Phone issue 0.2 (docs/design-phone.md, section 11.1): the event
+      // itself changes no state. The controller reads the part again
+      // (phone issue 1.3, `onDataChanged`).
+      return state;
   }
 }
 
@@ -840,6 +881,8 @@ function appendToRoom(state: UiState, message: MessageView): UiState {
 }
 
 function reduceActivity(state: UiState, event: ActivityEvent): UiState {
+  // #493: it repeats text of earlier events, for the view "Agents".
+  if (event.whole) return state;
   const room = state.room;
   if (room === null || event.roomId !== state.activeRoomId) {
     return state;

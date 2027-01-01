@@ -1,0 +1,42 @@
+/*
+ * The sheet form of the shared dialog (Modal.tsx; docs/design-phone.md,
+ * section 14.2, "Dialogs"): on the phone each dialog comes from the bottom,
+ * with the full width, and scrolls in its own box. The rules hold the whole
+ * layout, so they do not depend on the order of the stylesheets.
+ */
+
+[data-form="phone"] .room-actions-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  /* A fixed layer does not get the padding of the body: it has the safe areas itself. */
+  padding: var(--phone-inset-top) 0 0;
+  background: rgb(0 0 0 / 40%);
+}
+
+[data-form="phone"] .room-actions-dialog.room-actions-sheet {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  width: 100%;
+  max-width: 100%;
+  max-height: 85%;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding: var(--space-4) max(var(--space-4), var(--phone-inset-right))
+    max(var(--space-4), var(--phone-inset-bottom)) max(var(--space-4), var(--phone-inset-left));
+  border: 1px solid var(--color-border);
+  border-bottom: 0;
+  border-radius: 12px 12px 0 0;
+  background: var(--color-surface);
+  color: var(--color-text);
+}
+
+/* A target for a finger is at least 44 px (section 14.1). */
+[data-form="phone"] .room-actions-sheet button {
+  min-height: 44px;
+}

@@ -1,0 +1,201 @@
+/*
+ * The phone form of the shell (docs/design-phone.md, section 14; phone issue
+ * 3.2): one page at a time, the list of rooms first. Each rule starts with
+ * [data-form="phone"] (section 14.1).
+ */
+
+/* A target for a finger is at least 44 px (section 14.1). */
+[data-form="phone"] button,
+[data-form="phone"] select {
+  min-height: 44px;
+}
+
+[data-form="phone"] input[type="checkbox"],
+[data-form="phone"] input[type="radio"] {
+  width: 24px;
+  height: 24px;
+}
+
+/* The shell never scrolls: each page scrolls in its own slot, so a page under it adds no height. */
+[data-form="phone"] .phone-app {
+  position: relative;
+  height: 100%;
+  overflow: hidden;
+}
+
+/* One page of the stack (App.tsx, `PageSlot`). */
+[data-form="phone"] .phone-slot {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+/*
+ * A page under another page stays in the layout, so that its scroll places
+ * stay. It is not visible and gets no pointer; `inert` keeps the focus and
+ * the screen reader out.
+ */
+[data-form="phone"] .phone-app > .phone-slot.phone-slot-under {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+/* A page fills the height of the screen; its main part scrolls, or holds a part that scrolls. */
+[data-form="phone"] .phone-page {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+[data-form="phone"] .phone-bar {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-3);
+}
+
+[data-form="phone"] .phone-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  font-size: 1.1rem;
+  overflow-wrap: anywhere;
+}
+
+[data-form="phone"] .phone-main {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+}
+
+/* The list of rooms takes the whole page. */
+[data-form="phone"] .phone-list-body {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+}
+
+[data-form="phone"] .phone-list-body > .sidebar {
+  flex: 1 1 auto;
+}
+
+/* The approvals of all rooms: a bar at the top (section 14.2). */
+[data-form="phone"] .phone-approvals-bar {
+  flex: none;
+  width: 100%;
+  padding: var(--space-2) var(--space-4);
+  border: 0;
+  border-bottom: 1px solid var(--color-warning-border);
+  border-radius: 0;
+  background: var(--color-warning-bg);
+  color: var(--color-warning);
+  font-weight: 600;
+  text-align: start;
+}
+
+[data-form="phone"] .phone-app > .notice {
+  flex: none;
+}
+
+/*
+ * The notices of the shell (App.tsx): one box with a height limit and its
+ * own scroll, also on a phone on its side, so that many notices never cover
+ * the page (review of PR #608, P3 1).
+ */
+[data-form="phone"] .phone-notices {
+  flex: none;
+  max-height: 40%;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+[data-form="phone"] .phone-notices:empty {
+  display: none;
+}
+
+[data-form="phone"] .phone-notices > .notice:last-child {
+  margin-bottom: var(--space-2);
+}
+
+/* A text that opens (`details`): the line is a target for a finger. */
+[data-form="phone"] summary {
+  min-height: 44px;
+  padding-block: var(--space-3);
+}
+
+/* The settings and the wizard: one column with the whole width. */
+[data-form="phone"] .phone-main .panel {
+  margin: var(--space-4) auto;
+}
+
+/*
+ * A phone on its side (room.phone.css): the page of a room scrolls as a
+ * whole, in its own slot. The slot is the scroller, not the shell, so the
+ * list under it adds no height and keeps its own scroll place, and the room
+ * keeps its scroll place under the approvals page. The rule of a hidden slot
+ * above has a higher weight, so it stays clipped.
+ */
+@media (max-height: 520px) {
+  [data-form="phone"] .phone-slot.phone-slot-room {
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  [data-form="phone"] .phone-slot-room > .phone-page,
+  [data-form="phone"] .phone-slot-room > .phone-page > .phone-main {
+    flex: none;
+    min-height: auto;
+    overflow: visible;
+  }
+
+  /*
+   * A page of forms (the wizard, the settings, a sub page; phone issue 3.3)
+   * also scrolls as a whole in its slot: with the keyboard open, the page
+   * bar scrolls away and the field keeps the little height that is left.
+   */
+  [data-form="phone"] .phone-slot.phone-slot-page {
+    overflow-x: hidden;
+    overflow-y: auto;
+  }
+
+  [data-form="phone"] .phone-slot-page > .phone-page,
+  [data-form="phone"] .phone-slot-page > .phone-page > .phone-main {
+    flex: none;
+    min-height: auto;
+    overflow: visible;
+  }
+
+  /* The line at the top of the room has the count of the open requests (room.phone.css). */
+  [data-form="phone"] .phone-app-room > .phone-approvals-bar {
+    display: none;
+  }
+}
+
+/*
+ * A low, narrow screen (upright with the keyboard open, or an upright split
+ * screen; room.phone.css): the line of the room has no place for the count
+ * of the requests, so this bar shows it again. The slot of the room is the
+ * size container of the height of the view, because the bar takes a part of
+ * the screen.
+ */
+@media (max-height: 520px) and (max-width: 480px) {
+  [data-form="phone"] .phone-app-room > .phone-approvals-bar {
+    display: block;
+  }
+
+  [data-form="phone"] .phone-app-room > .phone-slot.phone-slot-room {
+    container-type: size;
+  }
+}

@@ -1306,6 +1306,7 @@ async fn m2_1_two_rooms_with_real_agents() {
     let mut room_ids = Vec::new();
     for (name, agents) in [(ROOM_A, a_agents), (ROOM_B, b_agents)] {
         let spec = NewRoom {
+            full_auto: false,
             name: name.to_owned(),
             brief: "A small Python project with the file hello.py. Keep each message short."
                 .to_owned(),

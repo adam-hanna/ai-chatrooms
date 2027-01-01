@@ -1,0 +1,30 @@
+{
+  "files": [
+    {
+      "name": "Camera code of the barcode scanner plugin of Tauri",
+      "license": "Apache-2.0 OR MIT",
+      "version": "2.5.3",
+      "targets": ["aarch64-linux-android"],
+      "source": "mobile/plugins/scan/android/src/main/java/ScanPlugin.kt",
+      "origin": "https://github.com/tauri-apps/plugins-workspace (plugins/barcode-scanner/android/src/main/java/BarcodeScannerPlugin.kt)",
+      "notice": "scripts/notices/vendored/tauri-plugin-barcode-scanner.txt",
+      "use": "The camera scan of the pairing code in the phone app on Android (#647) keeps the CameraX code and the permission flow of this file, and decodes with ZXing core."
+    },
+    {
+      "name": "Module preload polyfill of Vite",
+      "license": "MIT",
+      "source": "vite.config.ts",
+      "origin": "https://github.com/vitejs/vite (packages/vite/src/node/plugins/modulePreloadPolyfill.ts)",
+      "notice": "scripts/notices/vendored/vite.txt",
+      "use": "The build of the user interface with Vite adds this code to the JavaScript of the app (the option build.modulePreload.polyfill, on by default)."
+    },
+    {
+      "name": "QR Code generator library of Project Nayuki",
+      "license": "MIT",
+      "source": "src/features/remote/qr.ts",
+      "origin": "https://www.nayuki.io/page/qr-code-generator-library",
+      "notice": "scripts/notices/vendored/qr-code-generator.txt",
+      "use": "The QR encoder of the pairing follows the structure and several formulas of this library."
+    }
+  ]
+}

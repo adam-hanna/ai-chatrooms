@@ -515,6 +515,11 @@ describe("member://activity", () => {
       { type: "event", event: activityEvent(activity("impl", "turn_started")) },
       { type: "event", event: activityEvent(activity("impl", "text", { text: "Hello" })) },
       { type: "event", event: activityEvent(activity("impl", "text", { text: " world" })) },
+      // #493: it repeats the text for the view "Agents".
+      {
+        type: "event",
+        event: activityEvent(activity("impl", "text", { text: "Hello world", whole: true })),
+      },
     );
     expect(state.room?.activity).toEqual({
       impl: { turnId: "turn-1", text: "Hello world", tool: null },

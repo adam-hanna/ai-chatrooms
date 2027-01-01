@@ -5,7 +5,8 @@
 // (scripts/release-smoke-linux-containers.mjs).
 //
 // Usage: `node scripts/release-smoke-linux.mjs --version <version> --out <folder>
-//   [--fuse] [--keep] [--on-this-machine] <path of the .deb or the .AppImage>`.
+//   [--fuse] [--sources <source archive>] [--keep] [--on-this-machine]
+//   <path of the .deb or the .AppImage>`.
 //
 // It needs Xvfb. For a .deb, it needs root and apt: it installs and removes
 // the package. The script thus runs only when `GITHUB_ACTIONS` or `CI` is
@@ -14,8 +15,17 @@
 //
 // For a .deb, the script first checks the fields and the files of the
 // package, installs it with `apt-get install`, and checks that each library
-// of the program is found. At the end it removes the package, and checks that
-// its files are gone. An .AppImage starts as it is: with `--fuse` through a
+// of the program is found, and that the dynamic loader finds the library of
+// the tray (TRAY_LIBRARY; the app loads it at run time, so `ldd` of the
+// program does not list it). At the end it removes the package, and checks
+// that its files are gone. For an .AppImage, the image must hold the library
+// of the tray, and each library that it needs must be found, in the image or
+// in the system (docs/design-phone.md, section 13.1; phone issue 2.3). With
+// `--sources`, the script also unpacks the source archive of the release, and
+// checks it against the notices in the image (#619, checkSourceArchive of
+// scripts/appimage-sources.mjs): one source package with a valid .dsc file
+// for each package of the classes gpl-library and lgpl, each file with its
+// SHA-256, and the pinned runtime sources. An .AppImage starts as it is: with `--fuse` through a
 // mount, as for a user, else unpacked in a temporary folder
 // (APPIMAGE_EXTRACT_AND_RUN=1), because a container has no FUSE.
 //
@@ -70,12 +80,25 @@ import {
   writeSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateSync } from "node:zlib";
+import {
+  checkNoSystemNotices,
+  checkSystemNotices,
+  copyleftSourcesOfNotices,
+} from "./appimage-notices.mjs";
+import { checkSourceArchive, unpackSourceArchive } from "./appimage-sources.mjs";
+import { checkNoticesFile, NOTICES_FILE } from "./third-party-notices.mjs";
 
 const INSTALL_LIMIT_MS = 300_000;
 const READY_LIMIT_MS = 90_000;
+// The library of the tray of remote access, and the package of the
+// distribution that has it (docs/design-phone.md, section 13.1). The app
+// loads it at run time, only when remote access is on: the starts of this
+// test have remote access off, so they show no tray.
+const TRAY_LIBRARY = "libayatana-appindicator3.so.1";
+const TRAY_PACKAGE = "libayatana-appindicator3-1";
 const RECORD_LIMIT_MS = 30_000;
 const DRAW_LIMIT_MS = 60_000;
 const STOP_LIMIT_MS = 30_000;
@@ -129,7 +152,7 @@ async function until(test, limitMs) {
 function usage(message) {
   console.error(`release-smoke-linux: ${message}`);
   console.error(
-    "usage: node scripts/release-smoke-linux.mjs --version <version> --out <folder> [--fuse] [--keep] [--on-this-machine] <.deb or .AppImage>",
+    "usage: node scripts/release-smoke-linux.mjs --version <version> --out <folder> [--fuse] [--sources <source archive>] [--keep] [--on-this-machine] <.deb or .AppImage>",
   );
   process.exit(2);
 }
@@ -140,7 +163,7 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === "--") {
       // pnpm can pass the separator on.
-    } else if (arg === "--version" || arg === "--out") {
+    } else if (arg === "--version" || arg === "--out" || arg === "--sources") {
       options[arg.slice(2)] = argv[i + 1];
       i += 1;
     } else if (arg === "--fuse") {
@@ -162,6 +185,14 @@ function parseArgs(argv) {
   }
   if (!/\.(deb|AppImage)$/.test(options.file) || !existsSync(options.file)) {
     usage(`no .deb or .AppImage at ${options.file}`);
+  }
+  if (
+    options.sources !== undefined &&
+    (!options.file.endsWith(".AppImage") ||
+      !options.sources.endsWith(".tar") ||
+      !existsSync(options.sources))
+  ) {
+    usage("--sources needs an .AppImage and the .tar file of its source archive");
   }
   return options;
 }
@@ -424,7 +455,7 @@ function checkPackage(file, version) {
     }
   }
   const depends = field("Depends").split(/,\s*/);
-  for (const name of ["libwebkit2gtk-4.1-0", "libgtk-3-0", "libc6 (>= 2.35)"]) {
+  for (const name of ["libwebkit2gtk-4.1-0", "libgtk-3-0", TRAY_PACKAGE, "libc6 (>= 2.35)"]) {
     if (!depends.includes(name)) {
       fail(`the package does not depend on ${name}: ${depends.join(", ")}`);
     }
@@ -461,6 +492,7 @@ function install(file) {
   if (missing.length > 0) {
     fail(`the dependencies of the package lack a library: ${missing.join("; ")}`);
   }
+  checkTrayLibrary();
 
   const desktops = files.filter((path) => path.endsWith(".desktop"));
   if (desktops.length !== 1 || !desktops[0].startsWith("/usr/share/applications/")) {
@@ -479,8 +511,48 @@ function install(file) {
   if (icons.length < 3) {
     fail(`the package has ${icons.length} icons with the name ${entry("Icon")}`);
   }
+  // The notices of the third-party code (#605): a resource of the package.
+  const notices = join("/usr/lib", config.productName, NOTICES_FILE);
+  const noticesError =
+    checkNoticesFile(notices) ?? checkNoSystemNotices(readFileSync(notices, "utf8"));
+  if (noticesError !== undefined) {
+    fail(noticesError);
+  }
   say(`installed ${program}, "${desktops[0]}" and ${icons.length} icons; no library is missing`);
   return { program, files };
+}
+
+// The dynamic loader of the system finds the library of the tray, and each
+// library that it needs. The .deb runs as root, so `ldconfig` is on the path
+// of root; the second name is for a path with no /sbin.
+function checkTrayLibrary() {
+  const result = ["ldconfig", "/sbin/ldconfig"]
+    .map((command) => spawnSync(command, ["-p"], { encoding: "utf8" }))
+    .find((one) => !one.error && one.status === 0);
+  const line = result?.stdout
+    .split("\n")
+    .find((entry) => entry.trim().startsWith(`${TRAY_LIBRARY} `) && entry.includes("x86-64"));
+  const path = line?.split("=>")[1]?.trim();
+  if (!path) {
+    fail(`the dynamic loader does not find ${TRAY_LIBRARY}: the tray of remote access needs it`);
+  }
+  checkLibrariesOf(path, {});
+  say(`the tray library is ${path}; each library that it needs is found`);
+}
+
+// `ldd` of a library finds each library that it needs, with `env`.
+function checkLibrariesOf(path, env) {
+  const result = spawnSync("ldd", [path], {
+    encoding: "utf8",
+    env: { PATH: process.env.PATH, ...env },
+  });
+  if (result.error || result.status !== 0) {
+    fail(`ldd ${path} failed (${result.error?.message ?? `status ${result.status}`})`);
+  }
+  const missing = result.stdout.split("\n").filter((line) => line.includes("not found"));
+  if (missing.length > 0) {
+    fail(`${path} lacks a library: ${missing.join("; ")}`);
+  }
 }
 
 function readdirable(path) {
@@ -676,6 +748,49 @@ async function start(context, options, probe) {
     if (old.length > 0) {
       fail(`the AppImage holds ${old.join(", ")} of the build machine`);
     }
+    const config = JSON.parse(readFileSync(join(root, "src-tauri", "tauri.conf.json"), "utf8"));
+    const notices = join(run.image, "usr", "lib", config.productName, NOTICES_FILE);
+    // The AppImage also lists the system packages that it holds, and holds
+    // the copyright file of each one (#607).
+    const noticesError =
+      checkNoticesFile(notices) ??
+      checkSystemNotices(readFileSync(notices, "utf8"), (path) =>
+        existsSync(join(run.image, path)),
+      );
+    if (noticesError !== undefined) {
+      fail(noticesError);
+    }
+    // The source archive of the release (#619), one time.
+    if (options.sources !== undefined && probe) {
+      const text = readFileSync(notices, "utf8");
+      const unpacked = join(work, "sources");
+      const sourcesError =
+        unpackSourceArchive(options.sources, unpacked) ??
+        checkSourceArchive({
+          noticesText: text,
+          folder: unpacked,
+          archiveName: basename(options.sources),
+          data: JSON.parse(readFileSync(join(root, "scripts", "notices", "system.json"), "utf8")),
+        });
+      if (sourcesError !== undefined) {
+        fail(`the source archive ${basename(options.sources)}: ${sourcesError}`);
+      }
+      rmSync(unpacked, { recursive: true, force: true });
+      const copyleft = copyleftSourcesOfNotices(text).packages;
+      const folders = new Set(copyleft.map((entry) => entry.folder));
+      say(
+        `the source archive ${basename(options.sources)} holds the source of each of the ${copyleft.length} packages of the classes gpl-library and lgpl (${folders.size} source packages) and the runtime sources; each file has the SHA-256 that its .dsc file or its pin gives`,
+      );
+    }
+    // The library of the tray comes with the image: a system with GTK 3 often
+    // lacks it. Each library that it needs is in the image or in the system,
+    // with the library path of the image.
+    const tray = join(run.image, "usr", "lib", TRAY_LIBRARY);
+    if (!existsSync(tray)) {
+      fail(`the AppImage does not hold ${TRAY_LIBRARY}: the tray of remote access needs it`);
+    }
+    checkLibrariesOf(tray, { LD_LIBRARY_PATH: inside.LD_LIBRARY_PATH });
+    say(`the image holds ${TRAY_LIBRARY}; each library that it needs is found`);
     say(`the image is ${options.fuse ? "mounted" : "unpacked"} at ${run.image}`);
   }
   run.watchdog = tree.find(

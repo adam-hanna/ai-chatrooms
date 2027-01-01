@@ -1,0 +1,79 @@
+[package]
+name = "aichatrooms-remote"
+version = "0.1.0"
+description = "What the desktop app and the phone app share about remote access: the frames, the surface, pairing and the rule of a key store."
+edition = "2024"
+license = "MIT"
+publish = false
+
+# A member of the workspace of `src-tauri/Cargo.toml` (docs/design-phone.md,
+# section 4.1). The phone app (`mobile/src-tauri`) is not in the workspace and
+# uses this crate as a path dependency, so this file names each version
+# itself and inherits nothing from the workspace.
+#
+# The crate has no Tauri type, no type of `ai_chatrooms` and no provider name
+# (`tests/architecture.rs`). Its only network code is the phone side of the
+# protocol (`client.rs`, issue 1.2), on `iroh`. Keep the versions equal to those
+# of `src-tauri/Cargo.toml`, so that both crates use one copy in the lock file.
+
+[features]
+# The key store in memory (`identity::MemoryStore`). Only tests turn it on:
+# the self dev-dependency below and the dev-dependency of the desktop crate.
+# A build of an app never has it, so no app keeps its key only in memory.
+test-support = []
+
+[dependencies]
+# 32 random bytes for a new device key (`identity`).
+getrandom = "0.4.3"
+# The pairing key: HKDF-SHA256 of the secret of the QR code
+# (docs/design-phone.md, sections 8.1 and 8.5).
+hkdf = "0.13.0"
+# The endpoint of the phone (`client.rs`, docs/design-phone.md, section 10).
+# Default features off: no port mapper, so the app never asks the router of
+# the user to open a port, and no metrics. `tls-ring-ml-kem`: the TLS of ring
+# with the post-quantum key exchange, as the computer uses it (spike S0).
+iroh = { version = "=1.7.0", default-features = false, features = [
+  "tls-ring-ml-kem",
+] }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.154"
+# The six digits of a pairing and the hash of the arguments of a call.
+sha2 = "0.11.3"
+# The framing reads and writes through the tokio I/O traits, which the streams
+# of `iroh` implement. The client (`client.rs`) runs its tasks on the runtime
+# of the app, and its waits go through its `Clock`, never through a sleep of
+# its own, so that a test needs no real seconds.
+tokio = { version = "1.54.1", default-features = false, features = [
+  "io-util",
+  "macros",
+  "rt",
+  "sync",
+  "time",
+] }
+# The log lines of the client: never a key, a secret, an address or a body
+# above debug level.
+tracing = "0.1.44"
+
+[dev-dependencies]
+aichatrooms-remote = { path = ".", features = ["test-support"] }
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", default-features = false, features = [
+  "io-util",
+  "macros",
+  "rt",
+  "rt-multi-thread",
+] }
+ts-rs = "12.0.1"
+
+[lints.rust]
+# The remote part gives the app no `unsafe` (docs/design-phone.md, 19.4).
+unsafe_code = "forbid"
+
+[lints.clippy]
+# The same rules as the desktop crate (`src-tauri/clippy.toml` permits them in
+# tests).
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"

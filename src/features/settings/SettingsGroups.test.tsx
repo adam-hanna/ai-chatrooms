@@ -10,6 +10,17 @@ import { BUILT_IN_DEFAULTS } from "../members/agentSettings";
 import { DEFAULT_ROOM_SETTINGS } from "../roomSettings/limits";
 import { SettingsPage } from "./SettingsPage";
 
+// Phone issue 2.2: the group "Remote access" reads the core itself, so these
+// tests of the M4 groups give it a stand-in (its own tests are in
+// src/features/remote/).
+vi.mock("../remote/entry", () => ({
+  RemoteSettingsGroup: () => (
+    <fieldset className="settings-group">
+      <legend>Remote access</legend>
+    </fieldset>
+  ),
+}));
+
 failOnConsoleErrors();
 
 afterEach(() => {
@@ -42,6 +53,7 @@ test("the page mounts each group in order", async () => {
         rooms: [],
         onReveal: done,
         onExport: () => Promise.resolve(null),
+        onDeleteCopies: done,
       }}
     />,
   );
@@ -55,6 +67,7 @@ test("the page mounts each group in order", async () => {
     "Defaults for new rooms",
     "Notifications",
     "Data",
+    "Remote access",
   ]);
 });
 

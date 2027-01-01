@@ -189,6 +189,7 @@ impl Harness {
         }
         let moderator = moderator.or(Some(MODERATOR));
         let spec = NewRoom {
+            full_auto: false,
             name: "guardrails".into(),
             brief: String::new(),
             repo_path: dir.path().to_string_lossy().into_owned(),

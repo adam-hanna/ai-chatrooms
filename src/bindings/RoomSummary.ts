@@ -50,4 +50,17 @@ moderatorTurns: number,
  * The counted delivery turns of the room (`rooms.turns_used`, the M2
  * counter of the turn budget).
  */
-turnsUsed: number, };
+turnsUsed: number, 
+/**
+ * Issue #500 (`docs/design-m3.md`, section 19): the room switch "Full
+ * auto for every agent" is on. `room://changed` carries it to the list
+ * of rooms.
+ */
+fullAuto: boolean, 
+/**
+ * Issue #500 (`docs/design-m3.md`, section 19.4): an active agent
+ * still runs on a process with Full auto, but its effective preset is
+ * not Full auto any more (the room switch went off, or an Edit). The
+ * change applies when its turn ends. The list of rooms says so.
+ */
+fullAutoEnding: boolean, };

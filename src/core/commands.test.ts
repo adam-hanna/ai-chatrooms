@@ -14,38 +14,51 @@ import {
   answerApproval,
   answerClose,
   appInfo,
+  beginPairing,
   COMMANDS,
+  cancelPairing,
+  cancelUpdate,
+  checkForUpdate,
   chooseCliPath,
   clearCliPath,
   compactMember,
+  confirmUpdate,
   continueMessage,
   createRoom,
   decideMessage,
+  deleteDatabaseCopies,
   deleteRoom,
   deleteTemplate,
   deleteWorktree,
   describeSession,
+  dismissUpdateResult,
   editMember,
   exportRoom,
+  exportTemplateFile,
   getAgent,
   getAgentDefaults,
   getDataInfo,
   getMemberSettings,
   getNotificationSettings,
   getProviderSettings,
+  getRemoteAccess,
   getRepoTrust,
   getRoom,
   getRoomDefaults,
   getTemplate,
+  getUpdateStatus,
+  importTemplateFile,
   inspectRepo,
   listApprovalRules,
   listApprovals,
+  listFolders,
   listModels,
   listProviders,
   listRooms,
   listSessions,
   listTemplates,
   markRoomRead,
+  openReleasePage,
   postMessage,
   readMessages,
   readRoomEvents,
@@ -57,19 +70,27 @@ import {
   retryMember,
   revealDataDir,
   revokeApprovalRule,
+  revokePhone,
   roomTemplate,
   saveTemplate,
+  sendOpenPart,
   sendTestNotification,
   setAgentDefaults,
   setApiKeyFallback,
   setModerator,
   setNotificationSettings,
   setProviderSettings,
+  setRemoteAccess,
   setRepoTrust,
   setRoomDefaults,
+  setRoomFullAuto,
   setRoomState,
+  setUpdateSettings,
+  skipUpdate,
   startFresh,
+  startUpdate,
   stopTurn,
+  thirdPartyNotices,
   updateRoom,
   worktreeStatus,
 } from "./commands";
@@ -117,6 +138,7 @@ const AGENT: NewAgent = {
 };
 
 const SPEC: NewRoom = {
+  fullAuto: false,
   name: "billing",
   brief: "",
   repoPath: "/repo",
@@ -172,6 +194,7 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
   const decision = { action: "refuse", reason: "done" } as const;
   await updateRoom("r1", patch);
   await setRoomState("r1", "pause");
+  await setRoomFullAuto("r1", true, false);
   await addMember("r1", member);
   await removeMember("m1");
   await markRoomRead("r1", 3);
@@ -183,6 +206,9 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
   await getTemplate("t1");
   await saveTemplate("t", SPEC, false);
   await deleteTemplate("t1");
+  // #665.
+  await importTemplateFile();
+  await exportTemplateFile("t1");
   await roomTemplate("r1");
   await inspectRepo("/repo");
   await worktreeStatus("m1");
@@ -216,13 +242,13 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
   await restartMember("m1");
   await stopTurn("m1");
   await startFresh("m1");
-  await editMember("m1", settings);
+  await editMember("m1", settings, "edit_worktree");
   await getMemberSettings("m1");
   await listSessions("r1", "p");
   await describeSession("p", "s1");
   await readTranscript("m1", "t1", 20);
   await getAgentDefaults();
-  await setAgentDefaults(defaults);
+  await setAgentDefaults(defaults, "ask");
   // M4 (docs/design-m4.md, section 14.1).
   const providerSettings = { apiKeyFallback: { p: true } };
   const notifications = {
@@ -268,6 +294,29 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
   await readTurn("m1", "t1", null);
   await readTurn("m1", "t1", 4);
   await readTurnRow("m1", "t1", 2);
+  await sendOpenPart("m1");
+  // The updater (docs/design-updater.md, section 4.2).
+  await getUpdateStatus();
+  await checkForUpdate();
+  await startUpdate();
+  await confirmUpdate("when_idle");
+  await cancelUpdate();
+  await skipUpdate("0.3.0");
+  await dismissUpdateResult();
+  await openReleasePage();
+  await setUpdateSettings(false);
+  await deleteDatabaseCopies();
+  // Phone issue 0.2 (docs/design-phone.md, sections 5.4, 6.5 and 15).
+  await readTranscript("m1", null, null, 2048);
+  await readTurn("m1", "t1", null, 2048);
+  await getRemoteAccess();
+  await setRemoteAccess({ kind: "stay_awake", value: "never" });
+  await beginPairing();
+  await cancelPairing();
+  await revokePhone("k1");
+  await listFolders({ path: null });
+  // #605: the notices file of the package.
+  await thirdPartyNotices();
 
   expect(calls).toEqual([
     { cmd: "list_providers", args: { refresh: true } },
@@ -279,6 +328,7 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
     { cmd: "retry_member", args: { memberId: "m1" } },
     { cmd: "update_room", args: { roomId: "r1", patch } },
     { cmd: "set_room_state", args: { roomId: "r1", action: "pause" } },
+    { cmd: "set_room_full_auto", args: { roomId: "r1", on: true, expected: false } },
     { cmd: "add_member", args: { roomId: "r1", member } },
     { cmd: "remove_member", args: { memberId: "m1" } },
     { cmd: "mark_room_read", args: { roomId: "r1", seq: 3 } },
@@ -290,6 +340,8 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
     { cmd: "get_template", args: { id: "t1" } },
     { cmd: "save_template", args: { name: "t", spec: SPEC, replace: false } },
     { cmd: "delete_template", args: { id: "t1" } },
+    { cmd: "import_template_file", args: {} },
+    { cmd: "export_template_file", args: { id: "t1" } },
     { cmd: "room_template", args: { roomId: "r1" } },
     { cmd: "inspect_repo", args: { path: "/repo" } },
     { cmd: "worktree_status", args: { memberId: "m1" } },
@@ -303,13 +355,13 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
     { cmd: "restart_member", args: { memberId: "m1" } },
     { cmd: "stop_turn", args: { memberId: "m1" } },
     { cmd: "start_fresh", args: { memberId: "m1" } },
-    { cmd: "edit_member", args: { memberId: "m1", settings } },
+    { cmd: "edit_member", args: { memberId: "m1", settings, expectedPreset: "edit_worktree" } },
     { cmd: "get_member_settings", args: { memberId: "m1" } },
     { cmd: "list_sessions", args: { roomId: "r1", provider: "p" } },
     { cmd: "describe_session", args: { provider: "p", sessionId: "s1" } },
     { cmd: "read_transcript", args: { memberId: "m1", beforeTurnId: "t1", limit: 20 } },
     { cmd: "get_agent_defaults", args: {} },
-    { cmd: "set_agent_defaults", args: { defaults } },
+    { cmd: "set_agent_defaults", args: { defaults, expectedPreset: "ask" } },
     { cmd: "choose_cli_path", args: { provider: "p" } },
     { cmd: "clear_cli_path", args: { provider: "p" } },
     { cmd: "get_provider_settings", args: {} },
@@ -331,6 +383,32 @@ test("each wrapper sends its command with the camelCase argument names of Tauri"
     { cmd: "read_turn", args: { memberId: "m1", turnId: "t1", afterIdx: null } },
     { cmd: "read_turn", args: { memberId: "m1", turnId: "t1", afterIdx: 4 } },
     { cmd: "read_turn_row", args: { memberId: "m1", turnId: "t1", idx: 2 } },
+    { cmd: "send_open_part", args: { memberId: "m1" } },
+    { cmd: "get_update_status", args: {} },
+    { cmd: "check_for_update", args: {} },
+    { cmd: "start_update", args: {} },
+    { cmd: "confirm_update", args: { when: "when_idle" } },
+    { cmd: "cancel_update", args: {} },
+    { cmd: "skip_update", args: { version: "0.3.0" } },
+    { cmd: "dismiss_update_result", args: {} },
+    { cmd: "open_release_page", args: {} },
+    { cmd: "set_update_settings", args: { autoCheck: false } },
+    { cmd: "delete_database_copies", args: {} },
+    {
+      cmd: "read_transcript",
+      args: { memberId: "m1", beforeTurnId: null, limit: null, resultPreviewBytes: 2048 },
+    },
+    {
+      cmd: "read_turn",
+      args: { memberId: "m1", turnId: "t1", afterIdx: null, resultPreviewBytes: 2048 },
+    },
+    { cmd: "get_remote_access", args: {} },
+    { cmd: "set_remote_access", args: { change: { kind: "stay_awake", value: "never" } } },
+    { cmd: "begin_pairing", args: {} },
+    { cmd: "cancel_pairing", args: {} },
+    { cmd: "revoke_phone", args: { key: "k1" } },
+    { cmd: "list_folders", args: { query: { path: null } } },
+    { cmd: "third_party_notices", args: {} },
   ]);
   // Each command of the list has a wrapper that this test called.
   expect(new Set(calls.map((call) => call.cmd))).toEqual(

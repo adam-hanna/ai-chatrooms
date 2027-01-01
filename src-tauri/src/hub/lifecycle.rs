@@ -126,6 +126,74 @@ impl Hub {
         Ok((summary, after))
     }
 
+    /// `SetRoomFullAuto` (issue #500; `docs/design-m3.md`, section 19.3):
+    /// the room switch "Full auto for every agent". Allowed in `running` and
+    /// `paused`, as `UpdateRoom`.
+    ///
+    /// The hub compares `expected` with the stored value first: when they
+    /// differ, it writes nothing and gives [`HubError::Changed`]. A value
+    /// equal to the stored value is no change. After the commit: the room
+    /// event `FullAutoSwitched`, `RoomChanged`, then `member_edited` for each
+    /// active agent that is not the moderator. The actor of each agent reads
+    /// the room and the member row again, and the new effective preset
+    /// applies as an Edit of the preset (section 10.1): at the next step to
+    /// `idle`, so a running turn and a request that waits in the tray keep
+    /// the preset of their start.
+    pub(super) async fn set_room_full_auto(
+        &mut self,
+        room: &RoomId,
+        on: bool,
+        expected: bool,
+    ) -> Result<(RoomSummary, After), HubError> {
+        let row = self.room_row(room).await?;
+        if !matches!(row.state, RoomState::Running | RoomState::Paused) {
+            return Err(HubError::InvalidRoomState { state: row.state });
+        }
+        if row.full_auto != expected {
+            return Err(HubError::Changed);
+        }
+        let members = self.store.members(room).await?;
+        let needs_human = self.store.needs_human_count(room).await?;
+        if row.full_auto == on {
+            let summary = self.summary(&row, &members, needs_human).await;
+            return Ok((summary, After::default()));
+        }
+
+        // The active agents that the switch changes: not the moderator.
+        let agents: Vec<MemberId> = members
+            .iter()
+            .filter(|member| is_active_agent(member) && !member.is_moderator)
+            .map(|member| member.id.clone())
+            .collect();
+        let kind = RoomEventKind::FullAutoSwitched {
+            on,
+            members: agents.clone(),
+        };
+        // The switch and its room event are one transaction.
+        let (updated, event) = self
+            .writer
+            .set_room_full_auto(room, on, &kind, self.clock.now())
+            .await?;
+        tracing::info!(room = %room, on, "the hub changed the room switch Full auto");
+
+        // After the commit: no step that can fail the command.
+        let mut after = After::default();
+        after
+            .events
+            .push(UiEvent::RoomEvent(crate::model::RoomEventView::from_event(
+                &event,
+            )));
+        let summary = self.summary(&updated, &members, needs_human).await;
+        let summary = self.changed(summary, &mut after).await;
+        // The events first, then the signals, then the answer (as
+        // `EditMember`).
+        self.apply(after);
+        for agent in agents {
+            self.link.member_edited(agent);
+        }
+        Ok((summary, After::default()))
+    }
+
     /// `SetRoomState`: the table of `docs/design-m2.md`, section 5.6.
     ///
     /// | Action | From | Signals |
@@ -138,11 +206,19 @@ impl Hub {
     /// `Resume` is refused while the turn budget is used. `Close` clears an
     /// open close proposal, and drops the deadlines and the slot waiters of
     /// the room. `Reopen` adds the deadlines of the room again.
+    ///
+    /// The updater (`docs/design-updater.md`, section 7.1): during the hold
+    /// on new work, `Resume` and `Reopen` are refused (`AppUpdating`), first:
+    /// they start the agents of the room. `Pause` and `Close` stop work and
+    /// stay permitted.
     pub(super) async fn set_room_state(
         &mut self,
         room: &RoomId,
         action: RoomAction,
     ) -> Result<(RoomSummary, After), HubError> {
+        if matches!(action, RoomAction::Resume | RoomAction::Reopen) {
+            self.refuse_during_hold("set_room_state")?;
+        }
         let row = self.room_row(room).await?;
         let (from_ok, state, reason, kind) = match action {
             RoomAction::Pause => (
@@ -218,6 +294,7 @@ impl Hub {
                 // A closed room gets no timeout and no turn slot.
                 self.slot_waiters.remove(room);
                 self.deadlines.retain(|(_, of, _)| of != room);
+                self.parked.retain(|(of, _), _| of != room);
             }
             RoomAction::Reopen => {
                 // M5 (`docs/design-m5.md`, sections 9.1, 13.6 and 13.8): the
@@ -315,11 +392,15 @@ impl Hub {
     /// `MemberJoined` and calls `member_added`. For `ModeratorSummary` it
     /// then appends a `system` message from the human to the moderator with
     /// the summary request. Joining starts no turn for the other agents.
+    ///
+    /// The updater (`docs/design-updater.md`, section 7.1): the hold on new
+    /// work refuses it first (`AppUpdating`): a new agent starts a process.
     pub(super) async fn add_member(
         &mut self,
         room: &RoomId,
         member: NewMember,
     ) -> Result<(MemberView, After), HubError> {
+        self.refuse_during_hold("add_member")?;
         let row = self.room_row(room).await?;
         if !matches!(row.state, RoomState::Running | RoomState::Paused) {
             return Err(HubError::InvalidRoomState { state: row.state });

@@ -4,7 +4,6 @@
 // Tauri reads the arguments of a command by their camelCase names: the Rust
 // argument `room_id` is `roomId` here.
 
-import { type InvokeArgs, invoke } from "@tauri-apps/api/core";
 import type { AgentDefaults } from "../bindings/AgentDefaults";
 import type { AgentHeader } from "../bindings/AgentHeader";
 import type { AgentSettings } from "../bindings/AgentSettings";
@@ -13,10 +12,13 @@ import type { ApprovalAnswer } from "../bindings/ApprovalAnswer";
 import type { ApprovalId } from "../bindings/ApprovalId";
 import type { ApprovalRuleView } from "../bindings/ApprovalRuleView";
 import type { ApprovalView } from "../bindings/ApprovalView";
+import type { ConfirmWhen } from "../bindings/ConfirmWhen";
 import type { DataInfo } from "../bindings/DataInfo";
 import type { DecisionDraft } from "../bindings/DecisionDraft";
 import type { ExportFormat } from "../bindings/ExportFormat";
 import type { ExportReceipt } from "../bindings/ExportReceipt";
+import type { FolderPage } from "../bindings/FolderPage";
+import type { FolderQuery } from "../bindings/FolderQuery";
 import type { MemberId } from "../bindings/MemberId";
 import type { MemberView } from "../bindings/MemberView";
 import type { MessageDraft } from "../bindings/MessageDraft";
@@ -26,10 +28,13 @@ import type { NewMember } from "../bindings/NewMember";
 import type { NewModerator } from "../bindings/NewModerator";
 import type { NewRoom } from "../bindings/NewRoom";
 import type { NotificationSettings } from "../bindings/NotificationSettings";
+import type { PermissionPreset } from "../bindings/PermissionPreset";
 import type { PostReceipt } from "../bindings/PostReceipt";
 import type { ProviderId } from "../bindings/ProviderId";
 import type { ProviderSettings } from "../bindings/ProviderSettings";
 import type { ProviderStatus } from "../bindings/ProviderStatus";
+import type { RemoteAccessChange } from "../bindings/RemoteAccessChange";
+import type { RemoteAccessView } from "../bindings/RemoteAccessView";
 import type { RepoInfo } from "../bindings/RepoInfo";
 import type { RepoTrustInfo } from "../bindings/RepoTrustInfo";
 import type { RoomAction } from "../bindings/RoomAction";
@@ -42,13 +47,16 @@ import type { RoomSummary } from "../bindings/RoomSummary";
 import type { RoomTemplate } from "../bindings/RoomTemplate";
 import type { SessionId } from "../bindings/SessionId";
 import type { SessionOption } from "../bindings/SessionOption";
+import type { TemplateFile } from "../bindings/TemplateFile";
 import type { TemplateId } from "../bindings/TemplateId";
 import type { TemplateSummary } from "../bindings/TemplateSummary";
 import type { TranscriptEvent } from "../bindings/TranscriptEvent";
 import type { TranscriptTurn } from "../bindings/TranscriptTurn";
 import type { TurnId } from "../bindings/TurnId";
+import type { UpdateStatus } from "../bindings/UpdateStatus";
 import type { WorktreeStatus } from "../bindings/WorktreeStatus";
 import { toCoreError } from "./errors";
+import { type InvokeArgs, transport } from "./transport";
 
 /**
  * The names of the Tauri commands. Keep them equal to src-tauri/src/command_list.rs.
@@ -59,37 +67,50 @@ export const COMMANDS = {
   answerApproval: "answer_approval",
   answerClose: "answer_close",
   appInfo: "app_info",
+  beginPairing: "begin_pairing",
+  cancelPairing: "cancel_pairing",
+  cancelUpdate: "cancel_update",
+  checkForUpdate: "check_for_update",
   chooseCliPath: "choose_cli_path",
   clearCliPath: "clear_cli_path",
   compactMember: "compact_member",
+  confirmUpdate: "confirm_update",
   continueMessage: "continue_message",
   createRoom: "create_room",
   decideMessage: "decide_message",
+  deleteDatabaseCopies: "delete_database_copies",
   deleteRoom: "delete_room",
   deleteTemplate: "delete_template",
   deleteWorktree: "delete_worktree",
   describeSession: "describe_session",
+  dismissUpdateResult: "dismiss_update_result",
   editMember: "edit_member",
   exportRoom: "export_room",
+  exportTemplateFile: "export_template_file",
   getAgent: "get_agent",
   getAgentDefaults: "get_agent_defaults",
   getDataInfo: "get_data_info",
   getMemberSettings: "get_member_settings",
   getNotificationSettings: "get_notification_settings",
   getProviderSettings: "get_provider_settings",
+  getRemoteAccess: "get_remote_access",
   getRepoTrust: "get_repo_trust",
   getRoom: "get_room",
   getRoomDefaults: "get_room_defaults",
   getTemplate: "get_template",
+  getUpdateStatus: "get_update_status",
+  importTemplateFile: "import_template_file",
   inspectRepo: "inspect_repo",
   listApprovalRules: "list_approval_rules",
   listApprovals: "list_approvals",
+  listFolders: "list_folders",
   listModels: "list_models",
   listProviders: "list_providers",
   listRooms: "list_rooms",
   listSessions: "list_sessions",
   listTemplates: "list_templates",
   markRoomRead: "mark_room_read",
+  openReleasePage: "open_release_page",
   postMessage: "post_message",
   readMessages: "read_messages",
   readRoomEvents: "read_room_events",
@@ -101,19 +122,27 @@ export const COMMANDS = {
   retryMember: "retry_member",
   revealDataDir: "reveal_data_dir",
   revokeApprovalRule: "revoke_approval_rule",
+  revokePhone: "revoke_phone",
   roomTemplate: "room_template",
   saveTemplate: "save_template",
+  sendOpenPart: "send_open_part",
   sendTestNotification: "send_test_notification",
   setAgentDefaults: "set_agent_defaults",
   setApiKeyFallback: "set_api_key_fallback",
   setModerator: "set_moderator",
   setNotificationSettings: "set_notification_settings",
   setProviderSettings: "set_provider_settings",
+  setRemoteAccess: "set_remote_access",
   setRepoTrust: "set_repo_trust",
   setRoomDefaults: "set_room_defaults",
+  setRoomFullAuto: "set_room_full_auto",
   setRoomState: "set_room_state",
+  setUpdateSettings: "set_update_settings",
+  skipUpdate: "skip_update",
   startFresh: "start_fresh",
+  startUpdate: "start_update",
   stopTurn: "stop_turn",
+  thirdPartyNotices: "third_party_notices",
   updateRoom: "update_room",
   worktreeStatus: "worktree_status",
 } as const;
@@ -123,7 +152,7 @@ type CommandName = (typeof COMMANDS)[keyof typeof COMMANDS];
 /** Calls a Tauri command. Rejects with a `CoreError`. */
 async function call<T>(command: CommandName, args?: InvokeArgs): Promise<T> {
   try {
-    return await invoke<T>(command, args);
+    return await transport.call<T>(command, args ?? {});
   } catch (reason: unknown) {
     throw toCoreError(reason);
   }
@@ -187,6 +216,19 @@ export async function retryMember(memberId: MemberId): Promise<void> {
 /** Changes the brief or the guardrail settings of a room. */
 export function updateRoom(roomId: RoomId, patch: RoomPatch): Promise<RoomSummary> {
   return call<RoomSummary>(COMMANDS.updateRoom, { roomId, patch });
+}
+
+/**
+ * Turns the room switch "Full auto for every agent" on or off (#500). `expected`
+ * is the value that the form loaded: the core refuses with the kind `conflict`
+ * when the stored value differs, and writes nothing.
+ */
+export function setRoomFullAuto(
+  roomId: RoomId,
+  on: boolean,
+  expected: boolean,
+): Promise<RoomSummary> {
+  return call<RoomSummary>(COMMANDS.setRoomFullAuto, { roomId, on, expected });
 }
 
 /** Pauses, resumes, closes or reopens a room. */
@@ -267,6 +309,24 @@ export function saveTemplate(
 /** Deletes a room template. */
 export async function deleteTemplate(id: TemplateId): Promise<void> {
   await call<null>(COMMANDS.deleteTemplate, { id });
+}
+
+/**
+ * Reads a template file that the user picks in the open panel of the core
+ * (docs/design-template-files.md, section 11). The core writes nothing.
+ * `null`: the user cancelled. Rejects with `invalid` for a file that is not
+ * valid; the text names the field and the line.
+ */
+export function importTemplateFile(): Promise<TemplateFile | null> {
+  return call<TemplateFile | null>(COMMANDS.importTemplateFile);
+}
+
+/**
+ * Writes a template to a file that the user names in the save panel of the
+ * core. The extension selects JSON, TOML or YAML. `null`: the user cancelled.
+ */
+export function exportTemplateFile(id: TemplateId): Promise<ExportReceipt | null> {
+  return call<ExportReceipt | null>(COMMANDS.exportTemplateFile, { id });
 }
 
 /** Returns the spec of a room as a template spec (Save as template). */
@@ -362,9 +422,17 @@ export async function startFresh(memberId: MemberId): Promise<void> {
   await call<null>(COMMANDS.startFresh, { memberId });
 }
 
-/** Replaces the settings of an agent. */
-export function editMember(memberId: MemberId, settings: AgentSettings): Promise<MemberView> {
-  return call<MemberView>(COMMANDS.editMember, { memberId, settings });
+/**
+ * Replaces the settings of an agent. `expectedPreset` is the preset that the
+ * form loaded: the core gives `conflict` and writes nothing when the stored
+ * preset differs (docs/design-phone.md, section 11.2).
+ */
+export function editMember(
+  memberId: MemberId,
+  settings: AgentSettings,
+  expectedPreset: PermissionPreset,
+): Promise<MemberView> {
+  return call<MemberView>(COMMANDS.editMember, { memberId, settings, expectedPreset });
 }
 
 /** Returns the current settings of an agent, with its prompt (the Edit dialog). */
@@ -385,13 +453,23 @@ export function describeSession(
   return call<SessionOption>(COMMANDS.describeSession, { provider, sessionId });
 }
 
-/** Returns the last turns of a member before `beforeTurnId`, newest last. */
+/**
+ * Returns the last turns of a member before `beforeTurnId`, newest last.
+ * `resultPreviewBytes` (at most 16 KiB, the default) cuts each tool result of
+ * the page (docs/design-phone.md, section 6.5).
+ */
 export function readTranscript(
   memberId: MemberId,
   beforeTurnId: TurnId | null,
   limit: number | null,
+  resultPreviewBytes?: number,
 ): Promise<TranscriptTurn[]> {
-  return call<TranscriptTurn[]>(COMMANDS.readTranscript, { memberId, beforeTurnId, limit });
+  return call<TranscriptTurn[]>(COMMANDS.readTranscript, {
+    memberId,
+    beforeTurnId,
+    limit,
+    ...(resultPreviewBytes === undefined ? {} : { resultPreviewBytes }),
+  });
 }
 
 /** An agent and its room (docs/design-agent-view.md, section 4.1). */
@@ -401,14 +479,20 @@ export function getAgent(memberId: MemberId): Promise<AgentHeader> {
 
 /**
  * One turn of a member with only the rows with `idx > afterIdx` (each
- * row when `afterIdx` is `null`).
+ * row when `afterIdx` is `null`). `resultPreviewBytes` as in `readTranscript`.
  */
 export function readTurn(
   memberId: MemberId,
   turnId: TurnId,
   afterIdx: number | null,
+  resultPreviewBytes?: number,
 ): Promise<TranscriptTurn> {
-  return call<TranscriptTurn>(COMMANDS.readTurn, { memberId, turnId, afterIdx });
+  return call<TranscriptTurn>(COMMANDS.readTurn, {
+    memberId,
+    turnId,
+    afterIdx,
+    ...(resultPreviewBytes === undefined ? {} : { resultPreviewBytes }),
+  });
 }
 
 /**
@@ -424,14 +508,30 @@ export function readTurnRow(
   return call<TranscriptEvent>(COMMANDS.readTurnRow, { memberId, turnId, idx });
 }
 
+/**
+ * #493: asks the core for the text that the agent writes now, from its start.
+ * It comes as a `member://activity` with `whole`, in the order of the other
+ * activities. With no such text, nothing comes.
+ */
+export async function sendOpenPart(memberId: MemberId): Promise<void> {
+  await call<null>(COMMANDS.sendOpenPart, { memberId });
+}
+
 /** Returns the defaults for new agents. */
 export function getAgentDefaults(): Promise<AgentDefaults> {
   return call<AgentDefaults>(COMMANDS.getAgentDefaults);
 }
 
-/** Writes the defaults for new agents. */
-export function setAgentDefaults(defaults: AgentDefaults): Promise<AgentDefaults> {
-  return call<AgentDefaults>(COMMANDS.setAgentDefaults, { defaults });
+/**
+ * Writes the defaults for new agents. `expectedPreset` is the preset that the
+ * form loaded: the core gives `conflict` and writes nothing when the stored
+ * preset differs (docs/design-phone.md, section 11.2).
+ */
+export function setAgentDefaults(
+  defaults: AgentDefaults,
+  expectedPreset: PermissionPreset,
+): Promise<AgentDefaults> {
+  return call<AgentDefaults>(COMMANDS.setAgentDefaults, { defaults, expectedPreset });
 }
 
 // ---- M4 (docs/design-m4.md, section 14.1) ----
@@ -514,6 +614,14 @@ export function getDataInfo(): Promise<DataInfo> {
   return call<DataInfo>(COMMANDS.getDataInfo);
 }
 
+/**
+ * Deletes each database copy that the updater made (docs/design-updater.md,
+ * section 8.3). It takes no name and no path.
+ */
+export async function deleteDatabaseCopies(): Promise<void> {
+  await call<null>(COMMANDS.deleteDatabaseCopies);
+}
+
 /** The folders that `revealDataDir` can show. */
 export type DataDirKind = "database" | "logs";
 
@@ -534,4 +642,94 @@ export function exportRoom(roomId: RoomId, format: ExportFormat): Promise<Export
 /** Deletes a closed room and its rows. The worktrees stay on disk. */
 export async function deleteRoom(roomId: RoomId): Promise<void> {
   await call<null>(COMMANDS.deleteRoom, { roomId });
+}
+
+// The updater (docs/design-updater.md, section 4.2). Each command is
+// desktop only. `update://changed` gives each change of the state.
+
+/** Returns the state of the updater. Does not wait for the core. */
+export function getUpdateStatus(): Promise<UpdateStatus> {
+  return call<UpdateStatus>(COMMANDS.getUpdateStatus);
+}
+
+/** A check now. Refused when the switch is off or the build is not configured. */
+export async function checkForUpdate(): Promise<void> {
+  await call<null>(COMMANDS.checkForUpdate);
+}
+
+/** Starts the download of the offer. */
+export async function startUpdate(): Promise<void> {
+  await call<null>(COMMANDS.startUpdate);
+}
+
+/** The answer after the download: restart now, or when no agent works. */
+export async function confirmUpdate(when: ConfirmWhen): Promise<void> {
+  await call<null>(COMMANDS.confirmUpdate, { when });
+}
+
+/** Back to idle from a download, the question or the wait. The offer stays. */
+export async function cancelUpdate(): Promise<void> {
+  await call<null>(COMMANDS.cancelUpdate);
+}
+
+/** Hides the notice for this version. */
+export async function skipUpdate(version: string): Promise<void> {
+  await call<null>(COMMANDS.skipUpdate, { version });
+}
+
+/** Removes the result of the last install and the last error. */
+export async function dismissUpdateResult(): Promise<void> {
+  await call<null>(COMMANDS.dismissUpdateResult);
+}
+
+/** Opens the release page in the browser. The core has the URL. */
+export async function openReleasePage(): Promise<void> {
+  await call<null>(COMMANDS.openReleasePage);
+}
+
+/**
+ * The text of the file with the licence notices of the third-party code in
+ * the package of the app (#605). The core reads the file itself. A build with
+ * no file rejects with `not_found`.
+ */
+export function thirdPartyNotices(): Promise<string> {
+  return call<string>(COMMANDS.thirdPartyNotices);
+}
+
+/** The switch "Check for updates". */
+export async function setUpdateSettings(autoCheck: boolean): Promise<void> {
+  await call<null>(COMMANDS.setUpdateSettings, { autoCheck });
+}
+
+// Remote access (docs/design-phone.md, sections 5.4 and 9.1). Each command is
+// desktop only. `remote://changed` gives each change of the state.
+
+/** Returns the state of remote access. Does not wait for the core. */
+export function getRemoteAccess(): Promise<RemoteAccessView> {
+  return call<RemoteAccessView>(COMMANDS.getRemoteAccess);
+}
+
+/** One change of the settings of remote access. Returns the new state. */
+export function setRemoteAccess(change: RemoteAccessChange): Promise<RemoteAccessView> {
+  return call<RemoteAccessView>(COMMANDS.setRemoteAccess, { change });
+}
+
+/** Starts a pairing: a new code for 5 minutes. */
+export function beginPairing(): Promise<RemoteAccessView> {
+  return call<RemoteAccessView>(COMMANDS.beginPairing);
+}
+
+/** Ends the live pairing. Call it when the page closes. */
+export function cancelPairing(): Promise<RemoteAccessView> {
+  return call<RemoteAccessView>(COMMANDS.cancelPairing);
+}
+
+/** Removes a paired phone by its short key. */
+export function revokePhone(key: string): Promise<RemoteAccessView> {
+  return call<RemoteAccessView>(COMMANDS.revokePhone, { key });
+}
+
+/** The folders of a folder, or the roots (docs/design-phone.md, section 15). */
+export function listFolders(query: FolderQuery): Promise<FolderPage> {
+  return call<FolderPage>(COMMANDS.listFolders, { query });
 }

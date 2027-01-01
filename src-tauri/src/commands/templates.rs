@@ -5,18 +5,24 @@
 //! Each command waits for the core and calls a plain function `<name>_with`
 //! that takes the [`Core`].
 
-use tauri::State;
+use std::path::{Path, PathBuf};
+
+use async_trait::async_trait;
+use tauri::{AppHandle, Manager, Runtime, State};
+use tauri_plugin_dialog::Dialog;
 
 use super::support::{hub_error, ready, room_not_found, store_error};
 use crate::error::{CommandError, ErrorKind};
+use crate::events::DataPart;
 use crate::hub::HubError;
 use crate::hub::validate::validate_template;
 use crate::model::{
-    Member, NewAgent, NewRoom, PermissionPreset, Room, RoomId, RoomTemplate, TemplateId,
-    TemplateSummary,
+    ExportReceipt, Member, NewAgent, NewRoom, PermissionPreset, Room, RoomId, RoomTemplate,
+    TemplateFile, TemplateId, TemplateSummary,
 };
 use crate::state::{Core, CoreState};
 use crate::store::StoreError;
+use crate::template_file::{self, FileError, Format, OpenPanel, SavePanel as TemplateSavePanel};
 
 /// The room name that the check of a template uses when the template has no
 /// room name (`docs/design-m2.md`, section 10).
@@ -135,6 +141,7 @@ pub async fn save_template_with(
         .save_template(name, &spec, replace)
         .await
         .map_err(|error| store_error(COMMAND, error))?;
+    core.data_changed(DataPart::Templates);
     Ok(TemplateSummary::from_template(&template))
 }
 
@@ -179,7 +186,9 @@ pub async fn delete_template_with(core: &Core, id: TemplateId) -> Result<(), Com
     core.store()
         .delete_template(&id)
         .await
-        .map_err(|error| store_error(COMMAND, error))
+        .map_err(|error| store_error(COMMAND, error))?;
+    core.data_changed(DataPart::Templates);
+    Ok(())
 }
 
 /// Returns the spec of a room as a template spec (Save as template, PRD
@@ -245,6 +254,9 @@ fn room_spec(room: Room, members: &[Member]) -> NewRoom {
         })
         .collect();
     NewRoom {
+        // Issue #500: a template holds the room switch. Each agent keeps its
+        // own preset, so the switch off gives the same presets again.
+        full_auto: room.full_auto,
         name: room.name,
         brief: room.brief,
         repo_path: room.repo_path.unwrap_or_default(),
@@ -254,6 +266,189 @@ fn room_spec(room: Room, members: &[Member]) -> NewRoom {
         moderator: None,
     }
     .upgraded()
+}
+
+/// The dialog plugin of the app. A test runtime with no plugin gets an error,
+/// not a panic of `state()`.
+fn dialog_of<R: Runtime>(app: &AppHandle<R>) -> Result<&Dialog<R>, FileError> {
+    app.try_state::<Dialog<R>>()
+        .map(|state| state.inner())
+        .ok_or_else(|| FileError::Panel("the dialog plugin is not loaded".to_owned()))
+}
+
+/// [`OpenPanel`] with the Rust side of the dialog plugin
+/// (`docs/design-template-files.md`, section 11). The blocking call runs off
+/// the main thread and off the async runtime.
+pub struct TemplateOpenDialog<R: Runtime>(pub AppHandle<R>);
+
+#[async_trait]
+impl<R: Runtime> OpenPanel for TemplateOpenDialog<R> {
+    async fn choose(&self) -> Result<Option<PathBuf>, FileError> {
+        let dialog = dialog_of(&self.0)?
+            .file()
+            .set_title("Import template")
+            .add_filter("Template file", template_file::EXTENSIONS);
+        let chosen = tokio::task::spawn_blocking(move || dialog.blocking_pick_file())
+            .await
+            .map_err(|error| FileError::Panel(error.to_string()))?;
+        match chosen {
+            None => Ok(None),
+            Some(file) => file
+                .into_path()
+                .map(Some)
+                .map_err(|error| FileError::Panel(error.to_string())),
+        }
+    }
+}
+
+/// [`TemplateSavePanel`] with the Rust side of the dialog plugin. The
+/// encoding comes from the extension of the chosen name.
+pub struct TemplateSaveDialog<R: Runtime>(pub AppHandle<R>);
+
+#[async_trait]
+impl<R: Runtime> TemplateSavePanel for TemplateSaveDialog<R> {
+    async fn choose(&self, suggested: &str) -> Result<Option<PathBuf>, FileError> {
+        let dialog = dialog_of(&self.0)?
+            .file()
+            .set_title("Export template")
+            .set_file_name(suggested)
+            .add_filter("TOML", &["toml"])
+            .add_filter("YAML", &["yaml", "yml"])
+            .add_filter("JSON", &["json"])
+            .set_can_create_directories(true);
+        let chosen = tokio::task::spawn_blocking(move || dialog.blocking_save_file())
+            .await
+            .map_err(|error| FileError::Panel(error.to_string()))?;
+        match chosen {
+            None => Ok(None),
+            Some(file) => file
+                .into_path()
+                .map(Some)
+                .map_err(|error| FileError::Panel(error.to_string())),
+        }
+    }
+}
+
+/// Maps a [`FileError`]. Its text holds no value of the file
+/// (`docs/design-template-files.md`, section 9).
+fn file_error(command: &'static str, error: FileError) -> CommandError {
+    let kind = match error {
+        FileError::Io(_) => ErrorKind::Io,
+        FileError::Panel(_) => ErrorKind::Internal,
+        _ => ErrorKind::Invalid,
+    };
+    let mapped = CommandError::new(kind, error.to_string());
+    if kind == ErrorKind::Invalid {
+        tracing::debug!(command, %error, "the command failed");
+    } else {
+        tracing::warn!(command, %error, "the command failed");
+    }
+    mapped
+}
+
+/// Reads a template file that the user picks in the open panel of the core
+/// (`docs/design-template-files.md`, section 11). The answer fills the New
+/// room wizard; the command writes nothing. `None`: the user cancelled.
+///
+/// # Errors
+///
+/// Returns a [`CommandError`] of the kind `invalid` for a file that is not
+/// valid. Its text names the field and the line.
+#[tauri::command]
+pub async fn import_template_file<R: Runtime>(
+    app: AppHandle<R>,
+    core: State<'_, CoreState>,
+) -> Result<Option<TemplateFile>, CommandError> {
+    let _core = ready(&core, "import_template_file").await?;
+    import_template_file_with(&TemplateOpenDialog(app)).await
+}
+
+/// The body of [`import_template_file`], with the panel as an argument.
+///
+/// # Errors
+///
+/// Returns a [`CommandError`].
+pub async fn import_template_file_with(
+    panel: &dyn OpenPanel,
+) -> Result<Option<TemplateFile>, CommandError> {
+    const COMMAND: &str = "import_template_file";
+    tracing::debug!(command = COMMAND, "command");
+    let Some(path) = panel
+        .choose()
+        .await
+        .map_err(|error| file_error(COMMAND, error))?
+    else {
+        tracing::debug!(command = COMMAND, "the user cancelled the import");
+        return Ok(None);
+    };
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let read = template_file::read_path(&path)
+        .await
+        .map_err(|error| file_error(COMMAND, error))?;
+    tracing::info!(agents = read.room.agents.len(), "a template file was read");
+    Ok(Some(read.into_template_file(file_name)))
+}
+
+/// Exports a template as a file that the user names in the save panel of
+/// the core (`docs/design-template-files.md`, section 11). The extension
+/// selects the encoding. `None`: the user cancelled.
+///
+/// # Errors
+///
+/// Returns a [`CommandError`] of the kind `not_found` for an unknown ID.
+#[tauri::command]
+pub async fn export_template_file<R: Runtime>(
+    app: AppHandle<R>,
+    core: State<'_, CoreState>,
+    id: TemplateId,
+) -> Result<Option<ExportReceipt>, CommandError> {
+    export_template_file_with(
+        &*ready(&core, "export_template_file").await?,
+        &TemplateSaveDialog(app),
+        id,
+    )
+    .await
+}
+
+/// The body of [`export_template_file`], with the panel as an argument. An
+/// unknown template opens no panel.
+///
+/// # Errors
+///
+/// Returns a [`CommandError`]. Then no file is left at the path from this
+/// call, and no temporary file.
+pub async fn export_template_file_with(
+    core: &Core,
+    panel: &dyn TemplateSavePanel,
+    id: TemplateId,
+) -> Result<Option<ExportReceipt>, CommandError> {
+    const COMMAND: &str = "export_template_file";
+    tracing::debug!(command = COMMAND, template = %id, "command");
+    let template = get_template_with(core, id).await?;
+    let suggested = template_file::suggested_file_name(&template.name);
+    let Some(path) = panel
+        .choose(&suggested)
+        .await
+        .map_err(|error| file_error(COMMAND, error))?
+    else {
+        tracing::debug!(command = COMMAND, "the user cancelled the export");
+        return Ok(None);
+    };
+    let format = Format::of_path(&path).map_err(|error| file_error(COMMAND, error))?;
+    let folder = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    let text = template_file::write(&template.name, &template.spec, format, &folder)
+        .map_err(|error| file_error(COMMAND, error))?;
+    let bytes = template_file::write_path(&path, &text)
+        .await
+        .map_err(|error| file_error(COMMAND, error))?;
+    tracing::info!(bytes, "a template was exported");
+    Ok(Some(ExportReceipt {
+        path: path.to_string_lossy().into_owned(),
+        bytes,
+    }))
 }
 
 #[cfg(test)]
@@ -291,6 +486,7 @@ mod tests {
 
     fn spec(agents: Vec<NewAgent>, moderator: Option<NewModerator>) -> NewRoom {
         NewRoom {
+            full_auto: false,
             name: String::new(),
             brief: String::new(),
             repo_path: std::env::temp_dir().to_string_lossy().into_owned(),
@@ -482,6 +678,7 @@ mod tests {
 
     fn room() -> Room {
         Room {
+            full_auto: false,
             id: RoomId::from("r"),
             name: "billing".into(),
             brief: String::new(),

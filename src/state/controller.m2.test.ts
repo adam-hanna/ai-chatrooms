@@ -263,7 +263,7 @@ describe("mark_room_read", () => {
 
   test("no call while the wizard shows or the window is hidden; the room of the call is the active room", async () => {
     let visible = false;
-    const { core, controller } = await started({ isVisible: () => visible }, false);
+    const { core, controller } = await started({ canSee: () => visible }, false);
     expect(core.answered.markRoomRead).toBeUndefined();
     visible = true;
     controller.openWizard();
@@ -323,7 +323,7 @@ describe("mark_room_read", () => {
   test("the chat of a hidden window marks nothing when it shows", async () => {
     let visible = true;
     const { core, controller } = await started(
-      { markReadIntervalMs: 0, isVisible: () => visible },
+      { markReadIntervalMs: 0, canSee: () => visible },
       false,
     );
     controller.setChatShown(ROOM_ID, false);
@@ -388,6 +388,7 @@ describe("mark_room_read", () => {
 
 describe("the wizard", () => {
   const spec: NewRoom = {
+    fullAuto: false,
     name: "New",
     brief: "",
     repoPath: "/work/repo",

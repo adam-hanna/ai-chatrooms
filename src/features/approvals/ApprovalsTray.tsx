@@ -1,4 +1,5 @@
-// The approvals tray (PRD 11.7; docs/design-m3.md, sections 7 and 13.4).
+// The approvals tray (PRD 11.7; docs/design-m3.md, sections 7 and 13.4;
+// docs/design-always-allow.md, section 11).
 
 import {
   type JSX,
@@ -15,10 +16,15 @@ import type { ApprovalView } from "../../bindings/ApprovalView";
 import type { MemberView } from "../../bindings/MemberView";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RoomSummary } from "../../bindings/RoomSummary";
+import type { RuleChoice } from "../../bindings/RuleChoice";
 import { errorKey, errorText, shortenHome } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
+import { platform } from "../../core/platform";
+import { Modal, usePageBusy } from "../roomSettings/Modal";
 import { boxText, type InputView, inputView, lastLine, lineCount, visibleText } from "./inputView";
 import "./approvals.css";
+import "./approvals.phone.css";
+import { ActionsOffNote, describedBy as joinIds, useActionsOff } from "../actionsOff/actionsOff";
 
 export type ApprovalsTrayProps = {
   /** The open requests of each room. */
@@ -61,17 +67,30 @@ export const ALWAYS_ALLOW_COMMAND_HINT =
   "The rule does not check the files that the command runs. If the agent changes them later, the same command runs the changed files with no request.";
 
 /**
- * Issue #361 (F17 of the review): the hint of Always allow for a command
- * whose input has no working directory. The rule then also matches the same
- * command in another folder.
+ * Issue #361 (F17 of the review), #541: the hint of Always allow for a
+ * command whose input has no working directory. The match key of the exact
+ * rule is the input (with the text that only explains it left out), so the
+ * rule then also matches the same command in another folder. The row
+ * "Working directory" shows the folder of the agent, not a part of the input,
+ * so the hint does not say that the request has no folder.
  */
 export const ALWAYS_ALLOW_ANY_FOLDER_HINT =
-  "This request shows no working directory, so the rule also allows the same command in another folder.";
+  "The exact rule does not compare the folder, so it also allows the same command in another folder.";
+
+/**
+ * #541: the hint of Always allow for a command whose input holds its working
+ * directory (`cwd`). The match key of the exact rule then holds that folder.
+ * It is the `cwd` of the input (under "Other fields"), which can differ from
+ * the row "Working directory" (the folder of the agent).
+ */
+export const ALWAYS_ALLOW_SAME_FOLDER_HINT =
+  "The exact rule compares the folder in the input of this request (cwd): the same command in another folder asks again.";
 
 /**
  * The extra hint of Always allow for a request: for a command, the hint of
- * the files that it runs, and the hint of the folder when the input has no
- * `cwd` text. Empty for each other request.
+ * the files that it runs, and the hint of the folder: the exact rule
+ * compares the folder only when the input has a `cwd` text. Empty for each
+ * other request.
  */
 export function alwaysAllowCommandHint(command: boolean, input: string): string {
   if (!command) {
@@ -88,8 +107,86 @@ export function alwaysAllowCommandHint(command: boolean, input: string): string 
     folder = false;
   }
   return folder
-    ? ` ${ALWAYS_ALLOW_COMMAND_HINT}`
+    ? ` ${ALWAYS_ALLOW_COMMAND_HINT} ${ALWAYS_ALLOW_SAME_FOLDER_HINT}`
     : ` ${ALWAYS_ALLOW_COMMAND_HINT} ${ALWAYS_ALLOW_ANY_FOLDER_HINT}`;
+}
+
+/**
+ * #499: the hint of a rule for the start of a command. The core made the
+ * choice from its own data; the tray only names its words.
+ */
+export function prefixRuleHint(agent: string): string {
+  return `A rule for the start of a command lets ${agent} run each command that starts with its words with no request, with any words after them and in any folder. A line with several commands runs with no request only when each of its commands has a rule, or when an exact rule has the same input. A line that the app cannot read with certainty asks, unless an exact rule has the same input. A rule for a command allows everything that this command can do, also when the command runs other programs or reads its arguments as code.`;
+}
+
+/**
+ * #499: the hint of a command request for which the core offers only the
+ * exact rule.
+ */
+export const NO_PREFIX_RULE_HINT =
+  "The app offers no rule for the start of this command: it cannot read the command with certainty, or the request asks for more than the command.";
+
+/**
+ * #499: the warning of a rule for the start of a command whose commands run
+ * with no sandbox (the core sets `unsandboxed`).
+ */
+export const UNSANDBOXED_RULE_WARNING =
+  "Each command that a rule for the start of a command allows runs with no sandbox. It can change files outside the working directory.";
+
+/** #499: the words of each start of a choice, as the core gave them. */
+function startTexts(choice: RuleChoice): string[] {
+  return choice.starts.map((start) => visibleText(start.join(" ")));
+}
+
+/**
+ * #499: the accessible name of the button of a choice: its text, and for
+ * the proposal of the core among several choices also the word "proposed"
+ * (the border alone does not tell a screen reader).
+ */
+export function choiceName(choice: RuleChoice, count: number): string {
+  return choice.proposal && count > 1 ? `${choiceLabel(choice)} (proposed)` : choiceLabel(choice);
+}
+
+/**
+ * #499: the text of the button of a choice: the exact words of the rule,
+ * before the click.
+ */
+export function choiceLabel(choice: RuleChoice): string {
+  if (choice.kind === "exact") {
+    return "Always allow this exact input";
+  }
+  return `Always allow each ${joinWords(startTexts(choice))} command`;
+}
+
+/** `a`, `a and b`, `a, b and c`. */
+function joinWords(words: string[]): string {
+  if (words.length <= 1) {
+    return words.join("");
+  }
+  return `${words.slice(0, -1).join(", ")} and ${words[words.length - 1]}`;
+}
+
+/** The text of the button of a choice, with each start as code. */
+function ChoiceText(props: { choice: RuleChoice }): JSX.Element {
+  const { choice } = props;
+  if (choice.kind === "exact") {
+    return <>{choiceLabel(choice)}</>;
+  }
+  const words = startTexts(choice);
+  return (
+    <>
+      Always allow each{" "}
+      {words.map((text, index) => (
+        // The starts of one choice do not change, so the place is a stable key.
+        // biome-ignore lint/suspicious/noArrayIndexKey: two starts never repeat, but the place is enough.
+        <span key={index}>
+          {index > 0 && (index === words.length - 1 ? " and " : ", ")}
+          <code className="approval-plain">{text}</code>
+        </span>
+      ))}{" "}
+      command
+    </>
+  );
 }
 
 /**
@@ -154,7 +251,9 @@ function whoOf(props: ApprovalsTrayProps, approval: ApprovalView): string {
  *
  * Each request shows its room, its agent, its tool, its exact input, the
  * working directory and the note of the driver as a warning. The actions
- * are Allow once, Always allow for this agent, and Deny with a reason. The
+ * are Allow once, one button for each choice of Always allow that the core
+ * offers (in its order, the proposal first, each with the exact words of its
+ * rule; #499), and Deny with a reason. The
  * keys on a request: `A` allows once, `D` opens the reason field, `Enter`
  * in that field denies, the arrow keys move to the next or the previous
  * request. Always allow has no key: it is a wide action. A held key
@@ -173,11 +272,25 @@ function whoOf(props: ApprovalsTrayProps, approval: ApprovalView): string {
  * note about it. When the core refuses an answer and the request is still in
  * `approvals`, the request stays with the error text, and the human can
  * answer again.
+ *
+ * The phone form (docs/design-phone.md, sections 14.2 and 16.2; phone issue
+ * 3.2): the tray is a page, always open, with no button and no keys. The
+ * whole input is there to read before the buttons. "Always allow" opens a
+ * sheet with the choices of the core, in its order and with its words; the
+ * UI makes no rule and sends only the ID of a choice.
  */
 export function ApprovalsTray(props: ApprovalsTrayProps): JSX.Element {
   const { approvals, onAnswer } = props;
-  const [open, setOpen] = useState(false);
+  const phone = platform.form === "phone";
+  const [openState, setOpen] = useState(false);
+  const open = phone || openState;
   const [rows, setRows] = useState<Record<string, RowState>>({});
+  // The phone: an answer in flight keeps the tray mounted after Back, so the
+  // row stays "Sending the answer…" and gets no second answer (PhoneShell).
+  usePageBusy(
+    Object.values(rows).some((row) => row.phase === "sending"),
+    "Sending the answer…",
+  );
   const [notes, setNotes] = useState<TrayNote[]>([]);
   const panelId = useId();
   const button = useRef<HTMLButtonElement>(null);
@@ -313,15 +426,16 @@ export function ApprovalsTray(props: ApprovalsTrayProps): JSX.Element {
   }
 
   // The tray opens: the focus goes to the first request, or to the heading.
+  // The page of the phone opens at its top: the focus goes to the heading.
   const wasOpen = useRef(false);
   useEffect(() => {
     if (open && !wasOpen.current) {
-      const first = approvals[0];
+      const first = phone ? undefined : approvals[0];
       const element = first === undefined ? null : items.current.get(first.id);
       focusByItself(movingFocus, element ?? heading.current);
     }
     wasOpen.current = open;
-  }, [open, approvals]);
+  }, [open, approvals, phone]);
 
   function close(): void {
     heldKeys.current.clear();
@@ -333,17 +447,19 @@ export function ApprovalsTray(props: ApprovalsTrayProps): JSX.Element {
   const count = approvals.length;
 
   return (
-    <div className="approvals">
-      <button
-        ref={button}
-        type="button"
-        className={count > 0 ? "approvals-button approvals-waiting" : "approvals-button"}
-        aria-expanded={open}
-        aria-controls={panelId}
-        onClick={toggle}
-      >
-        Approvals <span className="badge approvals-count">{count}</span>
-      </button>
+    <div className={phone ? "approvals approvals-page" : "approvals"}>
+      {!phone && (
+        <button
+          ref={button}
+          type="button"
+          className={count > 0 ? "approvals-button approvals-waiting" : "approvals-button"}
+          aria-expanded={open}
+          aria-controls={panelId}
+          onClick={toggle}
+        >
+          Approvals <span className="badge approvals-count">{count}</span>
+        </button>
+      )}
       {open && (
         <section
           id={panelId}
@@ -364,9 +480,11 @@ export function ApprovalsTray(props: ApprovalsTrayProps): JSX.Element {
             <h2 ref={heading} tabIndex={-1}>
               Open requests
             </h2>
-            <button type="button" onClick={close}>
-              Close
-            </button>
+            {!phone && (
+              <button type="button" onClick={close}>
+                Close
+              </button>
+            )}
           </div>
           {notes.length > 0 && (
             <ul className="approvals-notes" aria-label="Requests that ended">
@@ -389,10 +507,12 @@ export function ApprovalsTray(props: ApprovalsTrayProps): JSX.Element {
             <p className="muted">No request waits for an answer.</p>
           ) : (
             <>
-              <p className="hint">
-                Keys on a request: A allows once, D opens the reason field and Enter denies, the
-                arrow keys move.
-              </p>
+              {!phone && (
+                <p className="hint">
+                  Keys on a request: A allows once, D opens the reason field and Enter denies, the
+                  arrow keys move.
+                </p>
+              )}
               <ul className="approvals-list">
                 {approvals.map((approval, index) => (
                   <li key={approval.id}>
@@ -477,11 +597,22 @@ function ApprovalItem(props: ItemProps): JSX.Element {
   const id = useId();
   const reasonField = useRef<HTMLInputElement>(null);
   const busy = row.phase === "sending" || row.phase === "sent";
+  // Design 12 (issue #632): each answer is off with no connection.
+  const actionsOff = useActionsOff();
+  const off = busy || actionsOff.off;
   const { agent, room, agentKnown } = props.names;
   const tool = visibleText(approval.tool);
   const view = inputView(approval.input);
   const note = noteOf(approval, view.kind === "command", props.provider);
   const commandHint = alwaysAllowCommandHint(view.kind === "command", approval.input);
+  const prefix = approval.choices.some((choice) => choice.kind === "prefix");
+  const hints = [
+    approval.choices.some((choice) => choice.kind === "exact")
+      ? `The exact rule lets ${agent} use ${tool} again with no request when the input is the same as this one. The rule does not compare the description that the agent writes, the time limit of a Bash command, or the reason that the agent gives for a command. Each other change asks again.`
+      : "",
+    prefix ? prefixRuleHint(agent) : "",
+    !prefix && view.kind === "command" ? NO_PREFIX_RULE_HINT : "",
+  ].filter((text) => text.length > 0);
 
   // The reason field opens: it takes the focus.
   useEffect(() => {
@@ -491,6 +622,7 @@ function ApprovalItem(props: ItemProps): JSX.Element {
   }, [row.phase]);
 
   function deny(): void {
+    if (actionsOff.off) return;
     const reason = row.reason.trim();
     props.onAnswer({ kind: "deny", reason: reason.length === 0 ? null : reason });
   }
@@ -515,7 +647,8 @@ function ApprovalItem(props: ItemProps): JSX.Element {
     if (!onItem || busy || event.repeat || props.keysWait()) {
       return;
     }
-    if (event.key === "a" || event.key === "A") {
+    // Design 12: D only opens the reason form, so it works with no connection.
+    if ((event.key === "a" || event.key === "A") && !actionsOff.off) {
       event.preventDefault();
       props.onAnswer({ kind: "allow_once" });
     } else if (event.key === "d" || event.key === "D") {
@@ -586,7 +719,12 @@ function ApprovalItem(props: ItemProps): JSX.Element {
             }}
           />
           <div className="approval-actions">
-            <button type="button" onClick={deny}>
+            <button
+              type="button"
+              disabled={actionsOff.off}
+              aria-describedby={actionsOff.noteId}
+              onClick={deny}
+            >
               Deny
             </button>
             <button type="button" onClick={props.onCloseReason}>
@@ -599,29 +737,63 @@ function ApprovalItem(props: ItemProps): JSX.Element {
           <button
             type="button"
             className="primary"
-            disabled={busy}
+            disabled={off}
+            aria-describedby={actionsOff.noteId}
             onClick={() => props.onAnswer({ kind: "allow_once" })}
           >
             Allow once
           </button>
-          <button
-            type="button"
-            disabled={busy || !agentKnown}
-            aria-describedby={`${id}-always`}
-            onClick={() => props.onAnswer({ kind: "always_allow" })}
-          >
-            Always allow for this agent
-          </button>
+          {/* Design 12: it only opens the reason form, so it stays on; Deny in the form is off. */}
           <button type="button" disabled={busy} onClick={props.onOpenReason}>
             Deny…
           </button>
         </div>
       )}
-      <p className="hint" id={`${id}-always`}>
-        {agentKnown
-          ? `Always allow lets ${agent} use ${tool} again with no request when the input is the same as this one. The rule does not compare the description that the agent writes, the time limit of a Bash command, or the reason that the agent gives for a command. Each other change asks again.${commandHint}`
-          : "Always allow is off: the app does not know the name of this agent."}
-      </p>
+      <ActionsOffNote state={actionsOff} />
+      {platform.form === "phone" ? (
+        <PhoneAlwaysAllow
+          approval={approval}
+          agent={agent}
+          agentKnown={agentKnown}
+          busy={busy}
+          shown={row.phase !== "reason"}
+          prefix={prefix}
+          note={note}
+          hint={`${hints.join(" ")}${commandHint}`}
+          onAnswer={props.onAnswer}
+        />
+      ) : (
+        <>
+          {row.phase !== "reason" && approval.choices.length > 0 && (
+            <fieldset className="approval-rules" aria-describedby={`${id}-always`}>
+              <legend>Always allow for {agent}</legend>
+              {approval.choices.map((choice) => (
+                <button
+                  key={choice.id}
+                  type="button"
+                  className={choice.proposal ? "approval-proposal" : undefined}
+                  disabled={off || !agentKnown}
+                  aria-label={choiceName(choice, approval.choices.length)}
+                  aria-describedby={actionsOff.noteId}
+                  onClick={() => props.onAnswer({ kind: "always_allow", choice: choice.id })}
+                >
+                  <ChoiceText choice={choice} />
+                </button>
+              ))}
+            </fieldset>
+          )}
+          {agentKnown && prefix && approval.unsandboxed && (
+            <p className="approval-note">
+              <strong>Warning:</strong> {UNSANDBOXED_RULE_WARNING}
+            </p>
+          )}
+          <p className="hint" id={`${id}-always`}>
+            {agentKnown
+              ? `${hints.join(" ")}${commandHint}`
+              : "Always allow is off: the app does not know the name of this agent."}
+          </p>
+        </>
+      )}
       {row.phase === "sending" && (
         <p className="muted" role="status">
           Sending the answer…
@@ -633,6 +805,140 @@ function ApprovalItem(props: ItemProps): JSX.Element {
         </p>
       )}
     </article>
+  );
+}
+
+/** The phone: the mark of a choice that only the computer can send (PR #609, point 10). */
+export const ONLY_AT_COMPUTER = " (only at the computer)";
+
+/**
+ * The phone: why (design 16.2). The text of `proof::NO_TEXT` of the phone
+ * Rust, which refuses such a choice.
+ */
+export const PHONE_EXACT_TEXT =
+  "The phone cannot show what this action does, so it does not send it. Do it at the computer.";
+
+/**
+ * The phone form of Always allow (docs/design-phone.md, section 16.2): one
+ * button that opens a sheet with the choices of the core, in its order, with
+ * the exact words of each rule, the proposal of the core marked, the warning
+ * of a command with no sandbox, and the hints. The sheet sends the ID of the
+ * choice, as the tray of the desktop does. The phone Rust asks for the proof
+ * of the user after the tap (section 16.1): the webview writes no text of
+ * that question.
+ */
+function PhoneAlwaysAllow(props: {
+  approval: ApprovalView;
+  agent: string;
+  agentKnown: boolean;
+  /** The answer of the row runs or ran. */
+  busy: boolean;
+  /** `false` while the reason field of Deny is open. */
+  shown: boolean;
+  prefix: boolean;
+  /** The note of the core about this request (`noteOf`): the sheet covers the note of the row. */
+  note: string | null;
+  hint: string;
+  onAnswer: (answer: ApprovalAnswer) => void;
+}): JSX.Element | null {
+  const { approval, agent } = props;
+  const [open, setOpen] = useState(false);
+  const button = useRef<HTMLButtonElement>(null);
+  // The title takes the focus, so that the sheet opens at its top.
+  const title = useRef<HTMLHeadingElement>(null);
+  const id = useId();
+  // Design 12 (issue #632): Always allow… only opens the sheet, so it stays
+  // on; each choice in the sheet is off, with the sentence in the sheet.
+  const actionsOff = useActionsOff();
+  if (!props.agentKnown) {
+    return (
+      <p className="hint">Always allow is off: the app does not know the name of this agent.</p>
+    );
+  }
+  if (approval.choices.length === 0) {
+    return props.hint.trim().length === 0 ? null : <p className="hint">{props.hint.trim()}</p>;
+  }
+  return (
+    <>
+      {props.shown && (
+        <div className="approval-actions">
+          <button
+            ref={button}
+            type="button"
+            aria-haspopup="dialog"
+            disabled={props.busy}
+            onClick={() => setOpen(true)}
+          >
+            Always allow…
+          </button>
+        </div>
+      )}
+      {open && (
+        <Modal
+          titleId={`${id}-title`}
+          describedBy={`${id}-hint`}
+          initialFocus={title}
+          returnFocus={[button]}
+          busy={false}
+          onClose={() => setOpen(false)}
+        >
+          <h2 id={`${id}-title`} ref={title} tabIndex={-1}>
+            Always allow for {agent}
+          </h2>
+          <fieldset className="approval-rules approval-sheet-rules">
+            <legend className="approval-sr-only">The rules that the app offers</legend>
+            {approval.choices.map((choice) => {
+              // Phone issue 4.1 (PR #609, point 10): the phone refuses each
+              // choice that is not a prefix rule (`proof::NO_TEXT`), so the
+              // sheet shows it as a choice of the computer only.
+              const atComputer = choice.kind !== "prefix";
+              return (
+                <button
+                  key={choice.id}
+                  type="button"
+                  className={choice.proposal ? "approval-proposal" : undefined}
+                  disabled={props.busy || atComputer || actionsOff.off}
+                  aria-label={`${choiceName(choice, approval.choices.length)}${atComputer ? ONLY_AT_COMPUTER : ""}`}
+                  aria-describedby={joinIds(atComputer && `${id}-computer`, actionsOff.noteId)}
+                  onClick={() => {
+                    if (actionsOff.off) return;
+                    setOpen(false);
+                    props.onAnswer({ kind: "always_allow", choice: choice.id });
+                  }}
+                >
+                  <ChoiceText choice={choice} />
+                  {atComputer && ONLY_AT_COMPUTER}
+                </button>
+              );
+            })}
+          </fieldset>
+          <ActionsOffNote state={actionsOff} />
+          {approval.choices.some((choice) => choice.kind !== "prefix") && (
+            <p className="hint" id={`${id}-computer`}>
+              {PHONE_EXACT_TEXT}
+            </p>
+          )}
+          {props.note !== null && (
+            <p className="approval-note">
+              <strong>Warning:</strong> {visibleText(props.note)}
+            </p>
+          )}
+          {props.prefix && approval.unsandboxed && (
+            <p className="approval-note">
+              <strong>Warning:</strong> {UNSANDBOXED_RULE_WARNING}
+            </p>
+          )}
+          <p className="hint" id={`${id}-hint`}>
+            {props.hint.trim()}
+          </p>
+          <div className="approval-sheet-buttons">
+            <button type="button" onClick={() => setOpen(false)}>
+              Cancel
+            </button>
+          </div>
+        </Modal>
+      )}
+    </>
   );
 }
 

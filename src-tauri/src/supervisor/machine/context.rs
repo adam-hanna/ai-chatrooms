@@ -1055,6 +1055,7 @@ mod tests {
 
     fn m_status(state: MemberState, queued: Option<QueuedContext>) -> MemberStatus {
         MemberStatus {
+            process_preset: crate::supervisor::machine::tests::test_process_preset(state),
             state,
             error: None,
             route: Some(Route::Subscription),
@@ -1818,6 +1819,10 @@ mod tests {
             (HoldReason::RoomPaused, ContextTrigger::Human, true),
             (HoldReason::RoomBusy, ContextTrigger::Human, true),
             (HoldReason::TurnLimit, ContextTrigger::Human, true),
+            // The updater (`docs/design-updater.md`, section 7.1): a request
+            // that the command accepted before the hold still runs; the
+            // update waits for `compacting`.
+            (HoldReason::AppUpdate, ContextTrigger::Human, true),
             (HoldReason::RateLimited, ContextTrigger::Human, false),
             (HoldReason::RoomPaused, ContextTrigger::Moderator, false),
             (HoldReason::RoomPaused, ContextTrigger::Threshold, false),
@@ -1946,6 +1951,7 @@ mod tests {
                     input: serde_json::json!({}),
                     key: "k".to_owned(),
                     note: None,
+                    shell: None,
                 },
             ))),
         ));
@@ -2246,6 +2252,7 @@ mod tests {
                     input: serde_json::json!({}),
                     key: "k".to_owned(),
                     note: None,
+                    shell: None,
                 },
             ))),
         ));

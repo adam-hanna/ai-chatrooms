@@ -13,7 +13,9 @@ import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import { errorKey, errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
 import type { MemberActivity } from "../../state/reducer";
+import { ActionsOffNote, describedBy as joinIds, useActionsOff } from "../actionsOff/actionsOff";
 import { ABOUT_LABEL } from "../agentForm/validate";
+import { pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
 import { ContextActionsPart, ContextMeter, type MemberM3Calls } from "./ContextControls";
 import {
   canDeleteWorktree,
@@ -37,11 +39,14 @@ import {
   stateTone,
 } from "./memberText";
 import { PresetWarningBadge } from "./PresetWarningBadge";
-import { presetWarning } from "./presetWarning";
+import { memberWarning } from "./presetWarning";
 import type { WorktreeRead } from "./useWorktreeStatus";
 
 /** How long Retry stays busy after a reply with no error, when no new member value comes. */
 export const RETRY_WAIT_MS = 15_000;
+
+/** The phone: why Back waits while Retry runs. */
+export const RETRY_REASON = pageWriteReason("Retrying the agent.");
 
 export type MemberCardProps = {
   member: MemberView;
@@ -54,6 +59,8 @@ export type MemberCardProps = {
    * already came before the reply (then the card does not wait for it).
    */
   onRetry: (memberId: string) => Promise<boolean>;
+  /** The room switch "Full auto for every agent" is on (#500). */
+  roomFullAuto: boolean;
   /** The turn limit of the room, for the text of a `turn_limit` hold. */
   turnLimit: number | null;
   /** The last worktree status of the member. `undefined` before the first answer. */
@@ -119,7 +126,7 @@ export const MemberCard = memo(function MemberCard(props: MemberCardProps): JSX.
   const card = useRef<HTMLElement>(null);
   const tone = stateTone(member.state);
   const route = routeLabel(member.route);
-  const warning = presetWarning(member.permissionPreset, member.kind);
+  const warning = memberWarning(member, props.roomFullAuto);
   const line = member.state === "running" ? activityLine(activity) : null;
   const providerName = provider?.displayName ?? member.provider ?? "Unknown";
   const error = member.error;
@@ -327,6 +334,12 @@ function MemberErrorPart(props: {
   //    comes back to the front) also gives a new value.
   const running = useRef(false);
   const [pending, setPending] = useState(false);
+  // The phone: the page of the card waits for the call, at most 30 s.
+  const write = usePageWrite(pending, RETRY_REASON, {
+    key: `retry:${member.id}`,
+    what: `The retry of ${member.name} failed`,
+    roomId: member.roomId,
+  });
   const [waitingOn, setWaitingOn] = useState<MemberView | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   // The newest member value, for the end of a call that started with an older one.
@@ -367,8 +380,10 @@ function MemberErrorPart(props: {
     return () => clearTimeout(timer);
   }, [waiting, pending]);
 
+  // Design 12 (issue #632): Retry is off while the phone has no connection.
+  const actionsOff = useActionsOff();
   async function retry(): Promise<void> {
-    if (running.current || busy) {
+    if (running.current || busy || actionsOff.off) {
       return;
     }
     running.current = true;
@@ -377,10 +392,12 @@ function MemberErrorPart(props: {
     setFailure(null);
     try {
       const came = await onRetry(member.id);
+      write.succeeded();
       // When the new value already came (the same error again, before the
       // reply), the result is on the screen: do not wait for another value.
       setWaitingOn(came ? null : latest.current);
     } catch (reason: unknown) {
+      write.failed(reason);
       setFailure(firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT));
     } finally {
       running.current = false;
@@ -424,12 +441,13 @@ function MemberErrorPart(props: {
         type="button"
         className="member-retry"
         aria-label={`${busy ? "Retrying…" : "Retry"} ${member.name}`}
-        aria-disabled={busy}
-        aria-describedby={`${id}-hint`}
+        aria-disabled={busy || actionsOff.off}
+        aria-describedby={joinIds(`${id}-hint`, actionsOff.noteId)}
         onClick={() => void retry()}
       >
         {busy ? "Retrying…" : "Retry"}
       </button>
+      <ActionsOffNote state={actionsOff} />
       {failure !== null && (
         <p className="field-error" role="alert">
           Retry failed:{" "}
@@ -457,6 +475,12 @@ function HoldRetry(props: {
   const id = useId();
   const running = useRef(false);
   const [pending, setPending] = useState(false);
+  // The phone: the page of the card waits for the call, at most 30 s.
+  const write = usePageWrite(pending, RETRY_REASON, {
+    key: `retry:${member.id}`,
+    what: `The retry of ${member.name} failed`,
+    roomId: member.roomId,
+  });
   const [waitingOn, setWaitingOn] = useState<MemberView | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const latest = useRef(member);
@@ -474,8 +498,10 @@ function HoldRetry(props: {
     return () => clearTimeout(timer);
   }, [waiting, pending]);
 
+  // Design 12 (issue #632): Retry is off while the phone has no connection.
+  const actionsOff = useActionsOff();
   async function retry(): Promise<void> {
-    if (running.current || busy) {
+    if (running.current || busy || actionsOff.off) {
       return;
     }
     running.current = true;
@@ -484,8 +510,10 @@ function HoldRetry(props: {
     setFailure(null);
     try {
       const came = await onRetry(member.id);
+      write.succeeded();
       setWaitingOn(came ? null : latest.current);
     } catch (reason: unknown) {
+      write.failed(reason);
       setFailure(firstChars(errorText(toCoreError(reason)), ERROR_TEXT_LIMIT));
     } finally {
       running.current = false;
@@ -502,12 +530,13 @@ function HoldRetry(props: {
         type="button"
         className="member-retry"
         aria-label={`${busy ? "Retrying…" : "Retry"} ${member.name}`}
-        aria-disabled={busy}
-        aria-describedby={`${id}-hint`}
+        aria-disabled={busy || actionsOff.off}
+        aria-describedby={joinIds(`${id}-hint`, actionsOff.noteId)}
         onClick={() => void retry()}
       >
         {busy ? "Retrying…" : "Retry"}
       </button>
+      <ActionsOffNote state={actionsOff} />
       {failure !== null && (
         <p className="field-error" role="alert">
           Retry failed:{" "}

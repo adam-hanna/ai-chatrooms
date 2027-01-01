@@ -5,12 +5,27 @@
 // summary row for each agent with the agent dialog; (4) the guardrails,
 // folded. Start calls `onCreate`.
 //
+// Enter in a field of the form starts the room, as a click on Start, but not
+// while the Full auto warning above Start shows: then Enter moves the view and
+// the focus to the warning, and only Start starts the room (#593).
+//
 // The dialogs keep no draft: the wizard gives a copy of the value to the
 // dialog and writes it back only on Done (or Add agent).
+//
+// The phone form (docs/design-phone.md, sections 14.2 and 15; phone issue
+// 3.3): one step at a time, with "Back" and "Next" at the bottom, and the
+// folder browser next to the path field. The steps are the same sections,
+// and each one stays mounted, so no value goes when the user moves between
+// them. Enter in a field of a step that is not the last moves the focus to
+// Next; on the last step the rule of #593 above holds. A field that takes
+// the focus scrolls into view when the keyboard of the phone opens. Start
+// and Save as template keep the page for at most 30 s (`usePageWrite`).
 
 import {
+  type FocusEvent,
   type FormEvent,
   type JSX,
+  type KeyboardEvent,
   type RefObject,
   useEffect,
   useId,
@@ -25,16 +40,25 @@ import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
 import type { RoomSettings } from "../../bindings/RoomSettings";
 import type { TemplateSummary } from "../../bindings/TemplateSummary";
+import { COMMANDS } from "../../core/commands";
 import { errorText, shortenHome, shortenHomePaths } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
+import { platform } from "../../core/platform";
 import { AgentDialog } from "../agentForm/AgentDialog";
 import { moderatorStartProvider, moderatorStartValues } from "../agentForm/moderatorStart";
 import { agentErrors, hasErrors, providerError } from "../agentForm/validate";
 import { BUILT_IN_DEFAULTS, withPolicy } from "../members/agentSettings";
 import { effortLabel } from "../members/memberText";
 import { FULL_AUTO_WARNING, PresetWarningBadge } from "../members/PresetWarningBadge";
+import {
+  FULL_AUTO_SWITCH_HELP,
+  FULL_AUTO_SWITCH_LABEL,
+  FullAutoConfirm,
+} from "../roomSettings/FullAutoSwitch";
 import { ROOM_SETTING_FIELDS } from "../roomSettings/form";
 import { GuardrailField } from "../roomSettings/GuardrailField";
+import { Modal } from "../roomSettings/Modal";
+import { PAGE_WRITE_LATE_TEXT, pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
 import { SaveTemplateDialog, templateNameKey } from "../templates/SaveTemplateDialog";
 import { TemplateList } from "../templates/TemplateList";
 import { RepoTrustPanel } from "../trust/RepoTrust";
@@ -50,6 +74,7 @@ import {
   checkDraft,
   chosenAfter,
   type DraftErrors,
+  defaultProvider,
   draftInUse,
   draftWanted,
   emptyAgent,
@@ -72,11 +97,36 @@ import {
   withNewDefaults,
   worktreeInUse,
 } from "./draft";
+import { FolderBrowser } from "./FolderBrowser";
+import {
+  fileDraft,
+  type NotePart,
+  type RoleModelFill,
+  roleModelNote,
+  withRoleModels,
+} from "./fileDraft";
+import { type FolderApi, folderApi } from "./folderApi";
 import "./wizard.css";
+import "./wizard.phone.css";
+import { type ActionsOff, ActionsOffNote, useActionsOff } from "../actionsOff/actionsOff";
+import { ChangedLine, CLOSE_LINE, usePresetChange } from "../settings/ChangedLine";
 
 /** The hint of the moderator step (design-m5 15.1). */
 export const MODERATOR_STEP_HINT =
   "Each room has one moderator. It decides each message that an agent sends to another agent: it allows it, sends it to another agent, or refuses it. It does no work in the repository.";
+
+/**
+ * The phone: the line of a new wizard while the create of an earlier wizard
+ * still waits for the computer (review of PR #608, P1-A).
+ */
+export const CREATE_WAITING_TEXT =
+  "The app still waits for the computer to make a room that you started before. When the computer answers, that room shows in the list of rooms. Start asks before it starts one more room.";
+
+/** The phone: the question of Start while an earlier create waits (review of PR #608, P2-D). */
+export const CREATE_ANOTHER_QUESTION = "A room is still being made. Start another room anyway?";
+
+/** #500: the note of the room switch in the wizard. */
+export const WIZARD_CONFIRM_NOTE = "Start asks you to confirm it.";
 
 /** The line of the agent step with no agent (a text of issue 4.2). */
 export const NO_AGENTS_TEXT = "No agents yet. Add one agent or more.";
@@ -95,6 +145,42 @@ export const NO_WORKTREE_TEXT = "No worktree: the folder is not a git repository
 /** The message when the check at Start took a worktree or the base branch away. */
 export const START_HELD_TEXT =
   "The room did not start, because the check of the folder changed its values: an agent gets no worktree, or the base branch is not used. Look at the form, then click Start again to use these values.";
+
+/** The steps of the wizard in the phone form, in their order (design-phone 14.2). */
+export const PHONE_STEPS = ["templates", "room", "moderator", "agents", "guardrails"] as const;
+
+export type PhoneStep = (typeof PHONE_STEPS)[number];
+
+/** The name of each step in the phone form. */
+export const PHONE_STEP_NAMES: Record<PhoneStep, string> = {
+  templates: "Template",
+  room: "Room",
+  moderator: "Moderator",
+  agents: "Agents",
+  guardrails: "Guardrails",
+};
+
+/** The time that the keyboard of a phone takes to open, before a field scrolls into view. */
+export const KEYBOARD_DELAY_MS = 300;
+
+/** The phone: the reasons that the shell shows when Back waits for a write of the wizard. */
+export const WIZARD_START_REASON = pageWriteReason("Starting the room.");
+export const WIZARD_SAVE_REASON = pageWriteReason("Checking the folder.");
+
+/** The first step of the phone form with an error, or `null`. */
+export function firstErrorStep(errors: DraftErrors): PhoneStep | null {
+  if (errors.name !== undefined || errors.repoPath !== undefined) return "room";
+  if (errors.moderator !== undefined) return "moderator";
+  if (
+    errors.agents !== undefined ||
+    errors.prompts !== undefined ||
+    Object.keys(errors.agent).length > 0
+  ) {
+    return "agents";
+  }
+  if (Object.keys(errors.settings).length > 0) return "guardrails";
+  return null;
+}
 
 /** The model of a summary row: the ID, or "Provider default" (design-m5 15.1). */
 export function rowModel(model: string | null): string {
@@ -127,6 +213,15 @@ export type WizardProps = {
    * user changes a guardrail or applies a template.
    */
   roomDefaults?: RoomSettings | null | undefined;
+  /**
+   * The phone: a create of an earlier wizard still waits (the user left it
+   * after the time limit). The wizard says so, and Start asks before it
+   * sends one more create (`CREATE_ANOTHER_QUESTION`). The computer can
+   * never answer, so Start never stays off for this reason.
+   */
+  createWaiting?: boolean | undefined;
+  /** The phone form: the call of the folder browser (design-phone 15). Tests give a fake. */
+  folderApi?: FolderApi | undefined;
 };
 
 /** The result of `inspect_repo` for one path. */
@@ -169,12 +264,6 @@ function pathStateOf(check: RepoCheck | null, path: string): PathState {
   return check.state === "done" ? { state: "done", info: check.info } : { state: "failed" };
 }
 
-/** The provider of a new agent: a usable provider, a different one for each row where possible. */
-function defaultProvider(providers: readonly ProviderStatus[], index: number): string {
-  const usable = providers.filter((status) => status.usable);
-  return usable[index % Math.max(usable.length, 1)]?.id ?? "";
-}
-
 /** The open dialog of the wizard: the moderator, a new agent, or an agent of the list. */
 type DialogState =
   | { kind: "moderator"; value: NewModerator; opened: NewModerator }
@@ -183,6 +272,14 @@ type DialogState =
       key: number | null;
       /** `worktree` is the wanted value. The dialog shows the value in use. */
       value: NewAgent;
+      /**
+       * The default fields that the user changed in this dialog, also when a
+       * later change gave back the value at the open (#593). A new default
+       * that came while the dialog was open changes no field of the dialog,
+       * so it is no choice of the user (phone issue 1.3, review of PR #583).
+       * `worktree` is not used: `worktreeChosen` holds it.
+       */
+      touched: ChosenFields;
       /** The user or a template set the worktree toggle. */
       worktreeChosen: boolean;
       showErrors: boolean;
@@ -212,6 +309,13 @@ export function Wizard(props: WizardProps): JSX.Element {
   }));
   const [repoCheck, setRepoCheck] = useState<RepoCheck | null>(null);
   const repoRequest = useRef(0);
+  // Counts each load of a template or a file: the model check of a file
+  // import applies only to the draft of that import. (A late answer also
+  // finds no agent of its import, because each load gives new keys.)
+  const loadRun = useRef(0);
+  // The draft of the last render, for the model check of a file import.
+  const draftNow = useRef(draft);
+  draftNow.current = draft;
   // The check that runs, so that Start waits for it and does not start a second one.
   const running = useRef<{ target: string; promise: Promise<CheckOutcome> } | null>(null);
   const saveButton = useRef<HTMLButtonElement>(null);
@@ -229,8 +333,18 @@ export function Wizard(props: WizardProps): JSX.Element {
   const [busy, setBusy] = useState<null | "start" | "save">(null);
   const busyRef = useRef(false);
   const submitting = busy !== null;
+  // Design 12 (issue #632): Start is off while the phone has no connection.
+  const actionsOff = useActionsOff();
+  // The phone: Start and Save as template keep the page for at most 30 s.
+  const write = usePageWrite(
+    submitting,
+    busy === "save" ? WIZARD_SAVE_REASON : WIZARD_START_REASON,
+  );
   const [submitError, setSubmitError] = useState<CoreError | null>(null);
-  const [templateNote, setTemplateNote] = useState<string | null>(null);
+  const [templateNote, setTemplateNote] = useState<readonly NotePart[] | null>(null);
+  // #665: the import of a template file runs, or failed.
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState<CoreError | null>(null);
   const [saving, setSaving] = useState(false);
   const [dialog, setDialog] = useState<DialogState | null>(null);
   // The changes of the template list in this wizard: a saved template and a
@@ -245,6 +359,20 @@ export function Wizard(props: WizardProps): JSX.Element {
   // The key of a new row whose Edit button takes the focus (the list is full).
   const [focusRow, setFocusRow] = useState<number | null>(null);
   const editButtons = useRef(new Map<number, HTMLButtonElement>());
+  // The phone form: the step that shows, and the folder browser.
+  const phone = platform.form === "phone";
+  // #665: only the computer opens a file panel (design-template-files 11).
+  const canImport = !phone && platform.canRun(COMMANDS.importTemplateFile);
+  const canExport = !phone && platform.canRun(COMMANDS.exportTemplateFile);
+  const waiting = phone && props.createWaiting === true;
+  const [step, setStep] = useState<PhoneStep>(
+    props.initialView === "templates" ? "templates" : "room",
+  );
+  const stepHeadings = useRef(new Map<PhoneStep, HTMLHeadingElement>());
+  const [stepMoved, setStepMoved] = useState(0);
+  const nextButton = useRef<HTMLButtonElement>(null);
+  const browseButton = useRef<HTMLButtonElement>(null);
+  const [browsing, setBrowsing] = useState(false);
 
   // The providers can arrive after the wizard. Give each agent with no provider a default.
   useEffect(() => {
@@ -267,7 +395,11 @@ export function Wizard(props: WizardProps): JSX.Element {
   // provider. `startRun` starts them again after a template with no moderator.
   const [startRun, setStartRun] = useState(0);
   const role = moderatorRole(props.defaults);
-  const startProvider = moderatorStartProvider(providers, role);
+  // #665: a provider from a template file keeps its start values.
+  const startProvider =
+    draft.moderator.providerChosen === true
+      ? draft.moderator.value.settings.provider
+      : moderatorStartProvider(providers, role);
   const startKey = JSON.stringify([
     startProvider,
     role ?? null,
@@ -317,6 +449,17 @@ export function Wizard(props: WizardProps): JSX.Element {
     }
   }, [focusSummary]);
 
+  // The phone: after Back or Next, the heading of the new step takes the
+  // focus, and the step shows from its top.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `stepMoved` counts each move.
+  useEffect(() => {
+    if (stepMoved === 0) return;
+    const heading = stepHeadings.current.get(step);
+    if (heading === undefined) return;
+    if (typeof heading.scrollIntoView === "function") heading.scrollIntoView({ block: "start" });
+    heading.focus();
+  }, [stepMoved]);
+
   useEffect(() => {
     if (focusAdd > 0) {
       addButton.current?.focus();
@@ -340,6 +483,18 @@ export function Wizard(props: WizardProps): JSX.Element {
   const pressed = useRef<PathState | null>(null);
   // The check at Start took values away: Start waits for a second click.
   const [held, setHeld] = useState(false);
+  // #500: the room that waits for the confirmation of the switch.
+  const [confirmFullAuto, setConfirmFullAuto] = useState<NewRoom | null>(null);
+  // The phone: the room that waits for the answer to `CREATE_ANOTHER_QUESTION`.
+  const [askAnother, setAskAnother] = useState<NewRoom | null>(null);
+  // The earlier create answered while the question shows: the reason of the
+  // question is gone, so it closes, and Start acts as a normal Start.
+  useEffect(() => {
+    if (!waiting) setAskAnother(null);
+  }, [waiting]);
+  const startButton = useRef<HTMLButtonElement>(null);
+  // #593: the Full auto warning above Start, for Enter in a field.
+  const fullAutoWarning = useRef<HTMLElement>(null);
 
   // The room defaults can arrive after the wizard. They fill the guardrails
   // until the user changes one or applies a template (docs/design-m4.md,
@@ -361,6 +516,11 @@ export function Wizard(props: WizardProps): JSX.Element {
       agents: current.agents.map((item) => withNewDefaults(item, stored)),
     }));
   }, [stored]);
+  // Phone issue 1.3: a new default preset while the wizard is open (another
+  // screen or window saved it) shows the line, also when the user changed
+  // nothing. A field that the user chose (each field of a template agent
+  // too) keeps its value; "OK" only closes the line.
+  const presetChange = usePresetChange(stored);
 
   const templates = [
     ...props.templates
@@ -434,10 +594,13 @@ export function Wizard(props: WizardProps): JSX.Element {
 
   function openAgent(item: AgentDraft | null, button: HTMLButtonElement | null): void {
     rowButton.current = button;
+    const value =
+      item?.agent ?? emptyAgent(defaultProvider(providers, draft.agents.length), defaults);
     setDialog({
       kind: "agent",
       key: item?.key ?? null,
-      value: item?.agent ?? emptyAgent(defaultProvider(providers, draft.agents.length), defaults),
+      value,
+      touched: NOTHING_CHOSEN,
       worktreeChosen: item?.chosen.worktree ?? false,
       showErrors: item !== null && checked !== false,
     });
@@ -450,17 +613,30 @@ export function Wizard(props: WizardProps): JSX.Element {
     return { ...open.value, worktree };
   }
 
-  /** A change in the dialog. Only a change of the toggle changes the wanted worktree. */
+  /**
+   * A change in the dialog. Only a change of the toggle changes the wanted
+   * worktree. Each change of a default field marks it as touched (#593). The
+   * form changes these fields only on an action of the user: the fills of
+   * the form change only the model and the effort.
+   */
   function changeAgent(open: DialogState & { kind: "agent" }, next: NewAgent): void {
     const toggled = next.worktree !== dialogAgent(open).worktree;
     setDialog({
       ...open,
       value: toggled ? next : { ...next, worktree: open.value.worktree },
+      touched: chosenAfter(open.touched, open.value, { ...next, worktree: open.value.worktree }),
       worktreeChosen: open.worktreeChosen || toggled,
     });
   }
 
-  /** Done or Add agent of the agent dialog: the value goes back to the draft. */
+  /**
+   * Done or Add agent of the agent dialog: the value goes back to the draft.
+   * A field that the user changed in the dialog is chosen, also when the
+   * user changed it back to the value at the open (#593). Each other field
+   * keeps its earlier state; a field that nobody chose takes the current
+   * default, also when the default changed while the dialog was open
+   * (docs/design-phone.md, section 11.2).
+   */
   async function submitAgent(): Promise<void> {
     if (dialog?.kind !== "agent") return;
     const taken = otherNames(draft, dialog.key);
@@ -468,11 +644,14 @@ export function Wizard(props: WizardProps): JSX.Element {
       setDialog({ ...dialog, showErrors: true });
       return;
     }
-    const { key, value, worktreeChosen } = dialog;
-    const chosenOf = (chosen: ChosenFields, before: NewAgent): ChosenFields => ({
-      ...chosenAfter(chosen, before, value),
+    const { key, value, touched, worktreeChosen } = dialog;
+    const chosenOf = (chosen: ChosenFields): ChosenFields => ({
+      preset: chosen.preset || touched.preset,
+      policy: chosen.policy || touched.policy,
+      threshold: chosen.threshold || touched.threshold,
       worktree: worktreeChosen,
     });
+    const backToDraft = (item: AgentDraft): AgentDraft => withNewDefaults(item, defaults);
     const addedKey = key === null ? newKey() : null;
     // The eleventh agent disables "Add agent": the focus goes to the Edit
     // button of the new row, not to the disabled button.
@@ -481,28 +660,23 @@ export function Wizard(props: WizardProps): JSX.Element {
     }
     setDraft((current) => {
       if (addedKey !== null) {
-        const added: AgentDraft = {
+        const added = backToDraft({
           key: addedKey,
           agent: value,
-          chosen: chosenOf(NOTHING_CHOSEN, emptyAgentFor(current)),
-        };
+          chosen: chosenOf(NOTHING_CHOSEN),
+        });
         return { ...current, agents: [...current.agents, added] };
       }
       return {
         ...current,
         agents: current.agents.map((item) =>
           item.key === key
-            ? { ...item, agent: value, chosen: chosenOf(item.chosen, item.agent) }
+            ? backToDraft({ ...item, agent: value, chosen: chosenOf(item.chosen) })
             : item,
         ),
       };
     });
     closeDialog();
-  }
-
-  /** The new agent that the dialog started from, for the fields that the user chose. */
-  function emptyAgentFor(current: WizardDraft): NewAgent {
-    return emptyAgent(defaultProvider(providers, current.agents.length), defaults);
   }
 
   /**
@@ -527,6 +701,7 @@ export function Wizard(props: WizardProps): JSX.Element {
             ? value
             : { ...value, settings: { ...value.settings, provider, model, effort } },
           fixed: current.moderator.fixed || chosen,
+          ...(current.moderator.providerChosen === true ? { providerChosen: true as const } : {}),
         },
       };
     });
@@ -552,10 +727,40 @@ export function Wizard(props: WizardProps): JSX.Element {
     setChecked(mode);
     if (Object.keys(found.settings).length > 0) setGuardrailsOpen(true);
     setFocusSummary((count) => count + 1);
+    // The phone: the step of the first error shows under the list.
+    const errorStep = phone ? firstErrorStep(found) : null;
+    if (errorStep !== null) setStep(errorStep);
+  }
+
+  /** The phone: shows a step and moves the focus to its heading. */
+  function goToStep(next: PhoneStep): void {
+    setStep(next);
+    setStepMoved((count) => count + 1);
+  }
+
+  /** The phone: a field that takes the focus scrolls into view after the keyboard opened. */
+  function focusIn(event: FocusEvent<HTMLFormElement>): void {
+    if (!phone) return;
+    const target = event.target;
+    if (
+      !(
+        target instanceof HTMLInputElement ||
+        target instanceof HTMLTextAreaElement ||
+        target instanceof HTMLSelectElement
+      )
+    ) {
+      return;
+    }
+    setTimeout(() => {
+      if (document.activeElement === target && typeof target.scrollIntoView === "function") {
+        target.scrollIntoView({ block: "center" });
+      }
+    }, KEYBOARD_DELAY_MS);
   }
 
   async function applyTemplate(templateId: string): Promise<void> {
     const template = await api.getTemplate(templateId);
+    loadRun.current += 1;
     const spec = template.spec;
     guardrailsChosen.current = true;
     const agents = spec.agents.map((agent) => ({
@@ -584,20 +789,87 @@ export function Wizard(props: WizardProps): JSX.Element {
       settings: settingsDraft(spec.settings),
       agents,
       moderator,
+      // #500: a template holds the switch. Start asks the confirmation.
+      fullAuto: spec.fullAuto,
     });
     setStartRun((count) => count + 1);
     setChecked(false);
     setSubmitError(null);
-    setTemplateNote(
+    setTemplateNote([
       `The form has the values of the template "${template.name}". Change them as you need.`,
-    );
+    ]);
     setRepoCheck(null);
     inspect(spec.repoPath);
+    if (phone) goToStep("room");
   }
 
   async function deleteTemplate(templateId: string): Promise<void> {
     await api.deleteTemplate(templateId);
     setDeletedTemplates((current) => [...current, templateId]);
+  }
+
+  /**
+   * #665 (docs/design-template-files.md, sections 5, 7.1 and 11): the core
+   * opens the open panel and checks the file. The form gets the fields of the
+   * file and, for each other field, the value of a new room. Nothing starts,
+   * and nothing opens the repository path of the file (no folder check, no
+   * git, no trust read) before an action of the user: Check, Start, Save as
+   * template, or leaving the path field.
+   */
+  async function importFile(): Promise<void> {
+    setImporting(true);
+    setImportError(null);
+    try {
+      const file = await api.importTemplateFile();
+      if (file === null) return;
+      const result = fileDraft(file, providers, props.defaults, props.roomDefaults, newKey);
+      guardrailsChosen.current = result.guardrailsChosen;
+      setDraft(result.draft);
+      // The model check can answer before the next render.
+      draftNow.current = result.draft;
+      setStartRun((count) => count + 1);
+      setChecked(false);
+      setSubmitError(null);
+      setTemplateNote(result.note);
+      repoRequest.current += 1;
+      running.current = null;
+      setRepoCheck(null);
+      loadRun.current += 1;
+      checkRoleModels(result.roleFills, loadRun.current);
+    } catch (reason: unknown) {
+      setImportError(toCoreError(reason));
+    } finally {
+      setImporting(false);
+    }
+  }
+
+  /**
+   * The model and the effort of a role default of an imported agent, checked
+   * against the model list of its provider, as the agent form checks them
+   * (docs/design-template-files.md, section 5). A later load drops the answer.
+   */
+  function checkRoleModels(fills: readonly RoleModelFill[], run: number): void {
+    for (const provider of new Set(fills.map((fill) => fill.provider))) {
+      api.listModels(provider, false).then(
+        (answer) => apply(provider, answer.models),
+        () => apply(provider, null),
+      );
+    }
+    function apply(provider: string, list: Parameters<typeof withRoleModels>[3]): void {
+      if (loadRun.current !== run) return;
+      // The note names only the agents that the check changed in the draft.
+      const base = draftNow.current;
+      const result = withRoleModels(base, fills, provider, list);
+      if (result.draft === base) return;
+      draftNow.current = result.draft;
+      setDraft((current) =>
+        current === base ? result.draft : withRoleModels(current, fills, provider, list).draft,
+      );
+      const note = roleModelNote(result.dropped, list);
+      if (note.length > 0) {
+        setTemplateNote((current) => [...(current ?? []), ...note]);
+      }
+    }
   }
 
   async function saveTemplate(name: string, replace: boolean): Promise<void> {
@@ -651,9 +923,38 @@ export function Wizard(props: WizardProps): JSX.Element {
     wasSaving.current = saving;
   }, [saving]);
 
+  /**
+   * #593: Enter in a field submits the form (implicit submission). While the
+   * Full auto warning shows, it can be out of view. Then Enter does not start
+   * the room: it moves the view and the focus to the warning, and the user
+   * starts the room with Start. With no warning, Enter works as before.
+   */
+  function keyDown(event: KeyboardEvent<HTMLFormElement>): void {
+    if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+    const target = event.target;
+    // Only an `input`: Enter on a button runs the button (Start starts the
+    // room), and Enter in a text area makes a new line. The form has no
+    // `input` of the type `submit` or `button`.
+    if (!(target instanceof HTMLInputElement)) return;
+    // The phone: a step that is not the last has no Start. Enter moves the
+    // focus to Next, and only Next moves on.
+    if (phone && step !== "guardrails") {
+      event.preventDefault();
+      nextButton.current?.focus();
+      return;
+    }
+    const warning = fullAutoWarning.current;
+    if (warning === null) return;
+    event.preventDefault();
+    if (typeof warning.scrollIntoView === "function") {
+      warning.scrollIntoView({ block: "center" });
+    }
+    warning.focus();
+  }
+
   async function submit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (busyRef.current) return;
+    if (busyRef.current || actionsOff.off) return;
     busyRef.current = true;
     setSubmitError(null);
     setHeld(false);
@@ -684,14 +985,32 @@ export function Wizard(props: WizardProps): JSX.Element {
       return;
     }
     setChecked("room");
+    // The policy of each role comes from the defaults (section 12), and the
+    // core gets it explicitly, also for the moderator (review of PR #413).
+    const spec: NewRoom = {
+      ...found.spec,
+      agents: found.spec.agents.map((agent) => withPolicy(agent, defaults)),
+      moderator: moderatorForCreate(found.spec.moderator, defaults),
+    };
+    if (spec.fullAuto) {
+      // #500: the one confirmation of the switch, also for a template with
+      // the switch on (the warning comes at the create, not at the save).
+      done();
+      setConfirmFullAuto(spec);
+      return;
+    }
+    await create(spec, done);
+  }
+
+  async function create(spec: NewRoom, done: () => void, anyway = false): Promise<void> {
+    if (waiting && !anyway) {
+      // An earlier create waits: ask first. Nothing is sent until "yes".
+      done();
+      setAskAnother(spec);
+      return;
+    }
     try {
-      // The policy of each role comes from the defaults (section 12), and the
-      // core gets it explicitly, also for the moderator (review of PR #413).
-      await props.onCreate({
-        ...found.spec,
-        agents: found.spec.agents.map((agent) => withPolicy(agent, defaults)),
-        moderator: moderatorForCreate(found.spec.moderator, defaults),
-      });
+      await props.onCreate(spec);
       // The app shows the room. The wizard goes away.
     } catch (reason: unknown) {
       setSubmitError(toCoreError(reason));
@@ -699,15 +1018,101 @@ export function Wizard(props: WizardProps): JSX.Element {
     }
   }
 
+  /** The "yes" of `CREATE_ANOTHER_QUESTION`: the create goes. */
+  function createAnyway(spec: NewRoom): void {
+    if (busyRef.current || actionsOff.off) return;
+    busyRef.current = true;
+    setAskAnother(null);
+    setBusy("start");
+    void create(
+      spec,
+      () => {
+        busyRef.current = false;
+        setBusy(null);
+      },
+      true,
+    );
+  }
+
+  function confirmCreate(spec: NewRoom): void {
+    if (busyRef.current || actionsOff.off) return;
+    busyRef.current = true;
+    setBusy("start");
+    void create(spec, () => {
+      busyRef.current = false;
+      setBusy(null);
+      setConfirmFullAuto(null);
+    });
+  }
+
   const list = checked !== false ? errorList(draft, errors) : [];
   const note = baseNote(draft, pathState);
   const fullAuto = draft.agents.filter((item) => item.agent.permissionPreset === "full_auto");
   const full = draft.agents.length >= MAX_OTHER_AGENTS;
+  // The phone form shows one step; the desktop each one.
+  const stepIndex = PHONE_STEPS.indexOf(step);
+  const lastStep = !phone || step === "guardrails";
+  const hiddenStep = (name: PhoneStep): boolean => phone && step !== name;
+  const stepRef =
+    (name: PhoneStep) =>
+    (element: HTMLHeadingElement | null): void => {
+      if (element === null) stepHeadings.current.delete(name);
+      else stepHeadings.current.set(name, element);
+    };
+  const stepFocus = phone ? -1 : undefined;
+  const guardrailFields = (
+    <>
+      <p className="hint">
+        {roomDefaults !== null
+          ? "The values come from Settings, Defaults for new rooms."
+          : "The app has not read the defaults for new rooms, so these are the built-in values."}{" "}
+        Change them for this room here, or later in the room settings.
+      </p>
+      <div className="wizard-grid">
+        {ROOM_SETTING_FIELDS.map((field) => (
+          <GuardrailField
+            key={field.key}
+            field={field}
+            fieldId={`${id}-setting-${field.key}`}
+            className="wizard-field"
+            draft={draft.settings}
+            error={errors.settings[field.key]}
+            onChange={(next) => {
+              guardrailsChosen.current = true;
+              setDraft((current) => ({ ...current, settings: next(current.settings) }));
+            }}
+          />
+        ))}
+      </div>
+    </>
+  );
 
   return (
-    <div className="wizard">
-      <form noValidate aria-labelledby={`${id}-title`} onSubmit={submit}>
-        <h1 id={`${id}-title`}>New room</h1>
+    <div className={phone ? "wizard wizard-phone" : "wizard"}>
+      <form
+        noValidate
+        aria-labelledby={phone ? undefined : `${id}-title`}
+        aria-label={phone ? "New room" : undefined}
+        onSubmit={submit}
+        onKeyDown={keyDown}
+        onFocus={focusIn}
+      >
+        {/* The phone: the page bar of the shell has the heading "New room". */}
+        {!phone && <h1 id={`${id}-title`}>New room</h1>}
+        {phone && (
+          <p className="wizard-step-count">
+            {/* The steps of the form have the numbers of their headings; the
+                templates come before them, with no number. */}
+            {step === "templates"
+              ? PHONE_STEP_NAMES.templates
+              : `Step ${stepIndex} of ${PHONE_STEPS.length - 1}: ${PHONE_STEP_NAMES[step]}`}
+          </p>
+        )}
+        {waiting && (
+          <p className="wizard-warning" role="status">
+            {CREATE_WAITING_TEXT}
+          </p>
+        )}
 
         {list.length > 0 && (
           <section
@@ -726,20 +1131,64 @@ export function Wizard(props: WizardProps): JSX.Element {
         )}
 
         <fieldset className="wizard-body" disabled={submitting}>
-          <section className="wizard-card" aria-labelledby={`${id}-templates-title`}>
-            <h2 id={`${id}-templates-title`} ref={templatesRef} tabIndex={-1}>
+          <section
+            className="wizard-card"
+            aria-labelledby={`${id}-templates-title`}
+            hidden={hiddenStep("templates")}
+          >
+            <h2
+              id={`${id}-templates-title`}
+              ref={(element) => {
+                templatesRef.current = element;
+                stepRef("templates")(element);
+              }}
+              tabIndex={-1}
+            >
               Start from a template
             </h2>
-            <TemplateList templates={templates} onUse={applyTemplate} onDelete={deleteTemplate} />
+            {canImport && (
+              <div className="wizard-import">
+                <button type="button" disabled={importing} onClick={() => void importFile()}>
+                  {importing ? "Reading the file…" : "Import template…"}
+                </button>
+                <span className="hint">A template file in JSON, TOML or YAML.</span>
+                {importError !== null && (
+                  <p className="field-error" role="alert">
+                    The file was not imported: {errorText(importError)}
+                  </p>
+                )}
+              </div>
+            )}
+            <TemplateList
+              templates={templates}
+              onUse={applyTemplate}
+              onDelete={deleteTemplate}
+              onExport={canExport ? api.exportTemplateFile : undefined}
+            />
             {templateNote !== null && (
               <p className="hint" role="status">
-                {templateNote}
+                {templateNote.map((part, index) =>
+                  typeof part === "string" ? (
+                    part
+                  ) : (
+                    // biome-ignore lint/suspicious/noArrayIndexKey: the parts of one note do not move.
+                    <bdi key={index} className="templates-untrusted" dir="ltr">
+                      {part.untrusted}
+                    </bdi>
+                  ),
+                )}
               </p>
             )}
           </section>
 
-          <section className="wizard-card" aria-labelledby={`${id}-room-title`}>
-            <h2 id={`${id}-room-title`}>1. Room</h2>
+          <section
+            className="wizard-card"
+            aria-labelledby={`${id}-room-title`}
+            hidden={hiddenStep("room")}
+          >
+            <h2 id={`${id}-room-title`} ref={stepRef("room")} tabIndex={stepFocus}>
+              {phone ? "Room" : "1. Room"}
+            </h2>
             <div className="wizard-field">
               <label htmlFor={`${id}-room-name`}>Room name</label>
               <input
@@ -811,6 +1260,17 @@ export function Wizard(props: WizardProps): JSX.Element {
                   Check
                 </button>
               </div>
+              {phone && (
+                <button
+                  type="button"
+                  className="wizard-browse"
+                  ref={browseButton}
+                  aria-haspopup="dialog"
+                  onClick={() => setBrowsing(true)}
+                >
+                  Choose a folder
+                </button>
+              )}
               <p className="hint" id={`${id}-repo-path-hint`}>
                 An absolute path. An agent with no worktree works in this folder.
               </p>
@@ -865,8 +1325,14 @@ export function Wizard(props: WizardProps): JSX.Element {
             )}
           </section>
 
-          <section className="wizard-card" aria-labelledby={`${id}-moderator-title`}>
-            <h2 id={`${id}-moderator-title`}>2. Moderator</h2>
+          <section
+            className="wizard-card"
+            aria-labelledby={`${id}-moderator-title`}
+            hidden={hiddenStep("moderator")}
+          >
+            <h2 id={`${id}-moderator-title`} ref={stepRef("moderator")} tabIndex={stepFocus}>
+              {phone ? "Moderator" : "2. Moderator"}
+            </h2>
             <p className="hint">{MODERATOR_STEP_HINT}</p>
             <ul className="wizard-rows">
               <ModeratorRow
@@ -885,9 +1351,16 @@ export function Wizard(props: WizardProps): JSX.Element {
             </ul>
           </section>
 
-          <section className="wizard-card" aria-labelledby={`${id}-agents-title`}>
-            <h2 id={`${id}-agents-title`}>3. Agents</h2>
+          <section
+            className="wizard-card"
+            aria-labelledby={`${id}-agents-title`}
+            hidden={hiddenStep("agents")}
+          >
+            <h2 id={`${id}-agents-title`} ref={stepRef("agents")} tabIndex={stepFocus}>
+              {phone ? "Agents" : "3. Agents"}
+            </h2>
             <p className="hint">{AGENT_STEP_HINT}</p>
+            {presetChange.changed && <ChangedLine button={CLOSE_LINE} onUse={presetChange.seen} />}
             {stored === undefined && (
               <p className="wizard-warning" role="note">
                 The app has not read the saved defaults for new agents. The agents start with Edit
@@ -909,6 +1382,7 @@ export function Wizard(props: WizardProps): JSX.Element {
                       !item.agent.worktree
                     }
                     index={index}
+                    roomFullAuto={draft.fullAuto}
                     providers={providers}
                     hasError={errors.agent[item.key] !== undefined}
                     editRef={(button) => {
@@ -944,94 +1418,183 @@ export function Wizard(props: WizardProps): JSX.Element {
               </p>
             )}
             {errors.prompts !== undefined && <p className="field-error">{errors.prompts}</p>}
+            {/* #500: Start asks the one confirmation (docs/design-m3.md, section 19.7). */}
+            <div className="full-auto-switch wizard-room-full-auto">
+              <label className="full-auto-switch-label">
+                <input
+                  type="checkbox"
+                  checked={draft.fullAuto}
+                  aria-describedby={`${id}-full-auto-help`}
+                  onChange={(event) => {
+                    const on = event.target.checked;
+                    setDraft((current) => ({ ...current, fullAuto: on }));
+                  }}
+                />
+                {FULL_AUTO_SWITCH_LABEL}
+              </label>
+              <p className="hint" id={`${id}-full-auto-help`}>
+                {FULL_AUTO_SWITCH_HELP} {WIZARD_CONFIRM_NOTE}
+              </p>
+            </div>
           </section>
 
-          <section className="wizard-card" aria-labelledby={`${id}-guardrails-title`}>
-            <h2 id={`${id}-guardrails-title`}>4. Guardrails</h2>
-            <details
-              open={guardrailsOpen}
-              onToggle={(event) => setGuardrailsOpen(event.currentTarget.open)}
-            >
-              <summary>Change the guardrails</summary>
-              <p className="hint">
-                {roomDefaults !== null
-                  ? "The values come from Settings, Defaults for new rooms."
-                  : "The app has not read the defaults for new rooms, so these are the built-in values."}{" "}
-                Change them for this room here, or later in the room settings.
-              </p>
-              <div className="wizard-grid">
-                {ROOM_SETTING_FIELDS.map((field) => (
-                  <GuardrailField
-                    key={field.key}
-                    field={field}
-                    fieldId={`${id}-setting-${field.key}`}
-                    className="wizard-field"
-                    draft={draft.settings}
-                    error={errors.settings[field.key]}
-                    onChange={(next) => {
-                      guardrailsChosen.current = true;
-                      setDraft((current) => ({ ...current, settings: next(current.settings) }));
-                    }}
-                  />
-                ))}
-              </div>
-            </details>
+          <section
+            className="wizard-card"
+            aria-labelledby={`${id}-guardrails-title`}
+            hidden={hiddenStep("guardrails")}
+          >
+            <h2 id={`${id}-guardrails-title`} ref={stepRef("guardrails")} tabIndex={stepFocus}>
+              {phone ? "Guardrails" : "4. Guardrails"}
+            </h2>
+            {phone ? (
+              // The phone: the step is the guardrails, so the fields show open.
+              guardrailFields
+            ) : (
+              <details
+                open={guardrailsOpen}
+                onToggle={(event) => setGuardrailsOpen(event.currentTarget.open)}
+              >
+                <summary>Change the guardrails</summary>
+                {guardrailFields}
+              </details>
+            )}
           </section>
         </fieldset>
 
-        {fullAuto.length > 0 && (
-          <aside className="wizard-warning wizard-full-auto" aria-label="Full auto warning">
-            <p>
-              <PresetWarningBadge warning="full_auto" />{" "}
+        {phone && (
+          <div className="wizard-step-nav">
+            {stepIndex > 0 && (
+              <button
+                type="button"
+                disabled={submitting}
+                aria-label={`Back to ${PHONE_STEP_NAMES[PHONE_STEPS[stepIndex - 1] ?? "room"]}`}
+                onClick={() => goToStep(PHONE_STEPS[stepIndex - 1] ?? "room")}
+              >
+                Back
+              </button>
+            )}
+            {!lastStep && (
+              <button
+                type="button"
+                className="primary"
+                ref={nextButton}
+                disabled={submitting}
+                aria-label={`Next: ${PHONE_STEP_NAMES[PHONE_STEPS[stepIndex + 1] ?? "guardrails"]}`}
+                onClick={() => goToStep(PHONE_STEPS[stepIndex + 1] ?? "guardrails")}
+              >
+                Next
+              </button>
+            )}
+          </div>
+        )}
+
+        {lastStep && (fullAuto.length > 0 || draft.fullAuto) && (
+          <aside
+            ref={fullAutoWarning}
+            tabIndex={-1}
+            className="wizard-warning wizard-full-auto"
+            aria-label="Full auto warning"
+            aria-describedby={`${id}-full-auto-summary ${id}-full-auto-text`}
+          >
+            <p id={`${id}-full-auto-summary`}>
+              <PresetWarningBadge warning={draft.fullAuto ? "room" : "full_auto"} />{" "}
               <strong>
-                {fullAuto.length === draft.agents.length
-                  ? "Each agent runs on Full auto."
-                  : `${fullAuto.length} of ${draft.agents.length} agents run on Full auto.`}
+                {draft.fullAuto
+                  ? "Full auto for every agent is on: each agent runs on Full auto, also an agent that you add later. The moderator stays on Ask."
+                  : fullAuto.length === draft.agents.length
+                    ? "Each agent runs on Full auto."
+                    : `${fullAuto.length} of ${draft.agents.length} agents run on Full auto.`}
               </strong>
             </p>
-            <p>{FULL_AUTO_WARNING}</p>
+            <p id={`${id}-full-auto-text`}>{FULL_AUTO_WARNING}</p>
           </aside>
         )}
 
-        <div className="wizard-actions">
-          {held && (
-            <div className="wizard-warning" role="alert">
-              {START_HELD_TEXT}
+        {lastStep && (
+          <div className="wizard-actions">
+            {write.late && (
+              <p className="wizard-warning" role="status">
+                {PAGE_WRITE_LATE_TEXT}
+              </p>
+            )}
+            {held && (
+              <div className="wizard-warning" role="alert">
+                {START_HELD_TEXT}
+              </div>
+            )}
+            {submitError !== null && (
+              <div className="wizard-submit-error" role="alert">
+                {submitError.kind === "invalid"
+                  ? "The core refused the room: "
+                  : "The room was not created: "}
+                {errorText(submitError)}
+              </div>
+            )}
+            <div className="wizard-buttons">
+              {/* The phone: Back of the page bar cancels. */}
+              {!phone && (
+                <button type="button" onClick={props.onCancel} disabled={submitting}>
+                  Cancel
+                </button>
+              )}
+              <button
+                type="button"
+                ref={saveButton}
+                onClick={() => void openSave()}
+                disabled={submitting || saving}
+              >
+                {busy === "save" ? "Checking the folder…" : "Save as template"}
+              </button>
+              <button
+                ref={startButton}
+                type="submit"
+                className="primary"
+                disabled={submitting || actionsOff.off}
+                aria-describedby={actionsOff.noteId}
+                onPointerDown={() => {
+                  pressed.current = pathState;
+                }}
+              >
+                {busy === "start" ? "Starting…" : "Start"}
+              </button>
             </div>
-          )}
-          {submitError !== null && (
-            <div className="wizard-submit-error" role="alert">
-              {submitError.kind === "invalid"
-                ? "The core refused the room: "
-                : "The room was not created: "}
-              {errorText(submitError)}
-            </div>
-          )}
-          <div className="wizard-buttons">
-            <button type="button" onClick={props.onCancel} disabled={submitting}>
-              Cancel
-            </button>
-            <button
-              type="button"
-              ref={saveButton}
-              onClick={() => void openSave()}
-              disabled={submitting || saving}
-            >
-              {busy === "save" ? "Checking the folder…" : "Save as template"}
-            </button>
-            <button
-              type="submit"
-              className="primary"
-              disabled={submitting}
-              onPointerDown={() => {
-                pressed.current = pathState;
-              }}
-            >
-              {busy === "start" ? "Starting…" : "Start"}
-            </button>
+            <ActionsOffNote state={actionsOff} />
           </div>
-        </div>
+        )}
       </form>
+      {browsing && (
+        <FolderBrowser
+          api={props.folderApi ?? folderApi}
+          start={isAbsolutePath(repoPath) ? repoPath : null}
+          returnFocus={[browseButton]}
+          onClose={() => setBrowsing(false)}
+          onChoose={(path) => {
+            setBrowsing(false);
+            setHeld(false);
+            setDraft((current) => ({ ...current, repoPath: path }));
+            void inspect(path);
+          }}
+        />
+      )}
+      {confirmFullAuto !== null && (
+        <FullAutoConfirm
+          agentNames={confirmFullAuto.agents.map((agent) => agent.name)}
+          busy={busy === "start" && write.holding}
+          late={busy === "start" && write.late}
+          off={actionsOff}
+          returnFocus={startButton}
+          onConfirm={() => confirmCreate(confirmFullAuto)}
+          onCancel={() => setConfirmFullAuto(null)}
+        />
+      )}
+      {askAnother !== null && (
+        <AnotherRoomQuestion
+          off={actionsOff}
+          returnFocus={startButton}
+          onYes={() => createAnyway(askAnother)}
+          onNo={() => setAskAnother(null)}
+        />
+      )}
       {saving && (
         <SaveTemplateDialog
           initialName={draft.name.trim()}
@@ -1057,7 +1620,9 @@ export function Wizard(props: WizardProps): JSX.Element {
           // start values, the dialog applies the same chain when the model
           // list comes, with the role default as step 1.
           fillOnOpen={role}
-          startValues={draft.moderator.fixed ? "change" : "open"}
+          startValues={
+            draft.moderator.fixed || draft.moderator.providerChosen === true ? "change" : "open"
+          }
           onChange={(value) => setDialog({ ...dialog, value })}
           onSubmit={submitModerator}
           onClose={closeDialog}
@@ -1089,6 +1654,8 @@ export function Wizard(props: WizardProps): JSX.Element {
             providers,
             repo,
             roomHasModerator: true,
+            // #500: the note of the room switch, as in Add agent.
+            roomFullAuto: draft.fullAuto,
             listModels: api.listModels,
             onChange: (value) => changeAgent(dialog, value),
             takenNames: otherNames(draft, dialog.key),
@@ -1096,10 +1663,23 @@ export function Wizard(props: WizardProps): JSX.Element {
             defaults,
             mode: "new",
           }}
-        />
+        >
+          <DialogChangedLine defaults={stored} />
+        </AgentDialog>
       )}
     </div>
   );
+}
+
+/**
+ * #593: the line of a new default preset in the agent dialog of the wizard.
+ * The dialog keeps the values of its open, so the line tells that a field
+ * that the user does not change takes the new default at Done. It mounts with
+ * the dialog: the default at the open is no change. "OK" only closes the line.
+ */
+function DialogChangedLine(props: { defaults: AgentDefaults | undefined }): JSX.Element | null {
+  const change = usePresetChange(props.defaults);
+  return change.changed ? <ChangedLine button={CLOSE_LINE} onUse={change.seen} /> : null;
 }
 
 /** The draft with the start values of the moderator in its provider, model and effort. */
@@ -1196,6 +1776,8 @@ function AgentRow(props: {
   /** The agent wants a worktree, and the folder has no repository. */
   noWorktree: boolean;
   index: number;
+  /** #500: the room switch "Full auto for every agent" is on. */
+  roomFullAuto: boolean;
   providers: ProviderStatus[];
   hasError: boolean;
   editRef: (button: HTMLButtonElement | null) => void;
@@ -1215,7 +1797,7 @@ function AgentRow(props: {
           <span id={`${id}-name`} className="wizard-summary-name wizard-untrusted">
             {name.length > 0 ? name : "(no name)"}
           </span>
-          {agent.permissionPreset === "full_auto" && (
+          {(props.roomFullAuto || agent.permissionPreset === "full_auto") && (
             <>
               {" "}
               <PresetWarningBadge warning="full_auto" />
@@ -1325,4 +1907,48 @@ function RepoState(props: { check: RepoCheck | null; repoPath: string }): JSX.El
       );
     }
   }
+}
+
+/**
+ * The phone: the question of Start while a create of an earlier wizard
+ * waits. The safe choice ("Do not start") takes the focus. The question
+ * sends nothing, so it has no write and no `busy`.
+ */
+function AnotherRoomQuestion(props: {
+  /** Design 12 (issue #632): the phone has no connection. */
+  off: ActionsOff;
+  returnFocus: RefObject<HTMLElement | null>;
+  onYes: () => void;
+  onNo: () => void;
+}): JSX.Element {
+  const id = useId();
+  const no = useRef<HTMLButtonElement>(null);
+  return (
+    <Modal
+      titleId={`${id}-title`}
+      describedBy={`${id}-text`}
+      initialFocus={no}
+      returnFocus={[props.returnFocus]}
+      busy={false}
+      onClose={props.onNo}
+    >
+      <h2 id={`${id}-title`}>{CREATE_ANOTHER_QUESTION}</h2>
+      <p id={`${id}-text`}>{CREATE_WAITING_TEXT}</p>
+      <div className="room-actions-dialog-buttons">
+        <button
+          type="button"
+          className="primary"
+          disabled={props.off.off}
+          aria-describedby={props.off.noteId}
+          onClick={props.onYes}
+        >
+          Start another room
+        </button>
+        <button ref={no} type="button" onClick={props.onNo}>
+          Do not start
+        </button>
+      </div>
+      <ActionsOffNote state={props.off} />
+    </Modal>
+  );
 }

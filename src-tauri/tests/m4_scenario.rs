@@ -177,6 +177,7 @@ fn ask(id: &str) -> FakeStep {
         input: json!({ "command": command }),
         key: json!({ "command": command, "tool": "Bash" }).to_string(),
         note: None,
+        shell: None,
     }
 }
 
@@ -706,6 +707,7 @@ async fn wizard_agent(core: &Core, name: &str, role: &str) -> NewAgent {
 /// The input of the wizard for a room: the defaults for new rooms.
 async fn wizard_room(core: &Core, name: &str, repo: &Path, agents: Vec<NewAgent>) -> NewRoom {
     NewRoom {
+        full_auto: false,
         name: name.to_owned(),
         brief: format!("The brief of {name}."),
         repo_path: repo.to_string_lossy().into_owned(),
@@ -1010,7 +1012,12 @@ async fn m4_scenario() {
             effort: None,
         },
     )]);
-    set_agent_defaults_with(&core, defaults.clone())
+    // The form loaded the stored preset (phone issue 1.3).
+    let loaded = get_agent_defaults_with(&core)
+        .await
+        .unwrap()
+        .permission_preset;
+    set_agent_defaults_with(&core, defaults.clone(), loaded)
         .await
         .unwrap();
     assert_eq!(get_agent_defaults_with(&core).await.unwrap(), defaults);
@@ -1077,7 +1084,9 @@ async fn m4_scenario() {
         roles: BTreeMap::new(),
         ..defaults
     };
-    set_agent_defaults_with(&core, new_defaults).await.unwrap();
+    set_agent_defaults_with(&core, new_defaults, PermissionPreset::Ask)
+        .await
+        .unwrap();
     let new_room_defaults = RoomSettings {
         depth_cap: Some(7),
         ..RoomSettings::default()
@@ -1148,7 +1157,7 @@ async fn m4_scenario() {
     h.wait_state(&core, &main, IMPL, MemberState::Idle).await;
     assert_eq!(counted_turns(&core, &impl_id).await, counted + 1);
     assert_eq!(turns_used(&core, &main).await, used + 1, "one counted turn");
-    let turns = read_transcript_with(&core, impl_id.clone(), None, None)
+    let turns = read_transcript_with(&core, impl_id.clone(), None, None, None)
         .await
         .unwrap();
     let steered_turn = turns
@@ -1202,7 +1211,7 @@ async fn m4_scenario() {
     assert_eq!(counted_turns(&core, &holder).await, counted + 2);
     // The held turn holds only an urgent delivery, and it is a room turn.
     assert_eq!(turns_used(&core, &main).await, used + 2, "two room turns");
-    let turns = read_transcript_with(&core, holder.clone(), None, None)
+    let turns = read_transcript_with(&core, holder.clone(), None, None, None)
         .await
         .unwrap();
     let held_turn = turns
@@ -1597,6 +1606,8 @@ async fn m4_scenario() {
             room: main.clone(),
         })
         .unwrap();
+    // #431: the token works only from the bound process (the test process).
+    ai_chatrooms::drivers::fake::bind_test_process(&late_url).unwrap();
     call_over_http(late_url.expose(), "members", json!({}))
         .await
         .expect("the late token works before the delete");
@@ -1706,6 +1717,7 @@ async fn the_api_key_route_ends_after_the_running_turn_and_comes_back() {
         .unwrap();
     let key = h.fake(P_KEY);
     let spec = NewRoom {
+        full_auto: false,
         name: "keyroom".to_owned(),
         brief: "The brief.".to_owned(),
         repo_path: h.repo.to_string_lossy().into_owned(),
@@ -1833,6 +1845,7 @@ async fn the_api_key_route_through_the_commands_of_issue_3_2() {
         .await
         .expect("the opt-in goes on");
     let spec = NewRoom {
+        full_auto: false,
         name: "keyroom".to_owned(),
         brief: "The brief.".to_owned(),
         repo_path: h.repo.to_string_lossy().into_owned(),

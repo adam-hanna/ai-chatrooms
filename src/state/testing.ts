@@ -15,6 +15,8 @@ export const ROOM_ID = "room-1";
 
 export function summary(change: Partial<RoomSummary> = {}): RoomSummary {
   return {
+    fullAuto: false,
+    fullAutoEnding: false,
     id: ROOM_ID,
     name: "Review loop",
     brief: "Fix the parser.",
@@ -70,6 +72,7 @@ export function member(id: string, change: Partial<MemberView> = {}): MemberView
     adopted: false,
     // M5 (docs/design-m5.md, section 6.3).
     promptBytes: 0,
+    processPreset: null,
     ...change,
   };
 }
@@ -127,6 +130,7 @@ export function activity(
     tool: null,
     ok: null,
     stop: null,
+    whole: false,
     ...change,
   };
 }
@@ -202,6 +206,9 @@ export function approval(id: string, change: Partial<ApprovalView> = {}): Approv
     remember: false,
     createdAt: 100,
     answeredAt: null,
+    // #499: the core offers at least the exact rule.
+    choices: [{ id: "exact", kind: "exact", starts: [], proposal: true }],
+    unsandboxed: false,
     ...change,
   };
 }

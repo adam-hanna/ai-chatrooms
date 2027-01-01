@@ -148,7 +148,7 @@ use crate::hub::TurnBatch;
 use crate::model::{
     AgentSettings, ApprovalAnswer, ApprovalId, ApprovalRule, ApprovalState, ContextRequest,
     ContextTrigger, Effort, FirstTurnKind, Hold, HoldReason, InputId, MemberError, MemberErrorKind,
-    MemberState, MemberStatus, NewApproval, PermissionId, PermissionLog, PermissionPreset,
+    MemberState, MemberStatus, NewApproval, NewRule, PermissionId, PermissionLog, PermissionPreset,
     RoomEventKind, Route, Seq, SessionId, SessionOrigin, StopBy, TurnId, UnixMillis,
 };
 use crate::store::{InputOutcome, StartFacts, StoreError};
@@ -661,6 +661,10 @@ impl Machine {
             // M3: the meter and the queued request of `context.rs`.
             context: self.context.report(),
             queued: self.context.queued(),
+            // Issue #500 (`docs/design-m3.md`, section 19.4): the preset of
+            // the process, for the UI in the window before an apply.
+            process_preset: (!matches!(self.state, MemberState::Stopped | MemberState::Error))
+                .then(|| self.session.process_preset()),
         }
     }
 
@@ -863,8 +867,9 @@ pub enum Effect {
     AnswerPermission {
         id: PermissionId,
         decision: Decision,
-        /// The row, its new state and `remember`.
-        record: Option<(ApprovalId, ApprovalState, bool)>,
+        /// The row, its new state and the rule of an "Always allow" answer
+        /// (#499: exact or prefix).
+        record: Option<(ApprovalId, ApprovalState, Option<NewRule>)>,
     },
     /// `open` -> `closed`: one request, or each open request of the member.
     CloseApprovals(Option<PermissionId>),
@@ -1326,7 +1331,7 @@ impl fmt::Debug for Effect {
                     "record",
                     &record
                         .as_ref()
-                        .map(|(approval, state, remember)| (approval, state, remember)),
+                        .map(|(approval, state, rule)| (approval, state, rule)),
                 )
                 .finish(),
             Effect::CloseApprovals(id) => f
@@ -1831,8 +1836,11 @@ impl Machine {
     /// session (`docs/design-m3.md`, section 9.3).
     fn launch(&mut self, restarting: bool, out: &mut Vec<Effect>) {
         self.drop_driver(out);
-        // The new process reads the member row (#280).
-        self.on_launch();
+        // The new process reads the member row (#280). Issue #500: the UI
+        // shows the preset of the new process.
+        if self.on_launch() {
+            self.set_status(out);
+        }
         self.restarting = restarting;
         self.exit_seen = None;
         self.app_stop = false;
@@ -3924,8 +3932,19 @@ mod tests {
         }
     }
 
+    /// Issue #500: the preset of the process in the status of a test
+    /// machine (the default settings), with no process in `stopped` and
+    /// `error`.
+    pub(super) fn test_process_preset(
+        state: MemberState,
+    ) -> Option<crate::model::PermissionPreset> {
+        (!matches!(state, MemberState::Stopped | MemberState::Error))
+            .then(|| AgentSettings::default().permission_preset)
+    }
+
     fn status(state: MemberState) -> MemberStatus {
         MemberStatus {
+            process_preset: test_process_preset(state),
             state,
             error: None,
             route: Some(ROUTE),
@@ -5050,7 +5069,10 @@ mod tests {
         assert_eq!(
             run(&mut m, Input::Retry),
             vec![
-                Effect::SetStatus(MemberStatus::new(MemberState::Starting)),
+                Effect::SetStatus(MemberStatus {
+                    process_preset: test_process_preset(MemberState::Starting),
+                    ..MemberStatus::new(MemberState::Starting)
+                }),
                 Effect::Start
             ]
         );
@@ -5442,6 +5464,7 @@ mod tests {
                     outcome: retry(false)
                 },
                 Effect::SetStatus(MemberStatus {
+                    process_preset: None,
                     state: MemberState::Error,
                     error: Some(MemberError {
                         kind: MemberErrorKind::LoginNeeded,
@@ -5686,7 +5709,10 @@ mod tests {
             assert_eq!(
                 run(&mut m, Input::Retry),
                 vec![
-                    Effect::SetStatus(MemberStatus::new(MemberState::Starting)),
+                    Effect::SetStatus(MemberStatus {
+                        process_preset: test_process_preset(MemberState::Starting),
+                        ..MemberStatus::new(MemberState::Starting)
+                    }),
                     Effect::Start
                 ]
             );
@@ -6078,6 +6104,7 @@ mod tests {
                 input: serde_json::json!({ "command": secret }),
                 key: String::new(),
                 note: None,
+                shell: None,
             })),
         ];
         let mut texts = vec![
@@ -6661,6 +6688,7 @@ mod tests {
                     input: json,
                     key: String::new(),
                     note: None,
+                    shell: None,
                 })),
                 DriverEvent::PermissionClosed {
                     id: PermissionId::from(token),
@@ -6724,6 +6752,7 @@ mod tests {
                     outcome: InputOutcome::Done,
                 },
                 Effect::SetStatus(MemberStatus {
+                    process_preset: None,
                     state: MemberState::Error,
                     error: Some(MemberError {
                         kind: MemberErrorKind::LoginNeeded,
@@ -8586,7 +8615,10 @@ mod tests {
             ),
             vec![
                 Effect::DropDriver,
-                Effect::SetStatus(MemberStatus::new(MemberState::Starting)),
+                Effect::SetStatus(MemberStatus {
+                    process_preset: test_process_preset(MemberState::Starting),
+                    ..MemberStatus::new(MemberState::Starting)
+                }),
                 Effect::Start
             ]
         );
@@ -8775,6 +8807,7 @@ mod tests {
             );
             let snapshot = hub
                 .create_room(NewRoom {
+                    full_auto: false,
                     name: "limit".to_owned(),
                     brief: "the brief".to_owned(),
                     repo_path: dir.path().to_str().unwrap().to_owned(),
@@ -8889,8 +8922,12 @@ mod tests {
                     self.holds_left -= 1;
                     // A turn limit has a time; a busy room waits for a wake.
                     let until = choice.is_multiple_of(2).then_some(5_000);
+                    // The updater (`docs/design-updater.md`, section 7.1):
+                    // the hold on new work waits for a wake too.
                     let reason = if until.is_some() {
                         HoldReason::TurnLimit
+                    } else if choice % 4 == 1 {
+                        HoldReason::AppUpdate
                     } else {
                         HoldReason::RoomBusy
                     };
@@ -9343,6 +9380,7 @@ mod tests {
                                 input: serde_json::json!({ "path": "a.txt" }),
                                 key: "Write a.txt".to_owned(),
                                 note: None,
+                                shell: None,
                             },
                         ))));
                         cli_turn = Some((input, turn_id));
@@ -10037,6 +10075,7 @@ mod tests {
                         id: ApprovalId::from("rule-0"),
                         tool: "Bash".to_owned(),
                         match_key: "k0".to_owned(),
+                        starts: None,
                     }]
                 } else {
                     Vec::new()
@@ -10245,6 +10284,7 @@ mod tests {
                             input: serde_json::json!({}),
                             key,
                             note: None,
+                            shell: None,
                         },
                     )));
             }
@@ -10268,6 +10308,13 @@ mod tests {
                     handoff_note: self.ended_note.clone().filter(|_| handoff_pending),
                     open_session,
                 }
+            }
+
+            /// #547: the open row of the store is the row of the session
+            /// that the machine has open. Only then can `EndSessionWithNote`
+            /// write (the actor gives `NotFound` else).
+            fn handoff_row_open(&self) -> bool {
+                self.store_row.is_some() && self.store_row == self.store_session
             }
 
             /// #286: the handoff note is in the store and no new session
@@ -10298,7 +10345,7 @@ mod tests {
                     self.status_route,
                     self.m
                 );
-                if self.pending == Some(Pending::EndHandoff) && commit {
+                if self.pending == Some(Pending::EndHandoff) && commit && self.handoff_row_open() {
                     self.store_row = None;
                     self.ended_note = self.pending_note.take();
                     // #311: a new handoff note is in the store.
@@ -10498,9 +10545,14 @@ mod tests {
                     return;
                 }
                 let id = self.claims.remove(usize::from(choice) % self.claims.len());
-                let hold = match choice % 3 {
+                let hold = match choice % 6 {
                     1 => Hold {
                         reason: HoldReason::RoomPaused,
+                        until: None,
+                    },
+                    // The updater (`docs/design-updater.md`, section 7.1).
+                    4 => Hold {
+                        reason: HoldReason::AppUpdate,
                         until: None,
                     },
                     _ => Hold {
@@ -10534,7 +10586,9 @@ mod tests {
                         let approval = self.approvals[pick % self.approvals.len()].clone();
                         let answer = match choice / 4 % 3 {
                             0 => ApprovalAnswer::AllowOnce,
-                            1 => ApprovalAnswer::AlwaysAllow,
+                            1 => ApprovalAnswer::AlwaysAllow {
+                                choice: "exact".to_owned(),
+                            },
                             _ => ApprovalAnswer::Deny { reason: None },
                         };
                         self.give(Input::Answer { approval, answer });
@@ -10696,7 +10750,11 @@ mod tests {
                         Input::Resumed(Ok(())) => self.driver_ready = true,
                         // #279: one write ended the old row with the note.
                         Input::HandoffEnded(Ok(())) => {
-                            self.store_session = None;
+                            // The actor: the owed mark of the session ends
+                            // with its row. A failed write keeps it (#547).
+                            if let Some(vendor) = self.store_session.take() {
+                                self.ready_owed.remove(&vendor);
+                            }
                             self.store_row = None;
                             self.ended_note = self.pending_note.take();
                             // #311: a new handoff note is in the store.
@@ -11599,11 +11657,12 @@ mod tests {
                         if let Some((row, state, remember)) = record {
                             self.rows.remove(row);
                             // #286: an "Always allow" answer writes the rule.
-                            if *state == ApprovalState::Allowed && *remember {
+                            if *state == ApprovalState::Allowed && remember.is_some() {
                                 self.store_rules.push(ApprovalRule {
                                     id: row.clone(),
                                     tool: "Bash".to_owned(),
                                     match_key: key,
+                                    starts: None,
                                 });
                             }
                         } else if *decision == Decision::Allow {
@@ -11651,7 +11710,8 @@ mod tests {
                     }
                     Effect::EndSessionWithNote { vendor, note } => {
                         assert_eq!(Some(vendor), self.store_session.as_ref());
-                        self.ready_owed.remove(vendor);
+                        // The actor forgets the owed mark only when the
+                        // write succeeds (`HandoffEnded(Ok)`, issue #547).
                         self.pending = Some(Pending::EndHandoff);
                         self.pending_note = Some(note.clone());
                     }
@@ -12355,7 +12415,14 @@ mod tests {
                         }
                         self.give(Input::CompactDone(Ok(())));
                     }
-                    Some(Pending::EndHandoff) => self.give(Input::HandoffEnded(Ok(()))),
+                    // The store writes the note only into the open row of
+                    // the session (`end_session_with_note`); else `NotFound`.
+                    Some(Pending::EndHandoff) if self.handoff_row_open() => {
+                        self.give(Input::HandoffEnded(Ok(())));
+                    }
+                    Some(Pending::EndHandoff) => self.give(Input::HandoffEnded(Err(
+                        StoreError::NotFound("no open row".to_owned()),
+                    ))),
                     Some(Pending::Apply) => self.give(Input::Applied(Ok(()))),
                     None => {}
                 }
@@ -12498,6 +12565,60 @@ mod tests {
             for turn in &world.begun {
                 assert!(world.ended.contains(turn), "{turn} did not end");
             }
+        }
+
+        /// Issue #547: the shrunk case of
+        /// `a_good_driver_brings_the_member_back_to_idle` (one case in
+        /// 200 000). The setup: a handoff note of an earlier core, no open
+        /// row, the policy Restart and no `compact`. The events:
+        ///
+        /// 1. The session writes fail. The new session of the handoff starts,
+        ///    and its first turn begins: its `OpenSession` fails and waits
+        ///    for its retry.
+        /// 2. The human asks for a compaction; with no `compact` it is a
+        ///    restart, and it waits.
+        /// 3. The first turn completes: `MarkReady` finds no open row, so the
+        ///    actor owes the mark. The restart runs its handoff turn.
+        /// 4. The handoff turn completes: `EndSessionWithNote`. With no open
+        ///    row the write fails, and the session stays (section 8.6).
+        /// 5. The retry of `OpenSession` succeeds.
+        ///
+        /// Before the fix the actor forgot the owed mark at step 4 also when
+        /// the write failed. The row then opened not ready, so the next start
+        /// of the app sent the old handoff note again as a first turn.
+        #[test]
+        fn a_failed_write_of_a_handoff_note_keeps_the_owed_mark() {
+            let mut world = World::with(false, Setup(73));
+            world.give(Input::Begin);
+            // The actions as `action % 31`.
+            for (action, choice) in [
+                (7, 0),
+                (0, 0),
+                (0, 0),
+                (17, 0),
+                (4, 0),
+                (0, 0),
+                (4, 0),
+                (0, 0),
+                (11, 108),
+                (23, 0),
+                (12, 44),
+                (7, 0),
+                (4, 62),
+                (11, 3),
+                (7, 0),
+                (7, 0),
+                (6, 0),
+            ] {
+                world.act(action, choice);
+            }
+            world.settle(&[]);
+            assert_eq!(world.m.state(), MemberState::Idle);
+            // The row of the session is open and ready: no note waits.
+            assert_eq!(world.store_row.as_ref(), world.m.open_session());
+            assert!(world.store_ready);
+            assert!(!world.note_owed(), "the handoff note waits: {:?}", world.m);
+            world.finish();
         }
 
         /// #286: the count of cases of each machine property. A case takes

@@ -132,9 +132,11 @@ pub(super) async fn apply(
 /// gives no input, so it cannot loop. A failed read gives no input: the
 /// command `Edited` still comes.
 pub(super) async fn edited_before_batch(actor: &mut Actor) {
-    let read = actor.ctx.store.member(&actor.member.id).await;
     // M5 (`docs/design-m5.md`, section 10.1): the row as the actor keeps it.
-    let read = read.map(|row| row.map(super::launch_row));
+    // Issue #500: with the room switch, so a change of the switch also comes
+    // before the batch.
+    let read =
+        super::read_launch_row(&actor.ctx.store, &actor.member.id, &actor.member.room_id).await;
     match read {
         Ok(Some(row)) if row.agent_settings() != actor.member.agent_settings() => {
             tracing::debug!(member = %actor.id(), "an Edit comes before the claimed batch");

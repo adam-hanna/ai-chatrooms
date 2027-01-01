@@ -1,7 +1,6 @@
 // The calls of the core that the agent view makes in the app. The tests give
 // a fake in their place.
 
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { CoreResync } from "../../bindings/CoreResync";
 import {
   getAgent,
@@ -9,6 +8,7 @@ import {
   readTranscript,
   readTurn,
   readTurnRow,
+  sendOpenPart,
 } from "../../core/commands";
 import {
   type CoreEvent,
@@ -18,6 +18,7 @@ import {
   onRoomDeleted,
   onRoomEvent,
 } from "../../core/events";
+import { transport, type UnlistenFn } from "../../core/transport";
 import type { AgentViewApi } from "./controller";
 
 /**
@@ -41,8 +42,8 @@ export const AGENT_VIEW_EVENTS = [
  */
 export async function onAgentViewEvents(handler: (event: CoreEvent) => void): Promise<UnlistenFn> {
   const results = await Promise.allSettled([
-    listen<CoreResync>(EVENTS.coreResync, (event) =>
-      handler({ name: EVENTS.coreResync, payload: event.payload }),
+    transport.listen(EVENTS.coreResync, (payload) =>
+      handler({ name: EVENTS.coreResync, payload: payload as CoreResync }),
     ),
     onMemberActivity((payload) => handler({ name: EVENTS.memberActivity, payload })),
     onMemberChanged((payload) => handler({ name: EVENTS.memberChanged, payload })),
@@ -70,4 +71,5 @@ export const agentViewApi: AgentViewApi = {
   readTurn,
   readTurnRow,
   readRoomEvents,
+  sendOpenPart,
 };

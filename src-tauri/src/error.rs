@@ -7,6 +7,7 @@ use crate::catalog::CatalogError;
 use crate::hub::HubError;
 use crate::process::ProcessError;
 use crate::store::StoreError;
+use crate::store::copy::CopyError;
 use crate::supervisor::SupervisorError;
 
 /// An error in the core.
@@ -55,6 +56,16 @@ pub enum Error {
     Catalog(#[from] CatalogError),
 }
 
+impl From<CopyError> for Error {
+    /// The updater: the database copy before an update failed
+    /// (`docs/design-updater.md`, section 8.3). The core does not start, no
+    /// migration ran, and the database did not change. The UI shows the text
+    /// of [`CopyError`] as the reason of [`Error::Startup`].
+    fn from(error: CopyError) -> Self {
+        Self::Startup(error.to_string())
+    }
+}
+
 /// The result type of the core.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
@@ -79,6 +90,11 @@ pub enum ErrorKind {
     NotFound,
     /// An actor of the core stopped or is not available.
     Unavailable,
+    /// The stored value differs from the value that the form loaded, for
+    /// example because another screen changed it. The core wrote nothing.
+    /// The UI reads the new values and the user saves again (issue #500;
+    /// `docs/design-phone.md`, section 11.2).
+    Conflict,
 }
 
 /// The error that a Tauri command returns. Tauri serializes it, and the `invoke`
@@ -187,8 +203,11 @@ impl From<HubError> for CommandError {
             | HubError::ControlSelf
             | HubError::ControlUnavailable { .. }
             | HubError::ControlLimit { .. }
-            | HubError::RoomControlLimit => Self::new(ErrorKind::Invalid, message),
+            | HubError::RoomControlLimit
+            // The updater (`docs/design-updater.md`, section 7.1).
+            | HubError::AppUpdating => Self::new(ErrorKind::Invalid, message),
             HubError::NotImplemented(_) => Self::new(ErrorKind::Internal, message),
+            HubError::Changed => Self::new(ErrorKind::Conflict, message),
         }
     }
 }
@@ -201,9 +220,12 @@ impl From<SupervisorError> for CommandError {
             SupervisorError::Timeout(_) => ErrorKind::Unavailable,
             SupervisorError::UnknownMember(_) => ErrorKind::NotFound,
             SupervisorError::NotImplemented => ErrorKind::Internal,
+            // #577: the store did not write the answer of the human.
+            SupervisorError::NotRecorded { .. } => ErrorKind::Database,
             // `docs/design-m3.md`, section 6.1.
             SupervisorError::NotRunning
             | SupervisorError::NotAnswerable
+            | SupervisorError::NotOffered
             | SupervisorError::Unsupported(_) => ErrorKind::Invalid,
         };
         Self::new(kind, error.to_string())
@@ -254,6 +276,9 @@ mod tests {
                 ErrorKind::Invalid,
             ),
             (HubError::RoomControlLimit, ErrorKind::Invalid),
+            // Issue #500 (`docs/design-phone.md`, section 11.2).
+            (HubError::Changed, ErrorKind::Conflict),
+            (HubError::AppUpdating, ErrorKind::Invalid),
             (
                 HubError::NotImplemented("moderator_control"),
                 ErrorKind::Internal,
@@ -312,6 +337,14 @@ mod tests {
             CommandError::from(SupervisorError::UnknownMember(MemberId::from("m"))).kind,
             ErrorKind::NotFound
         );
+        // #577: each text says that the agent got no answer; only the text
+        // of "Always allow" names the rule.
+        for rule in [true, false] {
+            let error = CommandError::from(SupervisorError::NotRecorded { rule });
+            assert_eq!(error.kind, ErrorKind::Database);
+            assert!(error.message.contains("The agent did not get it"));
+            assert_eq!(error.message.contains("no rule"), rule, "{}", error.message);
+        }
         assert_eq!(
             CommandError::from(StoreError::Conflict("name".into())).kind,
             ErrorKind::Invalid
@@ -333,5 +366,9 @@ mod tests {
             "unavailable"
         );
         assert_eq!(serde_json::to_value(ErrorKind::Invalid).unwrap(), "invalid");
+        assert_eq!(
+            serde_json::to_value(ErrorKind::Conflict).unwrap(),
+            "conflict"
+        );
     }
 }

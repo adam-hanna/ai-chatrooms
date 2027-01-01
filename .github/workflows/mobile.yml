@@ -1,0 +1,420 @@
+name: Mobile
+
+# The phone app (docs/design-phone.md, sections 20.3 and 21.3; issue #531).
+# Four jobs in parallel:
+# - `android`: a debug build with the mock computer for an x86_64 emulator.
+#   It starts on the emulator, and the list of rooms and a room must draw
+#   (mobile/scripts/launch-android.sh), with a screenshot of each. Then
+#   mobile/scripts/android-screen-checks.sh checks the insets, the keyboard,
+#   Home, the turns, the dark mode and the cutout. On API 34 and 35.
+# - `ios`: a debug build with the mock computer for the iPhone simulator. It
+#   starts on the simulator, must connect to the mock computer (the system
+#   log of the simulator) and must draw the list of rooms (OCR of the
+#   screenshot) (mobile/scripts/launch-ios.sh).
+# - `android_release` and `ios_release`: the release builds with the commands
+#   of the jobs `android` and `ios` of release.yml (no mock computer, the key
+#   store of the OS): the unsigned arm64 .apk and the unsigned .ipa.
+#   `android_release` also runs mobile/scripts/sign-apk-test.sh on its .apk:
+#   sign-apk.sh passes with a new test key and fails for a wrong certificate.
+#   Before that it checks the Android libraries of the app (no Google Play
+#   services, no ML Kit) and runs the decode test of the scan plugin
+#   (mobile/scripts/scan-checks.mjs, #647), as the job `android` of
+#   release.yml does.
+#   The files of these jobs go into no release.
+#
+# The mock computer has recorded answers with invented data
+# (mobile/src-tauri/fixtures/computer.json), only in a debug build with the
+# feature `mock-computer`. So a start in CI contacts no relay and no computer.
+#
+# When (section 20.3): each PR into main that changes a phone file, each tag
+# v*, by hand, and each week on develop (the default branch), so that a break
+# of the phone build shows between releases. Run it by hand on develop after
+# each issue of waves 3 and 4 of the phone (`gh workflow run mobile.yml --ref
+# develop`). It is not in the PRs into develop: the macOS runner is the
+# slowest and the most costly runner, and the PRs into develop must stay as
+# fast as before. ci.yml checks the phone crate on the Linux host in those
+# PRs.
+#
+# The mobile jobs add the Android and iOS targets to the toolchain of
+# rust-toolchain.toml with `rustup target add`. That file does not list them,
+# so the desktop jobs do not download them.
+#
+# Rules: each action is pinned to a commit SHA, with its tag in a comment (the
+# versions of ci.yml). No secret. Only `contents: read`. A value goes into a
+# `run:` script only through `env:`. The artifacts are kept 7 days.
+
+on:
+  # Section 20.3: PRs into main (the merge of develop before a release) that
+  # change a file of the phone app or of its build. The phone UI is the
+  # desktop UI with the phone files of src/phone/ (vite.config.ts), so each
+  # file of src/ counts. PR #612 had a temporary trigger here (each PR that
+  # changed this file or mobile/scripts/), only for the proof runs of the PR.
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/mobile.yml
+      - mobile/**
+      - src-tauri/remote/**
+      - src/**
+      - index.html
+      - vite.config.ts
+      - tsconfig*.json
+      - package.json
+      - pnpm-lock.yaml
+      - rust-toolchain.toml
+      - scripts/check-parse-worker.mjs
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  schedule:
+    # Each Monday at 05:17 UTC, on the default branch (develop).
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mobile-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  android:
+    name: Android emulator API ${{ matrix.api }} (debug build, mock computer)
+    runs-on: ubuntu-24.04
+    # The build, the start and the checks of the screen
+    # (android-screen-checks.sh: the keyboard, Home, the turns, the dark
+    # mode and a second start under the cutout).
+    timeout-minutes: 75
+    permissions:
+      contents: read
+    # API 34: a System WebView with no env(safe-area-inset-*). API 35: edge
+    # to edge is the rule for the app (docs/design-phone.md, section 14.1).
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [34, 35]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      # The Gradle version of the Tauri Android project does not run on JDK 25
+      # (section 20.1).
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install the Rust toolchain and the emulator target
+        run: |
+          rustup toolchain install
+          rustup target add x86_64-linux-android
+          rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: mobile/src-tauri
+          key: android-debug
+
+      # The emulator needs /dev/kvm. The hosted runner has it, with no access
+      # for the runner user.
+      - name: Give the runner access to KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' |
+            sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - run: pnpm install --frozen-lockfile
+
+      # The Tauri CLI finds the app from the folder `mobile/`: it holds
+      # src-tauri/tauri.conf.json of the phone. `beforeBuildCommand` makes the
+      # phone UI (`pnpm --dir .. build:phone`). ANDROID_NDK_LATEST_HOME is a
+      # variable of the runner image, so the shell reads it.
+      - name: Build the debug .apk with the mock computer
+        working-directory: mobile
+        shell: bash
+        run: |
+          set -euo pipefail
+          export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          tauri="$GITHUB_WORKSPACE/node_modules/.bin/tauri"
+          "$tauri" android init --ci
+          "$tauri" android build --apk --target x86_64 --debug --features mock-computer --ci
+
+      - name: Read the texts that the screen must show
+        id: texts
+        shell: bash
+        run: |
+          set -euo pipefail
+          fixture=mobile/src-tauri/fixtures/computer.json
+          room=$(jq -r '.answers.list_rooms[0].name' "$fixture")
+          message=$(jq -r '.answers.read_messages[1].body' "$fixture" | cut -c 1-17)
+          echo "room=$room" >> "$GITHUB_OUTPUT"
+          echo "message=$message" >> "$GITHUB_OUTPUT"
+          echo "Room: $room. Message: $message"
+
+      - name: Start the app on an emulator
+        uses: ReactiveCircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        env:
+          APK: mobile/src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
+          ROOM: ${{ steps.texts.outputs.room }}
+          MESSAGE: ${{ steps.texts.outputs.message }}
+        with:
+          api-level: ${{ matrix.api }}
+          arch: x86_64
+          # No Google Play services: on API 34 Android stopped the app when a
+          # process of them ended (run 52899874145, "depends on provider
+          # ...FontsProvider in dying proc"). The page asks for no downloadable
+          # font, and the debug build with the mock computer needs no service
+          # of Google.
+          target: default
+          disable-animations: true
+          emulator-boot-timeout: 900
+          script: mobile/scripts/launch-android.sh "$APK" launch-android "$ROOM" "$MESSAGE"
+
+      - name: Upload the screenshots and the log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-launch-api${{ matrix.api }}
+          path: launch-android/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  ios:
+    name: iPhone simulator (debug build, mock computer)
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install the Rust toolchain and the simulator target
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-ios-sim
+          rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: mobile/src-tauri
+          key: ios-debug
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: Build the debug app for the simulator with the mock computer
+        working-directory: mobile
+        shell: bash
+        run: |
+          set -euo pipefail
+          tauri="$GITHUB_WORKSPACE/node_modules/.bin/tauri"
+          scripts/ios-init.sh "$tauri"
+          "$tauri" ios build --target aarch64-sim --debug --features mock-computer --ci
+
+      # find, not a ** glob: the bash of macOS is 3.2, with no globstar.
+      - name: Find the app
+        id: app
+        shell: bash
+        run: |
+          set -euo pipefail
+          apps=()
+          while IFS= read -r found; do apps+=("$found"); done \
+            < <(find "$GITHUB_WORKSPACE/mobile/src-tauri/gen/apple/build" -maxdepth 6 -type d -name '*.app')
+          printf 'Found: %s\n' "${apps[@]}"
+          if [ "${#apps[@]}" -ne 1 ]; then
+            echo "::error::The simulator build made ${#apps[@]} apps. Expected one."
+            exit 1
+          fi
+          echo "path=${apps[0]}" >> "$GITHUB_OUTPUT"
+
+      - name: Read the room that the screen must show
+        id: texts
+        shell: bash
+        run: |
+          set -euo pipefail
+          room=$(jq -r '.answers.list_rooms[0].name' mobile/src-tauri/fixtures/computer.json)
+          echo "room=$room" >> "$GITHUB_OUTPUT"
+          echo "Room: $room"
+
+      # The boot wait and the OCR have no time limit of their own: the step
+      # has one (a run took about 7 minutes).
+      - name: Start the app on a simulator
+        timeout-minutes: 20
+        env:
+          APP: ${{ steps.app.outputs.path }}
+          ROOM: ${{ steps.texts.outputs.room }}
+        run: mobile/scripts/launch-ios.sh "$APP" launch-ios "$ROOM"
+
+      - name: Upload the screenshot and the log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-launch
+          path: launch-ios/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  android_release:
+    name: Android release build (unsigned .apk) and the test of sign-apk.sh
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Install the Rust toolchain and the Android target
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-linux-android
+          rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: mobile/src-tauri
+          key: android-release
+
+      - run: pnpm install --frozen-lockfile
+
+      # The command of the job `android` of release.yml.
+      - name: Build the release .apk (arm64, unsigned)
+        working-directory: mobile
+        shell: bash
+        run: |
+          set -euo pipefail
+          export NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          tauri="$GITHUB_WORKSPACE/node_modules/.bin/tauri"
+          "$tauri" android init --ci
+          # The licence notices (#611): the file of the target, then the
+          # overlay that puts it in the .apk. The init script compares the
+          # Android libraries of the build with the reviewed list before the
+          # first task of the app module.
+          node "$GITHUB_WORKSPACE/scripts/third-party-notices.mjs" --target aarch64-linux-android
+          mkdir -p "$HOME/.gradle/init.d"
+          cp "$GITHUB_WORKSPACE/mobile/scripts/android-libraries.init.gradle" "$HOME/.gradle/init.d/"
+          "$tauri" android build --apk --target aarch64 --ci --config src-tauri/tauri.notices.conf.json
+
+      - name: Upload the list of the Android libraries
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-libraries
+          path: mobile/src-tauri/target/android-libraries.txt
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # #647: the .apk holds no library of Google Play services or ML Kit,
+      # and the decode test of the scan plugin passes. Both run Gradle in the
+      # project that the build made (mobile/scripts/scan-checks.mjs).
+      - name: Check the Android libraries (no Google Play services, no ML Kit)
+        shell: bash
+        run: node mobile/scripts/scan-checks.mjs libraries mobile/src-tauri/gen/android
+
+      - name: Test the decoder of the camera scan
+        shell: bash
+        run: node mobile/scripts/scan-checks.mjs decoder-test mobile/src-tauri/gen/android
+
+      - name: Check the .apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(jq -r .version mobile/src-tauri/tauri.conf.json)
+          mobile/scripts/check-apk.sh \
+            mobile/src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk \
+            "$version"
+
+      - name: Test sign-apk.sh with two new test keys
+        shell: bash
+        run: |
+          set -euo pipefail
+          mobile/scripts/sign-apk-test.sh \
+            mobile/src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk
+
+  ios_release:
+    name: iPhone release build (unsigned .ipa)
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install the Rust toolchain and the iPhone target
+        run: |
+          rustup toolchain install
+          rustup target add aarch64-apple-ios
+          rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: mobile/src-tauri
+          key: ios-release
+
+      - run: pnpm install --frozen-lockfile
+
+      # The command of the job `ios` of release.yml. `--no-sign` makes the
+      # archive with no signing identity and packs Payload/<app>.app into an
+      # .ipa (section 20.2: the user signs it with their own Apple ID).
+      - name: Build the release .ipa (no signature)
+        working-directory: mobile
+        shell: bash
+        run: |
+          set -euo pipefail
+          tauri="$GITHUB_WORKSPACE/node_modules/.bin/tauri"
+          scripts/ios-init.sh "$tauri"
+          # The licence notices (#611): the file of the target, then the
+          # overlay that puts it in the .ipa.
+          node "$GITHUB_WORKSPACE/scripts/third-party-notices.mjs" --target aarch64-apple-ios
+          "$tauri" ios build --target aarch64 --no-sign --ci --config src-tauri/tauri.notices.conf.json
+
+      # The version of tauri.conf.json, which scripts/release-version.mjs
+      # checks against the version of the desktop app.
+      - name: Check the .ipa
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(jq -r .version mobile/src-tauri/tauri.conf.json)
+          mobile/scripts/check-ipa.sh mobile/src-tauri/gen/apple/build "" "$version"

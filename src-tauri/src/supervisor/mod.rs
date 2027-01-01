@@ -116,6 +116,12 @@ pub enum SupervisorCommand {
     },
     /// The settings of the member changed (section 10.1).
     MemberEdited(MemberId),
+    /// #493 (`docs/design-agent-view.md`, section 4.2): the view "Agents"
+    /// opened in the middle of a turn.
+    SendOpenPart {
+        member: MemberId,
+        reply: Reply<()>,
+    },
     /// The sessions of a provider in a folder (section 9.1).
     ListSessions {
         provider: ProviderId,
@@ -184,6 +190,11 @@ pub enum MemberCommand {
     },
     /// The actor reads the member row and gives `Input::Edited`.
     Edited,
+    /// #493: the actor sends the open part of the text or of the thinking
+    /// summary as one activity with `whole`, and answers after it.
+    SendOpenPart {
+        reply: Reply<()>,
+    },
     // M4 (`docs/design-m4.md`, section 7.6).
     /// An urgent message for the member is committed.
     Urgent,
@@ -194,6 +205,23 @@ pub enum MemberCommand {
         provider: ProviderId,
         reply: oneshot::Sender<()>,
     },
+    /// #431, issue #566 (`docs/design-agent-identity.md`, section 7.5): the
+    /// bus refused a request of the member after the seal, with the class
+    /// `InTree` or `Unknown`. The actor shows one member warning for each
+    /// bus token. It is no input of the machine: it changes no state.
+    PeerRefused(crate::bus_mcp::RefusedOwner),
+}
+
+/// The text of [`SupervisorError::NotRecorded`] for the human (#577). The
+/// tray shows it after "The answer was not sent: ".
+fn not_recorded_text(rule: bool) -> &'static str {
+    if rule {
+        "the app could not save the answer. The agent did not get it, and the app kept no rule. \
+         The request is still open: answer it again."
+    } else {
+        "the app could not save the answer. The agent did not get it. \
+         The request is still open: answer it again."
+    }
 }
 
 /// An error of the supervisor.
@@ -219,6 +247,19 @@ pub enum SupervisorError {
     /// An answer to a request that is not open.
     #[error("this request ended before the answer")]
     NotAnswerable,
+    /// #499: an "Always allow" answer with a choice that the core did not
+    /// offer for this request. The request stays open.
+    #[error("this choice of Always allow was not offered for this request")]
+    NotOffered,
+    /// #577: the store did not write the answer of the human. The agent got
+    /// no answer, and with "Always allow" (`rule`) no rule exists. The
+    /// machine opened the request again in the same step, before this
+    /// reply.
+    #[error("{}", not_recorded_text(*.rule))]
+    NotRecorded {
+        /// The answer was "Always allow".
+        rule: bool,
+    },
     /// The driver of the member does not have the capability.
     #[error("the agent does not support {0}")]
     Unsupported(&'static str),
@@ -379,7 +420,8 @@ impl SupervisorHandle {
     }
 
     /// The answer of the human to a request (`docs/design-m3.md`, section
-    /// 7.3).
+    /// 7.3). `Ok` tells that the store wrote the answer, and for "Always
+    /// allow" also its rule, in the same row (#577).
     ///
     /// # Errors
     ///
@@ -440,6 +482,20 @@ impl SupervisorHandle {
             reply,
         })
         .await
+    }
+
+    /// #493 (`docs/design-agent-view.md`, section 4.2): the actor sends the
+    /// open part of the text or of the thinking summary from its start, as one
+    /// activity with `whole`. It goes through the lane of the other activities,
+    /// so it has its place in their order. With no open part, it sends nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`SupervisorError`]. `UnknownMember` and `NotRunning`: no
+    /// turn of the member runs.
+    pub async fn send_open_part(&self, member: MemberId) -> Result<(), SupervisorError> {
+        self.request(|reply| SupervisorCommand::SendOpenPart { member, reply })
+            .await
     }
 
     /// Start fresh (section 9.4).

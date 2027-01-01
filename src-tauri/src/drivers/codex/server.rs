@@ -117,8 +117,8 @@ use super::protocol::{
 };
 use crate::bus_mcp::SERVER_NAME;
 use crate::drivers::{
-    DriverError, DriverEvent, DriverResult, ErrorKind, MAX_TOOL_RESULT_BYTES, PermissionRequest,
-    StopReason, TOOL_RESULT_MARK_BYTES, TurnInput,
+    DriverError, DriverEvent, DriverResult, ErrorKind, MAX_TOOL_RESULT_BYTES, PeerProcess,
+    PermissionRequest, StopReason, TOOL_RESULT_MARK_BYTES, TurnInput,
 };
 use crate::model::{InputId, PermissionId, SessionId, TurnId, UnixMillis};
 use crate::process::{ChildControl, ChildSpec, ExitInfo, ManagedChild, ProcessSpawner};
@@ -2782,6 +2782,7 @@ impl State {
                 input: input.input,
                 key: input.key,
                 note: input.note,
+                shell: input.shell,
             },
         )));
         None
@@ -3486,6 +3487,10 @@ impl Drop for OpenRequest<'_> {
 pub(crate) struct AppServer {
     shared: Arc<Shared>,
     pid: u32,
+    /// #431 (`docs/design-agent-identity.md`, sections 7.2 and 7.7): the one
+    /// record of this process for the peer check of the bus, shared by each
+    /// token of its threads.
+    peer: Arc<PeerProcess>,
 }
 
 impl AppServer {
@@ -3504,6 +3509,7 @@ impl AppServer {
             control,
         } = spawner.spawn(spec).await?;
         let pid = control.pid();
+        let peer = PeerProcess::new(control.identity());
         let (writer, lines) = mpsc::unbounded_channel();
         let backlog = Arc::new(AtomicUsize::new(0));
         let shared = Arc::new(Shared {
@@ -3532,11 +3538,18 @@ impl AppServer {
         ));
         tasks.spawn(handshake(Arc::clone(&shared)));
         tracing::info!(pid, "the Codex app-server process started");
-        Ok(Arc::new(Self { shared, pid }))
+        Ok(Arc::new(Self { shared, pid, peer }))
     }
 
     pub(crate) fn pid(&self) -> u32 {
         self.pid
+    }
+
+    /// #431: the record of this process for the peer check of the bus. The
+    /// driver binds each token of a thread of this process to it, and seals
+    /// it at the first start check that passes.
+    pub(crate) fn peer(&self) -> &Arc<PeerProcess> {
+        &self.peer
     }
 
     /// Issue #422: the count of the `configWarning` notifications of this
@@ -6211,6 +6224,7 @@ mod tests {
         let server = AppServer {
             shared: Arc::clone(&shared),
             pid: 0,
+            peer: crate::drivers::fake::test_process_peer(),
         };
         let begin = tokio::time::Instant::now();
         assert!(matches!(
@@ -6466,6 +6480,7 @@ mod tests {
         let server = AppServer {
             shared: Arc::clone(&shared),
             pid: 0,
+            peer: crate::drivers::fake::test_process_peer(),
         };
         let input = InputId::new_v7();
         let call = server.start_turn(key, &input, json!({}), Duration::from_secs(30));
@@ -6501,6 +6516,7 @@ mod tests {
         AppServer {
             shared: Arc::clone(shared),
             pid: 0,
+            peer: crate::drivers::fake::test_process_peer(),
         }
     }
 

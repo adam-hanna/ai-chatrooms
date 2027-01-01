@@ -10,6 +10,7 @@ use tauri::State;
 
 use super::support::{ready, store_error, supervisor_error};
 use crate::error::CommandError;
+use crate::events::DataPart;
 use crate::model::{ApprovalAnswer, ApprovalId, ApprovalRuleView, ApprovalView, MemberId};
 use crate::state::{Core, CoreState};
 use crate::store::StoreError;
@@ -68,7 +69,9 @@ pub async fn answer_approval(
     .await
 }
 
-/// The body of [`answer_approval`]. A request that ended gives `invalid`.
+/// The body of [`answer_approval`]. A request that ended gives `invalid`. An
+/// answer that the store did not write gives `database` with a text for the
+/// human (#577).
 ///
 /// # Errors
 ///
@@ -80,10 +83,20 @@ pub async fn answer_approval_with(
 ) -> Result<(), CommandError> {
     const COMMAND: &str = "answer_approval";
     tracing::debug!(command = COMMAND, approval = %approval_id, "command");
+    // "Always allow" writes a rule (phone issue 0.2: `data://changed`). The
+    // supervisor answers `Ok` only when the store wrote the answer with its
+    // rule; else the error goes to the UI and no event goes (#577). A rule
+    // comes only from an answer of the human, so a later rule comes with
+    // its own command and its own event.
+    let makes_rule = matches!(answer, ApprovalAnswer::AlwaysAllow { .. });
     core.supervisors()
         .answer_approval(approval_id, answer)
         .await
-        .map_err(|error| supervisor_error(COMMAND, error))
+        .map_err(|error| supervisor_error(COMMAND, error))?;
+    if makes_rule {
+        core.data_changed(DataPart::ApprovalRules);
+    }
+    Ok(())
 }
 
 /// The "Always allow" rules of a member, for the Edit dialog.
@@ -158,6 +171,7 @@ pub async fn revoke_approval_rule_with(
         .revoke_rule(&rule_id)
         .await
         .map_err(|error| store_error(COMMAND, error))?;
+    core.data_changed(DataPart::ApprovalRules);
     core.supervisors().rules_changed(rule.member_id);
     Ok(())
 }

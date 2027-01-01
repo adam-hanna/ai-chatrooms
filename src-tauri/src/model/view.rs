@@ -83,6 +83,17 @@ pub struct RoomSummary {
     /// counter of the turn budget).
     #[serde(default)]
     pub turns_used: u32,
+    /// Issue #500 (`docs/design-m3.md`, section 19): the room switch "Full
+    /// auto for every agent" is on. `room://changed` carries it to the list
+    /// of rooms.
+    #[serde(default)]
+    pub full_auto: bool,
+    /// Issue #500 (`docs/design-m3.md`, section 19.4): an active agent
+    /// still runs on a process with Full auto, but its effective preset is
+    /// not Full auto any more (the room switch went off, or an Edit). The
+    /// change applies when its turn ends. The list of rooms says so.
+    #[serde(default)]
+    pub full_auto_ending: bool,
 }
 
 impl RoomSummary {
@@ -113,6 +124,8 @@ impl RoomSummary {
             waiting: 0,
             moderator_turns: room.moderator_turns,
             turns_used: room.turns_used,
+            full_auto: room.full_auto,
+            full_auto_ending: full_auto_ending(room, members),
         }
     }
 
@@ -123,6 +136,19 @@ impl RoomSummary {
         self.waiting = waiting;
         self
     }
+}
+
+/// Issue #500 (`docs/design-m3.md`, section 19.4): an active agent whose
+/// process still has Full auto while its effective preset is another one.
+/// The supervisor reports the preset of the process
+/// (`MemberStatus::process_preset`).
+pub fn full_auto_ending(room: &Room, members: &[Member]) -> bool {
+    members.iter().any(|member| {
+        member.kind == MemberKind::Agent
+            && member.removed_at.is_none()
+            && member.status.process_preset == Some(PermissionPreset::FullAuto)
+            && member.effective_preset(room.full_auto) != PermissionPreset::FullAuto
+    })
 }
 
 /// The count of active agents in `needs_approval` (`docs/design-m3.md`,
@@ -198,6 +224,12 @@ pub struct MemberView {
     /// (`docs/design-m5.md`, section 6.3).
     #[serde(default)]
     pub prompt_bytes: u32,
+    /// Issue #500 (`docs/design-m3.md`, section 19.4): the preset of the
+    /// process of the agent now (`MemberStatus::process_preset`). The UI
+    /// shows Full auto while the process still has it, also after the
+    /// effective preset changed. `None`: no process that can run a turn.
+    #[serde(default)]
+    pub process_preset: Option<PermissionPreset>,
 }
 
 impl MemberView {
@@ -231,6 +263,7 @@ impl MemberView {
             queued: member.status.queued,
             adopted: member.adopt_session.is_some(),
             prompt_bytes: u32::try_from(member.prompt.len()).unwrap_or(u32::MAX),
+            process_preset: member.status.process_preset,
         }
     }
 }
@@ -351,6 +384,11 @@ pub struct NewRoom {
     /// only in a template of an earlier version.
     #[serde(default)]
     pub moderator: Option<NewModerator>,
+    /// Issue #500 (`docs/design-m3.md`, section 19): the room switch "Full
+    /// auto for every agent". A template holds it. Absent in the JSON of an
+    /// earlier version: off.
+    #[serde(default)]
+    pub full_auto: bool,
 }
 
 impl NewRoom {
@@ -720,7 +758,33 @@ pub struct ActivityEvent {
     pub ok: Option<bool>,
     /// The stop reason of `TurnCompleted`.
     pub stop: Option<StopReason>,
+    /// #493: `text` is the text of the open part from its start, up to the
+    /// last activity before this one. It repeats that text: a reader puts it
+    /// in the place of the live text that it has. Only `send_open_part` gives
+    /// it (`docs/design-agent-view.md`, section 4.2).
+    #[serde(default)]
+    pub whole: bool,
+    /// #493: with `whole`, the count of the first characters of the part
+    /// that are not in `text` (UTF-16 code units, as a string of the UI counts
+    /// them). The core sends at most the last [`OPEN_PART_MAX_BYTES`] of a
+    /// part. Absent: `text` is the part from its start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional, type = "number"))]
+    pub skipped: Option<u32>,
+    /// #515: the activity lane of the core was full, and it dropped this
+    /// many activity events of the member here. This event takes the place
+    /// of the last one of them: it has its kind, its turn and its other
+    /// fields, but no `text` and no `whole`. A reader that shows live text
+    /// asks for the open part again (`docs/design-agent-view.md`, section
+    /// 4.2). Only the event sink sets it. Absent: no event was dropped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional, type = "number"))]
+    pub lost: Option<u32>,
 }
+
+/// #493: the most bytes of the text of an activity with `whole`. The view
+/// keeps at most this many characters of live text (`LIVE_LIMIT`).
+pub const OPEN_PART_MAX_BYTES: usize = 256 * 1024;
 
 /// Is the CLI of a provider installed?
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -846,6 +910,33 @@ pub struct DataInfo {
     pub database_path: String,
     pub log_dir: String,
     pub database_bytes: u64,
+    /// The database copies that the updater made, newest first
+    /// (`docs/design-updater.md`, section 8.3).
+    #[serde(default)]
+    pub copies: Vec<DatabaseCopy>,
+    /// The text of the error when the copies cannot be listed (for example
+    /// a link at `backups/`); then `copies` is empty. The rest of the data
+    /// info stays (`docs/design-updater.md`, section 8.3). It holds no path.
+    #[serde(default)]
+    pub copies_error: Option<String>,
+}
+
+/// One database copy (`docs/design-updater.md`, sections 8.2 and 8.3). The
+/// version of the binary that made it is its target version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseCopy {
+    pub target_version: String,
+    pub made_at: UnixMillis,
+    pub bytes: u64,
+    /// The version that last started completely in the copy (the key
+    /// `app.lastStartedVersion` in the copy, the base of section 8.3): the
+    /// version that opens the copy. `None` when the copy cannot be read, or
+    /// when it has no such value (the last complete start was by `v0.1.0`)
+    /// (issue #574).
+    #[serde(default)]
+    pub base_version: Option<String>,
 }
 
 /// The format of a room export (`docs/design-m4.md`, section 8).
@@ -864,6 +955,27 @@ pub enum ExportFormat {
 pub struct ExportReceipt {
     pub path: String,
     pub bytes: u64,
+}
+
+/// The answer to `import_template_file` (`docs/design-template-files.md`,
+/// section 11): the checked fields of a template file. `room` holds only the
+/// fields of `NewRoom` that the file gives, in the JSON form of `NewRoom`,
+/// with a relative `repoPath` made absolute. The wizard fills each absent
+/// field (section 5).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(export))]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateFile {
+    /// The name of the file, with no folder.
+    pub file_name: String,
+    /// The key `templateName` of the file.
+    pub template_name: Option<String>,
+    #[cfg_attr(test, ts(type = "Record<string, unknown>"))]
+    pub room: serde_json::Value,
+    /// The `repoPath` of the file is outside the folder of the file
+    /// (section 7.1): the note of the wizard names it, and the wizard does
+    /// not check it before an action of the user.
+    pub repo_path_outside: bool,
 }
 
 /// The payload of `room://deleted` (`docs/design-m4.md`, section 3.4).
@@ -917,6 +1029,7 @@ mod tests {
             launch_env: LaunchEnv::Native,
             cwd: Some("/repo".into()),
             status: MemberStatus {
+                process_preset: None,
                 state: MemberState::Error,
                 error: Some(MemberError {
                     kind: MemberErrorKind::LoginNeeded,
@@ -956,7 +1069,8 @@ mod tests {
                 "isModerator": false, "hold": null, "cwd": "/repo",
                 "worktreePath": null, "branch": null, "joinedSeq": 0,
                 "contextPolicy": "compact", "compactThreshold": 75, "context": null,
-                "queued": null, "adopted": false, "promptBytes": 1
+                "queued": null, "adopted": false, "promptBytes": 1,
+                "processPreset": null
             })
         );
     }
@@ -972,6 +1086,7 @@ mod tests {
     #[test]
     fn room_summary_gives_the_last_seq() {
         let room = Room {
+            full_auto: false,
             id: RoomId::from("r1"),
             name: "n".into(),
             brief: String::new(),
@@ -999,13 +1114,15 @@ mod tests {
                     "settings": serde_json::to_value(RoomSettings::default()).unwrap(),
                     "pauseReason": null, "quiet": false, "needsRouting": 3,
                     "readSeq": 0, "closeProposal": null, "hasModerator": false,
-                    "needsApproval": 0, "waiting": 0, "moderatorTurns": 0, "turnsUsed": 0 })
+                    "needsApproval": 0, "waiting": 0, "moderatorTurns": 0, "turnsUsed": 0,
+                    "fullAuto": false, "fullAutoEnding": false })
         );
     }
 
     #[test]
     fn room_summary_counts_the_active_agents_that_need_an_approval() {
         let room = Room {
+            full_auto: false,
             id: RoomId::from("r1"),
             name: "n".into(),
             brief: String::new(),
@@ -1053,6 +1170,7 @@ mod tests {
     #[test]
     fn room_summary_has_a_moderator_only_when_one_is_active() {
         let room = Room {
+            full_auto: false,
             id: RoomId::from("r1"),
             name: "n".into(),
             brief: String::new(),
@@ -1201,6 +1319,7 @@ mod tests {
 
     fn new_room(agents: Vec<NewAgent>, moderator: Option<NewModerator>) -> NewRoom {
         NewRoom {
+            full_auto: false,
             name: "n".into(),
             brief: "b".into(),
             repo_path: "/repo".into(),
@@ -1277,6 +1396,20 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(spec.moderator, None);
+        // Issue #500: a template of an earlier version has the switch off.
+        assert!(!spec.full_auto);
+    }
+
+    /// Issue #500 (`docs/design-m3.md`, section 19.8): a template holds the
+    /// switch as `fullAuto`, and the JSON goes back to the same spec.
+    #[test]
+    fn a_spec_holds_the_room_switch() {
+        let mut spec = new_room(vec![new_agent("one", false)], None);
+        spec.full_auto = true;
+        let value = serde_json::to_value(&spec).unwrap();
+        assert_eq!(value["fullAuto"], json!(true));
+        let back: NewRoom = serde_json::from_value(value).unwrap();
+        assert_eq!(back, spec);
     }
 
     #[test]
@@ -1355,6 +1488,7 @@ mod tests {
     #[test]
     fn room_summary_copies_the_m5_counts_of_the_room() {
         let room = Room {
+            full_auto: false,
             id: RoomId::from("r1"),
             name: "n".into(),
             brief: String::new(),

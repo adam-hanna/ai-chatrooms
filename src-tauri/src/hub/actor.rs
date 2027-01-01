@@ -12,7 +12,9 @@
 //!   the hub tables, so these reads are current. The four values in memory
 //!   are derived, and a restart loses no message by their loss
 //!   (`docs/design-m2.md`, section 5.1): `last_turn_depths`, `slot_waiters`,
-//!   `deadlines` and `input_revs`.
+//!   `deadlines` and `input_revs`. The updater adds the hold on new work
+//!   (`update_hold`, `parked` and `wake_after_hold`, `hold.rs`): a restart
+//!   ends the hold, and the start arms each deadline again from the store.
 //! - A command writes in as few transactions as it can. After its last
 //!   commit the command does no step that can fail. It emits the UI events,
 //!   then signals the supervisor, then answers the caller, with the values
@@ -43,7 +45,7 @@
 //!
 //! Message bodies are not logged.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
 use tokio::sync::{mpsc, oneshot};
@@ -107,8 +109,35 @@ pub fn spawn_hub_with(
     events: Arc<dyn EventSink>,
     options: HubOptions,
 ) -> (HubHandle, JoinHandle<()>) {
+    spawn_hub_with_start(writer, store, link, events, options, HubStart::default())
+}
+
+/// The updater (`docs/design-updater.md`, section 7.1): the facts of this
+/// start of the hub, for [`spawn_hub_with_start`]. The default is a normal
+/// start.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HubStart {
+    /// The first start after an update that the app installed. The update
+    /// service (U5) sets it from its own record of the update. Then each
+    /// gate item of a room with an active moderator whose time limit passed
+    /// gets a new limit that starts at this start, in place of the
+    /// escalation at once ([`Hub::arm_deadlines`]): the hold on new work
+    /// held the moderator, and the restart stopped it.
+    pub after_update: bool,
+}
+
+/// [`spawn_hub_with`] with the facts of this start ([`HubStart`]).
+pub fn spawn_hub_with_start(
+    writer: HubWriter,
+    store: Store,
+    link: Arc<dyn SupervisorLink>,
+    events: Arc<dyn EventSink>,
+    options: HubOptions,
+    start: HubStart,
+) -> (HubHandle, JoinHandle<()>) {
     let (handle, rx) = HubHandle::channel(HUB_CHANNEL_CAPACITY);
-    let hub = hub_with(writer, store, link, events, options);
+    let mut hub = hub_with(writer, store, link, events, options);
+    hub.after_update = start.after_update;
     let task = tokio::spawn(async move {
         drop(hub.run(rx).await);
     });
@@ -224,6 +253,19 @@ pub(super) struct Hub {
     /// The parts of the context that each claimed input carries
     /// (`docs/design-m2.md`, section 7.1; `docs/design-m3.md`, section 8.5).
     pub(super) input_revs: HashMap<InputId, PartialRevs>,
+    /// The updater (`docs/design-updater.md`, section 7.1): the hold on new
+    /// work is on. In memory only: a new hub task starts with no hold.
+    pub(super) update_hold: bool,
+    /// The gate items whose time limit passed during the hold, with the
+    /// timeout of their room in milliseconds (`hold.rs`). At "off" each one
+    /// gets a new deadline that starts at "off".
+    pub(super) parked: BTreeMap<(RoomId, Seq), UnixMillis>,
+    /// The wakes of an "off" could not be sent (a failed read): the next
+    /// "off" tries them again.
+    pub(super) wake_after_hold: bool,
+    /// The updater: this start is the first start after an update
+    /// ([`HubStart::after_update`]). Only `arm_deadlines` reads it.
+    pub(super) after_update: bool,
 }
 
 impl Hub {
@@ -244,6 +286,10 @@ impl Hub {
             slot_waiters: HashMap::new(),
             deadlines: BTreeSet::new(),
             input_revs: HashMap::new(),
+            update_hold: false,
+            parked: BTreeMap::new(),
+            wake_after_hold: false,
+            after_update: false,
         }
     }
 
@@ -351,6 +397,15 @@ impl Hub {
                 let result = self.update_room(&room, patch).await;
                 self.answer("update_room", reply, result);
             }
+            HubCommand::SetRoomFullAuto {
+                room,
+                on,
+                expected,
+                reply,
+            } => {
+                let result = self.set_room_full_auto(&room, on, expected).await;
+                self.answer("set_room_full_auto", reply, result);
+            }
             HubCommand::SetRoomState {
                 room,
                 action,
@@ -423,9 +478,10 @@ impl Hub {
             HubCommand::EditMember {
                 member,
                 settings,
+                expected_preset,
                 reply,
             } => {
-                let result = self.edit_member(&member, &settings).await;
+                let result = self.edit_member(&member, &settings, expected_preset).await;
                 self.answer("edit_member", reply, result);
             }
             HubCommand::ResetSeen {
@@ -492,6 +548,11 @@ impl Hub {
             } => {
                 let result = self.moderator_control(&caller, &target, action).await;
                 self.answer("moderator_control", reply, result);
+            }
+            // The updater (`docs/design-updater.md`, section 7.1): `hold.rs`.
+            HubCommand::SetUpdateHold { on, reply } => {
+                let result = self.set_update_hold(on).await;
+                self.answer("set_update_hold", reply, result);
             }
         }
         None
@@ -756,6 +817,9 @@ impl Hub {
 
     /// `CreateRoom`: a running room with the agents and one human member.
     async fn create_room(&mut self, spec: NewRoom) -> Result<(RoomSnapshot, After), HubError> {
+        // The updater (`docs/design-updater.md`, section 7.1): a new room
+        // starts its agents, so the hold refuses it.
+        self.refuse_during_hold("create_room")?;
         // The names of each room, also the closed ones: `rooms.name` is unique.
         let existing: Vec<String> = self
             .store
@@ -767,6 +831,10 @@ impl Hub {
         validate_create_room(&spec, &existing)?;
 
         let room = Room {
+            // Issue #500 (`docs/design-m3.md`, section 19.7): the switch of
+            // the wizard or of the template. The rows of the agents keep the
+            // preset of their form.
+            full_auto: spec.full_auto,
             id: RoomId::new_v7(),
             name: spec.name,
             brief: spec.brief,
@@ -1239,6 +1307,8 @@ impl Hub {
             // moderator, and no slot for it.
             is_moderator: recipient.is_moderator,
             moderator,
+            // The updater (`docs/design-updater.md`, section 7.1).
+            update_hold: self.update_hold,
         };
         match guardrails::claim_gate(member, &facts, &room.settings, now) {
             ClaimGate::Open => {
@@ -1335,6 +1405,10 @@ impl Hub {
                     self.room_event(&room.id, kind, &mut after).await?;
                 }
             }
+            // The updater (`docs/design-updater.md`, section 7.1): the hold
+            // writes no room event and keeps no queue. The member waits for
+            // the wake of "off", which goes to each active agent.
+            HoldReason::AppUpdate => {}
             HoldReason::RoomPaused | HoldReason::RateLimited => {}
         }
         Ok(after)
@@ -1601,6 +1675,9 @@ impl Hub {
         let pending = self.pending_of(&row).await?;
         let approval_changed = (row.status.state == MemberState::NeedsApproval)
             != (status.state == MemberState::NeedsApproval);
+        // Issue #500: the preset of the process can change
+        // `RoomSummary::full_auto_ending`.
+        let process_changed = row.status.process_preset != status.process_preset;
         self.writer
             .set_member_status(member, &status)
             .await
@@ -1620,7 +1697,7 @@ impl Hub {
             .events
             .iter()
             .any(|event| matches!(event, UiEvent::RoomChanged(_)));
-        if approval_changed && !room_changed {
+        if (approval_changed || process_changed) && !room_changed {
             // A failure is logged: the count is a view, and the next change
             // sends it again.
             match self.room_summary_now(&row.room_id).await {
@@ -1810,6 +1887,7 @@ mod tests {
 
         fn spec(&self, name: &str, agents: &[&str]) -> NewRoom {
             NewRoom {
+                full_auto: false,
                 name: name.to_owned(),
                 brief: format!("the brief of {name}"),
                 repo_path: self.repo(),
@@ -2937,6 +3015,7 @@ mod tests {
         h.sink.take();
 
         let status = MemberStatus {
+            process_preset: None,
             state: MemberState::Error,
             error: Some(MemberError {
                 kind: MemberErrorKind::LoginNeeded,
@@ -3008,6 +3087,73 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(room_counts(&h.sink.take()), [0]);
+    }
+
+    /// Issue #500 (`docs/design-m3.md`, section 19.4; verify round of PR
+    /// #516, P2-A): a status that changes only the preset of the process
+    /// emits the room, with its new `full_auto_ending`. The room list
+    /// follows that payload. A status with the same process preset emits
+    /// no room.
+    #[tokio::test]
+    async fn a_change_of_the_process_preset_alone_emits_the_room() {
+        let h = Harness::new().await;
+        let room = h.room(&["impl"]).await;
+        let impl_id = h.id(&room, "impl").await;
+        // The own preset of the agent: Ask (the harness gives Full auto).
+        let row = h.store.member(&impl_id).await.unwrap().unwrap();
+        let mut settings = row.agent_settings();
+        settings.permission_preset = crate::model::PermissionPreset::Ask;
+        h.hub
+            .edit_member(impl_id.clone(), settings, row.launch_preset())
+            .await
+            .unwrap();
+        let idle_on = |preset| MemberStatus {
+            process_preset: Some(preset),
+            ..MemberStatus::new(MemberState::Idle)
+        };
+        h.hub
+            .set_member_status(impl_id.clone(), MemberStatus::new(MemberState::Idle))
+            .await
+            .unwrap();
+        h.sink.take();
+        let endings = |events: &[UiEvent]| -> Vec<bool> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    UiEvent::RoomChanged(summary) => Some(summary.full_auto_ending),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // The process still runs on Full auto: the room says so.
+        h.hub
+            .set_member_status(
+                impl_id.clone(),
+                idle_on(crate::model::PermissionPreset::FullAuto),
+            )
+            .await
+            .unwrap();
+        assert_eq!(endings(&h.sink.take()), [true]);
+        // The same status again: no room.
+        h.hub
+            .set_member_status(
+                impl_id.clone(),
+                idle_on(crate::model::PermissionPreset::FullAuto),
+            )
+            .await
+            .unwrap();
+        assert_eq!(endings(&h.sink.take()), Vec::<bool>::new());
+        // The apply: only the process preset changes, and the room ends
+        // the badge.
+        h.hub
+            .set_member_status(
+                impl_id.clone(),
+                idle_on(crate::model::PermissionPreset::Ask),
+            )
+            .await
+            .unwrap();
+        assert_eq!(endings(&h.sink.take()), [false]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

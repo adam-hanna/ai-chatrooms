@@ -10,12 +10,14 @@ import {
   continueMessage,
   createRoom,
   decideMessage,
+  deleteDatabaseCopies,
   deleteRoom,
   deleteTemplate,
   deleteWorktree,
   describeSession,
   editMember,
   exportRoom,
+  exportTemplateFile,
   getAgentDefaults,
   getDataInfo,
   getMemberSettings,
@@ -25,6 +27,8 @@ import {
   getRoom,
   getRoomDefaults,
   getTemplate,
+  getUpdateStatus,
+  importTemplateFile,
   inspectRepo,
   listApprovalRules,
   listApprovals,
@@ -51,6 +55,7 @@ import {
   setNotificationSettings,
   setRepoTrust,
   setRoomDefaults,
+  setRoomFullAuto,
   setRoomState,
   startFresh,
   stopTurn,
@@ -76,6 +81,7 @@ export const coreApi: CoreApi = {
   markRoomRead,
   setRoomState,
   updateRoom,
+  setRoomFullAuto,
   addMember,
   removeMember,
   // M5 (docs/design-m5.md, section 15.7).
@@ -87,6 +93,8 @@ export const coreApi: CoreApi = {
   getTemplate,
   saveTemplate,
   deleteTemplate,
+  importTemplateFile,
+  exportTemplateFile,
   roomTemplate,
   inspectRepo,
   worktreeStatus,
@@ -124,6 +132,9 @@ export const coreApi: CoreApi = {
   // Issue #370 (docs/design-m4.md, section 20.5).
   getRepoTrust,
   setRepoTrust,
+  // The updater (docs/design-updater.md, sections 4.2 and 8.3).
+  getUpdateStatus,
+  deleteDatabaseCopies,
 };
 
 /**

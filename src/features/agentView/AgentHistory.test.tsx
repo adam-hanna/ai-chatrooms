@@ -377,6 +377,43 @@ describe("the live follow", () => {
     expect(unitKeys()).toEqual(["t1/head", "t1/0", "t1/1", "t1/2", "t1/3"]);
   });
 
+  test("#515: a lost live text says so in words until the part comes whole", async () => {
+    const { core } = await open([running([call(0)])]);
+    await writes(core, "one ");
+    // The full lane of the core dropped "two ": a mark with no text comes.
+    await settle(() =>
+      core.emit({
+        name: "member://activity",
+        payload: activity(MEMBER_ID, "text", { turnId: "t1", text: null, lost: 1 }),
+      }),
+    );
+    await writes(core, "three");
+    const live = () => box().querySelector(".agent-message-live");
+    expect(live()?.textContent).toContain(TEXTS.liveGap);
+    await settle(() => core.answer("readTranscript", [running([call(0)])]));
+    await settle(() => core.answer("readTurn", running([call(0)])));
+    expect(core.openPartAsks).toEqual([MEMBER_ID, MEMBER_ID]);
+    await settle(() =>
+      core.emit({
+        name: "member://activity",
+        payload: activity(MEMBER_ID, "text", { turnId: "t1", text: "one two three", whole: true }),
+      }),
+    );
+    expect(live()?.textContent).toBe("impl is writingone two three");
+  });
+
+  test("#515: a lost start of a thinking summary shows the words with no text yet", async () => {
+    const { core } = await open([running([call(0)])]);
+    await settle(() =>
+      core.emit({
+        name: "member://activity",
+        payload: activity(MEMBER_ID, "thinking", { turnId: "t1", text: null, lost: 1 }),
+      }),
+    );
+    const live = box().querySelector(".agent-thinking-live");
+    expect(live?.textContent).toContain(TEXTS.liveGap);
+  });
+
   test("a text activity with 50 turns loaded parses no row again", async () => {
     const turns = Array.from({ length: PAGE_LIMIT - 1 }, (_, index) =>
       turn(`t-${index}`, {
@@ -425,10 +462,30 @@ describe("the texts of the history", () => {
     await settle(() => core.answer("getAgent", header()));
     await settle(() => core.fail("readTranscript", new CoreError("database", "no database")));
     expect(screen.getByRole("alert").textContent).toContain("no database");
+    // "Read again" reads the header, then the first page (review of PR #594).
     fireEvent.click(screen.getByRole("button", { name: "Read again" }));
+    await settle(() => core.answer("getAgent", header()));
     await settle(() => core.answer("readTranscript", [turn("t1")]));
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.getByRole("article", { name: /Delivery/ })).toBeTruthy();
+  });
+
+  test("after a failed first page, no read starts by itself until the user asks again", async () => {
+    const core = new FakeAgentCore();
+    render(<AgentHistory member={IMPL} active={true} api={core.api} />);
+    await settle(() => core.listen());
+    await settle(() => core.answer("getAgent", header()));
+    const reads = () => core.log.filter((name) => name === "readTranscript").length;
+    expect(reads()).toBe(1);
+    await settle(() => core.fail("readTranscript", new CoreError("database", "no database")));
+    await settle();
+    await settle();
+    // Exactly one read: before, each failed read started the next one, with no end.
+    expect(reads()).toBe(1);
+    expect(core.waiting).toEqual([]);
+    fireEvent.click(screen.getByRole("button", { name: "Read again" }));
+    await settle(() => core.answer("getAgent", header()));
+    expect(reads()).toBe(2);
   });
 
   test("a compaction and a control of the moderator show as marks between the turns", async () => {

@@ -11,8 +11,10 @@
 import { type JSX, useEffect, useId, useRef, useState } from "react";
 import type { ProviderSettings } from "../../bindings/ProviderSettings";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
+import { COMMANDS } from "../../core/commands";
 import { errorText, shortenHomePaths } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
+import { platform } from "../../core/platform";
 import type { ProviderChangeKind, ProviderChangeState } from "../../state/reducer";
 import {
   credentialText,
@@ -24,6 +26,7 @@ import {
   versionText,
 } from "./providerStatusText";
 import "./settings.css";
+import { ActionsOffNote, describedBy as joinIds, useActionsOff } from "../actionsOff/actionsOff";
 
 export type ProvidersGroupProps = {
   statuses: ProviderStatus[];
@@ -58,7 +61,7 @@ export type ProvidersGroupProps = {
   onDismissResult(provider: string): void;
 };
 
-/** The label of the toggle (design-m4 9). README.md uses the first words. */
+/** The label of the toggle (design-m4 9). The documentation site (site/reference/settings.md) uses it. */
 export const API_KEY_LABEL = "Use my API key when there is no subscription login";
 
 /** The warning of the toggle (issue 5.1, design-m4 9). */
@@ -209,7 +212,9 @@ function ProviderSection(props: {
   const [confirming, setConfirming] = useState(false);
   const cancelButton = useRef<HTMLButtonElement>(null);
   const toggle = useRef<HTMLInputElement>(null);
-  const keyBlocked = props.blocked || props.settingsReadFailed;
+  // Design 12 (issue #632): the switch and its confirm are off with no connection.
+  const actionsOff = useActionsOff();
+  const keyBlocked = props.blocked || props.settingsReadFailed || actionsOff.off;
 
   // The question gets the focus on Cancel: Enter or Space never turns the
   // key on by accident (review of PR #354, P1-1).
@@ -330,33 +335,38 @@ function ProviderSection(props: {
           {shortenHomePaths(status.catalogNote)}
         </p>
       )}
-      <div className="settings-actions">
-        <button
-          type="button"
-          aria-disabled={props.blocked}
-          aria-describedby={`${id}-cli-hint`}
-          onClick={() => {
-            if (!props.blocked) props.onChooseCli();
-          }}
-        >
-          {busy === "choose" ? "Choosing…" : "Choose CLI…"}
-        </button>
-        {canClear && (
-          <button
-            type="button"
-            aria-disabled={props.blocked}
-            onClick={() => {
-              if (!props.blocked) props.onClearCli();
-            }}
-          >
-            {busy === "clear" ? "Removing…" : "Use automatic"}
-          </button>
-        )}
-      </div>
-      <p className="hint" id={`${id}-cli-hint`}>
-        Choose CLI… opens a file panel. The app checks that the file is a program, then uses it for
-        this provider. Use automatic removes your choice.
-      </p>
+      {/* The phone (phone issue 3.3): the file panel is at the computer. */}
+      {platform.canRun(COMMANDS.chooseCliPath) && (
+        <>
+          <div className="settings-actions">
+            <button
+              type="button"
+              aria-disabled={props.blocked}
+              aria-describedby={`${id}-cli-hint`}
+              onClick={() => {
+                if (!props.blocked) props.onChooseCli();
+              }}
+            >
+              {busy === "choose" ? "Choosing…" : "Choose CLI…"}
+            </button>
+            {canClear && (
+              <button
+                type="button"
+                aria-disabled={props.blocked}
+                onClick={() => {
+                  if (!props.blocked) props.onClearCli();
+                }}
+              >
+                {busy === "clear" ? "Removing…" : "Use automatic"}
+              </button>
+            )}
+          </div>
+          <p className="hint" id={`${id}-cli-hint`}>
+            Choose CLI… opens a file panel. The app checks that the file is a program, then uses it
+            for this provider. Use automatic removes your choice.
+          </p>
+        </>
+      )}
 
       <div className="settings-field">
         <label className="settings-check">
@@ -365,7 +375,11 @@ function ProviderSection(props: {
             type="checkbox"
             checked={props.apiKeyOn}
             aria-disabled={keyBlocked}
-            aria-describedby={`${id}-key-warning${waitText !== null ? ` ${id}-key-wait` : ""}`}
+            aria-describedby={joinIds(
+              `${id}-key-warning`,
+              waitText !== null && `${id}-key-wait`,
+              actionsOff.noteId,
+            )}
             onChange={(event) => {
               if (keyBlocked) return;
               if (event.target.checked) {
@@ -381,6 +395,7 @@ function ProviderSection(props: {
         <p className="hint" id={`${id}-key-warning`}>
           {API_KEY_WARNING}
         </p>
+        <ActionsOffNote state={actionsOff} />
         {waitText !== null && (
           <p className="hint" id={`${id}-key-wait`}>
             {waitText}
@@ -404,7 +419,13 @@ function ProviderSection(props: {
               <button type="button" ref={cancelButton} onClick={cancel}>
                 Cancel
               </button>
-              <button type="button" className="primary" aria-disabled={keyBlocked} onClick={turnOn}>
+              <button
+                type="button"
+                className="primary"
+                aria-disabled={keyBlocked}
+                aria-describedby={actionsOff.noteId}
+                onClick={turnOn}
+              >
                 Use my API key
               </button>
             </div>

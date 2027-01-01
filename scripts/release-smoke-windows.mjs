@@ -75,6 +75,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { checkNoticesFile, NOTICES_FILE } from "./third-party-notices.mjs";
 
 const INSTALL_LIMIT_MS = 180_000;
 const READY_LIMIT_MS = 90_000;
@@ -384,6 +385,12 @@ async function main() {
     }
     const exe = join(installDir, appNames[0]);
     console.log(`release-smoke-windows: installed ${exe}`);
+    // The notices of the third-party code (#605): a resource next to the app.
+    const noticesError = checkNoticesFile(join(installDir, NOTICES_FILE));
+    if (noticesError !== undefined) {
+      fail(noticesError);
+    }
+    console.log(`release-smoke-windows: the installed app has ${NOTICES_FILE}`);
     const exeVersion = productVersion(exe);
     if (exeVersion === "") {
       // The version of the app is then checked from its start line (below).

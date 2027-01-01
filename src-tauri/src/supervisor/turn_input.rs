@@ -2946,6 +2946,7 @@ mod tests {
             roster_at: 0,
         };
         let room = Room {
+            full_auto: false,
             id: RoomId::from("r"),
             name: "billing".to_owned(),
             brief: "the brief".to_owned(),

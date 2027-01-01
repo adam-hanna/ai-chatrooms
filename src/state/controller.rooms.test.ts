@@ -592,6 +592,7 @@ async function run(seed: number, mode: Mode): Promise<string[]> {
         name = "createRoom";
         void h.controller
           .createRoom({
+            fullAuto: false,
             name: "R",
             brief: "",
             repoPath: "/x",
@@ -779,6 +780,7 @@ async function runSwitches(
     },
     setRoomState: unused,
     updateRoom: unused,
+    setRoomFullAuto: unused,
     addMember: unused,
     removeMember: unused,
     setModerator: unused,
@@ -789,6 +791,8 @@ async function runSwitches(
     getTemplate: unused,
     saveTemplate: unused,
     deleteTemplate: unused,
+    importTemplateFile: unused,
+    exportTemplateFile: unused,
     roomTemplate: unused,
     inspectRepo: unused,
     worktreeStatus: unused,
@@ -824,6 +828,9 @@ async function runSwitches(
     deleteRoom: unused,
     getRepoTrust: unused,
     setRepoTrust: unused,
+    // The updater: a failed read changes nothing.
+    getUpdateStatus: unused,
+    deleteDatabaseCopies: unused,
   };
 
   /** The core sends an event, or loses it (with a resync later) when `lossy`. */
@@ -895,7 +902,7 @@ async function runSwitches(
 
   const controller = createCoreController(api, {
     markReadIntervalMs: 0,
-    isVisible: () => true,
+    canSee: () => true,
     ...(paged ? { readLimit: PAGED.messages, eventLimit: PAGED.events, keepOlderPages: 1 } : {}),
   });
   controller.start();

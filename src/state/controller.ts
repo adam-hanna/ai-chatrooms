@@ -61,6 +61,25 @@
 //   defaults, the notification settings and the data info are read when the
 //   settings page opens, and at a resync while it shows. Each save reads the
 //   value again. `room://deleted` goes through the gate of the rooms.
+//
+// Two screens (docs/design-phone.md, section 11; phone issue 1.3):
+//
+// - `data://changed` names a part that changed with no event of its own.
+//   The controller reads the parts of the state again: the defaults for new
+//   agents, the room defaults and the templates at each change; the
+//   notification settings and the provider settings only while the
+//   settings page shows. For the parts that a component reads itself (the
+//   trust of a repository, the "Always allow" rules, the worktrees) it adds
+//   1 to the signal of the part (`dataSignals.ts`). A resync adds 1 to each
+//   part.
+// - `mark_room_read` goes only while a person can see the window: it has the
+//   focus and had an input of the user in the last 2 minutes (11.2).
+// - A room that another screen deletes while it shows gives the state
+//   `roomDeleted`, and the UI says "This room was deleted.". A delete of this
+//   screen gives no such state.
+// - `edit_member` and `set_agent_defaults` carry the preset that the form
+//   loaded. The core refuses a stale form with `conflict` (11.2); then the
+//   controller reads the defaults again.
 
 import type { AgentDefaults } from "../bindings/AgentDefaults";
 import type { AgentSettings } from "../bindings/AgentSettings";
@@ -69,6 +88,7 @@ import type { ApprovalAnswer } from "../bindings/ApprovalAnswer";
 import type { ApprovalRuleView } from "../bindings/ApprovalRuleView";
 import type { ApprovalView } from "../bindings/ApprovalView";
 import type { DataInfo } from "../bindings/DataInfo";
+import type { DataPart } from "../bindings/DataPart";
 import type { DecisionDraft } from "../bindings/DecisionDraft";
 import type { ExportFormat } from "../bindings/ExportFormat";
 import type { ExportReceipt } from "../bindings/ExportReceipt";
@@ -80,6 +100,7 @@ import type { NewMember } from "../bindings/NewMember";
 import type { NewModerator } from "../bindings/NewModerator";
 import type { NewRoom } from "../bindings/NewRoom";
 import type { NotificationSettings } from "../bindings/NotificationSettings";
+import type { PermissionPreset } from "../bindings/PermissionPreset";
 import type { PostReceipt } from "../bindings/PostReceipt";
 import type { ProviderSettings } from "../bindings/ProviderSettings";
 import type { ProviderStatus } from "../bindings/ProviderStatus";
@@ -93,11 +114,16 @@ import type { RoomSnapshot } from "../bindings/RoomSnapshot";
 import type { RoomSummary } from "../bindings/RoomSummary";
 import type { RoomTemplate } from "../bindings/RoomTemplate";
 import type { SessionOption } from "../bindings/SessionOption";
+import type { TemplateFile } from "../bindings/TemplateFile";
 import type { TemplateSummary } from "../bindings/TemplateSummary";
+import type { UpdateStatus } from "../bindings/UpdateStatus";
 import type { WorktreeStatus } from "../bindings/WorktreeStatus";
+import { COMMANDS } from "../core/commands";
 import { CoreError, toCoreError } from "../core/errors";
 import type { CoreEvent } from "../core/events";
+import { platform } from "../core/platform";
 import type { WizardApi } from "../features/wizard/api";
+import { DATA_PARTS, signalData } from "./dataSignals";
 import { EventGate } from "./gate";
 import {
   type Action,
@@ -139,6 +165,8 @@ export type CoreApi = {
   markRoomRead(roomId: string, seq: number): Promise<void>;
   setRoomState(roomId: string, action: RoomAction): Promise<RoomSummary>;
   updateRoom(roomId: string, patch: RoomPatch): Promise<RoomSummary>;
+  /** #500: the room switch "Full auto for every agent". */
+  setRoomFullAuto(roomId: string, on: boolean, expected: boolean): Promise<RoomSummary>;
   addMember(roomId: string, member: NewMember): Promise<MemberView>;
   removeMember(memberId: string): Promise<void>;
   /** M5 (docs/design-m5.md, sections 9.1 and 13.4). */
@@ -150,6 +178,10 @@ export type CoreApi = {
   getTemplate(id: string): Promise<RoomTemplate>;
   saveTemplate(name: string, spec: NewRoom, replace: boolean): Promise<TemplateSummary>;
   deleteTemplate(id: string): Promise<void>;
+  /** #665: the core opens the open panel. `null`: the user cancelled. */
+  importTemplateFile(): Promise<TemplateFile | null>;
+  /** #665: the core opens the save panel. `null`: the user cancelled. */
+  exportTemplateFile(id: string): Promise<ExportReceipt | null>;
   roomTemplate(roomId: string): Promise<NewRoom>;
   inspectRepo(path: string): Promise<RepoInfo>;
   worktreeStatus(memberId: string): Promise<WorktreeStatus>;
@@ -164,12 +196,21 @@ export type CoreApi = {
   restartMember(memberId: string): Promise<void>;
   stopTurn(memberId: string): Promise<void>;
   startFresh(memberId: string): Promise<void>;
-  editMember(memberId: string, settings: AgentSettings): Promise<MemberView>;
+  /** Phone issue 1.3: `expectedPreset` is the preset that the form loaded. */
+  editMember(
+    memberId: string,
+    settings: AgentSettings,
+    expectedPreset: PermissionPreset,
+  ): Promise<MemberView>;
   getMemberSettings(memberId: string): Promise<AgentSettings>;
   listSessions(roomId: string, provider: string): Promise<SessionOption[]>;
   describeSession(provider: string, sessionId: string): Promise<SessionOption>;
   getAgentDefaults(): Promise<AgentDefaults>;
-  setAgentDefaults(defaults: AgentDefaults): Promise<AgentDefaults>;
+  /** Phone issue 1.3: `expectedPreset` is the preset that the form loaded. */
+  setAgentDefaults(
+    defaults: AgentDefaults,
+    expectedPreset: PermissionPreset,
+  ): Promise<AgentDefaults>;
   // M4 (docs/design-m4.md, section 14.1).
   chooseCliPath(provider: string): Promise<string | null>;
   clearCliPath(provider: string): Promise<void>;
@@ -188,12 +229,26 @@ export type CoreApi = {
   // Issue #370 (docs/design-m4.md, section 20.5).
   getRepoTrust(path: string): Promise<RepoTrustInfo>;
   setRepoTrust(path: string, trusted: boolean): Promise<RepoTrustInfo>;
+  /** The updater (docs/design-updater.md, section 4.2). */
+  getUpdateStatus(): Promise<UpdateStatus>;
+  /** Section 8.3: deletes the database copies. */
+  deleteDatabaseCopies(): Promise<void>;
+};
+
+/** The options of `CoreActions.createRoom`. */
+export type CreateRoomOptions = {
+  /** Asked at the answer: `true` shows the new room, `false` keeps the view. */
+  show?: () => boolean;
 };
 
 /** The actions of the user. Each one rejects with a `CoreError`. */
 export type CoreActions = {
-  /** Makes the room and shows it. */
-  createRoom(spec: NewRoom): Promise<RoomSnapshot>;
+  /**
+   * Makes the room and shows it. With `options.show`, the room shows only
+   * when `show()` gives `true` at the answer (the phone: the wizard that sent
+   * the create is still open). Else the room only goes in the list.
+   */
+  createRoom(spec: NewRoom, options?: CreateRoomOptions): Promise<RoomSnapshot>;
   /** Posts a message as the human to the room that the UI shows. */
   postMessage(draft: MessageDraft): Promise<PostReceipt>;
   retryMember(memberId: string): Promise<void>;
@@ -230,6 +285,12 @@ export type CoreActions = {
   // change its target. The core sends the changes as events.
   setRoomState(roomId: string, action: RoomAction): Promise<void>;
   updateRoom(roomId: string, patch: RoomPatch): Promise<void>;
+  /**
+   * #500: turns the room switch "Full auto for every agent" on or off.
+   * `expected` is the value that the form loaded. Rejects with a `CoreError`
+   * of the kind `conflict` when the core has another value.
+   */
+  setRoomFullAuto(roomId: string, on: boolean, expected: boolean): Promise<void>;
   decideMessage(roomId: string, seq: number, decision: DecisionDraft): Promise<void>;
   continueMessage(roomId: string, seq: number): Promise<void>;
   answerClose(roomId: string, accept: boolean): Promise<void>;
@@ -260,7 +321,17 @@ export type CoreActions = {
   restartMember(memberId: string): Promise<void>;
   stopTurn(memberId: string): Promise<void>;
   startFresh(memberId: string): Promise<void>;
-  editMember(memberId: string, settings: AgentSettings): Promise<void>;
+  /**
+   * Replaces the settings of an agent. `expectedPreset` is the preset that
+   * the form loaded (`getMemberSettings`). Rejects with a `CoreError` of the
+   * kind `conflict` when the core has another preset (docs/design-phone.md,
+   * section 11.2).
+   */
+  editMember(
+    memberId: string,
+    settings: AgentSettings,
+    expectedPreset: PermissionPreset,
+  ): Promise<void>;
   /** The current settings of an agent, with its prompt (the Edit dialog). */
   getMemberSettings(memberId: string): Promise<AgentSettings>;
   listSessions(roomId: string, provider: string): Promise<SessionOption[]>;
@@ -269,8 +340,13 @@ export type CoreActions = {
   openSettings(): void;
   /** Shows the active room again. */
   closeSettings(): void;
-  /** Writes the defaults for new agents. The state then holds the saved value. */
-  saveAgentDefaults(defaults: AgentDefaults): Promise<void>;
+  /**
+   * Writes the defaults for new agents. The state then holds the saved value.
+   * `expectedPreset` is the preset of the defaults that the form loaded. A
+   * `conflict` (another screen changed the preset) reads the defaults again
+   * before it rejects.
+   */
+  saveAgentDefaults(defaults: AgentDefaults, expectedPreset: PermissionPreset): Promise<void>;
   // M4 (docs/design-m4.md, sections 9 and 14). After each save the
   // controller reads the value of the core again: the UI holds no source of
   // truth.
@@ -302,10 +378,18 @@ export type CoreActions = {
   sendTestNotification(): Promise<void>;
   /** Shows the database or the log folder in the file manager of the OS. */
   revealDataDir(which: "database" | "logs"): Promise<void>;
+  /**
+   * Deletes the database copies of the updater (docs/design-updater.md,
+   * section 8.3). Then it reads `dataInfo` again, also after an error: the
+   * core can delete some copies and then fail.
+   */
+  deleteDatabaseCopies(): Promise<void>;
   /** Exports a room. `null`: the user cancelled the save panel. Show the warning first. */
   exportRoom(roomId: string, format: ExportFormat): Promise<ExportReceipt | null>;
   /** Deletes a closed room. `room://deleted` removes it from the state. */
   deleteRoom(roomId: string): Promise<void>;
+  /** Removes `roomDeleted` from the state: the user read "This room was deleted.". */
+  dismissRoomDeleted(): void;
   /**
    * Issue #370: the trust of the settings of the repository of a folder. The
    * record is in the core; the part that shows it reads it again.
@@ -363,16 +447,23 @@ export type ControllerOptions = {
   eventLimit?: number;
   /** The shortest time between two `mark_room_read` calls. Default 1000 ms (docs/design-m2.md, 11.3). */
   markReadIntervalMs?: number;
-  /** `true` when the window is visible. Default: `document.visibilityState`, or `true` with no DOM. */
-  isVisible?: () => boolean;
+  /**
+   * `true` when a person can see the window (docs/design-phone.md, section
+   * 11.2). Default: the window is visible, has the focus, and had an input of
+   * the user in the last `PRESENCE_MS`; `true` with no DOM. With the default,
+   * the controller listens to the inputs of the window while it runs.
+   */
+  canSee?: () => boolean;
 };
 
 /** The default of `markReadIntervalMs`. */
 export const MARK_READ_INTERVAL_MS = 1000;
 
-function documentVisible(): boolean {
-  return typeof document === "undefined" || document.visibilityState === "visible";
-}
+/** A person can see the window up to 2 minutes after an input (docs/design-phone.md, section 11.2). */
+export const PRESENCE_MS = 2 * 60 * 1000;
+
+/** The inputs of the user that tell that a person is at the window. */
+const INPUT_EVENTS = ["keydown", "pointerdown", "pointermove", "wheel", "touchstart"] as const;
 
 /** The default of `keepOlderPages`. */
 export const KEEP_OLDER_PAGES = 2;
@@ -384,6 +475,13 @@ function domainOf(event: CoreEvent): Domain | null {
   switch (event.name) {
     case "core://ready":
     case "core://resync":
+    // The full state of the updater: the newest event wins.
+    case "update://changed":
+    // Phone issue 0.2: no state of the UI holds these parts yet. Issue 1.3
+    // reads a part again on data://changed; the settings page of remote
+    // access listens to remote://changed itself.
+    case "data://changed":
+    case "remote://changed":
       return null;
     case "approval://changed":
       return "approvals";
@@ -411,7 +509,15 @@ export function createCoreController(
   const keepOlderLimit = (options.keepOlderPages ?? KEEP_OLDER_PAGES) * readLimit;
   const eventLimit = Math.min(options.eventLimit ?? ROOM_EVENTS_LIMIT, ROOM_EVENTS_LIMIT);
   const markReadInterval = options.markReadIntervalMs ?? MARK_READ_INTERVAL_MS;
-  const isVisible = options.isVisible ?? documentVisible;
+  /** The time of the last input of the user (the default of `canSee`). */
+  let lastInput = Number.NEGATIVE_INFINITY;
+  const canSee =
+    options.canSee ??
+    (() =>
+      typeof document === "undefined" ||
+      (document.visibilityState === "visible" &&
+        document.hasFocus() &&
+        Date.now() - lastInput <= PRESENCE_MS));
   let state = initialState;
   const listeners = new Set<() => void>();
   // One gate for each part of the state, so that a slow read of one part
@@ -431,6 +537,8 @@ export function createCoreController(
   /** The token of the `start` call whose listeners exist. `null`: no reads start by themselves. */
   let live: object | null = null;
   let readingMessages: string | null = null;
+  /** The count of `update://changed` events. A read of the status drops its result when it changed. */
+  let updateEvents = 0;
   let readingOlder: Promise<void> | null = null;
   /** Goes up at each snapshot of the room. A messages read of an older epoch is dropped. */
   let roomEpoch = 0;
@@ -490,6 +598,8 @@ export function createCoreController(
   const sentRead = new Map<string, number>();
   /** The room whose chat does not show (`setChatShown`). `null`: the chat of the active room shows. */
   let chatHidden: string | null = null;
+  /** The rooms that this screen deletes: their `room://deleted` gives no `roomDeleted`. */
+  const deleting = new Set<string>();
   /** The templates read: a later read wins. */
   let templatesTicket = 0;
   let templatesApplied = 0;
@@ -506,6 +616,30 @@ export function createCoreController(
 
   function roomIsNewer(roomId: string, time: number): boolean {
     return (roomTimes.get(roomId) ?? -1) > time;
+  }
+
+  /**
+   * Puts a room in the list, and does not show it: a create that ended after
+   * its wizard went (`CoreActions.createRoom` with `show`). With no active
+   * room, the `room://changed` of the room would make it active and show it
+   * in place of each view, also Settings (see `reduceRoomChanged`). So with
+   * no active room, the room always goes in with the list: the list makes it
+   * the active room and keeps the view (review of PR #608, P2-C). Its own
+   * `room://changed` events, which the gate holds until this call ends, then
+   * only change its summary.
+   */
+  function listQuietly(summary: RoomSummary, time: number): void {
+    if (roomIsNewer(summary.id, time) && state.rooms[summary.id] !== undefined) {
+      return;
+    }
+    if (!roomIsNewer(summary.id, time)) {
+      roomTimes.set(summary.id, time);
+    }
+    if (state.activeRoomId === null) {
+      dispatch({ type: "rooms", rooms: [...Object.values(state.rooms), summary] });
+    } else {
+      dispatch({ type: "event", event: { name: "room://changed", payload: summary } });
+    }
   }
 
   function dispatch(action: Action): void {
@@ -628,7 +762,8 @@ export function createCoreController(
 
   /**
    * Calls `mark_room_read` with the last cached `seq` of the active room,
-   * while the chat of the room shows and the window is visible, at most once
+   * while the chat of the room shows and a person can see the window
+   * (`canSee`), at most once
    * each `markReadInterval` (docs/design-m2.md, 11.3). A call that comes too soon
    * waits for a timer. A failed call is tried again at the next change of the
    * state after the interval.
@@ -644,7 +779,7 @@ export function createCoreController(
       seq === undefined ||
       state.view !== "room" ||
       chatHidden === roomId ||
-      !isVisible()
+      !canSee()
     ) {
       return;
     }
@@ -715,6 +850,13 @@ export function createCoreController(
       void resync();
       return;
     }
+    if (event.name === "data://changed") {
+      onDataChanged(event.payload.part);
+      return;
+    }
+    if (event.name === "update://changed") {
+      updateEvents += 1;
+    }
     const domain = domainOf(event);
     if (domain === null) {
       dispatch({ type: "event", event });
@@ -726,18 +868,90 @@ export function createCoreController(
     }
   }
 
+  /**
+   * Reads the state of the updater (docs/design-updater.md, section 4.2).
+   * An `update://changed` that arrives during the read is newer, so the
+   * result is then dropped. A failed read changes nothing: the next event
+   * gives the state.
+   */
+  async function readUpdateStatus(): Promise<void> {
+    // Each update command is desktop only (section 4.2): the phone never
+    // sends it, at the start, at a resync or at a reload.
+    if (!platform.canRun(COMMANDS.getUpdateStatus)) {
+      return;
+    }
+    const seen = updateEvents;
+    try {
+      const status = await api.getUpdateStatus();
+      if (updateEvents === seen) {
+        dispatch({ type: "update", status });
+      }
+    } catch {
+      // The status is not a part with a read error: the settings group shows
+      // the state that the next event gives.
+    }
+  }
+
+  /**
+   * `data://changed` (docs/design-phone.md, section 11.1): reads the part
+   * again when the state holds it and a page needs it now, and gives the
+   * signal of the part to the components that read it themselves.
+   */
+  function onDataChanged(part: DataPart): void {
+    signalData([part]);
+    if (live === null) {
+      return;
+    }
+    switch (part) {
+      case "agent_defaults":
+        void readAgentDefaults();
+        return;
+      case "room_defaults":
+        // The wizard fills a new room with them, also with no settings page.
+        void readSettingsPart("roomDefaults");
+        return;
+      case "notifications":
+        if (state.view === "settings") void readSettingsPart("notificationSettings");
+        return;
+      case "providers":
+        if (state.view === "settings") void readSettingsPart("providerSettings");
+        return;
+      case "templates":
+        // The wizard and Save as template of the members panel use them.
+        void readTemplates();
+        return;
+      case "repo_trust":
+      case "approval_rules":
+      case "worktrees":
+        // The component that shows the part reads it (`useDataRevision`).
+        return;
+    }
+  }
+
   /** Applies an event with its number on its gate. */
   function applyEvent(index: number, event: CoreEvent): void {
     if (event.name === "room://changed") {
       roomTimes.set(event.payload.id, index);
     }
-    if (event.name === "room://deleted" && event.payload.roomId === state.activeRoomId) {
-      // The cache of the room goes, as at a change of the room (`selectRoom`):
-      // a read of its messages in flight is then old.
-      roomEpoch += 1;
-      loaded = null;
+    let deletedHere: { roomId: string; name: string } | null = null;
+    if (event.name === "room://deleted") {
+      const roomId = event.payload.roomId;
+      const mine = deleting.delete(roomId);
+      if (roomId === state.activeRoomId) {
+        // The cache of the room goes, as at a change of the room (`selectRoom`):
+        // a read of its messages in flight is then old.
+        roomEpoch += 1;
+        loaded = null;
+        // Another screen deleted the room that this screen shows (11.2).
+        if (!mine && state.view === "room") {
+          deletedHere = { roomId, name: state.rooms[roomId]?.name ?? "" };
+        }
+      }
     }
     dispatch({ type: "event", event });
+    if (deletedHere !== null) {
+      dispatch({ type: "roomDeleted", ...deletedHere });
+    }
   }
 
   /**
@@ -1144,12 +1358,23 @@ export function createCoreController(
     if (live === null) {
       return;
     }
+    // Each part can have changed with no event (docs/design-phone.md,
+    // section 11.2): each component that shows a part reads it again.
+    signalData(DATA_PARTS);
     const all: Promise<void>[] = [
       readPart("providers"),
       readPart("rooms"),
       readPart("approvals"),
       readAgentDefaults(),
+      readTemplates(),
     ];
+    // The updater (docs/design-updater.md, U7): a build with no
+    // `plugins.updater` sends no `update://changed`, so a resync reads it.
+    // Only after the start of the core, so that the status has the stored
+    // switch.
+    if (state.core.state === "ready") {
+      all.push(readUpdateStatus());
+    }
     if (state.view === "settings") {
       all.push(readSettings());
     } else {
@@ -1217,6 +1442,19 @@ export function createCoreController(
   function start(): () => void {
     const token = {};
     let stopped = false;
+    // The default of `canSee`: each input of the user sets the time, and can
+    // let a waiting `mark_room_read` go.
+    const onInput = () => {
+      lastInput = Date.now();
+      markRead();
+    };
+    const inputs = options.canSee === undefined && typeof window !== "undefined";
+    if (inputs) {
+      for (const name of INPUT_EVENTS) {
+        window.addEventListener(name, onInput, { capture: true, passive: true });
+      }
+      window.addEventListener("focus", onInput);
+    }
     const listening = api.onCoreEvent((event) => {
       if (!stopped) {
         onEvent(event);
@@ -1231,7 +1469,14 @@ export function createCoreController(
         }
         live = token;
         api.appInfo().then(
-          (info) => dispatch({ type: "core", core: { state: "ready", info } }),
+          (info) => {
+            dispatch({ type: "core", core: { state: "ready", info } });
+            // After the start of the core, so that the status has the
+            // stored switch.
+            if (!stopped) {
+              void readUpdateStatus();
+            }
+          },
           (reason: unknown) =>
             dispatch({ type: "core", core: { state: "failed", error: toCoreError(reason) } }),
         );
@@ -1255,6 +1500,12 @@ export function createCoreController(
     );
     return () => {
       stopped = true;
+      if (inputs) {
+        for (const name of INPUT_EVENTS) {
+          window.removeEventListener(name, onInput, { capture: true });
+        }
+        window.removeEventListener("focus", onInput);
+      }
       if (live === token) {
         live = null;
       }
@@ -1313,6 +1564,8 @@ export function createCoreController(
       await call(() => api.deleteTemplate(id));
       void readTemplates();
     },
+    importTemplateFile: () => call(() => api.importTemplateFile()),
+    exportTemplateFile: (id) => call(() => api.exportTemplateFile(id)),
   };
 
   return {
@@ -1333,6 +1586,7 @@ export function createCoreController(
     wizardApi,
     setRoomState: (roomId, action) => act(() => api.setRoomState(roomId, action)),
     updateRoom: (roomId, patch) => act(() => api.updateRoom(roomId, patch)),
+    setRoomFullAuto: (roomId, on, expected) => act(() => api.setRoomFullAuto(roomId, on, expected)),
     decideMessage: (roomId, seq, decision) => act(() => api.decideMessage(roomId, seq, decision)),
     continueMessage: (roomId, seq) => act(() => api.continueMessage(roomId, seq)),
     answerClose: (roomId, accept) => act(() => api.answerClose(roomId, accept)),
@@ -1371,15 +1625,25 @@ export function createCoreController(
     restartMember: (memberId) => act(() => api.restartMember(memberId)),
     stopTurn: (memberId) => act(() => api.stopTurn(memberId)),
     startFresh: (memberId) => act(() => api.startFresh(memberId)),
-    editMember: (memberId, settings) => act(() => api.editMember(memberId, settings)),
+    editMember: (memberId, settings, expectedPreset) =>
+      act(() => api.editMember(memberId, settings, expectedPreset)),
     getMemberSettings: (memberId) => call(() => api.getMemberSettings(memberId)),
     listSessions: (roomId, provider) => call(() => api.listSessions(roomId, provider)),
     describeSession: (provider, sessionId) => call(() => api.describeSession(provider, sessionId)),
     openSettings: () => dispatch({ type: "view", view: "settings" }),
     closeSettings: () => dispatch({ type: "view", view: "room" }),
-    async saveAgentDefaults(defaults) {
+    async saveAgentDefaults(defaults, expectedPreset) {
       const ticket = ++defaultsTicket;
-      const saved = await call(() => api.setAgentDefaults(defaults));
+      let saved: AgentDefaults;
+      try {
+        saved = await call(() => api.setAgentDefaults(defaults, expectedPreset));
+      } catch (reason: unknown) {
+        // Another screen changed the preset: the form gets the new values.
+        if (reason instanceof CoreError && reason.kind === "conflict" && live !== null) {
+          await readAgentDefaults();
+        }
+        throw reason;
+      }
       if (ticket > defaultsApplied) {
         defaultsApplied = ticket;
         dispatch({ type: "agentDefaults", defaults: saved });
@@ -1433,18 +1697,40 @@ export function createCoreController(
     },
     sendTestNotification: () => act(() => api.sendTestNotification()),
     revealDataDir: (which) => act(() => api.revealDataDir(which)),
+    async deleteDatabaseCopies() {
+      try {
+        await call(() => api.deleteDatabaseCopies());
+      } finally {
+        await readSettingsPart("dataInfo");
+      }
+    },
     exportRoom: (roomId, format) => call(() => api.exportRoom(roomId, format)),
-    deleteRoom: (roomId) => act(() => api.deleteRoom(roomId)),
+    async deleteRoom(roomId) {
+      deleting.add(roomId);
+      try {
+        await act(() => api.deleteRoom(roomId));
+      } catch (reason: unknown) {
+        deleting.delete(roomId);
+        throw reason;
+      }
+    },
+    dismissRoomDeleted: () => dispatch({ type: "dismissRoomDeleted" }),
     getRepoTrust: (path) => call(() => api.getRepoTrust(path)),
     setRepoTrust: (path, trusted) => call(() => api.setRepoTrust(path, trusted)),
 
-    createRoom: async (spec) => {
+    createRoom: async (spec, options) => {
       creating += 1;
       try {
         return await call(() =>
           gated(["rooms", "room"], async () => {
             const marks = roomMarks();
             const snapshot = await api.createRoom(spec);
+            if (options?.show !== undefined && !options.show()) {
+              // The page that sent the create went (phone issue 3.3): the
+              // room goes in the list, and the view and the active room stay.
+              listQuietly(snapshot.room, marks.rooms);
+              return snapshot;
+            }
             // The events of the new room that arrived during the call are held.
             // The gate gives them to the reducer after this snapshot.
             if (applySnapshot(snapshot, [], [], marks)) {
@@ -1503,6 +1789,11 @@ export function createCoreController(
       }
       if (state.readErrors.agentDefaults !== null) {
         all.push(readAgentDefaults());
+      }
+      // A failed read of the updater leaves `update` at `null`, and a build
+      // with no `plugins.updater` sends no event (docs/design-updater.md, U7).
+      if (state.update === null && state.core.state === "ready") {
+        all.push(readUpdateStatus());
       }
       for (const read of SETTINGS_READS) {
         if (state.settingsErrors[read] !== null) {

@@ -5405,6 +5405,8 @@ Some messages are posted by the test with the identity of a member, through the 
 
 The export (XP) and the end checks (C0, P1, P2, P3, J1, M1) spend no turn.
 
+From #565 (L2 of the bus identity), M1 and E1 of the group `control` also read the core log of the run and fail on each refusal line of the bus peer check ("the bus refused a request with the token of a member", the warning or the debug line) and on each `PeerRefused` line of the supervisor. The result names the member, the reason, the class and the phase of each (`live_common/refusals.rs`). On a system with no peer check the bus writes no such line, and the check passes. The check also fails when the core log has no debug line of the bus module: then it saw nothing (for example a `RUST_LOG` that leaves out `ai_chatrooms::bus_mcp`). Run `live_m5` with no `RUST_LOG`. The check spends no turn and does not change the plan or the cap.
+
 ### The groups, the plan and the cap
 
 | Set | Groups | Planned real turns | Cap (the plan and the margin of 2) |
@@ -5479,7 +5481,7 @@ Each check is "passed", "FAILED", "not answered" (the agents did not do the step
 | P2 | end | As P1 for `rev`, with the tasks task A and task B. The answer to the main question of the second run. FAILED when `rev` does no task, as in the run of 22 December 2026. The turn of `rev-sizes` is not judged (it reads each prompt by the tool, with the padding; Z5 and Z6 judge its steps); what `rev` did there is a fact |
 | P3 | end | The moderators write no sign of the prompt of `impl` or of `rev`. Their cards and the `[member prompts]` blocks have those prompts. Not answered: no text and no call of a moderator |
 | J1 | end | Each recorded `thread/start` and `thread/resume` (the line that the driver sent, before the filter) has the three helper-agent keys `false`; each helper item comes only with the group `helper`, in the recording of the control turn, after its input and before the next turn of `rev`, and not in a thread of the moderator (an item in a thread that no recorded call opened is accepted: a V2 helper can report in its own thread, not verified live). A helper item in the control turn is the expected event of J2, not a fault of J1 |
-| M1 | end | No process left; the settings files of the CLIs did not change (size, modification time, change time, inode; never read); no bus token in an argument or the core log; `~/.claude.json` is reported only |
+| M1 | end | No process left; the settings files of the CLIs did not change (size, modification time, change time, inode; never read); no bus token in an argument or the core log; no refusal of the bus peer check in the core log (#565); `~/.claude.json` is reported only |
 
 ### The test-only switch of the control turn (J2)
 
@@ -6155,3 +6157,387 @@ Evidence: the public source of openai/codex, `codex-rs/features/src/lib.rs` at t
   - `codex_4_kill_in_a_turn_then_resume`: each step passed with the keys: the turn, the kill in a turn, the `thread/resume` in 0.6 s with the start checks, and the turn after it. Then the test failed at its end: one process was left after 15 s. The keys do not cause this failure. The same test failed the same way on `develop` with no keys. The cause is the limit of `docs/design.md`, section 4.5 (issue #454; PR #455 changes the test).
 - **Not tested:** the keys on Linux, the keys with 0.158.0, and which key is sufficient alone.
 - **Before a recording goes into `tests/fixtures/`:** by the source of 0.177.4 (`thread_processor.rs`), with plugins off the results of `thread/start` and `thread/resume` can list the plugin IDs of the user in `disabledPluginIds`. No run has shown it. The scrub of the live records does not know this field: look at it before you commit a recording, because the repository is public.
+
+## The bus identity (#431)
+
+Spike S1 and S1-T of issue #560 (`docs/design-agent-identity.md`, section 11.2): which process opens each bus connection of each real CLI. The test is `src-tauri/tests/live_identity.rs`, with its parts in `src-tauri/tests/identity_spike/`. It runs on macOS only.
+
+### How the test records
+
+- The bus of the test is a recording server on loopback (`identity_spike/bus.rs`). It has the server name `room`, the URL form `/mcp/<64 hex characters>`, the transport settings of the real bus (`rmcp`, stateless, JSON responses) and the agent tools `send`, `members` and `read_log` with fixed results. It refuses nothing. The real `BusServer` has no place for a lookup before issue #563, so the test does not use it. The connections of the CLI do not depend on the result of a tool.
+- For each accepted connection, the server first asks `/usr/sbin/lsof` (no admin right) which process holds the client end, and serves the connection after the answer. R1 does the same before the first request. One `lsof` gets 6 s; at the limit the test kills it through its own handle, and the connection gets the result "cannot tell". With exit code 0 or 1, the rows of the client end are the answer: `lsof` exits with 1 when a pid of its list ended, also when it printed the row (run 1 below). Each other exit code is "cannot tell".
+- The results name only the relation of the owner to the CLI process that the test started: "leader", "child", "grandchild", "deeper" or "other". No pid, token or bus URL goes to the results.
+- Pass criterion (design section 11.2): each connection of one CLI process has one and the same owner, and that owner is the leader or a direct child of it.
+- Each case has one of three results. PASS: the criterion holds. FAIL: a found owner breaks it (a grandchild, a deeper or another process, two owners for one CLI process, or a socket with more than one holder). NOT DECIDED: the run could not decide (no connection, an `lsof` error or time-out, no known CLI process, a client that closed before the lookup, or a missing tool call). The verdict line of each group says "yes", "no" or "not decided" for each CLI. "Not decided" is never "R1 cannot ship".
+
+### Differences of the recording bus from the real bus
+
+- The recording bus closes no idle connection. The real bus closes one after `IDLE_LIMIT` (30 s). A CLI can thus keep more connections open on the recording bus, and it does not reconnect after an idle close. The count of case 7 can be higher than on the real bus: do not take it for `MAX_PEER_PENDING` with no margin of judgement.
+- The lookup takes milliseconds (`lsof`; a search of all processes when the CLI process is not known yet), not microseconds as the system call of issue #561. A CLI waits that long for the first answer of each connection.
+- The owner result does not depend on these differences: each connection shows its holder, and a shared socket shows each holder.
+
+### The groups
+
+| Group | Command | Cost | Login |
+| --- | --- | --- | --- |
+| S1 | `AICHATROOMS_LIVE_TESTS=1 pnpm --dir <worktree> test:rust --test live_identity s1_no_turn -- --nocapture --test-threads=1` | 0 turns | none expected: throwaway `HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `TMPDIR` and XDG folders; the run records if each CLI found a login |
+| S1-T | `AICHATROOMS_LIVE_TESTS=1 pnpm --dir <worktree> test:rust --test live_identity s1t_turns -- --nocapture --test-threads=1` | 3 real turns and 1 compaction step (a hard cap in the code) | the subscription login |
+
+- **S1.** Each CLI gets a short pass list of the variables of the test (`PATH`, `LANG`, `LC_*`, `TERM`, `USER`, `LOGNAME`, `SHELL`) from the base environment of the product for a child, then the throwaway folders, then the build of the product, which removes the API-key variables. The test reads no file of the CLI folders of the user and never reads the Keychain. Claude Code can look in the Keychain for an entry of the throwaway folder. The case "login found" records yes or no for each CLI, with no value. The test stamps the size and time of `~/.claude.json`, `~/.claude`, `~/.claude/projects`, `~/.codex` and `~/.codex/sessions` before and after (`stat` only). A change is INFO: another CLI session of the user can run at the same time. Case 6 runs only with `AICHATROOMS_LIVE_NPM_CLAUDE` and `AICHATROOMS_LIVE_NPM_CODEX`: the absolute path of the npm launcher of each CLI.
+- **S1-T.** The model is `moderatorDefault` of `providers.json` at the effort `low`, with the preset Ask, in an empty folder outside any repository that is not trusted. Before any process starts, the test checks that this folder is not below the home folder and not inside a git repository; else the group writes NOT DECIDED and starts no process. The test denies each permission request and stops the turn (`DenyAndStop`), but a request for the subagent tool of Claude Code in t1. The results list each denied request, and a case with a denied request is NOT DECIDED. Each `TurnStarted` counts: a turn with no planned prompt, a second turn in a planned turn or in the compaction step, or a subagent call with `run_in_background: true` stops the test and each process at once. t1 reads the raw output of the CLI (a recording wrapper in the temporary folder of the test): it passes only when a `members` call has the ID of the subagent call in `parent_tool_use_id` and the main agent made no `members` call. As each live test with the login, S1-T writes the state and the session files of both CLIs to the CLI folders of the user. A Codex session file can hold the bus URL of the test with its token. That token is of no use after the run, because the recording bus stops with the test.
+
+Each group writes `results.md` and `connections.md` to `src-tauri/target/tmp/live/live_identity-<unix seconds>/`.
+
+### Results
+
+<!-- RESULTS OF #560: write the results of the runs of the owner here. For each case on macOS: the CLI versions, the answer, and if R1 as designed can ship for each CLI. The number for MAX_PEER_PENDING (case 7). Windows and Linux: not verified. -->
+
+The verdict below is for macOS. It comes from run 2 of S1 and run 1 of S1-T (head `9add1f3`) and run 3 of S1 (head `6bffe51`), all on 30 December 2026. Run 1 of S1 had a fault of the spike, and is kept below for the history.
+
+| CLI, install and version (macOS) | S1 (no turn) | S1-T (turns) | R1 as designed can ship |
+| --- | --- | --- | --- |
+| Claude Code 2.1.358, native program | yes: c1 PASS | yes: t1 PASS, t3 PASS | yes |
+| Codex 0.177.4, native program | yes: c2 PASS, c5 with R3 PASS | yes: t2 PASS | yes |
+| Claude Code 2.1.358, npm package (a native program behind the link of `node_modules/.bin`) | yes: c6 PASS | not run | yes, for the cases of S1 |
+| Codex 0.180.0, npm package (the Node launcher `bin/codex.js`) | yes: c6 PASS | not run | yes, for the cases of S1 |
+
+Each connection of each CLI process had one owner, and that owner was the leader: the process with the pid and the start time of the process that the test started. No connection had a child, a grandchild or another process as its owner. The largest number of parallel connections at a start (case 7) was 1 for Claude Code and 2 for Codex (one for each thread). For the Codex launcher, "leader" does not say which program ran at that pid: see "The npm launcher of Codex and O3" below.
+
+**Not tested.** Run S1 and S1-T again for each later version of a CLI: the verdict holds only for the versions above.
+
+- The learn step of a direct child (design section 7.2, O3) with a real CLI. In run 3 the Codex launcher made no child that connected (see below). The case of a child happens with a Node that has no `process.execve`, and on Windows. Issues #562 and #563 test it with a fake launcher.
+- A version manager shim in front of Node or of a CLI.
+- The turn cases (S1-T) with an npm install.
+- Windows and Linux: no run (design section 12; R1 is on macOS only in v0.2.0, O9).
+- The real bus: the recording bus closes no idle connection, and it refuses nothing. L1 and L2 of issue #565 run the real bus with the check on.
+- The helper `codex-code-mode-host` of Codex: the test does not record if it ran in t2. No connection came from a process other than the leader.
+
+#### Run 2 of S1, 30 December 2026
+
+- **The run.** `s1_no_turn` on the head `9add1f3`, macOS, claude 2.1.358 and codex-cli 0.177.4 (native programs). 0 turns. The test saw 9 processes, and none was left. The two settings files did not change, and the stamps of the CLI folders of the user did not change. Exit code 0.
+- **c1 (Claude Code start): PASS.** One connection, owner "leader". The CLI sent `server/discover` and `tools/list`, two times, on that one connection.
+- **c3 (reconnect with no launch file): INFO.** The same as in run 1: after the test removed the MCP configuration file, `mcp_reconnect` succeeded (bus state `connected`) with 2 requests on the open connection and no new connection.
+- **c2 (Codex, two threads and `mcpServer/tool/call`): PASS.** Both threads started, and both tool calls (`members`) succeeded. Codex opened one connection for each thread: 2 connections, owner "leader" for each, one owner process. Each connection carried `initialize`, `notifications/initialized`, `tools/list` and `tools/call`. The lookup took 28 to 43 ms for each connection.
+- **Login found with the throwaway folders:** no for Claude Code, no for Codex.
+- **c4 (the token in the folders of the CLI): INFO.** Not found, for either CLI.
+- **c5 (proxy variables).** With `HTTP_PROXY` and no `NO_PROXY`, each CLI sends the bus requests to the proxy, and the bus saw no connection: Claude Code gets the bus state `failed`, and the Codex `thread/start` fails, because the bus is a required server and the proxy answered 502. With the value of R3 (`NO_PROXY` and `no_proxy` = `127.0.0.1,localhost`), each CLI connects to the bus directly, and the owner is "leader": PASS for both. Codex still sent 4 other connections to the proxy. None was to the bus.
+- **c6 (npm install): SKIPPED.** Both CLIs on the machine are native programs.
+- **c7 (parallel connections at the start): INFO.** Claude Code 1, Codex 2.
+- **Verdict of the run:** Claude Code "yes", Codex "yes".
+
+#### Run 3 of S1, 30 December 2026: case 6, the npm packages
+
+- **The run.** `s1_no_turn` on the head `6bffe51`, macOS. The owner installed the npm packages of both vendors into a scratch folder (no global install) and gave the two files of `node_modules/.bin` in `AICHATROOMS_LIVE_NPM_CLAUDE` and `AICHATROOMS_LIVE_NPM_CODEX`. 0 turns. The test saw 16 processes, and none was left. The settings files and the stamps of the CLI folders of the user did not change. Exit code 0.
+- **Cases 1 to 5 and 7** with the native programs: the same results as run 2 (c1 PASS, c2 PASS, c5 with R3 PASS for both CLIs, c7 Claude Code 1 and Codex 2). Verdict "yes" for both CLIs.
+- **c6 Claude Code npm package: PASS.** Version 2.1.358. Bus state `connected`. 1 connection, owner "leader", 1 owner process. The file `node_modules/.bin/claude` is a link to `bin/claude.exe` of the package. On macOS that file is a native Mach-O program, not a Node script. So this package version starts no launcher process on macOS: the test started the native program.
+- **c6 Codex npm package: PASS.** Version codex-cli 0.180.0 (newer than the native 0.177.4 of the other cases). Both tool calls succeeded. 2 connections (one for each thread), owner "leader" for each, 1 owner process. The file `node_modules/.bin/codex` is a link to `bin/codex.js` of the package, a Node script (`#!/usr/bin/env node`).
+
+#### The npm launcher of Codex and O3
+
+- **What the spike calls "leader".** The spike takes the identity (pid and start time) of the process that `ProcessManager` started, right after the start (`identity_spike/cli.rs`, `Proc::spawn`). "Leader" means that the process that holds the client end has that pid and that start time (`identity_spike/owner.rs`, `relation`). The result does not record the program that runs at that pid. An `exec` keeps the pid and the start time. So the classes of the spike cannot tell the Node launcher from a program that replaced it by `exec` at the same pid.
+- **What the record shows.** The holder of each Codex connection had the pid of the started process. It was not a child of it. So the launcher did not start a separate process that opened the bus connections.
+- **What the launcher source says** [vendor: `bin/codex.js` of the package 0.180.0, read on 30 December 2026]. On a system other than Windows, with a Node that has `process.execve`, the launcher replaces its own process with the native program (`execve`, the same pid). Else it starts the native program as a child and forwards the signals. The kernel also runs `/usr/bin/env` and then Node at the same pid, for the `#!` line. The Node launcher has no MCP client. So the holder at the leader pid was, most likely, the native program after the `execve`. The run did not record the Node version or the program image, so this is an inference from the source and the record, not a recorded fact.
+- **What it means for R1.** In this run R1 binds the leader, and no learn step is needed. A bind taken at the start stays valid after the `execve`, because the pid and the start time stay the same. Thus the identity of a bind must stay the pid and the start time only, never the path or the image of the program. The learn step of a direct child (O3: "accept the one program that an npm launcher starts directly, before the first turn") did not run in this test. It runs on Windows (always a child, design section 12) and on Unix with a Node that has no `process.execve`.
+- **Tests for #562 and #563** (fake processes, no real CLI). A fake launcher that:
+  1. replaces itself by `exec` with a program that connects: the bind of the leader passes, with no learn;
+  2. starts one child that connects before the seal: the child is learned and bound; later requests of the child pass; a request from the launcher itself after the learn gets `404`;
+  3. starts one child that connects only after the seal: `404`;
+  4. starts the connecting program as a grandchild (a shim): `404`, and the start check fails with the error of section 7.5;
+  5. starts two children that both connect before the seal: only the first one is learned, and the second one gets `404`.
+
+#### Run 1 of S1-T, 30 December 2026
+
+- **The run.** `s1t_turns` on the head `9add1f3`, macOS, the same versions, the subscription login, the model of `moderatorDefault` at the effort `low`, the preset Ask. 3 real turns and 1 compaction step (the cap). Claude Code: 2 turns in 17 s, 2 processes seen. Codex: 1 turn in 6 s, 5 processes seen. None was left. The settings files did not change. Exit code 0.
+- **t1 (a Claude Code subagent calls `members`): PASS.** One subagent call. In the raw output of the CLI, the subagent made 1 `members` call and the main agent made none. The bus saw 1 `members` call in that turn. No permission request came in the turn: Claude Code ran the subagent tool on Ask with no request, and the launch settings allow the bus tools. So the case passed with no request: the test allowed nothing ("allowed requests []") and denied nothing.
+- **t3 (Claude Code calls `members` after a compaction): PASS.** The same CLI process after the compaction step. The bus saw 1 `members` call. No denied request.
+- **The Claude Code connections of t1 and t3.** One connection for the whole process, owner "leader", open for the life of the process. It carried the start requests, the `members` call of the subagent and the `members` call after the compaction. The subagent used the connection of its CLI process: it opened no connection of its own.
+- **t2 (Codex calls `members` in a turn): PASS.** The bus saw 1 `members` call. No denied request. 2 connections, owner "leader" for each, one owner process.
+- **The Codex connections of t2.** Connection 1 is the connection of the thread: `initialize`, `notifications/initialized`, `tools/list`, and later the `tools/call` of the turn. Connection 2 was open for 52 ms in the start, before the turn. It carried one `GET` of the bus URL, then seven `GET` requests to other paths (the results show them as "unknown token"), then `initialize`, `notifications/initialized` and `tools/list`. See "The `GET` requests of Codex" below.
+- **Verdict of the run:** Claude Code "yes", Codex "yes".
+
+#### The `GET` requests of Codex
+
+The product driver of Codex sends `mcpServerStatus/list` at each start and each resume of a thread. This is step 6 of the start: the check that only the bus started. The spike case c2 does not send it, so S1 saw no `GET`. For `mcpServerStatus/list`, Codex computes the authorization state of each streamable HTTP server. When the server entry has no bearer token and no `Authorization` header, as the bus entry, Codex asks the server if it supports an OAuth login [vendor: `codex-rs/rmcp-client/src/auth_status.rs`]. That is the metadata discovery of the `rmcp` client [vendor: `rmcp` 3.12.1, `transport/auth.rs`, read on 30 December 2026; the build of Codex can use another version of `rmcp`, but the count of the requests agrees]:
+
+- One `GET` of the server URL itself, to look for an authorization challenge. This path holds the token, so the results show the label of the member.
+- Seven `GET` requests to the well-known metadata paths, one after the other: three for the metadata of a protected resource (RFC 9728) and four for the metadata of an authorization server (RFC 8414 and OpenID Connect). Each one adds a well-known part to the path of the bus URL, at the start or at the end of the path. The path is thus not `/mcp/<token>`, and the bus finds no token in it. The results show these requests as "unknown token". The count 3 + 4 = 7 agrees with the run.
+
+After the discovery, Codex lists the tools of the server on the same connection (`initialize`, `tools/list`). This is a recording of real requests of the CLI, not an artefact of the spike. It is not a retry. Each request went to the bus on loopback only. With no `NO_PROXY`, the proxy gets these requests too, and R3 covers that.
+
+**The real bus today** (`bus_mcp/server.rs`, `handle`). The `GET` of the bus URL has a live token. It passes the `Host` and `Origin` checks and gets `405` with `Allow: POST`. Each `GET` to a well-known path has no live token and gets `404` at once. Each refusal sends `connection: close`. So on the real bus each of these eight requests ends its connection, and Codex opens the next connection for the next request: one connection after the other, never in parallel. Codex takes the result as "no OAuth login", and the start goes on, as each start of the product today.
+
+#### For issues #562 and #563 (the bind slot and the bus check)
+
+- **The `GET` requests do not change R1.** A `GET` to a well-known path has no live token. It stops at step 1 of design section 7.1 (`404` at once): no lookup, no place in the peer steps, no effect on the bind. It is not "another connection" of the member. The `GET` of the bus URL has a live token. It goes through steps 3 to 5 like a `POST`, then gets `405` at step 6. In this run its owner was the leader, so it passes the peer check, and it does not change the process that the bind learns. The probe connection (`initialize`, `tools/list`) also came from the leader.
+- **Keep the order of section 7.1.** A move of the method check before step 3 would save one lookup for each start of a Codex thread. But then a request with a copied token from another process would get `405` and not `404`, and so learn that the token is live. Section 7.5 forbids that: a refused request with a valid token gets `404`, as an unknown token.
+- **Tests for #563.** A `GET` with a live token from the bound process gets `405`, and the bind and the seal do not change. A `GET` with the token and a suffix in the path gets `404` with no lookup and no place.
+- **Cost on the real bus.** Each start and each resume of a Codex thread adds two lookups: the connection of the `GET` with a live token, and the connection of the probe. They come one after the other.
+- **Case 7 and `MAX_PEER_PENDING`.** The largest number of parallel connections at a start was 2 (Codex, one for each thread). The probe connections of Codex come one after the other. Claude Code used one connection for the whole process, also for a subagent and after a compaction. The design value 4 of `MAX_PEER_PENDING` is above each count. The recording bus closes no idle connection, so the counts on the real bus can be different: L1 and L2 check them.
+
+#### For issue #565 (L1 and L2)
+
+- The release condition of O4 stays: L1 and L2 pass on macOS before the release PR of v0.2.0. S1 and S1-T used a recording bus that refuses nothing and closes no idle connection, with native installs only. L1 and L2 run the real bus with the check on. They must show no `PeerRefused`, also for the `GET` requests of the Codex start.
+
+#### Run 1 of S1, 30 December 2026: a fault of the spike
+
+- **The run.** `s1_no_turn` on the head `dd34423`, macOS, claude 2.1.358 and codex-cli 0.177.4 (native programs). 0 turns. The test saw 9 processes, and none was left. The settings files and the stamps of the CLI folders of the user did not change. Exit code 0.
+- **c1 (Claude Code start): PASS.** One connection, owner "leader". The CLI sent `server/discover` and `tools/list` two times on that one connection.
+- **c3 (reconnect with no launch file): INFO.** After the test removed the MCP configuration file, `mcp_reconnect` succeeded, and the bus state was `connected`. The CLI sent 2 requests on the open connection and opened no new connection. The CLI keeps the bus URL in memory: a reconnect does not need the file.
+- **c2 (Codex, two threads): NOT DECIDED, a fault of the spike.** Codex opened one connection for each thread. The owner of connection 1 was "leader". For connection 2, `lsof` ended with exit code 1, so the spike recorded "cannot tell". The tool call of each thread succeeded.
+- **Cause of the fault.** `lsof` exits with 1 when one item of its search list finds nothing. The spike gave `lsof` the pid of the CLI process and of each descendant (`-a -p`). A descendant of Codex ended between that list and the search. `lsof` then printed the row of the socket and still exited with 1, and the spike treated each exit code other than 0 with output as an error. A test with fake processes shows the same: a pid list with one ended pid gives exit code 1 and the good row. The spike now takes the rows of the client end for exit code 0 and for exit code 1, and each other exit code is an error (`identity_spike/owner.rs`, `lsof_result`). The same fault gave "cannot tell" for the connection of c5 with the value of R3 for Codex.
+- **c4 (the token in the folders of the CLI): INFO.** Not found, for either CLI.
+- **c5 (proxy variables): INFO and PASS.** With `HTTP_PROXY` and no `NO_PROXY`, each CLI sends the bus request to the proxy. Claude Code: bus state `failed`. Codex: `thread/start` fails, because the bus is a required server and the proxy answered 502. With the value of R3 (`NO_PROXY` and `no_proxy` = `127.0.0.1,localhost`) no bus request goes to the proxy for either CLI (PASS). Codex still sent other connections to the proxy. They were not to the bus.
+- **c6 (npm install): SKIPPED.** Both CLIs on the machine are native programs.
+- **c7 (parallel connections): INFO.** Claude Code 1, Codex 2 (one for each thread).
+- **Login found with the throwaway folders:** no for Claude Code, no for Codex.
+- **Verdict of the run:** Claude Code "yes" for the cases of S1; Codex "not decided" (the fault above). S1-T did not run.
+
+#### For issue #561 (the product lookup)
+
+- A process of the tree of a CLI can end between the list of candidates and the lookup (run 1 of S1). Codex has such short-lived descendants near the start of a thread. The product lookup must skip a pid that it cannot read (it ended), and decide with the pids that it read. It must not give "cannot tell" for the whole connection because of one ended pid.
+- The lookup with `lsof` took 28 to 60 ms for each connection in these runs. The system call of #561 reads only the candidates, so it is much faster.
+
+### L1: the real bus with the check on (#565)
+
+L1 of design section 11.2: real turns of each CLI on the real bus with the peer check of R1 on. The test is `l1_turns` in `src-tauri/tests/live_identity.rs`. It runs on macOS only: R1 is on only on macOS in v0.2.0 (O9).
+
+**Status: three runs passed on 30 December 2026 on macOS: L1 with the recording wrapper, L1 with the product launch, and L2 ("The runs of 30 December 2026" below). The release condition of O4 is met.**
+
+**The rig.** The real core (`Core::start_with`) with the product drivers and the subscription login. Each Claude Code process (of `impl` and of the Claude Code moderator) starts through the recording wrapper of `live_common::recorder`, as in S1-T: only the raw output of the CLI tells a call of a subagent from a call of the main agent (`parent_tool_use_id`). The wrapper `exec`s the real CLI, so the CLI keeps the pid, the start time and the process group of the start, and the leader of the record is the CLI. The wrapper adds one `tee` child, which opens no connection. The records stay in the temporary folder of the run, and the test writes only counts from them. With `AICHATROOMS_LIVE_IDENTITY_WRAPPER=off` (no value or any other value: the wrapper), L1 starts each CLI exactly as the product does: no wrapper, no `tee`, the launch of the product unchanged. Then no raw record exists, and criterion 7 falls back to criterion 6 (the successful bus calls of `impl`). `results.md` and the last line name the launch: "the launch: through the recording wrapper" or "the launch: the product launch, no wrapper". A room with the Claude agent `impl` and the Codex agent `rev` on Edit in worktree, in a throwaway repository, and a real moderator: Claude Code first, Codex after a Replace (as in `live_m5`). Each member uses the model of `moderatorDefault` of `providers.json` at its effort (low); `AICHATROOMS_LIVE_MODEL_CLAUDE` and `AICHATROOMS_LIVE_MODEL_CODEX` choose another model for an agent, at the effort low. The test denies each permission request, but the subagent tool of `impl` in the step `calls`. The prompts tell each agent to use no tool but `members`, and never `send`: a message of an agent to another agent would make a gate item and a turn of the moderator.
+
+**What the test records.** The bus has the lookup of the OS through the test hook `CoreConfig::with_bus_peer_lookup`. The recorder gives the answer of the OS to the bus and changes nothing. For each lookup it records:
+
+- the step, and the CLI process of the token (found by the leader or by the bound identity in the candidates);
+- the class of the owner: "leader", or "child of the leader" (the identity that the record learned), else "other". Never a pid, a path or a user name;
+- the time from the start of the CLI process to its first connection.
+
+In the lookup of the bus the recorder keeps only the raw facts (the candidates, the two ends, the answer, the time), under a short lock and with no other read of the OS. It finds the CLI process and the class after the run. So the recorder cannot make a lookup slow, and it cannot cause a refusal "unknown" itself. The poll of the run (each 0.5 s, outside the bus) samples the connections of each CLI process that are still open, for the peak. The peak is a fact, not a pass condition: a connection that opens and closes between two samples is not seen, and a socket that the bus closed and the CLI did not close yet still counts.
+
+At the end it reads the bind slot of each token that a driver got (also the slots of both moderators): bound, the learned class, sealed, and `refused()`.
+
+The core of the test logs with the filter `ai_chatrooms=info,ai_chatrooms::bus_mcp=debug`: the bus module at the debug level (the refusal lines, each tool call with no arguments, the idle closes, the `GET` and the metadata requests of Codex), each other module at the info level. That is less than the other live tests log (`ai_chatrooms=debug`). Message bodies go to no line at the info level.
+
+**The plan.** 7 turn rows and 1 compaction step, cap 8. That is more than the "about 4 real turns" of the first text of design section 11.2. Each new session has a first turn, and the first turn text of the product says "Do not call a bus tool now". So the four sessions (two agents, the Claude Code moderator, and the Codex moderator after the Replace) spend 4 first turns with no bus call, and the bus calls need 3 turns of their own.
+
+| Step | What | Turn rows |
+| --- | --- | --- |
+| `start` | The create. The first turns of `impl`, `rev` and the Claude Code moderator. Each start connection goes through the check, and each driver seals its record after the start check | 3 |
+| `calls` | The human asks `impl` for two things in this order: first call `members` itself, then start one subagent in the foreground that calls `members` (design steps 1 and 2 in one turn). The human asks `rev` to call `members` (design step 3) | 2 |
+| `idle` | No turn for `IDLE_LIMIT` (30 s) and 5 s: the bus closes each idle connection | 0 |
+| `compact` | A compaction of `impl` (1 compaction step; the room event `Compacted`) | 0 |
+| `after-compact` | The human asks `impl` to call `members` (design step 4). This is also a new connection after the idle close | 1 |
+| `replace` | Replace of the moderator with a Codex moderator. Its first turn is a second thread on the app-server of `rev`, with the `GET` and the probe connection of `mcpServerStatus/list` | 1 |
+
+**The cap.** The meter reads the turn rows of each member (the moderators too, a compaction not) each 0.5 s. It stops the run when it sees a row over the cap, so the run can pass the cap by one turn row (the row that the meter sees). With the cap 8 the worst case is 9 turn rows. Before each step the meter checks that the plan of the step fits. The room turn budget is 3: it bounds the delivery turns (`calls` and `after-compact`). Only a turn that the hub does not count can add a row, for example the first turn of a new session after an automatic restart. With no `AICHATROOMS_LIVE_IDENTITY_CAP`, the test starts no process and fails with a message that names the variable. The variable takes a value from 7 to 9; the run of the release uses 8 (the plan and a margin of 1), under the standing approval of the owner for small live runs with a stated cap.
+
+**The command.**
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_IDENTITY_CAP=8 \
+  pnpm --dir <worktree> test:rust --test live_identity l1_turns -- --nocapture --test-threads=1
+```
+
+The second run of L1, with the product launch (the same plan and cap: 7 turn rows and 1 compaction step, cap 8):
+
+```sh
+AICHATROOMS_LIVE_TESTS=1 AICHATROOMS_LIVE_IDENTITY_CAP=8 AICHATROOMS_LIVE_IDENTITY_WRAPPER=off \
+  pnpm --dir <worktree> test:rust --test live_identity l1_turns -- --nocapture --test-threads=1
+```
+
+**Pass criteria.** Each one must hold:
+
+1. No `PeerRefused` for either CLI: no line "supervisor: the bus refused a request of the member (peer check)" in the core log.
+2. No line "the bus refused a request with the token of a member" (the warning or the debug line) in the core log. For each refusal the test prints the member, the reason, the class and the phase (before or after the seal). A refusal of the class "other" means that a process outside the tree of the CLI used a token.
+3. Each lookup of step 5 found an owner of the class "leader" or "child of the leader", and each lookup belongs to a known CLI process.
+4. Each slot is bound, has learned a process, is sealed, and `refused()` is false at the end. This holds for `impl`, `rev`, the Claude Code moderator and the Codex moderator.
+5. Each CLI process has at least one checked connection, and the app-server of `rev` has one in the step `replace` (the check of the Codex moderator).
+6. The bus saw 3 successful `members` calls of `impl` (the call, the subagent, the call after the compaction) and 1 of `rev`.
+7. The raw output of the Claude Code processes of `impl` has at least one `members` call of a subagent (its `parent_tool_use_id` is the ID of an Agent or Task call of the main agent), and 2 of the main agent. `results.md` says "subagent call: seen" or "subagent call: not seen", with the counts. With the product launch, `results.md` says "subagent call: not checked (no raw record in this run; ...)", and criterion 6 is the check.
+8. The Codex moderator ran on the app-server of `rev`.
+9. No process is left, the settings files of the CLIs did not change, and the output folder holds no data to remove.
+
+The peak of the open connections of each CLI process is a fact in the table of the processes, not a pass condition. `MAX_PEER_PENDING` (4) limits the requests of one token in the peer steps 3 to 5, not the open sockets of a process. The dry tests of `l1_dry` run the end checks on a run that the fake OS makes: a clean run gives no fault, and each fault above gives its fault text.
+
+**What it writes.** `results.md` in `src-tauri/target/tmp/live/live_identity-<unix seconds>/` (or `AICHATROOMS_LIVE_OUT`), with three tables: the steps (step, CLI, connections, owner class, refusals, turn rows), the bind slots, and the CLI processes (members, connections, owner classes, sampled peak, time from the start to the first connection). It also writes the facts (the calls, the subagent call, the idle closes, the `GET` and the metadata requests of Codex, the turn rows), the approval requests, and if the poll saw the helper `codex-code-mode-host` (design section 14). The poll reads the command name of each descendant of a Codex app-server of the test with `ps`, and records only "seen" and the step. The core log is `core-l1_turns.log`, with the record filter and the scrub of the other live tests, and with `<session>` for each session ID. No file holds a home path, a user name, a host name, a session ID, a token or a bus URL.
+
+**What L1 does not cover, and L2 does.** L2 is one run of the default groups of `live_m5` (`allow`, `refuse`, `replace`, `export`) on the product bus with the check on. It adds: messages of agents to agents through the gate, decisions of real moderators of each CLI (tool calls of a moderator), more turns for each CLI process, and the Replace in the middle of a room with traffic. At the end of each run, `live_m5` reads its core log and fails its end check (M1, and E1 of the group `control`) on each line of criteria 1 and 2, with the member, the reason, the class and the phase of each (`live_common/refusals.rs`, the same parse as L1). It also fails when the log has no debug line of the bus module, because then the check saw nothing. The text of each refusal line is a constant of the product (`bus_mcp::server::PEER_REFUSAL_LOG`, `supervisor::manager::PEER_REFUSED_LOG`), so a change of the text cannot make the check blind. The dry case `fail` of `m5_dry_cases` makes one real refusal of the bus with a test lookup, and M1 must fail on it. So no person has to search a log by hand.
+
+**Before the run (L1 and L2).**
+
+1. Unset `AICHATROOMS_LIVE_MODEL_CLAUDE`, `AICHATROOMS_LIVE_MODEL_CODEX` and `RUST_LOG` in the shell of the run: `unset AICHATROOMS_LIVE_MODEL_CLAUDE AICHATROOMS_LIVE_MODEL_CODEX RUST_LOG`. Then each member uses the cheap model of `moderatorDefault`, and the core log of L2 has the debug lines of the bus. L1 sets its own log filter.
+2. Check the shell: `echo "${BASH_ENV-unset}"` prints `unset`, and `env | grep -c '^BASH_FUNC_'` prints 0. The recording wrappers run `bash -p`, which reads no `BASH_ENV` file and imports no shell function, but keep this check: a wrapper of an older head has no `-p`.
+3. Use a head with the dry tests green (`live_identity` and `live_m5` with no live variable), and CI green.
+4. Run L1 first (with `AICHATROOMS_LIVE_IDENTITY_CAP=8`), then L2, one at a time, each with its command. The second run of L1 adds `AICHATROOMS_LIVE_IDENTITY_WRAPPER=off` (the product launch); run it alone, with the same checks.
+
+**After the run (L1).**
+
+1. The models: the line `models` of `results.md` names the model and the effort of each member. Check that each one is the cheap model of `moderatorDefault`.
+2. The turn rows: the last line `LIVE l1_turns: <n> turn rows of the cap 8` gives the count. The plan is 7.
+3. The faults: the block "the faults" of `results.md` is empty, and the last line says PASS.
+4. The owner classes: each connection in the tables of the steps and of the processes has the class "leader" or "child of the leader". Write the classes in the table of the results below.
+5. The launch: the line "the launch" of `results.md` and the last line name the launch of the run (the recording wrapper, or the product launch with no wrapper).
+6. The subagent call: with the wrapper, the facts say "subagent call: seen" (1 call of a Claude subagent of `impl` and 2 of its main agent). With the product launch they say "subagent call: not checked", and `impl` has 3 successful `members` calls.
+7. The count check (the wrapper only): the successful bus calls of `impl` (3) equal the subagent count plus the main agent count. The test fails when they are fewer.
+8. The settings check: the line "processes and files" says 0 processes left, and no fault says that a settings file of a CLI changed.
+9. The leak check: no fault names a token in the core log or data to remove in the output folder.
+10. If the run stopped by Ctrl-C or a kill, delete the folder `aichatrooms-live-l1-*` in `$TMPDIR`. It holds the raw output of the CLI (text, and paths in the home folder). Never copy it into the repository.
+
+**After the run (L2).**
+
+1. The models: the line `models` of `results.md` of `live_m5` names the model of each agent. Check that each one is the cheap model of `moderatorDefault`.
+2. The turn rows: the count of the run is at most the cap of the run (16 for the default groups).
+3. The faults: M1 passed, and no line `bus peer check` is in `results.md`. The fault "the core log has no debug line of the bus module" means that `RUST_LOG` hid the bus, and the check proved nothing (item 1 of "Before the run" prevents it).
+4. The settings check and the leak check: M1 passed (no process left, no settings file changed, no bus token in an argument or the core log).
+
+**Not tested by L1.**
+
+- A resume of a session (a restart of the core): L1 starts each session new.
+- The wrapper: by default L1 starts each Claude Code process through the wrapper of `live_common::recorder`, and `live_m5` (L2) starts each CLI process through its own recording wrapper (`recording_cli_with_stdin` of `live_common/record.rs`, which also copies the input). Each wrapper `exec`s the CLI, so the CLI is the leader, but `tee` children are in its tree. The run with `AICHATROOMS_LIVE_IDENTITY_WRAPPER=off` covers the product launch of each CLI; it fails when it made a wrapper record or a records folder.
+- The learn step of a direct child with a real CLI: both CLIs are native programs on the machine of the owner, so the leader holds each connection.
+- A helper of Codex that connects. The poll sees a helper only when it lives during a poll (each 0.5 s).
+- Windows and Linux (O9).
+
+#### The runs of 30 December 2026
+
+The orchestrator ran L1 and then L2 on macOS, from the worktree of the branch at head `f9609c69`, with claude 2.1.358 and codex-cli 0.177.4 (native programs), on the subscription login. Each member used the model of `moderatorDefault` at the effort low: `haiku` for Claude Code, `gpt-6-luna` for Codex. Before the runs the orchestrator checked the shell: no `AICHATROOMS_LIVE_MODEL_*`, no `RUST_LOG`, no `BASH_ENV` and no exported shell function. The wrappers of that head ran `bash` with no `-p`. **Both runs passed. The bus peer check refused no request of a real CLI.** A third run, L1 with the product launch, followed at head `358240cf` (below). **With the three runs, the release condition of O4 is met.**
+
+| Run | Head | CLI versions | Turn rows (cap) | Refusals | Owner classes | Slots bound, sealed, not refused | Peak (Claude, Codex) | Spawn to first connection (Claude, Codex) | Result |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| L1 (the recording wrapper) | `f9609c69` | claude 2.1.358, codex-cli 0.177.4 | 7 (8), 1 compaction step, 63 s | 0 | leader (each of 9 connections) | 4 of 4 | 1, 1 | 144 ms (moderator) and 169 ms (`impl`), 659 ms | PASS |
+| L1 (the product launch, `AICHATROOMS_LIVE_IDENTITY_WRAPPER=off`) | `358240cf` | claude 2.1.358, codex-cli 0.177.4 | 7 (8), 1 compaction step, 62 s | 0 | leader (each of 9 connections) | 4 of 4 | 1, 1 | 86 ms (moderator) and 104 ms (`impl`), 556 ms | PASS |
+| L2 | `f9609c69` | claude 2.1.358, codex-cli 0.177.4 | 14 real turns of the plan 14 (16), 30 s | 0 | not recorded (L2 has no recorder) | not recorded | not recorded | not recorded | PASS |
+
+**L1** (`l1_turns`; the output folder `live_identity-<unix seconds>/`, with `results.md` and `core-l1_turns.log`):
+
+- The steps: 2 checked connections of Claude Code and 3 of Codex in `start`, none in `calls` (the calls used the connections of the start), 1 of Claude Code in `after-compact`, and 3 of Codex in `replace`. Each one had the owner class "leader". The core log has `peer_check=true`.
+- The bind slots: the Claude Code moderator, `rev`, `impl` and the Codex moderator. Each one is bound, learned "leader", sealed, and `refused()` is false.
+- The CLI processes: Claude Code process 1 (the moderator) 1 connection, Codex process 2 (`rev` and the Codex moderator) 6, Claude Code process 3 (`impl`) 2. The sampled peak was 1 for each process.
+- The calls: `impl` made 3 successful `members` calls on the bus. The raw output has 2 of the main agent and 1 of a subagent ("subagent call: seen"). `rev` made 1. The moderators made no bus call.
+- The idle time: the bus closed 3 idle connections, and `impl` opened a new connection after the idle time and the compaction.
+- Codex: the moderator ran on the app-server of `rev` (a second thread on one app-server). The `GET` of each Codex thread (`rev` 1, the moderator 1) and 14 requests with no live token (the metadata paths of Codex) got no refusal. The poll saw 23 descendants of the app-server, and the helper `codex-code-mode-host` in the step `calls`. No connection had an owner other than the leader.
+- No approval request row: the subagent tool of `impl` on Edit in worktree needed no request.
+- The end: 3 processes seen, 0 left. The settings files did not change. The state file `.claude.json` changed (the CLI writes it). The block "the faults" is empty.
+
+**L1 with the product launch** (`AICHATROOMS_LIVE_IDENTITY_WRAPPER=off`; head `358240cf`; the same CLI versions and models; the output folder `live_identity-<unix seconds>/`, with no records folder): each CLI started exactly as the product starts it, with no wrapper and no `tee`. Before the run the orchestrator checked the shell: no proxy variable, no model variable, no `RUST_LOG`, no `BASH_ENV` and no exported shell function.
+
+- "the launch: the product launch, no wrapper". 7 turn rows of the cap 8, 1 compaction step, 62 s, PASS. The block "the faults" is empty.
+- The steps: 2 checked connections of Claude Code and 3 of Codex in `start`, none in `calls`, 1 of Claude Code in `after-compact`, and 3 of Codex in `replace`. 0 refusals in each step. Each connection had the owner class "leader". The core log has `peer_check=true`.
+- The bind slots of the Claude Code moderator, `impl`, `rev` and the Codex moderator: each one bound, learned "leader", sealed, and `refused()` is false. The sampled peak was 1 for each process.
+- The calls: `impl` 3 successful `members` calls, `rev` 1. "subagent call: not checked" (no raw record in this run); the check is the count of the successful bus calls of `impl`.
+- The bus closed 3 idle connections, and `impl` opened a new connection after the idle time and the compaction. The Codex moderator ran on the app-server of `rev`. The `GET` of each Codex thread and 14 requests with no live token got no refusal. The poll saw the helper `codex-code-mode-host` in the step `calls`.
+- 3 processes seen, 0 left. The settings files did not change; the state file `.claude.json` changed (the CLI writes it).
+
+**L2** (`m5_1_the_done_when`, the default groups `allow`, `refuse`, `replace` and `export`; the output folder `live_m5-<unix seconds>/`):
+
+- 14 real turns of the plan 14 and the cap 16. Each check of the chosen groups passed. X3 did not run, as in the earlier runs: the input of its turn asks for no read.
+- M1 passed with "no refusal of the bus peer check in the core log". The core log has `peer_check=true` and 41 lines of the bus module (39 at the debug level), so the check read real bus lines. Its only line with "refused" is the hub line of K1 (a repeated decision), not the peer check.
+- 30 processes seen, none left. The settings files did not change. The leak check of the output folder found nothing.
+
+**What the runs prove.** On macOS, with these versions of both CLIs as native programs, also with the product launch of each CLI (the third run), the peer check of R1 passes each request of a real CLI in these cases: the start connections, the tool calls of a turn, a call from a Claude Code subagent (the subagent uses the connection of its CLI process, so the owner is the leader), a new connection after the idle close and a compaction, a second Codex thread on one app-server with its `GET` and its probe connection, messages of agents through the gate, the decisions of real moderators of each CLI, and a Replace in the middle of a room.
+
+**What the runs do not prove.**
+
+- Windows and Linux: R1 is on only on macOS in v0.2.0 (O9).
+- A repeat: each mode ran one time. The product launch of each CLI passed once, in L1. L2 ran only through its recording wrapper.
+- The environment that the app builds from the login-shell probe: the runs took the environment of a terminal, with no proxy variable.
+- A release build, and a start of the built app (the proof of the owner with the release candidates).
+- The learn step of a direct child: each connection came from the leader.
+- A resume of a session, and other versions of the CLIs.
+
+## The update proof before `v0.2.0` (#485)
+
+Owner step S4 of the in-app updater (`docs/design-updater.md`, section 12.4, decision D5): one true update between two published pre-releases, from `0.2.0-rc.1` to `0.2.0-rc.2`, with the real keys and the real files of GitHub. Only the endpoint differs from the update of a user. Section 12.4, step 9, says to write the result here.
+
+### The runs of 1 January 2027
+
+**Result: passed on macOS.** The owner statement of 1 January 2027: "all three tries passed, macos alone is sufficient." The owner decided on the same day that macOS alone is sufficient for `v0.2.0` (`docs/design-updater.md`, section 15). No person ran the tries on Windows or with the AppImage, and no person ran an update of the Windows or the Linux build between two published releases.
+
+The sources of the facts:
+
+- The two release runs and the two pre-releases on GitHub. They are public.
+- The app log of the throwaway data directory on the Mac of the owner. The orchestrator agent read it. The times are in UTC, on 1 January 2027.
+- What the orchestrator agent read on the Mac after the tries, with the word of the owner.
+- The statement of the owner. A fact that rests only on it says so.
+
+#### Who did what
+
+One-time owner decision of 1 January 2027, for `v0.2.0-rc.1` and `v0.2.0-rc.2`: the owner delegated to the orchestrator agent the push of the two tags, the start of the two runs, the three approvals of each run in the environment `release-signing`, and the publish of the two drafts as pre-releases. After the proof, on the same day, the owner made a second one-time decision for the release `v0.2.0` (`docs/design-updater.md`, section 15). The two decisions do not change the rules of the release steps (`AGENTS.md`, "Current state", steps 3, 5 and 9; `docs/design-updater.md`, sections 10.2 and 15): each later release needs a new word of the owner. Before the first approval of each run, the agent checked:
+
+- rc.1: the tree of the tag `v0.2.0-rc.1` is the same as the tree of the head of the branch of the proof run 53074494258. That run used throwaway keys, and each of its jobs passed.
+- rc.1: each commit since `v0.1.0` on the paths of the compare command (`docs/design-updater.md`, section 10.2) is the merge of a PR.
+- rc.2: `v0.2.0-rc.2` differs from `v0.2.0-rc.1` in six files only: five version files and `docs/releases/0.2.0-rc.2.md`.
+
+#### The two release runs
+
+| Pre-release | Tag and commit | Run of `release.yml` | Attempts | Published |
+| --- | --- | --- | --- | --- |
+| rc.1 | `v0.2.0-rc.1`, `eb146b9e` (the merge of PR #672) | 53086181571 | 2 | As a pre-release, 1 January 2027 |
+| rc.2 | `v0.2.0-rc.2`, `8f2ae5f9` (the merge of PR #673) | 53097092922 | 1 | As a pre-release, 1 January 2027 |
+
+- **rc.1, attempt 1.** Each build job passed but Linux. In the Linux job, the step "Run the smoke test on several distributions" gave `appimage-opensuse-tumbleweed: NOT TESTED: the packages of registry.opensuse.org/opensuse/tumbleweed:latest cannot be installed. This is not a fault of the app` after 551 s. 12 of 13 distributions passed, and the job failed. `macos_sign` (the first signature with the release certificate) and `macos_verify` passed in attempt 1.
+- **rc.1, attempt 2** (a rerun of the failed jobs only). The Linux job passed with 13 of 13 distributions. Then `sign_apk`, `sign`, `verify` ("Write and check latest.json"), `attest` and `release` passed. The rerun did not run `macos_sign` again, and it asked for no new approval for it.
+- **rc.2.** Each job passed at the first attempt.
+- **The order, in both runs.** `macos_sign` waited for its approval after the macOS build. `sign_apk` and `sign` waited together after all builds, `macos_sign` and `macos_verify`. So `sign` ran after `macos_sign` and `macos_verify`.
+- **The macOS signature** (the logs of `macos_sign` and `macos_verify`). Each app has `flags=0x10000(runtime)`, `Authority=AI Chatrooms Release Signing`, `TeamIdentifier=not set`, and the designated requirement `identifier "dev.aichatrooms.app" and certificate leaf = H"6d34f2e5…"`, the SHA-1 of `src-tauri/macos-release-cert.pem` (`docs/design-updater.md`, section 13). The two versions have different CDHashes (`25983043…` and `66dc4898…`) and the same designated requirement. `macos_verify` found the SHA-256 of `macos_sign` for the DMG and for the update file, read the version and the designated requirement of the app in both, and the smoke test passed on the app of the DMG. `SHA256SUMS` of each pre-release has the same SHA-256 for the DMG and the update file, so the release holds the files of `release-macos-signed`.
+- **The Android signature** (the log of `sign_apk`). "V3.0 Signer: certificate DN: CN=AI Chatrooms" and "sign-apk: signed/AI-Chatrooms_0.2.0-rc.1_android-arm64.apk is signed with the certificate 5c8753ca…41941f", and the same certificate for rc.2. That value is the one of `mobile/scripts/android-cert.sha256` (PR #659). These are the first `.apk` files with the release key (`docs/phone.md`, "P0").
+- **The pre-releases.** The draft of rc.1 had 13 files and the pre-release flag. Each published pre-release has 13 files: the DMG, the macOS update file and its `.sig`, the NSIS installer and its `.sig`, the AppImage and its `.sig`, the sources of the AppImage, the `.deb`, the `.apk`, the `.ipa`, `latest.json` and `SHA256SUMS`. After each publish, `releases/latest` still gave `v0.1.0`.
+- **`latest.json`.** Each published `latest.json` holds the three platforms (`darwin-aarch64-app`, `windows-x86_64-nsis`, `linux-x86_64-appimage`), the version of its tag, and the notes (555 characters).
+- **The version text.** `0.2.0-rc.N` built and passed the checks of each build job: the NSIS installer, the `.deb`, the AppImage, the macOS app, the Android `.apk` and the iPhone `.ipa`.
+- **`mobile.yml`.** The push of each tag started it (its trigger `push: tags: ["v*"]`). The run for `v0.2.0-rc.1` (53082095775) passed.
+
+**What the runs proved for the first time** (`docs/design-updater.md`, section 10.2, "Not proven until the first run from a tag"):
+
+- The job `macos_sign` with the real secrets of the environment and the committed `macos-release-cert.pem`, and its approval in `release-signing`.
+- The job `sign` with the real update key (owner step S3), after `macos_sign` and `macos_verify`.
+- The job `sign_apk` with the real Android key (owner step P0).
+- The attestation (`attest`) and the draft (`release`) with the files of `release-macos-signed`, and the pre-release flag of a version with a `-`.
+- The version text `0.2.0-rc.N` in each package (before: "Not tested" in `docs/design-updater.md`, section 12.4).
+
+#### The proof on the Mac of the owner
+
+- The machine: Apple silicon, macOS 27.2.1.
+- The install: the `.dmg` of the pre-release rc.1, through the browser, into `/Applications`.
+- The start: the `open --env ...` command of `docs/design-updater.md`, section 12.4, step 4, with the throwaway data directory and the endpoint of rc.2.
+- The room: two members, one agent and the moderator, both on Claude Code (CLI version 2.1.358, on the subscription login).
+
+The three tries, in order, with the lines of the app log:
+
+| Step | What the log shows |
+| --- | --- |
+| The start of rc.1 | 13:02:27: rc.1 starts. "the update endpoint comes from AICHATROOMS_UPDATE_ENDPOINT". The line "data directory" names the throwaway data directory with `source=Override`. 13:02:39: "a newer version is available version=0.2.0-rc.2 action=Install" |
+| Try 1: the network off during the download | 18:55:28 and 18:55:31: "the download of the update failed" (two clicks). The same rc.1 process went on, and its members ran turns from 18:56:04 to 18:56:11 |
+| Try 2: "Restart when they finish" | 18:56:12.28: "the hold on new work is on". 18:56:14.30: "the core stops for the install to=0.2.0-rc.2". 18:56:14.75: "the update is installed; the app starts again". 18:56:15.30: "the core starts version=0.2.0-rc.2", about 1 s after the stop of the core. The new start: the line "data directory" names the throwaway data directory with `source=Override`; "the last start installed an update"; "the database copy is made version=0.2.0-rc.2"; the startup sweep killed 0; "recovery is done reset_to_pending=0 failed=0 interrupted_turns=0"; each member started its agent with `resume=true` and the same session as before, and was idle in less than 1 s. No agent worked at the hold (the check of step 6 below) |
+| A new install of rc.1 | 18:56:40: the owner quits the app. The owner installs rc.1 again and starts it (18:57:11). rc.1 makes its own database copy at that start. 18:57:23: the offer |
+| Try 3: "Restart now" | One member was in the state running when the hold came on and the core stopped for the install (18:57:41.22). One `claude` process ended with code 143. 18:57:41.57: installed. 18:57:41.98: the rc.2 core starts. The new start: the line "data directory" names the throwaway data directory; "the last start installed an update"; a database copy for 0.2.0-rc.2; "recovery is done reset_to_pending=0 failed=0 interrupted_turns=0"; both members resumed the same sessions, and both ran turns after the update (running, then idle) |
+
+The whole log has 0 lines of the level ERROR and 4 lines of the level WARN. Each WARN line is "the version of the CLI is not a tested version" (one for each start). After each update, the provider check gave `credential=subscription` for both CLIs.
+
+What the orchestrator agent read on the Mac after the tries, with the word of the owner: the installed app has the `CFBundleShortVersionString` `0.2.0-rc.2`. The only processes of the app were the rc.2 app, its watchdog and two `claude` children of it, and no process of rc.1 was left. `backups/` (mode 0700) held one file, `before-0.2.0-rc.2-20270101T185742Z.db` (mode 0600).
+
+The checks of section 12.4, step 6:
+
+| Check | Result | Source |
+| --- | --- | --- |
+| The question names the agent | Yes | The statement of the owner only (not in the log) |
+| "Restart when they finish" waits | Not shown | The owner chose "Restart when they finish", and the hold came on at 18:56:12.28, about 1 s after the last turn ended. The core stopped 2.02 s after the hold. The waiting step (`run_waiting`, `src-tauri/src/update/mod.rs`) goes on to the install only after two empty answers 2 s apart, and a first answer that names an agent adds at least 2 s more. So no agent worked when the hold came on, and the wait for a running turn did not run. The install and the restart as rc.2 followed |
+| The app starts again as rc.2 | Yes, in tries 2 and 3 | The log; the installed app has the version `0.2.0-rc.2` |
+| The line "data directory" of the new start names the throwaway folder | Yes, in tries 2 and 3 | The log |
+| The room goes on | Yes | The log: each member resumed the same session. After "Restart now", both members ran turns |
+| The settings show rc.2 | Yes | The statement of the owner only (not in the log) |
+| No process of rc.1 is left | Yes | The process list that the agent read |
+| The agent can still read its CLI login | Yes, for Claude Code | The log: `credential=subscription` after each update, and turns after the update |
+| A database copy for rc.2 exists | Yes | The log and `backups/` |
+
+Step 7 (one time "Restart now", one time the network off during the download) is tries 3 and 1.
+
+#### Not done, and the limits
+
+- Owner decision of 1 January 2027: macOS alone is sufficient for `v0.2.0`. So these parts of step 8 did not run: the same tries on Windows and with the AppImage, the `.deb` that must open the release page, and the optional cancel of the Windows installer. No person ran an update of the Windows or the Linux build between two published releases. A Windows user with UAC on (`docs/design-updater.md`, section 12.3) is thus still not covered.
+- Not tried: an install of the `.deb` of `0.2.0-rc.N` over `0.2.0` (`dpkg` sorts `0.2.0-rc.N` after `0.2.0`).
+- The wait of "Restart when they finish" for a running turn did not run in the proof: no agent worked when the hold came on (the check of step 6 above). The turns before try 2 lasted about 7 s (18:56:04 to 18:56:11), not the "task that takes some minutes" of step 5. The wait is covered only by the tests of `src-tauri/tests/update_service.rs`, for example `restart_when_they_finish_waits_for_two_empty_answers`, with a core that answers the hold from a script and no real agent. The hub side of the hold runs in `src-tauri/tests/update_hold.rs` with the real supervisor and `FakeProvider` agents.
+- Only by the statement of the owner: the text of the question (that it names the agent), and that the settings showed rc.2.
+- The record has no fact on the notification permission or the folder permissions of macOS after an update, or on a quit through the menu or the window during the install.
+- The update started from rc.1, a version with the release certificate. It was not an update from `v0.1.0` (the ad-hoc signature), and `v0.1.0` has no updater.
+- One Mac, one macOS version, one run of each try. The room had only Claude Code members, on a version of the CLI that is not a tested version.
+
+**What the proof settles.** On macOS, the updater works for a release build with the real update key, the release certificate and the real files of GitHub: the offer, a failed download that leaves the old version running, the hold with nobody at work, a stop of a running turn by "Restart now", the install, the restart in the new version with the same data directory, the database copy, the recovery and the resume of the sessions. This is the macOS part of the last line of "Done when" of #485, and the owner accepted macOS alone for `v0.2.0`. The steps that remain for the release are in `docs/design-updater.md`, section 12.4, step 9: raise the version to `0.2.0`, make the release from its tag, publish it, and delete the two pre-releases.

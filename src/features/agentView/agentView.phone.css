@@ -1,0 +1,43 @@
+/*
+ * The phone form of the view "Agents" (AgentView.tsx; docs/design-phone.md,
+ * section 14.2): the select for the agent at the top with the whole width,
+ * the actions under it, and the history with the whole width. As on the
+ * desktop, no rule hides or cuts a text (docs/design-agent-view.md, section
+ * 4.3): a long line wraps, and code scrolls in its own box.
+ */
+
+[data-form="phone"] .agent-view-head {
+  padding: var(--space-2) var(--space-3);
+  font-size: 1rem;
+}
+
+[data-form="phone"] .agent-view-select {
+  flex: 1 1 100%;
+  min-width: 0;
+}
+
+[data-form="phone"] .agent-view-select select {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: none;
+}
+
+[data-form="phone"] .agent-view-actions {
+  gap: var(--space-2);
+  margin-inline-start: 0;
+}
+
+[data-form="phone"] .agent-view-actions button {
+  padding-inline: var(--space-3);
+  font-size: 1rem;
+}
+
+[data-form="phone"] .agent-history-scroll {
+  overflow-x: hidden;
+  padding: var(--space-2) var(--space-3);
+}
+
+[data-form="phone"] .agent-show-all {
+  margin-top: var(--space-1);
+  color: var(--color-text);
+}

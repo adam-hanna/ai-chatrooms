@@ -14,7 +14,9 @@
 //! commands (`docs/design-m3.md`, section 11) and the M4 commands
 //! `ClaimUrgent` and `DeleteRoom` (`docs/design-m4.md`, sections 7.4 and
 //! 8.3). `control.rs` holds `ModeratorControl`, the control tools of the
-//! moderator (#459, `docs/design-agent-view.md`, section 6.3). The hub never
+//! moderator (#459, `docs/design-agent-view.md`, section 6.3). `hold.rs`
+//! holds `SetUpdateHold`, the hold on new work of the updater
+//! (`docs/design-updater.md`, section 7.1). The hub never
 //! waits for the supervisor (section 8.3). Provider names stay out of this
 //! module.
 
@@ -26,8 +28,9 @@ use crate::model::{
     AgentSettings, ContextRequest, ContextRevs, ContextTrigger, ControlKind, ControlStatus,
     DecisionDraft, Hold, InputId, MAX_CONTROLS_PER_AGENT_HOUR, MAX_CONTROLS_PER_ROOM_HOUR,
     MemberId, MemberKind, MemberState, MemberStatus, MemberView, MessageDraft, MessageKind,
-    NewMember, NewModerator, NewRoom, PostReceipt, RoomAction, RoomEvent, RoomEventKind, RoomId,
-    RoomPatch, RoomSnapshot, RoomState, RoomSummary, RoutingState, Seq, StopBy, TurnId,
+    NewMember, NewModerator, NewRoom, PermissionPreset, PostReceipt, RoomAction, RoomEvent,
+    RoomEventKind, RoomId, RoomPatch, RoomSnapshot, RoomState, RoomSummary, RoutingState, Seq,
+    StopBy, TurnId, WorkingMember,
 };
 use crate::store::{DeletedRoom, InputOutcome, StoreError};
 
@@ -35,13 +38,14 @@ pub mod actor;
 pub mod batch;
 pub mod control;
 pub mod guardrails;
+mod hold;
 pub mod lifecycle;
 pub mod members;
 pub mod moderation;
 pub mod routing;
 pub mod validate;
 
-pub use actor::{HubOptions, spawn_hub, spawn_hub_with};
+pub use actor::{HubOptions, HubStart, spawn_hub, spawn_hub_with, spawn_hub_with_start};
 
 /// The capacity of the command channel of the hub.
 pub const HUB_CHANNEL_CAPACITY: usize = 256;
@@ -92,6 +96,15 @@ pub enum HubCommand {
         action: RoomAction,
         reply: Reply<RoomSummary>,
     },
+    /// Issue #500 (`docs/design-m3.md`, section 19.3): the room switch
+    /// "Full auto for every agent". `expected` is the value that the form
+    /// of the caller loaded.
+    SetRoomFullAuto {
+        room: RoomId,
+        on: bool,
+        expected: bool,
+        reply: Reply<RoomSummary>,
+    },
     AddMember {
         room: RoomId,
         member: NewMember,
@@ -134,10 +147,13 @@ pub enum HubCommand {
         reply: Reply<()>,
     },
     // M3 (`docs/design-m3.md`, section 11.1).
-    /// Edit of a running agent (section 10.1).
+    /// Edit of a running agent (section 10.1). Phone issue 1.3
+    /// (`docs/design-phone.md`, section 11.2): `expected_preset` is the
+    /// preset that the form of the caller loaded.
     EditMember {
         member: MemberId,
         settings: AgentSettings,
+        expected_preset: PermissionPreset,
         reply: Reply<MemberView>,
     },
     /// `seen` := the smaller value of `seen` and `card` (section 8.5).
@@ -203,6 +219,18 @@ pub enum HubCommand {
         target: String,
         action: ControlAction,
         reply: Reply<ControlReceipt>,
+    },
+    // The updater (`docs/design-updater.md`, section 7.1): `hold.rs`.
+    /// Turns the hold on new work on or off. The flag is in memory only, so
+    /// a restart of the app always starts with no hold. The answer is each
+    /// active agent, also the moderator, that still works: an `in_turn`
+    /// delivery, or the state `starting`, `running`, `needs_approval` or
+    /// `compacting`. A second `on` or a second `off` changes nothing and
+    /// gives the list again. The change from on to off wakes each active
+    /// agent of each room that is not closed.
+    SetUpdateHold {
+        on: bool,
+        reply: Reply<Vec<WorkingMember>>,
     },
 }
 
@@ -584,7 +612,25 @@ pub enum HubError {
         "you used {MAX_CONTROLS_PER_ROOM_HOUR} control actions in this room in the last hour; ask the human"
     )]
     RoomControlLimit,
+    // Issue #500 (`docs/design-m3.md`, section 19.3; `docs/design-phone.md`,
+    // section 11.2).
+    /// The stored value differs from the value that the form of the caller
+    /// loaded. The hub wrote nothing. The command gives the error kind
+    /// `conflict`.
+    #[error("This changed in the meantime. Look at the new values and try again.")]
+    Changed,
+    // The updater (`docs/design-updater.md`, section 7.1).
+    /// The hold on new work is on: the app installs an update and starts
+    /// again. The hub refuses Start room (`CreateRoom`), Resume and Reopen,
+    /// Add agent and the moderator tools `compact` and `restart`. The
+    /// commands of section 7.1 that read `UpdateHold` give the same text.
+    #[error("{UPDATE_HOLD_TEXT}")]
+    AppUpdating,
 }
+
+/// The updater (`docs/design-updater.md`, section 7.1): the text of each
+/// refusal of the hold on new work, for the UI and for a tool error.
+pub const UPDATE_HOLD_TEXT: &str = "The app is about to update. Try again after the restart.";
 
 /// The handle of the hub task. Clones send to the same task.
 #[derive(Debug, Clone)]
@@ -716,6 +762,29 @@ impl HubHandle {
             .await
     }
 
+    /// Issue #500 (`docs/design-m3.md`, section 19.3): turns the room switch
+    /// "Full auto for every agent" on or off. `expected` is the value that
+    /// the form of the caller loaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HubError`]: [`HubError::Changed`] when the stored value
+    /// is not `expected`.
+    pub async fn set_room_full_auto(
+        &self,
+        room: RoomId,
+        on: bool,
+        expected: bool,
+    ) -> Result<RoomSummary, HubError> {
+        self.request(|reply| HubCommand::SetRoomFullAuto {
+            room,
+            on,
+            expected,
+            reply,
+        })
+        .await
+    }
+
     /// Pauses, resumes, closes or reopens a room.
     ///
     /// # Errors
@@ -838,19 +907,24 @@ impl HubHandle {
     }
 
     /// Replaces the settings of an active agent (`docs/design-m3.md`,
-    /// section 10.1).
+    /// section 10.1). `expected_preset` is the preset that the form of the
+    /// caller loaded (phone issue 1.3; `docs/design-phone.md`, section
+    /// 11.2).
     ///
     /// # Errors
     ///
-    /// Returns a [`HubError`].
+    /// Returns a [`HubError`]: [`HubError::Changed`] when the stored preset
+    /// of the agent is not `expected_preset`. The hub then wrote nothing.
     pub async fn edit_member(
         &self,
         member: MemberId,
         settings: AgentSettings,
+        expected_preset: PermissionPreset,
     ) -> Result<MemberView, HubError> {
         self.request(|reply| HubCommand::EditMember {
             member,
             settings,
+            expected_preset,
             reply,
         })
         .await
@@ -999,6 +1073,19 @@ impl HubHandle {
         .await
     }
 
+    /// The updater (`docs/design-updater.md`, section 7.1): turns the hold
+    /// on new work on or off (`HubCommand::SetUpdateHold`). Returns the
+    /// agents that still work.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`HubError`]: [`HubError::Store`] when the read of the
+    /// list fails. The flag changed also then.
+    pub async fn set_update_hold(&self, on: bool) -> Result<Vec<WorkingMember>, HubError> {
+        self.request(|reply| HubCommand::SetUpdateHold { on, reply })
+            .await
+    }
+
     /// Asks the hub to handle its queue and stop. Returns when it stopped, or
     /// at once when it already stopped.
     pub async fn shutdown(&self) {
@@ -1129,6 +1216,8 @@ mod tests {
         let (hub, mut rx) = HubHandle::channel(8);
         let snapshot = RoomSnapshot {
             room: RoomSummary {
+                full_auto_ending: false,
+                full_auto: false,
                 id: RoomId::from("r"),
                 name: "n".into(),
                 brief: String::new(),
@@ -1185,6 +1274,7 @@ mod tests {
             seen
         });
         let spec = NewRoom {
+            full_auto: false,
             name: "n".into(),
             brief: String::new(),
             repo_path: "/repo".into(),
@@ -1477,6 +1567,30 @@ mod tests {
         answerer.await.unwrap();
         assert_eq!(ControlAction::StopTurn.kind(), ControlKind::StopTurn);
         assert_eq!(ControlAction::Restart.kind(), ControlKind::Restart);
+    }
+
+    /// The updater (`docs/design-updater.md`, section 7.1):
+    /// `set_update_hold` sends its command, and the caller gets the reply.
+    #[tokio::test]
+    async fn set_update_hold_sends_its_command() {
+        let (hub, mut rx) = HubHandle::channel(4);
+        let answerer = tokio::spawn(async move {
+            let Some(HubCommand::SetUpdateHold { on, reply }) = rx.recv().await else {
+                panic!("the first command is not SetUpdateHold");
+            };
+            assert!(on);
+            reply
+                .send(Ok(vec![WorkingMember {
+                    room: "billing".into(),
+                    member: "impl".into(),
+                    state: MemberState::Running,
+                }]))
+                .unwrap();
+        });
+        let working = hub.set_update_hold(true).await.unwrap();
+        assert_eq!(working.len(), 1);
+        assert_eq!(working[0].state, MemberState::Running);
+        answerer.await.unwrap();
     }
 
     /// Each M2 method sends its command, and the caller gets the reply.

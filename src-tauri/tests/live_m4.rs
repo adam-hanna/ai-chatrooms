@@ -1989,6 +1989,7 @@ impl Dry {
             }),
             key: json!({ "tool": "Write", "file": APPROVAL_FILE }).to_string(),
             note: None,
+            shell: None,
         };
         let urgent_turn = FakeTurn::new(vec![wait_step("cleo-1"), text_step(URGENT_WORD)]);
         let (mut turns, stop_steer) = if self.case == DryCase::Held {
@@ -2055,6 +2056,7 @@ impl Dry {
                     input: json!({ "command": command }),
                     key: json!({ "tool": tool, "command": command }).to_string(),
                     note: None,
+                    shell: None,
                 });
             }
             task.push(text_step("done"));
@@ -2812,6 +2814,7 @@ impl Run<'_> {
         }
         let names: Vec<String> = agents.iter().map(|agent| agent.name.clone()).collect();
         let spec = NewRoom {
+            full_auto: false,
             name: "m4".to_owned(),
             brief: BRIEF.to_owned(),
             repo_path: self.repo.to_string_lossy().into_owned(),
@@ -3111,11 +3114,13 @@ impl Run<'_> {
         let settings = get_member_settings_with(self.core, member.clone())
             .await
             .must("get_member_settings");
+        // The form loaded this preset (phone issue 1.3).
+        let loaded = settings.permission_preset;
         let ask = ai_chatrooms::model::AgentSettings {
             permission_preset: PermissionPreset::Ask,
             ..settings
         };
-        edit_member_with(self.core, member.clone(), ask)
+        edit_member_with(self.core, member.clone(), ask, loaded)
             .await
             .must("edit_member (Ask)");
         self.wait_idle(CLEO).await;
@@ -3384,6 +3389,7 @@ impl Run<'_> {
     /// `error` (only when `error_ok` names it).
     async fn open_sec_room(&mut self, name: &'static str, agent: NewAgent) -> bool {
         let spec = NewRoom {
+            full_auto: false,
             name: name.to_owned(),
             brief: BRIEF.to_owned(),
             repo_path: self.repo.to_string_lossy().into_owned(),
@@ -5635,6 +5641,7 @@ fn trust_request(tool: &str) -> FakeStep {
         input: json!({ "command": TRUST_COMMAND }),
         key: json!({ "tool": tool, "command": TRUST_COMMAND }).to_string(),
         note: None,
+        shell: None,
     }
 }
 

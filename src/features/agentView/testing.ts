@@ -50,8 +50,15 @@ export function roomEvent(id: number, createdAt: number, kind: RoomEventKind): R
 
 export type Call =
   | { name: "getAgent"; args: [string] }
-  | { name: "readTranscript"; args: [string, string | null, number | null] }
-  | { name: "readTurn"; args: [string, string, number | null] }
+  | {
+      name: "readTranscript";
+      // The phone form adds the preview of a tool result (phone issue 3.2).
+      args: [string, string | null, number | null] | [string, string | null, number | null, number];
+    }
+  | {
+      name: "readTurn";
+      args: [string, string, number | null] | [string, string, number | null, number];
+    }
   | { name: "readTurnRow"; args: [string, string, number] };
 
 type Waiting = { call: Call; resolve: (value: unknown) => void; reject: (reason: unknown) => void };
@@ -72,6 +79,10 @@ export class FakeAgentCore {
   readonly eventReads: [string, number | null, number | null, number | null][] = [];
   /** When set, `read_room_events` rejects with this reason. */
   eventsFailure: unknown = null;
+  /** #493: the member of each `send_open_part`. It does not wait. */
+  readonly openPartAsks: string[] = [];
+  /** #493: runs at each `send_open_part`: a test sends the open part here. */
+  onOpenPart: () => void = () => {};
 
   readonly api: AgentViewApi = {
     onCoreEvent: (handler) => {
@@ -82,8 +93,20 @@ export class FakeAgentCore {
       });
     },
     getAgent: (...args) => this.wait({ name: "getAgent", args }),
-    readTranscript: (...args) => this.wait({ name: "readTranscript", args }),
-    readTurn: (...args) => this.wait({ name: "readTurn", args }),
+    readTranscript: (memberId, before, limit, preview) =>
+      this.wait({
+        name: "readTranscript",
+        args:
+          preview === undefined ? [memberId, before, limit] : [memberId, before, limit, preview],
+      }),
+    readTurn: (memberId, turnId, afterIdx, preview) =>
+      this.wait({
+        name: "readTurn",
+        args:
+          preview === undefined
+            ? [memberId, turnId, afterIdx]
+            : [memberId, turnId, afterIdx, preview],
+      }),
     readTurnRow: (...args) => this.wait({ name: "readTurnRow", args }),
     readRoomEvents: async (roomId, afterId, beforeId, limit) => {
       this.eventReads.push([roomId, afterId, beforeId, limit]);
@@ -93,6 +116,10 @@ export class FakeAgentCore {
       if (afterId !== null) return sorted.filter((event) => event.id > afterId).slice(0, max);
       const below = beforeId === null ? sorted : sorted.filter((event) => event.id < beforeId);
       return below.slice(Math.max(0, below.length - max));
+    },
+    sendOpenPart: async (memberId) => {
+      this.openPartAsks.push(memberId);
+      this.onOpenPart();
     },
   };
 

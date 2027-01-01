@@ -20,10 +20,12 @@ import type { RoomSummary } from "../../bindings/RoomSummary";
 import type { RoutingState } from "../../bindings/RoutingState";
 import { errorText } from "../../core/coreText";
 import { toCoreError } from "../../core/errors";
+import { platform } from "../../core/platform";
 import { isRemoved } from "../../state/members";
 import { Markdown, PlainBody } from "../markdown/Markdown";
 import { PresetWarningBadge } from "../members/PresetWarningBadge";
-import { type PresetWarning, presetWarning } from "../members/presetWarning";
+import { memberWarning, type PresetWarning } from "../members/presetWarning";
+import { BadgeHint } from "../room/TapHint";
 import { CloseControls, ContinueControl, GateControls, Parts } from "./Controls";
 import {
   activeModerator,
@@ -51,8 +53,9 @@ import {
   waitingCountText,
   waitsAtGate,
 } from "./describe";
-import { Filters } from "./Filters";
+import { Filters, PhoneFilters } from "./Filters";
 import "./timeline.css";
+import "./timeline.phone.css";
 
 /** The count of messages that the timeline shows at first, and adds for each "Show older". */
 export const PAGE_SIZE = 200;
@@ -153,6 +156,7 @@ class TimelineBoundary extends Component<TimelineProps, { failed: boolean }> {
                   replies: NO_REPLIES,
                   roomOpen: false,
                   roomState: this.props.room.state,
+                  roomFullAuto: this.props.room.fullAuto,
                   moderator: null,
                 },
                 false,
@@ -621,6 +625,7 @@ function TimelineView(props: TimelineProps): JSX.Element {
     replies,
     roomOpen: room.state !== "closed",
     roomState: room.state,
+    roomFullAuto: room.fullAuto,
     moderator: moderatorMember,
   };
   // An event before the first shown message shows at the top when it comes
@@ -679,7 +684,11 @@ function TimelineView(props: TimelineProps): JSX.Element {
           </button>
         </div>
       )}
-      <Filters members={members} filter={filter} onChange={changeFilter} />
+      {platform.form === "phone" ? (
+        <PhoneFilters members={members} filter={filter} onChange={changeFilter} />
+      ) : (
+        <Filters members={members} filter={filter} onChange={changeFilter} />
+      )}
       <section
         ref={scroller}
         className="timeline-scroll"
@@ -790,6 +799,8 @@ type RowContext = {
   /** The room is not closed: a closed room refuses each decision. */
   roomOpen: boolean;
   roomState: RoomState;
+  /** The room switch "Full auto for every agent" (#500): the badge of each agent. */
+  roomFullAuto: boolean;
   /** The active moderator, for the line of a message that waits. */
   moderator: MemberView | null;
 };
@@ -822,7 +833,7 @@ function rowOf(message: MessageView, context: RowContext, formatted: boolean): R
     // The one rule of the app (design 8.4, "The safety badge"): it fails
     // closed, so an agent with no preset or an unknown preset shows "Safety
     // unknown". A sender that the members do not hold shows no badge.
-    warning: sender === undefined ? null : presetWarning(sender.permissionPreset, sender.kind),
+    warning: sender === undefined ? null : memberWarning(sender, context.roomFullAuto),
     kind: message.kind,
     urgent: message.urgent,
     recipients: recipientNames(message, members),
@@ -1143,7 +1154,12 @@ function MessageHeader(props: { row: Row }): JSX.Element {
       {row.senderRole.length > 0 && <bdi className="timeline-role">{row.senderRole}</bdi>}
       {row.own && <span className="badge">You</span>}
       {row.removed && <span className="badge">Removed</span>}
-      {row.warning !== null && <PresetWarningBadge warning={row.warning} />}
+      {row.warning !== null &&
+        (platform.form === "phone" ? (
+          <BadgeHint warning={row.warning} />
+        ) : (
+          <PresetWarningBadge warning={row.warning} />
+        ))}
       <span className={`badge timeline-kind timeline-kind-${row.kind}`}>
         {KIND_LABELS[row.kind]}
       </span>

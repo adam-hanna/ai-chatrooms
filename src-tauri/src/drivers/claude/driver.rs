@@ -70,19 +70,20 @@ use super::parser::{
     StreamParser, bus_status, models_from_initialize, route_from_account, split_mcp_servers,
 };
 use super::permissions::{
-    NO_TURN_MESSAGE, TOO_LARGE_MESSAGE, UNREADABLE_MESSAGE, answer_payload, deny_payload, match_key,
+    NO_TURN_MESSAGE, TOO_LARGE_MESSAGE, UNREADABLE_MESSAGE, answer_payload, deny_payload,
+    match_key, shell_request,
 };
 use super::protocol::{
     ControlBody, ControlFailure, ControlRequest, MAX_ERROR_BYTES, MAX_LINE_BYTES, ProtocolError,
     control_request, control_success, plain_name, redact_token_paths, truncate, user_message,
 };
 use super::sessions;
-use crate::bus_mcp::SERVER_NAME;
+use crate::bus_mcp::{SERVER_NAME, with_peer_cause};
 use crate::cli_env::AgentEnv;
 use crate::drivers::{
-    AgentDriver, Capabilities, Decision, DriverContext, DriverError, DriverEvent, DriverResult,
-    ErrorKind, LaunchConfig, ModelInfo, ModelList, PermissionRequest, SessionSummary, StartCheck,
-    StopReason, TurnInput,
+    AgentDriver, BusPeer, BusUrl, Capabilities, Decision, DriverContext, DriverError, DriverEvent,
+    DriverResult, ErrorKind, LaunchConfig, ModelInfo, ModelList, PeerProcess, PermissionRequest,
+    SessionSummary, StartCheck, StopReason, TurnInput,
 };
 use crate::model::{
     Effort, InputId, MemberId, PermissionId, PermissionPreset, Route, SessionId, TurnId,
@@ -315,6 +316,10 @@ struct State {
     init_seen: bool,
     /// A check before `SessionReady` failed: the reason for `start`.
     fatal: Option<&'static str>,
+    /// #431: the bus URL of the session, for the mark of its bind slot
+    /// (`BusPeer::refused`) in the check of a `system/init`. `None` for a
+    /// process with no bus (the model probe).
+    bus_url: Option<BusUrl>,
     /// The process exited: its exit code.
     exited: Option<Option<i32>>,
     stderr: StderrFacts,
@@ -697,6 +702,10 @@ struct Session {
     /// Removed on a drop. The reader also removes it when the process exits.
     _launch_dir: Option<LaunchDir>,
     next_request: u64,
+    /// #431: the record of this process for the peer check of the bus, bound
+    /// to the token of the session at the spawn. `None` for a process with
+    /// no bus (the model probe).
+    peer: Option<Arc<PeerProcess>>,
 }
 
 impl Drop for Session {
@@ -715,6 +724,9 @@ struct SpawnPlan {
     cwd: PathBuf,
     launch_dir: Option<LaunchDir>,
     session_id: Option<SessionId>,
+    /// #431: the bus URL whose bind slot gets this process. `None` for a
+    /// process with no bus (the model probe).
+    bus_url: Option<BusUrl>,
 }
 
 /// The end of the wait for one step: the earlier of the step limit and the
@@ -743,6 +755,12 @@ impl Session {
         let child = driver.spawner.spawn(spec).await?;
         let pid = child.control.pid();
         tracing::info!(member = %driver.member, pid, "claude: the process started");
+        // #431 (`docs/design-agent-identity.md`, section 7.2): each process
+        // gets its own record, from the identity that `process/` recorded.
+        let peer = plan
+            .bus_url
+            .as_ref()
+            .map(|_| PeerProcess::new(child.control.identity()));
 
         let (stop_tx, stop_rx) = mpsc::channel(1);
         let (exit_tx, exit_rx) = watch::channel(None);
@@ -757,6 +775,7 @@ impl Session {
                 route: Some(driver.route),
                 // M4: a refusal of the API key is not a plain failed turn.
                 parser: StreamParser::for_route(driver.route),
+                bus_url: plan.bus_url.clone(),
                 ..State::default()
             },
         ));
@@ -787,14 +806,23 @@ impl Session {
                 },
             )),
         ];
-        Ok(Session {
+        let session = Session {
             shared,
             writer: write_tx,
             exit: exit_rx,
             tasks,
             _launch_dir: plan.launch_dir,
             next_request: 0,
-        })
+            peer,
+        };
+        // #431: the bind, before the first `await` after the spawn. The bus
+        // makes a request of the CLI wait for it (`BIND_WAIT`). A slot that
+        // holds another live process refuses the bind: the drop of the
+        // session then stops this process.
+        if let (Some(url), Some(peer)) = (&plan.bus_url, &session.peer) {
+            url.peer().bind(Arc::clone(peer))?;
+        }
+        Ok(session)
     }
 
     /// Writes one line to stdin, with the limit `limit`.
@@ -1642,6 +1670,7 @@ fn on_permission_request(state: &mut State, request: ControlRequest) {
         return;
     };
     let key = match_key(&tool, &input);
+    let shell = shell_request(&tool, &input);
     tracing::debug!(tool = %plain_name(&tool), "claude: a permission request waits");
     state.requests.push(OpenRequest {
         id: request.request_id.clone(),
@@ -1655,6 +1684,7 @@ fn on_permission_request(state: &mut State, request: ControlRequest) {
             input,
             key,
             note: None,
+            shell,
         },
     )));
 }
@@ -1786,7 +1816,17 @@ fn check_init(state: &mut State, info: &InitInfo) {
                 (_, others) if !others.is_empty() => {
                     Some("An MCP server other than the bus started.")
                 }
-                (None, _) => Some("The bus MCP server is not in the `system/init` of the turn."),
+                (None, _) => Some(
+                    if state
+                        .bus_url
+                        .as_ref()
+                        .is_some_and(|url| url.peer().refused())
+                    {
+                        INIT_BUS_REFUSED.as_str()
+                    } else {
+                        INIT_BUS_MISSING
+                    },
+                ),
                 (Some(_), _) => None,
             },
         }
@@ -2275,7 +2315,8 @@ impl ClaudeDriver {
         if thinking_display {
             built = built.with_thinking_display();
         }
-        let Launch { args, extra_env } = built;
+        // #431, R3: loopback goes around a proxy.
+        let Launch { args, extra_env } = built.with_loopback_no_proxy(&self.env);
         launch::write_launch_files(&dir, cfg).map_err(|error| {
             remove_launch_dir(&dir);
             DriverError::Process(ProcessError::Io(error))
@@ -2286,6 +2327,7 @@ impl ClaudeDriver {
             cwd: cfg.cwd.clone(),
             launch_dir: Some(LaunchDir(dir)),
             session_id: Some(id.clone()),
+            bus_url: Some(cfg.bus_url.clone()),
         };
         // The session is stored before the first await of a check, so that
         // `shutdown` after a dropped call stops the process.
@@ -2311,7 +2353,17 @@ impl ClaudeDriver {
         self.models = Some(models);
 
         // 2. `mcp_status`: the bus is connected, and no other server runs.
-        check_bus(session, &limits, deadline, resume.as_ref()).await?;
+        // #431: a failed bus check names the cause when the bus refused a
+        // request of this CLI.
+        check_bus(session, &limits, deadline, resume.as_ref())
+            .await
+            .map_err(|error| peer_cause(error, cfg.bus_url.peer()))?;
+        // #431: the start check passed, before `SessionReady` and so before
+        // the first turn of this process: only the process that connected
+        // (or the leader) passes the bus from now.
+        if let Some(peer) = &session.peer {
+            peer.seal();
+        }
 
         // 3. `SessionReady`, one time.
         let target = {
@@ -2357,6 +2409,7 @@ impl ClaudeDriver {
             cwd: self.scratch_dir.clone(),
             launch_dir: None,
             session_id: None,
+            bus_url: None,
         };
         let limits = self.limits.clone();
         let deadline = Instant::now() + limits.open;
@@ -3047,6 +3100,30 @@ fn check_model_values(
     Ok(())
 }
 
+/// #431: the text of a failed check of a `system/init` with no bus.
+const INIT_BUS_MISSING: &str = "The bus MCP server is not in the `system/init` of the turn.";
+
+/// #431: [`INIT_BUS_MISSING`] with the cause, when the bus refused a request
+/// of the CLI (`docs/design-agent-identity.md`, section 7.5).
+static INIT_BUS_REFUSED: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| with_peer_cause(INIT_BUS_MISSING.to_owned(), true));
+
+/// #431: a failed bus check (`StartCheck::BusConnection`) with the cause and
+/// the next step when the bus refused a request of this CLI (`peer` has the
+/// mark). Each other error stays as it is.
+fn peer_cause(error: DriverError, peer: &BusPeer) -> DriverError {
+    match error {
+        DriverError::StartCheck {
+            check: StartCheck::BusConnection,
+            message,
+        } => DriverError::StartCheck {
+            check: StartCheck::BusConnection,
+            message: with_peer_cause(message, peer.refused()),
+        },
+        other => other,
+    }
+}
+
 /// The `mcp_status` checks: no MCP server but the bus, and the bus is
 /// connected. While the bus is `pending`, ask again until
 /// `limits.bus_connect` or the deadline of `start`. A wait that ends while
@@ -3273,6 +3350,42 @@ impl Drop for ClaudeDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #431: the check of a `system/init` with no bus names the cause only
+    /// when the bus refused a request of the CLI, and a bus error of the
+    /// start checks gets the cause only with the mark. Other errors stay.
+    #[test]
+    fn the_cause_of_a_refusal_comes_only_with_the_mark() {
+        use crate::bus_mcp::PEER_REFUSED_CAUSE;
+        assert!(INIT_BUS_REFUSED.starts_with(INIT_BUS_MISSING));
+        assert!(INIT_BUS_REFUSED.ends_with(PEER_REFUSED_CAUSE));
+        assert!(!INIT_BUS_MISSING.contains(PEER_REFUSED_CAUSE));
+        let bus_error = || DriverError::StartCheck {
+            check: StartCheck::BusConnection,
+            message: "The bus MCP server is not connected".to_owned(),
+        };
+        let slot = BusPeer::default();
+        let DriverError::StartCheck { message, .. } = peer_cause(bus_error(), &slot) else {
+            panic!("a start check");
+        };
+        assert_eq!(message, "The bus MCP server is not connected");
+        slot.mark_refused();
+        let DriverError::StartCheck { message, .. } = peer_cause(bus_error(), &slot) else {
+            panic!("a start check");
+        };
+        assert_eq!(
+            message,
+            format!("The bus MCP server is not connected. {PEER_REFUSED_CAUSE}")
+        );
+        let other = DriverError::StartCheck {
+            check: StartCheck::McpIsolation,
+            message: "another server".to_owned(),
+        };
+        let DriverError::StartCheck { message, .. } = peer_cause(other, &slot) else {
+            panic!("a start check");
+        };
+        assert_eq!(message, "another server");
+    }
 
     #[tokio::test]
     async fn the_line_reader_cuts_long_lines_and_keeps_short_ones() {
@@ -4203,6 +4316,7 @@ mod tests {
             tasks: Vec::new(),
             _launch_dir: None,
             next_request: 0,
+            peer: None,
         });
         (driver, receiver, requests, exit_tx)
     }
@@ -4438,6 +4552,7 @@ mod tests {
             tasks: Vec::new(),
             _launch_dir: None,
             next_request: 0,
+            peer: None,
         };
         let limits = Limits {
             exit_wait: Duration::from_secs(5),
@@ -4746,6 +4861,7 @@ mod tests {
             tasks: Vec::new(),
             _launch_dir: None,
             next_request: 0,
+            peer: None,
         });
         M3Rig {
             driver,

@@ -21,6 +21,8 @@ import { ERROR_TEXT_LIMIT, firstChars, stateLabel } from "../members/memberText"
 import { AgentHistory } from "./AgentHistory";
 import type { AgentViewApi } from "./controller";
 import "./agentView.css";
+import "./agentView.phone.css";
+import { ActionsOffNote, useActionsOff } from "../actionsOff/actionsOff";
 
 /**
  * The agents of the select, in the order of the members panel: the moderator,
@@ -153,6 +155,8 @@ function AgentActions(props: {
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const running = member.state === "running" || member.state === "needs_approval";
+  // Design 12 (issue #632): Stop turn is off with no connection.
+  const actionsOff = useActionsOff();
   const messageButton = useRef<HTMLButtonElement>(null);
   // "Stop turn" goes away at the end of the turn. When it has the focus, the
   // focus moves to the button that stays, and not to the page.
@@ -185,14 +189,16 @@ function AgentActions(props: {
           onBlur={() => {
             stopFocused.current = false;
           }}
-          aria-disabled={busy}
+          aria-disabled={busy || actionsOff.off}
+          aria-describedby={actionsOff.noteId}
           onClick={() => {
-            if (!busy) void stop();
+            if (!busy && !actionsOff.off) void stop();
           }}
         >
           Stop turn
         </button>
       )}
+      {running && <ActionsOffNote state={actionsOff} />}
       <button ref={messageButton} type="button" onClick={() => props.onMessage(member.name)}>
         Message this agent
       </button>

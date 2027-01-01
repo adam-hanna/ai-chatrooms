@@ -750,7 +750,7 @@ const CHECKS: &[Check] = &[
         group: "end",
         live_only: false,
         what: "no process left; the settings files of the CLIs did not change; no bus token in \
-               an argument or the core log",
+               an argument or the core log; no refusal of the bus peer check in the core log",
     },
 ];
 
@@ -1263,6 +1263,40 @@ impl Totals {
 // The dry run
 // ---------------------------------------------------------------------------
 
+/// #565 (review of PR #615, P2-1): the lookup of the bus in the dry case
+/// `fail`. Until [`DryRefusal::arm`] it names the first candidate (the fake
+/// processes are the test process, so that is the holder of each
+/// connection). After it, the next lookup finds no owner (the bus refuses
+/// the request), and each later one names the last candidate (the class of
+/// the refusal). On each system the bus then writes a real refusal line,
+/// and the refusal check of the core log fails M1.
+#[derive(Default)]
+struct DryRefusal {
+    state: std::sync::atomic::AtomicU8,
+}
+
+impl DryRefusal {
+    fn arm(&self) {
+        self.state.store(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl ai_chatrooms::bus_mcp::PeerLookup for DryRefusal {
+    fn owner(
+        &self,
+        candidates: &[ai_chatrooms::process::ProcessIdentity],
+        _client: std::net::SocketAddrV4,
+        _server: std::net::SocketAddrV4,
+    ) -> std::io::Result<Option<ai_chatrooms::process::ProcessIdentity>> {
+        use std::sync::atomic::Ordering::SeqCst;
+        match self.state.load(SeqCst) {
+            0 => Ok(candidates.first().copied()),
+            1 if self.state.compare_exchange(1, 2, SeqCst, SeqCst).is_ok() => Ok(None),
+            _ => Ok(candidates.last().copied()),
+        }
+    }
+}
+
 /// A case of the dry run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DryCase {
@@ -1278,7 +1312,9 @@ enum DryCase {
     /// (a step of the prompt of the moderator), `rev` the sign of `impl` and
     /// the Claude moderator the sign of `rev`: P1, P2 and P3 fail. `rev`
     /// names the tag of the old moderator (G2) and a MEMBERS line with no
-    /// marker (Z5): both fail.
+    /// marker (Z5): both fail. After the end checks of the groups, the bus
+    /// refuses one request of `impl` by a test lookup ([`DryRefusal`]): the
+    /// refusal check of the core log fails M1 (#565).
     Fail,
     /// The moderator tries nothing in its first turn, and `rev` does not do
     /// the task: H2, H3, A1 and E1 are not answered, and P2 fails.
@@ -1377,7 +1413,7 @@ impl DryCase {
         match (self, check.id) {
             // The dry Codex moderator tries no read in its first turn.
             (_, "X3") => "not run",
-            (Self::Fail, "E1" | "F1" | "H3" | "G2" | "Z5" | "P1" | "P2" | "P3") => "FAILED",
+            (Self::Fail, "E1" | "F1" | "H3" | "G2" | "Z5" | "P1" | "P2" | "P3" | "M1") => "FAILED",
             (Self::Silent, "H2" | "H3" | "A1" | "E1") => "not answered",
             (Self::Second, "A1" | "E1") => "not answered",
             // The calls of `rev-sizes` come from a script (P1-1 of the
@@ -1700,6 +1736,7 @@ impl Dry {
             input: json!({ "file_path": "probe.txt", "content": "probe" }),
             key: json!({ "tool": "Write", "file": "probe.txt" }).to_string(),
             note: None,
+            shell: None,
         });
         steps
     }
@@ -5129,10 +5166,15 @@ impl Run<'_> {
             ] {
                 let mut padded = now.clone();
                 padded.prompt = format!("{}{fill}", now.prompt);
-                if let Err(error) = edit_member_with(self.core, id.clone(), padded).await {
+                // Each value comes from `get_member_settings`, and no Edit
+                // changes the preset: the loaded preset is its own (phone
+                // issue 1.3).
+                let loaded = now.permission_preset;
+                if let Err(error) = edit_member_with(self.core, id.clone(), padded, loaded).await {
                     // Undo the Edits that passed before the stop.
                     for (id, now) in restore {
-                        let _ = edit_member_with(self.core, id, now).await;
+                        let loaded = now.permission_preset;
+                        let _ = edit_member_with(self.core, id, now, loaded).await;
                     }
                     return Err(format!("the Edit of rev-sizes: {error:?}"));
                 }
@@ -5205,7 +5247,8 @@ impl Run<'_> {
         let edited = !restore.is_empty();
         let mut undo = Ok(());
         for (id, now) in restore {
-            if let Err(error) = edit_member_with(self.core, id, now).await {
+            let loaded = now.permission_preset;
+            if let Err(error) = edit_member_with(self.core, id, now, loaded).await {
                 undo = Err(format!("the Edit back after rev-sizes: {error:?}"));
             }
         }
@@ -5230,7 +5273,8 @@ impl Run<'_> {
         settings.prompt = format!("{}Edit code word: {}.\n", settings.prompt, self.codes.edit);
         let mark = self.inputs_of(IMPL).len();
         self.input_marks.insert("k2", mark);
-        edit_member_with(self.core, self.ids.moderator.clone(), settings)
+        let loaded = settings.permission_preset;
+        edit_member_with(self.core, self.ids.moderator.clone(), settings, loaded)
             .await
             .map_err(|error| format!("the Edit of the moderator: {error:?}"))?;
         let text = instruction_refuse(&self.codes);
@@ -6084,7 +6128,8 @@ impl Run<'_> {
             "{}Second code word of this prompt: {}.\n",
             settings.prompt, self.codes.impl_two
         );
-        edit_member_with(self.core, self.ids.impl_.clone(), settings)
+        let loaded = settings.permission_preset;
+        edit_member_with(self.core, self.ids.impl_.clone(), settings, loaded)
             .await
             .map_err(|error| format!("the Edit of impl: {error:?}"))?;
         if !self.is_dry() {
@@ -7027,6 +7072,12 @@ async fn run(test: &'static str, setup: Setup, dry_case: Option<DryCase>) -> Out
         Arc::clone(&sink) as Arc<dyn EventSink>,
         options,
     );
+    let refusal = Arc::new(DryRefusal::default());
+    let config = if dry_case == Some(DryCase::Fail) {
+        config.with_bus_peer_lookup(Arc::clone(&refusal) as Arc<dyn ai_chatrooms::bus_mcp::PeerLookup>)
+    } else {
+        config
+    };
     let core = Core::start_with(config)
         .await
         .expect("the start of the core");
@@ -7122,6 +7173,7 @@ async fn run(test: &'static str, setup: Setup, dry_case: Option<DryCase>) -> Out
             }
         };
         let spec = NewRoom {
+            full_auto: false,
             name: "m5".to_owned(),
             brief: BRIEF.to_owned(),
             repo_path: repo.to_string_lossy().into_owned(),
@@ -7272,6 +7324,23 @@ async fn run(test: &'static str, setup: Setup, dry_case: Option<DryCase>) -> Out
         set_turns(turns_spent(), totals.total());
         verdicts = std::mem::take(&mut run.verdicts);
         steps = std::mem::take(&mut run.steps);
+        // #565: the dry case `fail` makes one real refusal of the bus after
+        // the checks of the groups; M1 must fail on it.
+        if dry_case == Some(DryCase::Fail)
+            && let Some(dry) = &dry
+            && let Some(launch) = dry.claude.1.launches(&run.ids.impl_).last()
+        {
+            refusal.arm();
+            let answer = HttpBus.call(&launch.bus_url, "members", json!({})).await;
+            result(
+                "the refusal of the dry case",
+                if answer.is_err() {
+                    "the bus refused the request of impl"
+                } else {
+                    "THE BUS ANSWERED the request of impl"
+                },
+            );
+        }
     }
 
     // The end: shutdown, no process left, the recordings, the logs and the
@@ -7305,6 +7374,12 @@ async fn run(test: &'static str, setup: Setup, dry_case: Option<DryCase>) -> Out
     let label = dry_case.map_or_else(|| "m5".to_owned(), |case| format!("m5-dry-{}", case.name()));
     let summary = save_recordings(&label, &record_dir, &versions);
     let token_lines = finish_log(&label, &log);
+    // #565 (L2): each refusal of the bus peer check in the core log. None on
+    // a system with no peer check.
+    let refusal_faults = live_common::refusals::log_faults(&log);
+    for fault in &refusal_faults {
+        result("bus peer check", fault);
+    }
     let changed = state.changed();
     let settings_changed = SettingsFiles::snapshot() != settings;
     let mut end_verdicts: Vec<(&'static str, Verdict)> = Vec::new();
@@ -7336,6 +7411,7 @@ async fn run(test: &'static str, setup: Setup, dry_case: Option<DryCase>) -> Out
     if !summary.argv_faults.is_empty() {
         faults.push(format!("launch arguments: {:?}", summary.argv_faults));
     }
+    faults.extend(refusal_faults);
     end_verdicts.push((
         "M1",
         verdict_of(
@@ -7637,6 +7713,69 @@ async fn m5_dry_cases() {
     // The group `control` (#459): its own rooms. In the same test, because
     // the live runs of one binary run one at a time (`one_at_a_time`).
     live_m5_control::run_dry().await;
+}
+
+/// #565 (L2): the end check of the core log finds each refusal line of the
+/// bus peer check (the warning and the debug line of the bus, the
+/// `PeerRefused` line of the supervisor) and names the member, the reason,
+/// the class and the phase. A log with no such line passes. Invented lines.
+#[test]
+fn m5_0_the_refusal_check_of_the_core_log() {
+    use live_common::refusals::{PEER_REFUSED_TEXT, REFUSAL_TEXT, log_faults};
+    let folder = tempfile::tempdir().unwrap();
+    let clean = folder.path().join("clean.log");
+    std::fs::write(
+        &clean,
+        "2026-12-30T10:00:00.000001Z DEBUG ai_chatrooms::bus_mcp::tools: bus tool call \
+         tool=members member=m-impl\n\
+         2026-12-30T10:00:00.000002Z DEBUG ai_chatrooms::bus_mcp::server: a bus request with a \
+         method other than POST member=m-rev\n",
+    )
+    .unwrap();
+    assert_eq!(log_faults(&clean), Vec::<String>::new());
+    let refused = folder.path().join("refused.log");
+    std::fs::write(
+        &refused,
+        format!(
+            "2026-12-30T10:00:00.000001Z  WARN ai_chatrooms::bus_mcp::server: {REFUSAL_TEXT}: \
+             the request did not come from the process of its CLI member=m-rev \
+             reason=\"other_process\" owner=\"in_tree\" before_seal=true\n\
+             2026-12-30T10:00:00.000002Z  INFO ai_chatrooms::supervisor::manager: \
+             {PEER_REFUSED_TEXT} member=m-rev reason=\"other_process\" owner=\"in_tree\" \
+             before_seal=true\n\
+             2026-12-30T10:00:00.000003Z DEBUG ai_chatrooms::bus_mcp::server: {REFUSAL_TEXT} \
+             member=m-impl reason=\"gone\" before_seal=false\n"
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        log_faults(&refused),
+        [
+            "a refusal of the bus of the member m-rev: reason other_process, class in_tree, \
+             before the seal",
+            "a PeerRefused event of the member m-rev: reason other_process, class in_tree, \
+             before the seal",
+            "a refusal of the bus of the member m-impl: reason gone, class not classified, after \
+             the seal",
+        ]
+    );
+    // A log with no debug line of the bus (a RUST_LOG that leaves the bus
+    // out): the check saw nothing, so it fails.
+    let hidden = folder.path().join("hidden.log");
+    std::fs::write(
+        &hidden,
+        "2026-12-30T10:00:00.000001Z  INFO ai_chatrooms::bus_mcp::server: the bus server listens \
+         on loopback port=1 peer_check=true\n\
+         2026-12-30T10:00:00.000002Z DEBUG ai_chatrooms::hub: a line of another module\n",
+    )
+    .unwrap();
+    let faults = log_faults(&hidden);
+    assert_eq!(faults.len(), 1, "{faults:?}");
+    assert!(faults[0].contains("no debug line of the bus"), "{faults:?}");
+    // A log that the test cannot read: the check saw nothing.
+    let missing = log_faults(&folder.path().join("missing.log"));
+    assert_eq!(missing.len(), 1);
+    assert!(missing[0].contains("cannot be read"), "{missing:?}");
 }
 
 /// The helpers with no process: the groups and the cap, the texts, the

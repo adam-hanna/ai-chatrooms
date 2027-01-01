@@ -1236,7 +1236,7 @@ async fn a_silent_cli_gives_timeout_and_is_stopped() {
     // Long enough for the `initialize` reply of the fake on a loaded
     // machine, so that `silent_mcp` waits at `mcp_status`.
     let limits = Limits {
-        control: fake_time(Duration::from_secs(2), 4),
+        control: fake_time(Duration::from_secs(4), 2),
         ..Limits::default()
     };
     for scenario in ["silent_init", "silent_mcp"] {
@@ -1315,7 +1315,7 @@ async fn the_deadline_of_start_keeps_the_specific_error() {
     // The deadline is far shorter than the step limits (30 s), and long
     // enough for the first replies of the fake on a loaded machine.
     let limits = Limits {
-        open: fake_time(Duration::from_secs(2), 4),
+        open: fake_time(Duration::from_secs(4), 2),
         bus_poll: Duration::from_millis(50),
         ..Limits::default()
     };
@@ -1442,6 +1442,243 @@ async fn a_cli_that_refuses_the_thinking_option_still_runs_a_turn() {
         assert_eq!(turn_stop(&turn), Some(StopReason::Completed), "{scenario}");
         driver.shutdown().await.unwrap();
         assert_eq!(rig.fake_failures(), Vec::<String>::new(), "{scenario}");
+    }
+}
+
+/// #431, issue #563 (`docs/design-agent-identity.md`, section 7.2): the
+/// start binds the token to the CLI process that `process/` started, and
+/// seals the record when the bus check passes. R3: the CLI gets the
+/// loopback names in `NO_PROXY` and `no_proxy`.
+#[tokio::test]
+async fn the_start_binds_the_cli_process_and_seals_it_after_the_bus_check() {
+    let rig = Rig::new().await;
+    let (mut driver, mut events) = rig.driver("normal").await;
+    let cfg = cfg(&rig.work());
+    assert!(cfg.bus_url.peer().bound().is_none());
+    let id = driver.start(&cfg).await.unwrap();
+    assert!(
+        matches!(next(&mut events).await, DriverEvent::SessionReady { session_id, .. } if session_id == id)
+    );
+    let bound = cfg
+        .bus_url
+        .peer()
+        .bound()
+        .expect("the start binds the token");
+    assert_eq!(bound.leader(), rig.live_child());
+    assert!(
+        bound.is_sealed(),
+        "the bus check passed: the record is sealed"
+    );
+    let proxy: Vec<String> = rig
+        .recorded()
+        .into_iter()
+        .filter(|line| line.starts_with("NO_PROXY "))
+        .collect();
+    assert_eq!(proxy, [format!("NO_PROXY {}", expected_no_proxy())], "R3");
+    driver.shutdown().await.unwrap();
+}
+
+/// R3: the line `"<NO_PROXY> <no_proxy>"` that a fake CLI writes when the
+/// user has no value, derived from the system (`<unset>` for a name that
+/// the system does not have apart: on Windows the two names are one
+/// variable, and the shell of the fake sees only `NO_PROXY`).
+fn expected_no_proxy() -> String {
+    let set = ai_chatrooms::drivers::loopback_no_proxy(&AgentEnv::from_vars(BTreeMap::new()));
+    let value_of = |name: &str| {
+        set.iter()
+            .find(|(known, _)| known == name)
+            .map_or_else(|| "<unset>".to_owned(), |(_, value)| value.clone())
+    };
+    format!("{} {}", value_of("NO_PROXY"), value_of("no_proxy"))
+}
+
+/// #431, design 11.1 (review of PR #597, P2-2, M28): the slot is bound
+/// before the driver writes its first control request to the CLI.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_bind_comes_before_the_first_control_request() {
+    let rig = Rig::new().await;
+    let cfg = cfg(&rig.work());
+    let relay = StdinRelay::new(
+        Arc::clone(&rig.manager) as Arc<dyn ProcessSpawner>,
+        &cfg.bus_url,
+        "\"control_request\"",
+    );
+    let (events, mut receiver) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+    let mut driver = new_factory(
+        ai_chatrooms::catalog::builtin_entry(ai_chatrooms::drivers::claude::factory::PROVIDER_ID)
+            .unwrap(),
+    )
+    .create(DriverContext {
+        member: member(),
+        executable: fake_cli(),
+        env: rig.env("normal"),
+        spawner: Arc::clone(&relay) as Arc<dyn ProcessSpawner>,
+        scratch_dir: rig.scratch(),
+        events,
+        route: Route::Subscription,
+    })
+    .await
+    .unwrap();
+    driver.start(&cfg).await.unwrap();
+    assert!(matches!(
+        next(&mut receiver).await,
+        DriverEvent::SessionReady { .. }
+    ));
+    let seen = relay.seen();
+    assert!(!seen.is_empty(), "the relay saw the control requests");
+    assert!(seen.iter().all(|bound| *bound), "{seen:?}");
+    driver.shutdown().await.unwrap();
+    assert_eq!(rig.fake_failures(), Vec::<String>::new());
+}
+
+/// #431, design 7.5 and 11.1 (review of PR #597, P2-2, M27): a failed check
+/// of a `system/init` after the seal names the cause only when the slot has
+/// the mark.
+#[tokio::test]
+async fn a_system_init_with_no_bus_names_the_cause_only_with_the_mark() {
+    for marked in [false, true] {
+        let rig = Rig::new().await;
+        let (mut driver, mut events) = rig.driver("init_no_bus").await;
+        let cfg = cfg(&rig.work());
+        driver.start(&cfg).await.unwrap();
+        assert!(matches!(
+            next(&mut events).await,
+            DriverEvent::SessionReady { .. }
+        ));
+        assert!(cfg.bus_url.peer().bound().unwrap().is_sealed());
+        if marked {
+            cfg.bus_url.peer().mark_refused();
+        }
+        driver.prompt(input("i1", "hello")).await.unwrap();
+        let got = until(&mut events, is_exited).await;
+        let message = got
+            .iter()
+            .find_map(|event| match event {
+                DriverEvent::Error {
+                    message,
+                    recoverable: false,
+                    ..
+                } if message.contains("bus MCP server is not") => Some(message.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{got:?}"));
+        assert_eq!(
+            message.ends_with(ai_chatrooms::bus_mcp::PEER_REFUSED_CAUSE),
+            marked,
+            "{message}"
+        );
+        assert!(!message.contains(TOKEN));
+        driver.shutdown().await.unwrap();
+    }
+}
+
+/// #431: a failed bus check does not seal the record. #490: the second
+/// process of a CLI that refuses `--thinking-display` gets the bind (the
+/// first process ended), and the seal.
+#[tokio::test]
+async fn a_failed_bus_check_does_not_seal_and_the_thinking_retry_binds_again() {
+    let rig = Rig::new().await;
+    let (mut driver, _events) = rig.driver("bus_failed").await;
+    let failed = cfg(&rig.work());
+    driver.start(&failed).await.unwrap_err();
+    let bound = failed
+        .bus_url
+        .peer()
+        .bound()
+        .expect("the spawn binds the token");
+    assert!(!bound.is_sealed());
+    driver.shutdown().await.unwrap();
+
+    let rig = Rig::new().await;
+    let (mut driver, mut events) = rig.driver("old_cli").await;
+    let retried = cfg(&rig.work());
+    driver.start(&retried).await.unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        DriverEvent::SessionReady { .. }
+    ));
+    let starts = rig
+        .recorded()
+        .into_iter()
+        .filter(|line| line.starts_with("ARGS "))
+        .count();
+    assert_eq!(starts, 2, "the retry ran");
+    let bound = retried.bus_url.peer().bound().unwrap();
+    assert_eq!(bound.leader(), rig.live_child(), "the second process");
+    assert!(bound.is_sealed());
+    driver.shutdown().await.unwrap();
+    assert_eq!(rig.fake_failures(), Vec::<String>::new());
+}
+
+/// #431 (`docs/design-agent-identity.md`, section 7.5): a failed bus check
+/// names the cause and the next step only when the bus refused a request of
+/// this CLI (the mark of the bind slot).
+#[tokio::test]
+async fn a_failed_bus_check_names_the_cause_only_with_the_mark() {
+    let limits = Limits {
+        bus_connect: Duration::from_millis(600),
+        bus_poll: Duration::from_millis(50),
+        ..Limits::default()
+    };
+    for marked in [false, true] {
+        let rig = Rig::new().await;
+        let (mut driver, _events) = rig
+            .driver_with(
+                new_factory_with_limits(
+                    ai_chatrooms::catalog::builtin_entry(
+                        ai_chatrooms::drivers::claude::factory::PROVIDER_ID,
+                    )
+                    .unwrap(),
+                    limits.clone(),
+                ),
+                "bus_pending_forever",
+                EVENT_CHANNEL_CAPACITY,
+            )
+            .await;
+        let cfg = cfg(&rig.work());
+        // The bus refuses a request of the CLI after the bind, as the bus
+        // does while the CLI connects.
+        let marker = marked.then(|| {
+            let url = cfg.bus_url.clone();
+            tokio::spawn(async move {
+                // A time limit, so that a start with no bind fails the test
+                // and does not hang it.
+                let bound = async {
+                    while url.peer().bound().is_none() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(10), bound)
+                    .await
+                    .expect("the start binds the token");
+                url.peer().mark_refused();
+            })
+        });
+        let error = driver.start(&cfg).await.unwrap_err();
+        if let Some(marker) = marker {
+            marker.await.expect("the bind came before the time limit");
+        }
+        let DriverError::StartCheck {
+            check: StartCheck::BusConnection,
+            message,
+        } = &error
+        else {
+            panic!("{error:?}");
+        };
+        assert_eq!(
+            message.ends_with(ai_chatrooms::bus_mcp::PEER_REFUSED_CAUSE),
+            marked,
+            "{message}"
+        );
+        assert_eq!(
+            message
+                .matches(ai_chatrooms::bus_mcp::PEER_REFUSED_CAUSE)
+                .count(),
+            usize::from(marked)
+        );
+        assert!(!format!("{error} {error:?}").contains(TOKEN));
+        driver.shutdown().await.unwrap();
     }
 }
 
@@ -1824,8 +2061,11 @@ async fn a_long_stderr_line_is_cut() {
 async fn a_silent_turn_gets_one_warning_and_is_not_stopped() {
     // `lost_line` is short too: a timer that stops a turn with no lost line
     // fails this test (review round 2 of PR #125, P1-1).
+    // `lost_result` must print its first lines before the warning, so the
+    // silence is long enough for a loaded machine (issue #496).
+    let silence = fake_time(Duration::from_millis(1500), 2);
     let limits = Limits {
-        silence_warning: fake_time(Duration::from_millis(300), 10),
+        silence_warning: silence,
         lost_line: Duration::from_millis(100),
         ..Limits::default()
     };
@@ -1861,7 +2101,7 @@ async fn a_silent_turn_gets_one_warning_and_is_not_stopped() {
             "{scenario}: {got:?}"
         );
         // One warning only, the turn still runs, and the process lives.
-        let more = tokio::time::timeout(Duration::from_millis(900), events.recv()).await;
+        let more = tokio::time::timeout(silence + Duration::from_millis(600), events.recv()).await;
         assert!(more.is_err(), "{scenario}: {more:?}");
         assert_eq!(platform::check(&child), IdentityCheck::Same, "{scenario}");
         assert!(matches!(
@@ -2252,7 +2492,7 @@ async fn a_broken_stdin_at_a_prompt_gives_exited() {
 
 /// The session ends at the exit of the process, not at the end of stdout: a
 /// process that the CLI started keeps a copy of stdout and stderr (review of
-/// PR #125, P2-1). The orphan sleeps 3 s; the events come well before. The
+/// PR #125, P2-1). The orphan sleeps 8 s; the events come well before. The
 /// fake records the pid of the orphan as the system knows it: on Windows a
 /// pid of the shell of Git for Windows can be the pid of another process
 /// (issue #456).
@@ -2264,7 +2504,7 @@ async fn the_exit_ends_the_session_also_when_an_orphan_holds_stdout() {
     let begin = std::time::Instant::now();
     let got = until(&mut events, is_exited).await;
     assert!(
-        begin.elapsed() < Duration::from_millis(1800),
+        begin.elapsed() < Duration::from_secs(6),
         "{:?}",
         begin.elapsed()
     );
@@ -2694,8 +2934,18 @@ async fn after_a_dropped_call_only_shutdown_is_valid_and_it_stops_the_process() 
     let rig = Rig::new().await;
     let (mut driver, mut events) = rig.driver("silent_init").await;
     let config = cfg(&rig.work());
-    let dropped = tokio::time::timeout(Duration::from_millis(300), driver.start(&config)).await;
-    assert!(dropped.is_err(), "the start must still wait");
+    // Drop the start when the fake got the first request, not after a fixed
+    // time: a loaded machine can need longer for the spawn (issue #496).
+    tokio::select! {
+        result = driver.start(&config) => panic!("the start must still wait: {result:?}"),
+        () = async {
+            let deadline = std::time::Instant::now() + WAIT;
+            while rig.stdin_lines().is_empty() {
+                assert!(std::time::Instant::now() < deadline, "no request");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        } => {}
+    }
     let child = rig.live_child();
     assert!(matches!(
         driver.prompt(input("i1", "hello")).await,
@@ -3286,5 +3536,84 @@ async fn no_event_arrives_after_shutdown_returned_under_stress() {
             "round {round}: an event after shutdown"
         );
         assert!(rig.manager.live_children().is_empty(), "round {round}");
+    }
+}
+
+/// #431 (review of PR #597, P2-2): a spawner that puts a relay in front of
+/// the stdin of the child. For each line with `marker` that the driver
+/// writes, the relay records if the token of `url` is bound, before the
+/// child gets the line. So a bind that comes after the answer of the child
+/// is seen as "not bound". Unix only (a pipe of the test process).
+#[cfg(unix)]
+struct StdinRelay {
+    inner: Arc<dyn ProcessSpawner>,
+    url: BusUrl,
+    marker: &'static str,
+    seen: Arc<std::sync::Mutex<Vec<bool>>>,
+}
+
+#[cfg(unix)]
+impl StdinRelay {
+    fn new(inner: Arc<dyn ProcessSpawner>, url: &BusUrl, marker: &'static str) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            url: url.clone(),
+            marker,
+            seen: Arc::default(),
+        })
+    }
+
+    /// For each line with the marker so far: the token was bound.
+    fn seen(&self) -> Vec<bool> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+#[cfg(unix)]
+#[async_trait::async_trait]
+impl ProcessSpawner for StdinRelay {
+    async fn spawn(&self, spec: ChildSpec) -> Result<ManagedChild, ProcessError> {
+        use std::io::{BufRead as _, Write as _};
+        let ManagedChild {
+            stdin,
+            stdout,
+            stderr,
+            control,
+        } = self.inner.spawn(spec).await?;
+        let mut real = std::fs::File::from(stdin.into_owned_fd().unwrap());
+        let (reader, writer) = std::io::pipe().unwrap();
+        let stdin = tokio::process::ChildStdin::from_std(std::process::ChildStdin::from(
+            std::os::fd::OwnedFd::from(writer),
+        ))
+        .unwrap();
+        let (url, marker, seen) = (self.url.clone(), self.marker, Arc::clone(&self.seen));
+        std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(reader);
+            let mut line = Vec::new();
+            while matches!(reader.read_until(b'\n', &mut line), Ok(n) if n > 0) {
+                if String::from_utf8_lossy(&line).contains(marker) {
+                    seen.lock().unwrap().push(url.peer().bound().is_some());
+                }
+                // The fd of tokio can be in the non-blocking mode.
+                let mut rest = &line[..];
+                while !rest.is_empty() {
+                    match real.write(rest) {
+                        Ok(0) => return,
+                        Ok(n) => rest = &rest[n..],
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(_) => return,
+                    }
+                }
+                line.clear();
+            }
+        });
+        Ok(ManagedChild {
+            stdin,
+            stdout,
+            stderr,
+            control,
+        })
     }
 }

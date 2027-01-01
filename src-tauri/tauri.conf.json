@@ -12,6 +12,7 @@
     "windows": [
       {
         "label": "main",
+        "visible": false,
         "width": 1200,
         "height": 800,
         "minWidth": 800,
@@ -68,6 +69,14 @@
       "nsis": {
         "installMode": "currentUser"
       }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDcyMjkwQUFFMkExRkIwMzIKUldReXNCOHFyZ29wY242VlFnZ1E3bmJjM1FCaVhKTERPOWh2RjMyMDJSZWF2NkxadnpUbytjc3MK",
+      "endpoints": ["https://github.com/adam-hanna/ai-chatrooms/releases/latest/download/latest.json"],
+      "requireSignedVersion": true,
+      "windows": { "installMode": "passive" }
     }
   }
 }

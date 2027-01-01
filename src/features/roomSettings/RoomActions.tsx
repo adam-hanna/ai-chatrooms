@@ -6,12 +6,21 @@ import type { ExportFormat } from "../../bindings/ExportFormat";
 import type { ExportReceipt } from "../../bindings/ExportReceipt";
 import type { MemberView } from "../../bindings/MemberView";
 import type { RoomSummary } from "../../bindings/RoomSummary";
+import { COMMANDS } from "../../core/commands";
 import { errorText, shortenHome } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { EXPORT_WARNING } from "../../core/exportWarning";
+import { platform } from "../../core/platform";
 import { visibleText } from "../approvals/inputView";
+import { LateLine } from "./LateLine";
 import { Modal } from "./Modal";
+import { pageWriteReason, usePageWrite } from "./pageWrite";
+
+/** The phone: why Back waits while the room is deleted. */
+export const DELETE_ROOM_REASON = pageWriteReason("Deleting the room.");
+
 import "./roomSettings.css";
+import { ActionsOffNote, useActionsOff } from "../actionsOff/actionsOff";
 
 /**
  * The props of design-m4 14.3. `RoomView` mounts this component in the room
@@ -44,7 +53,8 @@ export const FORMAT_LABELS: Record<ExportFormat, string> = {
 const FORMATS: readonly ExportFormat[] = ["markdown", "json"];
 
 /**
- * What the delete does not remove: the list of the README ("Export a room")
+ * What the delete does not remove: the list of the documentation site
+ * (site/guide/templates-export-delete.md, "Delete a room")
  * and of design-m4 8.3, "What the delete guarantees". The confirmation must
  * not promise more, so it gives each item of that list.
  */
@@ -55,6 +65,13 @@ export const DELETE_LIMITS: readonly string[] = [
   "the log files (at the debug level they hold message bodies and tool inputs),",
   "the session files of the CLIs, which the app never writes.",
 ];
+
+/**
+ * The updater (design-updater 8.3): Delete room deletes each database copy
+ * first, because a copy holds the text of the room. The confirmation says it.
+ */
+export const DELETE_COPIES_TEXT =
+  "The app also deletes each database copy (Settings, Data) before the room, because a copy holds the text of the room. Then you cannot go back to an earlier version of the app with a copy.";
 
 /** The status while the delete runs. It can take about 15 seconds. */
 export const DELETING_TEXT = "Deleting the room. This can take some seconds.";
@@ -95,22 +112,31 @@ export function RoomActions(props: RoomActionsProps): JSX.Element {
   const exportButton = useRef<HTMLButtonElement>(null);
   const deleteButton = useRef<HTMLButtonElement>(null);
   const closeDialog = useCallback(() => setDialog(null), []);
+  // The phone (phone issue 3.3): the save panel of an export is at the computer.
+  const canExport = platform.canRun(COMMANDS.exportRoom);
 
   return (
     <div className="room-actions">
       {/* biome-ignore lint/a11y/useSemanticElements: a group of buttons with a name, not a form. */}
-      <div className="room-actions-buttons" role="group" aria-label="Room actions">
-        <button
-          ref={exportButton}
-          type="button"
-          aria-haspopup="dialog"
-          onClick={() => {
-            setReceipt(null);
-            setDialog("export");
-          }}
-        >
-          Export
-        </button>
+      <div
+        className="room-actions-buttons"
+        role="group"
+        aria-label="Room actions"
+        hidden={!canExport && !closed}
+      >
+        {canExport && (
+          <button
+            ref={exportButton}
+            type="button"
+            aria-haspopup="dialog"
+            onClick={() => {
+              setReceipt(null);
+              setDialog("export");
+            }}
+          >
+            Export
+          </button>
+        )}
         {closed && (
           <button
             ref={deleteButton}
@@ -262,9 +288,19 @@ function DeleteDialog(props: {
   // on the button that opened the dialog cannot confirm it.
   const cancelButton = useRef<HTMLButtonElement>(null);
   const paths = worktreePaths(props.members);
-  const busy = phase === "deleting";
+  const deleting = phase === "deleting";
+  // The phone: the dialog and its page wait at most 30 s; then Cancel and
+  // Back work, and the delete goes on in the core.
+  const write = usePageWrite(deleting, DELETE_ROOM_REASON, {
+    key: `room-delete:${props.room.id}`,
+    what: `The room ${props.room.name} was not deleted`,
+    roomId: props.room.id,
+  });
+  const busy = write.holding;
   const closed = props.room.state === "closed";
   const { onClose } = props;
+  // Design 12 (issue #632): the delete is off while the phone has no connection.
+  const actionsOff = useActionsOff();
 
   // A Reopen closes a question that has no call and no error. A delete that
   // runs, or its result, stays: the user must see it.
@@ -280,18 +316,20 @@ function DeleteDialog(props: {
   async function run(): Promise<void> {
     // The delete can take about 15 s. A second click does nothing: a second
     // delete would return `not_found`.
-    if (running.current) return;
+    if (running.current || actionsOff.off) return;
     running.current = true;
     setPhase("deleting");
     setError(null);
     try {
       await props.onDelete();
+      write.succeeded();
       // `room://deleted` removes the room view. Until it comes, say so.
       setPhase("deleted");
     } catch (reason: unknown) {
       setError(toCoreError(reason));
       setPhase("ask");
       running.current = false;
+      write.failed(reason);
     }
   }
 
@@ -309,6 +347,7 @@ function DeleteDialog(props: {
         Delete the room "<bdi className="room-settings-untrusted">{props.room.name}</bdi>"? The app
         removes its messages, transcripts and approvals.
       </p>
+      <p>{DELETE_COPIES_TEXT}</p>
       {paths.length === 0 ? (
         <p>No agent of this room has a worktree.</p>
       ) : (
@@ -333,11 +372,12 @@ function DeleteDialog(props: {
           ))}
         </ul>
       </div>
-      {busy && (
+      {deleting && (
         <p className="muted" role="status">
           {DELETING_TEXT}
         </p>
       )}
+      <LateLine late={write.late} />
       {phase === "deleted" && (
         <p className="muted" role="status">
           The room was deleted.
@@ -353,10 +393,11 @@ function DeleteDialog(props: {
           <button
             type="button"
             className="room-actions-danger"
-            aria-disabled={busy}
+            aria-disabled={deleting || actionsOff.off}
+            aria-describedby={actionsOff.noteId}
             onClick={() => void run()}
           >
-            {busy ? "Deleting…" : "Delete room"}
+            {deleting ? "Deleting…" : "Delete room"}
           </button>
         )}
         {/* Not `disabled` while busy: a disabled control loses the focus. */}
@@ -371,6 +412,7 @@ function DeleteDialog(props: {
           {phase === "deleted" ? "Close" : "Cancel"}
         </button>
       </div>
+      {phase !== "deleted" && closed && <ActionsOffNote state={actionsOff} />}
     </Modal>
   );
 }

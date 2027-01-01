@@ -485,6 +485,15 @@ impl Hub {
     /// `EditMember` (section 10.1): replaces the [`AgentSettings`] of an
     /// active agent in a `running` or `paused` room.
     ///
+    /// Phone issue 1.3 (`docs/design-phone.md`, section 11.2): the hub
+    /// compares `expected_preset`, the preset that the form loaded, with the
+    /// stored preset of the row ([`Member::agent_settings`], as
+    /// `get_member_settings` gives it) before each other check of the
+    /// settings. When they differ, it writes nothing and gives
+    /// [`HubError::Changed`]. The hub task is the only writer of the member
+    /// rows, so no write can come between this compare and the write below.
+    /// A stale form thus cannot write an old preset back, also not Full auto.
+    ///
     /// The store adds `prompt_rev + 1` for a new role or prompt, and
     /// `roster_rev + 1` for a new role, prompt or (issue #428) description,
     /// in one transaction. After the
@@ -496,10 +505,14 @@ impl Hub {
         &mut self,
         member: &MemberId,
         settings: &AgentSettings,
+        expected_preset: PermissionPreset,
     ) -> Result<(MemberView, After), HubError> {
         let old = self.member_row(member).await?;
         if !is_active_agent(&old) {
             return Err(HubError::MemberNotFound(member.clone()));
+        }
+        if old.agent_settings().permission_preset != expected_preset {
+            return Err(HubError::Changed);
         }
         // Issue #428: the hub stores the trimmed description, so a change of
         // white space only is no change.
@@ -538,7 +551,10 @@ impl Hub {
         let mut after = After::default();
         let view = MemberView::from_member(&edited, pending);
         after.events.push(UiEvent::MemberChanged(view.clone()));
-        if role_changed {
+        // Issue #500: a new preset can change `RoomSummary::full_auto_ending`
+        // while the process still has the old one.
+        let preset_changed = edited.permission_preset != old.permission_preset;
+        if role_changed || preset_changed {
             match self.summary_of(&updated).await {
                 Ok(summary) => after.events.push(UiEvent::RoomChanged(summary)),
                 Err(error) => {
@@ -642,13 +658,19 @@ impl Hub {
     /// `finish_revs` writes nothing for the input: the revisions reach the
     /// agent in its next delivery turn (design-m2 7.1). No step that can
     /// fail comes between the commit of the claim and the answer.
+    ///
+    /// The updater (`docs/design-updater.md`, section 7.1): during the hold
+    /// on new work the urgent claim takes nothing (`Nothing`), so that the
+    /// running turn gets no new work. The urgent delivery stays `pending`.
+    /// The next claim of the member is held, and the wake of "off" delivers
+    /// it in a normal turn, one time.
     pub(super) async fn claim_urgent(
         &mut self,
         member: &MemberId,
         input: &InputId,
     ) -> Result<(Claim, Option<UiEvent>, After), HubError> {
         let recipient = self.member_row(member).await?;
-        if recipient.removed_at.is_some() {
+        if recipient.removed_at.is_some() || self.update_hold {
             return Ok((Claim::Nothing, None, After::default()));
         }
         let room = self.room_row(&recipient.room_id).await?;
@@ -732,6 +754,8 @@ impl Hub {
         self.slot_waiters.remove(room);
         self.deadlines
             .retain(|(_, deadline_room, _)| deadline_room != room);
+        self.parked
+            .retain(|(deadline_room, _), _| deadline_room != room);
         for input in &inputs {
             self.input_revs.remove(input);
         }
@@ -847,6 +871,7 @@ mod tests {
     async fn new_room(hub: &mut Hub, name: &str, repo: &str) -> RoomId {
         let (reply, answer) = tokio::sync::oneshot::channel();
         let spec = crate::model::NewRoom {
+            full_auto: false,
             name: name.into(),
             brief: String::new(),
             repo_path: repo.into(),
@@ -1087,12 +1112,14 @@ mod tests {
             model: Some("another-model".into()),
             ..stored.clone()
         };
-        hub.edit_member(&a.id, &other_model).await.unwrap();
+        hub.edit_member(&a.id, &other_model, a.launch_preset())
+            .await
+            .unwrap();
         let longer = AgentSettings {
             prompt: format!("{}p", stored.prompt),
             ..other_model
         };
-        let Err(error) = hub.edit_member(&a.id, &longer).await else {
+        let Err(error) = hub.edit_member(&a.id, &longer, a.launch_preset()).await else {
             panic!("a new prompt over the limit passed");
         };
         assert!(matches!(error, HubError::InvalidSettings(_)), "{error:?}");

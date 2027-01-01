@@ -1,4 +1,14 @@
-import { type JSX, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type JSX,
+  type ReactNode,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
 import type { AgentSettings } from "../../bindings/AgentSettings";
 import type { ApprovalRuleView } from "../../bindings/ApprovalRuleView";
@@ -10,6 +20,7 @@ import type { MessageDraft } from "../../bindings/MessageDraft";
 import type { ModelOptions } from "../../bindings/ModelOptions";
 import type { NewMember } from "../../bindings/NewMember";
 import type { NewModerator } from "../../bindings/NewModerator";
+import type { PermissionPreset } from "../../bindings/PermissionPreset";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
 import type { RepoTrustInfo } from "../../bindings/RepoTrustInfo";
@@ -20,7 +31,9 @@ import type { RoomSummary } from "../../bindings/RoomSummary";
 import type { SessionOption } from "../../bindings/SessionOption";
 import type { WorktreeStatus } from "../../bindings/WorktreeStatus";
 import { errorText } from "../../core/coreText";
-import type { CoreError } from "../../core/errors";
+import { type CoreError, toCoreError } from "../../core/errors";
+import { platform } from "../../core/platform";
+import { useDataRevision } from "../../state/dataSignals";
 import { isRemoved } from "../../state/members";
 import { eventsMissing, type RoomCache } from "../../state/reducer";
 import type { RulesApi, SessionsApi } from "../agentForm/AgentForm";
@@ -29,10 +42,18 @@ import { agentViewApi } from "../agentView/api";
 import type { AgentViewApi } from "../agentView/controller";
 import { Composer } from "../composer/Composer";
 import { MembersPanel, type ModeratorDialogProps } from "../members/MembersPanel";
-import { PresetWarningBadge } from "../members/PresetWarningBadge";
+import { PresetWarningBadge, ROOM_FULL_AUTO_WARNING } from "../members/PresetWarningBadge";
+import type { PresetWarning } from "../members/presetWarning";
 import { roomWarnings } from "../members/presetWarning";
+import {
+  FULL_AUTO_OFF_TIMING,
+  FULL_AUTO_SWITCH_LABEL,
+  FULL_AUTO_TIMING,
+  FullAutoSwitch,
+} from "../roomSettings/FullAutoSwitch";
 import { RoomActions } from "../roomSettings/RoomActions";
 import { RoomSettings } from "../roomSettings/RoomSettings";
+import { SubPage, useSubPageHost } from "../roomSettings/subPage";
 import { activeModerator, waitingCount, waitingCountText } from "../timeline/describe";
 import { Timeline } from "../timeline/Timeline";
 import {
@@ -54,7 +75,9 @@ import {
   roomStateLabel,
   unreadCount,
 } from "./roomText";
+import { BadgeHint, TapHint } from "./TapHint";
 import "./room.css";
+import "./room.phone.css";
 
 /**
  * The paging props of `Timeline` (design 8.4). They are optional: a
@@ -107,7 +130,12 @@ export type MembersM3Props = {
   onRestart: (memberId: string) => Promise<void>;
   onStopTurn: (memberId: string) => Promise<void>;
   onStartFresh: (memberId: string) => Promise<void>;
-  onEdit: (memberId: string, settings: AgentSettings) => Promise<void>;
+  /** `expectedPreset`: the preset that the Edit form loaded (phone issue 1.3). */
+  onEdit: (
+    memberId: string,
+    settings: AgentSettings,
+    expectedPreset: PermissionPreset,
+  ) => Promise<void>;
   /** The Edit dialog: the current settings of an agent, with its prompt (`get_member_settings`). */
   readSettings: (memberId: string) => Promise<AgentSettings>;
   /** Shows the view "Agents" with this agent. */
@@ -138,6 +166,8 @@ export type ComposerM3Props = { mention: { name: string; key: number } | null };
 export type RoomCalls = {
   setRoomState: (action: RoomAction) => Promise<void>;
   updateRoom: (patch: RoomPatch) => Promise<void>;
+  /** #500: the room switch. `expected` is the value that the form loaded. Rejects with a `CoreError`. */
+  setRoomFullAuto: (on: boolean, expected: boolean) => Promise<void>;
   decide: (seq: number, decision: DecisionDraft) => Promise<void>;
   continueMessage: (seq: number) => Promise<void>;
   answerClose: (accept: boolean) => Promise<void>;
@@ -153,7 +183,11 @@ export type RoomCalls = {
   restartMember: (memberId: string) => Promise<void>;
   stopTurn: (memberId: string) => Promise<void>;
   startFresh: (memberId: string) => Promise<void>;
-  editMember: (memberId: string, settings: AgentSettings) => Promise<void>;
+  editMember: (
+    memberId: string,
+    settings: AgentSettings,
+    expectedPreset: PermissionPreset,
+  ) => Promise<void>;
   memberSettings: (memberId: string) => Promise<AgentSettings>;
   listSessions: (provider: string) => Promise<SessionOption[]>;
   describeSession: (provider: string, sessionId: string) => Promise<SessionOption>;
@@ -207,10 +241,31 @@ export type RoomViewProps = {
   agentDefaultsFailed?: boolean;
   /** The calls of the core that the view "Agents" makes. A test gives a fake. */
   agentApi?: AgentViewApi;
+  /**
+   * The phone form (docs/design-phone.md, section 14.2): the Back button of
+   * the page of the room. The desktop has none.
+   */
+  onBack?: () => void;
+  /**
+   * The phone form: `false` while another page lies over the page of the
+   * room. The page stays mounted, so the draft, the view and the place in
+   * the timeline stay; the chat does not show, so the room is not marked
+   * read. The desktop gives none (`true`).
+   */
+  shown?: boolean;
+  /**
+   * The phone form: the open approval requests of all rooms, for the line of
+   * the header that stays in view on a phone on its side (section 14.2).
+   */
+  requests?: { count: number; onOpen: () => void };
 };
 
-/** The two views in the middle of the room (docs/design-agent-view.md, section 3.1). */
-type MiddleView = "chat" | "agents";
+/**
+ * The views in the middle of the room (docs/design-agent-view.md, section
+ * 3.1). `members` only in the phone form, where the right column has no place
+ * (docs/design-phone.md, section 14.2).
+ */
+type MiddleView = "chat" | "agents" | "members";
 
 /** One fact of the chat on the button Chat: the words that show, and the full text. */
 type ChatSign = { short: string; long: string };
@@ -255,7 +310,15 @@ const NO_NAMES: readonly string[] = [];
 export function RoomView(props: RoomViewProps): JSX.Element {
   const { summary, room, onSend, calls } = props;
   const heading = useRef<HTMLHeadingElement>(null);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [localSettingsOpen, setSettingsOpen] = useState(false);
+  // The phone form with the shell (phone issue 3.3; review of PR #608,
+  // decision 3): the room settings are a sub page, not a part of the menu.
+  const subPages = useSubPageHost();
+  const settingsPage = platform.form === "phone" && subPages !== null;
+  const settingsKey = `room-settings:${summary.id}`;
+  const settingsOpen = settingsPage ? subPages.openKey === settingsKey : localSettingsOpen;
+  // The phone form: the menu of the room actions is open.
+  const [menuOpen, setMenuOpen] = useState(false);
   // M5 (docs/design-m5.md, sections 15.3 and 15.7): the Add moderator dialog
   // is open. The button of the banner opens it, and `MembersPanel` shows it.
   const [addModeratorOpen, setAddModeratorOpen] = useState(false);
@@ -265,11 +328,13 @@ export function RoomView(props: RoomViewProps): JSX.Element {
   const onAddModeratorClose = useCallback(() => setAddModeratorOpen(false), []);
   // A closed room has no settings (`update_room` needs `running` or
   // `paused`). Close them, so that Reopen does not bring them back.
+  const closeSubPage = subPages?.close;
   useEffect(() => {
     if (summary.state === "closed") {
       setSettingsOpen(false);
+      closeSubPage?.(settingsKey);
     }
-  }, [summary.state]);
+  }, [summary.state, closeSubPage, settingsKey]);
   const repo = useRepo(summary.repoPath, calls.inspectRepo);
   // Issue #370: the folders whose trust applies to the agents of the room:
   // the repository of the room, and the folder of each adopted session that
@@ -297,7 +362,21 @@ export function RoomView(props: RoomViewProps): JSX.Element {
   // The safety badges of the room. The rule fails closed: an agent with no
   // preset or an unknown preset shows "Safety unknown" (`roomWarnings`, the
   // same rule as the member cards).
-  const warnings = useMemo(() => roomWarnings(members), [members]);
+  // #500: with the room switch on, the badge of the switch takes the place
+  // of the badge "Full auto" of the agents: it says the same, and more.
+  const fullAuto = summary.fullAuto;
+  // The agents that the switch changes: each active agent but the moderator.
+  const switchedAgents = useMemo(
+    () =>
+      activeMembers
+        .filter((member) => member.kind === "agent" && !member.isModerator)
+        .map((member) => member.name),
+    [activeMembers],
+  );
+  const warnings = useMemo(() => {
+    const found = roomWarnings(members, fullAuto);
+    return fullAuto ? found.filter((warning) => warning !== "full_auto") : found;
+  }, [members, fullAuto]);
   // The first `seq` is 1 and the log has no gap, so a first cached `seq`
   // above 1 means that older messages exist.
   const paging: TimelinePaging = {
@@ -398,12 +477,13 @@ export function RoomView(props: RoomViewProps): JSX.Element {
   // and an open close proposal. The core sends no desktop notice while the
   // window has the focus, so this button is the only sign.
   const { onChatShown } = props;
+  const pageShown = props.shown !== false;
   useEffect(() => {
-    onChatShown?.(summary.id, middle === "chat");
-  }, [middle, onChatShown, summary.id]);
+    onChatShown?.(summary.id, pageShown && middle === "chat");
+  }, [middle, onChatShown, summary.id, pageShown]);
   const waiting = waitingCount(summary);
   const signs: ChatSign[] = [];
-  if (middle === "agents") {
+  if (middle !== "chat") {
     const unread = unreadCount(summary);
     if (unread > 0) signs.push({ short: `${unread} new`, long: newMessagesText(unread) });
     if (waiting > 0) signs.push({ short: `${waiting} waiting`, long: waitingCountText(waiting) });
@@ -414,6 +494,212 @@ export function RoomView(props: RoomViewProps): JSX.Element {
   const pauseReason = summary.state === "paused" ? pauseReasonText(summary.pauseReason) : null;
   // A closed room has no settings: `update_room` needs `running` or `paused`.
   const showSettings = settingsOpen && summary.state !== "closed";
+
+  const closeSettings = () => {
+    if (settingsPage) subPages.close(settingsKey);
+    else setSettingsOpen(false);
+  };
+  const settingsContent = showSettings && (
+    <section className="room-settings-slot" aria-label="Room settings">
+      <RoomSettings room={summary} onSave={calls.updateRoom} onClose={closeSettings} />
+      {/* #500: its own command, apart from the save of the form. */}
+      <section className="room-full-auto" aria-label={FULL_AUTO_SWITCH_LABEL}>
+        <FullAutoSwitch
+          on={summary.fullAuto}
+          agentNames={switchedAgents}
+          timing={FULL_AUTO_TIMING}
+          offTiming={FULL_AUTO_OFF_TIMING}
+          onChange={calls.setRoomFullAuto}
+          writeItem={{
+            key: `full-auto:${summary.id}`,
+            what: `Full auto of the room ${summary.name} was not changed`,
+            roomId: summary.id,
+          }}
+        />
+      </section>
+      {folders.map((folder) => (
+        <RepoTrustPanel
+          key={folder.path}
+          path={folder.path}
+          title={folder.title}
+          api={calls}
+          existing={true}
+          onChange={trust.update}
+          version={trust.version}
+        />
+      ))}
+    </section>
+  );
+  const roomControls = (
+    <RoomControls
+      room={summary}
+      settingsOpen={showSettings}
+      onAction={calls.setRoomState}
+      onToggleSettings={() => {
+        if (!settingsPage) setSettingsOpen((open) => !open);
+        else if (settingsOpen) subPages.close(settingsKey);
+        else subPages.open(settingsKey, "Room settings");
+      }}
+    />
+  );
+  const roomActions = (
+    // M4: Export and Delete room (Delete only for a closed room).
+    <RoomActions
+      room={summary}
+      members={members}
+      onExport={calls.exportRoom}
+      onDelete={calls.deleteRoom}
+    />
+  );
+  const brief = summary.brief.length > 0 && (
+    // A long brief scrolls in a box of some lines, so that it cannot
+    // take the height of the timeline. The box takes the focus, so that
+    // the keyboard can scroll it (WCAG 2.1.1).
+    // biome-ignore lint/a11y/noNoninteractiveTabindex: a box that scrolls must take the keyboard focus.
+    <section className="room-brief" aria-label="Brief" tabIndex={0}>
+      {summary.brief}
+    </section>
+  );
+  const notices = (
+    <>
+      {props.roomError !== null && (
+        <div className="notice notice-error" role="alert">
+          <span>
+            The room could not be read again, so some changes can be missing:{" "}
+            {errorText(props.roomError)}
+          </span>{" "}
+          <button type="button" onClick={() => void props.onReload()}>
+            Read again
+          </button>
+        </div>
+      )}
+      {room.stale && props.messagesError === null && (
+        <p className="notice" role="status">
+          Reading the missing messages…
+        </p>
+      )}
+      {props.messagesError !== null && (
+        <div className="notice notice-error" role="alert">
+          <span>Some messages could not be read: {errorText(props.messagesError)}</span>{" "}
+          <button type="button" onClick={() => void props.onReload()}>
+            Read again
+          </button>
+        </div>
+      )}
+      {banner === "no_moderator" && (
+        <NoModeratorBanner buttonRef={addModeratorButton} onAdd={() => setAddModeratorOpen(true)} />
+      )}
+      {banner === "cannot_run" && moderator !== null && (
+        <ModeratorBanner
+          moderator={moderator}
+          waiting={summary.waiting}
+          turnLimit={summary.settings.moderatorTurnsPerHour}
+          onRetry={props.onRetry}
+        />
+      )}
+    </>
+  );
+  const chatView = (
+    <div className="room-view" hidden={middle !== "chat"}>
+      <div className="room-timeline-slot">
+        <Timeline
+          messages={room.messages}
+          members={room.members}
+          active={pageShown && middle === "chat"}
+          {...paging}
+          {...timelineRoom}
+        />
+      </div>
+      <div className="room-composer">
+        {/* PRD F7: a paused room keeps the messages queued, so only a closed room refuses a post. */}
+        <Composer
+          members={activeMembers}
+          disabled={summary.state === "closed"}
+          roomRunning={summary.state === "running"}
+          roomId={summary.id}
+          onSend={send}
+          {...composerM3}
+        />
+      </div>
+    </div>
+  );
+  const agentsView = agentsOpened && (
+    <div className="room-view" hidden={middle !== "agents"}>
+      <AgentView
+        members={members}
+        active={pageShown && middle === "agents"}
+        selected={agentId}
+        onSelect={setAgentId}
+        focusKey={agentFocus}
+        api={props.agentApi ?? agentViewApi}
+        onMessage={onMessage}
+        onStopTurn={calls.stopTurn}
+      />
+    </div>
+  );
+  const membersContent = (
+    <>
+      {props.providersError !== null && (
+        <div className="notice notice-error" role="alert">
+          <span>The providers could not be read: {errorText(props.providersError)}</span>{" "}
+          <button type="button" onClick={() => void props.onReload()}>
+            Try again
+          </button>
+        </div>
+      )}
+      <MembersPanel
+        members={members}
+        providers={props.providers}
+        activity={room.activity}
+        onRetry={props.onRetry}
+        {...membersRoom}
+        {...membersM3}
+        {...membersM5}
+      />
+    </>
+  );
+
+  if (platform.form === "phone") {
+    return (
+      <PhoneRoom
+        summary={summary}
+        heading={heading}
+        onBack={props.onBack}
+        requests={props.requests}
+        middle={middle}
+        onMiddle={(view) => (view === "agents" ? showAgents() : setMiddle(view))}
+        signs={signs}
+        pauseReason={pauseReason}
+        warnings={warnings}
+        notTrusted={notTrusted}
+        trustUnknown={trustUnknown}
+        trustChanged={trust.changed}
+        switchedAgents={switchedAgents}
+        onFullAutoOff={() => calls.setRoomFullAuto(false, true)}
+        menuOpen={menuOpen}
+        onMenu={setMenuOpen}
+        menu={
+          <>
+            {roomControls}
+            {roomActions}
+            <p className="room-cost">
+              Moderator turns: {summary.moderatorTurns}. {moderatorTurnsTitle(summary.turnsUsed)}
+            </p>
+            {brief}
+            {settingsPage ? (
+              <SubPage pageKey={settingsKey}>{settingsContent}</SubPage>
+            ) : (
+              settingsContent
+            )}
+          </>
+        }
+        notices={notices}
+        chatView={chatView}
+        agentsView={agentsView}
+        membersContent={membersContent}
+      />
+    );
+  }
 
   return (
     <div className="room">
@@ -436,6 +722,7 @@ export function RoomView(props: RoomViewProps): JSX.Element {
             Moderator turns: {summary.moderatorTurns}. {moderatorTurnsTitle(summary.turnsUsed)}
           </span>
         </span>
+        {fullAuto && <PresetWarningBadge warning="room" />}
         {warnings.map((warning) => (
           <PresetWarningBadge key={warning} warning={warning} />
         ))}
@@ -458,89 +745,15 @@ export function RoomView(props: RoomViewProps): JSX.Element {
             {TRUST_CHANGED}
           </span>
         )}
-        <RoomControls
-          room={summary}
-          settingsOpen={showSettings}
-          onAction={calls.setRoomState}
-          onToggleSettings={() => setSettingsOpen((open) => !open)}
-        />
+        {roomControls}
         {/* M4: Export and Delete room (Delete only for a closed room). It
             shows nothing until issue 4.3 builds it. */}
-        <RoomActions
-          room={summary}
-          members={members}
-          onExport={calls.exportRoom}
-          onDelete={calls.deleteRoom}
-        />
-        {summary.brief.length > 0 && (
-          // A long brief scrolls in a box of some lines, so that it cannot
-          // take the height of the timeline. The box takes the focus, so that
-          // the keyboard can scroll it (WCAG 2.1.1).
-          // biome-ignore lint/a11y/noNoninteractiveTabindex: a box that scrolls must take the keyboard focus.
-          <section className="room-brief" aria-label="Brief" tabIndex={0}>
-            {summary.brief}
-          </section>
-        )}
-        {showSettings && (
-          <section className="room-settings-slot" aria-label="Room settings">
-            <RoomSettings
-              room={summary}
-              onSave={calls.updateRoom}
-              onClose={() => setSettingsOpen(false)}
-            />
-            {folders.map((folder) => (
-              <RepoTrustPanel
-                key={folder.path}
-                path={folder.path}
-                title={folder.title}
-                api={calls}
-                existing={true}
-                onChange={trust.update}
-                version={trust.version}
-              />
-            ))}
-          </section>
-        )}
+        {roomActions}
+        {brief}
+        {settingsContent}
       </header>
       <section className="room-timeline" aria-label={middle === "chat" ? "Timeline" : "Agents"}>
-        {props.roomError !== null && (
-          <div className="notice notice-error" role="alert">
-            <span>
-              The room could not be read again, so some changes can be missing:{" "}
-              {errorText(props.roomError)}
-            </span>{" "}
-            <button type="button" onClick={() => void props.onReload()}>
-              Read again
-            </button>
-          </div>
-        )}
-        {room.stale && props.messagesError === null && (
-          <p className="notice" role="status">
-            Reading the missing messages…
-          </p>
-        )}
-        {props.messagesError !== null && (
-          <div className="notice notice-error" role="alert">
-            <span>Some messages could not be read: {errorText(props.messagesError)}</span>{" "}
-            <button type="button" onClick={() => void props.onReload()}>
-              Read again
-            </button>
-          </div>
-        )}
-        {banner === "no_moderator" && (
-          <NoModeratorBanner
-            buttonRef={addModeratorButton}
-            onAdd={() => setAddModeratorOpen(true)}
-          />
-        )}
-        {banner === "cannot_run" && moderator !== null && (
-          <ModeratorBanner
-            moderator={moderator}
-            waiting={summary.waiting}
-            turnLimit={summary.settings.moderatorTurnsPerHour}
-            onRetry={props.onRetry}
-          />
-        )}
+        {notices}
         {/* biome-ignore lint/a11y/useSemanticElements: two buttons of one switch, not fields of a form. */}
         <div className="room-switch" role="group" aria-label="View">
           <button type="button" aria-pressed={middle === "chat"} onClick={() => setMiddle("chat")}>
@@ -562,61 +775,12 @@ export function RoomView(props: RoomViewProps): JSX.Element {
           </span>
         </div>
         <div className="room-views">
-          <div className="room-view" hidden={middle !== "chat"}>
-            <div className="room-timeline-slot">
-              <Timeline
-                messages={room.messages}
-                members={room.members}
-                active={middle === "chat"}
-                {...paging}
-                {...timelineRoom}
-              />
-            </div>
-            <div className="room-composer">
-              {/* PRD F7: a paused room keeps the messages queued, so only a closed room refuses a post. */}
-              <Composer
-                members={activeMembers}
-                disabled={summary.state === "closed"}
-                roomRunning={summary.state === "running"}
-                onSend={send}
-                {...composerM3}
-              />
-            </div>
-          </div>
-          {agentsOpened && (
-            <div className="room-view" hidden={middle !== "agents"}>
-              <AgentView
-                members={members}
-                active={middle === "agents"}
-                selected={agentId}
-                onSelect={setAgentId}
-                focusKey={agentFocus}
-                api={props.agentApi ?? agentViewApi}
-                onMessage={onMessage}
-                onStopTurn={calls.stopTurn}
-              />
-            </div>
-          )}
+          {chatView}
+          {agentsView}
         </div>
       </section>
       <aside className="room-members" aria-label="Members">
-        {props.providersError !== null && (
-          <div className="notice notice-error" role="alert">
-            <span>The providers could not be read: {errorText(props.providersError)}</span>{" "}
-            <button type="button" onClick={() => void props.onReload()}>
-              Try again
-            </button>
-          </div>
-        )}
-        <MembersPanel
-          members={members}
-          providers={props.providers}
-          activity={room.activity}
-          onRetry={props.onRetry}
-          {...membersRoom}
-          {...membersM3}
-          {...membersM5}
-        />
+        {membersContent}
       </aside>
     </div>
   );
@@ -723,16 +887,27 @@ function useTrust(
   const [failed, setFailed] = useState<Record<string, true>>({});
   const [version, setVersion] = useState(0);
   const [changed, setChanged] = useState(false);
+  // The last known trust of each folder, for the answer of a read.
+  const known = useRef(infos);
+  known.current = infos;
   const read = useRef(getRepoTrust);
   read.current = getRepoTrust;
   const key = folders.map((folder) => folder.path).join("\u0000");
-  // biome-ignore lint/correctness/useExhaustiveDependencies: `key` names the folders; `read` is the latest call.
+  // Phone issue 1.3 (docs/design-phone.md, section 11.2): another screen can
+  // change the trust (`data://changed` with `repo_trust`), and a resync can
+  // follow a lost event. A new count reads each folder again. A read that
+  // gives another trust than the known one is a change of another screen:
+  // the header says that it applies at the next start of each agent.
+  const changes = useDataRevision("repo_trust");
+  // biome-ignore lint/correctness/useExhaustiveDependencies: `key` names the folders, `changes` counts the changes of the trust; `read` is the latest call.
   useEffect(() => {
     let current = true;
     for (const folder of folders) {
       read.current(folder.path).then(
         (info) => {
           if (!current) return;
+          const before = known.current[folder.path];
+          if (before !== undefined && before.trusted !== info.trusted) setChanged(true);
           setInfos((known) => ({ ...known, [folder.path]: info }));
           setFailed((known) => without(known, folder.path));
         },
@@ -744,7 +919,7 @@ function useTrust(
     return () => {
       current = false;
     };
-  }, [key]);
+  }, [key, changes]);
   const update = useCallback((info: RepoTrustInfo, change: boolean) => {
     setInfos((known) => {
       const next = { ...known, [info.path]: info };
@@ -806,4 +981,231 @@ function useRepo(
     };
   }, [repoPath]);
   return repo;
+}
+
+/** The label of each view of the switch in the phone form. */
+const VIEW_LABELS: Record<MiddleView, string> = {
+  chat: "Chat",
+  agents: "Agents",
+  members: "Members",
+};
+
+/**
+ * The phone form of a room (docs/design-phone.md, section 14.2; phone issue
+ * 3.2): a full page. The header has Back, the name, the state, and "Full
+ * auto" when the room switch is on (section 16.3); the room actions go into
+ * a menu. The switch under the header has three buttons: Chat, Agents and
+ * Members. Each view lies in the same place, as on the desktop. Each text
+ * that the desktop gives on hover has a tap form (section 14.1).
+ */
+function PhoneRoom(props: {
+  summary: RoomSummary;
+  heading: RefObject<HTMLHeadingElement | null>;
+  onBack: (() => void) | undefined;
+  requests: { count: number; onOpen: () => void } | undefined;
+  middle: MiddleView;
+  onMiddle: (view: MiddleView) => void;
+  signs: ChatSign[];
+  pauseReason: string | null;
+  warnings: NonNullable<PresetWarning>[];
+  notTrusted: boolean;
+  trustUnknown: boolean;
+  trustChanged: boolean;
+  switchedAgents: readonly string[];
+  onFullAutoOff: () => Promise<void>;
+  menuOpen: boolean;
+  onMenu: (open: boolean) => void;
+  menu: ReactNode;
+  notices: ReactNode;
+  chatView: ReactNode;
+  agentsView: ReactNode;
+  membersContent: ReactNode;
+}): JSX.Element {
+  const { summary, middle } = props;
+  const menuId = useId();
+  return (
+    <div className="room room-phone">
+      <header className="room-header">
+        <div className="room-phone-top">
+          {props.onBack !== undefined && (
+            <button type="button" className="room-phone-back" onClick={props.onBack}>
+              Back
+            </button>
+          )}
+          <h1 ref={props.heading} tabIndex={-1}>
+            {summary.name}
+          </h1>
+          {/*
+           * A phone on its side: this line stays in view (room.phone.css), so
+           * it has the signs too. The CSS shows them only there. "Full auto"
+           * here is a plain text, not a control: the facts row below has its
+           * tap form (design 16.3), also for a screen reader.
+           */}
+          {summary.fullAuto && (
+            <span className="room-phone-side-sign room-phone-side-full-auto" aria-hidden="true">
+              Full auto
+            </span>
+          )}
+          {props.requests !== undefined && props.requests.count > 0 && (
+            <button
+              type="button"
+              className="room-phone-side-sign room-phone-requests"
+              onClick={props.requests.onOpen}
+            >
+              {approvalsWaitText(props.requests.count)}
+            </button>
+          )}
+          <button
+            type="button"
+            className="room-phone-menu-button"
+            aria-expanded={props.menuOpen}
+            aria-controls={menuId}
+            onClick={() => props.onMenu(!props.menuOpen)}
+          >
+            Menu
+          </button>
+        </div>
+        <div className="room-phone-facts">
+          <span className={`badge room-state room-state-${summary.state}`}>
+            {roomStateLabel(summary)}
+          </span>
+          {props.pauseReason !== null && (
+            <span className="room-pause-reason">{props.pauseReason}</span>
+          )}
+          {summary.fullAuto && (
+            <FullAutoSign agentNames={props.switchedAgents} onOff={props.onFullAutoOff} />
+          )}
+          {props.warnings.map((warning) => (
+            <BadgeHint key={warning} warning={warning} />
+          ))}
+          {props.notTrusted && (
+            <TapHint
+              className="repo-trust-indicator"
+              label={NOT_TRUSTED_INDICATOR}
+              text={NOT_TRUSTED_EXPLAINED}
+            />
+          )}
+          {props.trustUnknown && (
+            <TapHint
+              className="repo-trust-indicator"
+              label={TRUST_UNKNOWN}
+              text={TRUST_UNKNOWN_EXPLAINED}
+            />
+          )}
+          {props.trustChanged && (
+            <span className="repo-trust-indicator" role="status">
+              {TRUST_CHANGED}
+            </span>
+          )}
+        </div>
+        {/* biome-ignore lint/a11y/useSemanticElements: a box of controls that a button shows, not a landmark. */}
+        <div
+          id={menuId}
+          className="room-phone-menu"
+          role="group"
+          aria-label="Room menu"
+          hidden={!props.menuOpen}
+        >
+          {props.menu}
+        </div>
+      </header>
+      <section className="room-timeline" aria-label={VIEW_LABELS[middle]}>
+        {props.notices}
+        {/* biome-ignore lint/a11y/useSemanticElements: the buttons of one switch, not fields of a form. */}
+        <div className="room-switch" role="group" aria-label="View">
+          {(["chat", "agents", "members"] as const).map((view) => (
+            <button
+              key={view}
+              type="button"
+              aria-pressed={middle === view}
+              onClick={() => props.onMiddle(view)}
+            >
+              {VIEW_LABELS[view]}
+            </button>
+          ))}
+        </div>
+        {props.signs.length > 0 && (
+          // The tap form of the signs of the button Chat: the whole text.
+          <p className="room-phone-signs" aria-live="polite">
+            Chat: {props.signs.map((sign) => sign.long).join(", ")}
+          </p>
+        )}
+        <div className="room-views">
+          {props.chatView}
+          {props.agentsView}
+          <section
+            className="room-view room-phone-members"
+            aria-label="Members"
+            hidden={middle !== "members"}
+          >
+            {props.membersContent}
+          </section>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+/**
+ * "Full auto" in the header of a room with the room switch on (#500;
+ * docs/design-phone.md, section 16.3): the words, not only a colour. A tap
+ * opens the text, the names of the agents and "Turn off". Off needs no
+ * second question.
+ */
+function FullAutoSign(props: {
+  agentNames: readonly string[];
+  onOff: () => Promise<void>;
+}): JSX.Element {
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const id = useId();
+  async function off(): Promise<void> {
+    setBusy(true);
+    setError(null);
+    try {
+      await props.onOff();
+    } catch (reason: unknown) {
+      setError(errorText(toCoreError(reason)));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return (
+    <>
+      <button
+        type="button"
+        className="badge badge-warning room-phone-full-auto"
+        aria-expanded={open}
+        aria-controls={id}
+        onClick={() => setOpen((value) => !value)}
+      >
+        Full auto<span className="room-sr-only"> for every agent</span>
+      </button>
+      <div id={id} className="room-phone-full-auto-text" hidden={!open}>
+        <p>{ROOM_FULL_AUTO_WARNING}</p>
+        <p>
+          {props.agentNames.length === 0
+            ? "No agent is in this room yet."
+            : `Agents on Full auto: ${props.agentNames.join(", ")}.`}
+        </p>
+        <button type="button" disabled={busy} onClick={() => void off()}>
+          Turn off
+        </button>
+        {error !== null && (
+          <p className="field-error" role="alert">
+            Full auto did not turn off: {error}
+          </p>
+        )}
+      </div>
+    </>
+  );
+}
+
+/**
+ * The count of the open approval requests of all rooms, in words: the bar of
+ * the phone and the line of a room on a phone on its side say the same.
+ */
+export function approvalsWaitText(count: number): string {
+  return count === 1 ? "1 approval waits (all rooms)" : `${count} approvals wait (all rooms)`;
 }

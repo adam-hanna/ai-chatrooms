@@ -3,6 +3,7 @@ import type { ApprovalId } from "./ApprovalId";
 import type { ApprovalState } from "./ApprovalState";
 import type { MemberId } from "./MemberId";
 import type { RoomId } from "./RoomId";
+import type { RuleChoice } from "./RuleChoice";
 
 /**
  * A request as the tray shows it (`approval://changed`, `list_approvals`).
@@ -24,4 +25,15 @@ input: string,
 /**
  * The working directory of the member.
  */
-cwd: string | null, note: string | null, state: ApprovalState, reason: string | null, remember: boolean, createdAt: number, answeredAt: number | null, };
+cwd: string | null, note: string | null, state: ApprovalState, reason: string | null, remember: boolean, createdAt: number, answeredAt: number | null, 
+/**
+ * #499: the choices of "Always allow", in their order, the proposal
+ * first. The core made them from the row (`shell_line::choices`).
+ */
+choices: Array<RuleChoice>, 
+/**
+ * #499: after Allow, the command runs with no sandbox. The tray says so
+ * for a prefix rule: each command that the rule allows runs with no
+ * sandbox.
+ */
+unsandboxed: boolean, };

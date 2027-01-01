@@ -4,14 +4,18 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, describe, expect, test, vi } from "vitest";
 import type { ApprovalAnswer } from "../../bindings/ApprovalAnswer";
 import type { ApprovalView } from "../../bindings/ApprovalView";
+import type { RuleChoice } from "../../bindings/RuleChoice";
 import { CoreError } from "../../core/errors";
 import { approval, deferred, member, ROOM_ID, summary } from "../../state/testing";
 import { failOnConsoleErrors, settle } from "../../state/testingDom";
 import {
   ALWAYS_ALLOW_ANY_FOLDER_HINT,
   ALWAYS_ALLOW_COMMAND_HINT,
+  ALWAYS_ALLOW_SAME_FOLDER_HINT,
   ApprovalsTray,
   type ApprovalsTrayProps,
+  NO_PREFIX_RULE_HINT,
+  UNSANDBOXED_RULE_WARNING,
 } from "./ApprovalsTray";
 
 failOnConsoleErrors();
@@ -21,6 +25,26 @@ afterEach(() => {
 });
 
 const ROOMS = { [ROOM_ID]: summary() };
+
+/** Reads a source file beside this test with Node (`process.getBuiltinModule`). */
+function readSource(relative: string): string {
+  const node: unknown = Reflect.get(globalThis, "process");
+  const load =
+    typeof node === "object" && node !== null ? Reflect.get(node, "getBuiltinModule") : null;
+  if (typeof load !== "function") {
+    throw new Error("the tests need Node");
+  }
+  const fs: unknown = Reflect.apply(load, node, ["node:fs"]);
+  const read = typeof fs === "object" && fs !== null ? Reflect.get(fs, "readFileSync") : null;
+  if (typeof read !== "function") {
+    throw new Error("no readFileSync");
+  }
+  const text: unknown = Reflect.apply(read, fs, [new URL(relative, import.meta.url), "utf8"]);
+  if (typeof text !== "string") {
+    throw new Error(`cannot read ${relative}`);
+  }
+  return text;
+}
 const MEMBERS = { impl: member("impl"), rev: member("rev") };
 
 function setup(
@@ -99,7 +123,7 @@ describe("the button and the fields", () => {
     expect(note?.textContent).toBe("Warning: After Allow, this command runs with no sandbox.");
     // The exact action that Always allow matches (decision 5).
     expect(request.textContent).toContain(
-      "Always allow lets impl use commandExecution again with no request when the input is the same as this one. The rule does not compare the description that the agent writes, the time limit of a Bash command, or the reason that the agent gives for a command.",
+      "The exact rule lets impl use commandExecution again with no request when the input is the same as this one. The rule does not compare the description that the agent writes, the time limit of a Bash command, or the reason that the agent gives for a command.",
     );
     expect(within(request).getByRole("region", { name: "Exact input" }).textContent).toBe(
       JSON.stringify({ command: "touch x", cwd: "/work/repo", reason: "needed" }),
@@ -109,7 +133,10 @@ describe("the button and the fields", () => {
   // Issue #361 (PRD 12, F7 and F17 of the review): the hint of Always allow
   // for a command says that the rule does not check the files that the
   // command runs, and, with no working directory in the input, that the
-  // rule also matches in another folder.
+  // rule also matches in another folder. #541: the hint agrees with the row
+  // "Working directory" (the folder of the agent): it does not say that the
+  // request has no folder, and with a folder in the input it says that the
+  // exact rule compares it.
   test("the hint of Always allow for a command names the files and the folder", () => {
     setup([
       approval("a"),
@@ -128,12 +155,22 @@ describe("the button and the fields", () => {
     const noFolder = item("a").textContent ?? "";
     expect(noFolder).toContain(ALWAYS_ALLOW_COMMAND_HINT);
     expect(noFolder).toContain(ALWAYS_ALLOW_ANY_FOLDER_HINT);
+    expect(noFolder).not.toContain(ALWAYS_ALLOW_SAME_FOLDER_HINT);
+    // The row shows the folder of the agent; the hint does not deny it.
+    expect(noFolder).toContain("Working directory");
+    expect(noFolder).not.toContain("shows no working directory");
+    expect(ALWAYS_ALLOW_ANY_FOLDER_HINT).toContain("does not compare the folder");
     const folder = item("b").textContent ?? "";
     expect(folder).toContain(ALWAYS_ALLOW_COMMAND_HINT);
     expect(folder).not.toContain(ALWAYS_ALLOW_ANY_FOLDER_HINT);
+    expect(folder).toContain(ALWAYS_ALLOW_SAME_FOLDER_HINT);
+    // The key compares the `cwd` of the input, not the row (the folder of the agent).
+    expect(ALWAYS_ALLOW_SAME_FOLDER_HINT).toContain("the folder in the input of this request");
     const files = item("c").textContent ?? "";
-    expect(files).toContain("Always allow lets");
+    expect(files).toContain("The exact rule lets");
     expect(files).not.toContain(ALWAYS_ALLOW_COMMAND_HINT);
+    expect(files).not.toContain(ALWAYS_ALLOW_ANY_FOLDER_HINT);
+    expect(files).not.toContain(ALWAYS_ALLOW_SAME_FOLDER_HINT);
     expect(ALWAYS_ALLOW_COMMAND_HINT).toContain("files that the command runs");
   });
 
@@ -176,9 +213,9 @@ describe("the button and the fields", () => {
     const title = within(request).getByRole("heading").textContent;
     expect(title).toContain("lead");
     expect(title).toContain("in Other room");
-    const always = within(request).getByRole("button", { name: "Always allow for this agent" });
+    const always = within(request).getByRole("button", { name: "Always allow this exact input" });
     expect((always as HTMLButtonElement).disabled).toBe(false);
-    expect(request.textContent).toContain("Always allow lets lead use Bash again");
+    expect(request.textContent).toContain("The exact rule lets lead use Bash again");
   });
 
   test("with no name from any source, the request shows the IDs and offers no Always allow", async () => {
@@ -190,7 +227,7 @@ describe("the button and the fields", () => {
     const title = within(request).getByRole("heading").textContent;
     expect(title).toContain("the agent with the ID m-9");
     expect(title).toContain("the room with the ID room-9");
-    const always = within(request).getByRole("button", { name: "Always allow for this agent" });
+    const always = within(request).getByRole("button", { name: "Always allow this exact input" });
     expect((always as HTMLButtonElement).disabled).toBe(true);
     await settle(() => fireEvent.click(always));
     expect(onAnswer).not.toHaveBeenCalled();
@@ -244,6 +281,146 @@ describe("several requests", () => {
   });
 });
 
+// #499 (docs/design-always-allow.md, section 11): the choices of Always
+// allow come from the core, in its order, with the exact words of each rule.
+const GIT_COMMIT: RuleChoice[] = [
+  { id: "first-words", kind: "prefix", starts: [["git", "commit"]], proposal: true },
+  { id: "first-word", kind: "prefix", starts: [["git"]], proposal: false },
+  { id: "exact", kind: "exact", starts: [], proposal: false },
+];
+
+describe("the choices of Always allow", () => {
+  test("each choice of the core shows in its order with its words, the proposal first", async () => {
+    const { onAnswer } = setup([
+      approval("a", {
+        input: JSON.stringify({ command: 'git commit -m "echo a"' }),
+        choices: GIT_COMMIT,
+      }),
+    ]);
+    openTray();
+    const group = screen.getByRole("group", { name: "Always allow for impl" });
+    const buttons = within(group).getAllByRole("button");
+    // The name of the proposal says that it is the proposal.
+    expect(buttons.map((button) => button.getAttribute("aria-label"))).toEqual([
+      "Always allow each git commit command (proposed)",
+      "Always allow each git command",
+      "Always allow this exact input",
+    ]);
+    // The words are visible before the click, as code.
+    expect(buttons[0]?.textContent).toBe("Always allow each git commit command");
+    expect(buttons[0]?.querySelector("code")?.textContent).toBe("git commit");
+    expect(buttons[0]?.className).toContain("approval-proposal");
+    expect(buttons[1]?.className).not.toContain("approval-proposal");
+    const text = item("a").textContent ?? "";
+    expect(text).toContain("A rule for the start of a command lets impl run each command");
+    expect(text).toContain("A rule for a command allows everything that this command can do");
+    expect(text).toContain("The exact rule lets impl");
+    expect(text).not.toContain(NO_PREFIX_RULE_HINT);
+    expect(text).not.toContain(UNSANDBOXED_RULE_WARNING);
+    // The tray sends only the ID of the choice.
+    await settle(() => fireEvent.click(buttons[0] as HTMLElement));
+    expect(onAnswer.mock.calls).toEqual([["a", { kind: "always_allow", choice: "first-words" }]]);
+  });
+
+  test("a long start wraps in its button and shows in full", () => {
+    const long = `/opt/${"a".repeat(240)}`;
+    setup([
+      approval("a", {
+        input: JSON.stringify({ command: `${long} run` }),
+        choices: [
+          { id: "first-words", kind: "prefix", starts: [[long, "run"]], proposal: true },
+          { id: "exact", kind: "exact", starts: [], proposal: false },
+        ],
+      }),
+    ]);
+    openTray();
+    const group = screen.getByRole("group", { name: "Always allow for impl" });
+    const [button] = within(group).getAllByRole("button");
+    // The whole start is in the text, with no cut and no ellipsis.
+    expect(button?.querySelector("code")?.textContent).toBe(`${long} run`);
+    // The style sheet lets the button and its code wrap at any place.
+    const css = readSource("./approvals.css");
+    const rule = (selector: string) =>
+      new RegExp(`${selector.replace(".", "\\.")} \\{[^}]*overflow-wrap: anywhere;`);
+    expect(css).toMatch(rule(".approval-rules button"));
+    expect(css).toMatch(rule(".approval-rules code"));
+    expect(css).toMatch(/\.approval-rules button \{[^}]*max-width: 100%;/);
+  });
+
+  test("a chain shows each start of its one choice", () => {
+    setup([
+      approval("a", {
+        input: JSON.stringify({ command: "git add x && git commit -m y && echo a" }),
+        choices: [
+          {
+            id: "first-words",
+            kind: "prefix",
+            starts: [["git", "add"], ["git", "commit"], ["echo"]],
+            proposal: true,
+          },
+          { id: "exact", kind: "exact", starts: [], proposal: false },
+        ],
+      }),
+    ]);
+    openTray();
+    const group = screen.getByRole("group", { name: "Always allow for impl" });
+    expect(
+      within(group)
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+    ).toEqual([
+      "Always allow each git add, git commit and echo command",
+      "Always allow this exact input",
+    ]);
+  });
+
+  test("a command with only the exact rule says why", () => {
+    setup([approval("a", { input: JSON.stringify({ command: "echo a $(date)" }) })]);
+    openTray();
+    const group = screen.getByRole("group", { name: "Always allow for impl" });
+    expect(within(group).getAllByRole("button")).toHaveLength(1);
+    expect(item("a").textContent).toContain(NO_PREFIX_RULE_HINT);
+  });
+
+  test("a wide rule of a command with no sandbox shows the warning", () => {
+    setup([
+      approval("a", {
+        tool: "commandExecution",
+        input: JSON.stringify({ command: "/bin/zsh -lc 'echo a'", cwd: "/work/repo" }),
+        choices: GIT_COMMIT,
+        unsandboxed: true,
+      }),
+      approval("b", {
+        createdAt: 101,
+        tool: "commandExecution",
+        input: JSON.stringify({ command: "echo b $(x)", cwd: "/work/repo" }),
+        unsandboxed: true,
+      }),
+    ]);
+    openTray();
+    expect(item("a").textContent).toContain(UNSANDBOXED_RULE_WARNING);
+    // Only the exact rule: no wide rule, so no such warning.
+    expect(item("b").textContent).not.toContain(UNSANDBOXED_RULE_WARNING);
+  });
+
+  test("with no name of the agent, each choice is off", () => {
+    setup([
+      approval("a", {
+        memberId: "m-9",
+        memberName: null,
+        choices: GIT_COMMIT,
+        unsandboxed: true,
+      }),
+    ]);
+    openTray();
+    const group = screen.getByRole("group", { name: /^Always allow for/ });
+    for (const button of within(group).getAllByRole("button")) {
+      expect((button as HTMLButtonElement).disabled).toBe(true);
+    }
+    expect(screen.getByRole("article").textContent).not.toContain(UNSANDBOXED_RULE_WARNING);
+  });
+});
+
 describe("the answers", () => {
   test("Allow once and Always allow", async () => {
     const { onAnswer } = setup([approval("a")]);
@@ -253,18 +430,18 @@ describe("the answers", () => {
     // The row stays until the core sends its change.
     expect(screen.getByRole("article").textContent).toContain("The answer was sent.");
     expect(
-      (screen.getByRole("button", { name: "Always allow for this agent" }) as HTMLButtonElement)
+      (screen.getByRole("button", { name: "Always allow this exact input" }) as HTMLButtonElement)
         .disabled,
     ).toBe(true);
   });
 
-  test("Always allow sends always_allow", async () => {
+  test("Always allow sends always_allow with the ID of the choice", async () => {
     const { onAnswer } = setup([approval("a")]);
     openTray();
     await settle(() =>
-      fireEvent.click(screen.getByRole("button", { name: "Always allow for this agent" })),
+      fireEvent.click(screen.getByRole("button", { name: "Always allow this exact input" })),
     );
-    expect(onAnswer.mock.calls).toEqual([["a", { kind: "always_allow" }]]);
+    expect(onAnswer.mock.calls).toEqual([["a", { kind: "always_allow", choice: "exact" }]]);
   });
 
   test("Deny opens the reason field, and Deny there sends the reason", async () => {
@@ -505,6 +682,23 @@ describe("a request that ends", () => {
     await settle(() => fireEvent.click(allow));
     expect(onAnswer).toHaveBeenCalledTimes(2);
     expect(within(request).queryByRole("alert")).toBeNull();
+  });
+
+  test("#577: an Always allow that the core did not save shows the text of the core, and can answer again", async () => {
+    // The text of `SupervisorError::NotRecorded { rule: true }`.
+    const text =
+      "the app could not save the answer. The agent did not get it, and the app kept no rule. " +
+      "The request is still open: answer it again.";
+    const reply = deferred<void>();
+    const onAnswer = vi.fn(() => reply.promise);
+    setup([approval("a")], onAnswer);
+    openTray();
+    const request = screen.getByRole("article");
+    const always = within(request).getByRole("button", { name: "Always allow this exact input" });
+    await settle(() => fireEvent.click(always));
+    await settle(() => reply.reject(new CoreError("database", text)));
+    expect(within(request).getByRole("alert").textContent).toBe(`The answer was not sent: ${text}`);
+    expect((always as HTMLButtonElement).disabled).toBe(false);
   });
 
   test("an answer that the core took: the row goes with no note when its change comes", async () => {

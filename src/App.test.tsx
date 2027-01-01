@@ -11,6 +11,7 @@ import { resetSeen, seen, timelineSeqs } from "./features/room/testDoubles";
 import { DEFAULT_ROOM_SETTINGS } from "./features/roomSettings/limits";
 import { ROOM_EVENTS_LIMIT } from "./state/controller";
 import { AGENT_DEFAULTS, type CommandName, FakeCore, INFO } from "./state/fakeCore";
+import { RoomInFrontContext, type TellRoomInFront } from "./state/roomInFront";
 import {
   appended,
   approval,
@@ -65,6 +66,7 @@ afterEach(async () => {
 });
 
 const SPEC: NewRoom = {
+  fullAuto: false,
   name: "Review loop",
   brief: "",
   repoPath: "/work/repo",
@@ -94,10 +96,17 @@ async function waitForCall(core: FakeCore, name: CommandName): Promise<void> {
 }
 
 /** Starts the app on a fake core that is ready and has the given rooms. */
-async function startApp(rooms = [summary()]) {
+async function startApp(rooms = [summary()], tell: TellRoomInFront | null = null) {
   const core = new FakeCore();
-  render(<App api={core.api} />);
+  render(
+    <RoomInFrontContext.Provider value={tell}>
+      <App api={core.api} />
+    </RoomInFrontContext.Provider>,
+  );
   await settle(() => core.listen());
+  // Phone issue 1.3: a person is at the window (an input in the last 2
+  // minutes), so the shown room is marked read.
+  fireEvent.pointerDown(window);
   await waitForCall(core, "listRooms");
   await settle(() => {
     core.resolve("appInfo", INFO);
@@ -591,9 +600,9 @@ describe("M3: the approvals tray and the settings page (docs/design-m3.md, 13.4)
     const saved = { ...AGENT_DEFAULTS, compactThreshold: 60 };
     let save: Promise<void> | undefined;
     await settle(() => {
-      save = seen.settings?.onSave(saved);
+      save = seen.settings?.onSave(saved, AGENT_DEFAULTS.permissionPreset);
     });
-    expect(core.calls("setAgentDefaults")).toEqual([[saved]]);
+    expect(core.calls("setAgentDefaults")).toEqual([[saved, AGENT_DEFAULTS.permissionPreset]]);
     await settle(() => core.resolve("setAgentDefaults", saved));
     await expect(save).resolves.toBeUndefined();
     expect(seen.settings?.defaults).toEqual(saved);
@@ -610,4 +619,11 @@ describe("M3: the approvals tray and the settings page (docs/design-m3.md, 13.4)
     await settled(() => expect(seen.wizard).not.toBeNull());
     expect((seen.wizard as { defaults?: unknown } | null)?.defaults).toEqual(AGENT_DEFAULTS);
   });
+});
+
+test("the desktop never says a room in front (phone design 6.3: only the phone app does)", async () => {
+  const tell = vi.fn<TellRoomInFront>();
+  const core = await startApp(undefined, tell);
+  await showRoom(core);
+  expect(tell).not.toHaveBeenCalled();
 });

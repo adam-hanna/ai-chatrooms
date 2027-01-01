@@ -236,6 +236,7 @@ test("a template of an earlier version with no moderator gets the defaults", asy
   await answerReads(core);
   await settle(() => fireEvent.click(screen.getByRole("button", { name: "Use" })));
   const old: NewRoom = {
+    fullAuto: false,
     name: "Old",
     brief: "",
     repoPath: "/repo",

@@ -22,7 +22,8 @@
         },
         "settingsNote": "Allow rules in your Claude settings also apply. A repository that you trust loads its hooks, CLAUDE.md, skills and output styles, and the allow rules of an untracked .claude/settings.local.json; the allow rules of its .claude/settings.json do not apply unless you also trusted the folder in Claude Code itself.",
         "adoptNote": null,
-        "approvalNote": null
+        "approvalNote": null,
+        "remoteNote": null
       }
     },
     "codex": {
@@ -35,12 +36,13 @@
       "texts": {
         "presetHelp": {
           "ask": "Codex asks before each edit. A command that only reads runs with no request. A command that writes is blocked by the sandbox, with no request, unless the agent asks to run it with no sandbox.",
-          "edit_worktree": "Edits in the working folder run with no request. Each git commit asks. Codex runs other commands in its sandbox, which can write only in the working folder.",
+          "edit_worktree": "Edits in the working folder run with no request. Codex runs commands in its sandbox, which can write only in the working folder. A git commit fails in the sandbox with no request, and asks only when the agent asks to run it with no sandbox.",
           "full_auto": "Nothing asks before an edit or a command. The safety checks of the CLI are off, and no sandbox limits the agent. Nothing stops a write outside the repository path."
         },
         "settingsNote": null,
         "adoptNote": "The project settings of the folder of a Codex session (.codex/config.toml, hooks, rules) and its AGENTS.md load only when you trust that folder in this app. Then a rule of that folder can let a matching command run with no approval request and outside the sandbox.",
-        "approvalNote": null
+        "approvalNote": null,
+        "remoteNote": "each allowed command of a Codex agent"
       }
     }
   }

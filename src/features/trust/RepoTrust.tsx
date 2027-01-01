@@ -8,9 +8,18 @@ import { type JSX, type RefObject, useEffect, useId, useRef, useState } from "re
 import type { RepoTrustInfo } from "../../bindings/RepoTrustInfo";
 import { errorText, shortenHome } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
+import { LateLine } from "../roomSettings/LateLine";
 import { Modal } from "../roomSettings/Modal";
+import { pageWriteReason, usePageWrite } from "../roomSettings/pageWrite";
 import "../roomSettings/roomSettings.css";
 import "./trust.css";
+import { useDataRevision } from "../../state/dataSignals";
+import {
+  type ActionsOff,
+  ActionsOffNote,
+  describedBy as joinIds,
+  useActionsOff,
+} from "../actionsOff/actionsOff";
 
 /** The two calls of the trust. Each one rejects with a `CoreError`. */
 export type TrustApi = {
@@ -94,11 +103,19 @@ export type RepoTrustPanelProps = {
  * first in a dialog, with the focus on Cancel. A change to "not trusted"
  * needs no question.
  */
+/** The phone: why Back waits while the trust changes. */
+export const TRUST_REASON = pageWriteReason("Saving the trust of the repository.");
+
 export function RepoTrustPanel(props: RepoTrustPanelProps): JSX.Element {
   const { path, api } = props;
   const id = useId();
   const [load, setLoad] = useState<Load>({ state: "loading" });
   const [busy, setBusy] = useState(false);
+  // The phone: the page and the question wait for the change, at most 30 s.
+  const write = usePageWrite(busy, TRUST_REASON, {
+    key: `trust:${path}`,
+    what: `The trust of the repository ${path} was not changed`,
+  });
   const [error, setError] = useState<CoreError | null>(null);
   const [asking, setAsking] = useState(false);
   const request = useRef(0);
@@ -143,8 +160,21 @@ export function RepoTrustPanel(props: RepoTrustPanelProps): JSX.Element {
     if (props.version !== undefined && props.version > 0) reload(path, true);
   }, [props.version]);
 
+  // Phone issue 1.3 (docs/design-phone.md, section 11.1): `data://changed`
+  // with `repo_trust`, or a resync, reads again while the panel shows.
+  const changes = useDataRevision("repo_trust");
+  const firstChanges = useRef(changes);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only a new count reads again.
+  useEffect(() => {
+    if (changes === firstChanges.current) return;
+    firstChanges.current = changes;
+    reload(path, true);
+  }, [changes]);
+
+  // Design 12 (issue #632): the trust is off while the phone has no connection.
+  const actionsOff = useActionsOff();
   async function change(trusted: boolean): Promise<void> {
-    if (sending.current) return;
+    if (sending.current || actionsOff.off) return;
     sending.current = true;
     setBusy(true);
     setError(null);
@@ -152,9 +182,11 @@ export function RepoTrustPanel(props: RepoTrustPanelProps): JSX.Element {
     const mine = request.current;
     try {
       const info = await api.setRepoTrust(path, trusted);
+      write.succeeded();
       if (request.current === mine) show(info, true);
     } catch (reason: unknown) {
       if (request.current === mine) setError(toCoreError(reason));
+      write.failed(reason);
     } finally {
       sending.current = false;
       setBusy(false);
@@ -181,6 +213,7 @@ export function RepoTrustPanel(props: RepoTrustPanelProps): JSX.Element {
           id={id}
           info={load.info}
           busy={busy}
+          off={actionsOff}
           existing={props.existing}
           switchRef={switchRef}
           onTrust={() => setAsking(true)}
@@ -192,10 +225,13 @@ export function RepoTrustPanel(props: RepoTrustPanelProps): JSX.Element {
           The trust was not changed: <span className="repo-trust-text">{errorText(error)}</span>
         </p>
       )}
+      {!asking && <LateLine late={write.late} />}
       {asking && load.state === "loaded" && (
         <TrustQuestion
           root={load.info.root ?? path}
-          busy={busy}
+          busy={write.holding}
+          late={write.late}
+          off={actionsOff}
           returnFocus={[switchRef]}
           onTrust={() => void change(true)}
           onClose={() => setAsking(false)}
@@ -209,6 +245,7 @@ function TrustBody(props: {
   id: string;
   info: RepoTrustInfo;
   busy: boolean;
+  off: ActionsOff;
   existing: boolean;
   switchRef: RefObject<HTMLInputElement | null>;
   onTrust: () => void;
@@ -260,8 +297,8 @@ function TrustBody(props: {
           ref={props.switchRef}
           type="checkbox"
           checked={info.trusted}
-          disabled={props.busy}
-          aria-describedby={`${id}-allows ${id}-costs ${id}-applies`}
+          disabled={props.busy || props.off.off}
+          aria-describedby={joinIds(`${id}-allows ${id}-costs ${id}-applies`, props.off.noteId)}
           onChange={(event) => {
             if (event.target.checked) {
               props.onTrust();
@@ -272,6 +309,7 @@ function TrustBody(props: {
         />
         {TRUST_LABEL}
       </label>
+      <ActionsOffNote state={props.off} />
       <p className="hint" id={`${id}-allows`}>
         {TRUST_ALLOWS} {TRUST_WHICH_FILES}
       </p>
@@ -288,9 +326,16 @@ function TrustBody(props: {
   );
 }
 
-function TrustQuestion(props: {
+/**
+ * The question of Trust. After the time limit of the change (`late`), Trust
+ * stays off by itself, also with no other guard (exported for its test).
+ */
+export function TrustQuestion(props: {
   root: string;
   busy: boolean;
+  late: boolean;
+  /** Design 12 (issue #632): the phone has no connection. */
+  off?: ActionsOff | undefined;
   returnFocus: RefObject<HTMLElement | null>[];
   onTrust: () => void;
   onClose: () => void;
@@ -315,17 +360,19 @@ function TrustQuestion(props: {
       <p id={`${id}-text`}>
         {TRUST_ALLOWS} {TRUST_WHICH_FILES}
       </p>
+      <LateLine late={props.late} />
       <div className="room-actions-dialog-buttons">
         {/* The second click of a double click on the switch can land here
             when the dialog opens under the pointer: it does not trust. */}
         <button
           type="button"
-          aria-disabled={props.busy}
+          aria-disabled={props.busy || props.late || props.off?.off === true}
+          aria-describedby={props.off?.noteId}
           onClick={(event) => {
-            if (event.detail < 2) props.onTrust();
+            if (event.detail < 2 && !props.late && props.off?.off !== true) props.onTrust();
           }}
         >
-          {props.busy ? "Saving…" : "Trust"}
+          {props.busy || props.late ? "Saving…" : "Trust"}
         </button>
         {/* Not `disabled` while busy: a disabled control loses the focus. */}
         <button
@@ -340,6 +387,7 @@ function TrustQuestion(props: {
           Cancel
         </button>
       </div>
+      {props.off !== undefined && <ActionsOffNote state={props.off} />}
     </Modal>
   );
 }

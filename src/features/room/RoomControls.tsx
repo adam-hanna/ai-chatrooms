@@ -3,6 +3,7 @@ import type { RoomAction } from "../../bindings/RoomAction";
 import type { RoomSummary } from "../../bindings/RoomSummary";
 import { errorText } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
+import { ActionsOffNote, useActionsOff } from "../actionsOff/actionsOff";
 
 export type RoomControlsProps = {
   room: RoomSummary;
@@ -28,6 +29,9 @@ export function RoomControls(props: RoomControlsProps): JSX.Element {
   const [error, setError] = useState<CoreError | null>(null);
   const [confirming, setConfirming] = useState(false);
   const confirmButton = useRef<HTMLButtonElement>(null);
+  // Design 12 (issue #632): each state change is off with no connection. Close
+  // only opens the question, so it stays on; "Close the room" is off.
+  const actionsOff = useActionsOff();
 
   // A closed room has no question: the core can close the room meanwhile (an
   // accepted close proposal). Then Reopen does not bring the question back.
@@ -45,6 +49,7 @@ export function RoomControls(props: RoomControlsProps): JSX.Element {
   }, [confirming]);
 
   async function run(action: RoomAction): Promise<void> {
+    if (actionsOff.off) return;
     setBusy(action);
     setError(null);
     try {
@@ -65,12 +70,22 @@ export function RoomControls(props: RoomControlsProps): JSX.Element {
       {/* biome-ignore lint/a11y/useSemanticElements: a group of buttons with a name, not a form. */}
       <div className="room-controls-buttons" role="group" aria-label="Room controls">
         {room.state === "running" && (
-          <button type="button" disabled={disabled} onClick={() => void run("pause")}>
+          <button
+            type="button"
+            disabled={disabled || actionsOff.off}
+            aria-describedby={actionsOff.noteId}
+            onClick={() => void run("pause")}
+          >
             Pause
           </button>
         )}
         {room.state === "paused" && (
-          <button type="button" disabled={disabled} onClick={() => void run("resume")}>
+          <button
+            type="button"
+            disabled={disabled || actionsOff.off}
+            aria-describedby={actionsOff.noteId}
+            onClick={() => void run("resume")}
+          >
             Resume
           </button>
         )}
@@ -87,7 +102,12 @@ export function RoomControls(props: RoomControlsProps): JSX.Element {
           </button>
         )}
         {room.state === "closed" && (
-          <button type="button" disabled={disabled} onClick={() => void run("reopen")}>
+          <button
+            type="button"
+            disabled={disabled || actionsOff.off}
+            aria-describedby={actionsOff.noteId}
+            onClick={() => void run("reopen")}
+          >
             Reopen
           </button>
         )}
@@ -97,6 +117,8 @@ export function RoomControls(props: RoomControlsProps): JSX.Element {
           </button>
         )}
       </div>
+      {/* One sentence: under the buttons, or in the question while it shows. */}
+      {!(open && confirming) && <ActionsOffNote state={actionsOff} />}
       {open && confirming && (
         <section className="room-close-confirm" aria-label="Close the room">
           <p>{CLOSE_CONFIRM_TEXT}</p>
@@ -104,6 +126,9 @@ export function RoomControls(props: RoomControlsProps): JSX.Element {
             ref={confirmButton}
             type="button"
             disabled={disabled}
+            // The focus stays on the answer when the link breaks; `run` checks it.
+            aria-disabled={actionsOff.off || undefined}
+            aria-describedby={actionsOff.noteId}
             onClick={() => void run("close")}
           >
             Close the room
@@ -111,6 +136,7 @@ export function RoomControls(props: RoomControlsProps): JSX.Element {
           <button type="button" disabled={disabled} onClick={() => setConfirming(false)}>
             Cancel
           </button>
+          <ActionsOffNote state={actionsOff} />
         </section>
       )}
       {error !== null && (

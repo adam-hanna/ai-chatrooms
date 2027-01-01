@@ -28,6 +28,7 @@ import type { NewMember } from "../bindings/NewMember";
 import type { NewModerator } from "../bindings/NewModerator";
 import type { NewRoom } from "../bindings/NewRoom";
 import type { NotificationSettings } from "../bindings/NotificationSettings";
+import type { PermissionPreset } from "../bindings/PermissionPreset";
 import type { PostReceipt } from "../bindings/PostReceipt";
 import type { ProviderSettings } from "../bindings/ProviderSettings";
 import type { ProviderStatus } from "../bindings/ProviderStatus";
@@ -41,39 +42,33 @@ import type { RoomSnapshot } from "../bindings/RoomSnapshot";
 import type { RoomSummary } from "../bindings/RoomSummary";
 import type { RoomTemplate } from "../bindings/RoomTemplate";
 import type { SessionOption } from "../bindings/SessionOption";
+import type { TemplateFile } from "../bindings/TemplateFile";
 import type { TemplateSummary } from "../bindings/TemplateSummary";
+import type { UpdateStatus } from "../bindings/UpdateStatus";
 import type { WorktreeStatus } from "../bindings/WorktreeStatus";
 import type { CoreEvent } from "../core/events";
 import { DEFAULT_ROOM_SETTINGS } from "../features/roomSettings/limits";
+import {
+  AGENT_DEFAULTS,
+  DATA_INFO,
+  NOTIFICATION_SETTINGS,
+  PROVIDER_SETTINGS,
+  UPDATE_STATUS,
+} from "../phone/dev/fakeData";
 import type { CoreApi } from "./controller";
 import { type Deferred, deferred } from "./testing";
 
-export const INFO: AppInfo = { name: "Test App", version: "1.2.3", schemaVersion: 2 };
-
-/** The defaults for new agents that `get_agent_defaults` gives until a test calls `manual`. */
-export const AGENT_DEFAULTS: AgentDefaults = {
-  permissionPreset: "edit_worktree",
-  workerPolicy: "compact",
-  moderatorPolicy: "restart",
-  compactThreshold: 75,
-  worktree: true,
-  roles: {},
-};
-
-/** The M4 settings values that the getters give until a test calls `manual`. */
-export const PROVIDER_SETTINGS: ProviderSettings = { apiKeyFallback: {} };
-export const NOTIFICATION_SETTINGS: NotificationSettings = {
-  approval: true,
-  agentError: true,
-  guardrail: true,
-  quiet: false,
-  apiKeyRoute: true,
-};
-export const DATA_INFO: DataInfo = {
-  databasePath: "/data/aichatrooms.sqlite",
-  logDir: "/data/logs",
-  databaseBytes: 4096,
-};
+// The values are in `src/phone/dev/fakeData.ts`, so that the phone build in a
+// browser (`pnpm dev:phone`) uses the same values. The desktop build has none
+// of them.
+export {
+  AGENT_DEFAULTS,
+  DATA_INFO,
+  INFO,
+  NOTIFICATION_SETTINGS,
+  PROVIDER_SETTINGS,
+  UPDATE_STATUS,
+} from "../phone/dev/fakeData";
 
 type Calls = {
   appInfo: [];
@@ -93,6 +88,7 @@ type Calls = {
   markRoomRead: [roomId: string, seq: number];
   setRoomState: [roomId: string, action: RoomAction];
   updateRoom: [roomId: string, patch: RoomPatch];
+  setRoomFullAuto: [roomId: string, on: boolean, expected: boolean];
   addMember: [roomId: string, member: NewMember];
   removeMember: [memberId: string];
   setModerator: [roomId: string, moderator: NewModerator];
@@ -103,6 +99,8 @@ type Calls = {
   getTemplate: [id: string];
   saveTemplate: [name: string, spec: NewRoom, replace: boolean];
   deleteTemplate: [id: string];
+  importTemplateFile: [];
+  exportTemplateFile: [id: string];
   roomTemplate: [roomId: string];
   inspectRepo: [path: string];
   getRepoTrust: [path: string];
@@ -118,12 +116,12 @@ type Calls = {
   restartMember: [memberId: string];
   stopTurn: [memberId: string];
   startFresh: [memberId: string];
-  editMember: [memberId: string, settings: AgentSettings];
+  editMember: [memberId: string, settings: AgentSettings, expectedPreset: PermissionPreset];
   getMemberSettings: [memberId: string];
   listSessions: [roomId: string, provider: string];
   describeSession: [provider: string, sessionId: string];
   getAgentDefaults: [];
-  setAgentDefaults: [defaults: AgentDefaults];
+  setAgentDefaults: [defaults: AgentDefaults, expectedPreset: PermissionPreset];
   chooseCliPath: [provider: string];
   clearCliPath: [provider: string];
   getProviderSettings: [];
@@ -137,6 +135,8 @@ type Calls = {
   revealDataDir: [which: "database" | "logs"];
   exportRoom: [roomId: string, format: ExportFormat];
   deleteRoom: [roomId: string];
+  getUpdateStatus: [];
+  deleteDatabaseCopies: [];
 };
 
 type Results = {
@@ -152,6 +152,7 @@ type Results = {
   markRoomRead: undefined;
   setRoomState: RoomSummary;
   updateRoom: RoomSummary;
+  setRoomFullAuto: RoomSummary;
   addMember: MemberView;
   removeMember: undefined;
   setModerator: MemberView;
@@ -162,6 +163,8 @@ type Results = {
   getTemplate: RoomTemplate;
   saveTemplate: TemplateSummary;
   deleteTemplate: undefined;
+  importTemplateFile: TemplateFile | null;
+  exportTemplateFile: ExportReceipt | null;
   roomTemplate: NewRoom;
   inspectRepo: RepoInfo;
   getRepoTrust: RepoTrustInfo;
@@ -196,6 +199,8 @@ type Results = {
   revealDataDir: undefined;
   exportRoom: ExportReceipt | null;
   deleteRoom: undefined;
+  getUpdateStatus: UpdateStatus;
+  deleteDatabaseCopies: undefined;
 };
 
 export type CommandName = keyof Calls;
@@ -212,6 +217,8 @@ const AUTO_ANSWERS: { [Name in CommandName]?: () => Results[Name] } = {
   getRoomDefaults: () => DEFAULT_ROOM_SETTINGS,
   getNotificationSettings: () => NOTIFICATION_SETTINGS,
   getDataInfo: () => DATA_INFO,
+  // The updater: the controller reads it after the start of the core.
+  getUpdateStatus: () => UPDATE_STATUS,
 };
 
 type Pending<Name extends CommandName> = { args: Calls[Name]; reply: Deferred<Results[Name]> };
@@ -238,6 +245,7 @@ export class FakeCore {
     markRoomRead: [],
     setRoomState: [],
     updateRoom: [],
+    setRoomFullAuto: [],
     addMember: [],
     removeMember: [],
     setModerator: [],
@@ -248,6 +256,8 @@ export class FakeCore {
     getTemplate: [],
     saveTemplate: [],
     deleteTemplate: [],
+    importTemplateFile: [],
+    exportTemplateFile: [],
     roomTemplate: [],
     inspectRepo: [],
     getRepoTrust: [],
@@ -282,6 +292,8 @@ export class FakeCore {
     revealDataDir: [],
     exportRoom: [],
     deleteRoom: [],
+    getUpdateStatus: [],
+    deleteDatabaseCopies: [],
   };
   /** The commands that answer at once. */
   private readonly auto = new Set<CommandName>(Object.keys(AUTO_ANSWERS) as CommandName[]);
@@ -307,6 +319,7 @@ export class FakeCore {
     markRoomRead: (roomId, seq) => this.call("markRoomRead", roomId, seq),
     setRoomState: (roomId, action) => this.call("setRoomState", roomId, action),
     updateRoom: (roomId, patch) => this.call("updateRoom", roomId, patch),
+    setRoomFullAuto: (roomId, on, expected) => this.call("setRoomFullAuto", roomId, on, expected),
     addMember: (roomId, member) => this.call("addMember", roomId, member),
     removeMember: (memberId) => this.call("removeMember", memberId),
     setModerator: (roomId, moderator) => this.call("setModerator", roomId, moderator),
@@ -317,6 +330,8 @@ export class FakeCore {
     getTemplate: (id) => this.call("getTemplate", id),
     saveTemplate: (name, spec, replace) => this.call("saveTemplate", name, spec, replace),
     deleteTemplate: (id) => this.call("deleteTemplate", id),
+    importTemplateFile: () => this.call("importTemplateFile"),
+    exportTemplateFile: (id) => this.call("exportTemplateFile", id),
     roomTemplate: (roomId) => this.call("roomTemplate", roomId),
     inspectRepo: (path) => this.call("inspectRepo", path),
     getRepoTrust: (path) => this.call("getRepoTrust", path),
@@ -332,12 +347,14 @@ export class FakeCore {
     restartMember: (memberId) => this.call("restartMember", memberId),
     stopTurn: (memberId) => this.call("stopTurn", memberId),
     startFresh: (memberId) => this.call("startFresh", memberId),
-    editMember: (memberId, settings) => this.call("editMember", memberId, settings),
+    editMember: (memberId, settings, expectedPreset) =>
+      this.call("editMember", memberId, settings, expectedPreset),
     getMemberSettings: (memberId) => this.call("getMemberSettings", memberId),
     listSessions: (roomId, provider) => this.call("listSessions", roomId, provider),
     describeSession: (provider, sessionId) => this.call("describeSession", provider, sessionId),
     getAgentDefaults: () => this.call("getAgentDefaults"),
-    setAgentDefaults: (defaults) => this.call("setAgentDefaults", defaults),
+    setAgentDefaults: (defaults, expectedPreset) =>
+      this.call("setAgentDefaults", defaults, expectedPreset),
     chooseCliPath: (provider) => this.call("chooseCliPath", provider),
     clearCliPath: (provider) => this.call("clearCliPath", provider),
     getProviderSettings: () => this.call("getProviderSettings"),
@@ -351,6 +368,8 @@ export class FakeCore {
     revealDataDir: (which) => this.call("revealDataDir", which),
     exportRoom: (roomId, format) => this.call("exportRoom", roomId, format),
     deleteRoom: (roomId) => this.call("deleteRoom", roomId),
+    getUpdateStatus: () => this.call("getUpdateStatus"),
+    deleteDatabaseCopies: () => this.call("deleteDatabaseCopies"),
   };
 
   /** The command waits for the test from now on, as each other command does. */
