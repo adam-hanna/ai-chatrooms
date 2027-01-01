@@ -1356,7 +1356,7 @@ One session with an Android phone and an iPhone before the release (owner step P
 
 Step 13 needs a week, so start with the iPhone. The release does not wait for step 13; the site page "The phone app" says "not verified" until it is done.
 
-Owner decision of 1 January 2027, in the words of the owner: "We can push this without testing phones". So `v0.2.0` does not wait for this session. The session (owner step P1, #536) stays open and comes after the release. The steps above stay as they are, and `docs/phone.md` keeps the result "not done" for each step until the session runs.
+Owner decision of 1 January 2027, in the words of the owner: "We can push this without testing phones". So `v0.2.0` does not wait for this session. The session (owner step P1, #536) stays open and comes after the release. The steps above stay as they are, and `docs/phone.md` keeps the result "not done" for each step until the session runs. `v0.2.0` was published on 1 January 2027 with P1 open, and #536 has no milestone now.
 
 ## 22. Changes of earlier contracts and of the PRD
 
