@@ -13,6 +13,7 @@ import type { NewRoom } from "../../bindings/NewRoom";
 import type { RepoInfo } from "../../bindings/RepoInfo";
 import type { RepoTrustInfo } from "../../bindings/RepoTrustInfo";
 import type { RoomTemplate } from "../../bindings/RoomTemplate";
+import type { TemplateFile } from "../../bindings/TemplateFile";
 import type { TemplateSummary } from "../../bindings/TemplateSummary";
 import { CoreError } from "../../core/errors";
 import { deferred, provider } from "../../state/testing";
@@ -150,6 +151,8 @@ function makeApi(change: Partial<WizardApi> = {}) {
           Promise.resolve({ id: "t2", name, agentCount: spec.agents.length, brief: spec.brief })),
     ),
     deleteTemplate: vi.fn(change.deleteTemplate ?? (() => Promise.resolve())),
+    importTemplateFile: vi.fn(change.importTemplateFile ?? (() => Promise.resolve(null))),
+    exportTemplateFile: vi.fn(change.exportTemplateFile ?? (() => Promise.resolve(null))),
     getRepoTrust: vi.fn(
       change.getRepoTrust ?? ((path: string) => Promise.resolve(trustInfo(path, false))),
     ),
@@ -1231,6 +1234,243 @@ describe("the base branch of one repository", () => {
 });
 
 describe("templates", () => {
+  test("Import template… fills the form from the file, names the file, and Start sends it", async () => {
+    const file: TemplateFile = {
+      fileName: "team.toml",
+      templateName: "Docs team",
+      room: {
+        name: "docs-pass",
+        brief: "Fix the README.",
+        repoPath: "/repo",
+        agents: [{ name: "writer", role: "Technical writer" }],
+      },
+      repoPathOutside: false,
+    };
+    const api = makeApi({ importTemplateFile: () => Promise.resolve(file) });
+    const { onCreate } = renderWizard({ api });
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Import template…" })));
+    expect(api.importTemplateFile).toHaveBeenCalledTimes(1);
+    // Section 7.1: no check of the path of a file before an action of the user.
+    expect(api.inspectRepo).not.toHaveBeenCalled();
+    expect(text("Room name").value).toBe("docs-pass");
+    expect(row("writer")).toBeTruthy();
+    expect(screen.getByText(/The form has the values of the file/).textContent).toMatch(
+      /The form has the values of the file "team.toml" \(template "Docs team"\)/,
+    );
+    await start();
+    expect(api.inspectRepo).toHaveBeenCalledWith("/repo");
+    const spec = lastSpec(onCreate);
+    expect(spec.name).toBe("docs-pass");
+    expect(spec.agents).toHaveLength(1);
+    expect(spec.agents[0]).toMatchObject({
+      name: "writer",
+      role: "Technical writer",
+      provider: "a",
+      permissionPreset: BUILT_IN_DEFAULTS.permissionPreset,
+      compactThreshold: BUILT_IN_DEFAULTS.compactThreshold,
+    });
+    expect(spec.moderator).toEqual(START_MODERATOR);
+    expect(spec.fullAuto).toBe(false);
+  });
+
+  test("a path outside the folder of the file is named, isolated, and checked only on Check", async () => {
+    const file: TemplateFile = {
+      fileName: "team.toml",
+      templateName: "\u202eDocs",
+      room: { repoPath: "/elsewhere/repo", agents: [{ name: "writer" }] },
+      repoPathOutside: true,
+    };
+    const api = makeApi({ importTemplateFile: () => Promise.resolve(file) });
+    renderWizard({ api });
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Import template…" })));
+    const note = screen.getByText(/is outside the folder of the file/);
+    expect(note.textContent).toContain("The repository path /elsewhere/repo is outside");
+    const isolated = [...note.querySelectorAll("bdi")].map((part) => part.textContent);
+    expect(isolated).toEqual(["team.toml", "\u202eDocs", "/elsewhere/repo"]);
+    expect(api.inspectRepo).not.toHaveBeenCalled();
+    expect(screen.queryByText(/Repository trust/)).toBeNull();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Check" })));
+    expect(api.inspectRepo).toHaveBeenCalledWith("/elsewhere/repo");
+  });
+
+  test("a moderator with only a provider in the file gets the start values of that provider", async () => {
+    const suggestB = provider("b", {
+      displayName: "Beta CLI",
+      moderatorDefault: { model: "fast", effort: "medium" },
+    });
+    const file: TemplateFile = {
+      fileName: "team.toml",
+      templateName: null,
+      room: { agents: [{ name: "writer" }], moderator: { settings: { provider: "b" } } },
+      repoPathOutside: false,
+    };
+    const api = makeApi({ importTemplateFile: () => Promise.resolve(file) });
+    renderWizard({ api, providers: [READY_A, suggestB] });
+    await settle();
+    expect(moderatorRow().textContent).toContain("Alpha CLI");
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Import template…" })));
+    expect(moderatorRow().textContent).toContain("Beta CLI · fast · Medium");
+    // The dialog keeps the provider of the file.
+    await settle(() =>
+      fireEvent.click(within(moderatorRow()).getByRole("button", { name: "Edit moderator" })),
+    );
+    const box = dialog("Edit moderator");
+    expect(within(box).getByLabelText<HTMLSelectElement>("Provider").value).toBe("b");
+    expect(within(box).getByLabelText<HTMLSelectElement>("Model").value).toBe("fast");
+  });
+
+  test("the model and the effort of a role default are checked against the model list, as in the agent form", async () => {
+    const defaults: AgentDefaults = {
+      ...BUILT_IN_DEFAULTS,
+      roles: { reviewer: { provider: "a", model: "gone", effort: "high" } },
+    };
+    const file: TemplateFile = {
+      fileName: "team.toml",
+      templateName: null,
+      room: {
+        name: "review-pass",
+        brief: "Review the change.",
+        repoPath: "/repo",
+        agents: [
+          { name: "rev", role: "reviewer" },
+          { name: "own", role: "reviewer", provider: "a", model: "fast" },
+        ],
+      },
+      repoPathOutside: false,
+    };
+    const api = makeApi({ importTemplateFile: () => Promise.resolve(file) });
+    const { onCreate } = renderWizard({ api, defaults });
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Import template…" })));
+    expect(api.listModels).toHaveBeenCalledWith("a", false);
+    const note = screen.getByText(/The form has the values of the file/);
+    expect(note.textContent).toContain(
+      'Agent "rev": The default model of this role is no longer offered. The form uses the default model of the CLI.',
+    );
+    expect(note.textContent).not.toContain('Agent "own"');
+    expect([...note.querySelectorAll("bdi")].map((part) => part.textContent)).toContain("rev");
+    expect(api.inspectRepo).not.toHaveBeenCalled();
+    await start();
+    const [rev, own] = lastSpec(onCreate).agents;
+    // "gone" is not in the list: the default model of the CLI, whose levels have "high".
+    expect(rev).toMatchObject({ model: null, effort: "high" });
+    // "fast" of the file stays; "high" is not a level of "fast", so it goes.
+    expect(own).toMatchObject({ model: "fast", effort: null });
+  });
+
+  describe("a model list that comes late", () => {
+    const defaults: AgentDefaults = {
+      ...BUILT_IN_DEFAULTS,
+      roles: { reviewer: { provider: "a", model: "gone", effort: null } },
+    };
+    const reviewFile: TemplateFile = {
+      fileName: "review.toml",
+      templateName: null,
+      room: {
+        name: "review-pass",
+        brief: "Review the change.",
+        repoPath: "/repo",
+        agents: [{ name: "rev", role: "reviewer", provider: "a" }],
+      },
+      repoPathOutside: false,
+    };
+    /** `listModels` that holds each answer while `hold` is true. */
+    function heldLists() {
+      const held: ((list: ModelOption[]) => void)[] = [];
+      const state = { hold: false };
+      const listModels: WizardApi["listModels"] = () => {
+        if (!state.hold) return Promise.resolve({ models: MODELS, fromFallback: false });
+        const answer = deferred<{ models: ModelOption[]; fromFallback: boolean }>();
+        held.push((models) => answer.resolve({ models, fromFallback: false }));
+        return answer.promise;
+      };
+      const release = () => {
+        for (const resolve of held.splice(0)) resolve(MODELS);
+      };
+      return { state, listModels, release };
+    }
+    const GONE_NOTE = 'Agent "rev"';
+
+    test("after an edit of the user, the agent keeps the edit and the note does not name it", async () => {
+      const lists = heldLists();
+      const api = makeApi({
+        importTemplateFile: () => Promise.resolve(reviewFile),
+        listModels: lists.listModels,
+      });
+      const { onCreate } = renderWizard({ api, defaults });
+      await settle();
+      lists.state.hold = true;
+      await settle(() => fireEvent.click(screen.getByRole("button", { name: "Import template…" })));
+      lists.state.hold = false;
+      await settle(() =>
+        fireEvent.click(within(row("rev")).getByRole("button", { name: "Edit rev" })),
+      );
+      const box = dialog("Edit rev");
+      fireEvent.change(within(box).getByLabelText("Model"), { target: { value: "fast" } });
+      await settle(() => fireEvent.click(within(box).getByRole("button", { name: "Done" })));
+      await settle(() => lists.release());
+      expect(row("rev").textContent).toContain("fast");
+      expect(screen.getByText(/The form has the values of the file/).textContent).not.toContain(
+        GONE_NOTE,
+      );
+      await start();
+      expect(lastSpec(onCreate).agents[0]).toMatchObject({ name: "rev", model: "fast" });
+    });
+
+    test("after a newer import, the answer of the old import changes nothing", async () => {
+      const lists = heldLists();
+      const files = [reviewFile, { ...reviewFile, fileName: "second.toml" }];
+      const api = makeApi({
+        importTemplateFile: () => Promise.resolve(files.shift() ?? null),
+        listModels: lists.listModels,
+      });
+      const { onCreate } = renderWizard({ api, defaults });
+      await settle();
+      lists.state.hold = true;
+      await settle(() => fireEvent.click(screen.getByRole("button", { name: "Import template…" })));
+      // The second import waits for its list too; only its answer counts.
+      await settle(() => fireEvent.click(screen.getByRole("button", { name: "Import template…" })));
+      await settle(() => lists.release());
+      const note = screen.getByText(/The form has the values of the file/).textContent ?? "";
+      expect(note).toContain('"second.toml"');
+      expect(note.split(GONE_NOTE)).toHaveLength(2);
+      await start();
+      expect(lastSpec(onCreate).agents[0]).toMatchObject({ name: "rev", model: null });
+    });
+  });
+
+  test("a cancelled import changes nothing, and a failed import shows the error", async () => {
+    const api = makeApi({
+      importTemplateFile: vi
+        .fn<WizardApi["importTemplateFile"]>()
+        .mockResolvedValueOnce(null)
+        .mockRejectedValueOnce({ kind: "invalid", message: 'line 3, unknown field "colour"' }),
+    });
+    renderWizard({ api });
+    await settle();
+    fireEvent.change(text("Room name"), { target: { value: "kept" } });
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Import template…" })));
+    expect(text("Room name").value).toBe("kept");
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Import template…" })));
+    expect(screen.getByRole("alert").textContent).toContain('line 3, unknown field "colour"');
+    expect(text("Room name").value).toBe("kept");
+  });
+
+  test("Export template… writes the template through the core and shows the path", async () => {
+    const api = makeApi({
+      exportTemplateFile: () => Promise.resolve({ path: "/work/team.toml", bytes: 120 }),
+    });
+    renderWizard({ api, templates: [SUMMARY] });
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Export template…" })));
+    expect(api.exportTemplateFile).toHaveBeenCalledWith("t1");
+    expect(screen.getByText(/The template was exported to/).textContent).toContain(
+      "/work/team.toml",
+    );
+  });
+
   test("Use fills the form and the moderator from the template, and Start sends its spec", async () => {
     const { api, onCreate } = renderWizard({ templates: [SUMMARY] });
     await settle();

@@ -42,6 +42,7 @@ import type { RoomSnapshot } from "../bindings/RoomSnapshot";
 import type { RoomSummary } from "../bindings/RoomSummary";
 import type { RoomTemplate } from "../bindings/RoomTemplate";
 import type { SessionOption } from "../bindings/SessionOption";
+import type { TemplateFile } from "../bindings/TemplateFile";
 import type { TemplateSummary } from "../bindings/TemplateSummary";
 import type { UpdateStatus } from "../bindings/UpdateStatus";
 import type { WorktreeStatus } from "../bindings/WorktreeStatus";
@@ -98,6 +99,8 @@ type Calls = {
   getTemplate: [id: string];
   saveTemplate: [name: string, spec: NewRoom, replace: boolean];
   deleteTemplate: [id: string];
+  importTemplateFile: [];
+  exportTemplateFile: [id: string];
   roomTemplate: [roomId: string];
   inspectRepo: [path: string];
   getRepoTrust: [path: string];
@@ -160,6 +163,8 @@ type Results = {
   getTemplate: RoomTemplate;
   saveTemplate: TemplateSummary;
   deleteTemplate: undefined;
+  importTemplateFile: TemplateFile | null;
+  exportTemplateFile: ExportReceipt | null;
   roomTemplate: NewRoom;
   inspectRepo: RepoInfo;
   getRepoTrust: RepoTrustInfo;
@@ -251,6 +256,8 @@ export class FakeCore {
     getTemplate: [],
     saveTemplate: [],
     deleteTemplate: [],
+    importTemplateFile: [],
+    exportTemplateFile: [],
     roomTemplate: [],
     inspectRepo: [],
     getRepoTrust: [],
@@ -323,6 +330,8 @@ export class FakeCore {
     getTemplate: (id) => this.call("getTemplate", id),
     saveTemplate: (name, spec, replace) => this.call("saveTemplate", name, spec, replace),
     deleteTemplate: (id) => this.call("deleteTemplate", id),
+    importTemplateFile: () => this.call("importTemplateFile"),
+    exportTemplateFile: (id) => this.call("exportTemplateFile", id),
     roomTemplate: (roomId) => this.call("roomTemplate", roomId),
     inspectRepo: (path) => this.call("inspectRepo", path),
     getRepoTrust: (path) => this.call("getRepoTrust", path),

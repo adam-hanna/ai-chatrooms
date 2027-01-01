@@ -40,6 +40,7 @@ import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RepoInfo } from "../../bindings/RepoInfo";
 import type { RoomSettings } from "../../bindings/RoomSettings";
 import type { TemplateSummary } from "../../bindings/TemplateSummary";
+import { COMMANDS } from "../../core/commands";
 import { errorText, shortenHome, shortenHomePaths } from "../../core/coreText";
 import { type CoreError, toCoreError } from "../../core/errors";
 import { platform } from "../../core/platform";
@@ -73,6 +74,7 @@ import {
   checkDraft,
   chosenAfter,
   type DraftErrors,
+  defaultProvider,
   draftInUse,
   draftWanted,
   emptyAgent,
@@ -96,6 +98,13 @@ import {
   worktreeInUse,
 } from "./draft";
 import { FolderBrowser } from "./FolderBrowser";
+import {
+  fileDraft,
+  type NotePart,
+  type RoleModelFill,
+  roleModelNote,
+  withRoleModels,
+} from "./fileDraft";
 import { type FolderApi, folderApi } from "./folderApi";
 import "./wizard.css";
 import "./wizard.phone.css";
@@ -255,12 +264,6 @@ function pathStateOf(check: RepoCheck | null, path: string): PathState {
   return check.state === "done" ? { state: "done", info: check.info } : { state: "failed" };
 }
 
-/** The provider of a new agent: a usable provider, a different one for each row where possible. */
-function defaultProvider(providers: readonly ProviderStatus[], index: number): string {
-  const usable = providers.filter((status) => status.usable);
-  return usable[index % Math.max(usable.length, 1)]?.id ?? "";
-}
-
 /** The open dialog of the wizard: the moderator, a new agent, or an agent of the list. */
 type DialogState =
   | { kind: "moderator"; value: NewModerator; opened: NewModerator }
@@ -306,6 +309,13 @@ export function Wizard(props: WizardProps): JSX.Element {
   }));
   const [repoCheck, setRepoCheck] = useState<RepoCheck | null>(null);
   const repoRequest = useRef(0);
+  // Counts each load of a template or a file: the model check of a file
+  // import applies only to the draft of that import. (A late answer also
+  // finds no agent of its import, because each load gives new keys.)
+  const loadRun = useRef(0);
+  // The draft of the last render, for the model check of a file import.
+  const draftNow = useRef(draft);
+  draftNow.current = draft;
   // The check that runs, so that Start waits for it and does not start a second one.
   const running = useRef<{ target: string; promise: Promise<CheckOutcome> } | null>(null);
   const saveButton = useRef<HTMLButtonElement>(null);
@@ -331,7 +341,10 @@ export function Wizard(props: WizardProps): JSX.Element {
     busy === "save" ? WIZARD_SAVE_REASON : WIZARD_START_REASON,
   );
   const [submitError, setSubmitError] = useState<CoreError | null>(null);
-  const [templateNote, setTemplateNote] = useState<string | null>(null);
+  const [templateNote, setTemplateNote] = useState<readonly NotePart[] | null>(null);
+  // #665: the import of a template file runs, or failed.
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState<CoreError | null>(null);
   const [saving, setSaving] = useState(false);
   const [dialog, setDialog] = useState<DialogState | null>(null);
   // The changes of the template list in this wizard: a saved template and a
@@ -348,6 +361,9 @@ export function Wizard(props: WizardProps): JSX.Element {
   const editButtons = useRef(new Map<number, HTMLButtonElement>());
   // The phone form: the step that shows, and the folder browser.
   const phone = platform.form === "phone";
+  // #665: only the computer opens a file panel (design-template-files 11).
+  const canImport = !phone && platform.canRun(COMMANDS.importTemplateFile);
+  const canExport = !phone && platform.canRun(COMMANDS.exportTemplateFile);
   const waiting = phone && props.createWaiting === true;
   const [step, setStep] = useState<PhoneStep>(
     props.initialView === "templates" ? "templates" : "room",
@@ -379,7 +395,11 @@ export function Wizard(props: WizardProps): JSX.Element {
   // provider. `startRun` starts them again after a template with no moderator.
   const [startRun, setStartRun] = useState(0);
   const role = moderatorRole(props.defaults);
-  const startProvider = moderatorStartProvider(providers, role);
+  // #665: a provider from a template file keeps its start values.
+  const startProvider =
+    draft.moderator.providerChosen === true
+      ? draft.moderator.value.settings.provider
+      : moderatorStartProvider(providers, role);
   const startKey = JSON.stringify([
     startProvider,
     role ?? null,
@@ -681,6 +701,7 @@ export function Wizard(props: WizardProps): JSX.Element {
             ? value
             : { ...value, settings: { ...value.settings, provider, model, effort } },
           fixed: current.moderator.fixed || chosen,
+          ...(current.moderator.providerChosen === true ? { providerChosen: true as const } : {}),
         },
       };
     });
@@ -739,6 +760,7 @@ export function Wizard(props: WizardProps): JSX.Element {
 
   async function applyTemplate(templateId: string): Promise<void> {
     const template = await api.getTemplate(templateId);
+    loadRun.current += 1;
     const spec = template.spec;
     guardrailsChosen.current = true;
     const agents = spec.agents.map((agent) => ({
@@ -773,9 +795,9 @@ export function Wizard(props: WizardProps): JSX.Element {
     setStartRun((count) => count + 1);
     setChecked(false);
     setSubmitError(null);
-    setTemplateNote(
+    setTemplateNote([
       `The form has the values of the template "${template.name}". Change them as you need.`,
-    );
+    ]);
     setRepoCheck(null);
     inspect(spec.repoPath);
     if (phone) goToStep("room");
@@ -784,6 +806,70 @@ export function Wizard(props: WizardProps): JSX.Element {
   async function deleteTemplate(templateId: string): Promise<void> {
     await api.deleteTemplate(templateId);
     setDeletedTemplates((current) => [...current, templateId]);
+  }
+
+  /**
+   * #665 (docs/design-template-files.md, sections 5, 7.1 and 11): the core
+   * opens the open panel and checks the file. The form gets the fields of the
+   * file and, for each other field, the value of a new room. Nothing starts,
+   * and nothing opens the repository path of the file (no folder check, no
+   * git, no trust read) before an action of the user: Check, Start, Save as
+   * template, or leaving the path field.
+   */
+  async function importFile(): Promise<void> {
+    setImporting(true);
+    setImportError(null);
+    try {
+      const file = await api.importTemplateFile();
+      if (file === null) return;
+      const result = fileDraft(file, providers, props.defaults, props.roomDefaults, newKey);
+      guardrailsChosen.current = result.guardrailsChosen;
+      setDraft(result.draft);
+      // The model check can answer before the next render.
+      draftNow.current = result.draft;
+      setStartRun((count) => count + 1);
+      setChecked(false);
+      setSubmitError(null);
+      setTemplateNote(result.note);
+      repoRequest.current += 1;
+      running.current = null;
+      setRepoCheck(null);
+      loadRun.current += 1;
+      checkRoleModels(result.roleFills, loadRun.current);
+    } catch (reason: unknown) {
+      setImportError(toCoreError(reason));
+    } finally {
+      setImporting(false);
+    }
+  }
+
+  /**
+   * The model and the effort of a role default of an imported agent, checked
+   * against the model list of its provider, as the agent form checks them
+   * (docs/design-template-files.md, section 5). A later load drops the answer.
+   */
+  function checkRoleModels(fills: readonly RoleModelFill[], run: number): void {
+    for (const provider of new Set(fills.map((fill) => fill.provider))) {
+      api.listModels(provider, false).then(
+        (answer) => apply(provider, answer.models),
+        () => apply(provider, null),
+      );
+    }
+    function apply(provider: string, list: Parameters<typeof withRoleModels>[3]): void {
+      if (loadRun.current !== run) return;
+      // The note names only the agents that the check changed in the draft.
+      const base = draftNow.current;
+      const result = withRoleModels(base, fills, provider, list);
+      if (result.draft === base) return;
+      draftNow.current = result.draft;
+      setDraft((current) =>
+        current === base ? result.draft : withRoleModels(current, fills, provider, list).draft,
+      );
+      const note = roleModelNote(result.dropped, list);
+      if (note.length > 0) {
+        setTemplateNote((current) => [...(current ?? []), ...note]);
+      }
+    }
   }
 
   async function saveTemplate(name: string, replace: boolean): Promise<void> {
@@ -1060,10 +1146,37 @@ export function Wizard(props: WizardProps): JSX.Element {
             >
               Start from a template
             </h2>
-            <TemplateList templates={templates} onUse={applyTemplate} onDelete={deleteTemplate} />
+            {canImport && (
+              <div className="wizard-import">
+                <button type="button" disabled={importing} onClick={() => void importFile()}>
+                  {importing ? "Reading the file…" : "Import template…"}
+                </button>
+                <span className="hint">A template file in JSON, TOML or YAML.</span>
+                {importError !== null && (
+                  <p className="field-error" role="alert">
+                    The file was not imported: {errorText(importError)}
+                  </p>
+                )}
+              </div>
+            )}
+            <TemplateList
+              templates={templates}
+              onUse={applyTemplate}
+              onDelete={deleteTemplate}
+              onExport={canExport ? api.exportTemplateFile : undefined}
+            />
             {templateNote !== null && (
               <p className="hint" role="status">
-                {templateNote}
+                {templateNote.map((part, index) =>
+                  typeof part === "string" ? (
+                    part
+                  ) : (
+                    // biome-ignore lint/suspicious/noArrayIndexKey: the parts of one note do not move.
+                    <bdi key={index} className="templates-untrusted" dir="ltr">
+                      {part.untrusted}
+                    </bdi>
+                  ),
+                )}
               </p>
             )}
           </section>
@@ -1507,7 +1620,9 @@ export function Wizard(props: WizardProps): JSX.Element {
           // start values, the dialog applies the same chain when the model
           // list comes, with the role default as step 1.
           fillOnOpen={role}
-          startValues={draft.moderator.fixed ? "change" : "open"}
+          startValues={
+            draft.moderator.fixed || draft.moderator.providerChosen === true ? "change" : "open"
+          }
           onChange={(value) => setDialog({ ...dialog, value })}
           onSubmit={submitModerator}
           onClose={closeDialog}

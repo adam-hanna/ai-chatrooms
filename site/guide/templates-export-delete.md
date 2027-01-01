@@ -10,6 +10,19 @@ A template keeps the setup of a room, so that you can make the same room again. 
 
 A template holds no message, no session and no transcript. When the repository path of a template does not exist, the wizard says so. Change the path; the other values of the form stay.
 
+### Template files {#template-files}
+
+You can keep a template in a file, for example in your repository, and start a room from it. The file is JSON, TOML or YAML. [The template file format](../reference/template-file) gives each field and a full example.
+
+- **Start a room from a file.** Click **Import template…** under "Start from a template" (in the New room wizard, or in **Templates** in the sidebar). Select the file. The wizard fills the form from the file, and a note at the top names the file. Each field that the file does not give gets the value of a new room. Check each value, then click **Start**. The import starts nothing, saves no template and changes no setting.
+- **Write a template to a file.** Click **Export template…** next to the template in the list. Choose the file name in the save panel. The extension (`.toml`, `.yaml`, `.yml` or `.json`) selects the encoding. The app writes the file so that only your user account can read it, as an export of a room. When the write fails, no partial file stays.
+
+When the file gives no repository path, the wizard asks for it. A relative path is relative to the folder of the file. A network path is refused, and the app does not open the path of a file until you click **Check**, **Start** or **Save as template**, or leave the path field. When you export into the repository folder, the file gets a relative path, so it works in each clone. Else the file has no repository path.
+
+A template file never holds the trust of a repository, an "Always allow" rule, the setting "Use my API key" or an adopted session. When the file turns on Full auto, the wizard asks you again at **Start**, as for each room.
+
+The phone app does not import or export template files.
+
 ## Export a room {#export}
 
 Use **Export** in the room header, or **Export room…** in Settings, group "Data". Select Markdown or JSON, and click **Export…**. The app then opens a save panel, and you choose the file there. The app writes the file so that only your user account can read it (mode 0600; on Windows an access list for your account, the system account and the administrators group). When the write fails, no partial file stays.

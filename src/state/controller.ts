@@ -114,6 +114,7 @@ import type { RoomSnapshot } from "../bindings/RoomSnapshot";
 import type { RoomSummary } from "../bindings/RoomSummary";
 import type { RoomTemplate } from "../bindings/RoomTemplate";
 import type { SessionOption } from "../bindings/SessionOption";
+import type { TemplateFile } from "../bindings/TemplateFile";
 import type { TemplateSummary } from "../bindings/TemplateSummary";
 import type { UpdateStatus } from "../bindings/UpdateStatus";
 import type { WorktreeStatus } from "../bindings/WorktreeStatus";
@@ -177,6 +178,10 @@ export type CoreApi = {
   getTemplate(id: string): Promise<RoomTemplate>;
   saveTemplate(name: string, spec: NewRoom, replace: boolean): Promise<TemplateSummary>;
   deleteTemplate(id: string): Promise<void>;
+  /** #665: the core opens the open panel. `null`: the user cancelled. */
+  importTemplateFile(): Promise<TemplateFile | null>;
+  /** #665: the core opens the save panel. `null`: the user cancelled. */
+  exportTemplateFile(id: string): Promise<ExportReceipt | null>;
   roomTemplate(roomId: string): Promise<NewRoom>;
   inspectRepo(path: string): Promise<RepoInfo>;
   worktreeStatus(memberId: string): Promise<WorktreeStatus>;
@@ -1559,6 +1564,8 @@ export function createCoreController(
       await call(() => api.deleteTemplate(id));
       void readTemplates();
     },
+    importTemplateFile: () => call(() => api.importTemplateFile()),
+    exportTemplateFile: (id) => call(() => api.exportTemplateFile(id)),
   };
 
   return {

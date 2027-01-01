@@ -396,6 +396,10 @@ pub const COMMANDS: &[CommandRule] = &[
         read("export_room"),
         "it opens a save panel on the computer; an export on the phone is not in the first version",
     ),
+    desktop(
+        read("export_template_file"),
+        "it opens a save panel on the computer (docs/design-template-files.md, section 11)",
+    ),
     read("get_agent"),
     read("get_agent_defaults"),
     read("get_data_info"),
@@ -408,6 +412,10 @@ pub const COMMANDS: &[CommandRule] = &[
     read("get_room_defaults"),
     read("get_template"),
     desktop(read("get_update_status"), UPDATER),
+    desktop(
+        read("import_template_file"),
+        "it opens a file panel on the computer (docs/design-template-files.md, section 11)",
+    ),
     read("inspect_repo"),
     read("list_approval_rules"),
     read("list_approvals"),

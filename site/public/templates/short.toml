@@ -1,0 +1,8 @@
+# A short room template. Each field that is not here gets the value of a
+# new room in the New room form.
+name = "docs-pass"
+brief = "Read the README and fix each wrong command."
+
+[[agents]]
+name = "writer"
+role = "Technical writer"

@@ -26,6 +26,7 @@ pub mod shell_line;
 pub mod state;
 pub mod store;
 pub mod supervisor;
+pub mod template_file;
 pub mod update;
 pub mod worktree;
 

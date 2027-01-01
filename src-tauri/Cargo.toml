@@ -94,9 +94,16 @@ rmcp = { version = "3.12.1", default-features = false, features = [
   "server",
   "transport-streamable-http-server",
 ] }
+# Issue #665 (docs/design-template-files.md, section 6): the YAML reader of a
+# template file. Only the event parser: `template_file/yaml.rs` builds the
+# value itself and refuses each anchor, alias and tag. Pure Rust.
+saphyr-parser = "0.5.0"
 schemars = "1.2.3"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.154"
+# Issue #665: the field of a wrong value in a template file. `axum` already
+# uses this version.
+serde_path_to_error = "0.1.20"
 # The hash of a member token (docs/design.md, section 5.1).
 sha2 = "0.11.3"
 sqlx = { version = "0.9.1", default-features = false, features = [
@@ -151,6 +158,9 @@ thiserror = "2.0.17"
 # Windows, logind over D-Bus on Linux. Each ends with the process. Only the
 # thread of `background/awake.rs` calls it.
 keepawake = { version = "0.6.1", default-features = false }
+# Issue #665: the TOML encoding of a template file (`template_file/`). The
+# lock file already has this version (a dev-dependency and a crate of tauri).
+toml = "1.2.3"
 tokio = { version = "1.54.1", features = [
   "fs",
   "io-util",

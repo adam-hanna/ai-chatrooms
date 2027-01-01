@@ -47,6 +47,7 @@ import type { RoomSummary } from "../bindings/RoomSummary";
 import type { RoomTemplate } from "../bindings/RoomTemplate";
 import type { SessionId } from "../bindings/SessionId";
 import type { SessionOption } from "../bindings/SessionOption";
+import type { TemplateFile } from "../bindings/TemplateFile";
 import type { TemplateId } from "../bindings/TemplateId";
 import type { TemplateSummary } from "../bindings/TemplateSummary";
 import type { TranscriptEvent } from "../bindings/TranscriptEvent";
@@ -85,6 +86,7 @@ export const COMMANDS = {
   dismissUpdateResult: "dismiss_update_result",
   editMember: "edit_member",
   exportRoom: "export_room",
+  exportTemplateFile: "export_template_file",
   getAgent: "get_agent",
   getAgentDefaults: "get_agent_defaults",
   getDataInfo: "get_data_info",
@@ -97,6 +99,7 @@ export const COMMANDS = {
   getRoomDefaults: "get_room_defaults",
   getTemplate: "get_template",
   getUpdateStatus: "get_update_status",
+  importTemplateFile: "import_template_file",
   inspectRepo: "inspect_repo",
   listApprovalRules: "list_approval_rules",
   listApprovals: "list_approvals",
@@ -306,6 +309,24 @@ export function saveTemplate(
 /** Deletes a room template. */
 export async function deleteTemplate(id: TemplateId): Promise<void> {
   await call<null>(COMMANDS.deleteTemplate, { id });
+}
+
+/**
+ * Reads a template file that the user picks in the open panel of the core
+ * (docs/design-template-files.md, section 11). The core writes nothing.
+ * `null`: the user cancelled. Rejects with `invalid` for a file that is not
+ * valid; the text names the field and the line.
+ */
+export function importTemplateFile(): Promise<TemplateFile | null> {
+  return call<TemplateFile | null>(COMMANDS.importTemplateFile);
+}
+
+/**
+ * Writes a template to a file that the user names in the save panel of the
+ * core. The extension selects JSON, TOML or YAML. `null`: the user cancelled.
+ */
+export function exportTemplateFile(id: TemplateId): Promise<ExportReceipt | null> {
+  return call<ExportReceipt | null>(COMMANDS.exportTemplateFile, { id });
 }
 
 /** Returns the spec of a room as a template spec (Save as template). */
