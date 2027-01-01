@@ -1321,6 +1321,45 @@ describe("templates", () => {
     expect(within(box).getByLabelText<HTMLSelectElement>("Model").value).toBe("fast");
   });
 
+  test("the model and the effort of a role default are checked against the model list, as in the agent form", async () => {
+    const defaults: AgentDefaults = {
+      ...BUILT_IN_DEFAULTS,
+      roles: { reviewer: { provider: "a", model: "gone", effort: "high" } },
+    };
+    const file: TemplateFile = {
+      fileName: "team.toml",
+      templateName: null,
+      room: {
+        name: "review-pass",
+        brief: "Review the change.",
+        repoPath: "/repo",
+        agents: [
+          { name: "rev", role: "reviewer" },
+          { name: "own", role: "reviewer", provider: "a", model: "fast" },
+        ],
+      },
+      repoPathOutside: false,
+    };
+    const api = makeApi({ importTemplateFile: () => Promise.resolve(file) });
+    const { onCreate } = renderWizard({ api, defaults });
+    await settle();
+    await settle(() => fireEvent.click(screen.getByRole("button", { name: "Import template…" })));
+    expect(api.listModels).toHaveBeenCalledWith("a", false);
+    const note = screen.getByText(/The form has the values of the file/);
+    expect(note.textContent).toContain(
+      'Agent "rev": The default model of this role is no longer offered. The form uses the default model of the CLI.',
+    );
+    expect(note.textContent).not.toContain('Agent "own"');
+    expect([...note.querySelectorAll("bdi")].map((part) => part.textContent)).toContain("rev");
+    expect(api.inspectRepo).not.toHaveBeenCalled();
+    await start();
+    const [rev, own] = lastSpec(onCreate).agents;
+    // "gone" is not in the list: the default model of the CLI, whose levels have "high".
+    expect(rev).toMatchObject({ model: null, effort: "high" });
+    // "fast" of the file stays; "high" is not a level of "fast", so it goes.
+    expect(own).toMatchObject({ model: "fast", effort: null });
+  });
+
   test("a cancelled import changes nothing, and a failed import shows the error", async () => {
     const api = makeApi({
       importTemplateFile: vi

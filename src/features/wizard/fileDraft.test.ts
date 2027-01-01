@@ -4,6 +4,7 @@
 
 import { describe, expect, test } from "vitest";
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
+import type { ModelOption } from "../../bindings/ModelOption";
 import type { NewAgent } from "../../bindings/NewAgent";
 import type { NewModerator } from "../../bindings/NewModerator";
 import type { RoomSettings } from "../../bindings/RoomSettings";
@@ -20,7 +21,7 @@ import {
   settingsDraft,
   startModerator,
 } from "./draft";
-import { fileDraft, noteText } from "./fileDraft";
+import { fileDraft, noteText, roleModelNote, withRoleModels } from "./fileDraft";
 
 const PROVIDERS = [provider("a"), provider("b"), provider("off", { usable: false })];
 
@@ -256,6 +257,76 @@ describe("fileDraft", () => {
     });
     // A free-text role gets nothing.
     expect(w).toMatchObject({ about: "", prompt: "" });
+  });
+
+  test("the model check of a role default is roleFill of the agent form, on unchanged agents only", () => {
+    const defaults: AgentDefaults = {
+      ...DEFAULTS,
+      roles: { reviewer: { provider: "a", model: "gone", effort: "high" } },
+    };
+    const file: TemplateFile = {
+      ...SHORT,
+      room: {
+        agents: [
+          { name: "x", role: "reviewer", provider: "a" },
+          { name: "y", role: "reviewer", provider: "a", model: "fast" },
+          { name: "z", role: "Technical writer", provider: "a" },
+        ],
+      },
+    };
+    const result = fileDraft(file, PROVIDERS, defaults, null, keys());
+    const [x, y] = result.draft.agents;
+    expect(result.roleFills).toEqual([
+      {
+        key: x?.key,
+        name: "x",
+        provider: "a",
+        fill: { model: "gone", effort: "high" },
+        model: "gone",
+        effort: "high",
+      },
+      {
+        key: y?.key,
+        name: "y",
+        provider: "a",
+        fill: { model: null, effort: "high" },
+        model: "fast",
+        effort: "high",
+      },
+    ]);
+    const list: ModelOption[] = [
+      { id: "big", displayName: "Big", isDefault: true, effortLevels: ["low", "high"] },
+      { id: "fast", displayName: "Fast", isDefault: false, effortLevels: ["low"] },
+    ];
+    const checked = withRoleModels(result.draft, result.roleFills, "a", list);
+    expect(checked.agents.map((item) => [item.agent.model, item.agent.effort])).toEqual([
+      [null, "high"],
+      ["fast", null],
+      [null, null],
+    ]);
+    expect(noteText(roleModelNote(result.roleFills, "a", list))).toBe(
+      ' Agent "x": The default model of this role is no longer offered. The form uses the default model of the CLI.',
+    );
+    // Another provider, and a second answer, change nothing.
+    expect(withRoleModels(result.draft, result.roleFills, "b", list)).toBe(result.draft);
+    expect(withRoleModels(checked, result.roleFills, "a", list)).toBe(checked);
+    // No list: the model goes back to the default of the CLI, with the note of the form.
+    const unread = withRoleModels(result.draft, result.roleFills, "a", null);
+    expect(unread.agents[0]?.agent).toMatchObject({ model: null, effort: "high" });
+    expect(noteText(roleModelNote(result.roleFills, "a", null))).toContain(
+      "The model list could not be read",
+    );
+    // An agent that the user changed after the import keeps its values.
+    const edited = {
+      ...result.draft,
+      agents: result.draft.agents.map((item, index) =>
+        index === 0 ? { ...item, agent: { ...item.agent, effort: "low" as const } } : item,
+      ),
+    };
+    expect(withRoleModels(edited, result.roleFills, "a", list).agents[0]?.agent).toMatchObject({
+      model: "gone",
+      effort: "low",
+    });
   });
 
   test("a role default with a provider that is not usable does not apply", () => {

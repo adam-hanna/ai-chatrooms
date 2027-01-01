@@ -308,6 +308,78 @@ fn a_file_with_a_network_path_is_refused() {
     assert!(!error.to_string().contains("server"), "{error}");
 }
 
+/// A folder that does not exist: the read of a path under it proves that
+/// the read opens no file and no folder for `repoPath` (section 7.1).
+fn missing_folder() -> std::path::PathBuf {
+    let base = std::env::temp_dir().join("tplfile-no-such-folder-5c1e0f");
+    assert!(!base.exists(), "{base:?} exists");
+    base
+}
+
+fn read_repo_path(path: &str, folder: &Path) -> Result<ReadFile, FileError> {
+    let text = serde_json::json!({ "repoPath": path }).to_string();
+    read(text.as_bytes(), Format::Json, folder)
+}
+
+/// A device name gets its own text, in the text of the file and in the
+/// joined path: `"."` from a folder `aux` is refused as `"../aux"` is.
+#[test]
+fn a_device_name_is_refused_with_its_own_text_also_in_the_joined_path() {
+    let base = missing_folder();
+    let in_aux = base.join("aux").join("templates");
+    let work = base.join("work");
+    let absolute = base
+        .join("aux.git")
+        .join("repo")
+        .to_string_lossy()
+        .into_owned();
+    for (path, folder) in [
+        (".", base.join("aux")),
+        ("..", in_aux.clone()),
+        ("repo", in_aux),
+        ("../aux", work.clone()),
+        ("../Con.d/repo", work.clone()),
+        (absolute.as_str(), work),
+    ] {
+        let error = read_repo_path(path, &folder).unwrap_err();
+        assert!(
+            matches!(&error, FileError::Field { field, reason, .. }
+                if field == "repoPath" && reason == schema::DEVICE_NAME_REFUSAL),
+            "{path:?} in {folder:?}: {error:?}"
+        );
+        let shown = error.to_string();
+        assert!(shown.contains("Windows device"), "{shown}");
+        assert!(shown.contains("Rename the folder"), "{shown}");
+        assert!(!shown.contains("repo\""), "{shown}");
+    }
+    assert!(!base.exists());
+    let error = read(
+        br#"{"repoPath": "\\\\server\\share"}"#,
+        Format::Json,
+        folder(),
+    )
+    .unwrap_err();
+    assert!(!error.to_string().contains("Windows device"), "{error}");
+}
+
+/// An absolute path loses its `.` and `..` parts by their text, as a
+/// relative path does, with no file system call.
+#[test]
+fn an_absolute_path_is_normalized_by_its_text() {
+    let base = missing_folder();
+    let work = base.join("work");
+    let given = base.join("a").join("..").join(".").join("b");
+    let file = read_repo_path(&given.to_string_lossy(), &work).unwrap();
+    let expected = base.join("b").to_string_lossy().into_owned();
+    assert_eq!(file.room.repo_path, expected);
+    assert_eq!(file.given["repoPath"], Value::String(expected));
+    assert!(file.repo_path_outside);
+    let file = read_repo_path(&work.join("x").join("..").to_string_lossy(), &work).unwrap();
+    assert_eq!(file.room.repo_path, work.to_string_lossy());
+    assert!(!file.repo_path_outside);
+    assert!(!base.exists());
+}
+
 #[test]
 fn the_read_tells_when_the_path_is_outside_the_folder_of_the_file() {
     let base = std::env::temp_dir().join("work");
@@ -549,6 +621,14 @@ fn each_table_of_the_skeleton_has_each_field_of_its_type() {
                  (docs/design-template-files.md, section 3.1)",
                 table.name
             );
+            assert!(
+                !kind.contains('{'),
+                "the field `{field_path}` of `{}` has an inline object type (`ts(inline)` or \
+                 `ts(type = ...)`): the table check sees only a named table \
+                 type, so the fields of that object are not checked; give the field a named \
+                 struct type and add it to `tables` (docs/design-template-files.md, section 3.1)",
+                table.name
+            );
             for word in identifiers(kind) {
                 let Some(decl) = table.declarations.get(word) else {
                     continue;
@@ -586,38 +666,19 @@ fn each_table_of_the_skeleton_has_each_field_of_its_type() {
 /// are stored outside `NewRoom`, so a new one could miss the file.
 #[test]
 fn each_stored_setting_is_a_key_of_the_file() {
-    use crate::model::{AgentSettings, ModeratorSettings, NewAgent, RoomSettings};
+    use crate::model::{AgentSettings, NewAgent};
     let config = Config::new();
     let names = |decl: String| -> BTreeSet<String> {
         ts_fields(&decl).into_iter().map(|(name, _)| name).collect()
     };
-    let agent = names(NewAgent::decl(&config));
-    let checks = [
-        ("AgentSettings", names(AgentSettings::decl(&config)), agent),
-        (
-            "RoomSettings",
-            names(RoomSettings::decl(&config)),
-            names(RoomSettings::decl(&config)),
-        ),
-        (
-            "ModeratorSettings",
-            names(ModeratorSettings::decl(&config)),
-            names(ModeratorSettings::decl(&config)),
-        ),
-    ];
-    let shape = schema::shape();
-    let leaves: BTreeSet<String> = schema::leaves().into_iter().collect();
-    for (stored, keys, file) in checks {
-        for key in keys {
-            assert!(
-                file.contains(&key),
-                "the stored setting `{stored}.{key}` is not a key of a template file: AGENTS.md, \
-                 \"Each new setting of a room or of a member goes into `NewRoom`\""
-            );
-        }
+    let file = names(NewAgent::decl(&config));
+    for key in names(AgentSettings::decl(&config)) {
+        assert!(
+            file.contains(&key),
+            "the stored setting `AgentSettings.{key}` is not a key of a template file: AGENTS.md, \
+             \"Each new setting of a room or of a member goes into `NewRoom`\""
+        );
     }
-    assert!(leaves.iter().any(|leaf| leaf.starts_with("agents[].")));
-    assert!(shape.get("settings").is_some());
 }
 
 /// Section 3.3: `"none"` is "no value" only where the field takes no text.

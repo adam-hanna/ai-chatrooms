@@ -12,13 +12,19 @@
 // comes through with no change here. Two steps of the forms also apply, with
 // the functions of the forms: the role preset of an agent (its description,
 // its prompt and its role default) and the start values of the moderator.
+// As in the agent form, the model and the effort of a role default wait for
+// the model list of the provider: the wizard reads it after the import and
+// calls `withRoleModels`.
 
 import type { AgentDefaults } from "../../bindings/AgentDefaults";
+import type { Effort } from "../../bindings/Effort";
+import type { ModelOption } from "../../bindings/ModelOption";
 import type { NewAgent } from "../../bindings/NewAgent";
 import type { NewModerator } from "../../bindings/NewModerator";
 import type { ProviderStatus } from "../../bindings/ProviderStatus";
 import type { RoomSettings } from "../../bindings/RoomSettings";
 import type { TemplateFile } from "../../bindings/TemplateFile";
+import { ROLE_MODEL_GONE_NOTE, ROLE_MODEL_UNREAD_NOTE, roleFill } from "../agentForm/AgentForm";
 import { aboutForRole, agentRolePreset, promptForRole } from "../agentForm/rolePresets";
 import { BUILT_IN_DEFAULTS } from "../members/agentSettings";
 import { DEFAULT_ROOM_SETTINGS } from "../roomSettings/limits";
@@ -51,6 +57,25 @@ export type FileDraft = {
   guardrailsChosen: boolean;
   /** The note at the top of the form: it names the file. */
   note: NotePart[];
+  /** The model and the effort that a role default gave: the wizard checks them ({@link withRoleModels}). */
+  roleFills: RoleModelFill[];
+};
+
+/**
+ * The model and the effort that a role default gave an agent of the file.
+ * The agent form checks them against the model list of the provider
+ * (`roleFill`); the wizard does the same when the list comes.
+ */
+export type RoleModelFill = {
+  /** The React key of the agent in the draft. */
+  key: number;
+  name: string;
+  provider: string;
+  /** The parts that the role default set (`null`: not set). */
+  fill: { model: string | null; effort: Effort | null };
+  /** The model and the effort of the agent after the import. */
+  model: string | null;
+  effort: Effort | null;
 };
 
 /**
@@ -67,34 +92,38 @@ export type NotePart = string | { untrusted: string };
  * default of the settings (the provider, the model and the effort). Only
  * the fields that the file does not give change. As in the form, a provider
  * or a model of the file keeps the provider, and a role default with a
- * provider that is not usable does not apply. The form checks the model of
- * a role default against the model list; here no list is read, so the
- * model is not checked, as a model that the file gives.
+ * provider that is not usable does not apply. `fill` names the model and
+ * the effort that the role default set: as in the form, they wait for the
+ * model list of the provider ({@link withRoleModels}).
  */
 function withRolePreset(
   agent: NewAgent,
   values: Table,
   providers: readonly ProviderStatus[],
   defaults: AgentDefaults,
-): NewAgent {
+): { agent: NewAgent; fill: RoleModelFill["fill"] | null } {
   const preset = agentRolePreset(agent.role)?.role;
-  if (preset === undefined) return agent;
+  if (preset === undefined) return { agent, fill: null };
   const next: NewAgent = {
     ...agent,
     about: "about" in values ? agent.about : aboutForRole(agent.role, ""),
     prompt: "prompt" in values ? agent.prompt : promptForRole(agent.role, ""),
   };
   const role = Object.hasOwn(defaults.roles, preset) ? defaults.roles[preset] : undefined;
-  if (role === undefined) return next;
+  if (role === undefined) return { agent: next, fill: null };
   if (role.provider !== null && role.provider !== next.provider) {
-    if ("provider" in values || "model" in values) return next;
+    if ("provider" in values || "model" in values) return { agent: next, fill: null };
     const status = providers.find((item) => item.id === role.provider);
-    if (status === undefined || !status.usable) return next;
+    if (status === undefined || !status.usable) return { agent: next, fill: null };
     next.provider = role.provider;
   }
-  if (!("model" in values) && role.model !== null) next.model = role.model;
-  if (!("effort" in values) && role.effort !== null) next.effort = role.effort;
-  return next;
+  const fill = {
+    model: !("model" in values) ? role.model : null,
+    effort: !("effort" in values) ? role.effort : null,
+  };
+  if (fill.model !== null) next.model = fill.model;
+  if (fill.effort !== null) next.effort = fill.effort;
+  return { agent: next, fill: fill.model === null && fill.effort === null ? null : fill };
 }
 
 /**
@@ -108,9 +137,9 @@ function fileAgent(
   index: number,
   providers: readonly ProviderStatus[],
   defaults: AgentDefaults,
-): { agent: NewAgent; chosen: ChosenFields } {
+): { agent: NewAgent; chosen: ChosenFields; fill: RoleModelFill["fill"] | null } {
   const values = given(source);
-  const agent = withRolePreset(
+  const { agent, fill } = withRolePreset(
     {
       ...emptyAgent(defaultProvider(providers, index), defaults),
       ...(values as Partial<NewAgent>),
@@ -122,6 +151,7 @@ function fileAgent(
   );
   return {
     agent,
+    fill,
     chosen: {
       preset: "permissionPreset" in values,
       policy: "contextPolicy" in values,
@@ -183,10 +213,16 @@ export function fileDraft(
   const room = file.room;
   const agentDefaults = defaults ?? BUILT_IN_DEFAULTS;
   const sources = Array.isArray(room.agents) ? room.agents.filter(isTable) : [];
-  const agents: AgentDraft[] = sources.map((source, index) => ({
-    key: newKey(),
-    ...fileAgent(source, index, providers, agentDefaults),
-  }));
+  const roleFills: RoleModelFill[] = [];
+  const agents: AgentDraft[] = sources.map((source, index) => {
+    const key = newKey();
+    const { agent, chosen, fill } = fileAgent(source, index, providers, agentDefaults);
+    if (fill !== null) {
+      const { name, provider, model, effort } = agent;
+      roleFills.push({ key, name, provider, fill, model, effort });
+    }
+    return { key, agent, chosen };
+  });
   const moderator = fileModerator(
     room.moderator,
     providers,
@@ -214,7 +250,69 @@ export function fileDraft(
     moderator,
     fullAuto: room.fullAuto === true,
   };
-  return { draft, guardrailsChosen: givenSettings !== null, note: fileNote(file, draft) };
+  return {
+    draft,
+    guardrailsChosen: givenSettings !== null,
+    note: fileNote(file, draft),
+    roleFills,
+  };
+}
+
+/**
+ * The draft after the model list of `provider` came (`null`: the list could
+ * not be read): the model and the effort of the role default of each agent
+ * of `fills` on that provider, checked as the agent form checks them
+ * (`roleFill`). A model that the list does not have goes back to the default
+ * of the CLI, and an effort stays only when the model has the level. An
+ * agent that the user changed after the import keeps its values.
+ */
+export function withRoleModels(
+  draft: WizardDraft,
+  fills: readonly RoleModelFill[],
+  provider: string,
+  list: ModelOption[] | null,
+): WizardDraft {
+  let changed = false;
+  const agents = draft.agents.map((item) => {
+    const fill = fills.find((entry) => entry.key === item.key && entry.provider === provider);
+    const agent = item.agent;
+    if (
+      fill === undefined ||
+      agent.provider !== provider ||
+      agent.model !== fill.model ||
+      agent.effort !== fill.effort
+    ) {
+      return item;
+    }
+    const result = roleFill(list, fill.fill, agent);
+    if (result.model === agent.model && result.effort === agent.effort) return item;
+    changed = true;
+    return { ...item, agent: { ...agent, model: result.model, effort: result.effort } };
+  });
+  return changed ? { ...draft, agents } : draft;
+}
+
+/**
+ * The note of {@link withRoleModels}: each agent on `provider` whose role
+ * default gave a model that the list does not have, or a model with no list.
+ */
+export function roleModelNote(
+  fills: readonly RoleModelFill[],
+  provider: string,
+  list: ModelOption[] | null,
+): NotePart[] {
+  const parts: NotePart[] = [];
+  for (const entry of fills) {
+    const model = entry.fill.model;
+    if (entry.provider !== provider || model === null) continue;
+    if (list?.some((option) => option.id === model)) continue;
+    parts.push(
+      ' Agent "',
+      { untrusted: entry.name },
+      `": ${list === null ? ROLE_MODEL_UNREAD_NOTE : `${ROLE_MODEL_GONE_NOTE} The form uses the default model of the CLI.`}`,
+    );
+  }
+  return parts;
 }
 
 /**
@@ -237,7 +335,7 @@ export function fileNote(file: TemplateFile, draft: WizardDraft): NotePart[] {
     parts.push(
       " The repository path ",
       { untrusted: draft.repoPath },
-      " is outside the folder of the file. The app does not open it until you click Check or Start.",
+      " is outside the folder of the file. The app does not open it until you click Check, Start or Save as template, or leave the path field.",
     );
   }
   if (draft.fullAuto) {

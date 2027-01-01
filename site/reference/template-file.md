@@ -79,7 +79,7 @@ The guardrails of the room, in the table `settings`. [Guardrails](../guide/rooms
 | Field | Value |
 | --- | --- |
 | `agents[].name` | The agent name: 1 to 24 characters, lowercase letters a to z, digits 0 to 9 and `-`. |
-| `agents[].role` | The role, as text (at most 200 characters). A role preset (such as `reviewer`, in any case) fills the description, the prompt and the default of the role in the settings for each of these fields that the file does not give, as the agent form does. |
+| `agents[].role` | The role, as text (at most 200 characters). A role preset (such as `reviewer`, in any case) fills the description, the prompt and the default of the role in the settings for each of these fields that the file does not give, as the agent form does. As in the form, the wizard checks the model and the effort of the role default against the model list of the provider: a model that the list does not have goes back to the default of the CLI, and the note at the top of the form names the agent. |
 | `agents[].about` | The description that the other agents see (at most 300 characters). |
 | `agents[].provider` | The CLI: `claude` (Claude Code) or `codex` (Codex). |
 | `agents[].model` | The model ID. Not in the file: the default of the wizard. |
@@ -141,11 +141,11 @@ A file can name a folder outside its own folder. The import refuses:
 
 - a network path: a path that starts with two slashes or backslashes, such as `\\server\share`, `//server/share` or `\\?\UNC\server\share`, and a path that starts with `\??\`,
 - a path relative to a drive, such as `C:repo`,
-- a path with the name of a Windows device in it, such as `NUL`, `CON`, `AUX`, `COM1` or `LPT1`, in any case and with or without an extension.
+- a path with the name of a Windows device in it, such as `NUL`, `CON`, `AUX`, `COM1` or `LPT1`, in any case and with or without an extension (`aux.git`, `con.d`). The import also checks the folder of the file with a relative path: `"."` from a file in a folder `aux` is refused. This error has its own text. Rename the folder, or leave out `repoPath` and choose the folder in the wizard.
 
-The rule is the same on each system.
+The rule is the same on each system, so that a template file works on each system. The import reads these rules from the text of the path only. An absolute path loses its `.` and `..` parts too, so `/work/a/../repo` becomes `/work/repo`.
 
-The app does not open the path of a file before you act: after an import, it checks the folder only when you click **Check** or **Start**, or leave the path field. When the path is outside the folder of the file, the note at the top of the form names it.
+The app does not open the path of a file before you act: after an import, it checks the folder only when you click **Check**, **Start** or **Save as template**, or leave the path field. When the path is outside the folder of the file, the note at the top of the form names it.
 
 ## The repository path in an export {#export-path}
 

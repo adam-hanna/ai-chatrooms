@@ -490,8 +490,8 @@ const DEVICE_NAMES: &[&str] = &[
     "LPT\u{b3}",
 ];
 
-/// True when `text` names a network place or a device (section 7.1), on
-/// each system, by its text only. The rules:
+/// True when `text` names a network place (section 7.1), on each system, by
+/// its text only. The rules:
 ///
 /// - It starts with two separators (`/` or `\`, in any mix): a UNC path
 ///   (`\\server\share`, `//server/share`), and the forms `\\?\` and
@@ -501,8 +501,7 @@ const DEVICE_NAMES: &[&str] = &[
 ///   Windows.
 /// - It starts with a drive letter and a colon with no separator after them
 ///   (`C:folder`): a path relative to the current folder of a drive.
-/// - A part of it is the name of a device of Windows ([`DEVICE_NAMES`]).
-pub fn is_network_or_device(text: &str) -> bool {
+pub fn is_network_path(text: &str) -> bool {
     let separator = |c: char| c == '/' || c == '\\';
     let mut chars = text.chars();
     let first = chars.next();
@@ -518,13 +517,16 @@ pub fn is_network_or_device(text: &str) -> bool {
     {
         return true;
     }
-    if first.is_some_and(|c| c.is_ascii_alphabetic())
+    first.is_some_and(|c| c.is_ascii_alphabetic())
         && second == Some(':')
         && !third.is_some_and(separator)
-    {
-        return true;
-    }
-    text.split(separator).any(|part| {
+}
+
+/// True when a part of `text` has the name of a device of Windows
+/// ([`DEVICE_NAMES`]), with or without an extension, on each system, by its
+/// text only (section 7.1).
+pub fn has_device_name(text: &str) -> bool {
+    text.split(['/', '\\']).any(|part| {
         let stem = part
             .split(['.', ':'])
             .next()
@@ -535,15 +537,33 @@ pub fn is_network_or_device(text: &str) -> bool {
     })
 }
 
-/// The repository path of the file (section 7): an absent or empty path
-/// stays; a relative path is joined to `folder`, with `.` and `..` removed
-/// by their text. A path with `~` at the start, a network path and a device
-/// path are refused ([`is_network_or_device`]). Returns `true` when the path
-/// is outside `folder`: the note of the wizard names it.
+/// True when `text` names a network place ([`is_network_path`]) or has a
+/// device name ([`has_device_name`]).
+pub fn is_network_or_device(text: &str) -> bool {
+    is_network_path(text) || has_device_name(text)
+}
+
+/// The refusal of a device name in `repoPath` (section 7.1). It holds no
+/// value of the file.
+pub const DEVICE_NAME_REFUSAL: &str = "a path with no part that has the name of a Windows device \
+     (CON, PRN, AUX, NUL, CONIN$, CONOUT$, COM0 to COM9, LPT0 to LPT9, also with the digit ¹, \
+     ² or ³), in any case and with or without an extension, also in the folders above it; a \
+     template file must work on each system, so the app refuses such a path on each system. \
+     Rename the folder, or leave out repoPath and choose the folder in the wizard";
+
+/// The repository path of the file (section 7), by its text only: the core
+/// opens no file and no folder for it. An absent or empty path stays. A
+/// relative path is joined to `folder`, and `.` and `..` are removed from
+/// each path by their text. A path with `~` at the start and a network path
+/// ([`is_network_path`]) are refused. A path with a device name
+/// ([`has_device_name`]) is refused, in the text of the file and in the
+/// joined path. Returns `true` when the path is outside `folder`: the note of
+/// the wizard names it.
 ///
 /// # Errors
 ///
-/// [`FileError::Field`] for a path with `~`, a network path or a device path.
+/// [`FileError::Field`] for a path with `~`, a network path or a path with a
+/// device name.
 pub fn resolve_repo_path(
     given: &mut Value,
     room: &mut NewRoom,
@@ -557,18 +577,13 @@ pub fn resolve_repo_path(
     if text.is_empty() {
         return Ok(false);
     }
-    if is_network_or_device(text) {
+    if is_network_path(text) {
         return Err(FileError::field(
             FIELD,
             lines,
-            "a folder on a disk of this computer; a template file may not name a network path \
-             or a device"
+            "a folder on a disk of this computer; a template file may not name a network path"
                 .to_owned(),
         ));
-    }
-    let outside = !lexical_join(folder, text).starts_with(lexical_join(folder, "."));
-    if Path::new(text).is_absolute() {
-        return Ok(outside);
     }
     if text.starts_with('~') {
         return Err(FileError::field(
@@ -579,7 +594,16 @@ pub fn resolve_repo_path(
                 .to_owned(),
         ));
     }
-    let resolved = lexical_join(folder, text).to_string_lossy().into_owned();
+    let joined = lexical_join(folder, text);
+    let resolved = joined.to_string_lossy().into_owned();
+    if has_device_name(text) || has_device_name(&resolved) {
+        return Err(FileError::field(
+            FIELD,
+            lines,
+            DEVICE_NAME_REFUSAL.to_owned(),
+        ));
+    }
+    let outside = !joined.starts_with(lexical_join(folder, "."));
     room.repo_path.clone_from(&resolved);
     if let Some(slot) = given.get_mut(FIELD) {
         *slot = Value::String(resolved);

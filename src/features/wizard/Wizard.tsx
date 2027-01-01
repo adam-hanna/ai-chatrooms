@@ -98,7 +98,13 @@ import {
   worktreeInUse,
 } from "./draft";
 import { FolderBrowser } from "./FolderBrowser";
-import { fileDraft, type NotePart } from "./fileDraft";
+import {
+  fileDraft,
+  type NotePart,
+  type RoleModelFill,
+  roleModelNote,
+  withRoleModels,
+} from "./fileDraft";
 import { type FolderApi, folderApi } from "./folderApi";
 import "./wizard.css";
 import "./wizard.phone.css";
@@ -303,6 +309,9 @@ export function Wizard(props: WizardProps): JSX.Element {
   }));
   const [repoCheck, setRepoCheck] = useState<RepoCheck | null>(null);
   const repoRequest = useRef(0);
+  // Counts each load of a template or a file: the model check of a file
+  // import applies only to the draft of that import.
+  const loadRun = useRef(0);
   // The check that runs, so that Start waits for it and does not start a second one.
   const running = useRef<{ target: string; promise: Promise<CheckOutcome> } | null>(null);
   const saveButton = useRef<HTMLButtonElement>(null);
@@ -747,6 +756,7 @@ export function Wizard(props: WizardProps): JSX.Element {
 
   async function applyTemplate(templateId: string): Promise<void> {
     const template = await api.getTemplate(templateId);
+    loadRun.current += 1;
     const spec = template.spec;
     guardrailsChosen.current = true;
     const agents = spec.agents.map((agent) => ({
@@ -799,8 +809,8 @@ export function Wizard(props: WizardProps): JSX.Element {
    * opens the open panel and checks the file. The form gets the fields of the
    * file and, for each other field, the value of a new room. Nothing starts,
    * and nothing opens the repository path of the file (no folder check, no
-   * git, no trust read) before an action of the user: Check, Start, or
-   * leaving the path field.
+   * git, no trust read) before an action of the user: Check, Start, Save as
+   * template, or leaving the path field.
    */
   async function importFile(): Promise<void> {
     setImporting(true);
@@ -818,10 +828,34 @@ export function Wizard(props: WizardProps): JSX.Element {
       repoRequest.current += 1;
       running.current = null;
       setRepoCheck(null);
+      loadRun.current += 1;
+      checkRoleModels(result.roleFills, loadRun.current);
     } catch (reason: unknown) {
       setImportError(toCoreError(reason));
     } finally {
       setImporting(false);
+    }
+  }
+
+  /**
+   * The model and the effort of a role default of an imported agent, checked
+   * against the model list of its provider, as the agent form checks them
+   * (docs/design-template-files.md, section 5). A later load drops the answer.
+   */
+  function checkRoleModels(fills: readonly RoleModelFill[], run: number): void {
+    for (const provider of new Set(fills.map((fill) => fill.provider))) {
+      api.listModels(provider, false).then(
+        (answer) => apply(provider, answer.models),
+        () => apply(provider, null),
+      );
+    }
+    function apply(provider: string, list: Parameters<typeof withRoleModels>[3]): void {
+      if (loadRun.current !== run) return;
+      setDraft((current) => withRoleModels(current, fills, provider, list));
+      const note = roleModelNote(fills, provider, list);
+      if (note.length > 0) {
+        setTemplateNote((current) => [...(current ?? []), ...note]);
+      }
     }
   }
 
