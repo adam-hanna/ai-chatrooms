@@ -88,16 +88,84 @@ pub struct Options {
     pub alone: bool,
 }
 
-/// Issue #667: a rig with [`Options::alone`] holds this lock to write, each
-/// other rig holds it to read. So no other test of the program binds a port
-/// while that test waits for a port to bind again: the port cannot go to the
-/// socket of another test. Each test makes its rig before it binds a socket,
-/// and no test holds two rigs at a time.
+/// Issue #667: the lock of the ports of one test program. A test that binds
+/// the port of a closed endpoint again holds it to write ([`Ports::alone`],
+/// [`Options::alone`]). Each other test of a program with such a test holds
+/// it to read ([`Ports::shared`]; each [`Rig`] does) from before its first
+/// bind to after its last one. So no other test of the program binds a port
+/// while the test waits for its port: the port cannot go to the socket of
+/// another test. In such a program no test holds two guards at a time: the
+/// lock is fair, so a second read waits behind a write that waits for the
+/// first read. [`PORTS_WAIT`] turns such a hang into a failure.
 static PORTS: RwLock<()> = RwLock::const_new(());
 
-enum Ports {
+/// The bound of each wait for [`PORTS`]. A test that waits for the lock does
+/// not run yet, so the bound is the run time of the longest other test of
+/// the program and a large margin.
+pub const PORTS_WAIT: Duration = Duration::from_secs(120);
+
+/// A guard of [`PORTS`].
+pub enum Ports {
     Shared(#[allow(dead_code, reason = "Held for its drop.")] RwLockReadGuard<'static, ()>),
     Alone(#[allow(dead_code, reason = "Held for its drop.")] RwLockWriteGuard<'static, ()>),
+}
+
+impl Ports {
+    /// The guard of a test that binds only new ports (port 0).
+    pub async fn shared() -> Self {
+        Self::Shared(ports_lock("to read", PORTS.read()).await)
+    }
+
+    /// The guard of a test that binds the port of a closed endpoint again.
+    pub async fn alone() -> Self {
+        Self::Alone(ports_lock("to write", PORTS.write()).await)
+    }
+}
+
+async fn ports_lock<T>(how: &str, wait: impl Future<Output = T>) -> T {
+    match tokio::time::timeout(PORTS_WAIT, wait).await {
+        Ok(guard) => guard,
+        Err(_) => panic!(
+            "the lock PORTS of remote_rig did not come {how} in {PORTS_WAIT:?}: \
+             does a test of this program hold two guards (two rigs) at a time?"
+        ),
+    }
+}
+
+/// The bound of [`port_frees`]. The file descriptor closes when a blocking
+/// thread of tokio runs, normally less than a millisecond after the close.
+/// 5 s is a margin of more than 1000 times for a slow or loaded CI runner,
+/// and a socket that stays open for more seconds fails the test.
+pub const PORT_FREE_WAIT: Duration = Duration::from_secs(5);
+
+/// Waits until `socket` binds again, with the bound [`PORT_FREE_WAIT`]
+/// (issue #667).
+///
+/// The close of an `iroh` endpoint does not close its UDP socket: the socket
+/// closes when its last handle drops, and the `Drop` of the `netwatch`
+/// socket closes the file descriptor in a blocking task of tokio that
+/// nothing waits for. So the port can still be bound for a moment after the
+/// close returns. While the socket stays open, each bind fails with
+/// "address in use", and the wait fails at its bound. Each other error fails
+/// at once. The caller holds [`Ports::alone`], so no socket of another test
+/// can take the port meanwhile. The probe socket closes at once when it
+/// drops.
+pub async fn port_frees(socket: SocketAddr) {
+    let start = tokio::time::Instant::now();
+    loop {
+        match std::net::UdpSocket::bind(socket) {
+            Ok(_) => return,
+            Err(error) if error.kind() != std::io::ErrorKind::AddrInUse => panic!(
+                "{socket} does not bind after {:?}: {error}",
+                start.elapsed()
+            ),
+            Err(error) if start.elapsed() >= PORT_FREE_WAIT => panic!(
+                "{socket} is still in use after {:?}: {error}",
+                start.elapsed()
+            ),
+            Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
 }
 
 /// The core, the service and the stores of one test.
@@ -120,9 +188,9 @@ impl Rig {
     /// A rig with remote access on and no phone.
     pub async fn start(options: Options) -> Self {
         let ports = if options.alone {
-            Ports::Alone(PORTS.write().await)
+            Ports::alone().await
         } else {
-            Ports::Shared(PORTS.read().await)
+            Ports::shared().await
         };
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().join("data");

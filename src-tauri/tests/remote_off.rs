@@ -7,8 +7,8 @@
 //! Each endpoint binds to 127.0.0.1 with no relay and no lookup. The key
 //! store is the store in memory.
 
-use std::io;
-use std::net::SocketAddr;
+mod remote_rig;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,23 +25,10 @@ use aichatrooms_remote::pairing::PairFromComputer;
 use aichatrooms_remote::view::{RemoteAccessChange, RemoteState};
 use aichatrooms_remote::wire::{CloseCode, Confirmation, FromPhone, new_request_id};
 use iroh::{Endpoint, SecretKey};
-use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use remote_rig::{Ports, port_frees};
 
 const APP: &str = env!("CARGO_PKG_VERSION");
 const WAIT: Duration = Duration::from_secs(10);
-
-/// Issue #667: a test that binds the port of a closed endpoint again holds
-/// this lock to write ([`Rig::alone`]). Each other rig holds it to read
-/// while it lives. So no other test of this program binds a port while that
-/// test waits for the port: the port cannot go to the socket of another
-/// test. Each test that binds a socket makes its rig first, and no test
-/// holds two rigs at a time.
-static PORTS: RwLock<()> = RwLock::const_new(());
-
-enum Ports {
-    Shared(#[allow(dead_code, reason = "Held for its drop.")] RwLockReadGuard<'static, ()>),
-    Alone(#[allow(dead_code, reason = "Held for its drop.")] RwLockWriteGuard<'static, ()>),
-}
 
 struct Rig {
     dir: tempfile::TempDir,
@@ -52,13 +39,16 @@ struct Rig {
 }
 
 impl Rig {
+    /// A rig with the guard [`Ports::shared`] (issue #667). Each test of
+    /// this program makes its rig before its first bind.
     async fn new() -> Self {
-        Self::with_ports(Ports::Shared(PORTS.read().await))
+        Self::with_ports(Ports::shared().await)
     }
 
-    /// A rig while no other test of this program binds a socket.
+    /// A rig with the guard [`Ports::alone`]: no other test of this program
+    /// binds a socket while it lives.
     async fn alone() -> Self {
-        Self::with_ports(Ports::Alone(PORTS.write().await))
+        Self::with_ports(Ports::alone().await)
     }
 
     fn with_ports(ports: Ports) -> Self {
@@ -419,28 +409,6 @@ async fn pair(service: &RemoteService) -> SecretKey {
     );
     phone.close().await;
     device
-}
-
-/// Waits until `socket` binds again, with the bound [`WAIT`] (issue #667).
-///
-/// The close of the endpoint does not close the file descriptor of its UDP
-/// socket at once: `netwatch` closes it in a blocking task of tokio when the
-/// last handle of the socket drops, and nothing waits for that task. So the
-/// port can still be bound for a moment after `TurnOff` returns. While the
-/// socket stays open, each bind fails with "address in use", and the wait
-/// fails at its bound. The caller holds [`Rig::alone`], so no socket of
-/// another test can take the port meanwhile.
-async fn port_frees(socket: SocketAddr) {
-    let start = tokio::time::Instant::now();
-    loop {
-        match std::net::UdpSocket::bind(socket) {
-            Ok(_) => return,
-            Err(error) if error.kind() == io::ErrorKind::AddrInUse && start.elapsed() < WAIT => {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            Err(error) => panic!("{socket} does not bind again after {WAIT:?}: {error}"),
-        }
-    }
 }
 
 async fn wait_until(mut check: impl FnMut() -> bool) {
