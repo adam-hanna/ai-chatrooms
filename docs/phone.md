@@ -4,7 +4,7 @@ This file is for developers and for the owner. The text for users is on the docu
 
 Nothing of the phone app ran on a real phone yet, and no run contacted a public relay or the lookup service. The section "Not verified" below lists what that means.
 
-## State (31 December 2026)
+## State (1 January 2027)
 
 - Merged: the issues 0.1 to 4.3 of `docs/design-phone-issues.md` and the spike S0: the shared crate, the desktop side (endpoint, key store, settings file, pairing, bridge, tray and the life of the app), the client of the phone, the phone app in Rust, the narrow layout, the screens that only the phone has, the builds, the signing and CI (#531, PR #612), and the scenario test (#532, PR #621). Also merged: #598, #599 and #604; "Start at login" from the OS (#624, PR #630); the tries of a paired phone on a direct path (#628, PR #621); each action off with no connection, a notice under a sheet and the Android system bars and keyboard (#632, #616, PR #635); the redial and the take-over at the key check (#638, #639, PR #642); the camera scan on the iPhone (#613, PR #643); the licence notices in the `.apk` and the `.ipa` (#611, PR #644); the Android scan with the open-source decoder ZXing (#647, PR #651); the security review (#533, PR #654) and its follow-ups (#655, PR #656); the scene manifest of iOS (#646, PR #653); this guide (5.2, #534, PR #634).
 - Done: the owner step P0 (#535, 31 December 2026): the key with its two backups, the committed certificate SHA-256 and the four secrets. The release runs of the pre-releases `v0.2.0-rc.1` and `v0.2.0-rc.2` (1 January 2027) signed the `.apk` with the release key: the last row of the P0 table ("P0" below).
