@@ -2,8 +2,9 @@
 //
 //   node spikes/updater/run.mjs build         keys, versions 0.0.1 and 0.0.2, packages
 //   node spikes/updater/run.mjs cases [name]  the cases that need no person
-//   node spikes/updater/run.mjs manual [<protected folder>]
-//                                             serves a DMG with 0.0.1 for a person
+//   node spikes/updater/run.mjs manual [<protected folder>] [--cert]
+//                                             serves a DMG with 0.0.1 for a person;
+//                                             --cert: the bundles of `cert` (step S5)
 //   node spikes/updater/run.mjs cert          one self-made certificate and a keychain of
 //                                             its own (section 2.5); run after build
 //
@@ -12,6 +13,7 @@
 // has its own bundle ID and ends itself. The script stops no process.
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join, resolve } from "node:path";
@@ -90,7 +92,11 @@ function serve() {
     if (!existsSync(file)) return response.writeHead(404).end();
     response.end(readFileSync(file));
   });
-  return new Promise((done) => server.listen(PORT, "127.0.0.1", () => done(server)));
+  // A port in use rejects, so that cert() still deletes its keychain.
+  return new Promise((done, fail) => {
+    server.once("error", fail);
+    server.listen(PORT, "127.0.0.1", () => done(server));
+  });
 }
 
 const steps = (log) =>
@@ -173,31 +179,61 @@ async function runCase(name, options) {
 }
 
 // The fixed self-made certificate (docs/design-updater.md, section 6.5). It
-// makes a keychain of its own in run/cert (never the login keychain), signs
-// 0.0.1 and 0.0.2 with one self-made certificate, and runs the update with a
-// keychain item. An ad-hoc pair runs the same steps for comparison. At the end
-// it deletes the keychain and checks that the search list is as before.
+// makes the certificate with the commands of owner step S6 (section 13, with
+// /usr/bin/openssl), so that S5 tests what S6 makes. It makes a keychain of
+// its own in run/cert (never the login keychain), signs 0.0.1 and 0.0.2 with
+// the certificate (by its SHA-1, as the job macos_sign does), and runs the
+// update with a keychain item. An ad-hoc pair runs the same steps for
+// comparison. At the end, also after a failure (for example when the port is
+// in use) and on Control-C or SIGTERM, it deletes the keychain and checks
+// that the search list is as before. It never adds its keychain to the
+// search list.
 async function cert() {
   const dir = join(run, "cert");
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true });
   const kc = join(dir, "spike.keychain-db");
   const pw = "spike-throwaway";
-  const name = "Updater Spike 485 Test Signing";
   const listBefore = sh("security", ["list-keychains", "-d", "user"]);
-  const openssl = (args) => sh("openssl", args, { cwd: dir });
-  openssl(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "key.pem", "-out", "cert.pem", "-days", "7300",
-    "-subj", `/CN=${name}`, "-addext", "keyUsage=critical,digitalSignature", "-addext", "extendedKeyUsage=critical,codeSigning",
-    "-addext", "basicConstraints=critical,CA:false"]);
-  openssl(["pkcs12", "-export", "-inkey", "key.pem", "-in", "cert.pem", "-out", "id.p12", "-passout", `pass:${pw}`,
-    "-keypbe", "PBE-SHA1-3DES", "-certpbe", "PBE-SHA1-3DES", "-macalg", "sha1"]);
-  sh("security", ["create-keychain", "-p", pw, kc]);
-  const server = await serve();
+  const openssl = (args) => sh("/usr/bin/openssl", args, { cwd: dir, env: { ...process.env, SPIKE_PASSWORD: pw } });
+  // The two commands of owner step S6; only `-passout` is added.
+  openssl(["req", "-x509", "-newkey", "rsa:3072", "-nodes", "-keyout", "cert.key", "-out", "cert.pem", "-days", "7300",
+    "-subj", "/CN=AI Chatrooms Release Signing", "-addext", "keyUsage=critical,digitalSignature",
+    "-addext", "extendedKeyUsage=critical,codeSigning", "-addext", "basicConstraints=critical,CA:false"]);
+  openssl(["pkcs12", "-export", "-inkey", "cert.key", "-in", "cert.pem", "-out", "cert.p12",
+    "-keypbe", "PBE-SHA1-3DES", "-certpbe", "PBE-SHA1-3DES", "-macalg", "sha1", "-passout", "env:SPIKE_PASSWORD"]);
+  // The check of the job macos_sign: one Basic Constraints with CA:FALSE, and codeSigning.
+  const lines = openssl(["x509", "-in", "cert.pem", "-noout", "-text"]).split("\n").map((line) => line.trim());
+  const after = (header) => lines.flatMap((line, index) => (line.startsWith(header) ? [lines[index + 1]] : []));
+  const constraints = after("X509v3 Basic Constraints");
+  const usage = after("X509v3 Extended Key Usage");
+  console.log(`${openssl(["version"])}: Basic Constraints ${constraints.join(", ")}; Extended Key Usage ${usage.join(", ")}`);
+  if (constraints.length !== 1 || constraints[0] !== "CA:FALSE" || !usage.some((line) => line.includes("Code Signing"))) {
+    throw new Error("The commands of S6 made a certificate that the job macos_sign refuses");
+  }
+  const sha1 = createHash("sha1")
+    .update(spawnSync("/usr/bin/openssl", ["x509", "-in", join(dir, "cert.pem"), "-outform", "der"]).stdout)
+    .digest("hex");
+  let server;
+  const cleanUp = () => {
+    server?.close();
+    if (existsSync(kc)) sh("security", ["delete-keychain", kc], { mayFail: true });
+    console.log(`search list as before: ${sh("security", ["list-keychains", "-d", "user"]) === listBefore}`);
+  };
+  // Node runs no `finally` on Control-C (SIGINT) or on SIGTERM: delete the keychain here too.
+  const onSignal = (signal) => {
+    cleanUp();
+    process.exit(signal === "SIGINT" ? 130 : 143);
+  };
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
   try {
+    sh("security", ["create-keychain", "-p", pw, kc]);
     console.log(`search list changed by create-keychain: ${sh("security", ["list-keychains", "-d", "user"]) !== listBefore}`);
+    server = await serve();
     sh("security", ["set-keychain-settings", kc]);
     sh("security", ["unlock-keychain", "-p", pw, kc]);
-    sh("security", ["import", join(dir, "id.p12"), "-k", kc, "-P", pw, "-T", "/usr/bin/codesign"]);
+    sh("security", ["import", join(dir, "cert.p12"), "-k", kc, "-P", pw, "-T", "/usr/bin/codesign"]);
     sh("security", ["set-key-partition-list", "-S", "apple-tool:,apple:,codesign:", "-s", "-k", pw, kc]);
     for (const kind of ["cert", "adhoc"]) {
       for (const version of ["0.0.1", "0.0.2"]) {
@@ -205,7 +241,7 @@ async function cert() {
         mkdirSync(out, { recursive: true });
         sh("ditto", [join(run, version, APP), join(out, APP)]);
         if (kind === "cert") {
-          sh("codesign", ["--force", "--options", "runtime", "--keychain", kc, "-s", name, join(out, APP)]);
+          sh("codesign", ["--force", "--options", "runtime", "--keychain", kc, "-s", sha1, join(out, APP)]);
         }
         console.log(`${kind} ${version}: ${JSON.stringify(describe(join(out, APP)))}`);
       }
@@ -226,9 +262,9 @@ async function cert() {
       for (const step of steps(log)) console.log(JSON.stringify(step).replaceAll(folder, "<case>").replaceAll(dir, "<cert>"));
     }
   } finally {
-    server.close();
-    sh("security", ["delete-keychain", kc], { mayFail: true });
-    console.log(`search list as before: ${sh("security", ["list-keychains", "-d", "user"]) === listBefore}`);
+    process.removeListener("SIGINT", onSignal);
+    process.removeListener("SIGTERM", onSignal);
+    cleanUp();
   }
 }
 
@@ -243,20 +279,39 @@ if (command === "build") {
   server.close();
 } else if (command === "manual") {
   // A real download in a browser and a real drag in Finder. The steps are in
-  // docs/design-updater.md, section 2.4.
+  // docs/design-updater.md, section 2.4. With `--cert` (owner step S5, section
+  // 2.6) the DMG and the update are the two bundles that `run.mjs cert` signed
+  // with its self-made certificate, in place of the ad-hoc ones of `build`.
+  const withCert = rest.includes("--cert");
+  const folders = rest.filter((arg) => arg !== "--cert");
+  const source = withCert ? join(run, "cert", "cert", "0.0.1") : join(run, "0.0.1");
+  const manifestName = withCert ? "cert-good" : "good";
+  const needed = [join(source, APP), join(www, `${manifestName}.json`)];
+  if (withCert) needed.push(join(run, "cert", "cert", "0.0.2", APP), join(www, "cert_0.0.2.app.tar.gz"));
+  const missing = needed.filter((file) => !existsSync(file));
+  if (missing.length > 0) {
+    console.error(`Missing: ${missing.join(", ")}. Run \`run.mjs build\`${withCert ? ", then `run.mjs cert`" : ""} first.`);
+    process.exit(1);
+  }
   const log = join(run, "manual.jsonl");
   rmSync(log, { force: true });
-  const readFolder = rest[0] && resolve(rest[0]);
-  const config = { log, endpoint: `${base}/good.json`, update: true, liveSeconds: 5, readFolder };
+  const readFolder = folders[0] && resolve(folders[0]);
+  const config = { log, endpoint: `${base}/${manifestName}.json`, update: true, liveSeconds: 5, readFolder };
   writeFileSync(join(run, "manual.json"), JSON.stringify(config));
+  if (withCert) {
+    // Only a read of the signature: no keychain and no identity.
+    for (const version of ["0.0.1", "0.0.2"]) {
+      console.log(`${version}: ${describe(join(run, "cert", "cert", version, APP)).requirement}`);
+    }
+  }
   const image = join(www, "spike.dmg");
   rmSync(image, { force: true });
-  sh("hdiutil", ["create", "-quiet", "-volname", "Updater Spike 485", "-srcfolder", join(run, "0.0.1"), image]);
+  sh("hdiutil", ["create", "-quiet", "-volname", "Updater Spike 485", "-srcfolder", source, image]);
   await serve();
   console.log(`Open ${base}/spike.dmg in your browser. The log is ${log}. Press Control-C at the end.`);
 } else if (command === "cert") {
   await cert();
 } else {
-  console.error("run.mjs build | cases [name ...] | manual [<protected folder>] | cert");
+  console.error("run.mjs build | cases [name ...] | manual [<protected folder>] [--cert] | cert");
   process.exitCode = 2;
 }
