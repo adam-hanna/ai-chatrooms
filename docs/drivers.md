@@ -6461,7 +6461,7 @@ The sources of the facts:
 
 #### Who did what
 
-Owner decision of 1 January 2027, for `v0.2.0-rc.1` and `v0.2.0-rc.2` only: the owner delegated to the orchestrator agent the push of the two tags, the start of the two runs, the three approvals of each run in the environment `release-signing`, and the publish of the two drafts as pre-releases. The decision does not cover `v0.2.0`, and it does not change the rules of the release steps (`AGENTS.md`, "Current state", steps 3, 5 and 9; `docs/design-updater.md`, sections 10.2 and 15). Before the first approval, the agent checked:
+One-time owner decision of 1 January 2027, for `v0.2.0-rc.1` and `v0.2.0-rc.2`: the owner delegated to the orchestrator agent the push of the two tags, the start of the two runs, the three approvals of each run in the environment `release-signing`, and the publish of the two drafts as pre-releases. After the proof, on the same day, the owner made a second one-time decision for the release `v0.2.0` (`docs/design-updater.md`, section 15). The two decisions do not change the rules of the release steps (`AGENTS.md`, "Current state", steps 3, 5 and 9; `docs/design-updater.md`, sections 10.2 and 15): each later release needs a new word of the owner. Before the first approval of rc.1, the agent checked:
 
 - The tree of the tag `v0.2.0-rc.1` is the same as the tree of the head of the branch of the proof run 53074494258. That run used throwaway keys, and each of its jobs passed.
 - Each commit since `v0.1.0` on the paths of the compare command (`docs/design-updater.md`, section 10.2) is the merge of a PR.
