@@ -431,12 +431,10 @@ fn a_drive_after_the_first_part_is_refused_by_the_joined_text() {
             Err(other) => panic!("{path:?}: {other:?}"),
         }
     }
-    // A `:` in a folder name of an absolute POSIX path is valid where the
-    // system takes such a path as absolute.
-    let absolute = base.join("a:b").join("repo");
-    if absolute.is_absolute() && !cfg!(windows) {
-        let file = read_repo_path(&absolute.to_string_lossy(), &work).unwrap();
-        assert_eq!(file.room.repo_path, absolute.to_string_lossy());
+    // A joined text that starts with a separator is never relative to a
+    // drive, so a `:` in a folder name after it stays valid.
+    for joined in ["/work/a:b/repo", r"\work\a:b", "/X:"] {
+        assert!(!schema::is_drive_relative(joined), "{joined:?}");
     }
     assert!(!base.exists());
 }
