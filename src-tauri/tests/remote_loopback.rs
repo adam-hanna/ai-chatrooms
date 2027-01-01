@@ -31,7 +31,7 @@ use aichatrooms_remote::wire::{
     Push, REPLY_FRAME_MAX, Reply,
 };
 use iroh::endpoint::ConnectionError;
-use remote_rig::{Options, Rig, call_of, done, failed, guard, next_push, until};
+use remote_rig::{Options, Rig, call_of, done, failed, guard, next_push, port_frees, until};
 use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
@@ -1858,7 +1858,12 @@ async fn a_refused_retry_token_dials_again_at_once_on_the_same_endpoint() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_refused_token_dials_with_a_new_endpoint_with_the_same_key() {
-    let rig = Rig::start(Options::default()).await;
+    // Alone: the test binds the port of the old endpoint again (issue #667).
+    let rig = Rig::start(Options {
+        alone: true,
+        ..Options::default()
+    })
+    .await;
     let phone = rig.add_phone("Pixel").await;
     // Each connect of the first endpoint meets the race.
     let first = Arc::new(std::sync::OnceLock::new());
@@ -1898,12 +1903,11 @@ async fn a_second_refused_token_dials_with_a_new_endpoint_with_the_same_key() {
             .any(|(key, _)| *key == short)
     })
     .await;
-    // The old endpoint is closed: its socket is free again.
-    until("the old socket is free", || {
-        old.iter()
-            .all(|addr| std::net::UdpSocket::bind(addr).is_ok())
-    })
-    .await;
+    // The old endpoint is closed: its socket is free again (it closes a
+    // moment after the close, so the check waits with a bound).
+    for addr in old {
+        port_frees(addr).await;
+    }
     conn.close(0, b"");
     net.close().await;
     rig.stop().await;
