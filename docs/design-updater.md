@@ -1309,7 +1309,7 @@ These are drafts. They are not on GitHub. Common rules for each issue:
 - No test uses the real key, the real endpoint or the real data directory. No agent makes the real key. Known exception from the key commit of U6 (PR #661): a release build checks the real endpoint 10 s after "the core is ready". The Linux release smoke test can keep the app open longer than that, so it can send one `GET` of `latest.json` to the real endpoint for each start that stays open more than 10 s after ready (two starts on the runner, more in the container runs). Today the answer is a 404: two log lines (a warning of the source and an info line of the service), and the test does not fail. A release build never downloads with no click, so the test installs nothing.
 - At most three coding issues run at the same time.
 - **U1 merges before the wave 0 of the phone design** (its issues 0.1, 0.2 and 0.3). U1 and these issues edit the same glue files (`Cargo.toml`, `Cargo.lock`, `lib.rs`, `model/**`, `src/bindings/**`, `command_list.rs`, `commands.rs`, `events.rs`, `src/core/**`, `src/state/**`), so they do not run at the same time (`docs/design-phone-issues.md`). The later updater issues also edit `state.rs`, `release.yml` and the settings page: the orchestrator orders them with the phone issues.
-- The PR says "Part of #485". Only the last one closes it.
+- The PR says "Part of #485". Only the last one closes it. After the publish of `v0.2.0`, with the agreement of the owner, the epic #485 was closed on 1 January 2027, and the milestone `v0.2.0` is closed (83 closed items, none open).
 
 | Wave | Issue | Size | Depends on | Risk |
 | --- | --- | --- | --- | --- |
